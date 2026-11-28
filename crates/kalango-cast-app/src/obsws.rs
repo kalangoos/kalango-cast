@@ -75,7 +75,12 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = settings_path();
+        self.save_to(&settings_path())
+    }
+
+    /// Keeps the settings in `path` (a private file: 0600, written beside and renamed, never through a link).
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let path = path.to_path_buf();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -282,17 +287,50 @@ fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
 /// A running server; dropping it (or `stop`) ends it.
 pub struct Server {
     stop: Arc<AtomicBool>,
+    accept: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Server {
-    pub fn stop(&self) {
+    /// Stops listening; the port is free when this returns (a restart on the same port binds again at once).
+    pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.accept.take() {
+            let _ = t.join();
+        }
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Clients at once, at most (a Stream Deck, a macro, a companion app; never hundreds).
+pub const MAX_CLIENTS: usize = 8;
+/// A client that has not identified (the password) by then is closed.
+const IDENTIFY_WITHIN: Duration = Duration::from_secs(10);
+
+/// Whether a program connected by obs-websocket asking for `action` needs the person's yes first: capturing (again)
+/// is the person's decision, never a program's alone. The words to ask with, when it does.
+pub fn asks_person(action: &Action, recording: bool, paused: bool) -> Option<&'static str> {
+    match action {
+        Action::StartRecord | Action::ToggleRecord if !recording => {
+            Some(cast_core::tr("A program connected by obs-websocket (a Stream Deck, a macro) asked to start recording the screen."))
+        }
+        Action::ResumeRecord | Action::TogglePause if recording && paused => {
+            Some(cast_core::tr("A program connected by obs-websocket (a Stream Deck, a macro) asked to capture the screen again."))
+        }
+        _ => None,
+    }
+}
+
+/// Counts a client while it is connected.
+struct Client(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -306,23 +344,28 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let (stop2, password, lan) = (stop.clone(), s.password.clone(), s.lan);
-    std::thread::Builder::new().name("cast-obsws".into()).spawn(move || {
+    let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept = std::thread::Builder::new().name("cast-obsws".into()).spawn(move || {
         while !stop2.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((conn, peer)) => {
-                    if !peer_allowed(peer.ip(), lan) {
+                    // a peer from elsewhere, or one too many: closed at once (no thread for it)
+                    if !peer_allowed(peer.ip(), lan) || clients.load(Ordering::Acquire) >= MAX_CLIENTS {
                         continue;
                     }
+                    clients.fetch_add(1, Ordering::AcqRel);
+                    let guard = Client(clients.clone());
                     let (password, ask, stop3) = (password.clone(), ask.clone(), stop2.clone());
                     let _ = std::thread::Builder::new().name("cast-obsws-client".into()).spawn(move || {
+                        let _guard = guard;
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, &password, &ask, &stop3)));
                     });
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
         }
     })?;
-    Ok(Server { stop })
+    Ok(Server { stop, accept: Some(accept) })
 }
 
 fn random_text() -> Option<String> {
@@ -343,7 +386,11 @@ fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop
     }
     let expected = auth_string(password, &salt, &challenge);
     let mut identified = false;
+    let since = std::time::Instant::now();
     while !stop.load(Ordering::Acquire) {
+        if !identified && since.elapsed() > IDENTIFY_WITHIN {
+            return;
+        }
         let msg = match ws.read() {
             Ok(m) => m,
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
@@ -484,6 +531,63 @@ mod tests {
         assert_eq!(r["d"]["responseData"]["rpcVersion"], 1);
         ws.send(tungstenite::Message::text(json!({"op": 6, "d": {"requestType": "Nope", "requestId": "n"}}).to_string())).unwrap();
         assert_eq!(read_json(&mut ws).unwrap()["d"]["requestStatus"]["code"], 204);
+        let mut server = server;
         server.stop();
+    }
+
+    /// Stopping frees the port at once: turning the server off and on (a new password, the local network) binds again.
+    #[test]
+    fn a_restart_on_the_same_port_works() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        let (tx, _rx) = async_channel::unbounded();
+        for _ in 0..3 {
+            let server = start(&settings, tx.clone()).expect("the port is free again");
+            drop(server);
+        }
+    }
+
+    /// At most MAX_CLIENTS at once: one more is closed at once (a page or a device cannot pile up threads).
+    #[test]
+    fn clients_are_limited() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        let (tx, _rx) = async_channel::unbounded();
+        let _server = start(&settings, tx).unwrap();
+        let connect = || tungstenite::connect(format!("ws://127.0.0.1:{port}")).map(|c| c.0);
+        let mut held = Vec::new();
+        let t0 = std::time::Instant::now();
+        while held.len() < MAX_CLIENTS && t0.elapsed() < Duration::from_secs(5) {
+            if let Ok(ws) = connect() {
+                held.push(ws);
+            }
+        }
+        assert_eq!(held.len(), MAX_CLIENTS);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(connect().is_err(), "one more is turned away");
+        drop(held);
+    }
+
+    #[test]
+    fn capturing_is_asked_of_the_person() {
+        assert!(asks_person(&Action::StartRecord, false, false).is_some());
+        assert!(asks_person(&Action::ToggleRecord, false, false).is_some());
+        assert!(asks_person(&Action::ToggleRecord, true, false).is_none(), "stopping is not asked");
+        assert!(asks_person(&Action::ResumeRecord, true, true).is_some());
+        assert!(asks_person(&Action::TogglePause, true, true).is_some());
+        assert!(asks_person(&Action::TogglePause, true, false).is_none(), "pausing is not asked");
+        assert!(asks_person(&Action::StopRecord, true, false).is_none());
+    }
+
+    /// The settings (the password) are private.
+    #[test]
+    fn the_settings_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-obsws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("obs-websocket.json");
+        Settings { enabled: true, port: 4455, password: "a-password-long-enough".into(), lan: false }.save_to(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
