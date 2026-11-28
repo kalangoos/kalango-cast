@@ -318,68 +318,6 @@ pub fn scene_editor(cursor: gtk::CheckButton) -> gtk::Box {
     root
 }
 
-/// "Legendas ao vivo".
-pub fn captions() -> gtk::Box {
-    let why = tr("Live captions (LFM3-Audio on this machine) are not in the engine yet.");
-    let on = gtk::Switch::builder().sensitive(false).tooltip_text(why).build();
-    let root = page_root(header(
-        tr("Live captions"),
-        tr("Local transcription and translation (LFM3-Audio), on screen or as a separate track"),
-        &[off_button(tr("Caption delay"), "clock", why), on.upcast()],
-    ));
-    let body = hbox(16);
-    body.add_css_class("perf-body");
-    body.set_vexpand(true);
-    let left = vbox(12);
-    left.set_hexpand(true);
-    let preview = vbox(0);
-    preview.add_css_class("plan-canvas");
-    preview.set_vexpand(true);
-    let cap = label(tr("…the captions appear here, over the picture."), &["t13", "plan-caption"]);
-    cap.set_valign(gtk::Align::End);
-    cap.set_halign(gtk::Align::Center);
-    cap.set_vexpand(true);
-    cap.set_margin_bottom(24);
-    preview.append(&cap);
-    left.append(&preview);
-    left.append(&caps(tr("Style on screen")));
-    let styles = hbox(12);
-    styles.set_homogeneous(true);
-    for s in [tr("Dark band"), tr("Outline"), tr("Word by word"), tr("At the top")] {
-        let c = vbox(6);
-        c.add_css_class("perf-panel");
-        c.add_css_class("dim-stage");
-        c.append(&label(s, &["t11", "medium"]));
-        styles.append(&c);
-    }
-    styles.set_tooltip_text(Some(why));
-    left.append(&styles);
-    body.append(&left);
-    let mid = vbox(12);
-    mid.set_size_request(380, -1);
-    mid.set_hexpand(false);
-    mid.append(&empty_panel(tr("Tracks"), tr("Speech, translations and their delay will be listed here.")));
-    mid.append(&models_panel());
-    body.append(&mid);
-    let right = vbox(12);
-    right.add_css_class("plan-right");
-    right.set_size_request(320, -1);
-    right.set_hexpand(false);
-    right.append(&label(tr("Languages"), &["t13", "semibold"]));
-    right.append(&off_segmented(&["Português", "English", "Español"], 0, why));
-    right.append(&label(tr("Output"), &["t13", "semibold"]));
-    for t in [tr("Burn into the video"), tr("Separate track on the live"), tr(".vtt file with the recording")] {
-        let c = gtk::CheckButton::builder().label(t).sensitive(false).tooltip_text(why).build();
-        right.append(&c);
-    }
-    right.append(&label(tr("Live transcription"), &["t13", "semibold"]));
-    right.append(&wrap(why, &["t11", "muted"]));
-    body.append(&right);
-    crate::ui::widgets::reflow(&body, 1300, vec![(mid.clone().upcast(), 380), (right.clone().upcast(), 320)]);
-    root.append(&body);
-    root
-}
-
 /// "Transmissão (vários destinos)".
 pub fn broadcast() -> gtk::Box {
     let why = tr("Streaming is not in the engine yet: Kalango Cast records to a file.");

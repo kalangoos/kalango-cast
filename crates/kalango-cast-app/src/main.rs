@@ -4,6 +4,7 @@ mod add_source;
 mod after_recording;
 mod app;
 mod audio;
+mod captions;
 mod client;
 mod control;
 mod daemon;

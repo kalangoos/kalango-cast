@@ -1012,7 +1012,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         } else if s == Section::SceneEditor {
             stack.add_named(&page_scroll(&crate::planned::scene_editor(cursor_check.clone())), Some(s.key()));
         } else if s == Section::Captions {
-            stack.add_named(&page_scroll(&crate::planned::captions()), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::captions::page()), Some(s.key()));
         } else if s == Section::Broadcast {
             stack.add_named(&page_scroll(&crate::planned::broadcast()), Some(s.key()));
         } else if s == Section::Control {

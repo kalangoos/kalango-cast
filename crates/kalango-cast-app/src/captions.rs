@@ -58,6 +58,16 @@ pub fn wav_16k_mono(pcm: &[f32]) -> Vec<u8> {
     data
 }
 
+/// Whether a piece is too quiet to hold speech (RMS under about -46 dBFS): it is not sent to the model, which would
+/// otherwise make up words out of silence and noise ("Obrigado.") and spend the GPU for nothing.
+pub fn is_quiet(pcm: &[f32]) -> bool {
+    if pcm.is_empty() {
+        return true;
+    }
+    let sum: f64 = pcm.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
+    (sum / pcm.len() as f64).sqrt() < 0.005
+}
+
 /// The text of the transcriber's `--json` answer, cleaned for showing (None when there is no speech).
 pub fn text_of(answer: &str) -> Option<String> {
     let v: Value = serde_json::from_str(answer.lines().last()?).ok()?;
@@ -125,11 +135,22 @@ pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<Str
     let file = dir.join(format!("legenda-{}.wav", std::process::id()));
     let _ = std::fs::remove_file(&file);
     {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&file).map_err(|e| e.to_string())?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&file)
+            .map_err(|e| e.to_string())?;
         f.write_all(&wav_16k_mono(pcm)).map_err(|e| e.to_string())?;
     }
     let t0 = Instant::now();
-    let out = std::process::Command::new(bin).args(["--json", "transcrever"]).arg(&file).env("LANG", locale_for(language)).env("LC_ALL", locale_for(language)).output();
+    let out = std::process::Command::new(bin)
+        .args(["--json", "transcrever"])
+        .arg(&file)
+        .env("LANG", locale_for(language))
+        .env("LC_ALL", locale_for(language))
+        .output();
     let _ = std::fs::remove_file(&file);
     let out = out.map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -175,6 +196,217 @@ pub fn unavailable() -> &'static str {
     tr("The local voice model (kalango-agente) is not installed here: captions need it.")
 }
 
+/// What the worker tells the page about a piece.
+struct Heard {
+    text: Option<String>,
+    took: Duration,
+    error: Option<String>,
+}
+
+/// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on), shows and writes.
+pub fn page() -> gtk::Box {
+    use gtk::glib;
+    use gtk::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use crate::ui::widgets::{hbox, label, line_height, spacer, vbox};
+
+    let root = vbox(0);
+    root.add_css_class("after-page");
+    let head = hbox(8);
+    head.add_css_class("after-head");
+    let titles = vbox(3);
+    titles.set_valign(gtk::Align::Center);
+    let t = label(tr("Live captions"), &["t16", "semibold"]);
+    line_height(&t, 19);
+    titles.append(&t);
+    titles.append(&crate::ui::widgets::subtitle(tr(
+        "Local transcription (LFM3-Audio on this computer), on the page and as a .vtt next to the recording",
+    )));
+    head.append(&titles);
+    head.append(&spacer());
+    let delay = label(tr("Caption delay —"), &["t11", "medium", "perf-chip"]);
+    delay.set_valign(gtk::Align::Center);
+    head.append(&delay);
+    let on = gtk::Switch::builder().valign(gtk::Align::Center).tooltip_text(tr("Captions on: the microphone is read while this is on")).build();
+    head.append(&on);
+    root.append(&head);
+    let line = hbox(0);
+    line.add_css_class("hline");
+    root.append(&line);
+
+    let body = hbox(16);
+    body.add_css_class("perf-body");
+    body.set_vexpand(true);
+    let left = vbox(12);
+    left.set_hexpand(true);
+    let preview = vbox(0);
+    preview.add_css_class("plan-canvas");
+    preview.set_vexpand(true);
+    preview.set_size_request(-1, 280);
+    let caption = label(tr("…the captions appear here, over the picture."), &["t13", "plan-caption"]);
+    caption.set_wrap(true);
+    caption.set_max_width_chars(60);
+    caption.set_justify(gtk::Justification::Center);
+    caption.set_valign(gtk::Align::End);
+    caption.set_halign(gtk::Align::Center);
+    caption.set_vexpand(true);
+    caption.set_margin_bottom(24);
+    preview.append(&caption);
+    left.append(&preview);
+    let note = label(if transcriber().is_some() { tr("Off: the microphone is not read.") } else { unavailable() }, &["t11", "muted"]);
+    note.set_wrap(true);
+    note.set_max_width_chars(1);
+    note.set_hexpand(true);
+    left.append(&note);
+    body.append(&left);
+
+    let right = vbox(10);
+    right.set_size_request(320, -1);
+    right.set_hexpand(false);
+    right.append(&label(tr("Language"), &["t13", "semibold"]));
+    let seg = hbox(2);
+    seg.add_css_class("approve-seg");
+    seg.set_halign(gtk::Align::Start);
+    let language = Rc::new(RefCell::new(String::from("pt")));
+    let mut lang_btns: Vec<gtk::Button> = Vec::new();
+    for (code, name) in [("pt", "Português"), ("en", "English"), ("es", "Español")] {
+        let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
+        if code == "pt" {
+            b.add_css_class("on");
+        }
+        b.set_widget_name(code);
+        seg.append(&b);
+        lang_btns.push(b);
+    }
+    for b in &lang_btns {
+        let (language, all) = (language.clone(), lang_btns.clone());
+        b.connect_clicked(move |me| {
+            *language.borrow_mut() = me.widget_name().to_string();
+            for x in &all {
+                x.remove_css_class("on");
+            }
+            me.add_css_class("on");
+        });
+    }
+    right.append(&seg);
+    right.append(&label(tr("Output"), &["t13", "semibold"]));
+    let vtt_check = gtk::CheckButton::builder().label(tr(".vtt file with the recording")).active(true).build();
+    right.append(&vtt_check);
+    for t in [tr("Burn into the video"), tr("Separate track on the live")] {
+        right.append(&gtk::CheckButton::builder().label(t).sensitive(false).tooltip_text(tr("Not in the engine yet.")).build());
+    }
+    right.append(&label(tr("Live transcription"), &["t13", "semibold"]));
+    let history = vbox(4);
+    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&history).build();
+    scroll.set_size_request(-1, 200);
+    right.append(&scroll);
+    body.append(&right);
+    root.append(&body);
+    crate::ui::widgets::reflow(&body, 1100, vec![(right.clone().upcast(), 320)]);
+
+    // the listening: the capture (microphone) and the worker that transcribes; a new start makes the old one's
+    // results stale (generation)
+    let capture: Rc<RefCell<Option<cast_capture::audio::AudioCapture>>> = Rc::new(RefCell::new(None));
+    let generation = Rc::new(Cell::new(0u64));
+    {
+        let (capture, generation) = (capture.clone(), generation.clone());
+        let (caption, delay, note, history, language, vtt_check) =
+            (caption.clone(), delay.clone(), note.clone(), history.clone(), language.clone(), vtt_check.clone());
+        on.connect_active_notify(move |sw| {
+            if let Some(c) = capture.borrow_mut().take() {
+                c.stop();
+            }
+            generation.set(generation.get() + 1);
+            if !sw.is_active() {
+                note.set_label(tr("Off: the microphone is not read."));
+                return;
+            }
+            let Some(bin) = transcriber() else {
+                note.set_label(unavailable());
+                sw.set_active(false);
+                return;
+            };
+            let (piece_tx, piece_rx) = async_channel::bounded::<Vec<f32>>(1);
+            let sink = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), tx: piece_tx };
+            match cast_capture::audio::AudioCapture::start(vec![cast_capture::audio::AudioTarget::Mic { source: None }], Box::new(sink)) {
+                Ok(c) => *capture.borrow_mut() = Some(c),
+                Err(e) => {
+                    note.set_label(&trf("The microphone could not be read: {why}", &[("why", cast_core::text::escape_unsafe(&e.0))]));
+                    sw.set_active(false);
+                    return;
+                }
+            }
+            note.set_label(tr("Listening: each 4 s of speech becomes a caption."));
+            let (heard_tx, heard_rx) = async_channel::unbounded::<Heard>();
+            let (lang, write_vtt_on) = (language.borrow().clone(), vtt_check.is_active());
+            std::thread::spawn(move || {
+                let mut cues: Vec<Cue> = Vec::new();
+                let mut for_file: Option<PathBuf> = None;
+                while let Ok(piece) = piece_rx.recv_blocking() {
+                    if is_quiet(&piece) {
+                        continue;
+                    }
+                    let rec = recording_now();
+                    let heard = match transcribe(&bin, &piece, &lang) {
+                        Ok((text, took)) => {
+                            if let (Some(t), Some((path, media)), true) = (&text, &rec, write_vtt_on) {
+                                if for_file.as_ref() != Some(path) {
+                                    cues.clear();
+                                    for_file = Some(path.clone());
+                                }
+                                // the piece ended about when it was handed over (before the transcription time)
+                                let end = media.max(0.0);
+                                cues.push(Cue { start: (end - PIECE_S as f64).max(0.0), end, text: t.clone() });
+                                let _ = write_vtt(path, &cues);
+                            }
+                            Heard { text, took, error: None }
+                        }
+                        Err(e) => Heard { text: None, took: Duration::ZERO, error: Some(e) },
+                    };
+                    if heard_tx.send_blocking(heard).is_err() {
+                        return;
+                    }
+                }
+            });
+            let (gen_now, generation) = (generation.get(), generation.clone());
+            let (caption, delay, note, history) = (caption.clone(), delay.clone(), note.clone(), history.clone());
+            glib::spawn_future_local(async move {
+                while let Ok(h) = heard_rx.recv().await {
+                    if generation.get() != gen_now {
+                        return;
+                    }
+                    if let Some(e) = h.error {
+                        note.set_label(&trf("The voice model did not answer: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
+                        continue;
+                    }
+                    delay.set_label(&delay_text(h.took));
+                    if let Some(t) = h.text {
+                        caption.set_label(&t);
+                        let row = label(&t, &["t12", "text2"]);
+                        row.set_wrap(true);
+                        row.set_max_width_chars(1);
+                        row.set_hexpand(true);
+                        history.prepend(&row);
+                        // the last 200 lines
+                        let mut n = 0;
+                        let mut c = history.first_child();
+                        while let Some(x) = c {
+                            n += 1;
+                            c = x.next_sibling();
+                            if n > 200 {
+                                history.remove(&x);
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+    root
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +438,14 @@ mod tests {
     }
 
     #[test]
+    fn quiet_pieces_are_not_transcribed() {
+        assert!(is_quiet(&[]));
+        assert!(is_quiet(&vec![0.0f32; 48_000]));
+        assert!(is_quiet(&vec![0.002f32; 48_000]), "a fan, a hum");
+        assert!(!is_quiet(&vec![0.05f32; 48_000]), "speech is louder");
+    }
+
+    #[test]
     fn the_sink_hands_over_whole_pieces() {
         use cast_capture::audio::AudioSink;
         let (tx, rx) = async_channel::bounded(2);
@@ -226,10 +466,12 @@ mod tests {
     #[ignore = "needs kalango-agente and the LFM3-Audio model"]
     fn the_local_model_transcribes_a_piece() {
         let bin = transcriber().expect("kalango-agente");
-        let pcm: Vec<f32> = (0..RATE * PIECE_S).flat_map(|i| {
-            let v = (i as f32 * 220.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.1;
-            [v, v]
-        }).collect();
+        let pcm: Vec<f32> = (0..RATE * PIECE_S)
+            .flat_map(|i| {
+                let v = (i as f32 * 220.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.1;
+                [v, v]
+            })
+            .collect();
         let (text, took) = transcribe(&bin, &pcm, "pt").unwrap();
         println!("texto: {text:?} em {took:?}");
         let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("kalango-cast");
