@@ -10,9 +10,11 @@
 //!
 //! Every encoder takes frames on the capture thread (the GL context lives there) and writes Annex B access units.
 
+pub mod capacity;
 pub mod convert;
 pub mod gl;
 pub mod nvenc;
+pub mod nvml;
 pub mod openh264;
 pub mod opus;
 pub mod vaapi;

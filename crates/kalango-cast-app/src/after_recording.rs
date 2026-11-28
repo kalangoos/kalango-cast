@@ -423,8 +423,6 @@ button.after-btn:disabled { opacity: 0.55; }
 .t14 { font-size: 14px; }
 .after-left { padding: 17px 16px 16px 16px; }
 .after-auto { padding: 10px 12px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_border; }
-.after-auto switch { background: @k_control2; border: 1px solid @k_border; }
-.after-auto switch slider { background: @k_muted; }
 .after-dot { border-radius: 3px; background: @k_teal; }
 .after-mark { border-radius: 2px; background: @k_teal; }
 .after-player { border-radius: 6px; background: #000000; }

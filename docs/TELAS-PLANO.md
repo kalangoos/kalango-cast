@@ -50,7 +50,11 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
       termina com `cast_mux::recover` (corta o pedaço rasgado para `.recuperação` por 7 dias, escreve índice e
       durações, nada recodificado) e traz a pessoa para a página. Nunca com o motor gravando/começando/sem responder.
       `inspect_file` agora lê por posição (antes carregava o arquivo inteiro). Captura: `VIDEOS=~/.cache/cast-teste-recuperacao`.
-- [ ] Desempenho, Gravação ISO.
+- [x] Desempenho: indicadores e caminho do quadro do `record.status` (gravando), GPU/VRAM pela NVML e CPU por
+      /proc/stat a cada 1 s com a página aberta, encoders do probe, teste de capacidade REAL (`cast_encode::capacity`:
+      1/3/5 sessões × 720p/1080p/1440p, resultado salvo; nesta RTX 3090: 1080p60 = 189/105/63 fps por sessão), perfil
+      de energia do power-profiles-daemon (troca de verdade), animações reduzidas de verdade.
+- [ ] Gravação ISO.
 - [ ] Telas sem motor com a ESTRUTURA do desenho e o estado vazio verdadeiro dentro (não a página genérica):
       Áudio, Controle, Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
 - [ ] Estreito (960 px), tema claro, comparação de pixel (ouro com `figcraft-cli export`).

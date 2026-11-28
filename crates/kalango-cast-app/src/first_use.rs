@@ -218,7 +218,7 @@ fn encoder_row(name: &str, ok: bool, detail: &str) -> gtk::Box {
 }
 
 /// The name people know an encoder by.
-fn encoder_name(kind: &str) -> String {
+pub(crate) fn encoder_name(kind: &str) -> String {
     match kind.to_ascii_lowercase().as_str() {
         "nvenc" => "NVENC".into(),
         "vaapi" => "VA-API".into(),

@@ -7,6 +7,7 @@ mod client;
 mod daemon;
 mod first_use;
 mod model;
+mod performance;
 mod recovery;
 mod motion;
 mod studio;
