@@ -15,6 +15,7 @@
 
 pub mod avc;
 mod boxes;
+pub mod flv;
 pub mod inspect;
 pub mod recover;
 mod writer;
