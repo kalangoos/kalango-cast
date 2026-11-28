@@ -50,14 +50,32 @@ pub struct AudioCapture {
     thread: Option<JoinHandle<()>>,
 }
 
+/// How long a start waits for PipeWire.
+const START_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the capture thread never says it is ready (a PipeWire that does not answer); the wait is shortened.
+    static STALL_START: std::cell::Cell<Option<()>> = const { std::cell::Cell::new(None) };
+}
+
 impl AudioCapture {
     pub fn start(targets: Vec<AudioTarget>, sink: Box<dyn AudioSink>) -> Result<AudioCapture, CaptureError> {
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), CaptureError>>();
+        #[cfg(test)]
+        let stall = STALL_START.with(|s| s.get()).is_some();
         let thread = std::thread::Builder::new()
             .name("cast-audio".into())
             .spawn(move || {
                 // a panic anywhere in the thread is an error of the capture, never an unwind into nothing
+                #[cfg(test)]
+                if stall {
+                    // never ready (the timed-out start tells it to quit; this stand-in just ends a little later)
+                    let _keep = (quit_rx, ready_tx);
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    return;
+                }
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(targets, sink, quit_rx, &ready_tx)))
                     .unwrap_or_else(|p| Err(CaptureError(format!("audio thread panicked: {}", crate::guard::panic_text(&*p)))));
                 if let Err(e) = r {
@@ -67,7 +85,11 @@ impl AudioCapture {
             .map_err(|e| CaptureError(e.to_string()))?;
         // never wait forever (a PipeWire that does not answer would freeze whoever started this, a window included):
         // after 5 s the capture is told to quit and the start is an error
-        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        #[cfg(test)]
+        let wait = STALL_START.with(|s| s.get()).map_or(START_WAIT, |_| std::time::Duration::from_millis(200));
+        #[cfg(not(test))]
+        let wait = START_WAIT;
+        match ready_rx.recv_timeout(wait) {
             Ok(Ok(())) => Ok(AudioCapture { quit: quit_tx, thread: Some(thread) }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -264,6 +286,23 @@ unsafe fn deliver(data: &mut StreamData, buf: *mut pw::sys::pw_buffer, t: &pw::s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PipeWire that never answers: the start is an error after the wait, never a freeze (the window that started it
+    /// stays alive).
+    #[test]
+    fn a_pipewire_that_never_answers_is_an_error_not_a_freeze() {
+        struct Nothing;
+        impl AudioSink for Nothing {
+            fn samples(&mut self, _: usize, _: &[f32], _: usize, _: i64) {}
+        }
+        STALL_START.with(|s| s.set(Some(())));
+        let t0 = std::time::Instant::now();
+        let r = AudioCapture::start(Vec::new(), Box::new(Nothing));
+        STALL_START.with(|s| s.set(None));
+        let e = r.err().expect("an error");
+        assert!(e.0.contains("did not answer"), "{}", e.0);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(900), "the wait ends, it does not wait for the thread");
+    }
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};

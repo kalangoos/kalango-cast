@@ -424,6 +424,11 @@ impl Writer {
             self.file.sync_data()?;
         }
         self.file.write_all_at(b"moof", moof_at + 4)?;
+        if self.sync {
+            // the index is on disk too before the fragment counts (a recording replacing another takes its place on the
+            // first one: a power cut right after must find it, not a tail to recover)
+            self.file.sync_data()?;
+        }
         self.end += (moof_len + 8 + data_len) as u64;
         if let Some(vi) = self.video_index() {
             let v = &self.tracks[vi];

@@ -155,6 +155,55 @@ impl RecordOptions {
     }
 }
 
+/// The recording's markers, and whether its file is at its name yet. A replacement is not until its first fragment is on
+/// disk: until then the markers stay in memory, so the old recording's chapters are never overwritten by a new one that
+/// may still fail; when it takes the old one's place, its markers (or none: the old file's go) are written for it.
+pub(crate) struct MarkerBook {
+    state: Mutex<(Vec<cast_core::markers::Marker>, bool)>,
+    path: PathBuf,
+    /// The recording file's inode (the markers carry it; None: unknown, markers cannot be saved).
+    ino: Option<u64>,
+}
+
+impl MarkerBook {
+    fn new(path: PathBuf, ino: Option<u64>, placed: bool) -> MarkerBook {
+        MarkerBook { state: Mutex::new((Vec::new(), placed)), path, ino }
+    }
+
+    fn list(&self) -> Vec<cast_core::markers::Marker> {
+        lock(&self.state).0.clone()
+    }
+
+    fn save(&self, all: &[cast_core::markers::Marker]) -> Result<(), String> {
+        let ino = self.ino.ok_or_else(|| tr("The markers could not be saved").to_string())?;
+        cast_core::markers::write(&self.path, ino, all).map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))
+    }
+
+    fn add(&self, m: cast_core::markers::Marker) -> Result<(), String> {
+        use cast_core::markers::MAX_MARKERS;
+        let mut st = lock(&self.state);
+        if st.0.len() >= MAX_MARKERS {
+            return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
+        }
+        st.0.push(m);
+        if st.1 {
+            self.save(&st.0)?;
+        }
+        Ok(())
+    }
+
+    /// The recording is now at its name: its markers are written for it, or the old file's go.
+    fn placed(&self) {
+        let mut st = lock(&self.state);
+        st.1 = true;
+        if st.0.is_empty() {
+            cast_core::markers::forget(&self.path);
+        } else {
+            let _ = self.save(&st.0);
+        }
+    }
+}
+
 /// Buffers cycle between the encode/audio threads and the mux thread instead of being allocated per packet.
 struct Pool {
     take: Receiver<Vec<u8>>,
@@ -247,7 +296,7 @@ pub struct Recorder {
     nvml: Option<Nvml>,
     error: Arc<Mutex<Option<String>>>,
     audio_error: Option<String>,
-    markers: Mutex<Vec<cast_core::markers::Marker>>,
+    markers: Arc<MarkerBook>,
     clock: MediaClock,
     pauses: Arc<Pauses>,
     /// The names of the sound tracks (for the ISO files' paths).
@@ -525,6 +574,10 @@ struct MuxExtras {
     replay: Option<crate::replay::Ring>,
     iso_paths: Vec<PathBuf>,
     swap: Option<(PathBuf, PathBuf)>,
+    markers: Option<Arc<MarkerBook>>,
+    /// Test seam: the writer fails after this many frames (a disk that fills up).
+    #[cfg(test)]
+    fail_after_frames: Option<u32>,
 }
 
 fn mux_thread(
@@ -538,7 +591,12 @@ fn mux_thread(
     notify: FailNotify,
     extras: MuxExtras,
 ) -> Result<Summary, String> {
-    let MuxExtras { mut replay, iso_paths, mut swap } = extras;
+    #[cfg(test)]
+    let (fail_after, mut frames_in) = (extras.fail_after_frames, 0u32);
+    let MuxExtras { mut replay, iso_paths, mut swap, markers, .. } = extras;
+    let markers = markers.as_deref();
+    // sound reached the file (a recording whose encoder lost every frame still has its sound)
+    let mut wrote_audio = false;
     // the ISO sound files: one audio-only writer per track; one that fails stops alone, the recording goes on
     let mut iso: Vec<Option<Writer>> = Vec::new();
     // ISO files this recording created (not replacements): removed if no frame ever came
@@ -582,9 +640,16 @@ fn mux_thread(
                     // replacing a recording (approved overwrite) replaces its ISO files the same way: written beside
                     // them, put in place with the main file at its first frame
                     let opened = if swap.is_some() && std::fs::symlink_metadata(p).is_ok() {
-                        cast_mux::open_replacement(p).and_then(|(f, tmp)| {
-                            iso_swaps.push((tmp, p.clone()));
-                            Writer::from_file(f, &c)
+                        // only a writer that opened replaces anything: a file whose header failed goes
+                        cast_mux::open_replacement(p).and_then(|(f, tmp)| match Writer::from_file(f, &c) {
+                            Ok(w) => {
+                                iso_swaps.push((tmp, p.clone()));
+                                Ok(w)
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&tmp);
+                                Err(e)
+                            }
                         })
                     } else {
                         Writer::create(p, &c, false).inspect(|_| iso_created.push(p.clone()))
@@ -604,6 +669,7 @@ fn mux_thread(
                         for (track, data, pts) in early.drain(..) {
                             if result.is_ok() {
                                 result = w.write_audio(track, &data, pts, FRAME_SAMPLES as u32);
+                                wrote_audio |= result.is_ok();
                             }
                             let _ = recycle_audio.send(data);
                         }
@@ -624,7 +690,7 @@ fn mux_thread(
                             // never before, so a start cancelled, a crash or a power cut in the first seconds loses
                             // nothing; the old recording stays until a playable new one exists
                             if w.fragments() > 0 {
-                                put_in_place(&mut swap, &mut iso_swaps, &error);
+                                put_in_place(&mut swap, &mut iso_swaps, &error, markers);
                             }
                             let d = monotonic_ns().saturating_sub(arrived_ns);
                             Counters::add_max(&counters.disk_ns_sum, &counters.disk_ns_max, d);
@@ -632,6 +698,13 @@ fn mux_thread(
                             if key {
                                 fragments_seen += 1;
                                 counters.fragments.store(fragments_seen, Ordering::Relaxed);
+                            }
+                            #[cfg(test)]
+                            {
+                                frames_in += 1;
+                                if fail_after == Some(frames_in) {
+                                    fail_mux("injected write failure".into(), &mut failure, &error, &counters, &mut writer, &*notify);
+                                }
                             }
                         }
                         Err(e) => fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify),
@@ -645,8 +718,9 @@ fn mux_thread(
             }
             MuxMsg::Audio { track, data, pts_ns } => match writer.as_mut() {
                 Some(w) => {
-                    if let Err(e) = w.write_audio(track, &data, pts_ns, FRAME_SAMPLES as u32) {
-                        fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
+                    match w.write_audio(track, &data, pts_ns, FRAME_SAMPLES as u32) {
+                        Ok(()) => wrote_audio = true,
+                        Err(e) => fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify),
                     }
                     if let Some(ring) = replay.as_mut() {
                         ring.push_audio(track, &data, pts_ns);
@@ -678,56 +752,78 @@ fn mux_thread(
             MuxMsg::Finish => break,
         }
     }
-    // no frame ever reached the file: the replacement does not take the old recording's place, and what this recording
-    // opened goes (the replacements beside the old files, the ISO files it created: ours, regular files)
-    if !wrote_frame {
+    // What the file holds decides. A new file with frames or sound is finished and kept (an encoder that lost every
+    // frame still leaves the person's sound, in the file and in its ISO files). A replacement takes the old recording's
+    // place only with frames: without them, or when the writer failed before it was in place, its hidden files go and
+    // the old recording stays. With nothing at all, the ISO files this recording created go too.
+    let replacing = swap.is_some();
+    let content = if replacing { wrote_frame } else { wrote_frame || wrote_audio };
+    if !content {
         drop(writer.take());
         iso.clear();
-        let mut ours: Vec<&PathBuf> = iso_swaps.iter().map(|(t, _)| t).chain(swap.as_ref().map(|(t, _)| t)).collect();
-        ours.extend(iso_created.iter());
-        for t in ours {
-            if std::fs::symlink_metadata(t).is_ok_and(|m| m.is_file()) {
-                let _ = std::fs::remove_file(t);
-            }
-        }
-        if swap.is_some() || failure.is_some() || writer.is_none() {
-            return Err(failure.unwrap_or_else(|| tr("No video frame arrived").to_string()));
-        }
+        let mut ours: Vec<PathBuf> = std::mem::take(&mut iso_swaps).into_iter().map(|(t, _)| t).chain(swap.take().map(|(t, _)| t)).collect();
+        ours.extend(iso_created);
+        remove_ours(&ours);
+        return Err(failure.unwrap_or_else(|| tr("No video frame arrived").to_string()));
     }
     for w in iso.into_iter().flatten() {
         if let Err(e) = w.finish() {
             note_iso_error(&error, &counters, e.to_string());
         }
     }
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    let finished = match writer {
-        Some(w) => w.finish().map_err(|e| {
+    let finished = match (failure, writer) {
+        (Some(e), _) => Err(e),
+        (None, Some(w)) => w.finish().map_err(|e| {
             let e = e.to_string();
             fail_mux(e.clone(), &mut None, &error, &counters, &mut None, &|_| {});
             e
         }),
-        None => Err(tr("No video frame arrived").into()),
+        (None, None) => Err(tr("No video frame arrived").into()),
     };
-    // a short recording that ended before its first fragment: finished (on disk) now, so it takes the old one's place now
     if finished.is_ok() {
-        put_in_place(&mut swap, &mut iso_swaps, &error);
+        // a short recording that ended before its first fragment: finished (on disk) now, so it takes the old one's place now
+        put_in_place(&mut swap, &mut iso_swaps, &error, markers);
+    } else if swap.is_some() {
+        // the replacement failed before it was in place: the old recording (and its ISO files) stay; nothing hidden is left
+        let ours: Vec<PathBuf> = iso_swaps.drain(..).map(|(t, _)| t).chain(swap.take().map(|(t, _)| t)).collect();
+        remove_ours(&ours);
     }
     finished
 }
 
-/// The new recording (and its ISO files) take the old ones' places: one rename each, only once (the swap is taken).
-fn put_in_place(swap: &mut Option<(PathBuf, PathBuf)>, iso_swaps: &mut Vec<(PathBuf, PathBuf)>, error: &Mutex<Option<String>>) {
-    let Some((tmp, final_path)) = swap.take() else { return };
-    for (t, f) in iso_swaps.drain(..).chain(std::iter::once((tmp, final_path))) {
-        if let Err(e) = cast_mux::commit_replacement(&t, &f) {
-            lock(error).get_or_insert(trf(
-                "The recording is in {path}: the old one could not be replaced ({why})",
-                &[("path", t.display().to_string()), ("why", e.to_string())],
-            ));
+/// Removes files this recording created (regular files only, never through a link).
+fn remove_ours(paths: &[PathBuf]) {
+    for t in paths {
+        if std::fs::symlink_metadata(t).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(t);
         }
     }
+}
+
+/// The new recording (and its ISO files) take the old ones' places: one rename each, only once (the swap is taken).
+fn put_in_place(swap: &mut Option<(PathBuf, PathBuf)>, iso_swaps: &mut Vec<(PathBuf, PathBuf)>, error: &Mutex<Option<String>>, markers: Option<&MarkerBook>) {
+    let Some((tmp, final_path)) = swap.take() else { return };
+    for (t, f) in iso_swaps.drain(..) {
+        if let Err(e) = cast_mux::commit_replacement(&t, &f) {
+            note_replace_error(error, &t, &e);
+        }
+    }
+    match cast_mux::commit_replacement(&tmp, &final_path) {
+        // the recording is at its name: its markers are written for it (an older file's, whose inode may be reused, go)
+        Ok(()) => {
+            if let Some(m) = markers {
+                m.placed();
+            }
+        }
+        Err(e) => note_replace_error(error, &tmp, &e),
+    }
+}
+
+fn note_replace_error(error: &Mutex<Option<String>>, at: &std::path::Path, e: &std::io::Error) {
+    lock(error).get_or_insert(trf(
+        "The recording is in {path}: the old one could not be replaced ({why})",
+        &[("path", at.display().to_string()), ("why", e.to_string())],
+    ));
 }
 
 /// An ISO sound file that could not be written: said in the status (the recording itself goes on).
@@ -849,6 +945,9 @@ impl Recorder {
         }
 
         let iso_paths = options.iso_paths(&audio_tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
+        let ino = ours.and_then(|f| f.metadata().ok()).map(|m| std::os::unix::fs::MetadataExt::ino(&m));
+        let markers = Arc::new(MarkerBook::new(options.path.clone(), ino, replacement.is_none()));
+        let mux_markers = markers.clone();
         // the replacement goes in place of the old recording once the file has its video track
         let swap = replacement.clone().map(|tmp| (tmp, options.path.clone()));
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(512);
@@ -869,7 +968,7 @@ impl Recorder {
             .spawn(move || {
                 let (c3, e3, n3) = (c2.clone(), e2.clone(), mux_notify);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mux_thread(open, audio_tracks, mux_rx, recycle_video, recycle_audio, c2, e2, n3.clone(), MuxExtras { replay: ring, iso_paths, swap })
+                    mux_thread(open, audio_tracks, mux_rx, recycle_video, recycle_audio, c2, e2, n3.clone(), MuxExtras { replay: ring, iso_paths, swap, markers: Some(mux_markers), #[cfg(test)] fail_after_frames: None })
                 }))
                 .unwrap_or_else(|p| {
                     let why = cast_capture::guard::panic_text(&*p);
@@ -969,7 +1068,7 @@ impl Recorder {
             nvml: Nvml::open(),
             error,
             audio_error,
-            markers: Mutex::new(Vec::new()),
+            markers,
             clock,
             pauses,
             iso_names: targets.iter().map(|(_, n)| tr(n).to_string()).collect(),
@@ -1029,18 +1128,11 @@ impl Recorder {
 
     /// Marks this moment (media time) with `label`; the markers file next to the recording is written again.
     pub fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
-        use cast_core::markers::{Marker, MAX_MARKERS};
-        let at_s = self.media_s();
-        let mut all = lock(&self.markers);
-        if all.len() >= MAX_MARKERS {
-            return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
-        }
-        let m = Marker { at_s, label: label.to_string() };
-        all.push(m.clone());
+        use cast_core::markers::Marker;
+        let m = Marker { at_s: self.media_s(), label: label.to_string() };
         // the markers carry the recording's identity (its inode): an old recording's markers, left at the same name,
-        // are not shown as this one's
-        let ino = self.output.as_ref().and_then(|f| f.metadata().ok()).map(|m| std::os::unix::fs::MetadataExt::ino(&m)).ok_or_else(|| tr("The markers could not be saved").to_string())?;
-        cast_core::markers::write(&self.options.path, ino, &all).map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))?;
+        // are not shown as this one's; a replacement's are written once it is in place
+        self.markers.add(m.clone())?;
         Ok(m)
     }
 
@@ -1084,7 +1176,7 @@ impl Recorder {
             error: lock(&self.error).clone(),
             audio_error: self.audio_error.clone(),
             origin_ns: started,
-            markers: lock(&self.markers).clone(),
+            markers: self.markers.list(),
             paused: self.pauses.is_paused(),
             replay_s: self.options.replay_s,
             iso_files: self.options.iso_paths(&self.iso_names).iter().map(|p| p.display().to_string()).collect(),
@@ -1518,6 +1610,101 @@ mod tests {
         assert!(std::fs::read(&path).unwrap().ends_with(b"old"));
         let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with('.')).collect();
         assert!(left.is_empty(), "no hidden replacement left: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An encoder that loses every frame still leaves the person's sound: a new file with sound and no frame is finished
+    /// and kept, and so is its ISO file.
+    #[test]
+    fn sound_without_frames_is_kept() {
+        let dir = scratch("sound-only");
+        let path = dir.join("s.mp4");
+        let iso = dir.join("s · ISO microphone.mp4");
+        let file = cast_mux::open_output(&path, false).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let extras = MuxExtras { iso_paths: vec![iso.clone()], ..MuxExtras::default() };
+        let mux = std::thread::spawn(move || mux_thread(open, audio, rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras));
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 0..100u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        let summary = mux.join().unwrap().expect("the sound is kept");
+        assert_eq!(summary.audio_packets, 100);
+        assert_eq!(cast_mux::inspect::inspect_file(&path).unwrap().audio().next().map(|a| a.samples), Some(100));
+        assert_eq!(cast_mux::inspect::inspect_file(&iso).unwrap().audio().next().map(|a| a.samples), Some(100), "the ISO file stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A replacement's markers wait until it is in place (the old recording keeps its chapters while the new one may
+    /// still fail); in place, they are written for it, and one without markers takes the old file's away (the deleted
+    /// file's inode can come back).
+    #[test]
+    fn markers_follow_the_replacement() {
+        use std::os::unix::fs::MetadataExt;
+        for with_marker in [true, false] {
+            let dir = scratch(&format!("replace-markers-{with_marker}"));
+            let path = dir.join("a.mp4");
+            std::fs::write(&path, [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old"].concat()).unwrap();
+            let old = vec![cast_core::markers::Marker { at_s: 1.0, label: "old chapter".into() }];
+            cast_core::markers::write(&path, std::fs::metadata(&path).unwrap().ino(), &old).unwrap();
+            let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
+            let book = Arc::new(MarkerBook::new(path.clone(), Some(file.metadata().unwrap().ino()), false));
+            let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
+            let (rv, _) = mpsc::channel();
+            let (ra, _) = mpsc::channel();
+            let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+            let extras = MuxExtras { swap: Some((tmp.clone(), path.clone())), markers: Some(book.clone()), ..MuxExtras::default() };
+            let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras));
+            tx.send(MuxMsg::Start(track())).unwrap();
+            if with_marker {
+                book.add(cast_core::markers::Marker { at_s: 0.5, label: "new chapter".into() }).unwrap();
+            }
+            assert_eq!(cast_core::markers::read(&path), old, "the old recording keeps its chapters while the new one is not in place");
+            for i in 0..30 {
+                tx.send(video(i * 100, i % 5 == 0)).unwrap();
+            }
+            tx.send(MuxMsg::Finish).unwrap();
+            assert!(mux.join().unwrap().is_ok());
+            assert!(!tmp.exists());
+            let now: Vec<String> = cast_core::markers::read(&path).into_iter().map(|m| m.label).collect();
+            if with_marker {
+                assert_eq!(now, ["new chapter"]);
+            } else {
+                assert!(now.is_empty());
+                assert!(!cast_core::markers::sidecar(&path).exists(), "the old file's markers went with it");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A replacement whose writer fails before its first fragment (a full disk): the old recording stays and nothing
+    /// hidden is left beside it.
+    #[test]
+    fn a_failed_replacement_leaves_nothing_hidden() {
+        let dir = scratch("replace-fails");
+        let path = dir.join("a.mp4");
+        let old = [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old"].concat();
+        std::fs::write(&path, &old).unwrap();
+        let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let extras = MuxExtras { swap: Some((tmp.clone(), path.clone())), fail_after_frames: Some(3), ..MuxExtras::default() };
+        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras));
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 0..10 {
+            tx.send(video(i * 100, i == 0)).unwrap();
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), old, "the old recording stays");
+        assert!(!tmp.exists(), "the hidden replacement does not stay behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
