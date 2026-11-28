@@ -523,11 +523,19 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     session.append(&session_center);
 
     // banner: errors and the result of the last action
-    let banner_label = label("", &[]);
+    // the warning card of the design's "Estados" (560 px, gold border = attention, coral = error)
+    let banner_label = label("", &["t12", "semibold"]);
     banner_label.set_hexpand(true);
-    let banner_dismiss = gtk::Button::builder().label(tr("Dismiss")).css_classes(["flat-icon"]).build();
-    let banner_box = hbox(8);
+    banner_label.set_wrap(true);
+    banner_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    banner_label.set_max_width_chars(1);
+    line_height(&banner_label, 15);
+    let banner_dismiss = gtk::Button::builder().label(tr("Got it")).css_classes(["banner-ok"]).valign(gtk::Align::Start).build();
+    let banner_box = hbox(10);
     banner_box.add_css_class("banner");
+    let banner_icon = icon("alert", 16, &["banner-icon"]);
+    banner_icon.set_valign(gtk::Align::Start);
+    banner_box.append(&banner_icon);
     banner_box.append(&banner_label);
     banner_box.append(&banner_dismiss);
     let banner =
@@ -678,7 +686,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // ---- second row: sources (360) + mixer (696) + output health (320)
     let (sources_panel, sources_head, sources_body) = panel(tr("Sources"), Some(tr("What the compositor offers")));
     sources_panel.set_size_request(360, 339);
-    let add = not_yet_button(tr("Add"), Some("plus"), tr("The sources come from the compositor: the list updates by itself."));
+    let add_inner = hbox(6);
+    add_inner.append(&icon("plus", 14, &["text2"]));
+    add_inner.append(&label(tr("Add"), &["t12", "medium"]));
+    let add = gtk::Button::builder().child(&add_inner).css_classes(["studio-btn"]).build();
     sources_head.append(&add);
     let sources_list =
         gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["sources"]).build();
@@ -695,6 +706,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let open_audio = not_yet_button(tr("Open Audio"), Some("sliders"), Section::Audio.missing());
     mixer_head.append(&open_audio);
     let desktop_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
+    let cursor_check = gtk::CheckButton::builder().label(tr("Capture the cursor")).active(true).build();
     let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
     for (name, ic, sw) in [(tr("Computer sound"), "volume", &desktop_switch), (tr("Microphone"), "mic", &mic_switch)] {
         let ch = hbox(10);
@@ -868,8 +880,28 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let root = hbox(0);
     root.append(&rail_handle);
     root.append(&content);
-    window.set_child(Some(&root));
+    // the scrim that dims the window while one of its dialogs is open (the design's "Escurecer")
+    let over = gtk::Overlay::new();
+    over.set_child(Some(&root));
+    let scrim = hbox(0);
+    scrim.add_css_class("scrim");
+    scrim.set_hexpand(true);
+    scrim.set_vexpand(true);
+    scrim.set_visible(false);
+    over.add_overlay(&scrim);
+    window.set_child(Some(&over));
     write_geometry_later(&window);
+    {
+        let targets = std::rc::Rc::new(crate::add_source::Targets {
+            window: window.clone(),
+            sources: sources_list.clone(),
+            mic: mic_switch.clone(),
+            desktop: desktop_switch.clone(),
+            cursor: cursor_check.clone(),
+            scrim: scrim.clone(),
+        });
+        add.connect_clicked(move |_| crate::add_source::open(&targets));
+    }
 
     Widgets {
         window,
@@ -899,6 +931,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         folder_btn,
         desktop_switch,
         mic_switch,
+        cursor_check,
+        scrim,
         file_label,
     }
 }
@@ -950,6 +984,29 @@ button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 
 .director-strip { padding: 12px 0; background: @k_base; border-left: 1px solid @k_border; }
 .vtext { margin-top: 8px; }
 .studio-empty-tile { min-width: 72px; min-height: 72px; border-radius: 8px; background: @k_control2; border: 1px solid @k_border; }
+window.approve-dialog { background: @k_sunken; border: 1px solid @k_border; border-radius: 8px; }
+.approve-head { min-height: 72px; padding: 0 16px 0 20px; background: @k_surface; border-radius: 8px 8px 0 0; }
+.approve-title { font-size: 15px; font-weight: 600; color: @k_text; }
+.approve-seal { border-radius: 6px; background: alpha(@k_gold, 0.14); }
+.gold-fg { color: @k_gold; }
+.coral-fg { color: @k_coral; }
+.approve-line { min-height: 1px; background: @k_border; }
+.approve-body { padding: 16px 20px 20px 20px; }
+.approve-what { border-radius: 6px; background: @k_surface2; border: 1px solid @k_accent; }
+.approve-what .what { padding: 10px 12px; color: @k_text; font-size: 11px; }
+.approve-seg { padding: 2px; border-radius: 6px; background: @k_control2; border: 1px solid @k_border; }
+button.approve-opt { min-height: 28px; padding: 0 10px; border-radius: 4px; background: transparent; border: none; box-shadow: none; color: @k_muted; font-size: 11px; font-weight: 500; }
+button.approve-opt.on { background: @k_raised; color: @k_text; }
+.approve-warn { padding: 12px; border-radius: 6px; background: @k_surface2; }
+.approve-dot { min-width: 8px; min-height: 8px; border-radius: 99px; background: @k_red; margin-top: 3px; }
+.approve-foot { padding: 14px 20px; }
+.scrim { background: alpha(@k_scrim, 0.62); }
+.banner { margin: 12px 16px 0 16px; padding: 12px 14px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_gold; }
+.banner.error { border-color: @k_coral; }
+.banner .banner-icon { color: @k_gold; }
+.banner.error .banner-icon { color: @k_coral; }
+button.banner-ok { min-height: 24px; padding: 0 12px; border-radius: 4px; background: transparent; border: none; box-shadow: none; color: @k_text2; font-size: 11px; font-weight: 500; }
+button.banner-ok:hover { background: @k_control; }
 list.sources { background: transparent; }
 list.sources row { min-height: 40px; border-radius: 6px; padding: 0 4px 0 10px; margin: 0 0 2px 0; }
 .source-tile { border-radius: 4px; background: @k_control; }

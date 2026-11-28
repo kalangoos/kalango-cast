@@ -157,9 +157,9 @@ impl Profile {
 
     pub fn preset(self) -> Preset {
         match self {
-            Profile::Gamer => Preset { fps: 60, bitrate_kbps: 15_000, desktop_audio: true, mic: true },
-            Profile::Work => Preset { fps: 30, bitrate_kbps: 6_000, desktop_audio: true, mic: true },
-            Profile::Podcast => Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true },
+            Profile::Gamer => Preset { fps: 60, bitrate_kbps: 15_000, desktop_audio: true, mic: true, cursor: true },
+            Profile::Work => Preset { fps: 30, bitrate_kbps: 6_000, desktop_audio: true, mic: true, cursor: true },
+            Profile::Podcast => Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true, cursor: true },
         }
     }
 }
@@ -171,6 +171,8 @@ pub struct Preset {
     pub bitrate_kbps: u32,
     pub desktop_audio: bool,
     pub mic: bool,
+    /// Whether the pointer is drawn into the picture (the Add source dialog's "Capture the cursor").
+    pub cursor: bool,
 }
 
 /// What the person chose to record: becomes `record.start`'s parameters.
@@ -191,6 +193,7 @@ impl StartConfig {
             "bitrate_kbps": self.preset.bitrate_kbps,
             "desktop_audio": self.preset.desktop_audio,
             "mic": self.preset.mic,
+            "cursor": self.preset.cursor,
         })
     }
 }
@@ -963,7 +966,12 @@ mod tests {
             assert_eq!(o.bitrate_kbps, p.preset().bitrate_kbps);
             assert_eq!(o.desktop_audio == Some(cast_engine::AudioChoice::Default), p.preset().desktop_audio);
             assert_eq!(o.mic == Some(cast_engine::AudioChoice::Default), p.preset().mic);
+            assert_eq!(o.cursor, p.preset().cursor);
         }
+        // the pointer can be left out of the picture
+        let mut hidden = cfg(Profile::Work);
+        hidden.preset.cursor = false;
+        assert!(!cast_engine::rpc::parse_start(&hidden.to_params()).unwrap().cursor);
         let w = StartConfig { source: Source::Window { id: 7 }, ..cfg(Profile::Work) };
         assert!(cast_engine::rpc::parse_start(&w.to_params()).is_ok());
     }

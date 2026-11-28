@@ -80,6 +80,10 @@ pub(crate) struct Widgets {
     pub(crate) folder_btn: gtk::Button,
     pub(crate) desktop_switch: gtk::Switch,
     pub(crate) mic_switch: gtk::Switch,
+    /// "Capture the cursor" (the Add source dialog): sent as `record.start`'s `cursor`.
+    pub(crate) cursor_check: gtk::CheckButton,
+    /// Dims the window while a dialog is open.
+    pub(crate) scrim: gtk::Box,
     pub(crate) file_label: gtk::Label,
 }
 
@@ -176,10 +180,11 @@ fn build(application: &gtk::Application) {
     // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     provider.load_from_string(&format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(crate::ui::style::wants_light()),
         crate::studio::CSS,
         crate::first_use::CSS,
+        crate::add_source::CSS,
         dialog_rules
     ));
     if let Some(display) = gdk::Display::default() {
@@ -545,6 +550,7 @@ impl App {
         let mut preset = self.model.borrow().profile.preset();
         preset.desktop_audio = self.w.desktop_switch.is_active();
         preset.mic = self.w.mic_switch.is_active();
+        preset.cursor = self.w.cursor_check.is_active();
         Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset })
     }
 
@@ -806,30 +812,64 @@ impl App {
     }
 
     fn open_dialog(self: &Rc<Self>, what: &str, own: bool) {
+        use crate::ui::widgets::{icon, line_height, spacer};
+        // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
         let dialog = gtk::Window::builder()
             .transient_for(&self.w.window)
             .modal(true)
             .resizable(false)
             .title(tr("Allow recording?"))
-            .default_width(520)
-            .css_classes(["cast-dialog"])
+            .default_width(560)
+            .css_classes(["cast-dialog", "approve-dialog"])
             .build();
+        let no_titlebar = hbox(0);
+        no_titlebar.set_visible(false);
+        dialog.set_titlebar(Some(&no_titlebar));
+        let root = vbox(0);
+        // header: who asks, when, and the system's seal
+        let head = hbox(12);
+        head.add_css_class("approve-head");
+        let logo = match gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
+            Ok(t) => gtk::Image::from_paintable(Some(&t)),
+            Err(_) => gtk::Image::new(),
+        };
+        logo.set_pixel_size(36);
+        head.append(&logo);
+        let who = vbox(4);
+        who.set_valign(gtk::Align::Center);
+        let t = label(if own { tr("Kalango Cast wants to capture") } else { tr("Another program wants to capture") }, &["approve-title"]);
+        line_height(&t, 18);
+        who.append(&t);
+        who.append(&crate::ui::widgets::label(tr("Asked now · approval of the system"), &["t11", "muted"]));
+        head.append(&who);
+        head.append(&spacer());
+        let seal = hbox(0);
+        seal.add_css_class("approve-seal");
+        seal.set_size_request(28, 28);
+        seal.set_valign(gtk::Align::Center);
+        seal.append(&icon("shield", 28, &["gold-fg"]));
+        head.append(&seal);
+        root.append(&head);
+        let line = hbox(0);
+        line.add_css_class("approve-line");
+        root.append(&line);
         let body = vbox(12);
-        body.set_margin_top(18);
-        body.set_margin_bottom(18);
-        body.set_margin_start(20);
-        body.set_margin_end(20);
-        body.append(&label(tr("Allow recording the screen/microphone?"), &["card-title"]));
+        body.add_css_class("approve-body");
         if !own {
             // not ours: the person must not approve it believing this app asked
-            body.append(&label(tr("Request from another program"), &["card-title"]));
+            body.append(&label(tr("Request from another program"), &["t12", "semibold", "coral-fg"]));
         }
+        body.append(&label(tr("What may be captured"), &["t12", "semibold"]));
         let intro = if own {
             tr("Kalango Cast asks the recording service to do this. It describes it exactly like this:")
         } else {
             tr("Another program asked the recording service to do this. It describes it exactly like this:")
         };
-        body.append(&label(intro, &["dim"]));
+        let intro_l = label(intro, &["t11", "muted"]);
+        intro_l.set_wrap(true);
+        intro_l.set_max_width_chars(1);
+        intro_l.set_hexpand(true);
+        body.append(&intro_l);
         // the service's own words, escaped by the service; shown as plain text (no markup), never edited here
         let what_label = gtk::Label::builder()
             .label(crate::model::clip_what(what))
@@ -846,21 +886,61 @@ impl App {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vscrollbar_policy(gtk::PolicyType::Automatic)
             .propagate_natural_height(true)
-            .max_content_height(280)
+            .max_content_height(220)
             .child(&what_label)
+            .css_classes(["approve-what"])
             .build();
         body.append(&what_scroll);
-        let countdown = label("", &["dim"]);
+        let countdown = label("", &["t11", "muted"]);
         body.append(&countdown);
-        body.append(&label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["warn"]));
+        // how long: the engine's approval is for this one request
+        body.append(&label(tr("For how long"), &["t12", "semibold"]));
+        let seg = hbox(2);
+        seg.add_css_class("approve-seg");
+        seg.set_halign(gtk::Align::Start);
+        for (i, name) in [tr("Only now"), tr("This session"), tr("Always for this app")].into_iter().enumerate() {
+            let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
+            if i == 0 {
+                b.add_css_class("on");
+            } else {
+                b.set_sensitive(false);
+                b.set_tooltip_text(Some(tr("The recording service approves one request at a time.")));
+            }
+            seg.append(&b);
+        }
+        body.append(&seg);
+        let warn = hbox(10);
+        warn.add_css_class("approve-warn");
+        let dot = hbox(0);
+        dot.add_css_class("approve-dot");
+        dot.set_size_request(8, 8);
+        dot.set_valign(gtk::Align::Start);
+        warn.append(&dot);
+        let wl = label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
+        wl.set_wrap(true);
+        wl.set_max_width_chars(1);
+        wl.set_hexpand(true);
+        warn.append(&wl);
+        body.append(&warn);
+        root.append(&body);
+        let line2 = hbox(0);
+        line2.add_css_class("approve-line");
+        root.append(&line2);
         let buttons = hbox(8);
-        buttons.set_halign(gtk::Align::End);
-        let deny = gtk::Button::with_label(tr("Deny"));
-        let allow = gtk::Button::builder().label(tr("Allow")).css_classes(["record"]).build();
+        buttons.add_css_class("approve-foot");
+        let keys = crate::ui::widgets::label(tr("Tab moves · Enter allows · Esc denies"), &["t11", "dim"]);
+        keys.set_valign(gtk::Align::Center);
+        buttons.append(&keys);
+        buttons.append(&spacer());
+        let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
+        let allow_inner = hbox(6);
+        allow_inner.append(&icon("check", 14, &["accent-on"]));
+        allow_inner.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
+        let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).build();
         buttons.append(&deny);
         buttons.append(&allow);
-        body.append(&buttons);
-        dialog.set_child(Some(&body));
+        root.append(&buttons);
+        dialog.set_child(Some(&root));
         dialog.set_default_widget(Some(&allow));
         let app = self.clone();
         deny.connect_clicked(move |_| app.dispatch(Msg::Deny));
@@ -889,6 +969,11 @@ impl App {
             app.dispatch(Msg::Deny);
             glib::Propagation::Stop
         });
+        self.w.scrim.set_visible(true);
+        {
+            let scrim = self.w.scrim.clone();
+            dialog.connect_destroy(move |_| scrim.set_visible(false));
+        }
         dialog.set_opacity(0.0);
         dialog.present();
         {
