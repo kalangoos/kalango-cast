@@ -311,6 +311,28 @@ impl App {
             let rx = self.w.obs_ask.clone();
             glib::spawn_future_local(async move {
                 while let Ok(ask) = rx.recv().await {
+                    use crate::obsws::{code, Action};
+                    let (recording, paused) = {
+                        let m = app.model.borrow();
+                        (m.is_recording(), m.stats.paused)
+                    };
+                    // resuming captures again: a program on obs-websocket never decides it alone, the person does
+                    if matches!(ask.action, Action::ResumeRecord | Action::TogglePause) && recording && paused {
+                        let d = gtk::AlertDialog::builder()
+                            .message(tr("Resume the recording?"))
+                            .detail(tr("A program connected by obs-websocket (a Stream Deck, a macro) asked to capture the screen again."))
+                            .buttons([tr("Keep paused"), tr("Resume")])
+                            .cancel_button(0)
+                            .default_button(0)
+                            .modal(true)
+                            .build();
+                        let answer = match d.choose_future(Some(&app.w.window)).await {
+                            Ok(1) => app.link.resume().map(|_| serde_json::Value::Null).map_err(|e| (code::REQUEST_FAILED, e)),
+                            _ => Err((code::REQUEST_FAILED, tr("The person kept it paused.").to_string())),
+                        };
+                        let _ = ask.reply.send(answer);
+                        continue;
+                    }
                     let _ = ask.reply.send(app.obs_answer(ask.action));
                 }
             });
@@ -546,10 +568,7 @@ impl App {
     /// An obs-websocket request the studio answers.
     fn obs_answer(self: &Rc<Self>, action: crate::obsws::Action) -> crate::obsws::Answer {
         use crate::obsws::{code, Action};
-        let (recording, paused) = {
-            let m = self.model.borrow();
-            (m.is_recording(), m.stats.paused)
-        };
+        let recording = self.model.borrow().is_recording();
         match action {
             Action::StartRecord | Action::ToggleRecord if !recording => {
                 if !self.model.borrow().can_start() {
@@ -565,9 +584,6 @@ impl App {
                 Ok(serde_json::Value::Null)
             }
             Action::StopRecord => Err((code::OUTPUT_NOT_RUNNING, tr("Not recording.").into())),
-            Action::ResumeRecord | Action::TogglePause if recording && paused => {
-                self.link.resume().map(|_| serde_json::Value::Null).map_err(|e| (code::REQUEST_FAILED, e))
-            }
             Action::ResumeRecord => Err((code::OUTPUT_NOT_PAUSED, tr("Not paused.").into())),
             Action::Scenes => {
                 let current = self.model.borrow().profile;

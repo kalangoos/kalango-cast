@@ -545,7 +545,7 @@ fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
     {
         let (settings, apply, pass) = (settings.clone(), apply.clone(), pass.clone());
         renew.connect_clicked(move |_| {
-            let p = obsws::new_password();
+            let Some(p) = obsws::new_password() else { return };
             pass.set_text(&p);
             settings.borrow_mut().password = p;
             apply();

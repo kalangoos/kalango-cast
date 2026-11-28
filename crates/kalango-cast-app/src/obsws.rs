@@ -5,7 +5,7 @@
 //! approval is asked as always. Status, chapters (markers), pause and replay go to the engine; resuming goes on the
 //! app's registered connection (the engine takes it from there only).
 
-use std::io::{Read, Write as _};
+use std::io::Write as _;
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -38,17 +38,34 @@ fn settings_path() -> PathBuf {
     gtk::glib::user_config_dir().join("kalango").join("cast").join("obs-websocket.json")
 }
 
-/// 24 random characters from the kernel's generator.
-pub fn new_password() -> String {
-    let mut bytes = [0u8; 18];
-    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+/// `N` bytes from the kernel's generator (getrandom); None if it cannot give them: never a predictable fallback.
+fn random_bytes<const N: usize>() -> Option<[u8; N]> {
+    let mut b = [0u8; N];
+    let mut got = 0;
+    while got < N {
+        // SAFETY: writes at most N - got bytes into b[got..], which is that long.
+        let n = unsafe { libc::getrandom(b[got..].as_mut_ptr().cast(), N - got, 0) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        got += n as usize;
+    }
+    Some(b)
+}
+
+/// 24 random characters from the kernel's generator; None without randomness (the server does not start then).
+pub fn new_password() -> Option<String> {
+    random_bytes::<18>().map(|b| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
 }
 
 impl Settings {
     pub fn load() -> Settings {
         let v: Value = std::fs::read_to_string(settings_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-        let password = v["password"].as_str().filter(|p| p.len() >= 12).map(str::to_string).unwrap_or_else(new_password);
+        // a kept password, or a new one; without randomness, none (and the server refuses to start)
+        let password = v["password"].as_str().filter(|p| p.len() >= 12).map(str::to_string).or_else(new_password).unwrap_or_default();
         Settings {
             enabled: v["enabled"].as_bool().unwrap_or(false),
             port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024).unwrap_or(DEFAULT_PORT),
@@ -225,7 +242,8 @@ fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
     let via_studio = |action: Action| -> Answer {
         let (tx, rx) = std::sync::mpsc::channel();
         ask.send_blocking(Ask { action, reply: tx }).map_err(|_| (code::REQUEST_FAILED, "the studio is closed".to_string()))?;
-        rx.recv_timeout(Duration::from_secs(10)).map_err(|_| (code::REQUEST_FAILED, "the studio did not answer".to_string()))?
+        // resuming waits for the person's answer in the app
+        rx.recv_timeout(Duration::from_secs(60)).map_err(|_| (code::REQUEST_FAILED, "the studio did not answer".to_string()))?
     };
     match action {
         Action::Version => Ok(json!({
@@ -280,6 +298,9 @@ impl Drop for Server {
 
 /// Starts listening (this machine, or the local network when allowed).
 pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<Server> {
+    if s.password.len() < 12 {
+        return Err(std::io::Error::other("no password (the system gave no randomness)"));
+    }
     let bind = if s.lan { "0.0.0.0" } else { "127.0.0.1" };
     let listener = TcpListener::bind((bind, s.port))?;
     listener.set_nonblocking(true)?;
@@ -304,10 +325,8 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
     Ok(Server { stop })
 }
 
-fn random_text() -> String {
-    let mut b = [0u8; 24];
-    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
-    base64::engine::general_purpose::STANDARD.encode(b)
+fn random_text() -> Option<String> {
+    random_bytes::<24>().map(|b| base64::engine::general_purpose::STANDARD.encode(b))
 }
 
 /// One client: Hello, Identify (authenticated), then requests until it leaves or the server stops.
@@ -316,7 +335,8 @@ fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop
     let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
     let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let Ok(mut ws) = tungstenite::accept_with_config(conn, Some(config)) else { return };
-    let (salt, challenge) = (random_text(), random_text());
+    // no randomness, no challenge: the client is turned away rather than given a predictable one
+    let (Some(salt), Some(challenge)) = (random_text(), random_text()) else { return };
     let hello = json!({"op": 0, "d": {"obsWebSocketVersion": WS_VERSION, "rpcVersion": 1, "authentication": {"challenge": challenge, "salt": salt}}});
     if ws.send(tungstenite::Message::text(hello.to_string())).is_err() {
         return;
@@ -377,6 +397,17 @@ mod tests {
         let a = auth_string("supersecretpassword", "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=", "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=");
         assert_eq!(a, "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4=");
         assert!(same(&a, &a.clone()) && !same(&a, "x"));
+    }
+
+    #[test]
+    fn passwords_and_challenges_are_random_and_never_empty() {
+        let (a, b) = (new_password().unwrap(), new_password().unwrap());
+        assert_eq!(a.len(), 24);
+        assert_ne!(a, b);
+        assert_ne!(random_text().unwrap(), random_text().unwrap());
+        let (tx, _rx) = async_channel::unbounded();
+        let none = Settings { enabled: true, port: 0, password: String::new(), lan: false };
+        assert!(start(&none, tx).is_err(), "no password, no server");
     }
 
     #[test]
