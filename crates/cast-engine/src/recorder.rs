@@ -201,6 +201,17 @@ impl MarkerBook {
         }
     }
 
+    /// Takes back the marker at `at_s` with `label` (the Director's undo); false when there is none.
+    fn remove(&self, at_s: f64, label: &str) -> Result<bool, String> {
+        let mut st = lock(&self.state);
+        let Some(i) = st.0.iter().position(|m| (m.at_s - at_s).abs() < 0.001 && m.label == label) else { return Ok(false) };
+        st.0.remove(i);
+        if st.1 {
+            self.save(&st.0)?;
+        }
+        Ok(true)
+    }
+
     /// The recording is now at its name: its markers are written for it, or the old file's go.
     fn placed(&self) {
         let mut st = lock(&self.state);
@@ -1460,14 +1471,26 @@ impl Recorder {
         self.pauses.media_now(&self.clock) as f64 / 1e9
     }
 
-    /// Marks this moment (media time) with `label`; the markers file next to the recording is written again.
-    pub fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
+    /// Marks this moment (media time), or an earlier one (`at_s`: where the Director heard a new subject start), with
+    /// `label`; the markers file next to the recording is written again.
+    pub fn mark(&self, label: &str, at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
         use cast_core::markers::Marker;
-        let m = Marker { at_s: self.media_s(), label: label.to_string() };
+        let now = self.media_s();
+        let at_s = match at_s {
+            None => now,
+            Some(t) if t.is_finite() && (0.0..=now).contains(&t) => t,
+            Some(_) => return Err(tr("A marker can only be at a moment already recorded").into()),
+        };
+        let m = Marker { at_s, label: label.to_string() };
         // the markers carry the recording's identity (its inode): an old recording's markers, left at the same name,
         // are not shown as this one's; a replacement's are written once it is in place
         self.markers.add(m.clone())?;
         Ok(m)
+    }
+
+    /// Takes back a marker (the Director's undo).
+    pub fn unmark(&self, at_s: f64, label: &str) -> Result<bool, String> {
+        self.markers.remove(at_s, label)
     }
 
     pub fn status(&self) -> Status {
@@ -2030,6 +2053,26 @@ mod tests {
         assert_eq!(summary.audio_packets, 100);
         assert_eq!(cast_mux::inspect::inspect_file(&path).unwrap().audio().next().map(|a| a.samples), Some(100));
         assert_eq!(cast_mux::inspect::inspect_file(&iso).unwrap().audio().next().map(|a| a.samples), Some(100), "the ISO file stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Director's undo takes back the one marker it names (time and label), and the file follows.
+    #[test]
+    fn a_marker_can_be_taken_back() {
+        use cast_core::markers::Marker;
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("unmark");
+        let path = dir.join("u.mp4");
+        std::fs::write(&path, b"x").unwrap();
+        let book = MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), true);
+        book.add(Marker { at_s: 10.0, label: "Abertura".into() }).unwrap();
+        book.add(Marker { at_s: 90.0, label: "Pão".into() }).unwrap();
+        assert!(!book.remove(90.0, "Outro").unwrap(), "the label must match");
+        assert!(!book.remove(91.0, "Pão").unwrap(), "and the time");
+        assert!(book.remove(90.0, "Pão").unwrap());
+        assert!(!book.remove(90.0, "Pão").unwrap(), "only once");
+        let left: Vec<String> = cast_core::markers::read(&path).into_iter().map(|m| m.label).collect();
+        assert_eq!(left, ["Abertura"], "the file follows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

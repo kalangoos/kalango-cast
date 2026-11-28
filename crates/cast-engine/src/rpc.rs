@@ -315,7 +315,11 @@ pub trait Running: Send {
     /// The start is published (running): a replacement may now take the old recording's place.
     fn published(&self) {}
     /// Marks this moment of the recording.
-    fn mark(&self, _label: &str) -> Result<cast_core::markers::Marker, String> {
+    fn mark(&self, _label: &str, _at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
+        Err(tr("This recording does not take markers").into())
+    }
+    /// Takes back a marker; false when there was none.
+    fn unmark(&self, _at_s: f64, _label: &str) -> Result<bool, String> {
         Err(tr("This recording does not take markers").into())
     }
     /// Pauses (`true`) or resumes (`false`) the recording.
@@ -355,8 +359,11 @@ impl Running for Recorder {
     fn published(&self) {
         Recorder::publish(self)
     }
-    fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
-        Recorder::mark(self, label)
+    fn mark(&self, label: &str, at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
+        Recorder::mark(self, label, at_s)
+    }
+    fn unmark(&self, at_s: f64, label: &str) -> Result<bool, String> {
+        Recorder::unmark(self, at_s, label)
     }
     fn set_paused(&self, paused: bool) -> Result<(), String> {
         if paused {
@@ -1273,12 +1280,31 @@ impl Daemon {
                     }
                     Some(_) => return Err((-32602, format!("label: {}", tr("expected text")))),
                 };
+                let at_s = match params.get("at_s") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        Some(v.as_f64().filter(|t| t.is_finite() && *t >= 0.0).ok_or_else(|| (-32602, format!("at_s: {}", tr("expected seconds"))))?)
+                    }
+                };
                 let slot = lock(&self.core.slot);
                 match &*slot {
                     Slot::Running { rec, .. } => {
-                        let m = rec.mark(&label).map_err(app)?;
+                        let m = rec.mark(&label, at_s).map_err(app)?;
                         Ok(json!({"at_s": m.at_s, "label": m.label}))
                     }
+                    _ => Err(app(tr("No recording is running").into())),
+                }
+            }
+            "record.unmark" => {
+                let at_s = params
+                    .get("at_s")
+                    .and_then(Value::as_f64)
+                    .filter(|t| t.is_finite())
+                    .ok_or_else(|| (-32602, format!("at_s: {}", tr("expected seconds"))))?;
+                let label = params.get("label").and_then(Value::as_str).ok_or_else(|| (-32602, format!("label: {}", tr("expected text"))))?;
+                let slot = lock(&self.core.slot);
+                match &*slot {
+                    Slot::Running { rec, .. } => Ok(json!({"removed": rec.unmark(at_s, label).map_err(app)?})),
                     _ => Err(app(tr("No recording is running").into())),
                 }
             }
@@ -1647,7 +1673,11 @@ mod tests {
             self.lives.lock().unwrap().extend(dests.into_iter().map(|d| (d.name, d.url, d.key)));
             Ok(())
         }
-        fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
+        fn mark(&self, label: &str, at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
+            if let Some(t) = at_s {
+                self.marks.lock().unwrap().push(format!("{label}@{t}"));
+                return Ok(cast_core::markers::Marker { at_s: t, label: label.to_string() });
+            }
             let mut m = self.marks.lock().unwrap();
             m.push(label.to_string());
             Ok(cast_core::markers::Marker { at_s: m.len() as f64, label: label.to_string() })
@@ -1750,6 +1780,11 @@ mod tests {
         assert!(call(&d, "record.mark", json!({"label": "a\u{202e}b"}))["error"].is_object(), "invisible characters");
         assert!(call(&d, "record.mark", json!({"label": 3}))["error"].is_object());
         assert_eq!(*marks.lock().unwrap(), vec!["Abertura".to_string(), tr("Marker").to_string()]);
+        // an earlier moment (the Director's chapter); never a negative or broken one
+        assert_eq!(call(&d, "record.mark", json!({"label": "Pão", "at_s": 12.5}))["result"]["at_s"], 12.5);
+        assert!(call(&d, "record.mark", json!({"label": "x", "at_s": -1.0}))["error"].is_object());
+        assert!(call(&d, "record.mark", json!({"label": "x", "at_s": "agora"}))["error"].is_object());
+        assert_eq!(marks.lock().unwrap().last().unwrap(), "Pão@12.5");
     }
 
     fn call(d: &Daemon, method: &str, params: Value) -> Value {
