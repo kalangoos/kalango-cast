@@ -29,14 +29,49 @@ pub fn is_unsafe_char(c: char) -> bool {
             | '\u{110BD}'
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}')
+            | '\u{E0000}'..='\u{E0FFF}'
+            // format characters drawn over or inside other text
+            | '\u{0890}'..='\u{0891}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            // what passes for a plain space or for nothing: a path or a name that looks like another
+            | '\u{00A0}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{2800}'
+            | '\u{FFFC}')
+}
+
+/// A combining mark (drawn on the character before it).
+pub fn is_combining(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
+}
+
+/// Combining marks one character may carry; more are stacked over the lines around it ("zalgo") and count as unsafe.
+pub const MAX_STACKED: usize = 3;
+
+/// Each character of `s` with whether it must be shown escaped: an unsafe character, or a combining mark past
+/// [`MAX_STACKED`] in a row.
+pub fn marked(s: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let mut run = 0usize;
+    s.chars().map(move |c| {
+        run = if is_combining(c) { run + 1 } else { 0 };
+        (c, is_unsafe_char(c) || run > MAX_STACKED)
+    })
+}
+
+/// Whether `s` has anything that could fake or hide text.
+pub fn has_unsafe(s: &str) -> bool {
+    marked(s).any(|(_, bad)| bad)
 }
 
 /// `s` with every unsafe character shown as `\u{..}`.
 pub fn escape_unsafe(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if is_unsafe_char(c) {
+    for (c, bad) in marked(s) {
+        if bad {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);
@@ -76,9 +111,31 @@ mod tests {
         ] {
             assert!(is_unsafe_char(c), "U+{:04X}", c as u32);
         }
+        // the ranges the 4th critic named: format characters, lookalike spaces, the object replacement character
+        for c in ['\u{0890}', '\u{0891}', '\u{110CD}', '\u{13430}', '\u{13438}', '\u{1343F}', '\u{00A0}', '\u{2000}', '\u{2005}', '\u{200A}', '\u{202F}', '\u{205F}', '\u{3000}', '\u{2800}', '\u{FFFC}'] {
+            assert!(is_unsafe_char(c), "U+{:04X}", c as u32);
+        }
+        // every character of the Cf ranges listed is unsafe, walked one by one
+        for (a, b) in [(0x0600, 0x0605), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0x13430, 0x1343F), (0xE0001, 0xE007F)] {
+            for u in a..=b {
+                let c = char::from_u32(u).unwrap();
+                assert!(is_unsafe_char(c), "U+{u:04X}");
+            }
+        }
         for c in ['a', 'ç', ' ', '日', '-', '"', '🙂'] {
             assert!(!is_unsafe_char(c), "{c}");
         }
         assert_eq!(escape_unsafe("a\u{E0041}b\u{061C}\u{e7}"), "a\\u{e0041}b\\u{61c}ç");
+    }
+
+    #[test]
+    fn stacked_combining_marks_are_unsafe_past_three() {
+        assert!(!has_unsafe("cafe\u{301}"), "one mark is writing");
+        assert!(!has_unsafe("a\u{301}\u{302}\u{303}"), "three still fit");
+        let zalgo = "a\u{301}\u{302}\u{303}\u{304}\u{305}b";
+        assert!(has_unsafe(zalgo));
+        let shown = escape_unsafe(zalgo);
+        assert_eq!(shown, "a\u{301}\u{302}\u{303}\\u{304}\\u{305}b", "the marks past three are shown escaped");
+        assert!(!has_unsafe(&shown));
     }
 }

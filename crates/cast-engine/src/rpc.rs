@@ -610,6 +610,7 @@ fn audio_choice(v: Option<&Value>) -> Option<AudioChoice> {
     }
 }
 
+#[cfg(test)]
 use cast_core::text::is_unsafe_char;
 
 /// Rejects a client-supplied string that holds such characters.
@@ -628,7 +629,7 @@ fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
     if s.chars().nth(max).is_some() {
         return Err((-32602, format!("{what}: {}", trf("longer than {n} characters", &[("n", max.to_string())]))));
     }
-    if s.chars().any(is_unsafe_char) {
+    if cast_core::text::has_unsafe(s) {
         return Err((-32602, format!("{what}: {}", tr("control or invisible characters are not allowed"))));
     }
     Ok(())
@@ -724,11 +725,11 @@ fn redact_titles(s: &mut cast_capture::Sources) {
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
+    for (c, bad) in cast_core::text::marked(s) {
         match c {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            c if is_unsafe_char(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if bad => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
             c => out.push(c),
         }
     }
