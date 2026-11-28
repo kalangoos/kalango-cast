@@ -68,6 +68,27 @@ pub fn is_quiet(pcm: &[f32]) -> bool {
     (sum / pcm.len() as f64).sqrt() < 0.005
 }
 
+/// Whether a piece sounds like speech: loud enough and with the ups and downs of syllables (the loudness of its 20 ms
+/// frames varies: a steady tone, a hum or a fan barely do). The model would otherwise write words out of them (a pure
+/// tone became "Obrigado.").
+pub fn is_speech_like(pcm: &[f32]) -> bool {
+    if is_quiet(pcm) {
+        return false;
+    }
+    let frame = RATE / 50 * CHANNELS;
+    let rms: Vec<f64> = pcm
+        .chunks(frame)
+        .filter(|c| c.len() == frame)
+        .map(|c| (c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / c.len() as f64).sqrt())
+        .collect();
+    if rms.len() < 10 {
+        return false;
+    }
+    let mean = rms.iter().sum::<f64>() / rms.len() as f64;
+    let var = rms.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / rms.len() as f64;
+    mean > 0.0 && var.sqrt() / mean >= 0.25
+}
+
 /// The text of the transcriber's `--json` answer, cleaned for showing (None when there is no speech).
 pub fn text_of(answer: &str) -> Option<String> {
     let v: Value = serde_json::from_str(answer.lines().last()?).ok()?;
@@ -131,7 +152,13 @@ pub fn locale_for(language: &str) -> &'static str {
 /// deleted right after. Returns the text (None: no speech) and how long it took.
 pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).ok_or("XDG_RUNTIME_DIR")?.join("kalango-cast");
-    std::fs::DirBuilder::new().recursive(true).create(&dir).map_err(|e| e.to_string())?;
+    transcribe_in(&dir, bin, pcm, language)
+}
+
+/// [`transcribe`] with the piece's private file in `dir`.
+fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("legenda-{}.wav", std::process::id()));
     let _ = std::fs::remove_file(&file);
     {
@@ -180,10 +207,17 @@ impl cast_capture::audio::AudioSink for PieceSink {
 }
 
 /// The engine's recording now: (its file, its media seconds), or None.
+/// The engine's recording now, when it is capturing: (its file, its media seconds). None with no recording, or a paused
+/// one: what is said in a pause is not the recording's and is never kept.
 pub fn recording_now() -> Option<(PathBuf, f64)> {
     let socket = crate::client::default_socket()?;
-    let v = crate::client::call(&socket, "record.status", json!({}), Duration::from_secs(2)).ok()?;
-    (v["recording"] == json!(true)).then(|| (PathBuf::from(v["path"].as_str().unwrap_or_default()), v["duration_s"].as_f64().unwrap_or(0.0)))
+    recording_of(&crate::client::call(&socket, "record.status", json!({}), Duration::from_secs(2)).ok()?)
+}
+
+/// [`recording_now`] from a `record.status` answer.
+pub fn recording_of(v: &Value) -> Option<(PathBuf, f64)> {
+    (v["recording"] == json!(true) && v["paused"] != json!(true))
+        .then(|| (PathBuf::from(v["path"].as_str().unwrap_or_default()), v["duration_s"].as_f64().unwrap_or(0.0)))
 }
 
 /// "Atraso da legenda": how far behind the speech the text comes.
@@ -222,6 +256,49 @@ pub(crate) fn tell(at_s: f64, text: &str) {
 /// Whether the captions are on.
 pub fn listening() -> bool {
     ON.with(|o| o.get())
+}
+
+/// The cues written so far, per recording (its path and its inode): turning the captions off and on again (a new
+/// language) goes on with the same file, and a new recording at the same name (a new file) starts a new one.
+static CUES: std::sync::Mutex<Option<(PathBuf, u64, Vec<Cue>)>> = std::sync::Mutex::new(None);
+
+/// Adds `cue` to the recording's captions and writes its `.vtt` again.
+fn add_cue(recording: &Path, cue: Cue) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let ino = std::fs::metadata(recording).map(|m| m.ino()).unwrap_or(0);
+    let mut slot = CUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !slot.as_ref().is_some_and(|(p, i, _)| p == recording && *i == ino) {
+        *slot = Some((recording.to_path_buf(), ino, Vec::new()));
+    }
+    let Some((_, _, cues)) = slot.as_mut() else { return Ok(()) };
+    cues.push(cue);
+    write_vtt(recording, cues)
+}
+
+/// One piece of the microphone: transcribed only when it sounds like speech; its caption goes to the `.vtt` (when
+/// asked) and to the page, at its moment in the recording. `recording` says the recording now (None: none, or paused:
+/// what is said in a pause is never kept); `transcribe` is the model.
+fn process_piece(
+    piece: &[f32],
+    recording: impl FnOnce() -> Option<(PathBuf, f64)>,
+    transcribe: impl FnOnce(&[f32]) -> Result<(Option<String>, Duration), String>,
+    write_vtt_on: bool,
+) -> Option<Heard> {
+    if !is_speech_like(piece) {
+        return None;
+    }
+    let rec = recording();
+    Some(match transcribe(piece) {
+        Ok((text, took)) => {
+            // the piece ended about when it was handed over (before the transcription time)
+            let at_s = rec.as_ref().map(|(_, media)| (media - PIECE_S as f64).max(0.0));
+            if let (Some(t), Some((path, media)), true) = (&text, &rec, write_vtt_on) {
+                let _ = add_cue(path, Cue { start: (media - PIECE_S as f64).max(0.0), end: media.max(0.0), text: t.clone() });
+            }
+            Heard { at_s, text, took, error: None }
+        }
+        Err(e) => Heard { at_s: None, text: None, took: Duration::ZERO, error: Some(e) },
+    })
 }
 
 /// What the worker tells the page about a piece.
@@ -373,30 +450,8 @@ pub fn page() -> gtk::Box {
             let (heard_tx, heard_rx) = async_channel::unbounded::<Heard>();
             let (lang, write_vtt_on) = (language.borrow().clone(), vtt_check.is_active());
             std::thread::spawn(move || {
-                let mut cues: Vec<Cue> = Vec::new();
-                let mut for_file: Option<PathBuf> = None;
                 while let Ok(piece) = piece_rx.recv_blocking() {
-                    if is_quiet(&piece) {
-                        continue;
-                    }
-                    let rec = recording_now();
-                    let heard = match transcribe(&bin, &piece, &lang) {
-                        Ok((text, took)) => {
-                            if let (Some(t), Some((path, media)), true) = (&text, &rec, write_vtt_on) {
-                                if for_file.as_ref() != Some(path) {
-                                    cues.clear();
-                                    for_file = Some(path.clone());
-                                }
-                                // the piece ended about when it was handed over (before the transcription time)
-                                let end = media.max(0.0);
-                                cues.push(Cue { start: (end - PIECE_S as f64).max(0.0), end, text: t.clone() });
-                                let _ = write_vtt(path, &cues);
-                            }
-                            let at_s = rec.as_ref().map(|(_, media)| (media - PIECE_S as f64).max(0.0));
-                            Heard { at_s, text, took, error: None }
-                        }
-                        Err(e) => Heard { at_s: None, text: None, took: Duration::ZERO, error: Some(e) },
-                    };
+                    let Some(heard) = process_piece(&piece, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on) else { continue };
                     if heard_tx.send_blocking(heard).is_err() {
                         return;
                     }
@@ -445,6 +500,104 @@ pub fn page() -> gtk::Box {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tone(hz: f32, amp: f32) -> Vec<f32> {
+        (0..RATE * PIECE_S)
+            .flat_map(|i| {
+                let v = (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() * amp;
+                [v, v]
+            })
+            .collect()
+    }
+
+    /// Something like speech: a voice-like tone whose loudness goes up and down 4 times a second (syllables).
+    fn syllables() -> Vec<f32> {
+        (0..RATE * PIECE_S)
+            .flat_map(|i| {
+                let t = i as f32 / RATE as f32;
+                let env = ((t * 4.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5).powi(2);
+                let v = (t * 180.0 * std::f32::consts::TAU).sin() * 0.3 * env;
+                [v, v]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_speech_like_pieces_go_to_the_model() {
+        assert!(!is_speech_like(&tone(220.0, 0.3)), "a steady tone (it became \"Obrigado.\")");
+        assert!(!is_speech_like(&vec![0.0; RATE * CHANNELS * PIECE_S]));
+        assert!(!is_speech_like(&tone(50.0, 0.003)), "a hum");
+        assert!(is_speech_like(&syllables()));
+        let asked = std::cell::Cell::new(0);
+        let r = process_piece(
+            &tone(220.0, 0.3),
+            || None,
+            |_| {
+                asked.set(asked.get() + 1);
+                Ok((Some("x".into()), Duration::ZERO))
+            },
+            false,
+        );
+        assert!(r.is_none() && asked.get() == 0, "never asked");
+    }
+
+    #[test]
+    fn what_is_said_in_a_pause_is_never_kept() {
+        assert_eq!(
+            recording_of(&json!({"recording": true, "paused": false, "path": "/v/a.mp4", "duration_s": 12.0})),
+            Some((PathBuf::from("/v/a.mp4"), 12.0))
+        );
+        assert_eq!(recording_of(&json!({"recording": true, "paused": true, "path": "/v/a.mp4", "duration_s": 12.0})), None);
+        assert_eq!(recording_of(&json!({"recording": false})), None);
+        // paused: no moment, no .vtt
+        let h = process_piece(&syllables(), || None, |_| Ok((Some("segredo".into()), Duration::ZERO)), true).unwrap();
+        assert!(h.at_s.is_none(), "not told to the Director");
+    }
+
+    #[test]
+    fn the_captions_go_on_in_the_same_file_and_a_new_recording_starts_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-vtt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("a.mp4");
+        std::fs::write(&rec, b"one").unwrap();
+        let say =
+            |t: &str, at: f64| process_piece(&syllables(), || Some((rec.clone(), at)), |_| Ok((Some(t.to_string()), Duration::ZERO)), true).unwrap();
+        let h = say("primeira", 8.0);
+        assert_eq!(h.at_s, Some(4.0));
+        // the captions turned off and on again (a new worker): the file goes on
+        say("segunda", 12.0);
+        let text = std::fs::read_to_string(vtt_path(&rec)).unwrap();
+        assert!(text.contains("primeira") && text.contains("segunda"), "{text}");
+        assert_eq!(std::fs::metadata(vtt_path(&rec)).unwrap().permissions().mode() & 0o777, 0o600);
+        // a new recording at that name (a new file): its own captions
+        std::fs::remove_file(&rec).unwrap();
+        std::fs::write(dir.join("other"), b"x").unwrap();
+        std::fs::write(&rec, b"two").unwrap();
+        say("nova", 4.0);
+        let text = std::fs::read_to_string(vtt_path(&rec)).unwrap();
+        assert!(text.contains("nova") && !text.contains("primeira"), "{text}");
+        // a link where the .vtt goes is replaced, never followed
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"keep").unwrap();
+        std::fs::remove_file(vtt_path(&rec)).unwrap();
+        std::os::unix::fs::symlink(&outside, vtt_path(&rec)).unwrap();
+        say("depois", 8.0);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        assert!(std::fs::symlink_metadata(vtt_path(&rec)).unwrap().is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_piece_of_sound_is_deleted_after_the_model() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-wav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = transcribe_in(&dir, Path::new("/bin/true"), &syllables(), "pt").unwrap();
+        assert_eq!(r.0, None, "no answer, no text");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no sound left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_piece_becomes_a_16k_mono_wav() {
