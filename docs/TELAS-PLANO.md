@@ -19,3 +19,17 @@ design) e os PNGs em `exports/vitrine/34-Kalango_Cast/`. O desenho é a fonte da
 Identificadores em inglês; textos pt-BR por `tr("English")`; sem sombras; cantos 8/6/4; telas que se ajustam; cores só
 dos tokens; Inter; nada de IO no fio do GTK; texto do compositor é dado (escapado); nada de dado inventado na tela.
 Fidelidade medida contra o ouro 1:1 (comparação tolerante a 1 px: 1,5 % larga, 3 % estreita).
+
+## Estúdio: de onde vem cada região (decisão de construção)
+Geometria exata: `scripts/arvore.py <ds.json> "<quadro>"` (o JSON do desenho fica em `~/.cache/kalango-design/ds.json`,
+gerado com `figcraft-cli convert`). Janela 1792 × 962 no quadro de 1920 × 1080 (em 64, 44).
+A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda só a montagem dos widgets:
+- Trilho (64 px) e barra de ferramentas (48 px): casca igual à do Mind (`ui/`), busca de 300 px.
+- Barra da sessão (64 px): título; **Gravação** = `record_btn`, `dot`, `state_label`, `timer_label` (real);
+  **Ao vivo** = casca (o motor não transmite); pausa e marcador = casca; Modo estúdio = casca.
+- Cenas (240 px): o motor não tem cenas: estado vazio honesto; Coleção/Transição: casca.
+- Prévia e Programa: o motor não manda imagem ao app: `preview_title`/`preview_body` com o estado real.
+- Marcadores: casca. Fontes: `sources_list` real (`sources.list`). Mixer: som do sistema e microfone
+  = `desktop_switch`/`mic_switch` (reais); níveis: casca. Saúde da saída: `stat_values`, `cpu_bar`, `gpu_bar` (reais).
+- Pasta e arquivo (`folder_label`, `folder_btn`, `file_label`): rodapé da Saúde da saída ("Caminho").
+- Faixa do Diretor IA (borda direita): casca.
