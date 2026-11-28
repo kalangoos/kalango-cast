@@ -27,20 +27,21 @@ pub struct Target {
 
 /// Reads `rtmp://host[:port]/app[/more]`; the key is separate (it is a secret).
 pub fn parse_url(url: &str) -> Result<Target, String> {
+    use cast_core::tr;
     let rest = url.strip_prefix("rtmp://").ok_or_else(|| {
         if url.starts_with("rtmps://") {
-            "rtmps:// (TLS) is not supported yet".to_string()
+            tr("rtmps:// (TLS) is not supported yet").to_string()
         } else {
-            "the address must start with rtmp://".to_string()
+            tr("the address must start with rtmp://").to_string()
         }
     })?;
-    let (authority, path) = rest.split_once('/').ok_or("the address has no application (rtmp://host/app)")?;
+    let (authority, path) = rest.split_once('/').ok_or_else(|| tr("the address has no application (rtmp://host/app)").to_string())?;
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "the port is not a number")?),
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| tr("the port is not a number").to_string())?),
         None => (authority.to_string(), 1935),
     };
-    if host.is_empty() || path.is_empty() || host.chars().any(|c| c.is_control() || c == '@') {
-        return Err("the address is not valid".into());
+    if host.is_empty() || path.is_empty() || host.chars().any(|c| c.is_control() || c == '@' || c.is_whitespace()) {
+        return Err(tr("the address is not valid").into());
     }
     Ok(Target { host, port, app: path.trim_end_matches('/').to_string(), tc_url: format!("rtmp://{authority}/{}", path.trim_end_matches('/')) })
 }
@@ -75,7 +76,20 @@ fn bad(m: &str) -> io::Error {
 impl Publisher {
     /// Connects, shakes hands and publishes `key` (blocking: for the live thread).
     pub fn connect(target: &Target, key: &str, timeout: Duration) -> io::Result<Publisher> {
-        let sock = TcpStream::connect((target.host.as_str(), target.port))?;
+        // a connect never waits longer than `timeout` per address (an unreachable host would otherwise hold for minutes)
+        use std::net::ToSocketAddrs;
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
+        let mut sock = None;
+        for addr in (target.host.as_str(), target.port).to_socket_addrs()? {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(s) => {
+                    sock = Some(s);
+                    break;
+                }
+                Err(e) => last = e,
+            }
+        }
+        let sock = sock.ok_or(last)?;
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
         sock.set_nodelay(true)?;
