@@ -1099,14 +1099,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_pause_leaves_its_frames_out_and_the_file_goes_on_from_a_keyframe() {
+    /// A video sink with the tiny encoder, its clock's origin at 1 s, and the writer's queue to read.
+    fn tiny_video_state(pauses: Arc<Pauses>, notify: FailNotify) -> (VideoState, Receiver<MuxMsg>) {
         const S: u64 = 1_000_000_000;
         let (mux, rx) = mpsc::sync_channel::<MuxMsg>(64);
         let (pool, _recycle) = Pool::new(1 << 10);
-        let pauses = Arc::new(Pauses::default());
         let info = EncoderInfo { kind: EncoderKind::Openh264, codec: VideoCodec::H264, device: String::new(), hardware: false, zero_copy: false };
-        let mut st = VideoState {
+        let st = VideoState {
             kind: EncoderKind::Openh264,
             codec: VideoCodec::H264,
             fps: 30,
@@ -1121,11 +1120,38 @@ mod tests {
             counters: Arc::new(Counters::default()),
             opened: None,
             error: Arc::new(Mutex::new(None)),
-            notify: Arc::new(|_| {}),
+            notify,
             last_key_pts: None,
-            pauses: pauses.clone(),
+            pauses,
             after_pause: false,
         };
+        (st, rx)
+    }
+
+    /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
+    /// status has the error, and the daemon is told (it sends recording_failed).
+    #[test]
+    fn a_failing_video_sink_ends_the_recording_visibly() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t2 = told.clone();
+        let (mut st, rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(move |e| t2.lock().unwrap().push(e)));
+        VideoSink::failed(&mut st, "the encoder exploded");
+        assert!(st.counters.failed.load(Ordering::Acquire));
+        let error = st.error.lock().unwrap().clone().unwrap();
+        assert!(error.contains("the encoder exploded"));
+        assert_eq!(*told.lock().unwrap(), vec![error]);
+        // nothing more is encoded once the recording failed
+        let px = [0u8; 16];
+        let frame = VideoFrame::Shm(cast_core::ShmFrame { width: 2, height: 2, stride: 8, fourcc: fourcc::XRGB8888, data: &px });
+        st.frame(&frame, 2_000_000_000);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_pause_leaves_its_frames_out_and_the_file_goes_on_from_a_keyframe() {
+        const S: u64 = 1_000_000_000;
+        let pauses = Arc::new(Pauses::default());
+        let (mut st, rx) = tiny_video_state(pauses.clone(), Arc::new(|_| {}));
         let px = [0u8; 16];
         let frame = VideoFrame::Shm(cast_core::ShmFrame { width: 2, height: 2, stride: 8, fourcc: fourcc::XRGB8888, data: &px });
         // frames at 1,5 s and 1,7 s of media; a pause from 2 s to 5 s of the clock; frames inside it; then after

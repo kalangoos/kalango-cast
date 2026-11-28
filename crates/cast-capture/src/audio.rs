@@ -188,28 +188,32 @@ fn run(
 
 /// The monotonic time of a buffer's first sample from the stream timing: the cycle's time minus the samples'
 /// delay (the device and graph latency, in the graph's rate) and the buffer's own length.
+/// Saturating: odd timing from the graph never overflows (it runs inside the callback's guard all the same).
 pub fn first_sample_ns(now: i64, delay_ticks: i64, rate_num: u32, rate_denom: u32, frames: usize) -> i64 {
-    let delay_ns = if rate_denom > 0 { (delay_ticks as i128 * rate_num as i128 * 1_000_000_000 / rate_denom as i128) as i64 } else { 0 };
-    now - delay_ns - (frames as i64 * 1_000_000_000 / RATE as i64)
+    let delay_ns = if rate_denom > 0 { (delay_ticks as i128 * rate_num as i128 * 1_000_000_000 / rate_denom as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64 } else { 0 };
+    let length_ns = (frames as i128 * 1_000_000_000 / RATE as i128).min(i64::MAX as i128) as i64;
+    now.saturating_sub(delay_ns).saturating_sub(length_ns)
 }
 
+/// The samples of a buffer: (interleaved F32 samples, frames), or None for an empty or malformed buffer.
+///
 /// # Safety
-/// `buf` must be a dequeued, not yet queued pw_buffer of a stream with the F32 stereo format.
-unsafe fn deliver(data: &mut StreamData, buf: *mut pw::sys::pw_buffer, t: &pw::sys::pw_time) {
+/// `buf` must be a dequeued, not yet queued pw_buffer of a stream with the F32 stereo format, mapped (MAP_BUFFERS).
+unsafe fn buffer_samples<'a>(buf: *mut pw::sys::pw_buffer) -> Option<(&'a [f32], usize)> {
     // SAFETY: guaranteed by the caller.
     let spa_buf = unsafe { (*buf).buffer };
     if spa_buf.is_null() {
-        return;
+        return None;
     }
     // SAFETY: spa_buf valid; datas has n_datas entries.
     let (n, datas) = unsafe { ((*spa_buf).n_datas, (*spa_buf).datas) };
     if n == 0 || datas.is_null() {
-        return;
+        return None;
     }
     // SAFETY: datas[0] exists.
     let d = unsafe { &*datas };
     if d.data.is_null() || d.chunk.is_null() {
-        return;
+        return None;
     }
     // SAFETY: the chunk is set by PipeWire.
     let c = unsafe { &*d.chunk };
@@ -217,19 +221,110 @@ unsafe fn deliver(data: &mut StreamData, buf: *mut pw::sys::pw_buffer, t: &pw::s
     let size = (c.size as usize).min(d.maxsize as usize - offset);
     let frames = size / (CHANNELS * 4);
     if frames == 0 {
-        return;
+        return None;
     }
     // SAFETY: MAP_BUFFERS mapped maxsize bytes at data; offset + size stay inside; F32 samples are 4-byte aligned.
     let pcm = unsafe { std::slice::from_raw_parts((d.data as *const u8).add(offset) as *const f32, frames * CHANNELS) };
-    let first = first_sample_ns(t.now, t.delay, t.rate.num, t.rate.denom, frames);
+    Some((pcm, frames))
+}
+
+/// Hands a buffer to the sink. Everything, reading the buffer and the timing included, runs inside the sink's guard:
+/// a panic anywhere here becomes the sink's failure and stops the loop, never an unwind into PipeWire's C frames.
+///
+/// # Safety
+/// As [`buffer_samples`].
+unsafe fn deliver(data: &mut StreamData, buf: *mut pw::sys::pw_buffer, t: &pw::sys::pw_time) {
     let index = data.index;
     let quit = data.quit.clone();
-    data.sink.borrow_mut().call(&*quit, |sink| sink.samples(index, pcm, frames, first));
+    let (now, delay, num, denom) = (t.now, t.delay, t.rate.num, t.rate.denom);
+    data.sink.borrow_mut().call(&*quit, |sink| {
+        // SAFETY: guaranteed by the caller.
+        let Some((pcm, frames)) = (unsafe { buffer_samples(buf) }) else { return };
+        let first = first_sample_ns(now, delay, num, denom, frames);
+        sink.samples(index, pcm, frames, first);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct Sink {
+        got: Arc<AtomicUsize>,
+        failed: Arc<Mutex<Option<String>>>,
+        panic: bool,
+    }
+
+    impl AudioSink for Sink {
+        fn samples(&mut self, _index: usize, pcm: &[f32], frames: usize, _first_ns: i64) {
+            assert_eq!(pcm.len(), frames * CHANNELS);
+            if self.panic {
+                panic!("the sink exploded");
+            }
+            self.got.fetch_add(frames, Ordering::SeqCst);
+        }
+        fn failed(&mut self, why: &str) {
+            *self.failed.lock().unwrap() = Some(why.to_string());
+        }
+    }
+
+    /// The audio callback's path goes through the guard: a panic in the sink (or in reading the buffer) is the sink's
+    /// failure and stops the loop, and nothing reaches it after. Built on a real pw_buffer in memory.
+    #[test]
+    fn the_audio_callback_is_guarded() {
+        let mut samples = vec![0f32; 480 * CHANNELS];
+        // SAFETY: plain C structs (bindgen), zero is a valid value for each.
+        let mut chunk: spa::sys::spa_chunk = unsafe { std::mem::zeroed() };
+        chunk.size = (samples.len() * 4) as u32;
+        // SAFETY: as above.
+        let mut d: spa::sys::spa_data = unsafe { std::mem::zeroed() };
+        d.data = samples.as_mut_ptr().cast();
+        d.maxsize = (samples.len() * 4) as u32;
+        d.chunk = &mut chunk;
+        // SAFETY: as above.
+        let mut sb: spa::sys::spa_buffer = unsafe { std::mem::zeroed() };
+        sb.n_datas = 1;
+        sb.datas = &mut d;
+        // SAFETY: as above.
+        let mut pwb: pw::sys::pw_buffer = unsafe { std::mem::zeroed() };
+        pwb.buffer = &mut sb;
+        // SAFETY: as above.
+        let mut t: pw::sys::pw_time = unsafe { std::mem::zeroed() };
+        t.now = 1_000_000_000;
+        t.rate.num = 1;
+        t.rate.denom = 48_000;
+        t.delay = i64::MAX; // absurd timing: saturates instead of overflowing
+
+        let (got, failed, quits) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)), Rc::new(Cell::new(0)));
+        let q = quits.clone();
+        let make = |panic| StreamData {
+            index: 0,
+            sink: Rc::new(RefCell::new(Guarded::new(Box::new(Sink { got: got.clone(), failed: failed.clone(), panic }) as Box<dyn AudioSink>))),
+            quit: { let q = q.clone(); Rc::new(move || q.set(q.get() + 1)) },
+        };
+        let mut ok = make(false);
+        // SAFETY: pwb points at live memory laid out as PipeWire would.
+        unsafe { deliver(&mut ok, &mut pwb, &t) };
+        assert_eq!((got.load(Ordering::SeqCst), quits.get()), (480, 0));
+
+        let mut bad = make(true);
+        // SAFETY: as above.
+        unsafe { deliver(&mut bad, &mut pwb, &t) };
+        assert_eq!(failed.lock().unwrap().as_deref(), Some("the sink exploded"), "the sink is told");
+        assert_eq!(quits.get(), 1, "the loop is stopped");
+        // SAFETY: as above.
+        unsafe { deliver(&mut bad, &mut pwb, &t) };
+        assert_eq!((got.load(Ordering::SeqCst), quits.get()), (480, 1), "nothing reaches a failed sink");
+    }
+
+    #[test]
+    fn odd_timing_saturates() {
+        assert_eq!(first_sample_ns(i64::MIN, i64::MAX, u32::MAX, 1, usize::MAX), i64::MIN);
+        assert_eq!(first_sample_ns(i64::MAX, i64::MIN, u32::MAX, 1, 0), i64::MAX);
+    }
 
     #[test]
     fn the_first_sample_is_before_the_cycle_by_the_delay_and_the_buffer() {

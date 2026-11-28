@@ -265,24 +265,26 @@ where
             if id != ParamType::Format.as_raw() {
                 return;
             }
-            let mut info = VideoInfoRaw::new();
-            if info.parse(param).is_err() {
-                return;
-            }
-            let has_modifier = param.as_object().ok().and_then(|o| o.find_prop(spa::utils::Id(FormatProperties::VideoModifier.as_raw()))).is_some();
-            let Some(fourcc) = drm_fourcc(info.format()) else { return };
-            let format =
-                StreamFormat { width: info.size().width, height: info.size().height, fourcc, modifier: has_modifier.then(|| info.modifier()) };
-            st.inner.counters.dmabuf.store(has_modifier, Ordering::Relaxed);
-            st.inner.format = Some(format);
-            st.sink.call(&*quit_a, |sink| sink.format(&format));
-            if st.sink.poisoned() {
-                return;
-            }
-            let buffers = buffers_pod(has_modifier);
-            let meta = meta_header_pod();
-            let mut params = [Pod::from_bytes(&buffers).expect("pod"), Pod::from_bytes(&meta).expect("pod")];
-            let _ = stream.update_params(&mut params);
+            // everything here runs inside the sink's guard (parsing, the sink, building the pods): a panic never
+            // unwinds into PipeWire's C frames
+            let State { sink, inner } = st;
+            sink.call(&*quit_a, |sink| {
+                let mut info = VideoInfoRaw::new();
+                if info.parse(param).is_err() {
+                    return;
+                }
+                let has_modifier = param.as_object().ok().and_then(|o| o.find_prop(spa::utils::Id(FormatProperties::VideoModifier.as_raw()))).is_some();
+                let Some(fourcc) = drm_fourcc(info.format()) else { return };
+                let format =
+                    StreamFormat { width: info.size().width, height: info.size().height, fourcc, modifier: has_modifier.then(|| info.modifier()) };
+                inner.counters.dmabuf.store(has_modifier, Ordering::Relaxed);
+                inner.format = Some(format);
+                sink.format(&format);
+                let buffers = buffers_pod(has_modifier);
+                let meta = meta_header_pod();
+                let (Some(b), Some(m)) = (Pod::from_bytes(&buffers), Pod::from_bytes(&meta)) else { return };
+                let _ = stream.update_params(&mut [b, m]);
+            });
         })
         .process(move |stream, st| {
             // SAFETY: dequeue returns null or a buffer owned by the stream until we queue it back below.
@@ -382,5 +384,19 @@ unsafe fn deliver(st: &mut Inner, sink: &mut dyn VideoSink, buf: *mut pw::sys::p
         _ => {
             st.counters.skipped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pods the format callback hands back to PipeWire are always valid (with and without DMA-BUF modifiers).
+    #[test]
+    fn the_buffer_and_meta_pods_are_valid() {
+        for has_modifier in [false, true] {
+            assert!(Pod::from_bytes(&buffers_pod(has_modifier)).is_some(), "buffers pod, modifier {has_modifier}");
+        }
+        assert!(Pod::from_bytes(&meta_header_pod()).is_some());
     }
 }
