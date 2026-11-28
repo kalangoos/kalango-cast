@@ -76,7 +76,10 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
       sai). Todas as páginas seguem a largura da janela (ui::widgets::on_window_width/reflow/subtitle), rolam na
       vertical e nunca de lado; a pilha toma o tamanho da página visível. Medido: janela fica em 944 px em todas.
       O despejo de geometria agora mostra min= (largura mínima) de cada widget.
-- [ ] Tema claro, comparação de pixel (ouro com `figcraft-cli export`).
+- [x] Tema claro: o GTK segue o tema escolhido (antes forçava escuro e o texto das cenas/fontes sumia).
+- [x] Comparação de pixel (Estúdio escuro × vitrine "perfil Trabalho", 1792×962): trilho 91 %, barra de ferramentas
+      94,8 %, barra da sessão 85,4 %, faixa do Diretor 91,5 % de pixels iguais (±8); tela inteira 72,8 % porque o
+      desenho mostra conteúdo de exemplo e o app mostra o estado real. Geometria dos painéis a 0–2 px.
 
 ## Ferramentas
 - `scripts/arvore.py ~/.cache/kalango-design/ds.json "<quadro>" 9`: árvore com posição, tamanho, cor, fonte, raio.
