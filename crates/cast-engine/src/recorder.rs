@@ -9,6 +9,8 @@ use std::thread::JoinHandle;
 
 use cast_capture::{AudioCapture, AudioSink, AudioTarget, ScreenCast, StreamFormat, VideoCapture, VideoSink};
 use cast_core::i18n::n_;
+
+use crate::stats::lock;
 use cast_core::{fourcc, monotonic_ns, tr, trf, AudioTimeline, EncoderKind, MediaClock, Pauses, Placement, Rect, Source, VideoCodec, VideoFrame};
 use cast_encode::opus::{OpusEncoder, FRAME_SAMPLES};
 use cast_encode::{EncodedFrame, EncoderInfo, GlContext, Settings, VideoEncoder};
@@ -219,15 +221,13 @@ pub struct Capture {
 impl Capture {
     /// Stops everything that captures. Safe to repeat and from any thread.
     pub fn halt(&self) {
-        if let Some(v) = self.video.lock().ok().and_then(|mut v| v.take()) {
+        if let Some(v) = lock(&self.video).take() {
             let _ = v.stop();
         }
-        if let Some(a) = self.audio.lock().ok().and_then(|mut a| a.take()) {
+        if let Some(a) = lock(&self.audio).take() {
             a.stop();
         }
-        if let Ok(s) = self.stream.lock() {
-            s.stop();
-        }
+        lock(&self.stream).stop();
         self.halted.store(true, Ordering::Release);
     }
 }
@@ -283,7 +283,8 @@ impl VideoState {
         if let Some(tx) = self.opened.take() {
             let _ = tx.send(Err(e.clone()));
         }
-        if let Ok(mut slot) = self.error.lock() {
+        {
+            let mut slot = lock(&self.error);
             slot.get_or_insert(e);
         }
     }
@@ -437,7 +438,8 @@ impl AudioState {
 fn fail_capture(why: &str, counters: &Counters, error: &Mutex<Option<String>>, notify: &dyn Fn(String)) {
     let text = format!("{}: {why}", tr("The capture crashed"));
     counters.failed.store(true, Ordering::Release);
-    if let Ok(mut slot) = error.lock() {
+    {
+            let mut slot = lock(error);
         slot.get_or_insert_with(|| text.clone());
     }
     notify(text);
@@ -506,7 +508,8 @@ fn fail_mux(
     notify: &dyn Fn(String),
 ) {
     counters.failed.store(true, Ordering::Release);
-    if let Ok(mut slot) = error.lock() {
+    {
+            let mut slot = lock(error);
         slot.get_or_insert_with(|| e.clone());
     }
     failure.get_or_insert(e.clone());
@@ -592,7 +595,8 @@ fn mux_thread(
                         // the new recording has its first frame: it takes the old one's place now (one rename)
                         if let Some((tmp, final_path)) = swap.take() {
                             if let Err(e) = cast_mux::commit_replacement(&tmp, &final_path) {
-                                if let Ok(mut slot) = error.lock() {
+                                {
+            let mut slot = lock(&error);
                                     slot.get_or_insert(trf("The recording is in {path}: the old one could not be replaced ({why})", &[("path", tmp.display().to_string()), ("why", e.to_string())]));
                                 }
                             }
@@ -682,7 +686,8 @@ fn mux_thread(
 /// An ISO sound file that could not be written: said in the status (the recording itself goes on).
 fn note_iso_error(_error: &Mutex<Option<String>>, counters: &Counters, why: String) {
     eprintln!("{}: {why}", tr("ISO sound track"));
-    if let Ok(mut slot) = counters.iso_error.lock() {
+    {
+            let mut slot = lock(&counters.iso_error);
         slot.get_or_insert(why);
     }
 }
@@ -974,7 +979,7 @@ impl Recorder {
     pub fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
         use cast_core::markers::{Marker, MAX_MARKERS};
         let at_s = self.media_s();
-        let mut all = self.markers.lock().map_err(|_| "markers lock".to_string())?;
+        let mut all = lock(&self.markers);
         if all.len() >= MAX_MARKERS {
             return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
         }
@@ -1004,7 +1009,7 @@ impl Recorder {
             height: self.size.1,
             duration_s: elapsed,
             frames,
-            fps: c.fps_window.lock().map(|w| w.2).unwrap_or(0.0),
+            fps: lock(&c.fps_window).2,
             dropped: c.dropped.load(Ordering::Relaxed),
             audio_dropped: c.audio_dropped.load(Ordering::Relaxed),
             bitrate_kbps: (c.video_bytes.load(Ordering::Relaxed) + c.audio_bytes.load(Ordering::Relaxed)) as f64 * 8.0 / elapsed / 1000.0,
@@ -1020,14 +1025,14 @@ impl Recorder {
             rss_mb: stats::rss_mb(),
             gpu_percent: gpu,
             gpu_encoder_percent: enc,
-            error: self.error.lock().ok().and_then(|e| e.clone()),
+            error: lock(&self.error).clone(),
             audio_error: self.audio_error.clone(),
             origin_ns: started,
-            markers: self.markers.lock().map(|m| m.clone()).unwrap_or_default(),
+            markers: lock(&self.markers).clone(),
             paused: self.pauses.is_paused(),
             replay_s: self.options.replay_s,
             iso_files: self.options.iso_paths(&self.iso_names).iter().map(|p| p.display().to_string()).collect(),
-            iso_error: self.counters.iso_error.lock().ok().and_then(|e| e.clone()),
+            iso_error: lock(&self.counters.iso_error).clone(),
             replay_held_s: c.replay_ms.load(Ordering::Relaxed) as f64 / 1000.0,
         }
     }

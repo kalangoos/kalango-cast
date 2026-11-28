@@ -299,9 +299,7 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// Locks, whatever happened to the lock's last holder: a thread that panicked must not make the daemon answer "lock"
 /// for ever (nor stop it from stopping the recording at exit). The data is plain state that every holder leaves
 /// consistent before it can fail.
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use crate::stats::lock;
 
 /// A recording the daemon holds: a real [`Recorder`], or a stand-in in tests.
 pub trait Running: Send {

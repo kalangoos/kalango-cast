@@ -52,7 +52,8 @@ impl Counters {
     /// Counts a frame for the per-second frame rate (called on the capture thread).
     pub fn tick_frame(&self, now_ns: u64) {
         self.frames.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut w) = self.fps_window.lock() {
+        {
+            let mut w = lock(&self.fps_window);
             let (count, since, fps) = *w;
             if since == 0 {
                 *w = (1, now_ns, fps);
@@ -63,6 +64,12 @@ impl Counters {
             }
         }
     }
+}
+
+/// A lock that a panicking thread left poisoned still gives its data: a capture thread's panic must not hide the
+/// recording's state (its error, its counters) from the status and the stop.
+pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What `record.status` answers.
@@ -146,6 +153,19 @@ pub fn now_s(since_ns: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_poisoned_lock_still_gives_the_error() {
+        let error = std::sync::Arc::new(std::sync::Mutex::new(Some("disk full".to_string())));
+        let e2 = error.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = e2.lock().unwrap();
+            panic!("a capture thread panicked holding the lock");
+        })
+        .join();
+        assert!(error.is_poisoned());
+        assert_eq!(lock(&error).as_deref(), Some("disk full"), "the status still says why");
+    }
 
     #[test]
     fn process_usage_is_readable() {
