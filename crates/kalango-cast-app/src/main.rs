@@ -9,6 +9,7 @@ mod captions;
 mod client;
 mod control;
 mod daemon;
+mod director;
 mod first_use;
 mod iso;
 mod model;

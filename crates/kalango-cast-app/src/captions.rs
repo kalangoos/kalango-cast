@@ -196,8 +196,38 @@ pub fn unavailable() -> &'static str {
     tr("The local voice model (kalango-agente) is not installed here: captions need it.")
 }
 
+/// Who hears a caption: its moment in the recording and its text.
+type Listener = Box<dyn Fn(f64, &str)>;
+
+thread_local! {
+    /// Who wants each caption said during a recording (the Director): its moment in the recording and its text.
+    static LISTENERS: std::cell::RefCell<Vec<Listener>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether the captions are on (the microphone is being read).
+    static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Each caption said during a recording goes to `f` too (on the GTK thread).
+pub fn on_line(f: impl Fn(f64, &str) + 'static) {
+    LISTENERS.with(|l| l.borrow_mut().push(Box::new(f)));
+}
+
+pub(crate) fn tell(at_s: f64, text: &str) {
+    LISTENERS.with(|l| {
+        for f in l.borrow().iter() {
+            f(at_s, text);
+        }
+    });
+}
+
+/// Whether the captions are on.
+pub fn listening() -> bool {
+    ON.with(|o| o.get())
+}
+
 /// What the worker tells the page about a piece.
 struct Heard {
+    /// Where it was said in the recording (seconds), when one is running.
+    at_s: Option<f64>,
     text: Option<String>,
     took: Duration,
     error: Option<String>,
@@ -319,6 +349,7 @@ pub fn page() -> gtk::Box {
                 c.stop();
             }
             generation.set(generation.get() + 1);
+            ON.with(|o| o.set(sw.is_active()));
             if !sw.is_active() {
                 note.set_label(tr("Off: the microphone is not read."));
                 return;
@@ -361,9 +392,10 @@ pub fn page() -> gtk::Box {
                                 cues.push(Cue { start: (end - PIECE_S as f64).max(0.0), end, text: t.clone() });
                                 let _ = write_vtt(path, &cues);
                             }
-                            Heard { text, took, error: None }
+                            let at_s = rec.as_ref().map(|(_, media)| (media - PIECE_S as f64).max(0.0));
+                            Heard { at_s, text, took, error: None }
                         }
-                        Err(e) => Heard { text: None, took: Duration::ZERO, error: Some(e) },
+                        Err(e) => Heard { at_s: None, text: None, took: Duration::ZERO, error: Some(e) },
                     };
                     if heard_tx.send_blocking(heard).is_err() {
                         return;
@@ -382,6 +414,9 @@ pub fn page() -> gtk::Box {
                         continue;
                     }
                     delay.set_label(&delay_text(h.took));
+                    if let (Some(t), Some(at)) = (&h.text, h.at_s) {
+                        tell(at, t);
+                    }
                     if let Some(t) = h.text {
                         caption.set_label(&t);
                         let row = label(&t, &["t12", "text2"]);

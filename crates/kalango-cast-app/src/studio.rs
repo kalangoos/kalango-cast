@@ -100,7 +100,9 @@ impl Section {
                 tr("The engine records the computer's sound and the microphone, but has no live mixer yet (levels, voice isolation, tracks).")
             }
             Section::Broadcast => "",
-            Section::Director => tr("The AI Director (proposals of cuts, chapters and scenes) is not in the engine yet."),
+            Section::Director => {
+                tr("Asking the Director in your own words is not there yet: its page proposes chapters from what the captions hear.")
+            }
             Section::Captions => "",
             Section::AfterRecording => tr("The list of the past recordings and their chapters is not in the engine yet."),
             Section::Performance => tr("The numbers of the running recording are on the Studio; the history and the test of the machine come later."),
@@ -1011,7 +1013,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         if s == Section::AfterRecording {
             stack.add_named(&page_scroll(&crate::after_recording::page(&window, out_folder.clone())), Some(s.key()));
         } else if s == Section::Director {
-            stack.add_named(&page_scroll(&crate::planned::director()), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::director::page()), Some(s.key()));
         } else if s == Section::SceneEditor {
             stack.add_named(&page_scroll(&crate::planned::scene_editor(cursor_check.clone())), Some(s.key()));
         } else if s == Section::Captions {

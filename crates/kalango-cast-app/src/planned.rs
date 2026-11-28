@@ -136,7 +136,7 @@ fn model_use(name: &str) -> &'static str {
 }
 
 /// A panel listing the local models, filled off the GTK thread.
-fn models_panel() -> gtk::Box {
+pub(crate) fn models_panel() -> gtk::Box {
     let p = vbox(8);
     p.append(&label(tr("Models (all on this machine)"), &["t13", "semibold"]));
     let list = vbox(8);
@@ -164,7 +164,7 @@ fn models_panel() -> gtk::Box {
     p
 }
 
-fn local_card() -> gtk::Box {
+pub(crate) fn local_card() -> gtk::Box {
     let c = vbox(4);
     c.add_css_class("perf-panel");
     c.add_css_class("perf-capacity");
@@ -174,67 +174,6 @@ fn local_card() -> gtk::Box {
     c.append(&h);
     c.append(&wrap(tr("Sound, screen and chat will be analysed here, by the models above. No cloud, no sending to train."), &["t11", "text2"]));
     c
-}
-
-/// "Diretor IA".
-pub fn director() -> gtk::Box {
-    let why = tr("The AI Director is not in the engine yet.");
-    let root = page_root(header(
-        tr("AI Director"),
-        tr("Watches and proposes. It acts alone only where you allow, and everything can be undone."),
-        &[off_segmented(&[tr("Manual"), tr("Only watches"), tr("Proposes"), tr("Acts within limits")], 0, why)],
-    ));
-    let body = hbox(16);
-    body.add_css_class("perf-body");
-    body.set_vexpand(true);
-    let left = vbox(12);
-    left.set_size_request(400, -1);
-    left.set_hexpand(false);
-    left.append(&caps(tr("Proposals now")));
-    left.append(&empty_panel(
-        tr("Nothing proposed"),
-        tr("When the Director is in the engine, its proposals (switch scene, mark a chapter) show here with their confidence, waiting for you."),
-    ));
-    left.append(&caps(tr("Done alone (allowed) · with undo")));
-    left.append(&empty_panel(tr("Nothing done alone"), why));
-    left.append(&caps(tr("Session history")));
-    left.append(&empty_panel(tr("No history"), tr("Each proposal and what you decided will be listed here, with the time.")));
-    body.append(&left);
-    let mid = vbox(12);
-    mid.set_hexpand(true);
-    mid.append(&caps(tr("Who is speaking")));
-    mid.append(&empty_panel(tr("No speech detected"), tr("The local speech detector (LFM3-Audio) is not in the engine yet.")));
-    mid.append(&caps(tr("Summary of what happened")));
-    mid.append(&empty_panel(tr("No summary"), why));
-    mid.append(&caps(tr("Captions and translation")));
-    mid.append(&empty_panel(tr("Captions are off"), tr("See the Captions page.")));
-    body.append(&mid);
-    let right = vbox(12);
-    right.add_css_class("plan-right");
-    right.set_size_request(380, -1);
-    right.set_hexpand(false);
-    right.append(&label(tr("What it may do alone"), &["t13", "semibold"]));
-    right.append(&label(tr("The rest becomes a proposal. Change whenever you like."), &["t11", "muted"]));
-    right.append(&off_switches(
-        &[
-            (tr("Mark chapters and highlights"), ""),
-            (tr("Captions and translation"), ""),
-            (tr("Hide private windows and passwords"), ""),
-            (tr("Moderate the chat on screen"), ""),
-            (tr("Save clips (last 30 s)"), ""),
-            (tr("Switch scene"), tr("asks for approval")),
-            (tr("Change volume and mute"), tr("asks for approval")),
-            (tr("Start or stop the live"), tr("never alone")),
-        ],
-        why,
-    ));
-    right.append(&models_panel());
-    right.append(&local_card());
-    body.append(&right);
-    crate::ui::widgets::reflow(&body, 1300, vec![(left.clone().upcast(), 400), (right.clone().upcast(), 380)]);
-    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&body).build();
-    root.append(&scroll);
-    root
 }
 
 /// "Editor de cena e fonte". `cursor` is the Studio's "Capture the cursor".

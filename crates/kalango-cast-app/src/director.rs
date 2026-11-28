@@ -1,0 +1,561 @@
+//! The "Diretor IA" page: while a recording runs with the captions on, the Director listens (through the captions) and
+//! asks the local model (`kalango-agente diretor`, LFM3 on this computer) whether a new subject started; each one
+//! becomes a chapter proposal at the moment it started. It marks chapters alone only in "Acts within limits" with
+//! "Mark chapters" allowed, and what it did can be undone. A short summary of what happened is kept too.
+
+use std::cell::{Cell, RefCell};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use cast_core::{tr, trf};
+use gtk::glib;
+use gtk::prelude::*;
+use serde_json::{json, Value};
+
+use crate::planned::{caps, empty_panel, header, off_switches, page_root, wrap};
+use crate::ui::widgets::{hbox, label, vbox};
+
+/// What came just before, for the comparison.
+const BEFORE_S: f64 = 60.0;
+/// No other chapter this soon after one (a subject announced in one line and started in the next is one chapter).
+const COOLDOWN_S: f64 = 45.0;
+/// A summary at most this often.
+const SUMMARY_EVERY: Duration = Duration::from_secs(120);
+
+/// How much the Director may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Autonomy {
+    Manual,
+    Watches,
+    Proposes,
+    Acts,
+}
+
+fn as_json(l: &[&(f64, String)]) -> Vec<Value> {
+    l.iter().map(|(at, t)| json!({"at_s": at, "texto": t})).collect()
+}
+
+/// Lines judged together: caption pieces are 4 s, too short alone; with the real model, three (12 s) found the change of
+/// subject exactly at its first line, and two missed it.
+const WINDOW_LINES: usize = 3;
+
+/// The next line to judge (each once, in order): (the minute before it, it and the lines after it, its moment). It waits
+/// until those lines came.
+pub fn next_window(lines: &[(f64, String)], judged: f64) -> Option<(Vec<Value>, Vec<Value>, f64)> {
+    let i = lines.iter().position(|(at, _)| *at > judged)?;
+    let now: Vec<&(f64, String)> = lines.get(i..i + WINDOW_LINES)?.iter().collect();
+    let line = &lines[i];
+    let before: Vec<&(f64, String)> = lines[..i].iter().filter(|(at, _)| *at >= line.0 - BEFORE_S).collect();
+    Some((as_json(&before), as_json(&now), line.0))
+}
+
+/// "1:05", "1:02:03".
+fn clock(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Runs `kalango-agente diretor` with `input`, at most 2 minutes (off the GTK thread).
+fn ask(bin: &Path, input: &Value) -> Result<Value, String> {
+    let mut child =
+        Command::new(bin).arg("diretor").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(input.to_string().as_bytes());
+    }
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t0.elapsed() < Duration::from_secs(120) => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(tr("The local model took too long").into());
+            }
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+}
+
+fn call_engine(method: &'static str, params: Value) -> Result<Value, String> {
+    let socket = crate::client::default_socket().ok_or_else(|| tr("not connected to the service").to_string())?;
+    crate::client::call(&socket, method, params, Duration::from_secs(5)).map_err(|e| e.message())
+}
+
+/// Runs `f` off the GTK thread and gives its result to `done` on it.
+fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(T) + 'static) {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(f());
+    });
+    glib::spawn_future_local(async move {
+        if let Ok(v) = rx.recv().await {
+            done(v);
+        }
+    });
+}
+
+struct State {
+    lines: Vec<(f64, String)>,
+    judged: f64,
+    /// The moment of the last chapter proposed or marked (the cooldown).
+    last_chapter: f64,
+    recording: Option<PathBuf>,
+    busy: bool,
+    last_summary: Option<Instant>,
+    summary_lines: usize,
+}
+
+pub fn page() -> gtk::Box {
+    let autonomy = Rc::new(Cell::new(Autonomy::Proposes));
+    let seg = hbox(2);
+    seg.add_css_class("approve-seg");
+    let mut opts: Vec<gtk::Button> = Vec::new();
+    for (a, t) in [
+        (Autonomy::Manual, tr("Manual")),
+        (Autonomy::Watches, tr("Only watches")),
+        (Autonomy::Proposes, tr("Proposes")),
+        (Autonomy::Acts, tr("Acts within limits")),
+    ] {
+        let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
+        if a == Autonomy::Proposes {
+            b.add_css_class("on");
+        }
+        b.set_widget_name(&format!("{}", a as u8));
+        seg.append(&b);
+        opts.push(b);
+    }
+    for b in &opts {
+        let (all, autonomy) = (opts.clone(), autonomy.clone());
+        b.connect_clicked(move |me| {
+            for x in &all {
+                x.remove_css_class("on");
+            }
+            me.add_css_class("on");
+            autonomy.set(match me.widget_name().as_str() {
+                "0" => Autonomy::Manual,
+                "1" => Autonomy::Watches,
+                "3" => Autonomy::Acts,
+                _ => Autonomy::Proposes,
+            });
+        });
+    }
+    let root = page_root(header(
+        tr("AI Director"),
+        tr("Watches and proposes. It acts alone only where you allow, and everything can be undone."),
+        &[seg.upcast()],
+    ));
+    let body = hbox(16);
+    body.add_css_class("perf-body");
+    body.set_vexpand(true);
+    let left = vbox(12);
+    left.set_hexpand(true);
+    let note = wrap("", &["t11", "muted"]);
+    left.append(&note);
+    left.append(&caps(tr("Proposals now")));
+    let proposals = vbox(6);
+    let no_proposal = empty_panel(tr("Nothing proposed"), tr("With the captions on and a recording running, each new subject the Director hears becomes a chapter proposal here, at the moment it started."));
+    left.append(&no_proposal);
+    left.append(&proposals);
+    left.append(&caps(tr("Done alone (allowed) · with undo")));
+    let done = vbox(6);
+    let no_done = wrap(tr("Nothing done alone"), &["t11", "muted"]);
+    left.append(&no_done);
+    left.append(&done);
+    left.append(&caps(tr("Session history")));
+    let history = vbox(4);
+    let no_history = wrap(tr("Each proposal and what you decided will be listed here, with the time."), &["t11", "muted"]);
+    left.append(&no_history);
+    left.append(&history);
+    body.append(&left);
+
+    let right = vbox(12);
+    right.add_css_class("plan-right");
+    right.set_size_request(380, -1);
+    right.set_hexpand(false);
+    right.append(&crate::planned::local_card());
+    right.append(&crate::planned::models_panel());
+    right.append(&empty_panel(tr("Who is speaking"), tr("Telling the voices apart is not in the local model yet.")));
+    let summary_panel = vbox(6);
+    summary_panel.add_css_class("perf-panel");
+    summary_panel.append(&label(tr("Summary of what happened"), &["t13", "semibold"]));
+    let summary = wrap(tr("No summary yet: it comes after a few minutes of speech."), &["t12", "text2"]);
+    summary_panel.append(&summary);
+    right.append(&summary_panel);
+    let cap_panel = vbox(6);
+    cap_panel.add_css_class("perf-panel");
+    cap_panel.append(&label(tr("Captions and translation"), &["t13", "semibold"]));
+    let cap_state = wrap(tr("Captions are off: the Director listens through them. Turn them on on the Captions page."), &["t11", "muted"]);
+    cap_panel.append(&cap_state);
+    right.append(&cap_panel);
+    right.append(&label(tr("What it may do alone"), &["t13", "semibold"]));
+    right.append(&wrap(tr("The rest becomes a proposal. Change whenever you like."), &["t11", "muted"]));
+    let allow_marks = gtk::Switch::builder().active(true).valign(gtk::Align::Center).build();
+    {
+        let r = hbox(10);
+        let c = vbox(2);
+        c.set_hexpand(true);
+        c.append(&label(tr("Mark chapters and highlights"), &["t12", "text2"]));
+        c.append(&label(tr("in \"Acts within limits\""), &["t11", "muted"]));
+        r.append(&c);
+        r.append(&allow_marks);
+        right.append(&r);
+    }
+    let why = tr("Not in the engine yet.");
+    right.append(&off_switches(
+        &[
+            (tr("Hide private windows and passwords"), ""),
+            (tr("Save clips (last 30 s)"), ""),
+            (tr("Switch scene"), tr("asks for approval")),
+            (tr("Change volume and mute"), tr("asks for approval")),
+        ],
+        why,
+    ));
+    {
+        let r = hbox(10);
+        let c = vbox(2);
+        c.set_hexpand(true);
+        c.append(&label(tr("Start or stop the live"), &["t12", "text2"]));
+        c.append(&label(tr("never alone"), &["t11", "muted"]));
+        r.append(&c);
+        right.append(&r);
+    }
+    body.append(&right);
+    crate::ui::widgets::reflow(&body, 1100, vec![(right.clone().upcast(), 380)]);
+    root.append(&body);
+
+    let state = Rc::new(RefCell::new(State {
+        lines: Vec::new(),
+        judged: -1.0,
+        last_chapter: f64::NEG_INFINITY,
+        recording: None,
+        busy: false,
+        last_summary: None,
+        summary_lines: 0,
+    }));
+    let add_history = {
+        let (history, no_history) = (history.clone(), no_history.clone());
+        Rc::new(move |text: String| {
+            no_history.set_visible(false);
+            let t = glib::DateTime::now_local().ok().and_then(|d| d.format("%H:%M").ok()).map(|s| s.to_string()).unwrap_or_default();
+            let row = wrap(&format!("{t} · {text}"), &["t11", "text2"]);
+            history.prepend(&row);
+        })
+    };
+    // a chapter the Director did alone: with its undo
+    let done_row = {
+        let (done, no_done, add_history) = (done.clone(), no_done.clone(), add_history.clone());
+        Rc::new(move |at: f64, title: String| {
+            no_done.set_visible(false);
+            let row = hbox(8);
+            row.add_css_class("perf-panel");
+            let l = wrap(&trf("Chapter at {time}: {title}", &[("time", clock(at)), ("title", title.clone())]), &["t12", "text2"]);
+            row.append(&l);
+            let undo = gtk::Button::builder().label(tr("Undo")).css_classes(["after-btn"]).valign(gtk::Align::Center).build();
+            row.append(&undo);
+            done.prepend(&row);
+            let (row, add_history) = (row.clone(), add_history.clone());
+            undo.connect_clicked(move |b| {
+                b.set_sensitive(false);
+                let (row, add_history, title2) = (row.clone(), add_history.clone(), title.clone());
+                off_thread(
+                    move || call_engine("record.unmark", json!({"at_s": at, "label": title2})),
+                    move |r| match r {
+                        Ok(_) => {
+                            row.set_sensitive(false);
+                            add_history(trf("Undone: chapter at {time}", &[("time", clock(at))]));
+                        }
+                        Err(e) => add_history(e),
+                    },
+                );
+            });
+        })
+    };
+    // a proposal waiting for the person
+    let proposal_row = {
+        let (proposals, no_proposal, add_history) = (proposals.clone(), no_proposal.clone(), add_history.clone());
+        Rc::new(move |at: f64, title: String| {
+            no_proposal.set_visible(false);
+            let row = hbox(8);
+            row.add_css_class("perf-panel");
+            let l = wrap(&trf("New subject at {time}: {title}", &[("time", clock(at)), ("title", title.clone())]), &["t12", "text2"]);
+            row.append(&l);
+            let yes = gtk::Button::builder().label(tr("Mark chapter")).css_classes(["after-btn", "primary"]).valign(gtk::Align::Center).build();
+            let no = gtk::Button::builder().label(tr("Ignore")).css_classes(["after-btn"]).valign(gtk::Align::Center).build();
+            row.append(&yes);
+            row.append(&no);
+            proposals.prepend(&row);
+            {
+                let (row, proposals, add_history, title) = (row.clone(), proposals.clone(), add_history.clone(), title.clone());
+                no.connect_clicked(move |_| {
+                    proposals.remove(&row);
+                    add_history(trf("Ignored: {title}", &[("title", title.clone())]));
+                });
+            }
+            let (row, proposals, add_history) = (row.clone(), proposals.clone(), add_history.clone());
+            yes.connect_clicked(move |b| {
+                b.set_sensitive(false);
+                let (row, proposals, add_history, t2, title) = (row.clone(), proposals.clone(), add_history.clone(), title.clone(), title.clone());
+                off_thread(
+                    move || call_engine("record.mark", json!({"label": t2, "at_s": at})),
+                    move |r| match r {
+                        Ok(_) => {
+                            proposals.remove(&row);
+                            add_history(trf("Chapter marked at {time}: {title}", &[("time", clock(at)), ("title", title)]));
+                        }
+                        Err(e) => add_history(e),
+                    },
+                );
+            });
+        })
+    };
+    // the judging: one line at a time, in order, never two at once; after each answer the next line (the summary
+    // now and then in between)
+    type Pump = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let pump: Pump = Rc::new(RefCell::new(None));
+    let again = {
+        let pump = pump.clone();
+        move || {
+            let p = pump.borrow().clone();
+            if let Some(p) = p {
+                p();
+            }
+        }
+    };
+    {
+        let (state, autonomy, allow_marks, note, summary) = (state.clone(), autonomy.clone(), allow_marks.clone(), note.clone(), summary.clone());
+        let (proposal_row, done_row, add_history) = (proposal_row.clone(), done_row.clone(), add_history.clone());
+        let again = Rc::new(again);
+        let f: Rc<dyn Fn()> = Rc::new(move || {
+            let level = autonomy.get();
+            if level == Autonomy::Manual {
+                return;
+            }
+            let Some(bin) = crate::captions::transcriber() else {
+                note.set_label(tr("The local model (kalango-agente) is not installed here: the Director needs it."));
+                return;
+            };
+            let mut st = state.borrow_mut();
+            if st.busy {
+                return;
+            }
+            // a summary now and then (also when it only watches)
+            if st.lines.len() > st.summary_lines + 3 && st.last_summary.is_none_or(|t| t.elapsed() >= SUMMARY_EVERY) {
+                st.busy = true;
+                st.last_summary = Some(Instant::now());
+                st.summary_lines = st.lines.len();
+                let input = json!({"falas": st.lines.iter().map(|(at, t)| json!({"at_s": at, "texto": t})).collect::<Vec<_>>()});
+                drop(st);
+                let (state, summary, again) = (state.clone(), summary.clone(), again.clone());
+                off_thread(
+                    move || ask(&bin, &input),
+                    move |r| {
+                        state.borrow_mut().busy = false;
+                        if let Some(s) = r.ok().and_then(|v| v["resumo"].as_str().map(str::to_string)).filter(|s| !s.is_empty()) {
+                            summary.set_label(&s);
+                        }
+                        again();
+                    },
+                );
+                return;
+            }
+            if level < Autonomy::Proposes {
+                return;
+            }
+            let Some((before, now, at)) = next_window(&st.lines, st.judged) else { return };
+            st.judged = at;
+            if before.is_empty() || at - st.last_chapter < COOLDOWN_S {
+                // the first words (nothing to compare with yet), or just after a chapter: the next line
+                drop(st);
+                again();
+                return;
+            }
+            st.busy = true;
+            drop(st);
+            let (state, allow_marks, note, autonomy, again) = (state.clone(), allow_marks.clone(), note.clone(), autonomy.clone(), again.clone());
+            let (proposal_row, done_row, add_history) = (proposal_row.clone(), done_row.clone(), add_history.clone());
+            off_thread(
+                move || ask(&bin, &json!({"antes": before, "agora": now})),
+                move |r| {
+                    let v = match r {
+                        Ok(v) => v,
+                        Err(e) => {
+                            state.borrow_mut().busy = false;
+                            note.set_label(&trf("The local model did not answer: {why}", &[("why", e)]));
+                            return;
+                        }
+                    };
+                    note.set_label("");
+                    let (Some(true), Some(at), Some(title)) = (v["novo"].as_bool(), v["at_s"].as_f64(), v["titulo"].as_str().map(str::to_string))
+                    else {
+                        state.borrow_mut().busy = false;
+                        again();
+                        return;
+                    };
+                    {
+                        let mut st = state.borrow_mut();
+                        st.busy = false;
+                        st.last_chapter = at;
+                    }
+                    if autonomy.get() == Autonomy::Acts && allow_marks.is_active() {
+                        let (done_row, add_history, t2, title) = (done_row.clone(), add_history.clone(), title.clone(), title.clone());
+                        off_thread(
+                            move || call_engine("record.mark", json!({"label": t2, "at_s": at})),
+                            move |r| match r {
+                                Ok(_) => {
+                                    done_row(at, title.clone());
+                                    add_history(trf("Marked alone at {time}: {title}", &[("time", clock(at)), ("title", title)]));
+                                }
+                                Err(e) => add_history(e),
+                            },
+                        );
+                    } else {
+                        add_history(trf("Proposed: {title} ({time})", &[("title", title.clone()), ("time", clock(at))]));
+                        proposal_row(at, title);
+                    }
+                    again();
+                },
+            );
+        });
+        *pump.borrow_mut() = Some(f);
+    }
+    // what the captions hear during a recording
+    {
+        let (state, pump) = (state.clone(), pump.clone());
+        crate::captions::on_line(move |at, text| {
+            {
+                let mut st = state.borrow_mut();
+                // a new recording starts a new session
+                let path = crate::captions::recording_now().map(|(p, _)| p);
+                if path != st.recording && !st.busy {
+                    *st = State {
+                        lines: Vec::new(),
+                        judged: -1.0,
+                        last_chapter: f64::NEG_INFINITY,
+                        recording: path,
+                        busy: false,
+                        last_summary: None,
+                        summary_lines: 0,
+                    };
+                }
+                st.lines.push((at, text.to_string()));
+            }
+            let p = pump.borrow().clone();
+            if let Some(p) = p {
+                p();
+            }
+        });
+    }
+    // the captions' state, as it changes
+    {
+        let cap_state = cap_state.clone();
+        glib::timeout_add_seconds_local(1, move || {
+            let on = crate::captions::listening();
+            cap_state.set_label(if on {
+                tr("Captions are on: the Director hears what is said (on this computer).")
+            } else {
+                tr("Captions are off: the Director listens through them. Turn them on on the Captions page.")
+            });
+            glib::ControlFlow::Continue
+        });
+    }
+    root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(at: &[f64]) -> Vec<(f64, String)> {
+        at.iter().map(|t| (*t, format!("fala {t}"))).collect()
+    }
+
+    #[test]
+    fn each_line_is_judged_once_with_the_next_and_the_minute_before() {
+        let l = lines(&[0.0, 4.0]);
+        assert!(next_window(&l, -1.0).is_none(), "the lines after it have not come yet");
+        let l = lines(&(0..30).map(|i| i as f64 * 4.0).collect::<Vec<_>>());
+        let (before, now, at) = next_window(&l, -1.0).unwrap();
+        assert!(before.is_empty(), "the first line has nothing before it");
+        assert_eq!((now.len(), at), (3, 0.0));
+        let (before, now, at) = next_window(&l, 64.0).unwrap();
+        assert_eq!(at, 68.0, "the next line after the one judged");
+        assert_eq!((now[0]["at_s"].clone(), now[2]["at_s"].clone()), (json!(68.0), json!(76.0)));
+        assert_eq!(before.first().unwrap()["at_s"], 8.0, "the minute before");
+        assert_eq!(before.last().unwrap()["at_s"], 64.0);
+        assert!(next_window(&l, 108.0).is_none(), "the last lines wait for two after them");
+    }
+
+    fn texts(w: &gtk::Widget, out: &mut Vec<String>) {
+        if let Some(l) = w.downcast_ref::<gtk::Label>() {
+            out.push(l.text().to_string());
+        }
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            texts(&x, out);
+            c = x.next_sibling();
+        }
+    }
+
+    /// The whole page with the real local model: speech about a garden, then about bread, comes as the captions would
+    /// send it (4 s pieces); the Director proposes one chapter, where the bread starts, and nothing during the garden.
+    #[test]
+    #[ignore = "needs a display and the real local model: DISPLAY, KALANGO_AGENTE and KALANGO_LLAMA_SERVER"]
+    fn the_page_proposes_a_chapter_where_the_subject_changes() {
+        gtk::init().expect("a display");
+        let page = page();
+        let falas = [
+            "Oi pessoal, bem-vindos a mais um vídeo",
+            "hoje eu vou mostrar como montar uma horta",
+            "pequena na varanda de casa",
+            "primeiro escolha vasos com furos no fundo",
+            "para a água escorrer bem",
+            "a terra precisa ser leve",
+            "misture com um pouco de areia",
+            "manjericão e cebolinha são os mais fáceis",
+            "regue de manhã cedo, nunca no sol forte",
+            "agora mudando de assunto, vamos falar",
+            "da receita de pão caseiro",
+            "você vai precisar de farinha, fermento, água e sal",
+            "misture tudo e sove a massa por dez minutos",
+            "deixe a massa descansar por uma hora",
+        ];
+        for (i, f) in falas.iter().enumerate() {
+            crate::captions::tell(i as f64 * 4.0, f);
+        }
+        let prefix = tr("New subject at {time}: {title}").split("{time}").next().unwrap().to_string();
+        let ctx = glib::MainContext::default();
+        let t0 = Instant::now();
+        let mut found: Vec<String> = Vec::new();
+        while t0.elapsed() < Duration::from_secs(120) {
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+            let mut all = Vec::new();
+            texts(page.upcast_ref(), &mut all);
+            found = all.into_iter().filter(|t| t.starts_with(&prefix)).collect();
+            if !found.is_empty() && t0.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+        }
+        eprintln!("proposals: {found:?}");
+        let mut all = Vec::new();
+        texts(page.upcast_ref(), &mut all);
+        eprintln!("page: {:?}", all.iter().filter(|t| t.contains("modelo") || t.contains("model") || t.contains(':')).collect::<Vec<_>>());
+        assert_eq!(found.len(), 1, "one chapter: {found:?}");
+        assert!(found[0].contains("0:36"), "where the bread starts: {found:?}");
+        assert!(found[0].to_lowercase().contains("pão") || found[0].to_lowercase().contains("receita"), "{found:?}");
+    }
+
+    #[test]
+    fn autonomy_is_ordered() {
+        assert!(Autonomy::Manual < Autonomy::Watches && Autonomy::Watches < Autonomy::Proposes && Autonomy::Proposes < Autonomy::Acts);
+    }
+}
