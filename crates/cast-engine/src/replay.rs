@@ -164,6 +164,25 @@ mod tests {
         assert!(r.snapshot().len() <= 10);
     }
 
+    /// The memory a full replay buffer takes (resident, not just reserved): `cargo test -p cast-engine
+    /// replay_memory -- --ignored --nocapture`. The numbers go to docs/DESEMPENHO.md.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn replay_memory() {
+        for (kbps, fps, name) in [(6_000u32, 30u64, "Trabalho/Podcast 6 Mbit/s"), (15_000, 60, "Gamer 15 Mbit/s")] {
+            let before = crate::stats::rss_mb();
+            let mut r = Ring::new(120, Ring::bytes_for(120, kbps));
+            let reserved = Ring::bytes_for(120, kbps) as f64 / 1e6;
+            let frame = vec![7u8; (u64::from(kbps) * 1000 / 8 / fps) as usize];
+            for i in 0..(150 * fps) {
+                r.push_video(&frame, i * 1_000_000_000 / fps, i % (2 * fps) == 0);
+            }
+            let after = crate::stats::rss_mb();
+            println!("{name}: reservado {reserved:.0} MB, residente +{:.0} MB, {:.0} s guardados", after - before, r.held_s());
+            assert!(after - before < reserved + 16.0);
+        }
+    }
+
     #[test]
     fn sizes_follow_the_bitrate_within_limits() {
         assert_eq!(Ring::bytes_for(120, 12_000), 270_000_000);

@@ -85,7 +85,10 @@ fn open_in(bin: &str, file: &Path) {
     // the app starts as the person's own program, off the GTK thread
     let (bin, file) = (bin.to_string(), file.to_path_buf());
     std::thread::spawn(move || {
-        let _ = std::process::Command::new(bin).arg(file).spawn();
+        // this thread waits for the app (no zombie left when it closes)
+        if let Ok(mut c) = std::process::Command::new(bin).arg(file).spawn() {
+            let _ = c.wait();
+        }
     });
 }
 
@@ -427,7 +430,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             let marks = cast_core::markers::read(&r.path);
             let name = r.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let text = cast_core::markers::chapters_markdown(&name, &marks);
-            let dialog = gtk::FileDialog::builder().title(tr("Save the chapters")).initial_name(format!("{name} · capítulos.md")).modal(true).build();
+            let dialog = gtk::FileDialog::builder().title(tr("Save the chapters")).initial_name(format!("{name} · {}.md", tr("chapters"))).modal(true).build();
             if let Some(dir) = r.path.parent() {
                 dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
             }

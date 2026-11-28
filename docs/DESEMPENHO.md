@@ -30,6 +30,18 @@ Como ler estes números (leia antes de citá-los):
 - A saída foi conferida **só por estrutura** (quadros não vazios, o primeiro é IDR, o IDR forçado aparece). Os arquivos
   **não foram decodificados** nem comparados com a origem: qualidade de imagem não foi avaliada.
 
+### Buffer de replay (memória)
+
+Medido com `cargo test -p cast-engine replay_memory -- --ignored --nocapture` (o anel cheio de 2 min, de verdade):
+
+| Ritmo | Reservado | Residente | Guardado |
+|---|---|---|---|
+| 6 Mbit/s (Trabalho, Podcast) | 135 MB | +108 MB | 120 s |
+| 15 Mbit/s (Gamer) | 338 MB | +269 MB | 120 s |
+
+Por isso o buffer vem ligado só no perfil Gamer (o de clipes); nos outros a pessoa liga em Desempenho › Energia e
+leveza. O anel é alocado uma vez no começo da gravação; não há alocação por quadro (cada amostra é copiada para ele).
+
 ## 2. Como medir
 
 Faça os testes pelo diretório de alvo persistente (`CARGO_TARGET_DIR`) e em `debug`; use `--release` só para

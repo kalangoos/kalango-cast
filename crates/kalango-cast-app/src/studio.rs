@@ -807,6 +807,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let cursor_check = gtk::CheckButton::builder().label(tr("Capture the cursor")).active(true).build();
     // the ISO sound files' choice: the state behind the Audio page's "Own ISO track" column
     let iso_check = gtk::CheckButton::new();
+    // the replay buffer's choice: the state behind Performance's switch (the profile sets where it starts)
+    let replay_check = gtk::CheckButton::new();
     let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
     for (name, ic, sw) in [(tr("Computer sound"), "volume", &desktop_switch), (tr("Microphone"), "mic", &mic_switch)] {
         let ch = hbox(10);
@@ -1019,7 +1021,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         } else if s == Section::Audio {
             stack.add_named(&page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone(), iso_check.clone())), Some(s.key()));
         } else if s == Section::Performance {
-            stack.add_named(&page_scroll(&crate::performance::page()), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::performance::page(replay_check.clone())), Some(s.key()));
         } else if s != Section::Studio && s != Section::Recording {
             stack.add_named(&page_scroll(&later_page(s)), Some(s.key()));
         }
@@ -1140,6 +1142,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         mic_switch,
         cursor_check,
         iso_check: iso_check.clone(),
+        replay_check: replay_check.clone(),
         scrim,
         out_folder,
         file_label,

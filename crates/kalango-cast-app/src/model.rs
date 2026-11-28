@@ -157,9 +157,10 @@ impl Profile {
 
     pub fn preset(self) -> Preset {
         match self {
-            Profile::Gamer => Preset { fps: 60, bitrate_kbps: 15_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false },
-            Profile::Work => Preset { fps: 30, bitrate_kbps: 6_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false },
-            Profile::Podcast => Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true, cursor: true, iso_audio: false },
+            // the replay buffer (2 min in memory, ~270 MB at 15 Mbit/s) comes on for games, the profile with clips
+            Profile::Gamer => Preset { fps: 60, bitrate_kbps: 15_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false, replay: true },
+            Profile::Work => Preset { fps: 30, bitrate_kbps: 6_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false, replay: false },
+            Profile::Podcast => Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true, cursor: true, iso_audio: false, replay: false },
         }
     }
 }
@@ -175,6 +176,8 @@ pub struct Preset {
     pub cursor: bool,
     /// Each sound also in a file of its own (the Audio page's "Own ISO track").
     pub iso_audio: bool,
+    /// The last 2 minutes kept in memory to save as a clip (Performance › Energy and lightness).
+    pub replay: bool,
 }
 
 /// What the person chose to record: becomes `record.start`'s parameters.
@@ -197,7 +200,7 @@ impl StartConfig {
             "mic": self.preset.mic,
             "cursor": self.preset.cursor,
             // the last 2 minutes stay in memory to save as a clip (record.replay)
-            "replay_s": REPLAY_S,
+            "replay_s": if self.preset.replay { REPLAY_S } else { 0 },
             "iso_audio": self.preset.iso_audio,
         })
     }
@@ -990,7 +993,7 @@ mod tests {
             assert_eq!(o.desktop_audio == Some(cast_engine::AudioChoice::Default), p.preset().desktop_audio);
             assert_eq!(o.mic == Some(cast_engine::AudioChoice::Default), p.preset().mic);
             assert_eq!(o.cursor, p.preset().cursor);
-            assert_eq!(o.replay_s, REPLAY_S, "the engine keeps the replay buffer the app asks for");
+            assert_eq!(o.replay_s, if p.preset().replay { REPLAY_S } else { 0 }, "the engine keeps the replay buffer the app asks for");
             assert!(!o.iso_audio);
         }
         // the pointer can be left out of the picture

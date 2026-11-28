@@ -838,6 +838,10 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
         // each sound also in a file of its own: said, since it is more files with the person's sound
         facts.push((tr("ISO sound files"), tr("one per sound, next to the file").to_string()));
     }
+    if o.replay_s > 0 {
+        // the last seconds kept in memory: said, since they can become a clip without another approval
+        facts.push((tr("Replay buffer"), trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", o.replay_s.to_string())])));
+    }
     facts
     .iter()
     .map(|(label, value)| format!("{label}: {value}"))
@@ -2003,6 +2007,9 @@ mod tests {
         assert!(!describe(&o).contains(tr("ISO sound files")));
         o.iso_audio = true;
         assert!(describe(&o).lines().any(|l| l.starts_with(tr("ISO sound files"))), "{}", describe(&o));
+        assert!(!describe(&o).contains(tr("Replay buffer")));
+        o.replay_s = 120;
+        assert!(describe(&o).lines().any(|l| l.starts_with(tr("Replay buffer")) && l.contains("120")), "the approval says the replay buffer");
         assert!(parse_start(&json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": "/tmp/a.mp4", "iso_audio": "yes"})).is_err());
         let paths = o.iso_paths(&["Microphone".into(), "Desktop".into()]);
         assert_eq!(paths.len(), 2);

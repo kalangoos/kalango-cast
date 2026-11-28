@@ -15,6 +15,8 @@ path = "src/main.rs"
 [dependencies]
 async-channel = "2.5.0"
 cast-core.workspace = true
+# the Audio page's meters: Kalango Cast's own PipeWire capture (no subprocess)
+cast-capture.workspace = true
 # only the capability probe for the first use's test of the machine (opens the encoders' libraries, no file, no network)
 cast-encode.workspace = true
 cast-mux.workspace = true

@@ -5,8 +5,7 @@
 //! belong to Kalango Audio, which the page opens.
 
 use std::cell::RefCell;
-use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -19,22 +18,35 @@ use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 /// The meters' floor, dBFS.
 const FLOOR_DB: f64 = -60.0;
 
-/// The peak of 16-bit little-endian samples, dBFS (`FLOOR_DB` for silence).
-pub fn peak_db(pcm: &[u8]) -> f64 {
-    let peak = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
-    if peak == 0 {
+/// The peak of float samples, dBFS (`FLOOR_DB` for silence).
+pub fn peak_db(pcm: &[f32]) -> f64 {
+    let peak = pcm.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if peak <= 0.0 {
         return FLOOR_DB;
     }
-    (20.0 * (f64::from(peak) / 32768.0).log10()).max(FLOOR_DB)
+    (20.0 * f64::from(peak).log10()).clamp(FLOOR_DB, 6.0)
 }
 
-/// A level meter process: `pw-record` at 8 kHz mono to stdout (the computer's sound with `sink`).
-fn meter(sink: bool) -> Option<Child> {
-    let mut c = Command::new("pw-record");
-    if sink {
-        c.args(["-P", "{ stream.capture.sink=true }"]);
+/// The meters' sink on Kalango Cast's own sound capture (the engine's PipeWire streams, in Rust): the peak of every
+/// 0,1 s of each stream goes to the page. No allocation per buffer; a full channel drops the reading, never blocks.
+struct MeterSink {
+    tx: async_channel::Sender<(usize, f64)>,
+    peak: [f32; 2],
+    frames: [usize; 2],
+}
+
+impl cast_capture::audio::AudioSink for MeterSink {
+    fn samples(&mut self, index: usize, pcm: &[f32], frames: usize, _first_ns: i64) {
+        let Some(i) = (index < 2).then_some(index) else { return };
+        self.peak[i] = pcm.iter().fold(self.peak[i], |m, v| m.max(v.abs()));
+        self.frames[i] += frames;
+        if self.frames[i] >= 4800 {
+            let db = peak_db(&[self.peak[i]]);
+            let _ = self.tx.try_send((i, db));
+            self.peak[i] = 0.0;
+            self.frames[i] = 0;
+        }
     }
-    c.args(["--rate", "8000", "--channels", "1", "--format", "s16", "-"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()
 }
 
 /// The default device's description (`wpctl`), off the GTK thread.
@@ -157,8 +169,11 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
         open.set_tooltip_text(Some(tr("Kalango Audio is not installed.")));
     }
     open.connect_clicked(|_| {
+        // the app runs on its own; this thread waits for it (no zombie)
         std::thread::spawn(|| {
-            let _ = Command::new("kalango-audio").spawn();
+            if let Ok(mut c) = Command::new("kalango-audio").spawn() {
+                let _ = c.wait();
+            }
         });
     });
     head.append(&open);
@@ -274,50 +289,54 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
         });
     }
     // meters while the page is open, only for the sounds the Studio takes
-    let procs: Rc<RefCell<Vec<Child>>> = Rc::new(RefCell::new(Vec::new()));
+    let capture: Rc<RefCell<Option<cast_capture::audio::AudioCapture>>> = Rc::new(RefCell::new(None));
     let stop_all = {
-        let procs = procs.clone();
+        let capture = capture.clone();
         move || {
-            for mut c in procs.borrow_mut().drain(..) {
-                let _ = c.kill();
-                let _ = c.wait();
+            if let Some(c) = capture.borrow_mut().take() {
+                c.stop();
             }
         }
     };
     let start: Rc<dyn Fn()> = {
-        let (procs, stop_all) = (procs.clone(), stop_all.clone());
+        let (capture, stop_all) = (capture.clone(), stop_all.clone());
         let (mic, desktop) = (mic.clone(), desktop.clone());
         Rc::new(move || {
             stop_all();
-            for (on, sink, bar, db) in [(mic.is_active(), false, mic_bar.clone(), mic_db.clone()), (desktop.is_active(), true, desk_bar.clone(), desk_db.clone())] {
+            use cast_capture::audio::AudioTarget;
+            let mut targets = Vec::new();
+            let mut bars = Vec::new();
+            for (on, target, bar, db) in [
+                (mic.is_active(), AudioTarget::Mic { source: None }, mic_bar.clone(), mic_db.clone()),
+                (desktop.is_active(), AudioTarget::Desktop { sink: None }, desk_bar.clone(), desk_db.clone()),
+            ] {
                 bar.set_value(0.0);
                 db.set_label(if on { "…" } else { tr("off") });
-                if !on {
-                    continue;
+                if on {
+                    targets.push(target);
+                    bars.push((bar, db));
                 }
-                let Some(mut child) = meter(sink) else {
-                    db.set_label(tr("no meter"));
-                    continue;
-                };
-                let Some(mut out) = child.stdout.take() else { continue };
-                procs.borrow_mut().push(child);
-                let (tx, rx) = async_channel::bounded::<f64>(4);
-                std::thread::spawn(move || {
-                    // 0,1 s at 8 kHz mono s16
-                    let mut buf = [0u8; 1600];
-                    while out.read_exact(&mut buf).is_ok() {
-                        if tx.send_blocking(peak_db(&buf)).is_err() {
-                            break;
-                        }
-                    }
-                });
-                glib::spawn_future_local(async move {
-                    while let Ok(d) = rx.recv().await {
-                        bar.set_value((d - FLOOR_DB) / (6.0 - FLOOR_DB));
-                        db.set_label(&if d <= FLOOR_DB { "−∞ dB".to_string() } else { format!("{} dB", d.round() as i64).replace('-', "−") });
-                    }
-                });
             }
+            if targets.is_empty() {
+                return;
+            }
+            let (tx, rx) = async_channel::bounded::<(usize, f64)>(16);
+            match cast_capture::audio::AudioCapture::start(targets, Box::new(MeterSink { tx, peak: [0.0; 2], frames: [0; 2] })) {
+                Ok(c) => *capture.borrow_mut() = Some(c),
+                Err(_) => {
+                    for (_, db) in &bars {
+                        db.set_label(tr("no meter"));
+                    }
+                    return;
+                }
+            }
+            glib::spawn_future_local(async move {
+                while let Ok((i, d)) = rx.recv().await {
+                    let Some((bar, db)) = bars.get(i) else { continue };
+                    bar.set_value((d - FLOOR_DB) / (6.0 - FLOOR_DB));
+                    db.set_label(&if d <= FLOOR_DB { "−∞ dB".to_string() } else { format!("{} dB", d.round() as i64).replace('-', "−") });
+                }
+            });
         })
     };
     {
@@ -361,12 +380,28 @@ mod tests {
 
     #[test]
     fn peaks_are_in_dbfs() {
-        assert_eq!(peak_db(&[0, 0, 0, 0]), FLOOR_DB);
-        let full = i16::MAX.to_le_bytes();
-        assert!(peak_db(&[full[0], full[1]]).abs() < 0.01);
-        let half = (i16::MAX / 2).to_le_bytes();
-        assert!((peak_db(&[half[0], half[1], 0, 0]) + 6.02).abs() < 0.05);
-        let neg = i16::MIN.to_le_bytes();
-        assert!(peak_db(&neg) >= 0.0 - 1e-9, "the most negative sample is full scale");
+        assert_eq!(peak_db(&[0.0, 0.0]), FLOOR_DB);
+        assert!(peak_db(&[0.0, 1.0]).abs() < 1e-9);
+        assert!((peak_db(&[0.5, -0.25]) + 6.02).abs() < 0.05);
+        assert!((peak_db(&[-0.5]) + 6.02).abs() < 0.05, "a negative peak counts the same");
+        assert_eq!(peak_db(&[1e-9]), FLOOR_DB);
+    }
+
+    #[test]
+    fn the_meter_sends_a_reading_every_tenth_of_a_second() {
+        use cast_capture::audio::AudioSink;
+        let (tx, rx) = async_channel::bounded(16);
+        let mut m = MeterSink { tx, peak: [0.0; 2], frames: [0; 2] };
+        let loud = vec![0.5f32; 960 * 2];
+        for _ in 0..4 {
+            m.samples(1, &loud, 960, 0);
+        }
+        assert!(rx.try_recv().is_err(), "under 4800 frames: nothing yet");
+        m.samples(1, &loud, 960, 0);
+        let (i, db) = rx.try_recv().unwrap();
+        assert_eq!(i, 1);
+        assert!((db + 6.02).abs() < 0.05);
+        m.samples(5, &loud, 960, 0);
+        assert!(rx.try_recv().is_err(), "an unknown stream is ignored");
     }
 }

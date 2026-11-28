@@ -378,7 +378,8 @@ async fn set_profile(profile: &str) -> Result<(), String> {
 }
 
 /// The page.
-pub fn page() -> gtk::Box {
+/// `replay` is the Studio's replay buffer choice.
+pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     let root = vbox(0);
     root.add_css_class("after-page");
     // header
@@ -579,6 +580,9 @@ pub fn page() -> gtk::Box {
     };
     switch_row(tr("Preview at 30 fps when the window is not in focus"), false, false, tr("The live preview is not in the engine yet."));
     switch_row(tr("Pause thumbnails of scenes out of view"), false, false, tr("Scene thumbnails are not in the engine yet."));
+    // measured (docs/DESEMPENHO.md): the full buffer takes ~110 MB at 6 Mbit/s and ~270 MB at 15 Mbit/s
+    let replay_sw = switch_row(tr("Replay buffer: the last 2 min in memory to save as a clip (~110 MB at 6 Mbit/s, ~270 MB at 15 Mbit/s)"), replay.is_active(), true, "");
+    replay.bind_property("active", &replay_sw, "active").bidirectional().sync_create().build();
     let settings = gtk::Settings::default();
     let reduced = switch_row(tr("Reduced animations (follows the system)"), settings.as_ref().is_some_and(|s| !s.is_gtk_enable_animations()), true, "");
     if let Some(s) = settings {

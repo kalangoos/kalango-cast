@@ -88,6 +88,8 @@ pub(crate) struct Widgets {
     pub(crate) cursor_check: gtk::CheckButton,
     /// Each sound also in a file of its own (bound to the Audio page's "Own ISO track").
     pub(crate) iso_check: gtk::CheckButton,
+    /// The replay buffer's choice (bound to Performance › Energy and lightness).
+    pub(crate) replay_check: gtk::CheckButton,
     /// Dims the window while a dialog is open.
     pub(crate) scrim: gtk::Box,
     /// The output folder, shared with the "After recording" page.
@@ -379,6 +381,7 @@ impl App {
         let preset = self.model.borrow().profile.preset();
         self.w.desktop_switch.set_active(preset.desktop_audio);
         self.w.mic_switch.set_active(preset.mic);
+        self.w.replay_check.set_active(preset.replay);
     }
 
     /// Starts (or finds) the daemon without blocking the window.
@@ -572,6 +575,7 @@ impl App {
         preset.mic = self.w.mic_switch.is_active();
         preset.cursor = self.w.cursor_check.is_active();
         preset.iso_audio = self.w.iso_check.is_active();
+        preset.replay = self.w.replay_check.is_active();
         Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset })
     }
 
