@@ -1160,7 +1160,7 @@ button.studio-btn.swap { min-height: 36px; background: alpha(@k_accent, 0.35); c
 .scenes-head { padding: 0 8px 8px 8px; }
 .scenes .caps { margin: 10px 8px 6px 8px; }
 .scenes-head .caps { margin: 0 0 0 8px; }
-button.scene { padding: 8px 10px; border-radius: 6px; background: transparent; border: none; box-shadow: none; }
+button.scene { padding: 8px 10px; border-radius: 6px; background: transparent; border: none; box-shadow: none; color: @k_text; }
 button.scene:hover { background: @k_control2; }
 button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 0 @k_red; }
 .scene-thumb { border-radius: 4px; border: 1px solid @k_border; background: @k_panel; }
@@ -1201,7 +1201,7 @@ button.approve-opt.on { background: @k_raised; color: @k_text; }
 button.banner-ok { min-height: 24px; padding: 0 12px; border-radius: 4px; background: transparent; border: none; box-shadow: none; color: @k_text2; font-size: 11px; font-weight: 500; }
 button.banner-ok:hover { background: @k_control; }
 list.sources { background: transparent; }
-list.sources row { min-height: 40px; border-radius: 6px; padding: 0 4px 0 10px; margin: 0 0 2px 0; }
+list.sources row { min-height: 40px; border-radius: 6px; padding: 0 4px 0 10px; margin: 0 0 2px 0; color: @k_text; }
 .source-tile { border-radius: 4px; background: @k_control; }
 .dim-fg { color: @k_dim; }
 .teal-fg { color: @k_teal; }

@@ -170,15 +170,18 @@ pub fn run() -> glib::ExitCode {
 }
 
 fn build(application: &gtk::Application) {
+    // decide the theme first (it reads the system's preference), then put GTK's own widgets in the same one: a dark
+    // GTK theme under light tokens leaves the buttons' text white on white
+    let light = crate::ui::style::wants_light();
     if let Some(settings) = gtk::Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(true);
+        settings.set_gtk_application_prefer_dark_theme(!light);
     }
     let provider = gtk::CssProvider::new();
     // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     provider.load_from_string(&format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        crate::ui::style::css(crate::ui::style::wants_light()),
+        crate::ui::style::css(light),
         crate::studio::CSS,
         crate::first_use::CSS,
         crate::after_recording::CSS,
