@@ -1,6 +1,7 @@
 //! Tone and Chip (copied from the Kalango Mind app, know-app/src/vm.rs).
 #![allow(dead_code)]
 
+#[allow(unused_imports)]
 use cast_core::tr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,0 +1,945 @@
+//! The window of the Kalango Cast as the Design System draws it (page "34 · Kalango Cast", frame "Estúdio"): the rail and
+//! the toolbar of the sibling apps (Mind, Train), the session bar, the scenes column, the preview and the program, the
+//! markers, the sources, the mixer, the output health and the Director's strip. Every number here comes from the
+//! design (`scripts/arvore.py`); the widgets the app's logic drives (`app.rs`) keep their names, only their place
+//! changes. What the engine does not do yet shows the true empty state, never made-up data.
+
+use cast_core::tr;
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+
+use crate::app::{Widgets, LOGO};
+use crate::model::Profile;
+use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
+
+/// The rail's destinations, in the design's order (Ajustes sits apart at the foot).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    Studio,
+    SceneEditor,
+    Audio,
+    Recording,
+    Broadcast,
+    Director,
+    Captions,
+    AfterRecording,
+    Performance,
+    Control,
+    Settings,
+}
+
+impl Section {
+    pub const RAIL: [Section; 10] = [
+        Section::Studio,
+        Section::SceneEditor,
+        Section::Audio,
+        Section::Recording,
+        Section::Broadcast,
+        Section::Director,
+        Section::Captions,
+        Section::AfterRecording,
+        Section::Performance,
+        Section::Control,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Section::Studio => "studio",
+            Section::SceneEditor => "scene-editor",
+            Section::Audio => "audio",
+            Section::Recording => "recording",
+            Section::Broadcast => "broadcast",
+            Section::Director => "director",
+            Section::Captions => "captions",
+            Section::AfterRecording => "after-recording",
+            Section::Performance => "performance",
+            Section::Control => "control",
+            Section::Settings => "settings",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Studio => tr("Studio"),
+            Section::SceneEditor => tr("Scene editor"),
+            Section::Audio => tr("Audio"),
+            Section::Recording => tr("Recording"),
+            Section::Broadcast => tr("Broadcast"),
+            Section::Director => tr("AI Director"),
+            Section::Captions => tr("Captions"),
+            Section::AfterRecording => tr("After recording"),
+            Section::Performance => tr("Performance"),
+            Section::Control => tr("Control"),
+            Section::Settings => tr("Settings"),
+        }
+    }
+
+    /// The icon of the rail (the design's `icon/…`); `None` draws the record mark (two circles in the design).
+    fn icon(self) -> Option<&'static str> {
+        Some(match self {
+            Section::Studio => "video",
+            Section::SceneEditor => "crop",
+            Section::Audio => "sliders",
+            Section::Recording => return None,
+            Section::Broadcast => "broadcast",
+            Section::Director => "spark",
+            Section::Captions => "captions",
+            Section::AfterRecording => "timeline",
+            Section::Performance => "gauge",
+            Section::Control => "keyboard",
+            Section::Settings => "gear",
+        })
+    }
+
+    /// What the page needs from the engine that it does not have yet (said on the page, never hidden).
+    pub fn missing(self) -> &'static str {
+        match self {
+            Section::Studio | Section::Recording | Section::Settings => "",
+            Section::SceneEditor => tr("The engine has no scenes yet: a scene with its sources and their places comes with the scene editor."),
+            Section::Audio => tr("The engine records the computer's sound and the microphone, but has no live mixer yet (levels, voice isolation, tracks)."),
+            Section::Broadcast => tr("The engine records to a file; it does not broadcast to a destination yet."),
+            Section::Director => tr("The AI Director (proposals of cuts, chapters and scenes) is not in the engine yet."),
+            Section::Captions => tr("Live captions are not in the engine yet."),
+            Section::AfterRecording => tr("The list of the past recordings and their chapters is not in the engine yet."),
+            Section::Performance => tr("The numbers of the running recording are on the Studio; the history and the test of the machine come later."),
+            Section::Control => tr("Keyboard shortcuts, the phone and the control by code are not in the engine yet."),
+        }
+    }
+}
+
+/// `(width, height)` of the first window: `$KALANGO_CAST_TAMANHO` (`1792x962`, the design's window) or 1280 × 800.
+pub fn initial_size() -> (i32, i32) {
+    std::env::var("KALANGO_CAST_TAMANHO")
+        .ok()
+        .and_then(|s| {
+            let (a, b) = s.split_once('x')?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        })
+        .unwrap_or((1280, 800))
+}
+
+fn app_icon(px: i32) -> gtk::Image {
+    let img = match gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
+        Ok(t) => gtk::Image::from_paintable(Some(&t)),
+        Err(_) => gtk::Image::new(),
+    };
+    img.set_pixel_size(px);
+    img
+}
+
+/// The record mark of the rail: a ring and a dot (the design draws it with two ellipses, not a vector).
+fn rec_mark(classes: &[&str]) -> gtk::DrawingArea {
+    let d = gtk::DrawingArea::new();
+    d.set_content_width(24);
+    d.set_content_height(24);
+    d.set_can_target(false);
+    for c in classes {
+        d.add_css_class(c);
+    }
+    d.set_draw_func(|w, cr, width, height| {
+        let c = w.color();
+        cr.set_source_rgba(f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), f64::from(c.alpha()));
+        let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
+        cr.set_line_width(1.5);
+        cr.arc(cx, cy, 5.25, 0.0, std::f64::consts::TAU);
+        let _ = cr.stroke();
+        cr.arc(cx, cy, 2.5, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    });
+    d
+}
+
+fn sized(w: &impl IsA<gtk::Widget>, width: i32, height: i32) {
+    w.set_size_request(width, height);
+}
+
+/// A small caps section title of the design (10 px SemiBold, dim).
+fn caps(text: &str) -> gtk::Label {
+    let l = label(text, &["caps"]);
+    line_height(&l, 12);
+    l
+}
+
+/// A panel of the second row (radius 8, surface, border) with its 13 px SemiBold title, an optional subtitle and
+/// whatever goes on the right of the title.
+fn panel(title: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Box, gtk::Box) {
+    let p = vbox(0);
+    p.add_css_class("studio-panel");
+    let head = hbox(8);
+    head.add_css_class("studio-panel-head");
+    let t = label(title, &["t13", "semibold"]);
+    line_height(&t, 16);
+    head.append(&t);
+    if let Some(s) = subtitle {
+        let s = label(s, &["t12", "muted"]);
+        head.append(&s);
+    }
+    head.append(&spacer());
+    p.append(&head);
+    let body = vbox(2);
+    body.add_css_class("studio-panel-body");
+    body.set_vexpand(true);
+    p.append(&body);
+    (p, head, body)
+}
+
+/// A small button of the design that the engine cannot honour yet: drawn, insensitive, with the reason as tooltip.
+fn not_yet_button(text: &str, icon_name: Option<&'static str>, why: &str) -> gtk::Button {
+    let inner = hbox(6);
+    if let Some(i) = icon_name {
+        inner.append(&icon(i, 14, &["muted-fg"]));
+    }
+    if !text.is_empty() {
+        inner.append(&label(text, &["t12"]));
+    }
+    let b = gtk::Button::builder().child(&inner).css_classes(["studio-btn"]).sensitive(false).build();
+    b.set_tooltip_text(Some(why));
+    b
+}
+
+/// The empty state of a region whose data the engine does not give yet.
+fn empty_state(icon_name: &'static str, title: &str, body: &str) -> gtk::Box {
+    let b = vbox(8);
+    b.set_valign(gtk::Align::Center);
+    b.set_halign(gtk::Align::Center);
+    b.set_vexpand(true);
+    b.add_css_class("studio-empty");
+    let tile = hbox(0);
+    tile.add_css_class("studio-empty-tile");
+    tile.set_halign(gtk::Align::Center);
+    tile.append(&icon(icon_name, 40, &["accent-fg"]));
+    b.append(&tile);
+    let t = label(title, &["t13", "semibold"]);
+    t.set_halign(gtk::Align::Center);
+    t.set_xalign(0.5);
+    b.append(&t);
+    let s = label(body, &["t12", "muted"]);
+    s.set_halign(gtk::Align::Center);
+    s.set_xalign(0.5);
+    s.set_justify(gtk::Justification::Center);
+    s.set_wrap(true);
+    s.set_max_width_chars(46);
+    b.append(&s);
+    b
+}
+
+/// The page of a rail destination the engine does not support yet: its title, what it will do and what is missing.
+fn later_page(s: Section) -> gtk::Box {
+    let page = vbox(0);
+    page.add_css_class("studio-later");
+    let bar = vbox(2);
+    bar.add_css_class("session-bar");
+    let crumb = label(tr("Kalango Cast"), &["t11", "muted"]);
+    line_height(&crumb, 13);
+    bar.append(&crumb);
+    let title = label(s.title(), &["t16", "semibold"]);
+    line_height(&title, 19);
+    bar.append(&title);
+    page.append(&bar);
+    page.append(&divider_h());
+    page.append(&empty_state(s.icon().unwrap_or("video"), tr("Not available yet"), s.missing()));
+    page
+}
+
+/// A line of text turned 90° (read from bottom to top, as the design's folded Director strip): GTK 4 labels cannot turn,
+/// so the label sits in a `Fixed` that rotates its child.
+fn vertical_text(text: &str, classes: &[&str]) -> gtk::Fixed {
+    let l = label(text, classes);
+    let (_, natural_w, _, _) = l.measure(gtk::Orientation::Horizontal, -1);
+    let (_, natural_h, _, _) = l.measure(gtk::Orientation::Vertical, -1);
+    let fixed = gtk::Fixed::new();
+    fixed.set_halign(gtk::Align::Center);
+    fixed.set_size_request(natural_h, natural_w);
+    fixed.put(&l, 0.0, 0.0);
+    let t = gtk::gsk::Transform::new()
+        .translate(&gtk::graphene::Point::new(0.0, natural_w as f32))
+        .rotate(-90.0);
+    fixed.set_child_transform(&l, Some(&t));
+    fixed
+}
+
+/// With `$KALANGO_CAST_GEOMETRIA=<file>`: once the window is drawn, writes the box of every widget that has a name or a
+/// class of the Studio (`x y w h`, window coordinates) so a capture can be measured against the design.
+fn write_geometry_later(window: &gtk::ApplicationWindow) {
+    let Some(path) = std::env::var_os("KALANGO_CAST_GEOMETRIA") else { return };
+    let win = window.clone();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(2500), move || {
+        let root: gtk::Widget = win.clone().upcast();
+        let mut out = String::new();
+        fn walk(w: &gtk::Widget, root: &gtk::Widget, out: &mut String, depth: usize) {
+            let name = w.widget_name();
+            let classes: Vec<String> = w.css_classes().iter().map(|c| c.to_string()).collect();
+            let named = !name.starts_with("Gtk") && !name.is_empty();
+            if named || !classes.is_empty() || depth < 6 {
+                if let Some(r) = w.compute_bounds(root) {
+                    let tag = if named { name.to_string() } else { classes.join(".") };
+                    let text = w.downcast_ref::<gtk::Label>().map(|l| format!(" \"{}\"", l.label())).unwrap_or_default();
+                    #[allow(deprecated)]
+                    let (m, p) = (w.style_context().margin(), w.style_context().padding());
+                    let text = if (m.top(), m.bottom(), m.left(), m.right(), p.top(), p.left()) != (0, 0, 0, 0, 0, 0) {
+                        format!("{text} m[{} {} {} {}] p[{} {} {} {}]", m.top(), m.right(), m.bottom(), m.left(), p.top(), p.right(), p.bottom(), p.left())
+                    } else {
+                        text
+                    };
+                    out.push_str(&format!("{}{} {:.0} {:.0} {:.0} {:.0}{}\n", "  ".repeat(depth.min(12)), tag, r.x(), r.y(), r.width(), r.height(), text));
+                }
+            }
+            let mut c = w.first_child();
+            while let Some(ch) = c {
+                if ch.is_visible() {
+                    walk(&ch, root, out, depth + 1);
+                }
+                c = ch.next_sibling();
+            }
+        }
+        walk(&root, &root, &mut out, 0);
+        let _ = std::fs::write(&path, out);
+    });
+}
+
+fn divider_h() -> gtk::Box {
+    let d = hbox(0);
+    d.add_css_class("hline");
+    d
+}
+
+/// The widgets of the window, in the places of the design.
+pub fn build_widgets(application: &gtk::Application) -> Widgets {
+    let (w, h) = initial_size();
+    let window = gtk::ApplicationWindow::builder()
+        .application(application)
+        .title("Kalango Cast")
+        .default_width(w)
+        .default_height(h)
+        .css_classes(["cast"])
+        .build();
+    window.set_size_request(360, 420);
+    gtk::Window::set_default_icon_name(crate::app::APP_ID);
+    // a titlebar of nothing: the window keeps the client-side frame (resize edges) and draws its own toolbar
+    let no_titlebar = hbox(0);
+    no_titlebar.set_visible(false);
+    window.set_titlebar(Some(&no_titlebar));
+
+    // ---- rail (64 px): icon, divider, the 10 destinations, a gap, Ajustes
+    let rail = vbox(4);
+    rail.add_css_class("rail");
+    rail.set_size_request(64, -1);
+    let big = app_icon(36);
+    big.set_halign(gtk::Align::Center);
+    big.set_margin_top(12);
+    rail.append(&big);
+    let div = hbox(0);
+    div.add_css_class("divider");
+    div.set_halign(gtk::Align::Center);
+    rail.append(&div);
+    let stack = gtk::Stack::new();
+    stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+    stack.set_transition_duration(160);
+    stack.set_hexpand(true);
+    stack.set_vexpand(true);
+    let mut navs: Vec<(Section, gtk::Button, gtk::Box)> = Vec::new();
+    let mk_nav = |s: Section| {
+        let b = gtk::Button::new();
+        b.add_css_class("nav");
+        b.set_widget_name(&format!("nav-{}", s.key()));
+        b.set_tooltip_text(Some(s.title()));
+        b.set_halign(gtk::Align::Center);
+        let ov = gtk::Overlay::new();
+        let ic: gtk::Widget = match s.icon() {
+            Some(i) => icon(i, 24, &[]).upcast(),
+            None => rec_mark(&[]).upcast(),
+        };
+        ic.set_size_request(44, 40);
+        ov.set_child(Some(&ic));
+        let marker = hbox(0);
+        marker.add_css_class("nav-marker");
+        marker.set_halign(gtk::Align::Start);
+        marker.set_valign(gtk::Align::Center);
+        marker.set_visible(false);
+        ov.add_overlay(&marker);
+        b.set_child(Some(&ov));
+        b.update_property(&[gtk::accessible::Property::Label(s.title())]);
+        (s, b, marker)
+    };
+    for s in Section::RAIL {
+        let t = mk_nav(s);
+        rail.append(&t.1);
+        navs.push(t);
+    }
+    let gap = vbox(0);
+    gap.set_vexpand(true);
+    rail.append(&gap);
+    let settings = mk_nav(Section::Settings);
+    settings.1.set_margin_bottom(12);
+    rail.append(&settings.1);
+    navs.push(settings);
+    let rail_handle = gtk::WindowHandle::new();
+    rail_handle.set_child(Some(&rail));
+
+    // ---- toolbar (48 px): name, search (300 px), menu, window controls
+    let toolbar = hbox(0);
+    toolbar.add_css_class("toolbar");
+    toolbar.set_widget_name("toolbar");
+    let brand = label(tr("Kalango Cast"), &["app-title"]);
+    brand.set_widget_name("brand");
+    toolbar.append(&brand);
+    toolbar.append(&spacer());
+    let search = hbox(8);
+    search.add_css_class("searchbox");
+    search.set_widget_name("search");
+    search.set_size_request(300, 32);
+    search.set_hexpand(false);
+    search.set_valign(gtk::Align::Center);
+    search.append(&icon("spark", 13, &["accent-fg"]));
+    let entry = gtk::Entry::new();
+    entry.set_placeholder_text(Some(tr("Search or ask the Director: “cut to the screen”")));
+    entry.set_hexpand(true);
+    entry.set_width_chars(1);
+    entry.set_widget_name("search-entry");
+    entry.set_sensitive(false);
+    entry.set_tooltip_text(Some(Section::Director.missing()));
+    search.append(&entry);
+    search.append(&label("Ctrl K", &["kbd"]));
+    search.set_margin_end(10);
+    toolbar.append(&search);
+    let menu = gtk::Button::new();
+    menu.add_css_class("toolbtn");
+    menu.set_widget_name("menu");
+    menu.set_child(Some(&icon("menu", 30, &["text2"])));
+    menu.set_valign(gtk::Align::Center);
+    menu.set_size_request(30, 30);
+    menu.set_tooltip_text(Some(tr("Menu")));
+    toolbar.append(&menu);
+    let controls = hbox(8);
+    controls.set_widget_name("controls");
+    controls.set_margin_start(6);
+    controls.set_valign(gtk::Align::Center);
+    for (name, what) in [("min", "minimize"), ("max", "maximize"), ("close", "close")] {
+        let b = gtk::Button::new();
+        b.add_css_class("winctl");
+        if name == "close" {
+            b.add_css_class("close");
+        }
+        b.set_child(Some(&icon(name, 8, &[])));
+        b.set_tooltip_text(Some(match what {
+            "minimize" => tr("Minimize"),
+            "maximize" => tr("Maximize"),
+            _ => tr("Close"),
+        }));
+        let win = window.clone();
+        b.connect_clicked(move |_| match what {
+            "minimize" => win.minimize(),
+            "maximize" => {
+                if win.is_maximized() {
+                    win.unmaximize()
+                } else {
+                    win.maximize()
+                }
+            }
+            _ => win.close(),
+        });
+        controls.append(&b);
+    }
+    toolbar.append(&controls);
+    let toolbar_handle = gtk::WindowHandle::new();
+    toolbar_handle.set_child(Some(&toolbar));
+
+    // ---- the session bar (64 px): where and what, record and broadcast, studio mode
+    let session = hbox(0);
+    session.add_css_class("session-bar");
+    let where_ = vbox(3);
+    where_.set_valign(gtk::Align::Center);
+    let crumb = label(tr("Studio"), &["t11", "muted"]);
+    line_height(&crumb, 13);
+    where_.append(&crumb);
+    let title = label(tr("New recording"), &["t16", "semibold"]);
+    line_height(&title, 19);
+    where_.append(&title);
+    let session_center = gtk::CenterBox::new();
+    session_center.set_hexpand(true);
+    session_center.set_start_widget(Some(&where_));
+
+    // the recording block (188 × 40): dot, state, timer, the record/stop button (the logic drives them)
+    let rec = hbox(8);
+    rec.add_css_class("rec-block");
+    rec.set_size_request(188, 40);
+    let dot = gtk::DrawingArea::builder().content_width(16).content_height(16).valign(gtk::Align::Center).build();
+    rec.append(&dot);
+    let rec_text = vbox(0);
+    rec_text.set_valign(gtk::Align::Center);
+    rec_text.set_hexpand(true);
+    rec.set_hexpand(false);
+    let state_label = label("", &["rec-state"]);
+    line_height(&state_label, 12);
+    let timer_label = label("00:00", &["rec-timer", "tnum"]);
+    line_height(&timer_label, 21);
+    rec_text.append(&state_label);
+    rec_text.append(&timer_label);
+    rec.append(&rec_text);
+    let record_btn = gtk::Button::builder().label(tr("Record")).css_classes(["record"]).valign(gtk::Align::Center).build();
+    rec.append(&record_btn);
+    // the broadcast block (200 × 40): the engine records to a file only
+    let live = hbox(8);
+    live.add_css_class("live-block");
+    live.set_size_request(200, 40);
+    let live_text = vbox(0);
+    live_text.set_valign(gtk::Align::Center);
+    live_text.set_hexpand(true);
+    live.set_hexpand(false);
+    let lt = label(tr("BROADCAST"), &["rec-state"]);
+    line_height(&lt, 12);
+    live_text.append(&lt);
+    let lv = label(tr("Off"), &["rec-timer", "muted"]);
+    line_height(&lv, 21);
+    live_text.append(&lv);
+    live.append(&live_text);
+    live.set_tooltip_text(Some(Section::Broadcast.missing()));
+    let pause = not_yet_button("", Some("pause"), tr("The engine cannot pause a recording yet."));
+    pause.add_css_class("square36");
+    let flag = not_yet_button("", Some("flag"), tr("The engine has no markers yet."));
+    flag.add_css_class("square36");
+    let actions = hbox(10);
+    actions.set_valign(gtk::Align::Center);
+    actions.set_hexpand(false);
+    actions.append(&rec);
+    actions.append(&live);
+    actions.append(&pause);
+    actions.append(&flag);
+    session_center.set_center_widget(Some(&actions));
+    let session_end = hbox(0);
+    session_end.set_valign(gtk::Align::Center);
+    let service_chip = label("", &["chip"]);
+    service_chip.set_valign(gtk::Align::Center);
+    service_chip.set_margin_end(12);
+    session_end.append(&service_chip);
+    let studio_mode = hbox(8);
+    studio_mode.set_valign(gtk::Align::Center);
+    studio_mode.append(&label(tr("Studio mode"), &["t12", "medium", "text2"]));
+    let sm = gtk::Switch::builder().sensitive(false).valign(gtk::Align::Center).build();
+    sm.set_tooltip_text(Some(Section::SceneEditor.missing()));
+    studio_mode.append(&sm);
+    session_end.append(&studio_mode);
+    session_center.set_end_widget(Some(&session_end));
+    session.append(&session_center);
+
+    // banner: errors and the result of the last action
+    let banner_label = label("", &[]);
+    banner_label.set_hexpand(true);
+    let banner_dismiss = gtk::Button::builder().label(tr("Dismiss")).css_classes(["flat-icon"]).build();
+    let banner_box = hbox(8);
+    banner_box.add_css_class("banner");
+    banner_box.append(&banner_label);
+    banner_box.append(&banner_dismiss);
+    let banner =
+        gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_box).build();
+
+    // ---- scenes column (240 px): the profiles are the scenes the engine knows
+    let side = vbox(4);
+    side.add_css_class("scenes");
+    let scenes_head = hbox(0);
+    scenes_head.add_css_class("scenes-head");
+    scenes_head.append(&caps(tr("SCENES")));
+    scenes_head.append(&spacer());
+    scenes_head.append(&not_yet_button("", Some("plus"), Section::SceneEditor.missing()));
+    side.append(&scenes_head);
+    let mut profile_btns: Vec<(Profile, gtk::ToggleButton)> = Vec::new();
+    for (i, p) in Profile::ALL.into_iter().enumerate() {
+        let row = hbox(10);
+        let thumb = hbox(0);
+        thumb.add_css_class("scene-thumb");
+        sized(&thumb, 64, 36);
+        thumb.set_valign(gtk::Align::Center);
+        row.append(&thumb);
+        let texts = vbox(2);
+        texts.set_valign(gtk::Align::Center);
+        let t = label(tr(p.title()), &["t12", "medium"]);
+        line_height(&t, 15);
+        texts.append(&t);
+        let s = label(&cast_core::trf("Shortcut {n}", &[("n", (i + 1).to_string())]), &["t11", "muted"]);
+        s.set_tooltip_text(Some(tr(p.blurb())));
+        line_height(&s, 13);
+        texts.append(&s);
+        row.append(&texts);
+        let b = gtk::ToggleButton::builder().child(&row).css_classes(["scene"]).build();
+        if let Some((_, first)) = profile_btns.first() {
+            b.set_group(Some(first));
+        }
+        side.append(&b);
+        profile_btns.push((p, b));
+    }
+    let side_gap = vbox(0);
+    side_gap.set_vexpand(true);
+    side.append(&side_gap);
+    for (caption, value) in [(tr("COLLECTION"), tr("No collection")), (tr("DEFAULT TRANSITION"), tr("Cut"))] {
+        side.append(&caps(caption));
+        let field = hbox(0);
+        field.add_css_class("studio-field");
+        field.append(&label(value, &["t12", "muted"]));
+        field.append(&spacer());
+        field.append(&icon("chevdown", 10, &["muted-fg"]));
+        field.set_tooltip_text(Some(Section::SceneEditor.missing()));
+        side.append(&field);
+    }
+    let sidebar = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&side)
+        .css_classes(["scenes-scroll"])
+        .build();
+    sidebar.set_size_request(240, -1);
+    sidebar.set_hexpand(false);
+
+    // ---- first row: preview (480 × 270) + transitions (104) + program (780 × 439)
+    let preview_col = vbox(7);
+    let ph = hbox(12);
+    ph.set_size_request(-1, 18);
+    ph.append(&label(tr("PREVIEW"), &["caps", "accent-text"]));
+    let preview_name = label(tr("Next scene"), &["t12", "medium", "text2"]);
+    preview_name.set_valign(gtk::Align::Center);
+    ph.append(&preview_name);
+    preview_col.append(&ph);
+    let preview_box = vbox(0);
+    preview_box.add_css_class("preview-box");
+    sized(&preview_box, 480, 270);
+    let preview_title = label("", &["t13", "semibold"]);
+    preview_title.set_halign(gtk::Align::Center);
+    preview_title.set_xalign(0.5);
+    let preview_body = label("", &["t12", "muted"]);
+    preview_body.set_halign(gtk::Align::Center);
+    preview_body.set_xalign(0.5);
+    preview_body.set_justify(gtk::Justification::Center);
+    preview_body.set_wrap(true);
+    preview_body.set_max_width_chars(48);
+    let pv = vbox(6);
+    pv.set_valign(gtk::Align::Center);
+    pv.set_vexpand(true);
+    pv.append(&preview_title);
+    pv.append(&preview_body);
+    preview_box.append(&pv);
+    preview_col.append(&preview_box);
+    // markers (600 × 153)
+    let (markers, markers_head, markers_body) = panel(tr("Markers"), None);
+    markers.set_size_request(600, 153);
+    markers.set_margin_top(16);
+    markers.set_hexpand(false);
+    let mk = label(tr("M marks now"), &["t11", "muted"]);
+    mk.set_tooltip_text(Some(tr("The engine has no markers yet.")));
+    markers_head.append(&mk);
+    let ml = label(tr("No markers in this recording yet: the engine does not keep markers or chapters."), &["t12", "muted"]);
+    ml.set_wrap(true);
+    ml.set_valign(gtk::Align::Center);
+    ml.set_vexpand(true);
+    markers_body.append(&ml);
+    let left_col = vbox(0);
+    left_col.set_hexpand(false);
+    let top_left = hbox(16);
+    top_left.append(&preview_col);
+    let transitions = vbox(8);
+    transitions.set_margin_top(25);
+    for (t, i) in [(tr("Cut"), "cut"), (tr("Fade"), "layers"), (tr("Slide"), "next")] {
+        let b = not_yet_button(t, Some(i), Section::SceneEditor.missing());
+        b.add_css_class("transition");
+        b.set_size_request(104, 30);
+        transitions.append(&b);
+    }
+    let swap = not_yet_button(tr("Switch"), None, Section::SceneEditor.missing());
+    swap.add_css_class("swap");
+    swap.set_size_request(104, 36);
+    transitions.append(&swap);
+    top_left.append(&transitions);
+    left_col.append(&top_left);
+    left_col.append(&markers);
+    let program_col = vbox(7);
+    program_col.set_hexpand(true);
+    let pgh = hbox(12);
+    pgh.set_size_request(-1, 18);
+    let on_air = label(tr("ON AIR"), &["on-air"]);
+    pgh.append(&on_air);
+    let program_name = label(tr("Program"), &["t12", "medium", "text2"]);
+    program_name.set_valign(gtk::Align::Center);
+    on_air.set_valign(gtk::Align::Center);
+    pgh.append(&program_name);
+    program_col.append(&pgh);
+    let program_box = vbox(0);
+    program_box.add_css_class("program-box");
+    program_box.set_vexpand(false);
+    program_box.set_hexpand(true);
+    program_box.set_size_request(-1, 439);
+    program_box.append(&empty_state(
+        "display",
+        tr("The program is what the recording captures"),
+        tr("The engine does not send the picture to this window yet: the source chosen on the left is what goes into the file."),
+    ));
+    program_col.append(&program_box);
+    let row1 = hbox(28);
+    row1.set_valign(gtk::Align::Start);
+    row1.append(&left_col);
+    row1.append(&program_col);
+
+    // ---- second row: sources (360) + mixer (696) + output health (320)
+    let (sources_panel, sources_head, sources_body) = panel(tr("Sources"), Some(tr("What the compositor offers")));
+    sources_panel.set_size_request(360, 339);
+    let add = not_yet_button(tr("Add"), Some("plus"), tr("The sources come from the compositor: the list updates by itself."));
+    sources_head.append(&add);
+    let sources_list =
+        gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["sources"]).build();
+    let sources_empty = label("", &["t12", "muted"]);
+    sources_empty.set_wrap(true);
+    let sources_scroll =
+        gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&sources_list).build();
+    sources_body.append(&sources_scroll);
+    sources_body.append(&sources_empty);
+
+    let (mixer, mixer_head, mixer_body) = panel(tr("Mixer"), None);
+    mixer.set_size_request(696, 339);
+    mixer.set_hexpand(true);
+    let open_audio = not_yet_button(tr("Open Audio"), Some("sliders"), Section::Audio.missing());
+    mixer_head.append(&open_audio);
+    let desktop_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
+    let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
+    for (name, ic, sw) in [(tr("Computer sound"), "volume", &desktop_switch), (tr("Microphone"), "mic", &mic_switch)] {
+        let ch = hbox(10);
+        ch.add_css_class("channel");
+        ch.append(&icon(ic, 14, &["muted-fg"]));
+        let col = vbox(6);
+        col.set_hexpand(true);
+        col.append(&label(name, &["t12", "medium"]));
+        let meter = hbox(0);
+        meter.add_css_class("meter");
+        meter.set_tooltip_text(Some(Section::Audio.missing()));
+        col.append(&meter);
+        ch.append(&col);
+        ch.append(sw);
+        mixer_body.append(&ch);
+    }
+    let mixer_note = label(Section::Audio.missing(), &["t11", "muted"]);
+    mixer_note.set_wrap(true);
+    mixer_note.set_margin_top(8);
+    mixer_body.append(&mixer_note);
+
+    let (health, health_head, health_body) = panel(tr("Output health"), None);
+    health.set_size_request(320, 339);
+    health.set_vexpand(false);
+    let _ = health_head;
+    let grid = gtk::Grid::builder().row_spacing(10).column_spacing(10).build();
+    grid.set_margin_top(4);
+    let rows = [
+        ("video", tr("Frames per second")),
+        ("alert", tr("Dropped frames")),
+        ("cpu", tr("Encoder")),
+        ("broadcast", tr("Bitrate")),
+        ("display", tr("Picture size")),
+        ("gauge", tr("CPU")),
+        ("bolt", tr("GPU")),
+    ];
+    let mut stat_values = Vec::new();
+    for (i, (ic, name)) in rows.iter().enumerate() {
+        let n = hbox(8);
+        n.append(&icon(ic, 12, &["muted-fg"]));
+        n.append(&label(name, &["t12", "muted"]));
+        let v = label("—", &["t12", "tnum"]);
+        v.set_hexpand(true);
+        v.set_halign(gtk::Align::End);
+        v.set_xalign(1.0);
+        grid.attach(&n, 0, i as i32, 1, 1);
+        grid.attach(&v, 1, i as i32, 1, 1);
+        stat_values.push(v);
+    }
+    let cpu_bar = gtk::LevelBar::for_interval(0.0, 100.0);
+    let gpu_bar = gtk::LevelBar::for_interval(0.0, 100.0);
+    health_body.append(&grid);
+    // the CPU and GPU levels live in their rows' numbers; the bars stay hidden (the design has none)
+    cpu_bar.set_visible(false);
+    gpu_bar.set_visible(false);
+    health_body.append(&cpu_bar);
+    health_body.append(&gpu_bar);
+    let stats_hint = label("", &["t11", "muted"]);
+    stats_hint.set_wrap(true);
+    health_body.append(&stats_hint);
+    health_body.append(&divider_h());
+    let path_row = hbox(8);
+    path_row.set_margin_top(8);
+    path_row.append(&icon("folder", 12, &["muted-fg"]));
+    path_row.append(&label(tr("Save in"), &["t12", "muted"]));
+    let folder_label = label("", &["mono", "t11"]);
+    folder_label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    folder_label.set_max_width_chars(1);
+    folder_label.set_hexpand(true);
+    path_row.append(&folder_label);
+    health_body.append(&path_row);
+    let folder_btn = gtk::Button::builder().label(tr("Choose folder…")).css_classes(["studio-btn"]).halign(gtk::Align::Start).build();
+    health_body.append(&folder_btn);
+    let file_label = label("", &["t11", "muted"]);
+    file_label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    file_label.set_max_width_chars(1);
+    health_body.append(&file_label);
+
+    let row2 = hbox(16);
+    row2.set_valign(gtk::Align::Start);
+    row2.append(&sources_panel);
+    row2.append(&mixer);
+    row2.append(&health);
+
+    let center = vbox(16);
+    center.add_css_class("studio-center");
+    center.append(&row1);
+    center.append(&row2);
+    // on narrow windows the scenes column comes above the rows
+    let narrow_slot = vbox(0);
+    let main_column = vbox(0);
+    main_column.append(&narrow_slot);
+    main_column.append(&center);
+    let main_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .hexpand(true)
+        .vexpand(true)
+        .child(&main_column)
+        .build();
+
+    // the Director's strip (48 px), folded
+    let director = vbox(12);
+    director.add_css_class("director-strip");
+    director.set_size_request(48, -1);
+    let open_director = not_yet_button("", Some("spark"), Section::Director.missing());
+    open_director.add_css_class("square32");
+    open_director.set_halign(gtk::Align::Center);
+    director.append(&open_director);
+    director.append(&vertical_text(tr("AI Director · not available yet"), &["t11", "medium", "muted", "vtext"]));
+
+    let studio_body = hbox(0);
+    studio_body.append(&sidebar);
+    studio_body.append(&main_scroll);
+    studio_body.append(&director);
+    studio_body.set_vexpand(true);
+    let studio = vbox(0);
+    studio.append(&session);
+    studio.append(&divider_h());
+    studio.append(&banner);
+    studio.append(&studio_body);
+    stack.add_named(&studio, Some(Section::Studio.key()));
+    for s in Section::RAIL.into_iter().chain([Section::Settings]) {
+        if s != Section::Studio {
+            stack.add_named(&later_page(s), Some(s.key()));
+        }
+    }
+    let go = {
+        let stack = stack.clone();
+        let navs: Vec<(Section, gtk::Button, gtk::Box)> = navs.clone();
+        move |s: Section| {
+            let key = match s {
+                // the recording's own page is the Studio's recording block
+                Section::Recording => Section::Studio.key(),
+                _ => s.key(),
+            };
+            stack.set_visible_child_name(key);
+            for (n, b, m) in &navs {
+                let on = *n == s;
+                m.set_visible(on);
+                if on {
+                    b.add_css_class("selected");
+                } else {
+                    b.remove_css_class("selected");
+                }
+            }
+        }
+    };
+    let go = std::rc::Rc::new(go);
+    for (s, b, _) in &navs {
+        let s = *s;
+        let go = go.clone();
+        b.connect_clicked(move |_| go(s));
+    }
+    go(Section::Studio);
+
+    let content = vbox(0);
+    content.append(&toolbar_handle);
+    content.append(&divider_h());
+    content.append(&stack);
+    content.set_hexpand(true);
+    let root = hbox(0);
+    root.append(&rail_handle);
+    root.append(&content);
+    window.set_child(Some(&root));
+    write_geometry_later(&window);
+
+    Widgets {
+        window,
+        dot,
+        state_label,
+        timer_label,
+        service_chip,
+        record_btn,
+        banner,
+        banner_box,
+        banner_label,
+        banner_dismiss,
+        sidebar,
+        side,
+        narrow_slot,
+        profile_btns,
+        sources_list,
+        sources_empty,
+        preview_title,
+        preview_body,
+        stat_values,
+        cpu_bar,
+        gpu_bar,
+        stats_hint,
+        folder_label,
+        folder_btn,
+        desktop_switch,
+        mic_switch,
+        file_label,
+    }
+}
+
+/// The rules of the Studio on top of the sibling apps' sheet (`ui::style`): sizes and colours of the design.
+pub const CSS: &str = r#"
+.caps { font-size: 10px; font-weight: 600; color: @k_dim; letter-spacing: 0; }
+.accent-text { color: @k_accent_text; }
+.accent-fg { color: @k_accent_text; }
+.muted-fg { color: @k_muted; }
+.text2 { color: @k_text2; }
+.t16 { font-size: 16px; }
+.hline { min-height: 1px; background: @k_border; }
+.vline { min-width: 1px; background: @k_border; }
+.session-bar { min-height: 64px; padding: 0 16px; background: @k_bg; }
+.studio-later .session-bar { padding: 14px 16px; min-height: 36px; }
+.rec-block { padding: 0 6px 0 12px; border-radius: 6px; background: alpha(@k_red, 0.14); }
+.rec-state { font-size: 10px; font-weight: 600; color: @k_red; }
+.rec-timer { font-size: 17px; font-weight: 600; color: @k_text; }
+.live-block { padding: 0 6px 0 12px; border-radius: 6px; background: @k_control2; border: 1px solid @k_border; }
+.live-block .rec-state { color: @k_dim; }
+button.record { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_control; color: @k_text; border: none; box-shadow: none; font-size: 12px; font-weight: 600; }
+button.record.stop { color: @k_red; }
+button.studio-btn { min-height: 28px; padding: 0 12px 0 10px; border-radius: 4px; background: @k_control2; color: @k_text; border: 1px solid @k_border; box-shadow: none; }
+button.studio-btn:disabled { color: @k_dim; }
+button.studio-btn.square36 { min-width: 36px; min-height: 36px; padding: 0; }
+button.studio-btn.square32 { min-width: 32px; min-height: 32px; padding: 0; background: transparent; border: none; }
+button.studio-btn.transition { min-height: 30px; padding: 0 8px; }
+button.studio-btn.swap { min-height: 36px; background: alpha(@k_accent, 0.35); color: @k_accent_fg; border: none; font-weight: 600; }
+.scenes { padding: 6px 8px 10px 8px; background: @k_base; }
+.scenes-scroll { background: @k_base; border-right: 1px solid @k_border; }
+.scenes-head { padding: 0 8px 8px 8px; }
+.scenes .caps { margin: 10px 8px 6px 8px; }
+.scenes-head .caps { margin: 0 0 0 8px; }
+button.scene { padding: 8px 10px; border-radius: 6px; background: transparent; border: none; box-shadow: none; }
+button.scene:hover { background: @k_control2; }
+button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 0 @k_red; }
+.scene-thumb { border-radius: 4px; border: 1px solid @k_border; background: @k_panel; }
+.studio-field { min-height: 30px; padding: 0 10px; margin: 0 8px 6px 8px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; }
+.studio-center { padding: 13px 16px 16px 16px; }
+.preview-box { border-radius: 6px; border: 2px solid @k_accent; background: @k_panel; }
+.program-box { border-radius: 6px; border: 2px solid @k_border; background: @k_panel; }
+.on-air { font-size: 10px; font-weight: 700; color: @k_accent_fg; background: @k_dim; border-radius: 4px; padding: 3px 6px; }
+.studio-panel { border-radius: 8px; background: @k_surface; border: 1px solid @k_border; }
+.studio-panel-head { min-height: 28px; padding: 8px 8px 8px 14px; }
+.studio-panel-body { padding: 4px 14px 14px 14px; }
+.channel { min-height: 44px; padding: 0 0 0 0; }
+.meter { min-height: 4px; border-radius: 2px; background: @k_control; }
+.director-strip { padding: 12px 0; background: @k_base; border-left: 1px solid @k_border; }
+.vtext { margin-top: 8px; }
+.studio-empty-tile { min-width: 72px; min-height: 72px; border-radius: 8px; background: @k_control2; border: 1px solid @k_border; }
+list.sources { background: transparent; }
+list.sources row { min-height: 40px; border-radius: 6px; padding: 0 6px; }
+list.sources row:selected { background: @k_control2; }
+"#;

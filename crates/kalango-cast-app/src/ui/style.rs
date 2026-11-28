@@ -7,10 +7,10 @@
 //! Structure and rules adapted from kalango-train's `style.rs` (kalango-mind-app); the window class is `mind`.
 
 /// Dark tokens (`tokens-dark.css`, as exported by the design).
-pub const DARK: &str = include_str!("../../../design/tokens/tokens-dark.css");
+pub const DARK: &str = include_str!("../../../../design/tokens/tokens-dark.css");
 
 /// Light tokens (`tokens-light.css`).
-pub const LIGHT: &str = include_str!("../../../design/tokens/tokens-light.css");
+pub const LIGHT: &str = include_str!("../../../../design/tokens/tokens-light.css");
 
 /// Selection colour, derived from the accent (not a token of its own in the design files).
 const SELECT_DARK: &str = "@define-color k_select alpha(#A5A1E2, 0.18);\n";
@@ -232,7 +232,6 @@ window.narrow .fu-sub { font-size: 13px; }
 .count-pill { background: @k_surface2; border: 1px solid @k_coral; border-radius: 4px; color: @k_coral; padding: 1px 6px; font-size: 11px; font-weight: 500; }
 .num-pill { background: @k_surface2; border: 1px solid @k_border; border-radius: 4px; color: @k_text2; padding: 1px 6px; font-size: 11px; font-weight: 500; }
 .kind-tile { background: @k_surface2; border-radius: 6px; min-width: 24px; min-height: 24px; padding: 2px; }
-.kind-tile > * { margin: auto; }
 button.card.result-card { padding: 10px 12px; box-shadow: none; text-shadow: none; background-image: none; color: @k_text; }
 button.arow { padding: 8px 10px; min-height: 0; border-radius: 6px; background: @k_bg; background-image: none; border: 1px solid @k_border; box-shadow: none; color: @k_text; }
 button.arow:hover { background: @k_raised; }
@@ -265,7 +264,7 @@ textview, textview text { background: @k_field; color: @k_text2; }
 /// The full stylesheet for a theme.
 pub fn css(light: bool) -> String {
     format!(
-        "{}{}{}{}",
+        "{}{}{}",
         if light { LIGHT } else { DARK },
         if light { SELECT_LIGHT } else { SELECT_DARK },
         RULES,

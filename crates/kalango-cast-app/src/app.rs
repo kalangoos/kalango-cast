@@ -23,7 +23,7 @@ use crate::style;
 /// The app's identity: the application id, the `.desktop` file's name and the icon's name.
 pub const APP_ID: &str = "os.kalango.Cast";
 
-static LOGO: &[u8] = include_bytes!("../../../assets/logo-kalango-cast.png");
+pub(crate) static LOGO: &[u8] = include_bytes!("../../../assets/logo-kalango-cast.png");
 
 /// Which source row is chosen (a monitor's connector or a window's id).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,35 +50,35 @@ struct Anim {
     dialog_opacity: Spring,
 }
 
-struct Widgets {
-    window: gtk::ApplicationWindow,
-    dot: gtk::DrawingArea,
-    state_label: gtk::Label,
-    timer_label: gtk::Label,
-    service_chip: gtk::Label,
-    record_btn: gtk::Button,
-    banner: gtk::Revealer,
-    banner_box: gtk::Box,
-    banner_label: gtk::Label,
-    banner_dismiss: gtk::Button,
-    sidebar: gtk::ScrolledWindow,
+pub(crate) struct Widgets {
+    pub(crate) window: gtk::ApplicationWindow,
+    pub(crate) dot: gtk::DrawingArea,
+    pub(crate) state_label: gtk::Label,
+    pub(crate) timer_label: gtk::Label,
+    pub(crate) service_chip: gtk::Label,
+    pub(crate) record_btn: gtk::Button,
+    pub(crate) banner: gtk::Revealer,
+    pub(crate) banner_box: gtk::Box,
+    pub(crate) banner_label: gtk::Label,
+    pub(crate) banner_dismiss: gtk::Button,
+    pub(crate) sidebar: gtk::ScrolledWindow,
     /// The sidebar's content: lives in `sidebar` when the window is wide and above the cards when it is narrow.
-    side: gtk::Box,
-    narrow_slot: gtk::Box,
-    profile_btns: Vec<(Profile, gtk::ToggleButton)>,
-    sources_list: gtk::ListBox,
-    sources_empty: gtk::Label,
-    preview_title: gtk::Label,
-    preview_body: gtk::Label,
-    stat_values: Vec<gtk::Label>,
-    cpu_bar: gtk::LevelBar,
-    gpu_bar: gtk::LevelBar,
-    stats_hint: gtk::Label,
-    folder_label: gtk::Label,
-    folder_btn: gtk::Button,
-    desktop_switch: gtk::Switch,
-    mic_switch: gtk::Switch,
-    file_label: gtk::Label,
+    pub(crate) side: gtk::Box,
+    pub(crate) narrow_slot: gtk::Box,
+    pub(crate) profile_btns: Vec<(Profile, gtk::ToggleButton)>,
+    pub(crate) sources_list: gtk::ListBox,
+    pub(crate) sources_empty: gtk::Label,
+    pub(crate) preview_title: gtk::Label,
+    pub(crate) preview_body: gtk::Label,
+    pub(crate) stat_values: Vec<gtk::Label>,
+    pub(crate) cpu_bar: gtk::LevelBar,
+    pub(crate) gpu_bar: gtk::LevelBar,
+    pub(crate) stats_hint: gtk::Label,
+    pub(crate) folder_label: gtk::Label,
+    pub(crate) folder_btn: gtk::Button,
+    pub(crate) desktop_switch: gtk::Switch,
+    pub(crate) mic_switch: gtk::Switch,
+    pub(crate) file_label: gtk::Label,
 }
 
 struct UiState {
@@ -130,16 +130,6 @@ fn hbox(spacing: i32) -> gtk::Box {
     gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(spacing).build()
 }
 
-fn card(title: &str) -> (gtk::Box, gtk::Box) {
-    let outer = vbox(10);
-    outer.add_css_class("card");
-    outer.set_hexpand(true);
-    outer.set_valign(gtk::Align::Start);
-    outer.append(&label(title, &["card-title"]));
-    let body = vbox(8);
-    outer.append(&body);
-    (outer, body)
-}
 
 /// The person's Videos folder (`~/Videos`; the folder the engine requires to be theirs).
 pub fn default_folder() -> PathBuf {
@@ -160,7 +150,12 @@ pub fn check_folder(dir: &std::path::Path) -> Result<(), String> {
 }
 
 pub fn run() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id(APP_ID).build();
+    let mut builder = gtk::Application::builder().application_id(APP_ID);
+    // captures and tests run their own window next to the person's (one window per run)
+    if std::env::var_os("KALANGO_CAST_NON_UNIQUE").is_some() {
+        builder = builder.flags(gtk::gio::ApplicationFlags::NON_UNIQUE);
+    }
+    let app = builder.build();
     app.connect_activate(|app| {
         if let Some(win) = app.active_window() {
             win.present();
@@ -176,7 +171,14 @@ fn build(application: &gtk::Application) {
         settings.set_gtk_application_prefer_dark_theme(true);
     }
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(style::CSS);
+    // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
+    let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
+    provider.load_from_string(&format!(
+        "{}\n{}\n{}",
+        crate::ui::style::css(crate::ui::style::wants_light()),
+        crate::studio::CSS,
+        dialog_rules
+    ));
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
     }
@@ -189,7 +191,7 @@ fn build(application: &gtk::Application) {
     };
     let secret = Arc::new(Mutex::new(None));
     let link = client::spawn_events(socket.clone(), tx.clone(), secret.clone());
-    let w = build_widgets(application);
+    let w = crate::studio::build_widgets(application);
     let folder = default_folder();
     let app = Rc::new(App {
         model: RefCell::new(Model::default()),
@@ -234,223 +236,6 @@ fn build(application: &gtk::Application) {
     app.w.window.present();
 }
 
-fn build_widgets(application: &gtk::Application) -> Widgets {
-    let window = gtk::ApplicationWindow::builder()
-        .application(application)
-        .title("Kalango Cast")
-        .default_width(1120)
-        .default_height(720)
-        .css_classes(["cast"])
-        .build();
-    window.set_size_request(360, 420);
-
-    // title bar
-    let header = gtk::HeaderBar::new();
-    let texture = gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)).ok();
-    let logo = match &texture {
-        Some(t) => gtk::Image::from_paintable(Some(t)),
-        None => gtk::Image::from_icon_name("camera-video-symbolic"),
-    };
-    logo.set_pixel_size(22);
-    header.pack_start(&logo);
-    window.set_titlebar(Some(&header));
-    gtk::Window::set_default_icon_name(APP_ID);
-
-    // the indicator bar: always visible, outside every scroller
-    let dot = gtk::DrawingArea::builder().content_width(16).content_height(16).valign(gtk::Align::Center).build();
-    let state_label = label("", &["state"]);
-    state_label.set_valign(gtk::Align::Center);
-    state_label.set_hexpand(false);
-    let timer_label = label("00:00", &["timer"]);
-    timer_label.set_valign(gtk::Align::Center);
-    timer_label.set_hexpand(false);
-    let service_chip = label("", &["chip"]);
-    service_chip.set_valign(gtk::Align::Center);
-    service_chip.set_hexpand(false);
-    let record_btn = gtk::Button::builder().label(tr("Record")).css_classes(["record"]).valign(gtk::Align::Center).build();
-    let topbar = hbox(10);
-    topbar.add_css_class("topbar");
-    topbar.append(&dot);
-    topbar.append(&state_label);
-    topbar.append(&timer_label);
-    let spacer = gtk::Box::builder().hexpand(true).build();
-    topbar.append(&spacer);
-    topbar.append(&service_chip);
-    topbar.append(&record_btn);
-
-    // banner: errors and the result of the last action
-    let banner_label = label("", &[]);
-    banner_label.set_hexpand(true);
-    let banner_dismiss = gtk::Button::builder().label(tr("Dismiss")).css_classes(["flat-icon"]).build();
-    let banner_box = hbox(8);
-    banner_box.add_css_class("banner");
-    banner_box.append(&banner_label);
-    banner_box.append(&banner_dismiss);
-    let banner = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_box).build();
-
-    // sidebar: scenes (profiles) and sources
-    let side = vbox(10);
-    side.set_margin_top(14);
-    side.set_margin_bottom(14);
-    side.set_margin_start(14);
-    side.set_margin_end(14);
-    side.append(&label(tr("SCENES"), &["section-title"]));
-    let mut profile_btns: Vec<(Profile, gtk::ToggleButton)> = Vec::new();
-    for p in Profile::ALL {
-        let inner = vbox(2);
-        inner.append(&label(tr(p.title()), &["scene-title"]));
-        inner.append(&label(tr(p.blurb()), &["dim"]));
-        let b = gtk::ToggleButton::builder().child(&inner).css_classes(["scene"]).build();
-        if let Some((_, first)) = profile_btns.first() {
-            b.set_group(Some(first));
-        }
-        side.append(&b);
-        profile_btns.push((p, b));
-    }
-    side.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let sources_head = hbox(6);
-    let sources_title = label(tr("SOURCES"), &["section-title"]);
-    sources_title.set_hexpand(true);
-    sources_head.append(&sources_title);
-    side.append(&sources_head);
-    let sources_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["sources"]).build();
-    let sources_empty = label("", &["dim"]);
-    side.append(&sources_list);
-    side.append(&sources_empty);
-    let sidebar =
-        gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).min_content_width(300).child(&side).css_classes(["sidebar"]).build();
-
-    // main area: cards that flow into as many columns as fit
-    let (preview_card, preview_body_box) = card(tr("Preview"));
-    let preview_title = label("", &["card-title"]);
-    let preview_body = label("", &["dim"]);
-    preview_body_box.append(&preview_title);
-    preview_body_box.append(&preview_body);
-    preview_card.set_size_request(320, -1);
-
-    let (stats_card, stats_body) = card(tr("Recording health"));
-    let grid = gtk::Grid::builder().row_spacing(6).column_spacing(16).build();
-    let rows = [tr("Frames per second"), tr("Dropped frames"), tr("Encoder"), tr("Bitrate"), tr("Picture size")];
-    let mut stat_values = Vec::new();
-    for (i, name) in rows.iter().enumerate() {
-        let n = label(name, &["dim"]);
-        let v = label("—", &[]);
-        v.set_hexpand(true);
-        v.set_halign(gtk::Align::End);
-        v.set_xalign(1.0);
-        grid.attach(&n, 0, i as i32, 1, 1);
-        grid.attach(&v, 1, i as i32, 1, 1);
-        stat_values.push(v);
-    }
-    let cpu_value = label("—", &[]);
-    cpu_value.set_halign(gtk::Align::End);
-    cpu_value.set_hexpand(true);
-    cpu_value.set_xalign(1.0);
-    let cpu_bar = gtk::LevelBar::for_interval(0.0, 100.0);
-    let gpu_value = label("—", &[]);
-    gpu_value.set_halign(gtk::Align::End);
-    gpu_value.set_hexpand(true);
-    gpu_value.set_xalign(1.0);
-    let gpu_bar = gtk::LevelBar::for_interval(0.0, 100.0);
-    let n = rows.len() as i32;
-    grid.attach(&label(tr("CPU"), &["dim"]), 0, n, 1, 1);
-    grid.attach(&cpu_value, 1, n, 1, 1);
-    grid.attach(&cpu_bar, 0, n + 1, 2, 1);
-    grid.attach(&label(tr("GPU"), &["dim"]), 0, n + 2, 1, 1);
-    grid.attach(&gpu_value, 1, n + 2, 1, 1);
-    grid.attach(&gpu_bar, 0, n + 3, 2, 1);
-    stat_values.push(cpu_value);
-    stat_values.push(gpu_value);
-    let stats_hint = label("", &["dim"]);
-    stats_body.append(&grid);
-    stats_body.append(&stats_hint);
-    stats_card.set_size_request(320, -1);
-
-    let (out_card, out_body) = card(tr("Output"));
-    out_body.append(&label(tr("Save in"), &["dim"]));
-    let folder_label = label("", &["mono"]);
-    folder_label.set_wrap_mode(gtk::pango::WrapMode::Char);
-    let folder_btn = gtk::Button::builder().label(tr("Choose folder…")).halign(gtk::Align::Start).build();
-    out_body.append(&folder_label);
-    out_body.append(&folder_btn);
-    let file_label = label("", &["dim"]);
-    out_body.append(&file_label);
-    out_body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let desktop_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
-    let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
-    for (text, sw) in [(tr("Computer sound"), &desktop_switch), (tr("Microphone"), &mic_switch)] {
-        let row = hbox(8);
-        let l = label(text, &[]);
-        l.set_hexpand(true);
-        row.append(&l);
-        row.append(sw);
-        out_body.append(&row);
-    }
-    out_card.set_size_request(320, -1);
-
-    let flow = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(3)
-        .column_spacing(14)
-        .row_spacing(14)
-        .homogeneous(false)
-        .valign(gtk::Align::Start)
-        .margin_top(14)
-        .margin_bottom(14)
-        .margin_start(16)
-        .margin_end(16)
-        .build();
-    for c in [&preview_card, &stats_card, &out_card] {
-        flow.append(c);
-    }
-    let narrow_slot = vbox(0);
-    let main_column = vbox(0);
-    main_column.append(&narrow_slot);
-    main_column.append(&flow);
-    let main_scroll =
-        gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).hexpand(true).vexpand(true).child(&main_column).build();
-
-    let body = hbox(0);
-    body.append(&sidebar);
-    body.append(&main_scroll);
-    body.set_vexpand(true);
-    let root = vbox(0);
-    root.append(&topbar);
-    root.append(&banner);
-    root.append(&body);
-    window.set_child(Some(&root));
-
-    Widgets {
-        window,
-        dot,
-        state_label,
-        timer_label,
-        service_chip,
-        record_btn,
-        banner,
-        banner_box,
-        banner_label,
-        banner_dismiss,
-        sidebar,
-        side,
-        narrow_slot,
-        profile_btns,
-        sources_list,
-        sources_empty,
-        preview_title,
-        preview_body,
-        stat_values,
-        cpu_bar,
-        gpu_bar,
-        stats_hint,
-        folder_label,
-        folder_btn,
-        desktop_switch,
-        mic_switch,
-        file_label,
-    }
-}
 
 impl App {
     fn wire(self: &Rc<Self>) {

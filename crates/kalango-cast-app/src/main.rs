@@ -5,7 +5,9 @@ mod client;
 mod daemon;
 mod model;
 mod motion;
+mod studio;
 mod style;
+mod ui;
 
 fn main() -> gtk::glib::ExitCode {
     // other programs of the same user must not be able to read this process (the consent secret lives in its memory)
