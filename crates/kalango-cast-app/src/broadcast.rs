@@ -1,4 +1,4 @@
-//! The "Transmissão (vários destinos)" page: the destinations (RTMP, each with its key), going live with the recording,
+//! The "Transmissão (vários destinos)" page: the destinations (RTMP or RTMPS, each with its key), going live with the recording,
 //! and each destination's state as the engine reports it (on the air, reconnecting, rate, time, frames lost).
 //!
 //! The destinations are kept in `$XDG_CONFIG_HOME/kalango/cast/transmissao.json`, a private file (0600, written beside
@@ -35,8 +35,13 @@ fn on() -> bool {
     true
 }
 
-/// The ingest addresses of the platforms that take RTMP (the ones on RTMPS only need TLS, which is not there yet).
-pub const PRESETS: [(&str, &str); 3] = [("YouTube", "rtmp://a.rtmp.youtube.com/live2"), ("Twitch", "rtmp://live.twitch.tv/app"), ("RTMP", "rtmp://")];
+/// The ingest addresses of the platforms (RTMP, or RTMPS where the platform takes only that).
+pub const PRESETS: [(&str, &str); 4] = [
+    ("YouTube", "rtmp://a.rtmp.youtube.com/live2"),
+    ("Twitch", "rtmp://live.twitch.tv/app"),
+    ("Facebook", "rtmps://live-api-s.facebook.com:443/rtmp/"),
+    ("RTMP", "rtmp://"),
+];
 
 /// Destinations of one live, at most (the engine's limit too).
 pub const MAX: usize = 8;
@@ -190,7 +195,10 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
     left.append(&count);
     let list = vbox(8);
     left.append(&list);
-    let empty = empty_panel(tr("No destination"), tr("Add YouTube, Twitch or any RTMP server, with the stream key the platform gives you."));
+    let empty = empty_panel(
+        tr("No destination"),
+        tr("Add YouTube, Twitch, Facebook or any RTMP or RTMPS server, with the stream key the platform gives you."),
+    );
     left.append(&empty);
     let add = gtk::MenuButton::builder().css_classes(["after-btn"]).halign(gtk::Align::Start).build();
     {
@@ -318,7 +326,8 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
         let pop = gtk::Popover::new();
         let items = vbox(2);
         for (name, url) in PRESETS {
-            let b = gtk::Button::builder().label(if name == "RTMP" { tr("Another RTMP server") } else { name }).css_classes(["flat"]).build();
+            let b =
+                gtk::Button::builder().label(if name == "RTMP" { tr("Another server (RTMP or RTMPS)") } else { name }).css_classes(["flat"]).build();
             let (add_row, pop, save) = (add_row.clone(), pop.clone(), save.clone());
             b.connect_clicked(move |_| {
                 pop.popdown();
@@ -334,7 +343,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
             });
             items.append(&b);
         }
-        items.append(&wrap(tr("Facebook, Instagram and Kick take RTMPS only (TLS): not yet."), &["t11", "muted"]));
+        items.append(&wrap(tr("Kick, Instagram and others: copy the server address from the platform's dashboard."), &["t11", "muted"]));
         pop.set_child(Some(&items));
         add.set_popover(Some(&pop));
     }

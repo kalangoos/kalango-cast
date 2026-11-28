@@ -79,3 +79,170 @@ fn a_publication_reaches_an_rtmp_server_with_video_and_audio() {
     assert!(streams.contains("h264"), "streams: {streams:?}");
     assert!(streams.contains("aac"), "streams: {streams:?}");
 }
+
+/// Moves bytes both ways between a TLS stream and a plain one until either ends.
+fn pump(mut tls: rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>, mut plain: std::net::TcpStream) {
+    use std::io::{ErrorKind, Read, Write};
+    tls.sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+    plain.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+    let idle = |e: &std::io::Error| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if plain.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(e) if idle(&e) => {}
+            Err(_) => return,
+        }
+        match plain.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if tls.write_all(&buf[..n]).and_then(|_| tls.flush()).is_err() {
+                    return;
+                }
+            }
+            Err(e) if idle(&e) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// A TLS front (rustls, a self-signed certificate made by openssl) to a plain RTMP server: what rtmps:// platforms are.
+/// Returns its port and a root store that trusts its certificate.
+fn tls_front(dir: &std::path::Path, backend: u16) -> (u16, rustls::RootCertStore) {
+    use rustls_pki_types::pem::PemObject;
+    // a test authority and a server certificate signed by it (a self-signed one is an authority, never a server's)
+    let (ca, ca_key, cert, key, ext) = (dir.join("ca.pem"), dir.join("ca.key"), dir.join("cert.pem"), dir.join("key.pem"), dir.join("ext.cnf"));
+    std::fs::write(&ext, "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n").unwrap();
+    let ssl = |args: &[&str]| Command::new("openssl").args(args).current_dir(dir).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let ok = ssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=Kalango Cast test CA",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.pem",
+    ]) && ssl(&["req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", "key.pem", "-out", "leaf.csr"])
+        && ssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "ext.cnf",
+            "-out",
+            "cert.pem",
+        ]);
+    assert!(ok, "openssl is required to make the test certificates");
+    let _ = (&ca_key, &ext);
+    let certs: Vec<_> = rustls_pki_types::CertificateDer::pem_file_iter(&cert).unwrap().map(Result::unwrap).collect();
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls_pki_types::CertificateDer::pem_file_iter(&ca).unwrap() {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_file(&key).unwrap();
+    let config = std::sync::Arc::new(
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    );
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut tcp in l.incoming().flatten() {
+            let mut conn = rustls::ServerConnection::new(config.clone()).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // the handshake first: a client that refuses the certificate never reaches the server behind
+            let mut shaken = true;
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut tcp).is_err() {
+                    shaken = false;
+                    break;
+                }
+            }
+            if shaken {
+                let plain = std::net::TcpStream::connect(("127.0.0.1", backend)).unwrap();
+                pump(rustls::StreamOwned::new(conn, tcp), plain);
+            }
+        }
+    });
+    (port, roots)
+}
+
+#[test]
+fn rtmps_checks_the_certificate_and_publishes_over_tls() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-rtmps");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("received.flv");
+    let _ = std::fs::remove_file(&out);
+    let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut server = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{backend}/live/test-key"), "-c", "copy", "-f", "flv"])
+        .arg(&out)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("ffmpeg");
+    let (front, roots) = tls_front(&dir, backend);
+    let target = parse_url(&format!("rtmps://localhost:{front}/live")).unwrap();
+    // the system does not trust a self-signed certificate: refused before anything is sent
+    let refused = Publisher::connect(&target, "test-key", Duration::from_secs(5)).err().expect("refused").to_string();
+    assert!(refused.to_lowercase().contains("certificate") || refused.contains("UnknownIssuer"), "{refused}");
+    // with its root trusted, the live goes over TLS
+    let tls = cast_engine::rtmp::tls_with(roots).unwrap();
+    let t0 = Instant::now();
+    let mut p = loop {
+        match Publisher::connect_with(&target, "test-key", Duration::from_secs(5), Some(tls.clone())) {
+            Ok(p) => break p,
+            Err(_) if t0.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let _ = server.kill();
+                panic!("rtmps: {e}");
+            }
+        }
+    };
+    p.metadata(&flv::metadata(1920, 1080, 30.0, 6000.0, false)).unwrap();
+    p.video(0, &flv::video_header(&avc::avcc(PARAMS).unwrap())).unwrap();
+    let mut sample = Vec::new();
+    for i in 0..60u32 {
+        let key = i % 30 == 0;
+        let au = [&[0u8, 0, 0, 1, if key { 0x65 } else { 0x41 }][..], &[i as u8; 500][..]].concat();
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        p.video(i * 1000 / 30, &flv::video_frame(&sample, key, 0)).unwrap();
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    p.close();
+    let t0 = Instant::now();
+    while server.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-count_packets", "-show_entries", "stream=codec_name,nb_read_packets", "-of", "csv=p=0"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    let streams = String::from_utf8_lossy(&probe.stdout).to_string();
+    assert!(streams.starts_with("h264,"), "received over TLS: {streams:?}");
+}

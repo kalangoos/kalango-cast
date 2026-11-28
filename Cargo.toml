@@ -22,6 +22,10 @@ publish = false
 # the live output's AAC (RTMP carries AAC): GStreamer's avenc_aac through the bindings (MIT/Apache; GStreamer is a
 # system library)
 gstreamer = "0.23"
+# rtmps:// (TLS) for the live: rustls with ring, trusting the system's certificates (Apache-2.0/ISC/MIT)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 gstreamer-app = "0.23"
 # obs-websocket 5 compatibility (the app's server): WebSocket, the SHA-256 challenge, base64 (MIT/Apache)
 tungstenite = "0.29"

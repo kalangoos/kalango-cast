@@ -1,9 +1,10 @@
 //! An RTMP publisher (the live output): the handshake, the chunk stream, the commands (`connect`, `releaseStream`,
-//! `FCPublish`, `createStream`, `publish`) and the FLV bodies of [`cast_mux::flv`] as messages. `rtmp://` here; the
-//! destinations' keys are never logged.
+//! `FCPublish`, `createStream`, `publish`) and the FLV bodies of [`cast_mux::flv`] as messages. `rtmp://` and
+//! `rtmps://` (TLS with rustls, trusting the system's certificates); the destinations' keys are never logged.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use cast_mux::flv::amf0::{self, Value};
@@ -16,34 +17,107 @@ const MAX_MESSAGE: usize = 1 << 20;
 /// Chunk streams a server may keep open at once.
 const MAX_STREAMS: usize = 64;
 
-/// Where to publish: `rtmp://host[:port]/app` and the stream key.
+/// Where to publish: `rtmp[s]://host[:port]/app` and the stream key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub host: String,
     pub port: u16,
     pub app: String,
     pub tc_url: String,
+    /// `rtmps://`: TLS.
+    pub tls: bool,
 }
 
-/// Reads `rtmp://host[:port]/app[/more]`; the key is separate (it is a secret).
+/// Reads `rtmp[s]://host[:port]/app[/more]`; the key is separate (it is a secret).
 pub fn parse_url(url: &str) -> Result<Target, String> {
     use cast_core::tr;
-    let rest = url.strip_prefix("rtmp://").ok_or_else(|| {
-        if url.starts_with("rtmps://") {
-            tr("rtmps:// (TLS) is not supported yet").to_string()
-        } else {
-            tr("the address must start with rtmp://").to_string()
-        }
-    })?;
+    let (tls, rest) = match (url.strip_prefix("rtmp://"), url.strip_prefix("rtmps://")) {
+        (Some(r), _) => (false, r),
+        (_, Some(r)) => (true, r),
+        _ => return Err(tr("the address must start with rtmp:// or rtmps://").to_string()),
+    };
     let (authority, path) = rest.split_once('/').ok_or_else(|| tr("the address has no application (rtmp://host/app)").to_string())?;
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| tr("the port is not a number").to_string())?),
-        None => (authority.to_string(), 1935),
+        None => (authority.to_string(), if tls { 443 } else { 1935 }),
     };
     if host.is_empty() || path.is_empty() || host.chars().any(|c| c.is_control() || c == '@' || c.is_whitespace()) {
         return Err(tr("the address is not valid").into());
     }
-    Ok(Target { host, port, app: path.trim_end_matches('/').to_string(), tc_url: format!("rtmp://{authority}/{}", path.trim_end_matches('/')) })
+    let scheme = if tls { "rtmps" } else { "rtmp" };
+    Ok(Target {
+        host,
+        port,
+        app: path.trim_end_matches('/').to_string(),
+        tc_url: format!("{scheme}://{authority}/{}", path.trim_end_matches('/')),
+        tls,
+    })
+}
+
+/// TLS trusting the system's certificates (loaded once).
+pub fn system_tls() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(c);
+            }
+            if roots.is_empty() {
+                return Err(cast_core::tr("This system has no trusted certificates (ca-certificates) for rtmps://").to_string());
+            }
+            tls_with(roots)
+        })
+        .clone()
+}
+
+/// TLS 1.2/1.3 (ring) with these roots.
+pub fn tls_with(roots: rustls::RootCertStore) -> Result<Arc<rustls::ClientConfig>, String> {
+    let c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(c))
+}
+
+/// The connection: plain or TLS.
+enum Conn {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Conn {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Conn::Plain(s) => s,
+            Conn::Tls(t) => &t.sock,
+        }
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(b),
+            Conn::Tls(t) => t.read(b),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(b),
+            Conn::Tls(t) => t.write(b),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            Conn::Tls(t) => t.flush(),
+        }
+    }
 }
 
 /// A message as read from the server.
@@ -63,7 +137,7 @@ struct InState {
 }
 
 pub struct Publisher {
-    sock: TcpStream,
+    sock: Conn,
     in_chunk: usize,
     streams: std::collections::HashMap<u32, InState>,
     stream_id: u32,
@@ -74,8 +148,15 @@ fn bad(m: &str) -> io::Error {
 }
 
 impl Publisher {
-    /// Connects, shakes hands and publishes `key` (blocking: for the live thread).
+    /// Connects, shakes hands and publishes `key` (blocking: for the live thread). `rtmps://` trusts the system's
+    /// certificates.
     pub fn connect(target: &Target, key: &str, timeout: Duration) -> io::Result<Publisher> {
+        let tls = if target.tls { Some(system_tls().map_err(io::Error::other)?) } else { None };
+        Self::connect_with(target, key, timeout, tls)
+    }
+
+    /// [`Publisher::connect`] with this TLS configuration for `rtmps://`.
+    pub fn connect_with(target: &Target, key: &str, timeout: Duration, tls: Option<Arc<rustls::ClientConfig>>) -> io::Result<Publisher> {
         // a connect never waits longer than `timeout` per address (an unreachable host would otherwise hold for minutes)
         use std::net::ToSocketAddrs;
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
@@ -93,6 +174,15 @@ impl Publisher {
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
         sock.set_nodelay(true)?;
+        let sock = match (target.tls, tls) {
+            (false, _) => Conn::Plain(sock),
+            (true, Some(config)) => {
+                let name = rustls_pki_types::ServerName::try_from(target.host.clone()).map_err(|_| bad("the server's name is not valid for TLS"))?;
+                let conn = rustls::ClientConnection::new(config, name).map_err(io::Error::other)?;
+                Conn::Tls(Box::new(rustls::StreamOwned::new(conn, sock)))
+            }
+            (true, None) => return Err(bad("rtmps:// needs TLS")),
+        };
         let mut p = Publisher { sock, in_chunk: 128, streams: Default::default(), stream_id: 0 };
         p.handshake()?;
         // our chunk size first
@@ -128,7 +218,7 @@ impl Publisher {
         )?;
         p.expect_status("NetStream.Publish.Start")?;
         // from here on the server is not read (it could stall a slow reader); a write error ends the live
-        p.sock.set_read_timeout(None)?;
+        p.sock.tcp().set_read_timeout(None)?;
         Ok(p)
     }
 
@@ -394,7 +484,10 @@ mod tests {
         assert_eq!((t.host.as_str(), t.port, t.app.as_str()), ("live.example.net", 1935, "app"));
         let t = parse_url("rtmp://127.0.0.1:19350/live/").unwrap();
         assert_eq!((t.port, t.app.as_str(), t.tc_url.as_str()), (19350, "live", "rtmp://127.0.0.1:19350/live"));
-        assert!(parse_url("rtmps://a/b").unwrap_err().contains("TLS"));
+        let t = parse_url("rtmps://live-api-s.facebook.com:443/rtmp/").unwrap();
+        assert!(t.tls);
+        assert_eq!((t.port, t.app.as_str(), t.tc_url.as_str()), (443, "rtmp", "rtmps://live-api-s.facebook.com:443/rtmp"));
+        assert_eq!(parse_url("rtmps://a/b").unwrap().port, 443);
         assert!(parse_url("http://a/b").is_err());
         assert!(parse_url("rtmp://a").is_err());
         assert!(parse_url("rtmp://user@a/b").is_err(), "no credentials in the address");

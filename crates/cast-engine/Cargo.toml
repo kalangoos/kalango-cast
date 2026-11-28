@@ -17,6 +17,9 @@ name = "kalango-cast"
 path = "src/bin/kalango-cast.rs"
 
 [dependencies]
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 cast-capture.workspace = true
 cast-core.workspace = true
 cast-encode.workspace = true
