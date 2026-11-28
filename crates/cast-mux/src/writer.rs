@@ -245,6 +245,17 @@ pub fn commit_replacement(tmp: &Path, path: &Path) -> io::Result<()> {
 /// Removes `path` if it is still the file `ours` (same device and inode, not a link) and it is empty: what a recording
 /// that never wrote anything leaves behind. A file someone else put at that name meanwhile, or a link, is not touched.
 /// Returns whether it was removed.
+/// Like [`remove_if_ours_and_empty`], also when the file holds only our header and no sample (a start that recorded
+/// nothing): never a file with a frame or a sound in it.
+pub fn remove_if_ours_and_unrecorded(ours: &File, path: &Path) -> bool {
+    let (Ok(mine), Ok(there)) = (ours.metadata(), std::fs::symlink_metadata(path)) else { return false };
+    if !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() {
+        return false;
+    }
+    let empty = there.len() == 0 || crate::inspect::inspect_file(path).is_ok_and(|i| i.tracks.iter().all(|t| t.samples == 0));
+    empty && std::fs::remove_file(path).is_ok()
+}
+
 pub fn remove_if_ours_and_empty(ours: &File, path: &Path) -> bool {
     let (Ok(mine), Ok(there)) = (ours.metadata(), std::fs::symlink_metadata(path)) else { return false };
     if !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() || there.len() != 0 || mine.len() != 0 {
@@ -265,6 +276,8 @@ pub struct Writer {
     mehd_duration_at: u64,
     /// Video fragments' (decode time, moof offset), for the `mfra` seek index.
     keyframes: Vec<(u64, u64)>,
+    /// Fragments on disk that hold video (a recording with one has a picture).
+    video_fragments: u32,
 }
 
 impl Writer {
@@ -301,6 +314,7 @@ impl Writer {
             mvhd_duration_at: mvhd_at as u64,
             mehd_duration_at: mehd_at as u64,
             keyframes: Vec::new(),
+            video_fragments: 0,
         };
         w.file.write_all(&head)?;
         w.end = head.len() as u64;
@@ -360,7 +374,11 @@ impl Writer {
             }
         } else {
             let pending_bytes: usize = self.tracks.iter().map(|t| t.data.len()).sum();
-            if pending_bytes > MAX_PENDING_BYTES {
+            // with no frame since the last fragment (a still screen, an encoder that lost them), the sound goes to disk
+            // on time anyway: it never waits in memory for frames that may not come (a crash would lose it)
+            let video_idle = self.video_index().is_some_and(|vi| self.tracks[vi].samples.is_empty());
+            let sound_waiting = self.tracks[first_audio + index].pending_ticks() >= 2 * ns_to_ticks(self.fragment_ns, AUDIO_TIMESCALE);
+            if pending_bytes > MAX_PENDING_BYTES || (video_idle && sound_waiting) {
                 self.flush()?;
             }
         }
@@ -435,6 +453,9 @@ impl Writer {
             if v.samples.first().is_some_and(|s| s.flags == FLAGS_SYNC) {
                 self.keyframes.push((v.base_ticks.unwrap_or(0), moof_at));
             }
+            if !v.samples.is_empty() {
+                self.video_fragments += 1;
+            }
         }
         for t in &mut self.tracks {
             if !t.samples.is_empty() {
@@ -478,6 +499,10 @@ impl Writer {
     }
 
     /// Fragments written (and, with `sync`, on disk): a recording with one is a playable file.
+    pub fn video_fragments(&self) -> u32 {
+        self.video_fragments
+    }
+
     pub fn fragments(&self) -> u32 {
         self.seq
     }

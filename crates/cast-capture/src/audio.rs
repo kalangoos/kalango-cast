@@ -97,7 +97,7 @@ impl AudioCapture {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 let _ = quit_tx.send(());
-                Err(CaptureError("PipeWire did not answer in 5 s".into()))
+                Err(CaptureError(cast_core::trf("PipeWire did not answer in {s} s", &[("s", START_WAIT.as_secs().to_string())])))
             }
             Err(_) => Err(CaptureError("audio thread".into())),
         }
@@ -290,6 +290,11 @@ mod tests {
     /// A PipeWire that never answers: the start is an error after the wait, never a freeze (the window that started it
     /// stays alive).
     #[test]
+    fn a_start_waits_for_pipewire_five_seconds() {
+        assert_eq!(START_WAIT, std::time::Duration::from_secs(5), "long enough for a busy PipeWire, short enough for a window");
+    }
+
+    #[test]
     fn a_pipewire_that_never_answers_is_an_error_not_a_freeze() {
         struct Nothing;
         impl AudioSink for Nothing {
@@ -300,7 +305,7 @@ mod tests {
         let r = AudioCapture::start(Vec::new(), Box::new(Nothing));
         STALL_START.with(|s| s.set(None));
         let e = r.err().expect("an error");
-        assert!(e.0.contains("did not answer"), "{}", e.0);
+        assert!(e.0.contains(&cast_core::trf("PipeWire did not answer in {s} s", &[("s", "5".into())])), "{}", e.0);
         assert!(t0.elapsed() < std::time::Duration::from_millis(900), "the wait ends, it does not wait for the thread");
     }
     use std::cell::Cell;
