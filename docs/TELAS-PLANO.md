@@ -33,3 +33,20 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
   = `desktop_switch`/`mic_switch` (reais); níveis: casca. Saúde da saída: `stat_values`, `cpu_bar`, `gpu_bar` (reais).
 - Pasta e arquivo (`folder_label`, `folder_btn`, `file_label`): rodapé da Saúde da saída ("Caminho").
 - Faixa do Diretor IA (borda direita): casca.
+
+## Andamento
+- [x] Casca (trilho, barra, tokens, widgets, ícones do desenho) — `ui/`, `studio.rs`.
+- [x] Estúdio largo: geometria a 0–1 px do desenho (`KALANGO_CAST_GEOMETRIA`), Fontes reais com o estilo do desenho.
+- [ ] Estados: o quadro "Estados" é um catálogo de avisos dentro do Estúdio (sem encoder de hardware → OpenH264,
+      captura negada, disco quase cheio, transmissão caiu, ilha da barra). Fazer o `banner` com o cartão de aviso do
+      desenho (560 px, borda ouro = atenção, coral = erro) e os textos reais do motor.
+- [ ] Primeiro uso (perfil, teste da máquina, primeira cena), Adicionar fonte (+ aprovação do sistema),
+      Pós-gravação, Recuperação após falha, Desempenho, Gravação ISO.
+- [ ] Telas sem motor com a ESTRUTURA do desenho e o estado vazio verdadeiro dentro (não a página genérica):
+      Áudio, Controle, Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
+- [ ] Estreito (960 px), tema claro, comparação de pixel (ouro com `figcraft-cli export`).
+
+## Ferramentas
+- `scripts/arvore.py ~/.cache/kalango-design/ds.json "<quadro>" 9`: árvore com posição, tamanho, cor, fonte, raio.
+- `~/.local/bin/kalango-cast-ver <display> <saida.png> [LxA] [tema]` (com `GEO=arquivo` grava a geometria real);
+  um Xvfb `:95` de 1792×962 serve para capturar sem atrapalhar a tela da pessoa.
