@@ -74,7 +74,13 @@ pub struct RecordOptions {
     /// Replace an existing recording of ours at `path` (never any other file; see `cast_mux::open_output`).
     #[serde(default)]
     pub overwrite: bool,
+    /// Seconds kept in memory for saving a clip (`record.replay`); 0: no replay buffer.
+    #[serde(default)]
+    pub replay_s: u32,
 }
+
+/// The longest replay buffer, seconds.
+pub const MAX_REPLAY_S: u32 = 600;
 
 fn default_codec() -> VideoCodec {
     VideoCodec::H264
@@ -106,6 +112,7 @@ impl RecordOptions {
             dbus_address: None,
             cursor: true,
             overwrite: false,
+            replay_s: 0,
         }
     }
 
@@ -114,6 +121,7 @@ impl RecordOptions {
     pub fn normalize(&mut self) {
         self.fps = self.fps.clamp(MIN_FPS, MAX_FPS);
         self.bitrate_kbps = self.bitrate_kbps.min(MAX_BITRATE_KBPS);
+        self.replay_s = self.replay_s.min(MAX_REPLAY_S);
     }
 
     fn audio_targets(&self) -> Vec<(AudioTarget, &'static str)> {
@@ -164,6 +172,8 @@ enum MuxMsg {
         data: Vec<u8>,
         pts_ns: u64,
     },
+    /// A copy of the replay buffer, with the file's configuration (None without a buffer or before the video track).
+    Replay(Sender<Option<(cast_mux::Config, Vec<crate::replay::Sample>)>>),
     Finish,
 }
 
@@ -497,8 +507,11 @@ fn mux_thread(
     counters: Arc<Counters>,
     error: Arc<Mutex<Option<String>>>,
     notify: FailNotify,
+    mut replay: Option<crate::replay::Ring>,
 ) -> Result<Summary, String> {
     let mut open = Some(open);
+    // the file's configuration, for the replay clips
+    let mut file_config: Option<cast_mux::Config> = None;
     let mut writer: Option<Writer> = None;
     let mut failure: Option<String> = None;
     // audio that comes before the video track is known (the encoder opens on the first format)
@@ -516,12 +529,16 @@ fn mux_thread(
                     let _ = recycle_audio.send(data);
                 }
                 MuxMsg::Start(_) => {}
+                MuxMsg::Replay(reply) => {
+                    let _ = reply.send(None);
+                }
             }
             continue;
         }
         match msg {
             MuxMsg::Start(video) => {
                 let config = cast_mux::Config { video: Some(video), audio: audio.clone(), fragment_ns: KEYFRAME_NS, sync: true };
+                file_config = Some(config.clone());
                 let Some(open) = open.take() else { continue };
                 match open(&config) {
                     Ok(mut w) => {
@@ -554,6 +571,10 @@ fn mux_thread(
                         }
                         Err(e) => fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify),
                     }
+                    if let Some(ring) = replay.as_mut() {
+                        ring.push_video(&data, pts_ns, key);
+                        counters.replay_ms.store((ring.held_s() * 1000.0) as u64, Ordering::Relaxed);
+                    }
                 }
                 let _ = recycle_video.send(data);
             }
@@ -561,6 +582,9 @@ fn mux_thread(
                 Some(w) => {
                     if let Err(e) = w.write_audio(track, &data, pts_ns, FRAME_SAMPLES as u32) {
                         fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
+                    }
+                    if let Some(ring) = replay.as_mut() {
+                        ring.push_audio(track, &data, pts_ns);
                     }
                     let _ = recycle_audio.send(data);
                 }
@@ -571,6 +595,13 @@ fn mux_thread(
                     let _ = recycle_audio.send(data);
                 }
             },
+            MuxMsg::Replay(reply) => {
+                let snap = match (&replay, &file_config) {
+                    (Some(ring), Some(c)) => Some((cast_mux::Config { sync: false, ..c.clone() }, ring.snapshot())),
+                    _ => None,
+                };
+                let _ = reply.send(snap);
+            }
             MuxMsg::Finish => break,
         }
     }
@@ -678,6 +709,11 @@ impl Recorder {
         }
 
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(512);
+        // the replay buffer, sized from the window and the bitrate (allocated once, here)
+        let ring = (options.replay_s > 0).then(|| {
+            let kbps = if options.bitrate_kbps > 0 { options.bitrate_kbps } else { 12_000 };
+            crate::replay::Ring::new(options.replay_s, crate::replay::Ring::bytes_for(options.replay_s, kbps))
+        });
         let (video_pool, recycle_video) = Pool::new(256 << 10);
         let (audio_pool, recycle_audio) = Pool::new(2 << 10);
         let c2 = counters.clone();
@@ -690,7 +726,7 @@ impl Recorder {
             .spawn(move || {
                 let (c3, e3, n3) = (c2.clone(), e2.clone(), mux_notify);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mux_thread(open, audio_tracks, mux_rx, recycle_video, recycle_audio, c2, e2, n3.clone())
+                    mux_thread(open, audio_tracks, mux_rx, recycle_video, recycle_audio, c2, e2, n3.clone(), ring)
                 }))
                 .unwrap_or_else(|p| {
                     let why = cast_capture::guard::panic_text(&*p);
@@ -805,6 +841,42 @@ impl Recorder {
         if self.pauses.resume(monotonic_ns()) { Ok(()) } else { Err(tr("The recording is not paused").into()) }
     }
 
+    /// A copy of the replay buffer and where its clip goes: next to the recording, named by the media time.
+    pub fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+        if self.options.replay_s == 0 {
+            return Err(tr("This recording has no replay buffer").into());
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut msg = Some(MuxMsg::Replay(tx));
+        // the queue may be full for a moment: a few short tries, never blocking the caller for long
+        for _ in 0..50 {
+            match self.mux_tx.try_send(msg.take().expect("message")) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(m)) => {
+                    msg = Some(m);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return Err(tr("The recording has ended").into()),
+            }
+        }
+        if msg.is_some() {
+            return Err(tr("The recording is busy: try again").into());
+        }
+        let (config, samples) = rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten().ok_or_else(|| tr("The replay buffer is empty").to_string())?;
+        if samples.is_empty() {
+            return Err(tr("The replay buffer is empty").into());
+        }
+        let stem = self.options.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let at = cast_core::markers::clock(self.media_s()).replace(':', "-");
+        let mut path = self.options.path.with_file_name(format!("{stem} · replay {at}.mp4"));
+        let mut n = 2;
+        while path.exists() {
+            path = self.options.path.with_file_name(format!("{stem} · replay {at} ({n}).mp4"));
+            n += 1;
+        }
+        Ok((config, samples, path))
+    }
+
     /// Seconds of media so far (pauses excluded).
     fn media_s(&self) -> f64 {
         self.pauses.media_now(&self.clock) as f64 / 1e9
@@ -865,6 +937,8 @@ impl Recorder {
             origin_ns: started,
             markers: self.markers.lock().map(|m| m.clone()).unwrap_or_default(),
             paused: self.pauses.is_paused(),
+            replay_s: self.options.replay_s,
+            replay_held_s: c.replay_ms.load(Ordering::Relaxed) as f64 / 1000.0,
         }
     }
 
@@ -1054,6 +1128,37 @@ mod tests {
     }
 
     #[test]
+    fn the_writer_keeps_a_replay_and_hands_out_a_copy() {
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(|config| {
+            // SAFETY: memfd_create with a static NUL-terminated name; the fd is owned by the File made from it.
+            let fd = unsafe { libc::memfd_create(c"cast-replay".as_ptr(), 0) };
+            assert!(fd >= 0);
+            // SAFETY: fd is a fresh valid descriptor nothing else owns.
+            Writer::from_file(unsafe { std::fs::File::from_raw_fd(fd) }, config)
+        });
+        let counters = Arc::new(Counters::default());
+        let c2 = counters.clone();
+        let ring = Some(crate::replay::Ring::new(10, 1 << 20));
+        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), ring));
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 0..10 {
+            tx.send(video(1000 + i * 100, i % 5 == 0)).unwrap();
+        }
+        let (rtx, rrx) = mpsc::channel();
+        tx.send(MuxMsg::Replay(rtx)).unwrap();
+        let (config, samples) = rrx.recv_timeout(Duration::from_secs(5)).unwrap().expect("a copy");
+        assert!(!config.sync, "a clip is written without syncing each fragment");
+        assert_eq!(samples.len(), 10);
+        assert!(matches!(samples[0], crate::replay::Sample::Video { pts_ns: 0, key: true, .. }), "from zero, on a keyframe");
+        assert!(counters.replay_ms.load(Ordering::Relaxed) >= 800);
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+    }
+
+    #[test]
     fn a_full_queue_drops_instead_of_blocking_the_capture_callback() {
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(2);
         let tx2 = tx.clone();
@@ -1105,7 +1210,7 @@ mod tests {
         let notified = Arc::new(Mutex::new(Vec::new()));
         let log = notified.clone();
         let notify: FailNotify = Arc::new(move |e| log.lock().unwrap().push(e));
-        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, e2, notify));
+        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, e2, notify, None));
         Rig { tx, mux, counters, error, file, opened, notified }
     }
 

@@ -194,9 +194,14 @@ impl StartConfig {
             "desktop_audio": self.preset.desktop_audio,
             "mic": self.preset.mic,
             "cursor": self.preset.cursor,
+            // the last 2 minutes stay in memory to save as a clip (record.replay)
+            "replay_s": REPLAY_S,
         })
     }
 }
+
+/// Seconds the replay buffer keeps.
+pub const REPLAY_S: u32 = 120;
 
 /// What `record.status` says, the fields the window shows.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -982,6 +987,7 @@ mod tests {
             assert_eq!(o.desktop_audio == Some(cast_engine::AudioChoice::Default), p.preset().desktop_audio);
             assert_eq!(o.mic == Some(cast_engine::AudioChoice::Default), p.preset().mic);
             assert_eq!(o.cursor, p.preset().cursor);
+            assert_eq!(o.replay_s, REPLAY_S, "the engine keeps the replay buffer the app asks for");
         }
         // the pointer can be left out of the picture
         let mut hidden = cfg(Profile::Work);

@@ -11,6 +11,7 @@
 
 pub mod recorder;
 pub mod rpc;
+pub mod replay;
 pub mod stats;
 
 pub use recorder::{AudioChoice, RecordOptions, Recorder};

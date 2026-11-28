@@ -1,0 +1,212 @@
+//! The replay buffer: the last seconds of the recording, already encoded, kept in memory so that a moment can be saved
+//! as a clip without stopping the recording. The samples are copied into one preallocated byte ring (no allocation
+//! per frame); the oldest go when the window or the memory limit is passed. Saving copies the ring once and writes a
+//! new fragmented MP4 from its first keyframe, with the times starting at zero.
+
+use std::collections::VecDeque;
+use std::path::Path;
+
+use cast_mux::{Config, Summary, Writer};
+
+/// Audio packets are 20 ms (48 kHz Opus).
+const AUDIO_FRAME: u32 = 960;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Video { key: bool },
+    Audio { track: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    kind: Kind,
+    pts_ns: u64,
+    len: usize,
+}
+
+/// One sample of a snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sample {
+    Video { data: Vec<u8>, pts_ns: u64, key: bool },
+    Audio { track: usize, data: Vec<u8>, pts_ns: u64 },
+}
+
+pub struct Ring {
+    window_ns: u64,
+    max_bytes: usize,
+    bytes: VecDeque<u8>,
+    entries: VecDeque<Entry>,
+}
+
+impl Ring {
+    /// Keeps `window_s` seconds, in at most `max_bytes` (both allocated up front).
+    pub fn new(window_s: u32, max_bytes: usize) -> Ring {
+        Ring {
+            window_ns: u64::from(window_s) * 1_000_000_000,
+            max_bytes,
+            bytes: VecDeque::with_capacity(max_bytes),
+            entries: VecDeque::with_capacity(window_s as usize * 200),
+        }
+    }
+
+    /// The memory a ring for `window_s` seconds at `kbps` needs: the media plus half again, between 16 and 512 MB.
+    pub fn bytes_for(window_s: u32, kbps: u32) -> usize {
+        let media = u64::from(window_s) * u64::from(kbps) * 1000 / 8;
+        (media * 3 / 2).clamp(16 << 20, 512 << 20) as usize
+    }
+
+    fn drop_oldest(&mut self) {
+        if let Some(e) = self.entries.pop_front() {
+            self.bytes.drain(..e.len);
+        }
+    }
+
+    fn push(&mut self, kind: Kind, data: &[u8], pts_ns: u64) {
+        if data.len() > self.max_bytes {
+            return;
+        }
+        while self.bytes.len() + data.len() > self.max_bytes {
+            self.drop_oldest();
+        }
+        self.bytes.extend(data.iter().copied());
+        self.entries.push_back(Entry { kind, pts_ns, len: data.len() });
+        // the window, by the newest video time (audio and video interleave a little)
+        while self.entries.front().is_some_and(|e| pts_ns.saturating_sub(e.pts_ns) > self.window_ns) {
+            self.drop_oldest();
+        }
+    }
+
+    pub fn push_video(&mut self, data: &[u8], pts_ns: u64, key: bool) {
+        self.push(Kind::Video { key }, data, pts_ns);
+    }
+
+    pub fn push_audio(&mut self, track: usize, data: &[u8], pts_ns: u64) {
+        self.push(Kind::Audio { track }, data, pts_ns);
+    }
+
+    /// Seconds of video the ring holds now.
+    pub fn held_s(&self) -> f64 {
+        let mut video = self.entries.iter().filter(|e| matches!(e.kind, Kind::Video { .. }));
+        let (first, last) = (video.next(), video.next_back());
+        match (first, last) {
+            (Some(a), Some(b)) => (b.pts_ns - a.pts_ns) as f64 / 1e9,
+            _ => 0.0,
+        }
+    }
+
+    /// A copy of what the ring holds, from its first video keyframe (what comes before cannot be decoded), with the
+    /// times starting at zero.
+    pub fn snapshot(&self) -> Vec<Sample> {
+        let Some(first_key) = self.entries.iter().position(|e| e.kind == Kind::Video { key: true }) else { return Vec::new() };
+        let base = self.entries[first_key].pts_ns;
+        let skip: usize = self.entries.iter().take(first_key).map(|e| e.len).sum();
+        let mut at = skip;
+        let mut out = Vec::with_capacity(self.entries.len() - first_key);
+        for e in self.entries.iter().skip(first_key) {
+            let data: Vec<u8> = self.bytes.range(at..at + e.len).copied().collect();
+            at += e.len;
+            if e.pts_ns < base {
+                continue;
+            }
+            let pts_ns = e.pts_ns - base;
+            out.push(match e.kind {
+                Kind::Video { key } => Sample::Video { data, pts_ns, key },
+                Kind::Audio { track } => Sample::Audio { track, data, pts_ns },
+            });
+        }
+        out
+    }
+}
+
+/// Writes a snapshot as a new recording at `path` (created exclusively in a folder of this user, as recordings are).
+pub fn write_clip(path: &Path, config: &Config, samples: &[Sample]) -> std::io::Result<Summary> {
+    let mut w = Writer::create(path, config, false)?;
+    for s in samples {
+        match s {
+            Sample::Video { data, pts_ns, key } => w.write_video(data, *pts_ns, *key)?,
+            Sample::Audio { track, data, pts_ns } => w.write_audio(*track, data, *pts_ns, AUDIO_FRAME)?,
+        }
+    }
+    w.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: u64 = 1_000_000_000;
+
+    #[test]
+    fn the_ring_keeps_the_window_and_starts_on_a_keyframe() {
+        let mut r = Ring::new(3, 1 << 20);
+        // 6 s at 10 fps, a keyframe every 2 s, a 20 ms audio packet each 100 ms
+        for i in 0..60u64 {
+            let pts = i * S / 10;
+            r.push_video(&[i as u8; 100], pts, i % 20 == 0);
+            r.push_audio(0, &[7; 10], pts);
+        }
+        assert!(r.held_s() <= 3.0 && r.held_s() > 2.8, "{}", r.held_s());
+        let snap = r.snapshot();
+        let Some(Sample::Video { pts_ns, key, data }) = snap.first() else { panic!("starts with video: {snap:?}") };
+        assert_eq!((*pts_ns, *key), (0, true), "times start at zero on a keyframe");
+        assert_eq!(data[0], 40, "the keyframe at 4 s (the one at 2 s left the 3 s window)");
+        assert!(snap.iter().all(|s| matches!(s, Sample::Video { pts_ns, .. } | Sample::Audio { pts_ns, .. } if *pts_ns < 2 * S)));
+    }
+
+    #[test]
+    fn the_memory_limit_drops_the_oldest() {
+        let mut r = Ring::new(600, 1000);
+        for i in 0..50u64 {
+            r.push_video(&[1; 100], i * S / 10, i % 5 == 0);
+        }
+        assert!(r.bytes.len() <= 1000);
+        assert_eq!(r.entries.len(), 10);
+        assert!(r.snapshot().len() <= 10);
+    }
+
+    #[test]
+    fn sizes_follow_the_bitrate_within_limits() {
+        assert_eq!(Ring::bytes_for(120, 12_000), 270_000_000);
+        assert_eq!(Ring::bytes_for(10, 100), 16 << 20);
+        assert_eq!(Ring::bytes_for(600, 80_000), 512 << 20);
+    }
+
+    #[test]
+    fn a_snapshot_becomes_a_playable_clip() {
+        use cast_core::VideoCodec;
+        // a real H.264 SPS/PPS so that the sample description is valid
+        const PARAMS: &[u8] =
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let config = Config {
+            video: Some(cast_mux::VideoTrack { codec: VideoCodec::H264, width: 1920, height: 1080, config: cast_mux::avc::avcc(PARAMS).unwrap() }),
+            audio: vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Desktop".into() }],
+            fragment_ns: 2 * S,
+            sync: false,
+        };
+        let mut r = Ring::new(4, 8 << 20);
+        let mut sample = Vec::new();
+        for i in 0..300u64 {
+            let pts = i * S / 60;
+            let key = i % 120 == 0;
+            let au = [&[0u8, 0, 0, 1, if key { 0x65 } else { 0x41 }][..], &[i as u8; 200][..]].concat();
+            cast_mux::avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+            r.push_video(&sample, pts, key);
+            if pts % (20 * 1_000_000) < S / 60 {
+                r.push_audio(0, &[0xfc, 0xff, 0xfe], pts);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("cast-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.mp4");
+        let _ = std::fs::remove_file(&path);
+        let summary = write_clip(&path, &config, &r.snapshot()).unwrap();
+        assert!(summary.video_frames > 100, "{summary:?}");
+        let i = cast_mux::inspect::inspect_file(&path).unwrap();
+        assert!(i.has_mfra && i.tail_bytes == 0);
+        let v = i.video().unwrap();
+        assert_eq!(v.first_ticks, Some(0), "the clip starts at zero");
+        assert!(v.sync_samples >= 1);
+        assert!(write_clip(&path, &config, &r.snapshot()).is_err(), "an existing file is never replaced");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -38,6 +38,13 @@ pub fn read(folder: &Path) -> Reading {
     Reading { status, file_bytes, disk }
 }
 
+/// Saves the replay buffer as a clip (blocking: for a worker thread); the clip's path, or why not.
+pub fn save_replay() -> Result<String, String> {
+    let socket = crate::client::default_socket().ok_or_else(|| tr("not connected to the service").to_string())?;
+    let v = crate::client::call(&socket, "record.replay", json!({}), std::time::Duration::from_secs(60)).map_err(|e| e.message())?;
+    Ok(cast_core::text::escape_unsafe(v.get("path").and_then(Value::as_str).unwrap_or_default()))
+}
+
 /// How long `free` bytes last at `kbps`: "9 h 40 min".
 pub fn lasts(free: u64, kbps: f64) -> Option<String> {
     if kbps <= 0.0 {
@@ -150,7 +157,8 @@ pub fn view(stop: gtk::Button, pause: gtk::Button, desktop: gtk::Switch, mic: gt
         }
         b
     };
-    head.append(&btn(tr("Save replay (last 2 min)"), "download", None, false, tr("The replay buffer is not in the engine yet.")));
+    let replay_btn = btn(tr("Save replay (last 2 min)"), "download", None, true, "");
+    head.append(&replay_btn);
     // the Studio's pause button does the pausing (the same flow); this one follows its state
     let pause_btn = btn(tr("Pause"), "pause", None, true, "");
     let pause_label = pause_btn.child().and_then(|c| c.last_child()).and_then(|l| l.downcast::<gtk::Label>().ok());
@@ -218,14 +226,35 @@ pub fn view(stop: gtk::Button, pause: gtk::Button, desktop: gtk::Switch, mic: gt
         c.append(&wrap(tr("Pausing leaves the video and the sound out together; on resuming, the file goes on from a keyframe on the same clock, with no gap."), &["t11", "muted"]));
         cards.append(&c);
     }
+    let replay_note = wrap("", &["t11", "muted"]);
     {
-        let (t, why) = (tr("Replay buffer"), tr("Keeping the last 2 min in memory to save as a clip is not in the engine yet."));
         let c = vbox(8);
         c.add_css_class("perf-panel");
-        c.add_css_class("dim-stage");
-        c.append(&label(t, &["t13", "semibold"]));
-        c.append(&wrap(why, &["t11", "muted"]));
+        c.append(&label(tr("Replay buffer"), &["t13", "semibold"]));
+        c.append(&wrap(tr("Keeps the last 2 min in memory (not on disk). F9 or Save replay saves them as a clip next to the recording, without stopping it."), &["t11", "muted"]));
+        c.append(&replay_note);
         cards.append(&c);
+    }
+    {
+        let replay_note = replay_note.clone();
+        replay_btn.connect_clicked(move |b| {
+            b.set_sensitive(false);
+            replay_note.set_label(tr("Saving the clip…"));
+            let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(save_replay());
+            });
+            let (b, replay_note) = (b.clone(), replay_note.clone());
+            gtk::glib::spawn_future_local(async move {
+                if let Ok(r) = rx.recv().await {
+                    replay_note.set_label(&match r {
+                        Ok(path) => trf("Saved: {path}", &[("path", path)]),
+                        Err(e) => trf("Not saved: {why}", &[("why", e)]),
+                    });
+                }
+                b.set_sensitive(true);
+            });
+        });
     }
     left.append(&cards);
     body.append(&left);
@@ -278,6 +307,10 @@ pub fn view(stop: gtk::Button, pause: gtk::Button, desktop: gtk::Switch, mic: gt
         disk_path.set_label(&crate::app::tilde(&dir));
         let Some(st) = r.status.as_ref() else { return };
         let paused = st.get("paused") == Some(&json!(true));
+        if replay_note.label().is_empty() || replay_note.label().starts_with('⏺') {
+            let held = f(st, "replay_held_s");
+            replay_note.set_label(&format!("⏺ {}", trf("{n} s in the buffer now", &[("n", format!("{held:.0}"))])));
+        }
         if let Some(l) = &pause_label {
             l.set_label(if paused { tr("Resume") } else { tr("Pause") });
         }

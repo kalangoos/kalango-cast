@@ -253,6 +253,24 @@ fn install_shortcuts(st: &Rc<Studio>) {
             }),
         );
     }
+    {
+        // F9 saves the replay buffer as a clip (while recording)
+        let st = st.clone();
+        add(
+            "F9",
+            Box::new(move || {
+                let ok = st.flag.is_sensitive();
+                if ok {
+                    std::thread::spawn(|| {
+                        if let Err(e) = crate::iso::save_replay() {
+                            eprintln!("{e}");
+                        }
+                    });
+                }
+                ok
+            }),
+        );
+    }
     for (i, key) in ["<Alt>1", "<Alt>2", "<Alt>3"].iter().enumerate() {
         let st = st.clone();
         add(
@@ -305,7 +323,7 @@ pub fn page(st: Studio) -> gtk::Box {
     list.append(&kbd_row(tr("Go to profile 1–3"), &["Alt", "1", "…", "3"], true, ""));
     list.append(&kbd_row(tr("Mark the moment (while recording)"), &["M"], true, ""));
     list.append(&kbd_row(tr("Pause / resume (while recording)"), &["P"], true, ""));
-    list.append(&kbd_row(tr("Save the last 30 s"), &["F9"], false, tr("The replay buffer is not in the engine yet.")));
+    list.append(&kbd_row(tr("Save the replay (last 2 min, while recording)"), &["F9"], true, ""));
     list.append(&kbd_row(tr("Microphone on / off (before recording)"), &["Ctrl", "Shift", "M"], true, ""));
     list.append(&kbd_row(tr("Panic: safe scene + mute"), &["Ctrl", "Shift", "P"], false, not_engine));
     list.append(&kbd_row(tr("Hide private windows now"), &["Ctrl", "Shift", "H"], false, not_engine));

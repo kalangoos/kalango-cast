@@ -318,6 +318,10 @@ pub trait Running: Send {
     fn set_paused(&self, _paused: bool) -> Result<(), String> {
         Err(tr("This recording cannot be paused").into())
     }
+    /// A copy of the replay buffer and where its clip goes.
+    fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+        Err(tr("This recording has no replay buffer").into())
+    }
 }
 
 impl Running for Recorder {
@@ -336,6 +340,9 @@ impl Running for Recorder {
     }
     fn set_paused(&self, paused: bool) -> Result<(), String> {
         if paused { Recorder::pause(self) } else { Recorder::resume(self) }
+    }
+    fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+        Recorder::replay_snapshot(self)
     }
 }
 
@@ -653,6 +660,10 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     let typed = |name: &str, want: &str| bad(format!("{name}: {want}"));
     if let Some(v) = params.get("overwrite").filter(|v| !v.is_null()) {
         o.overwrite = v.as_bool().ok_or_else(|| typed("overwrite", "true or false"))?;
+    }
+    if let Some(v) = params.get("replay_s").filter(|v| !v.is_null()) {
+        let n = v.as_u64().filter(|n| *n <= u64::from(crate::recorder::MAX_REPLAY_S)).ok_or_else(|| typed("replay_s", "0 to 600"))?;
+        o.replay_s = n as u32;
     }
     if let Some(v) = params.get("cursor").filter(|v| !v.is_null()) {
         o.cursor = v.as_bool().ok_or_else(|| typed("cursor", "true or false"))?;
@@ -1112,6 +1123,18 @@ impl Daemon {
                     }
                     _ => Err(app(tr("No recording is running").into())),
                 }
+            }
+            "record.replay" => {
+                // the copy is taken under the lock; the clip is written after it (status and stop keep answering)
+                let (config, samples, path) = {
+                    let slot = lock(&self.core.slot);
+                    match &*slot {
+                        Slot::Running { rec, .. } => rec.replay_snapshot().map_err(app)?,
+                        _ => return Err(app(tr("No recording is running").into())),
+                    }
+                };
+                let summary = crate::replay::write_clip(&path, &config, &samples).map_err(|e| app(format!("{}: {e}", tr("The clip could not be saved"))))?;
+                Ok(json!({"path": path.display().to_string(), "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
             }
             "record.pause" | "record.resume" => {
                 // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only

@@ -11,6 +11,8 @@ use serde::Serialize;
 #[derive(Default)]
 pub struct Counters {
     pub started_ns: AtomicU64,
+    /// Milliseconds of video the replay buffer holds.
+    pub replay_ms: AtomicU64,
     pub frames: AtomicU64,
     /// Frames the compositor sent empty/corrupted, or that failed to encode.
     pub dropped: AtomicU64,
@@ -104,6 +106,9 @@ pub struct Status {
     pub markers: Vec<cast_core::markers::Marker>,
     /// Paused: nothing is being added to the file until it resumes.
     pub paused: bool,
+    /// The replay buffer's window (0: none) and the seconds it holds now.
+    pub replay_s: u32,
+    pub replay_held_s: f64,
 }
 
 /// This process's CPU time (user + system), ns.
