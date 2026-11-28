@@ -22,6 +22,7 @@ cast-encode.workspace = true
 cast-mux.workspace = true
 gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
 libc.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
 sha2.workspace = true

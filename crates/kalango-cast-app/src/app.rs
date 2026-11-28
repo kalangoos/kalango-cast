@@ -76,6 +76,7 @@ pub(crate) struct Widgets {
     pub(crate) flag_btn: gtk::Button,
     /// What the obs-websocket server asks of the studio.
     pub(crate) obs_ask: async_channel::Receiver<crate::obsws::Ask>,
+    pub(crate) live_ask: async_channel::Receiver<crate::broadcast::Ask>,
     /// Pauses and resumes the recording (record.pause / record.resume).
     pub(crate) pause_btn: gtk::Button,
     /// The Studio's markers panel: the list, its scroll and the hint shown when there are none.
@@ -334,6 +335,17 @@ impl App {
                         continue;
                     }
                     let _ = ask.reply.send(app.obs_answer(ask.action));
+                }
+            });
+        }
+        // going live: on the registered connection (the engine takes it from the app the person uses only)
+        {
+            let (link, rx) = (self.link.clone(), self.w.live_ask.clone());
+            glib::spawn_future_local(async move {
+                while let Ok(ask) = rx.recv().await {
+                    if let Err(e) = link.live_start(ask.destinations, ask.reply.clone()) {
+                        let _ = ask.reply.try_send(Err(e));
+                    }
                 }
             });
         }

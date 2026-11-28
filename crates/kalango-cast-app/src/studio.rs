@@ -99,9 +99,9 @@ impl Section {
             Section::Audio => {
                 tr("The engine records the computer's sound and the microphone, but has no live mixer yet (levels, voice isolation, tracks).")
             }
-            Section::Broadcast => tr("The engine records to a file; it does not broadcast to a destination yet."),
+            Section::Broadcast => "",
             Section::Director => tr("The AI Director (proposals of cuts, chapters and scenes) is not in the engine yet."),
-            Section::Captions => tr("Live captions are not in the engine yet."),
+            Section::Captions => "",
             Section::AfterRecording => tr("The list of the past recordings and their chapters is not in the engine yet."),
             Section::Performance => tr("The numbers of the running recording are on the Studio; the history and the test of the machine come later."),
             Section::Control => tr("Keyboard shortcuts, the phone and the control by code are not in the engine yet."),
@@ -603,7 +603,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     line_height(&lv, 21);
     live_text.append(&lv);
     live.append(&live_text);
-    live.set_tooltip_text(Some(Section::Broadcast.missing()));
+    live.set_tooltip_text(Some(tr("The destinations and going live are on the Streaming page")));
+    crate::broadcast::badge(&lv);
     // pauses the recording with no gap in the file; on while recording
     let pause = not_yet_button("", Some("pause"), tr("Pause (P)"));
     pause.add_css_class("square36");
@@ -1004,6 +1005,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let out_folder = std::rc::Rc::new(std::cell::RefCell::new(crate::app::default_folder()));
     // what the obs-websocket server asks of the studio (the app answers it)
     let (obs_ask_tx, obs_ask_rx) = async_channel::unbounded::<crate::obsws::Ask>();
+    // going live goes out on the app's registered connection (the app answers it)
+    let (live_ask_tx, live_ask_rx) = async_channel::bounded::<crate::broadcast::Ask>(1);
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
             stack.add_named(&page_scroll(&crate::after_recording::page(&window, out_folder.clone())), Some(s.key()));
@@ -1014,7 +1017,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         } else if s == Section::Captions {
             stack.add_named(&page_scroll(&crate::captions::page()), Some(s.key()));
         } else if s == Section::Broadcast {
-            stack.add_named(&page_scroll(&crate::planned::broadcast()), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::broadcast::page(live_ask_tx.clone())), Some(s.key()));
         } else if s == Section::Control {
             let page = crate::control::page(crate::control::Studio {
                 window: window.clone(),
@@ -1145,6 +1148,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         stats_hint,
         flag_btn: flag.clone(),
         obs_ask: obs_ask_rx,
+        live_ask: live_ask_rx,
         pause_btn: pause.clone(),
         markers_list,
         markers_scroll,

@@ -105,11 +105,16 @@ const REGISTER_ID: u64 = 1;
 const APPROVE_ID: u64 = 2;
 const DENY_ID: u64 = 3;
 const RESUME_ID: u64 = 4;
+const LIVE_ID: u64 = 5;
+
+/// Where the reply to `live.start` goes (one at a time).
+type LiveReply = Arc<Mutex<Option<async_channel::Sender<Result<Value, String>>>>>;
 
 /// The registered connection: approvals and denials go out on it (the daemon accepts them from it only).
 #[derive(Clone)]
 pub struct EventLink {
     out: Arc<Mutex<Option<UnixStream>>>,
+    live_reply: LiveReply,
 }
 
 impl EventLink {
@@ -134,13 +139,32 @@ impl EventLink {
         let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
         writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": RESUME_ID, "method": "record.resume", "params": {}})).map_err(|e| e.to_string())
     }
+
+    /// Goes live: on this connection too (sending the screen out is the person's decision, taken in this app); the
+    /// reply comes back on `reply` (dropped, unanswered, if the connection goes).
+    pub fn live_start(&self, destinations: Value, reply: async_channel::Sender<Result<Value, String>>) -> Result<(), String> {
+        let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
+        let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
+        if let Ok(mut r) = self.live_reply.lock() {
+            *r = Some(reply);
+        }
+        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": LIVE_ID, "method": "live.start", "params": {"destinations": destinations}}))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The reply to `live.start` on the event connection, if `line` is it.
+fn live_reply_of(line: &str) -> Option<Result<Value, String>> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    (v["id"].as_u64() == Some(LIVE_ID) && v.get("method").is_none()).then(|| parse_reply(line).map_err(|e| e.message()))
 }
 
 /// Starts the event connection thread: connects, registers as the consent handler, forwards what the daemon pushes;
 /// reconnects (every 2 s) when the connection drops. Messages go to `tx` (the main loop).
 pub fn spawn_events(socket: PathBuf, tx: Sender<Msg>, secret: Arc<Mutex<Option<String>>>) -> EventLink {
-    let link = EventLink { out: Arc::new(Mutex::new(None)) };
+    let link = EventLink { out: Arc::new(Mutex::new(None)), live_reply: Arc::new(Mutex::new(None)) };
     let shared = link.out.clone();
+    let live_reply = link.live_reply.clone();
     let _ = std::thread::Builder::new().name("cast-events".into()).spawn(move || loop {
         match UnixStream::connect(&socket) {
             Ok(s) => {
@@ -158,6 +182,12 @@ pub fn spawn_events(socket: PathBuf, tx: Sender<Msg>, secret: Arc<Mutex<Option<S
                 if registered {
                     for line in BufReader::new(s).lines() {
                         let Ok(line) = line else { break };
+                        if let Some(r) = live_reply_of(&line) {
+                            if let Some(tx) = live_reply.lock().ok().and_then(|mut s| s.take()) {
+                                let _ = tx.send_blocking(r);
+                            }
+                            continue;
+                        }
                         if let Some(m) = event_to_msg(&line, Instant::now()) {
                             // a refused registration ends this connection (it is retried, with the secret if it came late)
                             let refused = matches!(m, Msg::HandlerUnavailable(_));
@@ -172,6 +202,10 @@ pub fn spawn_events(socket: PathBuf, tx: Sender<Msg>, secret: Arc<Mutex<Option<S
                 }
                 if let Ok(mut slot) = shared.lock() {
                     *slot = None;
+                }
+                // a live.start still waiting gets no answer: its page sees the reply channel close
+                if let Ok(mut r) = live_reply.lock() {
+                    *r = None;
                 }
                 if tx.send_blocking(Msg::HandlerUnavailable(cast_core::tr("not connected to the service").to_string())).is_err() {
                     return;
@@ -286,6 +320,29 @@ mod tests {
         assert!(matches!(next(), Msg::Approved));
         let r = call(&sock, "record.start", params, Duration::from_secs(5));
         assert!(!matches!(r, Err(CallError::Rpc { code: -32001, .. })), "approved: {r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Going live goes out on the registered connection, and its reply comes back to whoever asked (here the daemon
+    /// has no recording to send, so it says so: the request reached it as the handler's, not as another program's).
+    #[test]
+    fn going_live_goes_out_on_the_registered_connection() {
+        let (dir, sock) = serve("live", Arc::default());
+        let (tx, rx) = async_channel::unbounded();
+        let link = spawn_events(sock.clone(), tx, Arc::new(Mutex::new(Some(SECRET.to_string()))));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !matches!(rx.try_recv(), Ok(Msg::HandlerRegistered)) {
+            assert!(Instant::now() < end, "not registered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let dests = json!([{"name": "Local", "url": "rtmp://127.0.0.1:1/live", "key": "k"}]);
+        // another connection is refused as not the handler
+        let other = call(&sock, "live.start", json!({"destinations": dests}), Duration::from_secs(5));
+        assert!(matches!(other, Err(CallError::Rpc { code: -32003, .. })), "{other:?}");
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
+        link.live_start(dests, reply_tx).unwrap();
+        let r = reply_rx.recv_blocking().expect("a reply");
+        assert_eq!(r.unwrap_err(), cast_core::tr("No recording is running"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

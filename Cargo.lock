@@ -1163,6 +1163,7 @@ dependencies = [
  "cast-mux",
  "gtk4",
  "libc",
+ "serde",
  "serde_json",
  "sha2",
  "tungstenite",

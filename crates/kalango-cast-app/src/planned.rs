@@ -1,5 +1,5 @@
 //! The design's pages whose engine is not there yet: "Diretor IA", "Editor de cena e fonte", "Legendas ao vivo" and
-//! "Transmissão (vários destinos)" (page "34 · Kalango Cast"). Each keeps the design's layout with its true state:
+//! "Transmissão (vários destinos)" (those two now have pages of their own) (page "34 · Kalango Cast"). Each keeps the design's layout with its true state:
 //! controls that need the engine are off and say so, nothing pretends to work. What is real is shown: the local
 //! models on this machine (with their sizes), the Studio's source and cursor as the scene's layers.
 
@@ -11,7 +11,7 @@ use gtk::prelude::*;
 
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
-fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
+pub(crate) fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
     let l = label(text, classes);
     l.set_wrap(true);
     l.set_max_width_chars(1);
@@ -19,12 +19,12 @@ fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
     l
 }
 
-fn caps(text: &str) -> gtk::Label {
+pub(crate) fn caps(text: &str) -> gtk::Label {
     label(&text.to_uppercase(), &["t11", "semibold", "muted", "caps"])
 }
 
 /// The page's header: title, subtitle and the widgets on the right.
-fn header(title: &str, subtitle: &str, right: &[gtk::Widget]) -> gtk::Box {
+pub(crate) fn header(title: &str, subtitle: &str, right: &[gtk::Widget]) -> gtk::Box {
     let head = hbox(8);
     head.add_css_class("after-head");
     let titles = vbox(3);
@@ -42,7 +42,7 @@ fn header(title: &str, subtitle: &str, right: &[gtk::Widget]) -> gtk::Box {
     head
 }
 
-fn page_root(head: gtk::Box) -> gtk::Box {
+pub(crate) fn page_root(head: gtk::Box) -> gtk::Box {
     let root = vbox(0);
     root.add_css_class("after-page");
     root.append(&head);
@@ -74,7 +74,7 @@ fn off_segmented(options: &[&str], on: usize, why: &str) -> gtk::Widget {
 }
 
 /// A panel with a title and an empty state saying why it is empty.
-fn empty_panel(title: &str, why: &str) -> gtk::Box {
+pub(crate) fn empty_panel(title: &str, why: &str) -> gtk::Box {
     let p = vbox(8);
     p.add_css_class("perf-panel");
     p.append(&label(title, &["t13", "semibold"]));
@@ -87,7 +87,7 @@ fn empty_panel(title: &str, why: &str) -> gtk::Box {
 }
 
 /// A list of switches, off, each with its text and sub-text.
-fn off_switches(items: &[(&str, &str)], why: &str) -> gtk::Box {
+pub(crate) fn off_switches(items: &[(&str, &str)], why: &str) -> gtk::Box {
     let b = vbox(10);
     for (t, sub) in items {
         let r = hbox(10);
@@ -315,64 +315,6 @@ pub fn scene_editor(cursor: gtk::CheckButton) -> gtk::Box {
     };
     sync(&cursor);
     cursor.connect_toggled(sync);
-    root
-}
-
-/// "Transmissão (vários destinos)".
-pub fn broadcast() -> gtk::Box {
-    let why = tr("Streaming is not in the engine yet: Kalango Cast records to a file.");
-    let root = page_root(header(
-        tr("Streaming"),
-        tr("One output, several destinations at once · the keys stay in the system's Vault"),
-        &[off_button(tr("Test bandwidth"), "gauge", why), off_button(tr("End live"), "stop", why)],
-    ));
-    let body = hbox(16);
-    body.add_css_class("perf-body");
-    body.set_vexpand(true);
-    let left = vbox(12);
-    left.set_hexpand(true);
-    left.append(&caps(tr("Destinations (none)")));
-    let dest =
-        empty_panel(tr("No destination"), tr("RTMP, RTMPS, SRT and WHIP destinations, each with its key kept in the Vault, come with streaming."));
-    dest.set_vexpand(true);
-    left.append(&dest);
-    left.append(&off_button(tr("Add destination (RTMP, RTMPS, SRT, WHIP)"), "plus", why));
-    left.append(&caps(tr("How it will work")));
-    let how = hbox(12);
-    how.set_homogeneous(true);
-    for (t, d) in [
-        (tr("Encode once"), tr("Destinations of the same quality share the same encoder.")),
-        (tr("Title and category per destination"), tr("Each platform gets its own; the Director can suggest them.")),
-        (tr("One chat, moderated"), tr("The platforms' messages in one panel, filtered here.")),
-    ] {
-        let c = vbox(6);
-        c.add_css_class("perf-panel");
-        c.append(&label(t, &["t12", "semibold"]));
-        c.append(&wrap(d, &["t11", "muted"]));
-        how.append(&c);
-    }
-    left.append(&how);
-    body.append(&left);
-    let right = vbox(12);
-    right.add_css_class("plan-right");
-    right.set_size_request(420, -1);
-    right.set_hexpand(false);
-    right.append(&empty_panel(tr("Bandwidth test"), why));
-    right.append(&label(tr("Quality governor"), &["t13", "semibold"]));
-    right.append(&wrap(
-        tr("When the machine or the network is short, the live drops quality first and the recording never does: it comes with streaming."),
-        &["t11", "muted"],
-    ));
-    right.append(&off_switches(&[(tr("Automatic"), "")], why));
-    let rec = vbox(4);
-    rec.add_css_class("perf-panel");
-    rec.add_css_class("perf-capacity");
-    rec.append(&label(tr("Recording untouched"), &["t12", "semibold"]));
-    rec.append(&wrap(tr("The recording keeps its own quality and encoder, whatever the live does."), &["t11", "text2"]));
-    right.append(&rec);
-    body.append(&right);
-    crate::ui::widgets::reflow(&body, 1200, vec![(right.clone().upcast(), 420)]);
-    root.append(&body);
     root
 }
 

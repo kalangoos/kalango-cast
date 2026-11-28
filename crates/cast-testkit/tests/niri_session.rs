@@ -151,6 +151,62 @@ fn niri_session_end_to_end() {
     let stop = cast_engine::rpc::request(&sock, "record.stop", serde_json::json!({})).unwrap();
     assert!(stop["result"]["video_frames"].as_u64().unwrap() > 30, "{stop}");
 
+    // 6. the live: while recording the screen (with the desktop sound), the same frames and sound go to an RTMP server
+    // (ffmpeg listening here); what it receives is H.264 and AAC, and the recording is whole
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let received = d.join("live.flv");
+    let _ = std::fs::remove_file(&received);
+    let mut server = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/live/test-key"), "-c", "copy", "-f", "flv", "-y"])
+        .arg(&received)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("ffmpeg");
+    let live_mp4 = d.join("live.mp4");
+    let r = cast_engine::rpc::request(
+        &sock,
+        "record.start",
+        serde_json::json!({"source": {"kind": "monitor", "connector": monitor}, "path": live_mp4, "desktop_audio": desk.name, "mic": false}),
+    )
+    .unwrap();
+    assert!(r.get("result").is_some(), "{r}");
+    std::thread::sleep(Duration::from_millis(500));
+    let dests = serde_json::json!({"destinations": [{"name": "Local", "url": format!("rtmp://127.0.0.1:{port}/live"), "key": "test-key"}]});
+    let live = cast_engine::rpc::request(&sock, "live.start", dests).unwrap();
+    assert!(live.get("result").is_some(), "{live}");
+    std::thread::sleep(Duration::from_secs(4));
+    let st = cast_engine::rpc::request(&sock, "live.status", serde_json::json!({})).unwrap();
+    eprintln!("live: {st}");
+    assert_eq!(st["result"]["live"][0]["state"], "live", "{st}");
+    assert!(st["result"]["live"][0]["sent_bytes"].as_u64().unwrap() > 50_000, "{st}");
+    let ended = cast_engine::rpc::request(&sock, "live.stop", serde_json::json!({})).unwrap();
+    assert_eq!(ended["result"]["live"][0]["state"], "stopped", "{ended}");
+    let stop = cast_engine::rpc::request(&sock, "record.stop", serde_json::json!({})).unwrap();
+    assert!(stop["result"]["video_frames"].as_u64().unwrap() > 100, "the recording went on: {stop}");
+    let t0 = std::time::Instant::now();
+    while server.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    let probe = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_name,width,height,channels", "-of", "csv=p=0"])
+        .arg(&received)
+        .output()
+        .unwrap();
+    let streams = String::from_utf8_lossy(&probe.stdout).to_string();
+    eprintln!("received: {streams}");
+    assert!(streams.contains("h264,1280,800"), "the screen went live: {streams}");
+    assert!(streams.contains("aac"), "the sound went live: {streams}");
+    let count = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+        .arg(&received)
+        .output()
+        .unwrap();
+    let decoded: u64 = String::from_utf8_lossy(&count.stdout).trim().parse().unwrap_or(0);
+    eprintln!("live frames decoded: {decoded}");
+    assert!(decoded > 60, "the frames received decode: {decoded}");
+
     // the clap analysis (the emitter writes its log when it exits)
     let _ = emitter.kill();
     let _ = emitter.wait();
