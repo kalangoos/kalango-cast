@@ -326,6 +326,16 @@ pub trait Running: Send {
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         Err(tr("This recording has no replay buffer").into())
     }
+    /// The live: what is recorded also goes to these destinations.
+    fn live_start(&self, _dests: Vec<crate::live::Destination>) -> Result<(), String> {
+        Err(tr("This recording cannot go live").into())
+    }
+    fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
+        Err(tr("The live is not on").into())
+    }
+    fn live_status(&self) -> Vec<crate::live::DestStatus> {
+        Vec::new()
+    }
 }
 
 impl Running for Recorder {
@@ -357,6 +367,15 @@ impl Running for Recorder {
     }
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         Recorder::replay_snapshot(self)
+    }
+    fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
+        Recorder::live_start(self, dests)
+    }
+    fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
+        Recorder::live_stop(self)
+    }
+    fn live_status(&self) -> Vec<crate::live::DestStatus> {
+        Recorder::live_status(self)
     }
 }
 
@@ -536,6 +555,9 @@ impl Core {
 }
 
 /// The daemon's state: at most one recording.
+/// Destinations of one live, at most.
+const MAX_DESTINATIONS: usize = 8;
+
 #[derive(Default)]
 pub struct Daemon {
     core: Arc<Core>,
@@ -1273,6 +1295,46 @@ impl Daemon {
                     crate::replay::write_clip(&path, &config, &samples).map_err(|e| app(format!("{}: {e}", tr("The clip could not be saved"))))?;
                 Ok(json!({"path": path.display().to_string(), "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
             }
+            "live.start" => {
+                // sending the screen off this computer is a decision like capturing again: only the app the person uses
+                // (or, under Allow, any client of theirs)
+                self.may_resume(ctx)?;
+                let bad = || (-32602, tr("destinations: expected a list of {name, url, key}").to_string());
+                let list = params.get("destinations").and_then(Value::as_array).ok_or_else(bad)?;
+                if list.is_empty() || list.len() > MAX_DESTINATIONS {
+                    return Err(bad());
+                }
+                let mut dests = Vec::new();
+                for d in list {
+                    let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_string).ok_or_else(bad);
+                    let (name, url, key) = (text("name")?, text("url")?, text("key")?);
+                    plain_max("name", &name, 60)?;
+                    plain_max("url", &url, 1024)?;
+                    dests.push(crate::live::Destination { name, url, key });
+                }
+                let slot = lock(&self.core.slot);
+                match &*slot {
+                    Slot::Running { rec, .. } => {
+                        rec.live_start(dests).map_err(app)?;
+                        Ok(json!({"live": rec.live_status()}))
+                    }
+                    _ => Err(app(tr("No recording is running").into())),
+                }
+            }
+            "live.stop" => {
+                let slot = lock(&self.core.slot);
+                match &*slot {
+                    Slot::Running { rec, .. } => Ok(json!({"live": rec.live_stop().map_err(app)?})),
+                    _ => Err(app(tr("No recording is running").into())),
+                }
+            }
+            "live.status" => {
+                let slot = lock(&self.core.slot);
+                match &*slot {
+                    Slot::Running { rec, .. } => Ok(json!({"live": rec.live_status()})),
+                    _ => Ok(json!({"live": []})),
+                }
+            }
             "record.pause" | "record.resume" => {
                 // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
                 // the registered handler (the app the person uses) may take it, never another program of the user
@@ -1543,6 +1605,8 @@ mod tests {
         stop_panics: bool,
         cancels: Arc<AtomicUsize>,
         published: Arc<AtomicUsize>,
+        /// The destinations of the lives started (name, url; the key is kept apart to check it never shows).
+        lives: Arc<Mutex<Vec<(String, String, String)>>>,
     }
 
     impl Running for Fake {
@@ -1577,6 +1641,10 @@ mod tests {
             if was == paused {
                 return Err(if paused { "already paused" } else { "not paused" }.into());
             }
+            Ok(())
+        }
+        fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
+            self.lives.lock().unwrap().extend(dests.into_iter().map(|d| (d.name, d.url, d.key)));
             Ok(())
         }
         fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
@@ -1633,6 +1701,38 @@ mod tests {
         assert_eq!(call_from(&d, &anyone, "record.resume", json!({}))["error"]["code"], NOT_HANDLER);
         assert_eq!(call(&d, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "nor without a connection");
         assert!(paused.load(Ordering::SeqCst), "still paused");
+    }
+
+    /// Going live sends the screen off the computer: like resuming, only the handler (where the person approves), and
+    /// the destinations are checked before they reach the recording.
+    #[test]
+    fn only_the_handler_goes_live_and_destinations_are_checked() {
+        let lives = Arc::new(Mutex::new(Vec::new()));
+        let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
+        let (ui, _ui_in) = conn(1, my_uid());
+        let (other, _other_in) = conn(2, my_uid());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k-123"}]});
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        assert_eq!(call_from(&d, &ui, "live.start", dest.clone())["error"]["message"], tr("No recording is running"));
+        assert_eq!(call_from(&d, &ui, "live.status", json!({}))["result"]["live"], json!([]));
+        let rec = Box::new(Fake { path: "/home/me/Videos/l.mp4".into(), lives: lives.clone(), ..Fake::default() }) as Box<dyn Running>;
+        *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
+        assert_eq!(call_from(&d, &other, "live.start", dest.clone())["error"]["code"], NOT_HANDLER, "another program may not go live");
+        assert_eq!(call(&d, "live.start", dest.clone())["error"]["code"], NOT_HANDLER, "nor without a connection");
+        for bad in [
+            json!({}),
+            json!({"destinations": []}),
+            json!({"destinations": [{"name": "a", "url": "rtmp://a/b"}]}),
+            json!({"destinations": [{"name": "a\u{202e}b", "url": "rtmp://a/b", "key": "k"}]}),
+            json!({"destinations": vec![json!({"name": "a", "url": "rtmp://a/b", "key": "k"}); 9]}),
+        ] {
+            let r = call_from(&d, &ui, "live.start", bad.clone());
+            assert_eq!(r["error"]["code"], -32602, "{bad} -> {r}");
+            assert!(!r.to_string().contains("k-123"));
+        }
+        assert!(lives.lock().unwrap().is_empty(), "nothing reached the recording");
+        assert!(call_from(&d, &ui, "live.start", dest)["result"].is_object());
+        assert_eq!(*lives.lock().unwrap(), vec![("YouTube".to_string(), "rtmp://a.example/live2".to_string(), "k-123".to_string())]);
     }
 
     #[test]
