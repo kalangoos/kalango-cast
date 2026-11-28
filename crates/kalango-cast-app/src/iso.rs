@@ -252,7 +252,10 @@ pub fn view(stop: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: R
     let mk = label(&tr("Markers").to_uppercase(), &["t11", "semibold", "muted", "caps"]);
     mk.set_margin_top(8);
     right.append(&mk);
-    right.append(&wrap(tr("Markers come with the AI Director."), &["t11", "muted"]));
+    let markers = vbox(6);
+    right.append(&markers);
+    let markers_note = wrap(tr("M or the flag marks this moment."), &["t11", "muted"]);
+    right.append(&markers_note);
     body.append(&right);
     root.append(&body);
     crate::ui::widgets::reflow(&body, 1300, vec![(right.clone().upcast(), 420)]);
@@ -282,6 +285,29 @@ pub fn view(stop: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: R
         let audio_sub = audio_err.clone().unwrap_or_else(|| tr("Opus · 48 kHz · in the same file").to_string());
         desk_sub.set_label(&audio_sub);
         mic_sub.set_label(&audio_sub);
+        let list: Vec<(f64, String)> = st
+            .get("markers")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|m| Some((m.get("at_s")?.as_f64()?, cast_core::text::escape_unsafe(m.get("label")?.as_str()?)))).collect())
+            .unwrap_or_default();
+        let mut shown = 0;
+        let mut c = markers.first_child();
+        while let Some(x) = c {
+            shown += 1;
+            c = x.next_sibling();
+        }
+        if shown != list.len() {
+            while let Some(c) = markers.first_child() {
+                markers.remove(&c);
+            }
+            for (at, l) in list.iter().rev() {
+                let r = hbox(10);
+                r.append(&label(&cast_core::markers::clock(*at), &["t11", "mono", "muted"]));
+                r.append(&label(l, &["t12", "text2"]));
+                markers.append(&r);
+            }
+        }
+        markers_note.set_visible(list.is_empty());
         let corrections = f(st, "audio_corrections") as u64;
         clock_l.set_label(&trf("Single clock · {n} sound corrections", &[("n", corrections.to_string())]));
         fmt2.set_label(&trf("Encoder: {encoder} · {rate} Mb/s", &[("encoder", encoder.clone()), ("rate", format!("{:.0}", kbps / 1000.0))]));

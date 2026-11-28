@@ -72,6 +72,12 @@ pub(crate) struct Widgets {
     pub(crate) cpu_bar: gtk::LevelBar,
     pub(crate) gpu_bar: gtk::LevelBar,
     pub(crate) stats_hint: gtk::Label,
+    /// Marks the moment (record.mark), on while recording.
+    pub(crate) flag_btn: gtk::Button,
+    /// The Studio's markers panel: the list, its scroll and the hint shown when there are none.
+    pub(crate) markers_list: gtk::Box,
+    pub(crate) markers_scroll: gtk::ScrolledWindow,
+    pub(crate) markers_hint: gtk::Label,
     pub(crate) folder_label: gtk::Label,
     pub(crate) folder_btn: gtk::Button,
     pub(crate) desktop_switch: gtk::Switch,
@@ -276,6 +282,14 @@ impl App {
         });
         let app = self.clone();
         self.w.folder_btn.connect_clicked(move |_| app.choose_folder());
+        // the flag marks this moment; the next status shows it
+        self.w.flag_btn.connect_clicked(|_| {
+            std::thread::spawn(|| {
+                if let Some(socket) = client::default_socket() {
+                    let _ = client::call(&socket, "record.mark", json!({}), Duration::from_secs(3));
+                }
+            });
+        });
         // a hidden-from-the-list sound choice is the person's: the profile only sets the starting point
         // sizes: the surface tells us when its size changes (no frame clock needed); the Studio follows the design's
         // breakpoints
@@ -739,6 +753,31 @@ impl App {
         }
         w.stats_hint.set_label(if live { "" } else { tr("The numbers appear while recording.") });
         w.stats_hint.set_visible(!live);
+        w.flag_btn.set_sensitive(m.is_recording());
+        // the markers panel: rebuilt only when the count changes
+        let shown = {
+            let mut n = 0;
+            let mut c = w.markers_list.first_child();
+            while let Some(x) = c {
+                n += 1;
+                c = x.next_sibling();
+            }
+            n
+        };
+        let markers = if live { s.markers.as_slice() } else { &[] };
+        if shown != markers.len() {
+            while let Some(c) = w.markers_list.first_child() {
+                w.markers_list.remove(&c);
+            }
+            for (at, label_text) in markers.iter().rev() {
+                let r = crate::ui::widgets::hbox(10);
+                r.append(&crate::ui::widgets::label(&cast_core::markers::clock(*at), &["t11", "mono", "muted"]));
+                r.append(&crate::ui::widgets::label(label_text, &["t12", "text2"]));
+                w.markers_list.append(&r);
+            }
+        }
+        w.markers_scroll.set_visible(!markers.is_empty());
+        w.markers_hint.set_visible(markers.is_empty());
         let mut a = self.anim.borrow_mut();
         a.cpu.set_target(if live { s.cpu_percent.clamp(0.0, 100.0) } else { 0.0 });
         a.gpu.set_target(if live { f64::from(s.gpu_percent.unwrap_or(0) as u32) } else { 0.0 });

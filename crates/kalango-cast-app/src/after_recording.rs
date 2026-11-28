@@ -13,6 +13,9 @@ use gtk::{gio, glib};
 
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
+/// Shows a recording (or none) in the page.
+type Pick = Rc<dyn Fn(Option<&Recording>)>;
+
 /// A recording in the output folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recording {
@@ -180,7 +183,11 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     let tlb = vbox(10);
     tlb.add_css_class("studio-panel-body");
     tlb.set_margin_top(12);
-    tlb.append(&later_note(tr("Chapters, highlights and one track per source (ISO) come with the AI Director; the engine records the program as one file.")));
+    tlb.append(&label(tr("Chapters (the markers of the recording)"), &["t12", "semibold"]));
+    let chapters = vbox(4);
+    tlb.append(&chapters);
+    let chapters_note = later_note("");
+    tlb.append(&chapters_note);
     let track = hbox(12);
     track.append(&label(tr("Program"), &["t11", "muted"]));
     let bar = hbox(0);
@@ -206,7 +213,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
         b.set_hexpand(true);
         b
     };
-    let s1 = share_card(tr("Summary and chapters"), tr("Not in the engine yet: the AI Director writes them."), "doc", false);
+    let s1 = share_card(tr("Summary and chapters"), tr("The markers as chapters, in Markdown with the times: for the class or the meeting's notes."), "doc", true);
     let s2 = share_card(tr("Highlights in 9:16"), tr("Not in the engine yet: the AI Director finds them."), "phone", false);
     let s3 = share_card(tr("Final file"), tr("The MP4 as recorded, with no re-encoding: show it in its folder."), "folder", true);
     share.append(&s1);
@@ -289,10 +296,53 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     crate::ui::widgets::reflow(&top, 1100, vec![]);
     crate::ui::widgets::reflow(&share, 1100, vec![]);
 
+    // the chosen recording: title, player, chapters (its markers file)
+    let current: Rc<RefCell<Vec<Recording>>> = Rc::new(RefCell::new(Vec::new()));
+    let pick: Pick = {
+        let (title, video, selected, chapters, chapters_note, s1) = (title.clone(), video.clone(), selected.clone(), chapters.clone(), chapters_note.clone(), s1.clone());
+        Rc::new(move |r: Option<&Recording>| {
+            while let Some(c) = chapters.first_child() {
+                chapters.remove(&c);
+            }
+            let Some(r) = r else {
+                title.set_label(tr("After recording"));
+                video.set_file(None::<&gio::File>);
+                *selected.borrow_mut() = None;
+                chapters_note.set_label("");
+                s1.set_sensitive(false);
+                return;
+            };
+            title.set_label(&trf("After recording · {name}", &[("name", file_name(&r.path))]));
+            video.set_filename(Some(&r.path));
+            *selected.borrow_mut() = Some(r.clone());
+            let marks = cast_core::markers::read(&r.path);
+            for m in &marks {
+                let row = hbox(12);
+                row.add_css_class("after-chapter");
+                row.append(&label(&cast_core::markers::clock(m.at_s), &["t11", "mono", "muted"]));
+                row.append(&label(&m.label, &["t12", "medium"]));
+                chapters.append(&row);
+            }
+            chapters_note.set_label(if marks.is_empty() {
+                tr("No markers in this recording: while recording, M or the flag marks a moment. Highlights and ISO tracks come later.")
+            } else {
+                ""
+            });
+            s1.set_sensitive(!marks.is_empty());
+        })
+    };
+    {
+        let (current, pick) = (current.clone(), pick.clone());
+        rows.connect_row_selected(move |_, row| {
+            if let Some(r) = row.and_then(|row| current.borrow().get(row.index() as usize).cloned()) {
+                pick(Some(&r));
+            }
+        });
+    }
     // filling: the folder's recordings, read off the GTK thread
     let fill = {
-        let (rows, empty, summary, title, video, selected, film, reveal, chip_l) =
-            (rows.clone(), empty.clone(), summary.clone(), title.clone(), video.clone(), selected.clone(), film.clone(), reveal.clone(), chip_l.clone());
+        let (rows, empty, summary, film, reveal, chip_l, current, pick) =
+            (rows.clone(), empty.clone(), summary.clone(), film.clone(), reveal.clone(), chip_l.clone(), current.clone(), pick.clone());
         let craft = craft_btns.iter().map(|(b, _)| b.clone()).collect::<Vec<_>>();
         let folder = folder.clone();
         move || {
@@ -302,8 +352,8 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             std::thread::spawn(move || {
                 let _ = tx.send_blocking(list(&d2));
             });
-            let (rows, empty, summary, title, video, selected, film, reveal, craft, chip_l) =
-                (rows.clone(), empty.clone(), summary.clone(), title.clone(), video.clone(), selected.clone(), film.clone(), reveal.clone(), craft.clone(), chip_l.clone());
+            let (rows, empty, summary, film, reveal, craft, chip_l, current, pick) =
+                (rows.clone(), empty.clone(), summary.clone(), film.clone(), reveal.clone(), craft.clone(), chip_l.clone(), current.clone(), pick.clone());
             glib::spawn_future_local(async move {
                 let Ok(recs) = rx.recv().await else { return };
                 while let Some(r) = rows.row_at_index(0) {
@@ -344,30 +394,11 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 for b in &craft {
                     b.set_sensitive(have && b.is_sensitive());
                 }
-                let pick = {
-                    let (title, video, selected) = (title.clone(), video.clone(), selected.clone());
-                    move |r: &Recording| {
-                        title.set_label(&trf("After recording · {name}", &[("name", file_name(&r.path))]));
-                        video.set_filename(Some(&r.path));
-                        *selected.borrow_mut() = Some(r.clone());
-                    }
-                };
-                if let Some(first) = recs.first() {
-                    pick(first);
-                    if let Some(row) = rows.row_at_index(0) {
-                        rows.select_row(Some(&row));
-                    }
-                } else {
-                    title.set_label(tr("After recording"));
-                    video.set_file(None::<&gio::File>);
-                    *selected.borrow_mut() = None;
+                *current.borrow_mut() = recs.clone();
+                pick(recs.first());
+                if let Some(row) = rows.row_at_index(0) {
+                    rows.select_row(Some(&row));
                 }
-                let recs = Rc::new(recs);
-                rows.connect_row_selected(move |_, row| {
-                    if let Some(r) = row.and_then(|row| recs.get(row.index() as usize)) {
-                        pick(r);
-                    }
-                });
             });
         }
     };
@@ -387,6 +418,24 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             if let Some(r) = selected.borrow().as_ref() {
                 show_in_folder(&win, &r.path);
             }
+        });
+    }
+    {
+        let (selected, win) = (selected.clone(), win.clone());
+        s1.connect_clicked(move |_| {
+            let Some(r) = selected.borrow().clone() else { return };
+            let marks = cast_core::markers::read(&r.path);
+            let name = r.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let text = cast_core::markers::chapters_markdown(&name, &marks);
+            let dialog = gtk::FileDialog::builder().title(tr("Save the chapters")).initial_name(format!("{name} · capítulos.md")).modal(true).build();
+            if let Some(dir) = r.path.parent() {
+                dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+            }
+            dialog.save(Some(&win), gio::Cancellable::NONE, move |res| {
+                if let Some(path) = res.ok().and_then(|f| f.path()) {
+                    let _ = std::fs::write(path, &text);
+                }
+            });
         });
     }
     {
@@ -430,6 +479,7 @@ button.after-btn:disabled { opacity: 0.55; }
 .after-auto { padding: 10px 12px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_border; }
 .after-dot { border-radius: 3px; background: @k_teal; }
 .after-mark { border-radius: 2px; background: @k_teal; }
+.after-chapter { min-height: 26px; }
 .after-player { border-radius: 6px; background: #000000; }
 .after-row { min-height: 44px; padding: 0 12px 0 8px; }
 .after-track { border-radius: 4px; background: alpha(@k_accent, 0.35); }

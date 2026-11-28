@@ -154,6 +154,8 @@ fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
 pub struct Studio {
     pub window: gtk::ApplicationWindow,
     pub record: gtk::Button,
+    /// The Studio's flag (marks the moment).
+    pub flag: gtk::Button,
     pub mic: gtk::Switch,
     pub desktop: gtk::Switch,
     pub cursor: gtk::CheckButton,
@@ -221,6 +223,20 @@ fn install_shortcuts(st: &Rc<Studio>) {
             }),
         );
     }
+    {
+        // M marks the moment (a text field keeps its own M: shortcuts run after the focused widget)
+        let st = st.clone();
+        add(
+            "m",
+            Box::new(move || {
+                let ok = st.flag.is_sensitive();
+                if ok {
+                    st.flag.emit_clicked();
+                }
+                ok
+            }),
+        );
+    }
     for (i, key) in ["<Alt>1", "<Alt>2", "<Alt>3"].iter().enumerate() {
         let st = st.clone();
         add(
@@ -271,7 +287,7 @@ pub fn page(st: Studio) -> gtk::Box {
     list.append(&kbd_row(tr("Start / stop recording"), &["Ctrl", "Shift", "R"], true, ""));
     list.append(&kbd_row(tr("Start / end live"), &["Ctrl", "Shift", "L"], false, tr("Streaming is not in the engine yet.")));
     list.append(&kbd_row(tr("Go to profile 1–3"), &["Alt", "1", "…", "3"], true, ""));
-    list.append(&kbd_row(tr("Mark the moment"), &["M"], false, not_engine));
+    list.append(&kbd_row(tr("Mark the moment (while recording)"), &["M"], true, ""));
     list.append(&kbd_row(tr("Save the last 30 s"), &["F9"], false, tr("The replay buffer is not in the engine yet.")));
     list.append(&kbd_row(tr("Microphone on / off (before recording)"), &["Ctrl", "Shift", "M"], true, ""));
     list.append(&kbd_row(tr("Panic: safe scene + mute"), &["Ctrl", "Shift", "P"], false, not_engine));

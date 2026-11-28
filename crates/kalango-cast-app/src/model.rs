@@ -213,6 +213,8 @@ pub struct Stats {
     pub gpu_percent: Option<u64>,
     pub duration_s: f64,
     pub path: String,
+    /// The moments marked: (media seconds, label).
+    pub markers: Vec<(f64, String)>,
 }
 
 impl Stats {
@@ -230,6 +232,14 @@ impl Stats {
             gpu_percent: v["gpu_percent"].as_u64(),
             duration_s: v["duration_s"].as_f64().unwrap_or(0.0),
             path: v["path"].as_str().unwrap_or("").to_string(),
+            markers: v["markers"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| Some((m["at_s"].as_f64()?, cast_core::text::escape_unsafe(m["label"].as_str()?))))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }

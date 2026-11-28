@@ -587,7 +587,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     live.set_tooltip_text(Some(Section::Broadcast.missing()));
     let pause = not_yet_button("", Some("pause"), tr("The engine cannot pause a recording yet."));
     pause.add_css_class("square36");
-    let flag = not_yet_button("", Some("flag"), tr("The engine has no markers yet."));
+    // marks this moment of the recording (record.mark); on while recording
+    let flag = not_yet_button("", Some("flag"), tr("Mark this moment (M)"));
     flag.add_css_class("square36");
     let actions = hbox(10);
     actions.set_valign(gtk::Align::Center);
@@ -721,13 +722,16 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     markers.set_margin_top(16);
     markers.set_hexpand(false);
     let mk = label(tr("M marks now"), &["t11", "muted"]);
-    mk.set_tooltip_text(Some(tr("The engine has no markers yet.")));
     markers_head.append(&mk);
-    let ml = label(tr("No markers in this recording yet: the engine does not keep markers or chapters."), &["t12", "muted"]);
+    let ml = label(tr("No markers yet: while recording, M or the flag marks the moment; they become the chapters in After recording."), &["t12", "muted"]);
     ml.set_wrap(true);
     ml.set_valign(gtk::Align::Center);
     ml.set_vexpand(true);
     markers_body.append(&ml);
+    let markers_list = vbox(4);
+    let markers_scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&markers_list).build();
+    markers_scroll.set_visible(false);
+    markers_body.append(&markers_scroll);
     let left_col = vbox(0);
     left_col.set_hexpand(false);
     let top_left = hbox(16);
@@ -999,6 +1003,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             let page = crate::control::page(crate::control::Studio {
                 window: window.clone(),
                 record: record_btn.clone(),
+                flag: flag.clone(),
                 mic: mic_switch.clone(),
                 desktop: desktop_switch.clone(),
                 cursor: cursor_check.clone(),
@@ -1119,6 +1124,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         cpu_bar,
         gpu_bar,
         stats_hint,
+        flag_btn: flag.clone(),
+        markers_list,
+        markers_scroll,
+        markers_hint: ml,
         folder_label,
         folder_btn,
         desktop_switch,

@@ -224,6 +224,7 @@ pub struct Recorder {
     nvml: Option<Nvml>,
     error: Arc<Mutex<Option<String>>>,
     audio_error: Option<String>,
+    markers: Mutex<Vec<cast_core::markers::Marker>>,
 }
 
 struct VideoState {
@@ -763,7 +764,22 @@ impl Recorder {
             nvml: Nvml::open(),
             error,
             audio_error,
+            markers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Marks this moment (media time) with `label`; the markers file next to the recording is written again.
+    pub fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
+        use cast_core::markers::{Marker, MAX_MARKERS};
+        let at_s = stats::now_s(self.counters.started_ns.load(Ordering::Relaxed));
+        let mut all = self.markers.lock().map_err(|_| "markers lock".to_string())?;
+        if all.len() >= MAX_MARKERS {
+            return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
+        }
+        let m = Marker { at_s, label: label.to_string() };
+        all.push(m.clone());
+        cast_core::markers::write(&self.options.path, &all).map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))?;
+        Ok(m)
     }
 
     pub fn status(&self) -> Status {
@@ -804,6 +820,7 @@ impl Recorder {
             error: self.error.lock().ok().and_then(|e| e.clone()),
             audio_error: self.audio_error.clone(),
             origin_ns: started,
+            markers: self.markers.lock().map(|m| m.clone()).unwrap_or_default(),
         }
     }
 

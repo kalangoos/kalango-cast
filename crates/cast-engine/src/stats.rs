@@ -100,6 +100,8 @@ pub struct Status {
     pub audio_error: Option<String>,
     /// The recording's media clock origin (CLOCK_MONOTONIC ns): media time 0 in the file.
     pub origin_ns: u64,
+    /// The moments marked so far (also kept next to the file, `<file>.marcadores.json`).
+    pub markers: Vec<cast_core::markers::Marker>,
 }
 
 /// This process's CPU time (user + system), ns.

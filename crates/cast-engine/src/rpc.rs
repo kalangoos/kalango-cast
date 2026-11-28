@@ -310,6 +310,10 @@ pub trait Running: Send {
     /// daemon's lock held: stopping the capture joins threads and talks to the compositor.
     fn halt_handle(&self) -> Box<dyn FnOnce() + Send>;
     fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String>;
+    /// Marks this moment of the recording.
+    fn mark(&self, _label: &str) -> Result<cast_core::markers::Marker, String> {
+        Err(tr("This recording does not take markers").into())
+    }
 }
 
 impl Running for Recorder {
@@ -322,6 +326,9 @@ impl Running for Recorder {
     }
     fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String> {
         Recorder::stop(*self)
+    }
+    fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
+        Recorder::mark(self, label)
     }
 }
 
@@ -1081,6 +1088,24 @@ impl Daemon {
                 self.core.changed.notify_all();
                 out
             }
+            "record.mark" => {
+                let label = match params.get("label") {
+                    None | Some(Value::Null) => tr("Marker").to_string(),
+                    Some(Value::String(l)) if !l.trim().is_empty() => {
+                        plain_max("label", l, cast_core::markers::MAX_LABEL)?;
+                        l.trim().to_string()
+                    }
+                    Some(_) => return Err((-32602, format!("label: {}", tr("expected text")))),
+                };
+                let slot = lock(&self.core.slot);
+                match &*slot {
+                    Slot::Running { rec, .. } => {
+                        let m = rec.mark(&label).map_err(app)?;
+                        Ok(json!({"at_s": m.at_s, "label": m.label}))
+                    }
+                    _ => Err(app(tr("No recording is running").into())),
+                }
+            }
             "record.status" => {
                 let slot = lock(&self.core.slot);
                 match &*slot {
@@ -1281,6 +1306,7 @@ mod tests {
         halted: Arc<AtomicUsize>,
         stopped: Arc<AtomicUsize>,
         halt_takes: Duration,
+        marks: Arc<Mutex<Vec<String>>>,
     }
 
     impl Running for Fake {
@@ -1298,6 +1324,28 @@ mod tests {
             self.stopped.fetch_add(1, Ordering::SeqCst);
             Ok((cast_mux::Summary::default(), Status { path: self.path.clone(), ..Status::default() }))
         }
+        fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
+            let mut m = self.marks.lock().unwrap();
+            m.push(label.to_string());
+            Ok(cast_core::markers::Marker { at_s: m.len() as f64, label: label.to_string() })
+        }
+    }
+
+    #[test]
+    fn markers_go_to_the_running_recording_and_are_checked() {
+        let marks = Arc::new(Mutex::new(Vec::new()));
+        let fake = Fake { path: "/home/me/Videos/m.mp4".into(), marks: marks.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let idle = call(&d, "record.mark", json!({}));
+        assert_eq!(idle["error"]["message"], tr("No recording is running"), "{idle}");
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/m.mp4"))).get("result").is_some());
+        let r = call(&d, "record.mark", json!({"label": "  Abertura "}));
+        assert_eq!(r["result"]["label"], "Abertura", "{r}");
+        assert_eq!(call(&d, "record.mark", json!({}))["result"]["label"], tr("Marker"));
+        assert!(call(&d, "record.mark", json!({"label": "x".repeat(121)}))["error"].is_object());
+        assert!(call(&d, "record.mark", json!({"label": "a\u{202e}b"}))["error"].is_object(), "invisible characters");
+        assert!(call(&d, "record.mark", json!({"label": 3}))["error"].is_object());
+        assert_eq!(*marks.lock().unwrap(), vec!["Abertura".to_string(), tr("Marker").to_string()]);
     }
 
     fn call(d: &Daemon, method: &str, params: Value) -> Value {
