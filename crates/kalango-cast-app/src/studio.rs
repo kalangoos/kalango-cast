@@ -63,7 +63,7 @@ impl Section {
             Section::Studio => tr("Studio"),
             Section::SceneEditor => tr("Scene editor"),
             Section::Audio => tr("Audio"),
-            Section::Recording => tr("Recording"),
+            Section::Recording => tr("Recording session"),
             Section::Broadcast => tr("Broadcast"),
             Section::Director => tr("AI Director"),
             Section::Captions => tr("Captions"),
@@ -832,7 +832,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
             stack.add_named(&crate::after_recording::page(&window, out_folder.clone()), Some(s.key()));
-        } else if s != Section::Studio {
+        } else if s != Section::Studio && s != Section::Recording {
             stack.add_named(&later_page(s), Some(s.key()));
         }
     }
@@ -840,12 +840,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         let stack = stack.clone();
         let navs: Vec<(Section, gtk::Button, gtk::Box)> = navs.clone();
         move |s: Section| {
-            let key = match s {
-                // the recording's own page is the Studio's recording block
-                Section::Recording => Section::Studio.key(),
-                _ => s.key(),
-            };
-            stack.set_visible_child_name(key);
+            stack.set_visible_child_name(s.key());
             for (n, b, m) in &navs {
                 let on = *n == s;
                 m.set_visible(on);
@@ -858,6 +853,21 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         }
     };
     let go = std::rc::Rc::new(go);
+    {
+        // the Recording page: finishes recordings cut short and brings the person there when it did
+        let (to_after, to_here, st) = (go.clone(), go.clone(), stack.clone());
+        let page = crate::recovery::page(
+            &window,
+            out_folder.clone(),
+            move || to_after(Section::AfterRecording),
+            move || {
+                if st.visible_child_name().as_deref() == Some(Section::Studio.key()) {
+                    to_here(Section::Recording);
+                }
+            },
+        );
+        stack.add_named(&page, Some(Section::Recording.key()));
+    }
     let first_sources = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["sources"]).build();
     {
         let go = go.clone();

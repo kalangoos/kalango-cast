@@ -45,9 +45,30 @@ pub struct Inspection {
     pub has_mfra: bool,
     /// Movie duration from `mvhd` in ms (0 until the recording is finished).
     pub movie_duration_ms: u64,
+    /// The video fragments' (decode time, moof offset), as the `mfra` seek index lists them.
+    pub keyframes: Vec<(u64, u64)>,
+    /// Where the 64-bit durations of `mvhd` and `mehd` are in the file (version 1 boxes only), to finish it.
+    pub mvhd_duration_at: Option<u64>,
+    pub mehd_duration_at: Option<u64>,
 }
 
 impl Inspection {
+    /// Written by Kalango Cast: its video track's handler is named so by the writer.
+    pub fn is_ours(&self) -> bool {
+        self.tracks.iter().any(|t| t.handler == "vide" && t.name == "Kalango Cast")
+    }
+
+    /// A Kalango Cast recording that did not finish (the process, the session or the computer stopped mid way): no seek
+    /// index at the end. Everything before [`Inspection::tail_bytes`] is playable.
+    pub fn is_unfinished(&self) -> bool {
+        self.is_ours() && !self.has_mfra
+    }
+
+    /// The longest track, in seconds.
+    pub fn duration_s(&self) -> f64 {
+        self.tracks.iter().map(TrackInfo::end_s).fold(0.0, f64::max)
+    }
+
     pub fn video(&self) -> Option<&TrackInfo> {
         self.tracks.iter().find(|t| t.handler == "vide")
     }
@@ -85,60 +106,158 @@ fn child<'a>(body: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     children(body).into_iter().find(|(k, _)| k == kind).map(|(_, b)| b)
 }
 
+/// Reads a file's structure without loading it: only the box headers and the small index boxes (`ftyp`, `moov`,
+/// `moof`) are read; the media data is skipped by its size. A two-hour recording is a few MB of reads.
 pub fn inspect_file(path: &Path) -> io::Result<Inspection> {
-    let data = std::fs::read(path)?;
-    Ok(inspect(&data))
+    let file = std::fs::File::open(path)?;
+    inspect_open(&file, false)
+}
+
+/// [`inspect_file`] on a file already open (read by position: its offset is not moved). With `ours_only`, a file
+/// whose `moov` is not a Kalango Cast recording ([`Inspection::is_ours`]) stops being read right there.
+pub fn inspect_open(file: &std::fs::File, ours_only: bool) -> io::Result<Inspection> {
+    let len = file.metadata()?.len();
+    Ok(walk(&mut FileSource { file: file.try_clone()?, len }, ours_only))
 }
 
 /// Parses a whole file held in memory.
 pub fn inspect(data: &[u8]) -> Inspection {
-    let mut out = Inspection::default();
-    let mut i = 0usize;
-    let mut last_good = 0usize;
-    let mut prev = [0u8; 4];
-    while i + 8 <= data.len() {
-        let mut size = be32(data, i).unwrap_or(0) as u64;
-        let kind: [u8; 4] = data[i + 4..i + 8].try_into().unwrap_or([0; 4]);
-        let mut header = 8;
-        if size == 1 {
-            size = be64(data, i + 8).unwrap_or(0);
-            header = 16;
+    walk(&mut SliceSource(data), false)
+}
+
+/// An index box larger than this is not one of ours (and is not read into memory).
+const MAX_INDEX_BOX: u64 = 64 << 20;
+
+/// Where the bytes come from: a file read by position or a slice.
+trait Source {
+    fn len(&self) -> u64;
+    /// `n` bytes at `at`, or `None` past the end or on a read error.
+    fn read_at(&mut self, at: u64, n: usize) -> Option<Vec<u8>>;
+}
+
+struct SliceSource<'a>(&'a [u8]);
+
+impl Source for SliceSource<'_> {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&mut self, at: u64, n: usize) -> Option<Vec<u8>> {
+        let at = usize::try_from(at).ok()?;
+        self.0.get(at..at.checked_add(n)?).map(<[u8]>::to_vec)
+    }
+}
+
+struct FileSource {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl Source for FileSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&mut self, at: u64, n: usize) -> Option<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        if at.checked_add(n as u64)? > self.len {
+            return None;
         }
-        if size < header as u64 || i as u64 + size > data.len() as u64 {
+        let mut buf = vec![0u8; n];
+        self.file.read_exact_at(&mut buf, at).ok()?;
+        Some(buf)
+    }
+}
+
+/// A box header at `at`: (type, header length, whole size), or `None` if it does not fit in the source.
+fn header_at(s: &mut dyn Source, at: u64) -> Option<([u8; 4], u64, u64)> {
+    let h = s.read_at(at, 16.min(s.len().saturating_sub(at)) as usize)?;
+    if h.len() < 8 {
+        return None;
+    }
+    let kind: [u8; 4] = h[4..8].try_into().ok()?;
+    let mut size = be32(&h, 0)? as u64;
+    let mut header = 8;
+    if size == 1 {
+        size = be64(&h, 8)?;
+        header = 16;
+    }
+    Some((kind, header, size))
+}
+
+fn walk(s: &mut dyn Source, ours_only: bool) -> Inspection {
+    let mut out = Inspection::default();
+    let len = s.len();
+    let mut i = 0u64;
+    let mut last_good = 0u64;
+    let mut prev = [0u8; 4];
+    while i + 8 <= len {
+        let Some((kind, header, size)) = header_at(s, i) else { break };
+        if size < header || i.saturating_add(size) > len {
             break;
         }
-        let body = &data[i + header..i + size as usize];
+        let body_len = size - header;
+        let body = |s: &mut dyn Source| if body_len <= MAX_INDEX_BOX { s.read_at(i + header, body_len as usize) } else { None };
         match &kind {
-            b"ftyp" => out.brand = String::from_utf8_lossy(body.get(..4).unwrap_or(b"")).into_owned(),
-            b"moov" => read_moov(body, &mut out),
+            b"ftyp" => {
+                if let Some(b) = s.read_at(i + header, body_len.min(4) as usize) {
+                    out.brand = String::from_utf8_lossy(&b).into_owned();
+                }
+            }
+            b"moov" => match body(s) {
+                Some(b) => {
+                    read_moov(&b, i + header, &mut out);
+                    if ours_only && !out.is_ours() {
+                        out.tail_bytes = len - (i + size);
+                        return out;
+                    }
+                }
+                None => break,
+            },
             b"moof" => {
                 // the fragment counts only with its whole mdat after it
-                let next = i + size as usize;
-                let mdat_ok = be32(data, next).is_some_and(|s| next + s as usize <= data.len()) && data.get(next + 4..next + 8) == Some(b"mdat");
+                let next = i + size;
+                let mdat_ok = header_at(s, next).is_some_and(|(k, h, sz)| &k == b"mdat" && sz >= h && next.saturating_add(sz) <= len);
                 if !mdat_ok {
                     break;
                 }
-                read_moof(body, &mut out);
+                let Some(b) = body(s) else { break };
+                let video = out.video().map(|t| t.id);
+                for (id, time) in read_moof(&b, &mut out) {
+                    if Some(id) == video {
+                        out.keyframes.push((time, i));
+                    }
+                }
                 out.fragments += 1;
             }
             // media data counts once its index is published (after a `free`, it is a torn fragment)
-            b"mdat" if &prev == b"moof" => last_good = i + size as usize,
+            b"mdat" if &prev == b"moof" => last_good = i + size,
             b"mfra" => out.has_mfra = true,
             _ => {}
         }
         if matches!(&kind, b"ftyp" | b"moov" | b"mfra") {
-            last_good = i + size as usize;
+            last_good = i + size;
         }
         prev = kind;
-        i += size as usize;
+        i += size;
     }
-    out.tail_bytes = (data.len() - last_good.min(data.len())) as u64;
+    out.tail_bytes = len - last_good.min(len);
     out
 }
 
-fn read_moov(moov: &[u8], out: &mut Inspection) {
+/// `at` is where the moov body starts in the file (to say where its durations are).
+fn read_moov(moov: &[u8], at: u64, out: &mut Inspection) {
+    let offset = |inner: &[u8], field: usize| at + (inner.as_ptr() as usize - moov.as_ptr() as usize + field) as u64;
     if let Some(mvhd) = child(moov, b"mvhd") {
-        out.movie_duration_ms = if mvhd[0] == 1 { be64(mvhd, 24).unwrap_or(0) } else { be32(mvhd, 16).unwrap_or(0) as u64 };
+        out.movie_duration_ms = if mvhd.first() == Some(&1) { be64(mvhd, 24).unwrap_or(0) } else { be32(mvhd, 16).unwrap_or(0) as u64 };
+        if mvhd.first() == Some(&1) && mvhd.len() >= 32 {
+            out.mvhd_duration_at = Some(offset(mvhd, 24));
+        }
+    }
+    if let Some(mehd) = child(moov, b"mvex").and_then(|m| child(m, b"mehd")) {
+        if mehd.first() == Some(&1) && mehd.len() >= 12 {
+            out.mehd_duration_at = Some(offset(mehd, 4));
+        }
     }
     for (kind, trak) in children(moov) {
         if &kind != b"trak" {
@@ -165,7 +284,9 @@ fn read_moov(moov: &[u8], out: &mut Inspection) {
     }
 }
 
-fn read_moof(moof: &[u8], out: &mut Inspection) {
+/// Returns each track fragment's (track id, decode time of its first sample).
+fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64)> {
+    let mut starts = Vec::new();
     for (kind, traf) in children(moof) {
         if &kind != b"traf" {
             continue;
@@ -174,6 +295,7 @@ fn read_moof(moof: &[u8], out: &mut Inspection) {
         let base = child(traf, b"tfdt").and_then(|b| if b[0] == 1 { be64(b, 4) } else { be32(b, 4).map(u64::from) });
         let Some(t) = out.tracks.iter_mut().find(|t| t.id == id) else { continue };
         let mut time = base.unwrap_or(t.end_ticks);
+        starts.push((id, time));
         if t.first_ticks.is_none() {
             t.first_ticks = Some(time);
         }
@@ -217,4 +339,5 @@ fn read_moof(moof: &[u8], out: &mut Inspection) {
         }
         t.end_ticks = time;
     }
+    starts
 }

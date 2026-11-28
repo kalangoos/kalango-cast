@@ -46,7 +46,11 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
 - [x] Pós-gravação: MP4 da pasta de saída (lista, player, Mostrar na pasta, Abrir em FilmCraft/EffectCraft/
       SoundCraft instalados); capítulos/destaques/títulos dizem que dependem do Diretor IA. Captura com arquivos de
       teste: `VIDEOS=~/.cache/cast-teste-videos kalango-cast-ver …`.
-- [ ] Recuperação após falha, Desempenho, Gravação ISO.
+- [x] Recuperação após falha (página Gravação): acha as gravações do Cast interrompidas (sem `mfra`, só cabeçalhos),
+      termina com `cast_mux::recover` (corta o pedaço rasgado para `.recuperação` por 7 dias, escreve índice e
+      durações, nada recodificado) e traz a pessoa para a página. Nunca com o motor gravando/começando/sem responder.
+      `inspect_file` agora lê por posição (antes carregava o arquivo inteiro). Captura: `VIDEOS=~/.cache/cast-teste-recuperacao`.
+- [ ] Desempenho, Gravação ISO.
 - [ ] Telas sem motor com a ESTRUTURA do desenho e o estado vazio verdadeiro dentro (não a página genérica):
       Áudio, Controle, Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
 - [ ] Estreito (960 px), tema claro, comparação de pixel (ouro com `figcraft-cli export`).

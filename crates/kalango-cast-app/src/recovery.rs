@@ -1,0 +1,364 @@
+//! "Gravação · recuperação após falha" (page "34 · Kalango Cast"): the Recording page. When a recording was cut short
+//! (the computer, the session or the engine stopped mid way), its file is a Kalango Cast fragmented MP4 without the
+//! final index: it is finished here with `cast_mux::recover` (the torn last piece is kept in `.recuperação` for 7 days,
+//! nothing is re-encoded) and listed. Never while the engine records.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use cast_core::{tr, trf};
+use cast_mux::recover::{self, Recovered};
+use gtk::prelude::*;
+use gtk::{gio, glib};
+use serde_json::json;
+
+use crate::ui::widgets::{hbox, icon, label, line_height, vbox};
+
+/// The folder, inside the recordings' folder, that keeps the torn pieces.
+pub const KEEP_DIR: &str = ".recuperação";
+/// How long a kept piece stays.
+pub const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
+/// A file changed this recently may still be written by someone: it is left alone.
+const QUIET_FOR: Duration = Duration::from_secs(10);
+
+/// A recording found unfinished, and what finishing it did.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub path: PathBuf,
+    /// When it was last written (seconds since the epoch).
+    pub when: i64,
+    pub result: Result<Recovered, String>,
+}
+
+/// Whether the engine may be writing a file right now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Engine {
+    /// Not running, or running and not recording: no file is being written.
+    Idle,
+    /// Recording, starting to, or not answering: nothing is touched.
+    Busy,
+}
+
+fn engine_state(socket: Option<&Path>) -> Engine {
+    let Some(socket) = socket else { return Engine::Idle };
+    match std::os::unix::net::UnixStream::connect(socket) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Engine::Idle,
+        Err(_) => return Engine::Busy,
+        Ok(_) => {}
+    }
+    match crate::client::call(socket, "record.status", json!({}), Duration::from_secs(2)) {
+        Ok(v) if v.get("recording") == Some(&json!(false)) && v.get("starting").is_none_or(|s| s == &json!(false)) => Engine::Idle,
+        _ => Engine::Busy,
+    }
+}
+
+/// Finishes the interrupted Kalango Cast recordings of `folder` (top level, `*.mp4`) and drops kept pieces older than
+/// a week. Returns nothing while the engine may be writing. Reads only the files' headers. Off the GTK thread.
+pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
+    let keep = folder.join(KEEP_DIR);
+    recover::clean_kept(&keep, KEEP_FOR);
+    if engine == Engine::Busy {
+        return Vec::new();
+    }
+    let now = std::time::SystemTime::now();
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = e.path();
+        let is_mp4 = path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("mp4"));
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if !is_mp4 || !meta.is_file() || now.duration_since(modified).unwrap_or_default() < QUIET_FOR {
+            continue;
+        }
+        if !matches!(recover::check(&path), Ok(Some(_))) {
+            continue;
+        }
+        let when = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let result = recover::finish_interrupted(&path, &keep).map_err(|e| e.to_string());
+        found.push(Found { path, when, result });
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.when));
+    found
+}
+
+/// "01:58:12".
+pub fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// "Hoje, 22:41" / "Ontem, 22:41" / "26/11, 22:41".
+fn when_text(secs: i64) -> String {
+    let (Ok(then), Ok(now)) = (glib::DateTime::from_unix_local(secs), glib::DateTime::now_local()) else { return String::new() };
+    let hm = then.format("%H:%M").map(|s| s.to_string()).unwrap_or_default();
+    let day = |d: &glib::DateTime| (d.year(), d.day_of_year());
+    if day(&then) == day(&now) {
+        trf("Today, {time}", &[("time", hm)])
+    } else if now.add_days(-1).is_ok_and(|y| day(&y) == day(&then)) {
+        trf("Yesterday, {time}", &[("time", hm)])
+    } else {
+        format!("{}, {hm}", then.format("%d/%m").map(|s| s.to_string()).unwrap_or_default())
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    cast_core::text::escape_unsafe(&p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+}
+
+fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
+    let l = label(text, classes);
+    l.set_wrap(true);
+    l.set_max_width_chars(1);
+    l.set_hexpand(true);
+    l
+}
+
+fn row(f: &Found) -> gtk::Box {
+    let r = hbox(12);
+    r.add_css_class("recover-row");
+    let tile = hbox(0);
+    tile.set_size_request(24, 24);
+    tile.set_valign(gtk::Align::Center);
+    tile.append(&icon("video", 24, &["accent-fg"]));
+    r.append(&tile);
+    let col = vbox(2);
+    col.set_valign(gtk::Align::Center);
+    col.set_hexpand(true);
+    let name = label(&file_name(&f.path), &["t12", "medium"]);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    name.set_max_width_chars(1);
+    name.set_hexpand(true);
+    col.append(&name);
+    let (sub, ok) = match &f.result {
+        Ok(r) if r.cut_bytes > 0 => (
+            trf("{time} recovered · the incomplete last piece ({size}) was kept", &[("time", clock(r.duration_s)), ("size", crate::after_recording::human_size(r.cut_bytes))]),
+            true,
+        ),
+        Ok(r) => (trf("{time} recovered · nothing was missing", &[("time", clock(r.duration_s))]), true),
+        Err(e) => (trf("Could not be finished: {why}", &[("why", cast_core::text::escape_unsafe(e))]), false),
+    };
+    col.append(&label(&sub, &["t11", "muted"]));
+    r.append(&col);
+    let badge = hbox(6);
+    badge.set_valign(gtk::Align::Center);
+    let dot = hbox(0);
+    dot.add_css_class(if ok { "recover-dot" } else { "recover-dot-bad" });
+    dot.set_size_request(6, 6);
+    dot.set_valign(gtk::Align::Center);
+    badge.append(&dot);
+    badge.append(&label(if ok { tr("Recovered") } else { tr("Not recovered") }, &["t11", "medium", if ok { "teal-fg" } else { "coral-fg" }]));
+    r.append(&badge);
+    r
+}
+
+/// The page. `folder` is the recordings' folder; `open_after` goes to "After recording"; `on_found` is called when a
+/// scan finished something (to bring the person here).
+pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>, open_after: impl Fn() + 'static, on_found: impl Fn() + 'static) -> gtk::Box {
+    let root = vbox(0);
+    root.add_css_class("after-page");
+    let head = hbox(8);
+    head.add_css_class("after-head");
+    let titles = vbox(3);
+    titles.set_valign(gtk::Align::Center);
+    let title = label(tr("Recording session"), &["t16", "semibold"]);
+    line_height(&title, 19);
+    titles.append(&title);
+    titles.append(&label(tr("No recording running"), &["t11", "muted"]));
+    head.append(&titles);
+    root.append(&head);
+    let line = hbox(0);
+    line.add_css_class("hline");
+    root.append(&line);
+
+    let holder = vbox(0);
+    holder.set_halign(gtk::Align::Center);
+    holder.set_valign(gtk::Align::Start);
+    holder.set_margin_top(54);
+    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&holder).build();
+    root.append(&scroll);
+
+    let found: Rc<RefCell<Vec<Found>>> = Rc::new(RefCell::new(Vec::new()));
+    let win: gtk::Window = window.clone().upcast();
+    let open_after: Rc<dyn Fn()> = Rc::new(open_after);
+    let render: Rc<dyn Fn()> = {
+        let (holder, found, folder, win, open_after) = (holder.clone(), found.clone(), folder.clone(), win.clone(), open_after.clone());
+        Rc::new(move || {
+            while let Some(c) = holder.first_child() {
+                holder.remove(&c);
+            }
+            let card = vbox(0);
+            card.add_css_class("recover-card");
+            card.set_size_request(720, -1);
+            let body = vbox(0);
+            body.add_css_class("recover-body");
+            let found = found.borrow();
+            let top = hbox(12);
+            top.append(&icon("shield", 16, &["teal-fg"]));
+            let col = vbox(8);
+            col.set_hexpand(true);
+            let all_ok = found.iter().all(|f| f.result.is_ok());
+            let (t, s) = if found.is_empty() {
+                (
+                    tr("Nothing is lost"),
+                    trf(
+                        "Every recording is a fragmented MP4: each piece is closed about every 2 s. If the system goes down, you lose at most the last piece, and Kalango Cast finishes the file the next time it opens. No interrupted recording in {dir}.",
+                        &[("dir", cast_core::text::escape_unsafe(&folder.borrow().display().to_string()))],
+                    ),
+                )
+            } else {
+                let latest = found.first().map(|f| when_text(f.when)).unwrap_or_default();
+                (
+                    if all_ok { tr("The previous session ended suddenly, and nothing was lost") } else { tr("The previous session ended suddenly") },
+                    trf(
+                        "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.",
+                        &[("when", latest)],
+                    ),
+                )
+            };
+            let tl = wrap(t, &["t17", "semibold"]);
+            line_height(&tl, 21);
+            col.append(&tl);
+            col.append(&wrap(&s, &["t12", "text2"]));
+            top.append(&col);
+            body.append(&top);
+            if !found.is_empty() {
+                let list = vbox(6);
+                list.set_margin_top(18);
+                for f in found.iter() {
+                    list.append(&row(f));
+                }
+                body.append(&list);
+            }
+            card.append(&body);
+            if !found.is_empty() {
+                let foot = vbox(12);
+                foot.add_css_class("recover-foot");
+                foot.append(&wrap(
+                    &trf(
+                        "The files are already finished (the index was written again, nothing re-encoded); the incomplete last pieces stay in “{dir}” for 7 days.",
+                        &[("dir", KEEP_DIR.to_string())],
+                    ),
+                    &["t11", "muted"],
+                ));
+                let actions = hbox(8);
+                actions.set_halign(gtk::Align::End);
+                let btn = |text: &str, ic: &'static str, primary: bool| {
+                    let r = hbox(6);
+                    r.append(&icon(ic, 14, &[if primary { "on-accent" } else { "text2" }]));
+                    r.append(&label(text, &["t12", "medium"]));
+                    let b = gtk::Button::builder().child(&r).css_classes(["after-btn"]).build();
+                    if primary {
+                        b.add_css_class("primary");
+                    }
+                    b
+                };
+                let show = btn(tr("Show in folder"), "folder", false);
+                let ask = btn(tr("Ask the Director for a summary"), "spark", false);
+                ask.set_sensitive(false);
+                ask.set_tooltip_text(Some(tr("The AI Director is not in the engine yet.")));
+                let open = btn(tr("Open in After recording"), "timeline", true);
+                {
+                    let (win, first) = (win.clone(), found.first().map(|f| f.path.clone()));
+                    show.connect_clicked(move |_| {
+                        if let Some(p) = &first {
+                            gtk::FileLauncher::new(Some(&gio::File::for_path(p))).open_containing_folder(Some(&win), gio::Cancellable::NONE, |_| {});
+                        }
+                    });
+                }
+                {
+                    let open_after = open_after.clone();
+                    open.connect_clicked(move |_| open_after());
+                }
+                actions.append(&show);
+                actions.append(&ask);
+                actions.append(&open);
+                foot.append(&actions);
+                card.append(&foot);
+            }
+            holder.append(&card);
+        })
+    };
+    // a scan: asks the engine, then reads and finishes off the GTK thread
+    let scan: Rc<dyn Fn(bool)> = {
+        let (found, folder, render) = (found.clone(), folder.clone(), render.clone());
+        let on_found: Rc<dyn Fn()> = Rc::new(on_found);
+        Rc::new(move |bring: bool| {
+            let dir = folder.borrow().clone();
+            let (tx, rx) = async_channel::bounded::<Vec<Found>>(1);
+            std::thread::spawn(move || {
+                let socket = crate::client::default_socket();
+                let _ = tx.send_blocking(scan_and_finish(&dir, engine_state(socket.as_deref())));
+            });
+            let (found, render, on_found) = (found.clone(), render.clone(), on_found.clone());
+            glib::spawn_future_local(async move {
+                let Ok(new) = rx.recv().await else { return };
+                let any = !new.is_empty();
+                {
+                    let mut f = found.borrow_mut();
+                    // newest first: the scan sorted them so, and each goes to the top
+                    for n in new.into_iter().rev() {
+                        f.retain(|o| o.path != n.path);
+                        f.insert(0, n);
+                    }
+                }
+                render();
+                if any && bring {
+                    on_found();
+                }
+            });
+        })
+    };
+    render();
+    scan(true);
+    {
+        let scan = scan.clone();
+        root.connect_map(move |_| scan(false));
+    }
+    root
+}
+
+/// The page's rules.
+pub const CSS: &str = r#"
+.recover-card { border-radius: 8px; background: @k_surface; border: 1px solid @k_border; }
+.recover-body { padding: 24px 24px 20px 24px; }
+.t17 { font-size: 17px; }
+.recover-row { min-height: 44px; padding: 0 16px 0 12px; border-radius: 6px; background: @k_surface2; }
+.recover-dot { border-radius: 3px; background: @k_teal; }
+.recover-dot-bad { border-radius: 3px; background: @k_coral; }
+.teal-fg { color: @k_teal; }
+.coral-fg { color: @k_coral; }
+.recover-foot { padding: 14px 24px 16px 24px; border-top: 1px solid @k_border; }
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_reads_hours_minutes_seconds() {
+        assert_eq!(clock(7092.4), "01:58:12");
+        assert_eq!(clock(6.0), "00:00:06");
+        assert_eq!(clock(-1.0), "00:00:00");
+    }
+
+    #[test]
+    fn nothing_is_touched_while_the_engine_may_write() {
+        let d = std::env::temp_dir().join(format!("cast-recover-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // not a recording of ours, and a busy engine: the scan finds nothing and changes nothing
+        std::fs::write(d.join("a.mp4"), b"\0\0\0\x08ftyp").unwrap();
+        assert!(scan_and_finish(&d, Engine::Busy).is_empty());
+        assert!(scan_and_finish(&d, Engine::Idle).is_empty());
+        assert_eq!(std::fs::read(d.join("a.mp4")).unwrap(), b"\0\0\0\x08ftyp");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_is_not_there_writes_nothing() {
+        let missing = std::env::temp_dir().join(format!("cast-no-engine-{}.sock", std::process::id()));
+        assert_eq!(engine_state(Some(&missing)), Engine::Idle);
+        assert_eq!(engine_state(None), Engine::Idle);
+    }
+}

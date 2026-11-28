@@ -18,7 +18,7 @@ pub const VIDEO_TIMESCALE: u32 = 90_000;
 /// Audio track timescale: Opus always runs at 48 kHz.
 pub const AUDIO_TIMESCALE: u32 = 48_000;
 /// The movie (mvhd) timescale.
-const MOVIE_TIMESCALE: u32 = 1000;
+pub(crate) const MOVIE_TIMESCALE: u32 = 1000;
 
 /// Sample flags (ISO/IEC 14496-12 8.8.3.1): a sync sample depends on nothing; others depend on earlier ones and are
 /// not sync samples.
@@ -382,25 +382,7 @@ impl Writer {
         }
         self.flush()?;
         if let Some(vi) = self.video_index() {
-            let id = self.tracks[vi].id;
-            let mut m = Vec::with_capacity(64 + self.keyframes.len() * 19);
-            let mfra = open(&mut m, b"mfra");
-            let tfra = open_full(&mut m, b"tfra", 1, 0);
-            boxes::u32(&mut m, id);
-            // traf, trun and sample numbers in one byte each
-            boxes::u32(&mut m, 0);
-            boxes::u32(&mut m, self.keyframes.len() as u32);
-            for (time, at) in &self.keyframes {
-                boxes::u64(&mut m, *time);
-                boxes::u64(&mut m, *at);
-                m.extend_from_slice(&[1, 1, 1]);
-            }
-            close(&mut m, tfra);
-            let mfro = open_full(&mut m, b"mfro", 0, 0);
-            let mfro_size = (m.len() - mfra + 4) as u32;
-            boxes::u32(&mut m, mfro_size);
-            close(&mut m, mfro);
-            close(&mut m, mfra);
+            let m = mfra_box(self.tracks[vi].id, &self.keyframes);
             self.file.write_all(&m)?;
             self.end += m.len() as u64;
         }
@@ -440,6 +422,29 @@ impl TrackState {
             count: 0,
         }
     }
+}
+
+/// The seek index written at the end of a finished recording: the video fragments' (decode time, moof offset).
+pub(crate) fn mfra_box(video_id: u32, keyframes: &[(u64, u64)]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(64 + keyframes.len() * 19);
+    let mfra = open(&mut m, b"mfra");
+    let tfra = open_full(&mut m, b"tfra", 1, 0);
+    boxes::u32(&mut m, video_id);
+    // traf, trun and sample numbers in one byte each
+    boxes::u32(&mut m, 0);
+    boxes::u32(&mut m, keyframes.len() as u32);
+    for (time, at) in keyframes {
+        boxes::u64(&mut m, *time);
+        boxes::u64(&mut m, *at);
+        m.extend_from_slice(&[1, 1, 1]);
+    }
+    close(&mut m, tfra);
+    let mfro = open_full(&mut m, b"mfro", 0, 0);
+    let mfro_size = (m.len() - mfra + 4) as u32;
+    boxes::u32(&mut m, mfro_size);
+    close(&mut m, mfro);
+    close(&mut m, mfra);
+    m
 }
 
 fn ftyp(b: &mut Vec<u8>, config: &Config) {

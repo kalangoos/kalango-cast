@@ -16,6 +16,7 @@
 pub mod avc;
 mod boxes;
 pub mod inspect;
+pub mod recover;
 mod writer;
 
 pub use writer::{open_output, remove_if_ours_and_empty, AudioTrack, Config, Summary, VideoTrack, Writer, AUDIO_TIMESCALE, VIDEO_TIMESCALE};

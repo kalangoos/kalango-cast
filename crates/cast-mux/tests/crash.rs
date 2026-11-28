@@ -173,3 +173,127 @@ fn an_unfinished_recording_is_readable() {
         assert_eq!(packets, 360);
     }
 }
+
+/// The offset of the n-th `moof` and a cut halfway into its mdat; with `free`, its index is the unpublished one.
+fn torn_copy(data: &[u8], nth: usize, free: bool) -> Vec<u8> {
+    let mut moofs = Vec::new();
+    let mut i = 0;
+    while i + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+        if &data[i + 4..i + 8] == b"moof" {
+            moofs.push((i, size));
+        }
+        i += size;
+    }
+    let (at, size) = moofs[nth];
+    let mdat_size = u32::from_be_bytes(data[at + size..at + size + 4].try_into().unwrap()) as usize;
+    let mut torn = data[..at + size + mdat_size / 2].to_vec();
+    if free {
+        torn[at + 4..at + 8].copy_from_slice(b"free");
+    }
+    torn
+}
+
+/// Reading a file by position (skipping the media data) finds what reading it whole finds.
+#[test]
+fn reading_by_position_matches_reading_the_whole_file() {
+    let path = scratch("by-position.mp4");
+    record(&path, 9).finish().unwrap();
+    let data = std::fs::read(&path).unwrap();
+    for (name, bytes) in [("whole", data.clone()), ("torn", torn_copy(&data, 3, true)), ("torn-moof", torn_copy(&data, 3, false))] {
+        let p = scratch(&format!("by-position-{name}.mp4"));
+        std::fs::write(&p, &bytes).unwrap();
+        let (a, b) = (inspect(&bytes), inspect_file(&p).unwrap());
+        assert_eq!((a.fragments, a.tail_bytes, a.has_mfra, a.movie_duration_ms), (b.fragments, b.tail_bytes, b.has_mfra, b.movie_duration_ms), "{name}");
+        assert_eq!(a.keyframes, b.keyframes, "{name}");
+        assert_eq!(a.video().unwrap().samples, b.video().unwrap().samples, "{name}");
+        assert!(b.is_ours(), "{name}: the writer marks its video track");
+    }
+}
+
+/// A crash mid fragment: the torn tail is moved aside (the original is the file's media followed by it) and the
+/// file gets the seek index and durations that `finish` would have written.
+#[test]
+fn an_interrupted_recording_is_finished_and_its_torn_tail_kept() {
+    let path = scratch("whole-for-recovery.mp4");
+    record(&path, 9).finish().unwrap();
+    let torn = torn_copy(&std::fs::read(&path).unwrap(), 3, true);
+    let p = scratch("interrupted.mp4");
+    std::fs::write(&p, &torn).unwrap();
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação");
+    let _ = std::fs::remove_dir_all(&keep);
+    let before = cast_mux::recover::check(&p).unwrap().expect("an unfinished recording of ours");
+    let good = torn.len() as u64 - before.tail_bytes;
+
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    assert_eq!(r.cut_bytes, before.tail_bytes);
+    assert!((r.duration_s - 6.0).abs() < 0.05, "{r:?}");
+    let kept = std::fs::read(r.kept.as_ref().unwrap()).unwrap();
+    let fixed = std::fs::read(&p).unwrap();
+    // nothing is lost: the media part of the file plus the kept bytes is the original, byte for byte
+    let mut back = fixed[..good as usize].to_vec();
+    back.extend_from_slice(&kept);
+    // (except the two durations, which are now the recovered length)
+    for at in [before.mvhd_duration_at, before.mehd_duration_at].into_iter().flatten() {
+        let at = at as usize;
+        back[at..at + 8].copy_from_slice(&torn[at..at + 8]);
+    }
+    assert!(back == torn, "the finished file plus the kept tail is not the original");
+    let i = inspect(&fixed);
+    assert!(i.has_mfra && !i.is_unfinished());
+    assert_eq!((i.fragments, i.tail_bytes), (3, 0));
+    assert!((i.movie_duration_ms as f64 - 6000.0).abs() < 50.0, "{}", i.movie_duration_ms);
+    assert!(cast_mux::recover::check(&p).unwrap().is_none(), "finished now");
+    if let Some((ok, packets, duration)) = ffprobe_packets(&p, "v:0") {
+        assert!(ok);
+        assert_eq!(packets, 360);
+        assert!((duration - 6.0).abs() < 0.1, "ffprobe duration {duration}");
+    }
+    // a second time is refused (already finished), and the kept tail goes after its age
+    assert!(cast_mux::recover::finish_interrupted(&p, &keep).is_err());
+    assert_eq!(cast_mux::recover::clean_kept(&keep, std::time::Duration::from_secs(3600)), 0);
+    assert_eq!(cast_mux::recover::clean_kept(&keep, std::time::Duration::ZERO), 1);
+}
+
+/// The process died on a fragment boundary: nothing to cut, only the index and durations are written.
+#[test]
+fn an_unfinished_recording_without_a_torn_tail_is_only_indexed() {
+    let p = scratch("unfinished-for-recovery.mp4");
+    drop(record(&p, 7));
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-none");
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    assert_eq!((r.cut_bytes, r.kept.clone()), (0, None));
+    assert!(!keep.exists(), "no folder when there is nothing to keep");
+    let i = inspect_file(&p).unwrap();
+    assert!(i.has_mfra);
+    assert_eq!(i.video().unwrap().samples, 360);
+}
+
+/// Only an unfinished recording of ours is touched: not a finished one, not another program's file, not a link.
+#[test]
+fn recovery_refuses_what_is_not_an_interrupted_recording_of_ours() {
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-refused");
+    let finished = scratch("finished-refused.mp4");
+    record(&finished, 3).finish().unwrap();
+    let before = std::fs::read(&finished).unwrap();
+    assert!(cast_mux::recover::check(&finished).unwrap().is_none());
+    assert!(cast_mux::recover::finish_interrupted(&finished, &keep).is_err());
+    assert!(std::fs::read(&finished).unwrap() == before, "a finished recording was changed");
+
+    // another program's fragmented file: the same bytes with the video handler renamed
+    let other = scratch("other-program.mp4");
+    let mut bytes = torn_copy(&before, 0, true);
+    let at = bytes.windows(12).position(|w| w == b"Kalango Cast").unwrap();
+    bytes[at..at + 12].copy_from_slice(b"Other Studio");
+    std::fs::write(&other, &bytes).unwrap();
+    assert!(cast_mux::recover::check(&other).unwrap().is_none());
+    assert!(cast_mux::recover::finish_interrupted(&other, &keep).is_err());
+    assert!(std::fs::read(&other).unwrap() == bytes, "another program's file was changed");
+
+    let target = scratch("link-target.mp4");
+    drop(record(&target, 3));
+    let link = scratch("link.mp4");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(cast_mux::recover::finish_interrupted(&link, &keep).is_err(), "a link is never followed");
+    assert!(!inspect_file(&target).unwrap().has_mfra, "the link's target is untouched");
+}
