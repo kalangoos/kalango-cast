@@ -613,6 +613,12 @@ impl Model {
                 }
             }
             Msg::Status(v) => {
+                // something to say that does not stop the recording (the new one could not take the old one's place)
+                if self.phase == Phase::Recording {
+                    if let Some(w) = v["warning"].as_str() {
+                        self.notice = Some(cast_core::text::escape_unsafe(w));
+                    }
+                }
                 if self.phase == Phase::Recording {
                     if let Some(err) = v["error"].as_str() {
                         self.fail(err.to_string());
@@ -727,6 +733,16 @@ mod tests {
         assert_eq!(m.phase, Phase::Idle);
         assert_eq!(m.elapsed_seconds(t0 + Duration::from_secs(99)), 0);
         assert!(m.notice.as_deref().unwrap().contains("x.mp4"));
+    }
+
+    /// A warning while recording (the new recording could not take the old one's place) is said, and the recording goes
+    /// on (it is not a failure: the stop is still there).
+    #[test]
+    fn a_warning_does_not_end_the_recording() {
+        let mut m = Model { phase: Phase::Recording, ..Model::default() };
+        m.update(Msg::Status(serde_json::json!({"recording": true, "warning": "A gravação está em /v/.a.mp4.nova-1.mp4"})));
+        assert_eq!(m.phase, Phase::Recording);
+        assert!(m.notice.as_deref().is_some_and(|n| n.contains(".nova-1.mp4")));
     }
 
     /// A problem at the end (the new recording could not take the old one's place) is what is said, not "Saved".

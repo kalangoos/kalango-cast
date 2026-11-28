@@ -460,7 +460,7 @@ impl App {
                         Ok(v) => Msg::Stopped {
                             path: v["path"].as_str().unwrap_or("").to_string(),
                             duration_s: v["duration_s"].as_f64().unwrap_or(0.0),
-                            problem: v["status"]["error"].as_str().map(str::to_string),
+                            problem: v["status"]["error"].as_str().or(v["status"]["warning"].as_str()).map(str::to_string),
                         },
                         Err(e) => Msg::StopFailed(e.message()),
                     };

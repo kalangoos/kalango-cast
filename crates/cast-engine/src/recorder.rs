@@ -704,7 +704,7 @@ fn mux_thread(
                             // never before, so a start cancelled, a crash or a power cut in the first seconds loses
                             // nothing; the old recording stays until a playable new one exists
                             if w.video_fragments() > 0 {
-                                put_in_place(&mut swap, &mut iso_swaps, &error, markers);
+                                put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
                             }
                             let d = monotonic_ns().saturating_sub(arrived_ns);
                             Counters::add_max(&counters.disk_ns_sum, &counters.disk_ns_max, d);
@@ -733,7 +733,13 @@ fn mux_thread(
             MuxMsg::Audio { track, data, pts_ns } => match writer.as_mut() {
                 Some(w) => {
                     match w.write_audio(track, &data, pts_ns, FRAME_SAMPLES as u32) {
-                        Ok(()) => wrote_audio = true,
+                        Ok(()) => {
+                            wrote_audio = true;
+                            // a cut on time (a still screen) can put the first fragment with video on disk: in place now
+                            if w.video_fragments() > 0 {
+                                put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
+                            }
+                        }
                         Err(e) => fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify),
                     }
                     #[cfg(test)]
@@ -802,7 +808,7 @@ fn mux_thread(
     };
     if finished.is_ok() && !(replacing && !wrote_frame) {
         // a short recording that ended before its first fragment: finished (on disk) now, so it takes the old one's place now
-        put_in_place(&mut swap, &mut iso_swaps, &error, markers);
+        put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
         return finished;
     }
     // a replacement not in place (sound but no picture, or the writer failed, a full disk): the old recording and its
@@ -810,20 +816,27 @@ fn mux_thread(
     // deleted; only hidden files with nothing in them go
     let Some((tmp, final_path)) = swap.take() else { return finished };
     let label = if wrote_frame { tr("unfinished") } else { tr("sound only") };
-    let kept = keep_or_remove(&tmp, &final_path, label);
+    let mut kept: Vec<PathBuf> = keep_or_remove(&tmp, &final_path, label).into_iter().collect();
     for (t, f) in iso_swaps.drain(..) {
-        keep_or_remove(&t, &f, label);
+        kept.extend(keep_or_remove(&t, &f, label));
     }
-    if let (Some(k), Some(m)) = (&kept, markers) {
+    if let (Some(m), Some(k)) = (markers, kept.first()) {
         m.write_for(k);
     }
     let why = match &finished {
         Err(e) => e.clone(),
         Ok(_) => tr("No video frame arrived").to_string(),
     };
-    Err(match kept {
-        Some(k) => trf("{why}: what was recorded was kept in {path}", &[("why", why), ("path", k.display().to_string())]),
-        None => why,
+    if kept.is_empty() {
+        return Err(why);
+    }
+    let paths = kept.iter().map(|k| k.display().to_string()).collect::<Vec<_>>().join(", ");
+    // only a torn fragment (nothing a player can show yet): said as it is
+    let playable = kept.iter().any(|k| cast_mux::inspect::inspect_file(k).is_ok_and(|i| i.tracks.iter().any(|t| t.samples > 0)));
+    Err(if playable {
+        trf("{why}: what was recorded was kept in {path}", &[("why", why), ("path", paths)])
+    } else {
+        trf("{why}: nothing playable was recorded; its unfinished data was kept in {path}", &[("why", why), ("path", paths)])
     })
 }
 
@@ -850,12 +863,21 @@ fn keep_or_remove(tmp: &std::path::Path, beside: &std::path::Path, label: &str) 
 /// another file: a hard link to the free name, then the hidden one goes; where hard links are not possible (vfat,
 /// exfat), a rename that refuses to replace (RENAME_NOREPLACE). Returns where it is.
 fn keep_beside(tmp: &std::path::Path, beside: &std::path::Path, label: &str) -> Option<PathBuf> {
+    keep_beside_with(tmp, beside, label, |a, b| std::fs::hard_link(a, b))
+}
+
+fn keep_beside_with(
+    tmp: &std::path::Path,
+    beside: &std::path::Path,
+    label: &str,
+    link: impl Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> Option<PathBuf> {
     let stem = beside.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let ext = beside.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "mp4".into());
     for n in 1..100 {
         let name = if n == 1 { format!("{stem} · {label}.{ext}") } else { format!("{stem} · {label} ({n}).{ext}") };
         let target = beside.with_file_name(name);
-        match std::fs::hard_link(tmp, &target) {
+        match link(tmp, &target) {
             Ok(()) => {
                 let _ = std::fs::remove_file(tmp);
                 return Some(target);
@@ -921,6 +943,8 @@ fn put_in_place(
     }
 }
 
+/// The new recording could not take the old one's place: a warning in the status (the recording goes on: it is not
+/// the recording failing).
 fn note_replace_error(error: &Mutex<Option<String>>, at: &std::path::Path, e: &std::io::Error) {
     lock(error).get_or_insert(trf(
         "The recording is in {path}: the old one could not be replaced ({why})",
@@ -1311,6 +1335,7 @@ impl Recorder {
             replay_s: self.options.replay_s,
             iso_files: self.options.iso_paths(&self.iso_names).iter().map(|p| p.display().to_string()).collect(),
             iso_error: lock(&self.counters.iso_error).clone(),
+            warning: lock(&self.counters.replace_warning).clone(),
             replay_held_s: c.replay_ms.load(Ordering::Relaxed) as f64 / 1000.0,
         }
     }
@@ -1969,6 +1994,67 @@ mod tests {
         assert!(!tmp.exists());
         assert!(hidden_in(dir).is_empty(), "nothing hidden left: {:?}", hidden_in(dir));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// With a still screen, the cut on time puts the first fragment with a picture on disk: the replacement takes the old
+    /// one's place then, without waiting for another frame.
+    #[test]
+    fn a_still_screen_replacement_is_put_in_place_with_its_sound() {
+        let (path, old, _iso, _old_iso, tmp, tx, mux) = iso_rig("replace-still", None, None);
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(video(0, true)).unwrap();
+        for i in 0..400u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+        }
+        let placed = (0..250).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            !tmp.exists()
+        });
+        assert!(placed, "in place once its picture is on disk");
+        assert_ne!(std::fs::read(&path).unwrap(), old);
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A replacement with frames (still only in memory) that fails: what reached the disk (its ISO sound) is kept as
+    /// "incompleta", and the message says where.
+    #[test]
+    fn a_failed_replacement_with_frames_is_kept_as_unfinished() {
+        let (path, old, _iso, _old_iso, _tmp, tx, mux) = iso_rig_with("replace-unfinished", None, None, Some(150));
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(video(0, true)).unwrap();
+        tx.send(video(33, false)).unwrap();
+        for i in 0..200u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        let e = mux.join().unwrap().expect_err("it failed");
+        let dir = path.parent().unwrap();
+        let kept = dir.join(format!("a · ISO microphone · {}.mp4", tr("unfinished")));
+        assert!(kept.exists(), "{e}");
+        assert!(e.contains(&kept.display().to_string()), "the message says where: {e}");
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert!(hidden_in(dir).is_empty(), "{:?}", hidden_in(dir));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Where hard links are not possible (vfat, exfat), the name of its own comes from a rename that never replaces.
+    #[test]
+    fn without_hard_links_the_kept_file_is_renamed_without_replacing() {
+        let dir = scratch("keep-no-links");
+        let beside = dir.join("a.mp4");
+        let first = dir.join("a · x.mp4");
+        std::fs::write(&first, b"earlier").unwrap();
+        let tmp = dir.join(".a.mp4.nova-2.mp4");
+        std::fs::write(&tmp, b"new").unwrap();
+        let no_links = |_: &std::path::Path, _: &std::path::Path| Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        let kept = keep_beside_with(&tmp, &beside, "x", no_links).unwrap();
+        assert_eq!(kept, dir.join("a · x (2).mp4"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"earlier");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"new");
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The name of its own never replaces another file: an earlier kept one stays, the new one gets "(2)".

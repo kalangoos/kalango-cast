@@ -84,5 +84,6 @@
   "window {id} ({app}: {title})": "janela {id} ({app}: {title})",
   "{codec}, {fps} fps, bitrate {bitrate}, encoder {encoder}, cursor {cursor}": "{codec}, {fps} quadros/s, taxa de bits {bitrate}, codificador {encoder}, cursor {cursor}",
   "{n} kbit/s": "{n} kbit/s",
+  "{why}: nothing playable was recorded; its unfinished data was kept in {path}": "{why}: nada tocável foi gravado; os dados inacabados ficaram em {path}",
   "{why}: what was recorded was kept in {path}": "{why}: o que foi gravado ficou em {path}"
 }

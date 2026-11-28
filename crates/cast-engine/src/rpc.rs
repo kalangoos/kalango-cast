@@ -427,26 +427,35 @@ impl Core {
         sent
     }
 
-    /// Recording `id` failed for good (its writer thread says so): tell the person now, and stop its capture.
+    /// Recording `id` failed for good (its writer thread says so): it is finished now (its capture stopped, what it
+    /// recorded closed and kept), and the person is told why and where what was recorded is (a replacement that could
+    /// not take the old one's place keeps it under a name of its own: never just the old file's name).
     fn recording_failed(self: &Arc<Self>, id: u64, error: String) {
-        let (path, halt) = {
+        let rec = {
             let mut slot = lock(&self.slot);
             match &mut *slot {
                 Slot::Starting { id: i, failed, .. } if *i == id => {
                     failed.get_or_insert(error.clone());
                     return;
                 }
-                Slot::Running { id: i, rec, notified } if *i == id && !*notified => {
-                    *notified = true;
-                    (rec.status().path, rec.halt_handle())
-                }
+                Slot::Running { id: i, notified, .. } if *i == id && !*notified => match std::mem::take(&mut *slot) {
+                    Slot::Running { rec, .. } => rec,
+                    _ => return,
+                },
                 _ => return,
             }
         };
-        self.emit(Event::RecordingFailed { path, error });
-        // off the writer thread and with no lock held: stopping the capture waits for threads and the compositor, and
-        // `record.status` and `record.stop` must keep answering meanwhile
-        let _ = std::thread::Builder::new().name("cast-halt".into()).spawn(halt);
+        // off the writer thread and with no lock held: stopping waits for threads, the compositor and the disk, and
+        // `record.status` and `record.start` must keep answering meanwhile
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("cast-failed".into()).spawn(move || {
+            let path = rec.status().path;
+            let error = match rec.stop() {
+                Err(e) if !e.is_empty() => e,
+                _ => error,
+            };
+            me.emit(Event::RecordingFailed { path, error });
+        });
     }
 }
 
@@ -1535,9 +1544,9 @@ mod tests {
 
     #[test]
     fn a_recording_that_fails_midway_is_announced_at_once_and_its_capture_stops() {
-        let halted = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicUsize::new(0));
         let error = Arc::new(Mutex::new(None));
-        let fake = Fake { path: "/home/me/Videos/a.mp4".into(), halted: halted.clone(), error: error.clone(), ..Fake::default() };
+        let fake = Fake { path: "/home/me/Videos/a.mp4".into(), stopped: stopped.clone(), error: error.clone(), ..Fake::default() };
         let out: Arc<Mutex<Option<FailNotify>>> = Arc::default();
         let (d, log) = slow_daemon(Duration::ZERO, fake, out.clone());
         let r = call(&d, "record.start", start_params(Path::new("/home/me/Videos/a.mp4")));
@@ -1545,16 +1554,18 @@ mod tests {
         // the writer thread says the disk is full; nobody calls record.stop
         *error.lock().unwrap() = Some("No space left on device".into());
         (out.lock().unwrap().clone().unwrap())("No space left on device".into());
-        let failed: Vec<_> = log.lock().unwrap().iter().filter(|e| matches!(e, Event::RecordingFailed { .. })).cloned().collect();
-        assert_eq!(failed, vec![Event::RecordingFailed { path: "/home/me/Videos/a.mp4".into(), error: "No space left on device".into() }]);
         let end = Instant::now() + Duration::from_secs(5);
-        while halted.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+        let failed = || log.lock().unwrap().iter().filter(|e| matches!(e, Event::RecordingFailed { .. })).cloned().collect::<Vec<_>>();
+        while failed().is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(halted.load(Ordering::SeqCst), 1, "the capture is stopped on the spot");
-        // a second report, the next start and the stop do not announce it again
+        assert_eq!(failed(), vec![Event::RecordingFailed { path: "/home/me/Videos/a.mp4".into(), error: "No space left on device".into() }]);
+        assert_eq!(stopped.load(Ordering::SeqCst), 1, "the recording is finished on the spot (what it recorded closed and kept)");
+        assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
+        // a second report and a stop do not announce it again
         (out.lock().unwrap().clone().unwrap())("again".into());
         let _ = call(&d, "record.stop", json!({}));
+        std::thread::sleep(Duration::from_millis(100));
         let n = log.lock().unwrap().iter().filter(|e| matches!(e, Event::RecordingFailed { .. })).count();
         assert_eq!(n, 1);
     }
@@ -1734,9 +1745,9 @@ mod tests {
 
     #[test]
     fn a_panic_in_the_capture_is_a_failed_recording_and_the_daemon_carries_on() {
-        let halted = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicUsize::new(0));
         let error = Arc::new(Mutex::new(None));
-        let fake = Fake { path: "/x/a.mp4".into(), halted: halted.clone(), error: error.clone(), ..Fake::default() };
+        let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), error: error.clone(), ..Fake::default() };
         let out: Arc<Mutex<Option<FailNotify>>> = Arc::default();
         let (d, log) = slow_daemon(Duration::ZERO, fake, out.clone());
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
@@ -1744,12 +1755,14 @@ mod tests {
         let why = format!("{}: encoder exploded", tr("The capture crashed"));
         *error.lock().unwrap() = Some(why.clone());
         (out.lock().unwrap().clone().unwrap())(why.clone());
-        assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingFailed { error, .. } if *error == why)));
+        // announced once the recording is finished (what it recorded closed and kept)
         let end = Instant::now() + Duration::from_secs(5);
-        while halted.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+        let announced = || log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingFailed { error, .. } if *error == why));
+        while !announced() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(halted.load(Ordering::SeqCst), 1);
+        assert!(announced());
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
         // the daemon answers and takes a new recording
         assert!(call(&d, "record.status", json!({})).get("result").is_some());
         let again = call(&d, "record.start", start_params(Path::new("/x/b.mp4")));

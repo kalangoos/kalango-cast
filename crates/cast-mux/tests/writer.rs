@@ -368,3 +368,56 @@ fn a_torn_fragment_or_a_link_is_not_removed() {
     assert!(!cast_mux::remove_if_ours_and_unrecorded(&ours, &other), "never another file");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A slide (a keyframe), then a still screen with speech: the picture reaches the disk with the sound (a crash keeps
+/// it); the frames after it start again at their own time; a fragment that starts between keyframes is no place to seek.
+#[test]
+fn a_still_screen_keeps_its_picture_on_disk() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-still-picture");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.mp4");
+    let video = cast_mux::VideoTrack {
+        codec: cast_core::VideoCodec::H264,
+        width: 1280,
+        height: 720,
+        config: cast_mux::avc::avcc(&[
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
+        ])
+        .unwrap(),
+    };
+    let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+    let config = cast_mux::Config { video: Some(video), audio, fragment_ns: 2_000_000_000, sync: true };
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    let mut sample = Vec::new();
+    let mut frame = |w: &mut cast_mux::Writer, ms: u64, key: bool| {
+        let au = [&[0u8, 0, 0, 1, if key { 0x65 } else { 0x41 }][..], &[9u8; 100][..]].concat();
+        cast_mux::avc::annexb_to_sample(cast_core::VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, ms * 1_000_000, key).unwrap();
+    };
+    let sound = |w: &mut cast_mux::Writer, from_ms: u64, to_ms: u64| {
+        for t in (from_ms..to_ms).step_by(20) {
+            w.write_audio(0, &[0xfc; 40], t * 1_000_000, 960).unwrap();
+        }
+    };
+    // the slide and a few frames, then 8 s of speech over the still screen
+    frame(&mut w, 0, true);
+    for k in 1..5 {
+        frame(&mut w, k * 33, false);
+    }
+    sound(&mut w, 0, 8000);
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    assert_eq!(i.video().map(|v| v.samples), Some(5), "the picture on screen is on disk too");
+    // a few more frames (no keyframe), and more speech: a fragment that starts between keyframes
+    for k in 0..5 {
+        frame(&mut w, 8000 + k * 33, false);
+    }
+    sound(&mut w, 8000, 16000);
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    assert_eq!(i.video().map(|v| v.samples), Some(10));
+    assert_eq!(i.keyframes.len(), 1, "only the fragment that starts on a keyframe is a place to seek: {:?}", i.keyframes);
+    w.finish().unwrap();
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    assert_eq!(i.video().map(|v| v.samples), Some(10));
+    let _ = std::fs::remove_dir_all(&dir);
+}

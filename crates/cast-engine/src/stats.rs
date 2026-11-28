@@ -15,6 +15,8 @@ pub struct Counters {
     pub replay_ms: AtomicU64,
     /// Why an ISO sound file stopped being written (the recording goes on).
     pub iso_error: std::sync::Mutex<Option<String>>,
+    /// The new recording could not take the old one's place (the recording goes on).
+    pub replace_warning: std::sync::Mutex<Option<String>>,
     pub frames: AtomicU64,
     /// Frames the compositor sent empty/corrupted, or that failed to encode.
     pub dropped: AtomicU64,
@@ -121,6 +123,9 @@ pub struct Status {
     /// The ISO sound files (one per sound) and why one stopped, if it did.
     pub iso_files: Vec<String>,
     pub iso_error: Option<String>,
+    /// Something to say that does not stop the recording (the new one could not take the old one's place).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// This process's CPU time (user + system), ns.

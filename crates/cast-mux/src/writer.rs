@@ -78,6 +78,8 @@ struct TrackState {
     /// Video: the last sample, waiting for the next one's timestamp to know its duration.
     held: Option<(u64, bool)>,
     held_data: Vec<u8>,
+    /// The held frame went to disk early (a still screen): the next frame starts the timeline again at its own time.
+    reopen: bool,
     last_duration: u32,
     count: u64,
 }
@@ -379,11 +381,34 @@ impl Writer {
             // the sound goes to disk on time anyway, with the frames it waited with: it never waits in memory for frames
             // that may not come (a crash would lose it)
             let sound_waiting = self.tracks[first_audio + index].pending_ticks() >= 3 * ns_to_ticks(self.fragment_ns, AUDIO_TIMESCALE);
+            if sound_waiting {
+                // the frame on screen (held until the next one gives its duration) goes too: a crash during a still
+                // screen does not lose the picture
+                let sound_end_ns = cast_core::clock::ticks_to_ns(self.tracks[first_audio + index].end_ticks, AUDIO_TIMESCALE);
+                self.push_held_video(sound_end_ns);
+            }
             if pending_bytes > MAX_PENDING_BYTES || sound_waiting {
                 self.flush()?;
             }
         }
         Ok(())
+    }
+
+    /// Puts the held frame (the one on screen) in the pending samples now, lasting until a little before `until_ns` (the
+    /// sound's end: frames that come right after it are not "back in time"); the next frame starts the timeline again
+    /// at its own time.
+    fn push_held_video(&mut self, until_ns: u64) {
+        let Some(vi) = self.video_index() else { return };
+        let t = &mut self.tracks[vi];
+        let Some((prev, key)) = t.held.take() else { return };
+        let at = if t.base_ticks.is_none() { prev } else { t.end_ticks };
+        let until = ns_to_ticks(until_ns.saturating_sub(200_000_000), VIDEO_TIMESCALE);
+        let duration = until.saturating_sub(at).clamp(1, u64::from(u32::MAX)) as u32;
+        let held = std::mem::take(&mut t.held_data);
+        t.push(at, duration, if key { FLAGS_SYNC } else { FLAGS_NON_SYNC }, &held);
+        t.held_data = held;
+        t.last_duration = duration;
+        t.reopen = true;
     }
 
     /// Writes the pending samples as one fragment: the index goes out as `free`, then the data, then (after a sync)
@@ -460,7 +485,8 @@ impl Writer {
         }
         for t in &mut self.tracks {
             if !t.samples.is_empty() {
-                t.base_ticks = Some(t.end_ticks);
+                // after a frame that went early, the timeline starts again at the next frame's own time
+                t.base_ticks = if std::mem::take(&mut t.reopen) { None } else { Some(t.end_ticks) };
             }
             t.samples.clear();
             t.data.clear();
@@ -527,6 +553,7 @@ impl TrackState {
             data: Vec::with_capacity(if video { 4 << 20 } else { 64 << 10 }),
             held: None,
             held_data: Vec::with_capacity(if video { 512 << 10 } else { 0 }),
+            reopen: false,
             last_duration: 0,
             count: 0,
         }

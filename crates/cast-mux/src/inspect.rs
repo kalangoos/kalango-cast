@@ -223,8 +223,10 @@ fn walk(s: &mut dyn Source, ours_only: bool) -> Inspection {
                 }
                 let Some(b) = body(s) else { break };
                 let video = out.video().map(|t| t.id);
-                for (id, time) in read_moof(&b, &mut out) {
-                    if Some(id) == video {
+                for (id, time, sync) in read_moof(&b, &mut out) {
+                    // a fragment that starts on a frame between keyframes (cut on time with the screen still) is not
+                    // a place to seek to
+                    if Some(id) == video && sync {
                         out.keyframes.push((time, i));
                     }
                 }
@@ -284,8 +286,8 @@ fn read_moov(moov: &[u8], at: u64, out: &mut Inspection) {
     }
 }
 
-/// Returns each track fragment's (track id, decode time of its first sample).
-fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64)> {
+/// Returns each track fragment's (track id, decode time of its first sample, whether that sample is a sync sample).
+fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
     let mut starts = Vec::new();
     for (kind, traf) in children(moof) {
         if &kind != b"traf" {
@@ -295,7 +297,9 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64)> {
         let base = child(traf, b"tfdt").and_then(|b| if b[0] == 1 { be64(b, 4) } else { be32(b, 4).map(u64::from) });
         let Some(t) = out.tracks.iter_mut().find(|t| t.id == id) else { continue };
         let mut time = base.unwrap_or(t.end_ticks);
-        starts.push((id, time));
+        let first_time = time;
+        let mut first_sync = true;
+        let mut first = true;
         if t.first_ticks.is_none() {
             t.first_ticks = Some(time);
         }
@@ -309,7 +313,9 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64)> {
             if flags & 0x1 != 0 {
                 at += 4;
             }
+            let mut first_flags = None;
             if flags & 0x4 != 0 {
+                first_flags = be32(trun, at);
                 at += 4;
             }
             for _ in 0..count {
@@ -332,12 +338,18 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64)> {
                 }
                 time += duration as u64;
                 t.samples += 1;
+                let sample_flags = if first { first_flags.unwrap_or(sflags) } else { sflags };
+                if first {
+                    first_sync = sample_flags & 0x0001_0000 == 0;
+                    first = false;
+                }
                 if sflags & 0x0001_0000 == 0 {
                     t.sync_samples += 1;
                 }
             }
         }
         t.end_ticks = time;
+        starts.push((id, first_time, first_sync));
     }
     starts
 }
