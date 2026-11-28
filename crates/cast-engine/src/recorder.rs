@@ -354,6 +354,15 @@ fn offer_live(tx: &SyncSender<crate::live::LiveIn>, msg: crate::live::LiveIn, vi
     }
 }
 
+/// Where a marker goes: now, or an earlier moment already recorded (never a negative, future or broken one).
+fn mark_moment(now: f64, at_s: Option<f64>) -> Result<f64, String> {
+    match at_s {
+        None => Ok(now),
+        Some(t) if t.is_finite() && (0.0..=now).contains(&t) => Ok(t),
+        Some(_) => Err(tr("A marker can only be at a moment already recorded").into()),
+    }
+}
+
 /// Ends the live: no more sound or frames go to it, then its connections are shut (bounded: see `Live::stop`).
 fn end_live(live: &Mutex<Option<crate::live::Live>>, sound: &LiveSound, mux: &SyncSender<MuxMsg>) -> Option<Vec<crate::live::DestStatus>> {
     *lock(sound) = None;
@@ -1508,12 +1517,7 @@ impl Recorder {
     /// `label`; the markers file next to the recording is written again.
     pub fn mark(&self, label: &str, at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
         use cast_core::markers::Marker;
-        let now = self.media_s();
-        let at_s = match at_s {
-            None => now,
-            Some(t) if t.is_finite() && (0.0..=now).contains(&t) => t,
-            Some(_) => return Err(tr("A marker can only be at a moment already recorded").into()),
-        };
+        let at_s = mark_moment(self.media_s(), at_s)?;
         let m = Marker { at_s, label: label.to_string() };
         // the markers carry the recording's identity (its inode): an old recording's markers, left at the same name,
         // are not shown as this one's; a replacement's are written once it is in place
@@ -2085,6 +2089,16 @@ mod tests {
         assert_eq!(cast_mux::inspect::inspect_file(&path).unwrap().audio().next().map(|a| a.samples), Some(100));
         assert_eq!(cast_mux::inspect::inspect_file(&iso).unwrap().audio().next().map(|a| a.samples), Some(100), "the ISO file stays");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_marker_is_now_or_a_moment_already_recorded() {
+        assert_eq!(mark_moment(90.0, None), Ok(90.0));
+        assert_eq!(mark_moment(90.0, Some(36.0)), Ok(36.0));
+        assert_eq!(mark_moment(90.0, Some(90.0)), Ok(90.0));
+        assert!(mark_moment(90.0, Some(91.0)).is_err(), "not in the future");
+        assert!(mark_moment(90.0, Some(-1.0)).is_err());
+        assert!(mark_moment(90.0, Some(f64::NAN)).is_err());
     }
 
     /// The Director's undo takes back the one marker it names (time and label), and the file follows.

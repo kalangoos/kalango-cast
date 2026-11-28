@@ -485,22 +485,35 @@ mod tests {
         let mut evil = header(300);
         evil.extend_from_slice(&[0u8; 128]);
         evil.extend(header(10));
-        assert!(against(evil).contains("inside another"));
+        assert!(against(evil).contains(cast_core::tr("the server began a message inside another")));
         // a message bigger than any answer
-        assert!(against(header(0x00ff_ffff)).contains("too big"));
-        // many chunk streams each holding a part
+        assert!(against(header(0x00ff_ffff)).contains(cast_core::tr("a message from the server is too big")));
+        // more chunk streams than allowed, each holding a part (ids from 64 up take the two-byte form)
         let mut evil = Vec::new();
-        for csid in 3..200u8 {
+        for id in 0..(MAX_STREAMS as u32 + 5) {
             let mut h = header(1000);
-            h[0] = csid & 0x3f;
-            if csid >= 64 {
-                break;
-            }
+            h[0] = 0x00;
+            h.insert(1, id as u8);
             evil.extend(h);
             evil.extend_from_slice(&[0u8; 128]);
         }
-        let e = against(evil);
-        assert!(!e.is_empty());
+        assert!(against(evil).contains(cast_core::tr("the server opened too many chunk streams")));
+        // within the streams allowed, more unfinished data than one message's worth
+        let mut evil = Vec::new();
+        for id in 0..40u32 {
+            let mut h = header(60_000);
+            h[0] = 0x00;
+            h.insert(1, id as u8);
+            evil.extend(h);
+            evil.extend_from_slice(&[0u8; 128]);
+        }
+        for _ in 0..240 {
+            for id in 0..40u32 {
+                evil.extend([0xC0, id as u8]);
+                evil.extend_from_slice(&[0u8; 128]);
+            }
+        }
+        assert!(against(evil).contains(cast_core::tr("the server sent too much unfinished data")));
     }
 
     #[test]

@@ -208,8 +208,13 @@ fn rtmps_checks_the_certificate_and_publishes_over_tls() {
     // the system does not trust a self-signed certificate: refused before anything is sent
     let refused = Publisher::connect(&target, "test-key", Duration::from_secs(5)).err().expect("refused").to_string();
     assert!(refused.to_lowercase().contains("certificate") || refused.contains("UnknownIssuer"), "{refused}");
-    // with its root trusted, the live goes over TLS
+    // with its root trusted, the live goes over TLS; but only to the name on the certificate
     let tls = cast_engine::rtmp::tls_with(roots).unwrap();
+    let by_ip = parse_url(&format!("rtmps://127.0.0.1:{front}/live")).unwrap();
+    assert!(
+        Publisher::connect_with(&by_ip, "test-key", Duration::from_secs(5), Some(tls.clone())).is_err(),
+        "the certificate is for localhost, not 127.0.0.1"
+    );
     let t0 = Instant::now();
     let mut p = loop {
         match Publisher::connect_with(&target, "test-key", Duration::from_secs(5), Some(tls.clone())) {
