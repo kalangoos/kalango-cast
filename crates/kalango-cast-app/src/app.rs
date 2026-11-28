@@ -74,6 +74,8 @@ pub(crate) struct Widgets {
     pub(crate) stats_hint: gtk::Label,
     /// Marks the moment (record.mark), on while recording.
     pub(crate) flag_btn: gtk::Button,
+    /// What the obs-websocket server asks of the studio.
+    pub(crate) obs_ask: async_channel::Receiver<crate::obsws::Ask>,
     /// Pauses and resumes the recording (record.pause / record.resume).
     pub(crate) pause_btn: gtk::Button,
     /// The Studio's markers panel: the list, its scroll and the hint shown when there are none.
@@ -302,6 +304,17 @@ impl App {
                 }
             });
         });
+        // obs-websocket: what only the studio can do (start and stop through the Record flow, resume on the
+        // registered connection, the scenes = the profiles)
+        {
+            let app = self.clone();
+            let rx = self.w.obs_ask.clone();
+            glib::spawn_future_local(async move {
+                while let Ok(ask) = rx.recv().await {
+                    let _ = ask.reply.send(app.obs_answer(ask.action));
+                }
+            });
+        }
         // the flag marks this moment; the next status shows it
         self.w.flag_btn.connect_clicked(|_| {
             std::thread::spawn(|| {
@@ -528,6 +541,58 @@ impl App {
             }
         }
         self.update_countdown(now);
+    }
+
+    /// An obs-websocket request the studio answers.
+    fn obs_answer(self: &Rc<Self>, action: crate::obsws::Action) -> crate::obsws::Answer {
+        use crate::obsws::{code, Action};
+        let (recording, paused) = {
+            let m = self.model.borrow();
+            (m.is_recording(), m.stats.paused)
+        };
+        match action {
+            Action::StartRecord | Action::ToggleRecord if !recording => {
+                if !self.model.borrow().can_start() {
+                    return Err((code::REQUEST_FAILED, tr("The studio cannot start now (no source, or the service is not ready).").into()));
+                }
+                // the same flow as the Record button: the approval is asked as always
+                self.on_record_clicked();
+                Ok(serde_json::Value::Null)
+            }
+            Action::StartRecord => Err((code::OUTPUT_RUNNING, tr("Already recording.").into())),
+            Action::StopRecord | Action::ToggleRecord if recording => {
+                self.on_record_clicked();
+                Ok(serde_json::Value::Null)
+            }
+            Action::StopRecord => Err((code::OUTPUT_NOT_RUNNING, tr("Not recording.").into())),
+            Action::ResumeRecord | Action::TogglePause if recording && paused => {
+                self.link.resume().map(|_| serde_json::Value::Null).map_err(|e| (code::REQUEST_FAILED, e))
+            }
+            Action::ResumeRecord => Err((code::OUTPUT_NOT_PAUSED, tr("Not paused.").into())),
+            Action::Scenes => {
+                let current = self.model.borrow().profile;
+                let scenes: Vec<serde_json::Value> = crate::model::Profile::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| json!({"sceneName": tr(p.title()), "sceneIndex": i, "sceneUuid": format!("kalango-{i}")}))
+                    .collect();
+                Ok(json!({"currentProgramSceneName": tr(current.title()), "currentPreviewSceneName": null, "scenes": scenes}))
+            }
+            Action::SetScene(name) if name.trim().is_empty() => Err((code::MISSING_FIELD, "sceneName".into())),
+            Action::SetScene(name) => {
+                let Some(p) = crate::model::Profile::ALL.into_iter().find(|p| tr(p.title()) == name || p.title() == name) else {
+                    return Err((code::RESOURCE_NOT_FOUND, trf("No scene named {name}", &[("name", name)])));
+                };
+                if recording {
+                    return Err((code::OUTPUT_RUNNING, tr("The scene (profile) is chosen before recording.").into()));
+                }
+                if let Some((_, b)) = self.w.profile_btns.iter().find(|(q, _)| *q == p) {
+                    b.set_active(true);
+                }
+                Ok(serde_json::Value::Null)
+            }
+            other => Err((code::REQUEST_FAILED, format!("{other:?}"))),
+        }
     }
 
     fn on_record_clicked(self: &Rc<Self>) {

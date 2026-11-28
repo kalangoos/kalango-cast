@@ -1002,6 +1002,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     studio.append(&studio_body);
     stack.add_named(&studio, Some(Section::Studio.key()));
     let out_folder = std::rc::Rc::new(std::cell::RefCell::new(crate::app::default_folder()));
+    // what the obs-websocket server asks of the studio (the app answers it)
+    let (obs_ask_tx, obs_ask_rx) = async_channel::unbounded::<crate::obsws::Ask>();
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
             stack.add_named(&page_scroll(&crate::after_recording::page(&window, out_folder.clone())), Some(s.key()));
@@ -1019,6 +1021,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 record: record_btn.clone(),
                 flag: flag.clone(),
                 pause: pause.clone(),
+                obs_ask: obs_ask_tx.clone(),
                 mic: mic_switch.clone(),
                 desktop: desktop_switch.clone(),
                 cursor: cursor_check.clone(),
@@ -1141,6 +1144,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         gpu_bar,
         stats_hint,
         flag_btn: flag.clone(),
+        obs_ask: obs_ask_rx,
         pause_btn: pause.clone(),
         markers_list,
         markers_scroll,

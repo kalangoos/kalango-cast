@@ -1,0 +1,458 @@
+//! The obs-websocket 5 protocol, for the Stream Deck, macros and apps that already speak it. A small server inside the
+//! app (the studio the person sees), off by default. Only this machine may connect unless the person allows the local
+//! network; every client must authenticate (the protocol's SHA-256 challenge, with a password generated here and
+//! kept in a private file). Starting a recording through it goes through the same flow as the Record button: the
+//! approval is asked as always. Status, chapters (markers), pause and replay go to the engine; resuming goes on the
+//! app's registered connection (the engine takes it from there only).
+
+use std::io::{Read, Write as _};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// The port obs-websocket uses.
+pub const DEFAULT_PORT: u16 = 4455;
+/// The largest message a client may send.
+const MAX_MESSAGE: usize = 64 << 10;
+/// The protocol's version this server speaks.
+const WS_VERSION: &str = "5.5.0";
+
+/// The person's choices for the server, kept in `$XDG_CONFIG_HOME/kalango/cast/obs-websocket.json` (mode 0600).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub enabled: bool,
+    pub port: u16,
+    pub password: String,
+    /// Clients of the local network may connect (private addresses only); otherwise only this machine.
+    pub lan: bool,
+}
+
+fn settings_path() -> PathBuf {
+    gtk::glib::user_config_dir().join("kalango").join("cast").join("obs-websocket.json")
+}
+
+/// 24 random characters from the kernel's generator.
+pub fn new_password() -> String {
+    let mut bytes = [0u8; 18];
+    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        let v: Value = std::fs::read_to_string(settings_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        let password = v["password"].as_str().filter(|p| p.len() >= 12).map(str::to_string).unwrap_or_else(new_password);
+        Settings {
+            enabled: v["enabled"].as_bool().unwrap_or(false),
+            port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024).unwrap_or(DEFAULT_PORT),
+            password,
+            lan: v["lan"].as_bool().unwrap_or(false),
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = settings_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let body = json!({"enabled": self.enabled, "port": self.port, "password": self.password, "lan": self.lan}).to_string();
+        let tmp = path.with_extension("json.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(tmp, path)
+    }
+}
+
+/// base64(sha256(s)).
+fn b64_sha256(s: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(s.as_bytes()))
+}
+
+/// What a client must send for `password`, given the server's salt and challenge (obs-websocket 5).
+pub fn auth_string(password: &str, salt: &str, challenge: &str) -> String {
+    b64_sha256(&format!("{}{challenge}", b64_sha256(&format!("{password}{salt}"))))
+}
+
+/// Constant-time comparison (the length is not secret).
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Whether a peer may connect: this machine always; the local network only if allowed, and only private addresses.
+pub fn peer_allowed(ip: IpAddr, lan: bool) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    lan && match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+/// What a request asks of the studio.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Version,
+    RecordStatus,
+    Stats,
+    StartRecord,
+    StopRecord,
+    ToggleRecord,
+    PauseRecord,
+    ResumeRecord,
+    TogglePause,
+    Chapter(String),
+    SaveReplay,
+    ReplayStatus,
+    Scenes,
+    SetScene(String),
+    Unknown(String),
+}
+
+/// The requests answered, as obs-websocket names them.
+pub const REQUESTS: [&str; 14] = [
+    "GetVersion",
+    "GetRecordStatus",
+    "GetStats",
+    "StartRecord",
+    "StopRecord",
+    "ToggleRecord",
+    "PauseRecord",
+    "ResumeRecord",
+    "ToggleRecordPause",
+    "CreateRecordChapter",
+    "SaveReplayBuffer",
+    "GetReplayBufferStatus",
+    "GetSceneList",
+    "SetCurrentProgramScene",
+];
+
+pub fn parse_action(request_type: &str, data: &Value) -> Action {
+    let text = |k: &str| data[k].as_str().unwrap_or_default().chars().take(cast_core::markers::MAX_LABEL).collect::<String>();
+    match request_type {
+        "GetVersion" => Action::Version,
+        "GetRecordStatus" => Action::RecordStatus,
+        "GetStats" => Action::Stats,
+        "StartRecord" => Action::StartRecord,
+        "StopRecord" => Action::StopRecord,
+        "ToggleRecord" => Action::ToggleRecord,
+        "PauseRecord" => Action::PauseRecord,
+        "ResumeRecord" => Action::ResumeRecord,
+        "ToggleRecordPause" => Action::TogglePause,
+        "CreateRecordChapter" => Action::Chapter(text("chapterName")),
+        "SaveReplayBuffer" => Action::SaveReplay,
+        "GetReplayBufferStatus" => Action::ReplayStatus,
+        "GetSceneList" => Action::Scenes,
+        "SetCurrentProgramScene" => Action::SetScene(text("sceneName")),
+        other => Action::Unknown(other.chars().take(64).collect()),
+    }
+}
+
+/// obs-websocket's request status codes used here.
+pub mod code {
+    pub const SUCCESS: u16 = 100;
+    pub const MISSING_FIELD: u16 = 300;
+    pub const UNKNOWN_REQUEST: u16 = 204;
+    pub const OUTPUT_RUNNING: u16 = 500;
+    pub const OUTPUT_NOT_RUNNING: u16 = 501;
+    pub const OUTPUT_PAUSED: u16 = 502;
+    pub const OUTPUT_NOT_PAUSED: u16 = 503;
+    pub const RESOURCE_NOT_FOUND: u16 = 600;
+    pub const REQUEST_FAILED: u16 = 702;
+}
+
+/// A request's answer: data, or (code, comment).
+pub type Answer = Result<Value, (u16, String)>;
+
+pub fn response(request_type: &str, request_id: &str, answer: Answer) -> Value {
+    let (status, data) = match answer {
+        Ok(d) => (json!({"result": true, "code": code::SUCCESS}), d),
+        Err((c, comment)) => (json!({"result": false, "code": c, "comment": comment}), Value::Null),
+    };
+    let mut d = json!({"requestType": request_type, "requestId": request_id, "requestStatus": status});
+    if !data.is_null() {
+        d["responseData"] = data;
+    }
+    json!({"op": 7, "d": d})
+}
+
+/// "HH:MM:SS.mmm".
+pub fn timecode(seconds: f64) -> String {
+    let ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+/// GetRecordStatus from the engine's status (None: not recording).
+pub fn record_status(st: Option<&Value>) -> Value {
+    match st {
+        Some(s) => {
+            let secs = s["duration_s"].as_f64().unwrap_or(0.0);
+            let bytes = s["path"].as_str().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+            json!({"outputActive": true, "outputPaused": s["paused"].as_bool().unwrap_or(false), "outputTimecode": timecode(secs),
+                   "outputDuration": (secs * 1000.0) as u64, "outputBytes": bytes})
+        }
+        None => json!({"outputActive": false, "outputPaused": false, "outputTimecode": timecode(0.0), "outputDuration": 0, "outputBytes": 0}),
+    }
+}
+
+/// What the studio (the GTK side) is asked: an action and where its answer goes.
+pub struct Ask {
+    pub action: Action,
+    pub reply: std::sync::mpsc::Sender<Answer>,
+}
+
+fn engine(method: &str, params: Value) -> Result<Value, String> {
+    let socket = crate::client::default_socket().ok_or_else(|| "no service socket".to_string())?;
+    crate::client::call(&socket, method, params, Duration::from_secs(5)).map_err(|e| e.message())
+}
+
+fn engine_status() -> Option<Value> {
+    engine("record.status", json!({})).ok().filter(|v| v["recording"] == json!(true))
+}
+
+/// Answers an action: the engine's own ones here (off the GTK thread), the studio's through `ask`.
+fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
+    let failed = |e: String| (code::REQUEST_FAILED, e);
+    let via_studio = |action: Action| -> Answer {
+        let (tx, rx) = std::sync::mpsc::channel();
+        ask.send_blocking(Ask { action, reply: tx }).map_err(|_| (code::REQUEST_FAILED, "the studio is closed".to_string()))?;
+        rx.recv_timeout(Duration::from_secs(10)).map_err(|_| (code::REQUEST_FAILED, "the studio did not answer".to_string()))?
+    };
+    match action {
+        Action::Version => Ok(json!({
+            "obsVersion": format!("kalango-cast {}", env!("CARGO_PKG_VERSION")),
+            "obsWebSocketVersion": WS_VERSION,
+            "rpcVersion": 1,
+            "availableRequests": REQUESTS,
+            "supportedImageFormats": [],
+            "platform": "linux",
+            "platformDescription": "KalangoOS",
+        })),
+        Action::RecordStatus => Ok(record_status(engine_status().as_ref())),
+        Action::Stats => {
+            let s = engine_status();
+            let f = |k: &str| s.as_ref().and_then(|v| v[k].as_f64()).unwrap_or(0.0);
+            Ok(json!({"cpuUsage": f("cpu_percent"), "memoryUsage": f("rss_mb"), "activeFps": f("fps"),
+                      "renderSkippedFrames": f("dropped") as u64, "outputSkippedFrames": f("dropped") as u64, "averageFrameRenderTime": f("encode_ms_avg")}))
+        }
+        Action::PauseRecord | Action::TogglePause if engine_status().is_some_and(|s| s["paused"] != json!(true)) => {
+            engine("record.pause", json!({})).map(|_| Value::Null).map_err(failed)
+        }
+        Action::PauseRecord => Err((code::OUTPUT_PAUSED, "not recording, or already paused".into())),
+        Action::Chapter(name) => {
+            let label = if name.trim().is_empty() { Value::Null } else { json!(name.trim()) };
+            engine("record.mark", json!({"label": label})).map(|_| Value::Null).map_err(|e| (code::OUTPUT_NOT_RUNNING, e))
+        }
+        Action::SaveReplay => {
+            engine("record.replay", json!({})).map(|v| json!({"savedReplayPath": v["path"]})).map_err(|e| (code::OUTPUT_NOT_RUNNING, e))
+        }
+        Action::ReplayStatus => Ok(json!({"outputActive": engine_status().is_some_and(|s| s["replay_s"].as_u64().unwrap_or(0) > 0)})),
+        Action::Unknown(t) => Err((code::UNKNOWN_REQUEST, format!("{t} is not answered by Kalango Cast"))),
+        other => via_studio(other),
+    }
+}
+
+/// A running server; dropping it (or `stop`) ends it.
+pub struct Server {
+    stop: Arc<AtomicBool>,
+}
+
+impl Server {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts listening (this machine, or the local network when allowed).
+pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<Server> {
+    let bind = if s.lan { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = TcpListener::bind((bind, s.port))?;
+    listener.set_nonblocking(true)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop2, password, lan) = (stop.clone(), s.password.clone(), s.lan);
+    std::thread::Builder::new().name("cast-obsws".into()).spawn(move || {
+        while !stop2.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((conn, peer)) => {
+                    if !peer_allowed(peer.ip(), lan) {
+                        continue;
+                    }
+                    let (password, ask, stop3) = (password.clone(), ask.clone(), stop2.clone());
+                    let _ = std::thread::Builder::new().name("cast-obsws-client".into()).spawn(move || {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, &password, &ask, &stop3)));
+                    });
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    })?;
+    Ok(Server { stop })
+}
+
+fn random_text() -> String {
+    let mut b = [0u8; 24];
+    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+/// One client: Hello, Identify (authenticated), then requests until it leaves or the server stops.
+fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop: &AtomicBool) {
+    let _ = conn.set_nonblocking(false);
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+    let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+    let Ok(mut ws) = tungstenite::accept_with_config(conn, Some(config)) else { return };
+    let (salt, challenge) = (random_text(), random_text());
+    let hello = json!({"op": 0, "d": {"obsWebSocketVersion": WS_VERSION, "rpcVersion": 1, "authentication": {"challenge": challenge, "salt": salt}}});
+    if ws.send(tungstenite::Message::text(hello.to_string())).is_err() {
+        return;
+    }
+    let expected = auth_string(password, &salt, &challenge);
+    let mut identified = false;
+    while !stop.load(Ordering::Acquire) {
+        let msg = match ws.read() {
+            Ok(m) => m,
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(_) => return,
+        };
+        let text = match msg {
+            tungstenite::Message::Text(t) => t.to_string(),
+            tungstenite::Message::Close(_) => return,
+            _ => continue,
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else { return };
+        match (v["op"].as_u64(), identified) {
+            (Some(1), false) => {
+                let given = v["d"]["authentication"].as_str().unwrap_or_default();
+                if !same(given, &expected) {
+                    let frame = tungstenite::protocol::CloseFrame {
+                        code: tungstenite::protocol::frame::coding::CloseCode::Library(4009),
+                        reason: "Authentication failed".into(),
+                    };
+                    let _ = ws.close(Some(frame));
+                    let _ = ws.flush();
+                    return;
+                }
+                identified = true;
+                let _ = ws.send(tungstenite::Message::text(json!({"op": 2, "d": {"negotiatedRpcVersion": 1}}).to_string()));
+            }
+            (Some(6), true) => {
+                let d = &v["d"];
+                let request_type = d["requestType"].as_str().unwrap_or_default().chars().take(64).collect::<String>();
+                let request_id = d["requestId"].as_str().unwrap_or_default().chars().take(128).collect::<String>();
+                let action = parse_action(&request_type, &d["requestData"]);
+                let reply = response(&request_type, &request_id, answer(action, ask));
+                if ws.send(tungstenite::Message::text(reply.to_string())).is_err() {
+                    return;
+                }
+            }
+            // anything before identifying, or an op this server does not take: the connection ends
+            _ => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The obs-websocket 5 documentation's example: password "supersecretpassword", salt
+    /// "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=", challenge "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=".
+    #[test]
+    fn authentication_matches_the_protocol() {
+        let a = auth_string("supersecretpassword", "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=", "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=");
+        assert_eq!(a, "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4=");
+        assert!(same(&a, &a.clone()) && !same(&a, "x"));
+    }
+
+    #[test]
+    fn only_this_machine_unless_the_local_network_is_allowed() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(peer_allowed(ip("127.0.0.1"), false));
+        assert!(peer_allowed(ip("::1"), false));
+        assert!(!peer_allowed(ip("192.168.0.10"), false));
+        assert!(peer_allowed(ip("192.168.0.10"), true));
+        assert!(peer_allowed(ip("10.1.2.3"), true));
+        assert!(peer_allowed(ip("fe80::1"), true));
+        assert!(!peer_allowed(ip("8.8.8.8"), true), "never the internet");
+        assert!(!peer_allowed(ip("2001:4860::8888"), true));
+    }
+
+    #[test]
+    fn requests_map_to_actions_and_answers_have_the_protocol_shape() {
+        assert_eq!(parse_action("CreateRecordChapter", &json!({"chapterName": "Abertura"})), Action::Chapter("Abertura".into()));
+        assert_eq!(parse_action("SetCurrentProgramScene", &json!({"sceneName": "Podcast"})), Action::SetScene("Podcast".into()));
+        assert!(matches!(parse_action("DeleteEverything", &json!({})), Action::Unknown(_)));
+        let ok = response("StartRecord", "1", Ok(Value::Null));
+        assert_eq!(ok["op"], 7);
+        assert_eq!(ok["d"]["requestStatus"], json!({"result": true, "code": 100}));
+        assert!(ok["d"].get("responseData").is_none());
+        let bad = response("X", "2", Err((code::UNKNOWN_REQUEST, "no".into())));
+        assert_eq!(bad["d"]["requestStatus"]["code"], 204);
+        assert_eq!(timecode(3723.4567), "01:02:03.457");
+        assert_eq!(record_status(None)["outputActive"], false);
+        let st = json!({"duration_s": 61.0, "paused": true, "path": "/nonexistent.mp4"});
+        assert_eq!(record_status(Some(&st))["outputTimecode"], "00:01:01.000");
+        assert_eq!(record_status(Some(&st))["outputPaused"], true);
+    }
+
+    /// A real WebSocket client against the server: Hello, a wrong password closes, the right one identifies, and a
+    /// request is answered (GetVersion needs neither the studio nor the engine).
+    #[test]
+    fn a_client_authenticates_and_is_answered() {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        let (tx, _rx) = async_channel::unbounded();
+        let server = start(&settings, tx).unwrap();
+        let connect = || loop {
+            if let Ok(c) = tungstenite::connect(format!("ws://127.0.0.1:{port}")) {
+                break c.0;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let read_json = |ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>| -> Option<Value> {
+            match ws.read().ok()? {
+                tungstenite::Message::Text(t) => serde_json::from_str(&t).ok(),
+                _ => None,
+            }
+        };
+        // wrong password: closed
+        let mut ws = connect();
+        let hello = read_json(&mut ws).unwrap();
+        assert_eq!(hello["op"], 0);
+        ws.send(tungstenite::Message::text(json!({"op": 1, "d": {"rpcVersion": 1, "authentication": "wrong"}}).to_string())).unwrap();
+        assert!(read_json(&mut ws).is_none(), "no Identified for a wrong password");
+        // right password
+        let mut ws = connect();
+        let hello = read_json(&mut ws).unwrap();
+        let (salt, challenge) = (hello["d"]["authentication"]["salt"].as_str().unwrap(), hello["d"]["authentication"]["challenge"].as_str().unwrap());
+        let auth = auth_string("a-password-long-enough", salt, challenge);
+        ws.send(tungstenite::Message::text(json!({"op": 1, "d": {"rpcVersion": 1, "authentication": auth}}).to_string())).unwrap();
+        assert_eq!(read_json(&mut ws).unwrap()["op"], 2);
+        ws.send(tungstenite::Message::text(json!({"op": 6, "d": {"requestType": "GetVersion", "requestId": "v1"}}).to_string())).unwrap();
+        let r = read_json(&mut ws).unwrap();
+        assert_eq!(r["d"]["requestId"], "v1");
+        assert_eq!(r["d"]["requestStatus"]["result"], true);
+        assert_eq!(r["d"]["responseData"]["rpcVersion"], 1);
+        ws.send(tungstenite::Message::text(json!({"op": 6, "d": {"requestType": "Nope", "requestId": "n"}}).to_string())).unwrap();
+        assert_eq!(read_json(&mut ws).unwrap()["d"]["requestStatus"]["code"], 204);
+        server.stop();
+    }
+}

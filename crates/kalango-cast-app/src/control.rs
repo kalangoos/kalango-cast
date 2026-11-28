@@ -158,6 +158,8 @@ pub struct Studio {
     pub flag: gtk::Button,
     /// The Studio's pause button.
     pub pause: gtk::Button,
+    /// Where the obs-websocket server sends what the studio must do (the app answers).
+    pub obs_ask: async_channel::Sender<crate::obsws::Ask>,
     pub mic: gtk::Switch,
     pub desktop: gtk::Switch,
     pub cursor: gtk::CheckButton,
@@ -354,17 +356,7 @@ pub fn page(st: Studio) -> gtk::Box {
     phone.append(&pc);
     right.append(&phone);
     right.append(&section(tr("Compatibility")));
-    let compat = vbox(6);
-    compat.add_css_class("perf-panel");
-    let ch = hbox(8);
-    let cl = vbox(2);
-    cl.set_hexpand(true);
-    cl.append(&label(tr("obs-websocket 5 protocol"), &["t12", "semibold"]));
-    cl.append(&label(tr("For the Stream Deck, macros and apps that speak it: not in the engine yet."), &["t11", "muted"]));
-    ch.append(&cl);
-    ch.append(&gtk::Switch::builder().sensitive(false).valign(gtk::Align::Center).build());
-    compat.append(&ch);
-    right.append(&compat);
+    right.append(&obs_panel(st.obs_ask.clone()));
     right.append(&section(tr("Configuration as code")));
     let code = vbox(8);
     code.add_css_class("perf-panel");
@@ -462,6 +454,108 @@ pub fn page(st: Studio) -> gtk::Box {
         });
     }
     root
+}
+
+/// The obs-websocket panel: on/off (kept), port, password (show, copy, new), local network; the server runs while on.
+fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
+    use crate::obsws::{self, Settings};
+    let compat = vbox(8);
+    compat.add_css_class("perf-panel");
+    let ch = hbox(8);
+    let cl = vbox(2);
+    cl.set_hexpand(true);
+    cl.append(&label(tr("obs-websocket 5 protocol"), &["t12", "semibold"]));
+    cl.append(&wrap(tr("For the Stream Deck, macros and apps that already speak it: record, pause, chapters, replay, scenes (the profiles). Starting a recording still asks for your approval."), &["t11", "muted"]));
+    ch.append(&cl);
+    let on = gtk::Switch::builder().valign(gtk::Align::Center).build();
+    ch.append(&on);
+    compat.append(&ch);
+    let row = hbox(8);
+    let port = gtk::SpinButton::with_range(1024.0, 65535.0, 1.0);
+    port.set_tooltip_text(Some(tr("Port")));
+    row.append(&port);
+    let pass = gtk::PasswordEntry::builder().show_peek_icon(true).editable(false).hexpand(true).build();
+    pass.set_tooltip_text(Some(tr("The password, kept in a private file of yours")));
+    row.append(&pass);
+    let copy = gtk::Button::builder().label(tr("Copy")).css_classes(["after-btn"]).build();
+    let renew = gtk::Button::builder().label(tr("New password")).css_classes(["after-btn"]).build();
+    row.append(&copy);
+    row.append(&renew);
+    compat.append(&row);
+    let lan = gtk::CheckButton::builder().label(tr("Allow the local network (private addresses only; never the internet)")).build();
+    compat.append(&lan);
+    let note = wrap("", &["t11", "muted"]);
+    compat.append(&note);
+
+    let settings = Rc::new(RefCell::new(Settings::load()));
+    let server: Rc<RefCell<Option<obsws::Server>>> = Rc::new(RefCell::new(None));
+    {
+        let s = settings.borrow();
+        on.set_active(s.enabled);
+        port.set_value(f64::from(s.port));
+        pass.set_text(&s.password);
+        lan.set_active(s.lan);
+    }
+    // (re)starts or stops the server from the settings, and says how it went
+    let apply: Rc<dyn Fn()> = {
+        let (settings, server, note, ask) = (settings.clone(), server.clone(), note.clone(), ask.clone());
+        Rc::new(move || {
+            *server.borrow_mut() = None;
+            let s = settings.borrow().clone();
+            let _ = s.save();
+            if !s.enabled {
+                note.set_label(tr("Off: nothing listens."));
+                return;
+            }
+            match obsws::start(&s, ask.clone()) {
+                Ok(srv) => {
+                    *server.borrow_mut() = Some(srv);
+                    note.set_label(&if s.lan {
+                        trf("On, port {port}: this machine and the local network.", &[("port", s.port.to_string())])
+                    } else {
+                        trf("On, port {port}: only this machine (127.0.0.1).", &[("port", s.port.to_string())])
+                    });
+                }
+                Err(e) => note.set_label(&trf("Could not listen on port {port}: {why}", &[("port", s.port.to_string()), ("why", e.to_string())])),
+            }
+        })
+    };
+    apply();
+    {
+        let (settings, apply) = (settings.clone(), apply.clone());
+        on.connect_active_notify(move |w| {
+            settings.borrow_mut().enabled = w.is_active();
+            apply();
+        });
+    }
+    {
+        let (settings, apply) = (settings.clone(), apply.clone());
+        lan.connect_toggled(move |w| {
+            settings.borrow_mut().lan = w.is_active();
+            apply();
+        });
+    }
+    {
+        let (settings, apply) = (settings.clone(), apply.clone());
+        port.connect_value_changed(move |w| {
+            settings.borrow_mut().port = w.value() as u16;
+            apply();
+        });
+    }
+    {
+        let (settings, apply, pass) = (settings.clone(), apply.clone(), pass.clone());
+        renew.connect_clicked(move |_| {
+            let p = obsws::new_password();
+            pass.set_text(&p);
+            settings.borrow_mut().password = p;
+            apply();
+        });
+    }
+    {
+        let pass = pass.clone();
+        copy.connect_clicked(move |b| b.clipboard().set_text(&pass.text()));
+    }
+    compat
 }
 
 /// The page's rules.

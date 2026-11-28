@@ -11,6 +11,7 @@ mod first_use;
 mod iso;
 mod model;
 mod motion;
+mod obsws;
 mod performance;
 mod planned;
 mod recovery;

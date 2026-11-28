@@ -19,6 +19,10 @@ rust-version = "1.85"
 publish = false
 
 [workspace.dependencies]
+# obs-websocket 5 compatibility (the app's server): WebSocket, the SHA-256 challenge, base64 (MIT/Apache)
+tungstenite = "0.29"
+sha2 = "0.10"
+base64 = "0.23"
 # the Unicode General Category table (Apache-2.0): which characters are combining marks
 unicode-general-category = "1.1"
 cast-core = { path = "crates/cast-core" }
