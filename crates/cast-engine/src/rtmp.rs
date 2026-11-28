@@ -11,6 +11,11 @@ use cast_mux::flv::amf0::{self, Value};
 /// The chunk size this publisher sends with (the server is told first).
 const CHUNK: usize = 4096;
 
+/// The largest message accepted from the server (its answers are small; this only bounds a broken one).
+const MAX_MESSAGE: usize = 1 << 20;
+/// Chunk streams a server may keep open at once.
+const MAX_STREAMS: usize = 64;
+
 /// Where to publish: `rtmp://host[:port]/app` and the stream key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
@@ -182,7 +187,10 @@ impl Publisher {
                 }
                 n => u32::from(n),
             };
-            let mut st = self.streams.get(&csid).cloned().unwrap_or_default();
+            if !self.streams.contains_key(&csid) && self.streams.len() >= MAX_STREAMS {
+                return Err(bad("the server opened too many chunk streams"));
+            }
+            let mut st = self.streams.remove(&csid).unwrap_or_default();
             let header_len = [11usize, 7, 3, 0][fmt as usize];
             let mut h = [0u8; 11];
             self.sock.read_exact(&mut h[..header_len])?;
@@ -190,6 +198,10 @@ impl Publisher {
                 st.timestamp = u32::from_be_bytes([0, h[0], h[1], h[2]]);
             }
             if header_len >= 7 {
+                // a new message: never inside an unfinished one
+                if !st.partial.is_empty() {
+                    return Err(bad("the server began a message inside another"));
+                }
                 st.length = u32::from_be_bytes([0, h[3], h[4], h[5]]) as usize;
                 st.kind = h[6];
             }
@@ -200,10 +212,15 @@ impl Publisher {
                 let mut x = [0u8; 4];
                 self.sock.read_exact(&mut x)?;
             }
-            if st.length > 16 << 20 {
+            if st.length > MAX_MESSAGE {
                 return Err(bad("a message from the server is too big"));
             }
-            let want = (st.length - st.partial.len()).min(self.in_chunk);
+            // everything the server left unfinished, over all its chunk streams, stays under one message's size
+            let held: usize = self.streams.values().map(|s| s.partial.len()).sum::<usize>() + st.partial.len();
+            if held > MAX_MESSAGE {
+                return Err(bad("the server sent too much unfinished data"));
+            }
+            let want = st.length.checked_sub(st.partial.len()).ok_or_else(|| bad("a chunk does not fit its message"))?.min(self.in_chunk);
             let mut part = vec![0u8; want];
             self.sock.read_exact(&mut part)?;
             st.partial.extend_from_slice(&part);
@@ -261,7 +278,8 @@ impl Publisher {
             match field("code") {
                 Some(c) if c == code => return Ok(()),
                 Some(c) if field("level").as_deref() == Some("error") => {
-                    return Err(bad(&format!("{c}: {}", cast_core::text::escape_unsafe(&field("description").unwrap_or_default()))));
+                    let said = format!("{c}: {}", field("description").unwrap_or_default());
+                    return Err(bad(&cast_core::text::escape_unsafe(&said.chars().take(300).collect::<String>())));
                 }
                 _ => {}
             }
@@ -304,6 +322,57 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that shakes hands and then sends `evil`: the publisher refuses with an error, never panics or grows.
+    fn against(evil: Vec<u8>) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut c0c1 = vec![0u8; 1537];
+            c.read_exact(&mut c0c1).unwrap();
+            c.write_all(&[3]).unwrap();
+            c.write_all(&[0u8; 3072]).unwrap();
+            let mut c2 = vec![0u8; 1536];
+            c.read_exact(&mut c2).unwrap();
+            let _ = c.write_all(&evil);
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let t = parse_url(&format!("rtmp://127.0.0.1:{port}/live")).unwrap();
+        let e = Publisher::connect(&t, "k", Duration::from_secs(2)).err().expect("refused").to_string();
+        server.join().unwrap();
+        e
+    }
+
+    /// A type-0 header on chunk stream 3: a command message of `len` bytes.
+    fn header(len: u32) -> Vec<u8> {
+        let l = len.to_be_bytes();
+        vec![0x03, 0, 0, 0, l[1], l[2], l[3], 20, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn a_broken_server_is_refused() {
+        // a new message inside an unfinished one (the length would underflow)
+        let mut evil = header(300);
+        evil.extend_from_slice(&[0u8; 128]);
+        evil.extend(header(10));
+        assert!(against(evil).contains("inside another"));
+        // a message bigger than any answer
+        assert!(against(header(0x00ff_ffff)).contains("too big"));
+        // many chunk streams each holding a part
+        let mut evil = Vec::new();
+        for csid in 3..200u8 {
+            let mut h = header(1000);
+            h[0] = csid & 0x3f;
+            if csid >= 64 {
+                break;
+            }
+            evil.extend(h);
+            evil.extend_from_slice(&[0u8; 128]);
+        }
+        let e = against(evil);
+        assert!(!e.is_empty());
+    }
 
     #[test]
     fn addresses_are_read_and_the_key_stays_out() {
