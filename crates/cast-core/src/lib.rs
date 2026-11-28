@@ -7,6 +7,6 @@ pub mod markers;
 pub mod text;
 pub mod types;
 
-pub use clock::{monotonic_ns, AudioTimeline, MediaClock, Placement};
+pub use clock::{monotonic_ns, AudioTimeline, MediaClock, Pauses, Placement};
 pub use i18n::{tr, trf};
 pub use types::*;

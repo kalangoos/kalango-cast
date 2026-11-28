@@ -156,6 +156,8 @@ pub struct Studio {
     pub record: gtk::Button,
     /// The Studio's flag (marks the moment).
     pub flag: gtk::Button,
+    /// The Studio's pause button.
+    pub pause: gtk::Button,
     pub mic: gtk::Switch,
     pub desktop: gtk::Switch,
     pub cursor: gtk::CheckButton,
@@ -237,6 +239,20 @@ fn install_shortcuts(st: &Rc<Studio>) {
             }),
         );
     }
+    {
+        // P pauses or resumes
+        let st = st.clone();
+        add(
+            "p",
+            Box::new(move || {
+                let ok = st.pause.is_sensitive();
+                if ok {
+                    st.pause.emit_clicked();
+                }
+                ok
+            }),
+        );
+    }
     for (i, key) in ["<Alt>1", "<Alt>2", "<Alt>3"].iter().enumerate() {
         let st = st.clone();
         add(
@@ -288,6 +304,7 @@ pub fn page(st: Studio) -> gtk::Box {
     list.append(&kbd_row(tr("Start / end live"), &["Ctrl", "Shift", "L"], false, tr("Streaming is not in the engine yet.")));
     list.append(&kbd_row(tr("Go to profile 1–3"), &["Alt", "1", "…", "3"], true, ""));
     list.append(&kbd_row(tr("Mark the moment (while recording)"), &["M"], true, ""));
+    list.append(&kbd_row(tr("Pause / resume (while recording)"), &["P"], true, ""));
     list.append(&kbd_row(tr("Save the last 30 s"), &["F9"], false, tr("The replay buffer is not in the engine yet.")));
     list.append(&kbd_row(tr("Microphone on / off (before recording)"), &["Ctrl", "Shift", "M"], true, ""));
     list.append(&kbd_row(tr("Panic: safe scene + mute"), &["Ctrl", "Shift", "P"], false, not_engine));

@@ -74,6 +74,8 @@ pub(crate) struct Widgets {
     pub(crate) stats_hint: gtk::Label,
     /// Marks the moment (record.mark), on while recording.
     pub(crate) flag_btn: gtk::Button,
+    /// Pauses and resumes the recording (record.pause / record.resume).
+    pub(crate) pause_btn: gtk::Button,
     /// The Studio's markers panel: the list, its scroll and the hint shown when there are none.
     pub(crate) markers_list: gtk::Box,
     pub(crate) markers_scroll: gtk::ScrolledWindow,
@@ -282,6 +284,15 @@ impl App {
         });
         let app = self.clone();
         self.w.folder_btn.connect_clicked(move |_| app.choose_folder());
+        // the pause button: pauses, or resumes when paused (the next status says which)
+        self.w.pause_btn.connect_clicked(|b| {
+            let method = if b.has_css_class("paused") { "record.resume" } else { "record.pause" };
+            std::thread::spawn(move || {
+                if let Some(socket) = client::default_socket() {
+                    let _ = client::call(&socket, method, json!({}), Duration::from_secs(3));
+                }
+            });
+        });
         // the flag marks this moment; the next status shows it
         self.w.flag_btn.connect_clicked(|_| {
             std::thread::spawn(|| {
@@ -586,6 +597,7 @@ impl App {
         let now = Instant::now();
         let w = &self.w;
         let (state, recording) = match &m.phase {
+            Phase::Recording if m.stats.paused => (tr("PAUSED"), true),
             Phase::Recording => (tr("REC"), true),
             Phase::Starting => (tr("Starting…"), false),
             Phase::AwaitingConsent => (tr("Waiting for your permission"), false),
@@ -754,6 +766,17 @@ impl App {
         w.stats_hint.set_label(if live { "" } else { tr("The numbers appear while recording.") });
         w.stats_hint.set_visible(!live);
         w.flag_btn.set_sensitive(m.is_recording());
+        w.pause_btn.set_sensitive(m.is_recording());
+        let paused = m.is_recording() && s.paused;
+        if w.pause_btn.has_css_class("paused") != paused {
+            w.pause_btn.set_child(Some(&crate::ui::widgets::icon(if paused { "play" } else { "pause" }, 14, &["muted-fg"])));
+            w.pause_btn.set_tooltip_text(Some(if paused { tr("Resume (P)") } else { tr("Pause (P)") }));
+            if paused {
+                w.pause_btn.add_css_class("paused");
+            } else {
+                w.pause_btn.remove_css_class("paused");
+            }
+        }
         // the markers panel: rebuilt only when the count changes
         let shown = {
             let mut n = 0;

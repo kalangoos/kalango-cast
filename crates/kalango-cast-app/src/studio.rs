@@ -585,7 +585,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     live_text.append(&lv);
     live.append(&live_text);
     live.set_tooltip_text(Some(Section::Broadcast.missing()));
-    let pause = not_yet_button("", Some("pause"), tr("The engine cannot pause a recording yet."));
+    // pauses the recording with no gap in the file; on while recording
+    let pause = not_yet_button("", Some("pause"), tr("Pause (P)"));
     pause.add_css_class("square36");
     // marks this moment of the recording (record.mark); on while recording
     let flag = not_yet_button("", Some("flag"), tr("Mark this moment (M)"));
@@ -1004,6 +1005,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 window: window.clone(),
                 record: record_btn.clone(),
                 flag: flag.clone(),
+                pause: pause.clone(),
                 mic: mic_switch.clone(),
                 desktop: desktop_switch.clone(),
                 cursor: cursor_check.clone(),
@@ -1052,6 +1054,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             record_btn.clone(),
             desktop_switch.clone(),
             mic_switch.clone(),
+            pause.clone(),
         );
         stack.add_named(&page_scroll(&page), Some(Section::Recording.key()));
     }
@@ -1125,6 +1128,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         gpu_bar,
         stats_hint,
         flag_btn: flag.clone(),
+        pause_btn: pause.clone(),
         markers_list,
         markers_scroll,
         markers_hint: ml,

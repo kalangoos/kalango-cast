@@ -102,6 +102,8 @@ pub struct Status {
     pub origin_ns: u64,
     /// The moments marked so far (also kept next to the file, `<file>.marcadores.json`).
     pub markers: Vec<cast_core::markers::Marker>,
+    /// Paused: nothing is being added to the file until it resumes.
+    pub paused: bool,
 }
 
 /// This process's CPU time (user + system), ns.

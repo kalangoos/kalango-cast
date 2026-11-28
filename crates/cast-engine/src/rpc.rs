@@ -314,6 +314,10 @@ pub trait Running: Send {
     fn mark(&self, _label: &str) -> Result<cast_core::markers::Marker, String> {
         Err(tr("This recording does not take markers").into())
     }
+    /// Pauses (`true`) or resumes (`false`) the recording.
+    fn set_paused(&self, _paused: bool) -> Result<(), String> {
+        Err(tr("This recording cannot be paused").into())
+    }
 }
 
 impl Running for Recorder {
@@ -329,6 +333,9 @@ impl Running for Recorder {
     }
     fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
         Recorder::mark(self, label)
+    }
+    fn set_paused(&self, paused: bool) -> Result<(), String> {
+        if paused { Recorder::pause(self) } else { Recorder::resume(self) }
     }
 }
 
@@ -1106,6 +1113,16 @@ impl Daemon {
                     _ => Err(app(tr("No recording is running").into())),
                 }
             }
+            "record.pause" | "record.resume" => {
+                let slot = lock(&self.core.slot);
+                match &*slot {
+                    Slot::Running { rec, .. } => {
+                        rec.set_paused(method == "record.pause").map_err(app)?;
+                        Ok(json!({"paused": method == "record.pause"}))
+                    }
+                    _ => Err(app(tr("No recording is running").into())),
+                }
+            }
             "record.status" => {
                 let slot = lock(&self.core.slot);
                 match &*slot {
@@ -1307,6 +1324,7 @@ mod tests {
         stopped: Arc<AtomicUsize>,
         halt_takes: Duration,
         marks: Arc<Mutex<Vec<String>>>,
+        paused: Arc<AtomicBool>,
     }
 
     impl Running for Fake {
@@ -1324,11 +1342,32 @@ mod tests {
             self.stopped.fetch_add(1, Ordering::SeqCst);
             Ok((cast_mux::Summary::default(), Status { path: self.path.clone(), ..Status::default() }))
         }
+        fn set_paused(&self, paused: bool) -> Result<(), String> {
+            let was = self.paused.swap(paused, Ordering::SeqCst);
+            if was == paused {
+                return Err(if paused { "already paused" } else { "not paused" }.into());
+            }
+            Ok(())
+        }
         fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
             let mut m = self.marks.lock().unwrap();
             m.push(label.to_string());
             Ok(cast_core::markers::Marker { at_s: m.len() as f64, label: label.to_string() })
         }
+    }
+
+    #[test]
+    fn pause_and_resume_reach_the_running_recording() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let fake = Fake { path: "/home/me/Videos/p.mp4".into(), paused: paused.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        assert_eq!(call(&d, "record.pause", json!({}))["error"]["message"], tr("No recording is running"));
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/p.mp4"))).get("result").is_some());
+        assert_eq!(call(&d, "record.pause", json!({}))["result"]["paused"], true);
+        assert!(paused.load(Ordering::SeqCst));
+        assert!(call(&d, "record.pause", json!({}))["error"].is_object(), "twice is an error");
+        assert_eq!(call(&d, "record.resume", json!({}))["result"]["paused"], false);
+        assert!(!paused.load(Ordering::SeqCst));
     }
 
     #[test]

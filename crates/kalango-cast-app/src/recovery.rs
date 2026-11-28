@@ -166,6 +166,7 @@ pub fn page(
     stop: gtk::Button,
     desktop: gtk::Switch,
     mic: gtk::Switch,
+    pause: gtk::Button,
 ) -> gtk::Box {
     let root = vbox(0);
     root.add_css_class("after-page");
@@ -328,7 +329,7 @@ pub fn page(
         root.connect_map(move |_| scan(false));
     }
     // idle (this) or live (the recording's view), read each second while the page is open
-    let (live, update) = crate::iso::view(stop, desktop, mic, folder.clone());
+    let (live, update) = crate::iso::view(stop, pause, desktop, mic, folder.clone());
     let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vexpand(true).build();
     stack.add_named(&root, Some("idle"));
     stack.add_named(&live, Some("live"));

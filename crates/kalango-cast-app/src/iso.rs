@@ -113,7 +113,7 @@ pub type Update = Rc<dyn Fn(&Reading)>;
 
 /// The view and its update function. `stop` is the Studio's Record/Stop button (stopping goes through the same flow);
 /// `desktop` and `mic` are the Studio's sound switches (which tracks this recording has).
-pub fn view(stop: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: Rc<std::cell::RefCell<PathBuf>>) -> (gtk::Box, Update) {
+pub fn view(stop: gtk::Button, pause: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: Rc<std::cell::RefCell<PathBuf>>) -> (gtk::Box, Update) {
     let root = vbox(0);
     // header
     let head = hbox(8);
@@ -151,7 +151,14 @@ pub fn view(stop: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: R
         b
     };
     head.append(&btn(tr("Save replay (last 2 min)"), "download", None, false, tr("The replay buffer is not in the engine yet.")));
-    head.append(&btn(tr("Pause"), "pause", None, false, tr("Pausing is not in the engine yet: stopping closes the file.")));
+    // the Studio's pause button does the pausing (the same flow); this one follows its state
+    let pause_btn = btn(tr("Pause"), "pause", None, true, "");
+    let pause_label = pause_btn.child().and_then(|c| c.last_child()).and_then(|l| l.downcast::<gtk::Label>().ok());
+    {
+        let pause = pause.clone();
+        pause_btn.connect_clicked(move |_| pause.emit_clicked());
+    }
+    head.append(&pause_btn);
     let stop_btn = btn(tr("Stop recording"), "stop", Some("danger"), true, "");
     stop_btn.connect_clicked(move |_| stop.emit_clicked());
     head.append(&stop_btn);
@@ -204,10 +211,15 @@ pub fn view(stop: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: R
         before.append(r);
     }
     cards.append(&before);
-    for (t, why) in [
-        (tr("Replay buffer"), tr("Keeping the last 2 min in memory to save as a clip is not in the engine yet.")),
-        (tr("Pause without breaking"), tr("Pausing every track at once is not in the engine yet: stopping closes the file.")),
-    ] {
+    {
+        let c = vbox(8);
+        c.add_css_class("perf-panel");
+        c.append(&label(tr("Pause without breaking"), &["t13", "semibold"]));
+        c.append(&wrap(tr("Pausing leaves the video and the sound out together; on resuming, the file goes on from a keyframe on the same clock, with no gap."), &["t11", "muted"]));
+        cards.append(&c);
+    }
+    {
+        let (t, why) = (tr("Replay buffer"), tr("Keeping the last 2 min in memory to save as a clip is not in the engine yet."));
         let c = vbox(8);
         c.add_css_class("perf-panel");
         c.add_css_class("dim-stage");
@@ -265,6 +277,10 @@ pub fn view(stop: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: R
         let dir = folder.borrow().clone();
         disk_path.set_label(&crate::app::tilde(&dir));
         let Some(st) = r.status.as_ref() else { return };
+        let paused = st.get("paused") == Some(&json!(true));
+        if let Some(l) = &pause_label {
+            l.set_label(if paused { tr("Resume") } else { tr("Pause") });
+        }
         let secs = f(st, "duration_s");
         time.set_label(&crate::recovery::clock(secs));
         let kbps = f(st, "bitrate_kbps");

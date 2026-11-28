@@ -215,6 +215,8 @@ pub struct Stats {
     pub path: String,
     /// The moments marked: (media seconds, label).
     pub markers: Vec<(f64, String)>,
+    /// Paused: nothing is added to the file until it resumes.
+    pub paused: bool,
 }
 
 impl Stats {
@@ -240,6 +242,7 @@ impl Stats {
                         .collect()
                 })
                 .unwrap_or_default(),
+            paused: v["paused"].as_bool().unwrap_or(false),
         }
     }
 }
@@ -382,6 +385,8 @@ impl Model {
     /// The recording's elapsed time as the indicator shows it.
     pub fn elapsed_seconds(&self, now: Instant) -> u64 {
         match (&self.phase, self.started_at) {
+            // the engine's media time leaves the pauses out; until its first status, the time since the start
+            (Phase::Recording | Phase::Stopping, Some(_)) if self.stats.duration_s > 0.0 => self.stats.duration_s as u64,
             (Phase::Recording | Phase::Stopping, Some(t)) => now.saturating_duration_since(t).as_secs(),
             _ => 0,
         }

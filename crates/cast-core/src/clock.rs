@@ -147,6 +147,70 @@ impl AudioTimeline {
     }
 }
 
+/// The pauses of a recording. Media taken during a pause is left out, and the media time after a pause has the paused
+/// time taken off, so the file plays on with no gap. Shared by the capture threads (a short lock per frame or packet).
+#[derive(Debug, Default)]
+pub struct Pauses {
+    inner: std::sync::Mutex<PauseState>,
+}
+
+#[derive(Debug, Default)]
+struct PauseState {
+    /// Closed pauses: (start, end) in monotonic ns.
+    done: Vec<(u64, u64)>,
+    /// The pause under way, since this monotonic instant.
+    open: Option<u64>,
+}
+
+impl Pauses {
+    /// Pauses at `now` (monotonic ns); false if already paused.
+    pub fn pause(&self, now: u64) -> bool {
+        let Ok(mut s) = self.inner.lock() else { return false };
+        if s.open.is_some() {
+            return false;
+        }
+        s.open = Some(now);
+        true
+    }
+
+    /// Resumes at `now`; false if not paused.
+    pub fn resume(&self, now: u64) -> bool {
+        let Ok(mut s) = self.inner.lock() else { return false };
+        let Some(start) = s.open.take() else { return false };
+        s.done.push((start, now.max(start)));
+        true
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.inner.lock().map(|s| s.open.is_some()).unwrap_or(false)
+    }
+
+    /// The media time of `monotonic_ns` with the pauses before it taken off; `None` inside a pause (left out).
+    pub fn media_ns(&self, clock: &MediaClock, monotonic_ns: u64) -> Option<i64> {
+        let s = self.inner.lock().ok()?;
+        if s.open.is_some_and(|start| monotonic_ns >= start) {
+            return None;
+        }
+        let mut paused = 0u64;
+        for &(a, b) in &s.done {
+            if monotonic_ns >= b {
+                paused += b - a;
+            } else if monotonic_ns >= a {
+                return None;
+            }
+        }
+        Some(clock.media_ns(monotonic_ns) - paused as i64)
+    }
+
+    /// The media time now, or at the pause's start while paused (the recording's length so far).
+    pub fn media_now(&self, clock: &MediaClock) -> i64 {
+        let now = monotonic_ns();
+        let at = self.inner.lock().ok().and_then(|s| s.open).unwrap_or(now);
+        // the instant just before the pause's start is still recorded
+        self.media_ns(clock, at.saturating_sub(1)).unwrap_or(0).max(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +315,22 @@ mod tests {
         let end_true: i64 = 2000 * 10_000_000 - 2000 * 10_000;
         let end_track = t.next_ns().unwrap();
         assert!((end_track - end_true).abs() <= 10_000_000, "{end_track} vs {end_true}");
+    }
+
+    #[test]
+    fn pauses_are_left_out_of_the_media_time() {
+        let clock = MediaClock::with_origin(1_000);
+        let p = Pauses::default();
+        assert_eq!(p.media_ns(&clock, 3_000), Some(2_000));
+        assert!(p.pause(5_000));
+        assert!(!p.pause(6_000), "already paused");
+        assert!(p.is_paused());
+        assert_eq!(p.media_ns(&clock, 5_500), None, "inside the pause");
+        assert!(p.resume(9_000));
+        assert!(!p.resume(9_500), "not paused");
+        assert_eq!(p.media_ns(&clock, 4_999), Some(3_999), "before the pause, untouched");
+        assert_eq!(p.media_ns(&clock, 7_000), None, "a late frame from the pause is still left out");
+        assert_eq!(p.media_ns(&clock, 9_000), Some(4_000), "right after: continues where the pause began");
+        assert_eq!(p.media_ns(&clock, 10_000), Some(5_000));
     }
 }

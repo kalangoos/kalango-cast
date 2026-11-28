@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use cast_capture::{AudioCapture, AudioSink, AudioTarget, ScreenCast, StreamFormat, VideoCapture, VideoSink};
 use cast_core::i18n::n_;
-use cast_core::{fourcc, monotonic_ns, tr, trf, AudioTimeline, EncoderKind, MediaClock, Placement, Rect, Source, VideoCodec, VideoFrame};
+use cast_core::{fourcc, monotonic_ns, tr, trf, AudioTimeline, EncoderKind, MediaClock, Pauses, Placement, Rect, Source, VideoCodec, VideoFrame};
 use cast_encode::opus::{OpusEncoder, FRAME_SAMPLES};
 use cast_encode::{EncodedFrame, EncoderInfo, GlContext, Settings, VideoEncoder};
 use cast_mux::{avc, AudioTrack, Summary, VideoTrack, Writer};
@@ -225,6 +225,8 @@ pub struct Recorder {
     error: Arc<Mutex<Option<String>>>,
     audio_error: Option<String>,
     markers: Mutex<Vec<cast_core::markers::Marker>>,
+    clock: MediaClock,
+    pauses: Arc<Pauses>,
 }
 
 struct VideoState {
@@ -244,6 +246,9 @@ struct VideoState {
     error: Arc<Mutex<Option<String>>>,
     notify: FailNotify,
     last_key_pts: Option<u64>,
+    pauses: Arc<Pauses>,
+    /// Frames were left out (a pause): the next one starts with a keyframe.
+    after_pause: bool,
 }
 
 impl VideoState {
@@ -291,9 +296,17 @@ impl VideoSink for VideoState {
             return;
         }
         let Some(enc) = self.encoder.as_mut() else { return };
-        let pts = self.clock.media_ns(received_ns);
+        // a paused recording leaves the frame out; the media time after a pause has the paused time taken off
+        let Some(pts) = self.pauses.media_ns(&self.clock, received_ns) else {
+            self.after_pause = true;
+            return;
+        };
         if pts < 0 {
             return;
+        }
+        if std::mem::take(&mut self.after_pause) {
+            enc.force_keyframe();
+            self.last_key_pts = None;
         }
         let t0 = monotonic_ns();
         // a keyframe every 2 s of media time (frames come at a variable rate: a still screen sends few, so the
@@ -353,6 +366,7 @@ struct AudioTrackState {
 
 struct AudioState {
     clock: MediaClock,
+    pauses: Arc<Pauses>,
     tracks: Vec<AudioTrackState>,
     pool: Pool,
     mux: SyncSender<MuxMsg>,
@@ -414,8 +428,16 @@ impl AudioSink for AudioState {
         if self.counters.failed.load(Ordering::Acquire) {
             return;
         }
+        let media = if first_ns >= 0 {
+            // sound taken during a pause is left out, like the frames
+            match self.pauses.media_ns(&self.clock, first_ns as u64) {
+                Some(m) => m,
+                None => return,
+            }
+        } else {
+            first_ns - self.clock.origin_ns() as i64
+        };
         let Some(t) = self.tracks.get_mut(index) else { return };
-        let media = first_ns - self.clock.origin_ns() as i64;
         let ch = cast_capture::audio::CHANNELS;
         match t.timeline.place(media, frames as u64) {
             Placement::Append => self.push(index, pcm),
@@ -637,6 +659,7 @@ impl Recorder {
         .map_err(|e| e.0)?;
 
         let clock = MediaClock::starting_now();
+        let pauses = Arc::new(Pauses::default());
         let counters = Arc::new(Counters::default());
         counters.started_ns.store(clock.origin_ns(), Ordering::Relaxed);
         let error = Arc::new(Mutex::new(None));
@@ -679,7 +702,7 @@ impl Recorder {
 
         let (opened_tx, opened_rx) = mpsc::channel::<Opened>();
         let (codec, fps, bitrate_kbps, crop) = (options.codec, options.fps, options.bitrate_kbps, options.source.crop());
-        let (vmux, vcounters, verror) = (mux_tx.clone(), counters.clone(), error.clone());
+        let (vmux, vcounters, verror, vpauses) = (mux_tx.clone(), counters.clone(), error.clone(), pauses.clone());
         let video = VideoCapture::start(stream.node_id, move || {
             // the GPU context lives on this (the capture) thread; without one, only shared memory frames
             let gl = GlContext::new(None).ok();
@@ -705,6 +728,8 @@ impl Recorder {
                 error: verror,
                 notify: vnotify,
                 last_key_pts: None,
+                pauses: vpauses,
+                after_pause: false,
             };
             Ok((Box::new(st) as Box<dyn VideoSink>, modifiers))
         })
@@ -732,6 +757,7 @@ impl Recorder {
         } else {
             let state = AudioState {
                 clock,
+                pauses: pauses.clone(),
                 tracks: audio_states,
                 pool: audio_pool,
                 mux: mux_tx.clone(),
@@ -765,13 +791,29 @@ impl Recorder {
             error,
             audio_error,
             markers: Mutex::new(Vec::new()),
+            clock,
+            pauses,
         })
+    }
+
+    /// Pauses: frames and sound are left out until [`Recorder::resume`]; the file has no gap.
+    pub fn pause(&self) -> Result<(), String> {
+        if self.pauses.pause(monotonic_ns()) { Ok(()) } else { Err(tr("The recording is already paused").into()) }
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        if self.pauses.resume(monotonic_ns()) { Ok(()) } else { Err(tr("The recording is not paused").into()) }
+    }
+
+    /// Seconds of media so far (pauses excluded).
+    fn media_s(&self) -> f64 {
+        self.pauses.media_now(&self.clock) as f64 / 1e9
     }
 
     /// Marks this moment (media time) with `label`; the markers file next to the recording is written again.
     pub fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
         use cast_core::markers::{Marker, MAX_MARKERS};
-        let at_s = stats::now_s(self.counters.started_ns.load(Ordering::Relaxed));
+        let at_s = self.media_s();
         let mut all = self.markers.lock().map_err(|_| "markers lock".to_string())?;
         if all.len() >= MAX_MARKERS {
             return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
@@ -786,7 +828,8 @@ impl Recorder {
         let c = &self.counters;
         let frames = c.frames.load(Ordering::Relaxed);
         let started = c.started_ns.load(Ordering::Relaxed);
-        let elapsed = stats::now_s(started).max(1e-3);
+        // the recording's length: media time, the pauses left out
+        let elapsed = self.media_s().max(1e-3);
         let disk_n = c.disk_samples.load(Ordering::Relaxed).max(1);
         let (gpu, enc) = self.nvml.as_ref().map(|n| n.sample()).unwrap_or((None, None));
         Status {
@@ -821,6 +864,7 @@ impl Recorder {
             audio_error: self.audio_error.clone(),
             origin_ns: started,
             markers: self.markers.lock().map(|m| m.clone()).unwrap_or_default(),
+            paused: self.pauses.is_paused(),
         }
     }
 
@@ -860,6 +904,78 @@ mod tests {
 
     fn video(pts_ms: u64, key: bool) -> MuxMsg {
         MuxMsg::Video { data: vec![if key { 0x65 } else { 0x41 }; 64], pts_ns: pts_ms * 1_000_000, key, arrived_ns: monotonic_ns() }
+    }
+
+    /// An encoder that writes a tiny access unit per frame: a keyframe when asked.
+    struct TinyEncoder {
+        info: EncoderInfo,
+        key_next: bool,
+    }
+
+    impl VideoEncoder for TinyEncoder {
+        fn info(&self) -> &EncoderInfo {
+            &self.info
+        }
+        fn parameter_sets(&self) -> &[u8] {
+            &[]
+        }
+        fn encode(&mut self, _f: &VideoFrame, _c: Option<Rect>, _pts: u64, out: &mut EncodedFrame) -> Result<(), cast_encode::EncodeError> {
+            let key = std::mem::take(&mut self.key_next);
+            out.data.clear();
+            out.data.extend_from_slice(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }, 1, 2, 3]);
+            out.keyframe = key;
+            Ok(())
+        }
+        fn force_keyframe(&mut self) {
+            self.key_next = true;
+        }
+    }
+
+    #[test]
+    fn a_pause_leaves_its_frames_out_and_the_file_goes_on_from_a_keyframe() {
+        const S: u64 = 1_000_000_000;
+        let (mux, rx) = mpsc::sync_channel::<MuxMsg>(64);
+        let (pool, _recycle) = Pool::new(1 << 10);
+        let pauses = Arc::new(Pauses::default());
+        let info = EncoderInfo { kind: EncoderKind::Openh264, codec: VideoCodec::H264, device: String::new(), hardware: false, zero_copy: false };
+        let mut st = VideoState {
+            kind: EncoderKind::Openh264,
+            codec: VideoCodec::H264,
+            fps: 30,
+            bitrate_kbps: 1000,
+            crop: None,
+            gl: None,
+            encoder: Some(Box::new(TinyEncoder { info, key_next: false })),
+            clock: MediaClock::with_origin(S),
+            out: EncodedFrame::default(),
+            pool,
+            mux,
+            counters: Arc::new(Counters::default()),
+            opened: None,
+            error: Arc::new(Mutex::new(None)),
+            notify: Arc::new(|_| {}),
+            last_key_pts: None,
+            pauses: pauses.clone(),
+            after_pause: false,
+        };
+        let px = [0u8; 16];
+        let frame = VideoFrame::Shm(cast_core::ShmFrame { width: 2, height: 2, stride: 8, fourcc: fourcc::XRGB8888, data: &px });
+        // frames at 1,5 s and 1,7 s of media; a pause from 2 s to 5 s of the clock; frames inside it; then after
+        st.frame(&frame, S + 1_500_000_000);
+        st.frame(&frame, S + 1_700_000_000);
+        pauses.pause(S + 2 * S);
+        st.frame(&frame, S + 2_500_000_000);
+        st.frame(&frame, S + 4 * S);
+        pauses.resume(S + 5 * S);
+        st.frame(&frame, S + 5_100_000_000);
+        st.frame(&frame, S + 5_200_000_000);
+        let got: Vec<(u64, bool)> = rx.try_iter().filter_map(|m| if let MuxMsg::Video { pts_ns, key, .. } = m { Some((pts_ns, key)) } else { None }).collect();
+        assert_eq!(
+            got,
+            vec![(1_500_000_000, true), (1_700_000_000, false), (2_100_000_000, true), (2_200_000_000, false)],
+            "the pause's frames are left out, the media time goes on with no gap, from a keyframe"
+        );
+        assert_eq!(st.counters.dropped.load(Ordering::Relaxed), 0, "a pause is not a dropped frame");
     }
 
     #[test]
