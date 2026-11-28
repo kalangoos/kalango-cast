@@ -645,7 +645,8 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
         plain("source", connector)?;
     }
-    let path = PathBuf::from(path_text);
+    // one form of the path, used both for the recording and in the text the person approves (no `./`, no `//`)
+    let path: PathBuf = Path::new(path_text).components().collect();
     if !path.is_absolute() {
         return Err(bad(tr("The path must be absolute").into()));
     }
@@ -806,8 +807,9 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
             ("cursor", if o.cursor { tr("shown") } else { tr("hidden") }.to_string()),
         ],
     );
-    let folder = quote_short(&o.path.parent().unwrap_or(Path::new("/")).to_string_lossy());
-    let file = quote_short(&o.path.file_name().unwrap_or_default().to_string_lossy());
+    // the folder and the file decide the approval: always whole (escaped; the path itself is capped at 4096 characters)
+    let folder = quote(&o.path.parent().unwrap_or(Path::new("/")).to_string_lossy());
+    let file = quote(&o.path.file_name().unwrap_or_default().to_string_lossy());
     let mut facts = vec![
         // what decides the approval comes first (the mode and the file), then the free text that is cut to fit
         (tr("Mode"), mode.to_string()),
@@ -1952,6 +1954,18 @@ mod tests {
         let named = |m: &str| parse_start(&json!({"source": {"kind": "window", "id": 3}, "path": "/tmp/a.mp4", "mic": m}));
         assert!(named("usb mic").is_ok());
         assert_eq!(named("x\u{202e}y").unwrap_err().0, -32602);
+    }
+
+    /// The folder and the file are never cut in the approved text, and the path recorded is the path shown.
+    #[test]
+    fn the_approved_path_is_whole_and_is_the_one_recorded() {
+        let deep = format!("/home/me/{}Vídeos", "pasta-muito-longa/".repeat(20));
+        let o = parse_start(&json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": format!("{deep}//./a.mp4")})).unwrap();
+        assert_eq!(o.path, PathBuf::from(format!("{deep}/a.mp4")), "normalized once");
+        let text = describe(&o);
+        assert!(text.contains(&quote(&deep)), "the whole folder: {text}");
+        assert!(text.contains("\"a.mp4\""));
+        assert!(!text.lines().take(3).any(|l| l.contains('…')), "nothing cut in mode, file or folder");
     }
 
     #[test]
