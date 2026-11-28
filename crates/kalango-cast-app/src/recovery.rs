@@ -155,7 +155,18 @@ fn row(f: &Found) -> gtk::Box {
 
 /// The page. `folder` is the recordings' folder; `open_after` goes to "After recording"; `on_found` is called when a
 /// scan finished something (to bring the person here).
-pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>, open_after: impl Fn() + 'static, on_found: impl Fn() + 'static) -> gtk::Box {
+/// While the engine records, the page shows the live view instead ([`crate::iso`]); `stop`, `desktop` and `mic` are the
+/// Studio's Record/Stop button and sound switches.
+#[allow(clippy::too_many_arguments)]
+pub fn page(
+    window: &gtk::ApplicationWindow,
+    folder: Rc<RefCell<PathBuf>>,
+    open_after: impl Fn() + 'static,
+    on_found: impl Fn() + 'static,
+    stop: gtk::Button,
+    desktop: gtk::Switch,
+    mic: gtk::Switch,
+) -> gtk::Box {
     let root = vbox(0);
     root.add_css_class("after-page");
     let head = hbox(8);
@@ -316,7 +327,50 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>, open_
         let scan = scan.clone();
         root.connect_map(move |_| scan(false));
     }
-    root
+    // idle (this) or live (the recording's view), read each second while the page is open
+    let (live, update) = crate::iso::view(stop, desktop, mic, folder.clone());
+    let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vexpand(true).build();
+    stack.add_named(&root, Some("idle"));
+    stack.add_named(&live, Some("live"));
+    let outer = vbox(0);
+    outer.append(&stack);
+    let running: Rc<RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Rc::new(RefCell::new(None));
+    {
+        let running = running.clone();
+        outer.connect_unmap(move |_| {
+            if let Some(flag) = running.borrow_mut().take() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+    }
+    outer.connect_map(move |_| {
+        if running.borrow().is_some() {
+            return;
+        }
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *running.borrow_mut() = Some(flag.clone());
+        let dir = folder.borrow().clone();
+        let (tx, rx) = async_channel::bounded::<crate::iso::Reading>(2);
+        std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                if tx.send_blocking(crate::iso::read(&dir)).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        let (stack, update) = (stack.clone(), update.clone());
+        glib::spawn_future_local(async move {
+            while let Ok(r) = rx.recv().await {
+                let live = r.status.is_some();
+                stack.set_visible_child_name(if live { "live" } else { "idle" });
+                if live {
+                    update(&r);
+                }
+            }
+        });
+    });
+    outer
 }
 
 /// The page's rules.

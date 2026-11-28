@@ -6,6 +6,7 @@ mod app;
 mod client;
 mod daemon;
 mod first_use;
+mod iso;
 mod model;
 mod performance;
 mod recovery;

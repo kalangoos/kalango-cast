@@ -54,7 +54,11 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
       /proc/stat a cada 1 s com a página aberta, encoders do probe, teste de capacidade REAL (`cast_encode::capacity`:
       1/3/5 sessões × 720p/1080p/1440p, resultado salvo; nesta RTX 3090: 1080p60 = 189/105/63 fps por sessão), perfil
       de energia do power-profiles-daemon (troca de verdade), animações reduzidas de verdade.
-- [ ] Gravação ISO.
+- [x] Gravação ISO (página Gravação durante a gravação; troca sozinha com a de recuperação): faixas que o motor grava
+      de verdade (programa + som do computador/microfone, num arquivo só), relógio, tamanho do arquivo, disco livre e
+      quanto cabe no ritmo, checklist real, Parar gravação pelo mesmo fluxo do Estúdio; ISO separado, pausa, replay e
+      marcadores dizem que não estão no motor. Captura sem niri: `CASTD=~/.cache/cast-motor-falso/kalango-castd`
+      (motor de mentira que só responde record.status; nunca usado em teste).
 - [ ] Telas sem motor com a ESTRUTURA do desenho e o estado vazio verdadeiro dentro (não a página genérica):
       Áudio, Controle, Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
 - [ ] Estreito (960 px), tema claro, comparação de pixel (ouro com `figcraft-cli export`).

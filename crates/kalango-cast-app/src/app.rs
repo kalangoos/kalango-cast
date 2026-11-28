@@ -182,13 +182,14 @@ fn build(application: &gtk::Application) {
     // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     provider.load_from_string(&format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(crate::ui::style::wants_light()),
         crate::studio::CSS,
         crate::first_use::CSS,
         crate::after_recording::CSS,
         crate::recovery::CSS,
         crate::performance::CSS,
+        crate::iso::CSS,
         crate::add_source::CSS,
         dialog_rules
     ));
@@ -1037,7 +1038,7 @@ impl App {
 }
 
 /// A path for display: the home folder shown as `~`.
-fn tilde(path: &std::path::Path) -> String {
+pub(crate) fn tilde(path: &std::path::Path) -> String {
     match path.strip_prefix(glib::home_dir()) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
         Ok(rest) => format!("~/{}", rest.display()),

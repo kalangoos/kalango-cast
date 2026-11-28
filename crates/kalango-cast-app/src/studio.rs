@@ -867,6 +867,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                     to_here(Section::Recording);
                 }
             },
+            record_btn.clone(),
+            desktop_switch.clone(),
+            mic_switch.clone(),
         );
         stack.add_named(&page, Some(Section::Recording.key()));
     }
