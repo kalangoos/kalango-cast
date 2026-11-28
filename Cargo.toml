@@ -19,6 +19,8 @@ rust-version = "1.85"
 publish = false
 
 [workspace.dependencies]
+# the Unicode General Category table (Apache-2.0): which characters are combining marks
+unicode-general-category = "1.1"
 cast-core = { path = "crates/cast-core" }
 cast-capture = { path = "crates/cast-capture" }
 cast-encode = { path = "crates/cast-encode" }

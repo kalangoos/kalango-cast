@@ -44,9 +44,11 @@ pub fn is_unsafe_char(c: char) -> bool {
             | '\u{FFFC}')
 }
 
-/// A combining mark (drawn on the character before it).
+/// A combining mark drawn on the character before it: every non-spacing or enclosing mark (General Category Mn, Me)
+/// of every script, from the Unicode table, not a hand-picked list of blocks.
 pub fn is_combining(c: char) -> bool {
-    matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
+    use unicode_general_category::{get_general_category, GeneralCategory};
+    matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark)
 }
 
 /// Combining marks one character may carry; more are stacked over the lines around it ("zalgo") and count as unsafe.
@@ -137,5 +139,10 @@ mod tests {
         let shown = escape_unsafe(zalgo);
         assert_eq!(shown, "a\u{301}\u{302}\u{303}\\u{304}\\u{305}b", "the marks past three are shown escaped");
         assert!(!has_unsafe(&shown));
+        // marks of other scripts count too (Hebrew points, Devanagari signs, Thai vowels, enclosing marks)
+        for mark in ['\u{05B0}', '\u{0941}', '\u{0E34}', '\u{20DD}', '\u{1D167}'] {
+            let stacked: String = std::iter::once('x').chain(std::iter::repeat_n(mark, 5)).collect();
+            assert!(has_unsafe(&stacked), "U+{:04X}", mark as u32);
+        }
     }
 }
