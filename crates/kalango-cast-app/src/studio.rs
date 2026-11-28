@@ -843,12 +843,22 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         }
     };
     let go = std::rc::Rc::new(go);
+    let first_sources = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["sources"]).build();
+    {
+        let go = go.clone();
+        let first = crate::first_use::page(profile_btns.clone(), &first_sources, move || go(Section::Studio));
+        stack.add_named(&first, Some("first-use"));
+    }
     for (s, b, _) in &navs {
         let s = *s;
         let go = go.clone();
         b.connect_clicked(move |_| go(s));
     }
-    go(Section::Studio);
+    if crate::first_use::needed() {
+        stack.set_visible_child_name("first-use");
+    } else {
+        go(Section::Studio);
+    }
 
     let content = vbox(0);
     content.append(&toolbar_handle);
@@ -877,6 +887,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         narrow_slot,
         profile_btns,
         sources_list,
+        first_sources,
         sources_empty,
         preview_title,
         preview_body,

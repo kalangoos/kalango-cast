@@ -3,6 +3,7 @@
 mod app;
 mod client;
 mod daemon;
+mod first_use;
 mod model;
 mod motion;
 mod studio;

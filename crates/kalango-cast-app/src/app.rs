@@ -67,6 +67,8 @@ pub(crate) struct Widgets {
     pub(crate) narrow_slot: gtk::Box,
     pub(crate) profile_btns: Vec<(Profile, gtk::ToggleButton)>,
     pub(crate) sources_list: gtk::ListBox,
+    /// The first use's list of what the compositor offers (filled with the Studio's, never selectable).
+    pub(crate) first_sources: gtk::ListBox,
     pub(crate) sources_empty: gtk::Label,
     pub(crate) preview_title: gtk::Label,
     pub(crate) preview_body: gtk::Label,
@@ -174,9 +176,10 @@ fn build(application: &gtk::Application) {
     // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     provider.load_from_string(&format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         crate::ui::style::css(crate::ui::style::wants_light()),
         crate::studio::CSS,
+        crate::first_use::CSS,
         dialog_rules
     ));
     if let Some(display) = gdk::Display::default() {
@@ -665,6 +668,9 @@ impl App {
         let changed = self.st.borrow().rendered_sources.as_ref() != Some(&m.sources);
         if changed {
             self.st.borrow_mut().rebuilding = true;
+            while let Some(row) = w.first_sources.row_at_index(0) {
+                w.first_sources.remove(&row);
+            }
             while let Some(row) = w.sources_list.row_at_index(0) {
                 w.sources_list.remove(&row);
             }
@@ -676,11 +682,13 @@ impl App {
                     &[("w", mon.width.to_string()), ("h", mon.height.to_string()), ("hz", format!("{:.0}", mon.refresh_hz))],
                 );
                 add_source_row(&w.sources_list, &format!("m:{}", mon.connector), &title, &sub);
+                add_source_row(&w.first_sources, &format!("m:{}", mon.connector), &title, &sub);
                 keys.push(SourceKey::Monitor(mon.connector.clone()));
             }
             for win in &m.sources.windows {
                 let (title, sub) = crate::model::window_row(win);
                 add_source_row(&w.sources_list, &format!("w:{}", win.id), &title, &sub);
+                add_source_row(&w.first_sources, &format!("w:{}", win.id), &title, &sub);
                 keys.push(SourceKey::Window(win.id));
             }
             let keep = self.st.borrow().selected.clone().filter(|k| keys.contains(k));
