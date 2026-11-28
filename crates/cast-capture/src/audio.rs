@@ -218,7 +218,11 @@ fn run(
 /// delay (the device and graph latency, in the graph's rate) and the buffer's own length.
 /// Saturating: odd timing from the graph never overflows (it runs inside the callback's guard all the same).
 pub fn first_sample_ns(now: i64, delay_ticks: i64, rate_num: u32, rate_denom: u32, frames: usize) -> i64 {
-    let delay_ns = if rate_denom > 0 { (delay_ticks as i128 * rate_num as i128 * 1_000_000_000 / rate_denom as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64 } else { 0 };
+    let delay_ns = if rate_denom > 0 {
+        (delay_ticks as i128 * rate_num as i128 * 1_000_000_000 / rate_denom as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    } else {
+        0
+    };
     let length_ns = (frames as i128 * 1_000_000_000 / RATE as i128).min(i64::MAX as i128) as i64;
     now.saturating_sub(delay_ns).saturating_sub(length_ns)
 }
@@ -363,7 +367,10 @@ mod tests {
         let make = |panic| StreamData {
             index: 0,
             sink: Rc::new(RefCell::new(Guarded::new(Box::new(Sink { got: got.clone(), failed: failed.clone(), panic }) as Box<dyn AudioSink>))),
-            quit: { let q = q.clone(); Rc::new(move || q.set(q.get() + 1)) },
+            quit: {
+                let q = q.clone();
+                Rc::new(move || q.set(q.get() + 1))
+            },
         };
         let mut ok = make(false);
         // SAFETY: pwb points at live memory laid out as PipeWire would.

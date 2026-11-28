@@ -19,4 +19,7 @@ pub mod inspect;
 pub mod recover;
 mod writer;
 
-pub use writer::{commit_replacement, open_output, open_replacement, remove_if_ours_and_empty, remove_if_ours_and_unrecorded, AudioTrack, Config, Summary, VideoTrack, Writer, AUDIO_TIMESCALE, VIDEO_TIMESCALE};
+pub use writer::{
+    commit_replacement, open_output, open_replacement, remove_if_ours_and_empty, remove_if_ours_and_unrecorded, AudioTrack, Config, Summary,
+    VideoTrack, Writer, AUDIO_TIMESCALE, VIDEO_TIMESCALE,
+};

@@ -371,7 +371,12 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
                 .map(|c| {
                     let codecs: Vec<String> = c.codecs.iter().map(|k| format!("{k:?}")).collect();
                     let detail = if c.available {
-                        format!("{}{}{}", if c.hardware { "GPU · " } else { "CPU · " }, codecs.join(" + "), if c.device.is_empty() { String::new() } else { format!(" · {}", c.device) })
+                        format!(
+                            "{}{}{}",
+                            if c.hardware { "GPU · " } else { "CPU · " },
+                            codecs.join(" + "),
+                            if c.device.is_empty() { String::new() } else { format!(" · {}", c.device) }
+                        )
                     } else {
                         c.reason.unwrap_or_default()
                     };

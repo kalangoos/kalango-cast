@@ -41,11 +41,6 @@ pub struct Chip {
 #[allow(dead_code)]
 impl Chip {
     pub fn new(text: impl Into<String>, tone: Tone) -> Self {
-        Chip {
-            text: text.into(),
-            tone,
-            icon: None,
-            tooltip: None,
-        }
+        Chip { text: text.into(), tone, icon: None, tooltip: None }
     }
 }

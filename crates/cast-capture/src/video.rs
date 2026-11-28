@@ -273,7 +273,8 @@ where
                 if info.parse(param).is_err() {
                     return;
                 }
-                let has_modifier = param.as_object().ok().and_then(|o| o.find_prop(spa::utils::Id(FormatProperties::VideoModifier.as_raw()))).is_some();
+                let has_modifier =
+                    param.as_object().ok().and_then(|o| o.find_prop(spa::utils::Id(FormatProperties::VideoModifier.as_raw()))).is_some();
                 let Some(fourcc) = drm_fourcc(info.format()) else { return };
                 let format =
                     StreamFormat { width: info.size().width, height: info.size().height, fourcc, modifier: has_modifier.then(|| info.modifier()) };

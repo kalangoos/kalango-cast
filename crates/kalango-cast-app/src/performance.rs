@@ -344,7 +344,16 @@ const PPD: [(&str, &str, &str); 2] = [
 
 async fn get_property(conn: &gio::DBusConnection, name: &str, path: &str, iface: &str, prop: &str) -> Option<glib::Variant> {
     let r = conn
-        .call_future(Some(name), path, "org.freedesktop.DBus.Properties", "Get", Some(&(iface, prop).to_variant()), None, gio::DBusCallFlags::NONE, 1500)
+        .call_future(
+            Some(name),
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            Some(&(iface, prop).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            1500,
+        )
         .await
         .ok()?;
     r.child_value(0).as_variant()
@@ -360,7 +369,9 @@ async fn power_state() -> (Option<String>, Option<bool>) {
             break;
         }
     }
-    let battery = get_property(&conn, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower", "OnBattery").await.and_then(|v| v.get::<bool>());
+    let battery = get_property(&conn, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower", "OnBattery")
+        .await
+        .and_then(|v| v.get::<bool>());
     (profile, battery)
 }
 
@@ -534,7 +545,8 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     let cap_title = label(tr("Capacity not measured yet"), &["t14", "semibold"]);
     ct.append(&cap_title);
     cap.append(&ct);
-    let cap_sub = wrap(tr("Run the capacity test: real encoder sessions at 720p, 1080p and 1440p, alone and with 2 or 4 ISO tracks."), &["t11", "muted"]);
+    let cap_sub =
+        wrap(tr("Run the capacity test: real encoder sessions at 720p, 1080p and 1440p, alone and with 2 or 4 ISO tracks."), &["t11", "muted"]);
     cap.append(&cap_sub);
     let grid = gtk::Grid::builder().row_spacing(6).column_spacing(24).margin_top(6).build();
     for (j, n) in SESSIONS.iter().enumerate() {
@@ -581,10 +593,16 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     switch_row(tr("Preview at 30 fps when the window is not in focus"), false, false, tr("The live preview is not in the engine yet."));
     switch_row(tr("Pause thumbnails of scenes out of view"), false, false, tr("Scene thumbnails are not in the engine yet."));
     // measured (docs/DESEMPENHO.md): the full buffer takes ~110 MB at 6 Mbit/s and ~270 MB at 15 Mbit/s
-    let replay_sw = switch_row(tr("Replay buffer: the last 2 min in memory to save as a clip (~110 MB at 6 Mbit/s, ~270 MB at 15 Mbit/s)"), replay.is_active(), true, "");
+    let replay_sw = switch_row(
+        tr("Replay buffer: the last 2 min in memory to save as a clip (~110 MB at 6 Mbit/s, ~270 MB at 15 Mbit/s)"),
+        replay.is_active(),
+        true,
+        "",
+    );
     replay.bind_property("active", &replay_sw, "active").bidirectional().sync_create().build();
     let settings = gtk::Settings::default();
-    let reduced = switch_row(tr("Reduced animations (follows the system)"), settings.as_ref().is_some_and(|s| !s.is_gtk_enable_animations()), true, "");
+    let reduced =
+        switch_row(tr("Reduced animations (follows the system)"), settings.as_ref().is_some_and(|s| !s.is_gtk_enable_animations()), true, "");
     if let Some(s) = settings {
         reduced.connect_active_notify(move |sw| s.set_gtk_enable_animations(!sw.is_active()));
     }
@@ -602,8 +620,12 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                 Some(s) => trf("This machine holds {what}", &[("what", s)]),
                 None => tr("This machine does not hold 720p60 with room").to_string(),
             });
-            let when = glib::DateTime::from_unix_local(c.when).ok().and_then(|d| d.format("%d/%m %H:%M").ok()).map(|s| s.to_string()).unwrap_or_default();
-            let mut sub = trf("Test of {when} · {encoder} · synthetic frames sent by the CPU (the real path is lighter)", &[("when", when), ("encoder", c.encoder.clone())]);
+            let when =
+                glib::DateTime::from_unix_local(c.when).ok().and_then(|d| d.format("%d/%m %H:%M").ok()).map(|s| s.to_string()).unwrap_or_default();
+            let mut sub = trf(
+                "Test of {when} · {encoder} · synthetic frames sent by the CPU (the real path is lighter)",
+                &[("when", when), ("encoder", c.encoder.clone())],
+            );
             if let Some(g) = c.gpu_peak {
                 sub.push_str(&trf(" · GPU at up to {p} %", &[("p", g.to_string())]));
             }
@@ -649,7 +671,10 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                 while let Ok(m) = rx.recv().await {
                     match m {
                         Test::Step(i, j) => {
-                            cap_title.set_label(&trf("Testing {size} + {n} ISO…", &[("size", SIZES[i].2.to_string()), ("n", (SESSIONS[j] - 1).to_string())]));
+                            cap_title.set_label(&trf(
+                                "Testing {size} + {n} ISO…",
+                                &[("size", SIZES[i].2.to_string()), ("n", (SESSIONS[j] - 1).to_string())],
+                            ));
                         }
                         Test::Done(r) => {
                             match r {
@@ -754,7 +779,9 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                     b.set_sensitive(profile.is_some());
                 }
                 if profile.is_none() {
-                    seg_btns.iter().for_each(|(_, b)| b.set_tooltip_text(Some(tr("The energy profiles service (power-profiles-daemon) is not running."))));
+                    seg_btns
+                        .iter()
+                        .for_each(|(_, b)| b.set_tooltip_text(Some(tr("The energy profiles service (power-profiles-daemon) is not running."))));
                 }
             });
         });
@@ -793,13 +820,42 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
             *stop.borrow_mut() = Some(flag.clone());
             let (tx, rx) = async_channel::bounded::<Sample>(2);
             sampler(flag, tx);
-            let (path_v, path_s, enc_v, enc_s, lat_v, lat_s, fps_v, fps_s, drop_v, drop_s) =
-                (path_v.clone(), path_s.clone(), enc_v.clone(), enc_s.clone(), lat_v.clone(), lat_s.clone(), fps_v.clone(), fps_s.clone(), drop_v.clone(), drop_s.clone());
-            let (capt_sub, cap_val, enc_sub, enc_val, rec_sub, rec_val, st_cap, st_enc) =
-                (capt_sub.clone(), cap_val.clone(), enc_sub.clone(), enc_val.clone(), rec_sub.clone(), rec_val.clone(), st_cap.clone(), st_enc.clone());
-            let (gpu_v, cpu_v, vram_v, gpu_data, cpu_data, vram_data, vram_max, gpu_d, cpu_d, vram_d) =
-                (gpu_v.clone(), cpu_v.clone(), vram_v.clone(), gpu_data.clone(), cpu_data.clone(), vram_data.clone(), vram_max.clone(), gpu_d.clone(), cpu_d.clone(), vram_d.clone());
-            let (encode_ms, hist_d, hist_note, recording, fill_encoders) = (encode_ms.clone(), hist_d.clone(), hist_note.clone(), recording.clone(), fill_encoders.clone());
+            let (path_v, path_s, enc_v, enc_s, lat_v, lat_s, fps_v, fps_s, drop_v, drop_s) = (
+                path_v.clone(),
+                path_s.clone(),
+                enc_v.clone(),
+                enc_s.clone(),
+                lat_v.clone(),
+                lat_s.clone(),
+                fps_v.clone(),
+                fps_s.clone(),
+                drop_v.clone(),
+                drop_s.clone(),
+            );
+            let (capt_sub, cap_val, enc_sub, enc_val, rec_sub, rec_val, st_cap, st_enc) = (
+                capt_sub.clone(),
+                cap_val.clone(),
+                enc_sub.clone(),
+                enc_val.clone(),
+                rec_sub.clone(),
+                rec_val.clone(),
+                st_cap.clone(),
+                st_enc.clone(),
+            );
+            let (gpu_v, cpu_v, vram_v, gpu_data, cpu_data, vram_data, vram_max, gpu_d, cpu_d, vram_d) = (
+                gpu_v.clone(),
+                cpu_v.clone(),
+                vram_v.clone(),
+                gpu_data.clone(),
+                cpu_data.clone(),
+                vram_data.clone(),
+                vram_max.clone(),
+                gpu_d.clone(),
+                cpu_d.clone(),
+                vram_d.clone(),
+            );
+            let (encode_ms, hist_d, hist_note, recording, fill_encoders) =
+                (encode_ms.clone(), hist_d.clone(), hist_note.clone(), recording.clone(), fill_encoders.clone());
             glib::spawn_future_local(async move {
                 let mut was_recording = None;
                 while let Ok(sm) = rx.recv().await {
@@ -848,7 +904,13 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                     };
                     let zero = st.get("zero_copy") == Some(&json!(true));
                     let dmabuf = st.get("dmabuf") == Some(&json!(true));
-                    path_v.set_label(if zero && dmabuf { tr("Zero-copy") } else if dmabuf { tr("GPU") } else { tr("CPU") });
+                    path_v.set_label(if zero && dmabuf {
+                        tr("Zero-copy")
+                    } else if dmabuf {
+                        tr("GPU")
+                    } else {
+                        tr("CPU")
+                    });
                     path_v.remove_css_class("teal-fg");
                     if zero && dmabuf {
                         path_v.add_css_class("teal-fg");

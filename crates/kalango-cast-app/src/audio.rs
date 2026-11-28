@@ -118,7 +118,11 @@ fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, gtk::LevelBar,
     db.set_halign(gtk::Align::Start);
     s.append(&db);
     let btns = hbox(4);
-    let mute = gtk::ToggleButton::builder().label("M").css_classes(["mix-btn"]).tooltip_text(tr("Mute: this sound is not recorded (the Studio's switch)")).build();
+    let mute = gtk::ToggleButton::builder()
+        .label("M")
+        .css_classes(["mix-btn"])
+        .tooltip_text(tr("Mute: this sound is not recorded (the Studio's switch)"))
+        .build();
     btns.append(&mute);
     btns.append(&small_btn("S", false, tr("Solo is in Kalango Audio.")));
     btns.append(&small_btn(tr("Headphones"), false, tr("Monitoring is in Kalango Audio.")));
@@ -150,7 +154,9 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
     let title = label(tr("Audio"), &["t16", "semibold"]);
     line_height(&title, 19);
     titles.append(&title);
-    titles.append(&crate::ui::widgets::subtitle(tr("What the recording takes: the computer's sound and the microphone · the full mixer is Kalango Audio")));
+    titles.append(&crate::ui::widgets::subtitle(tr(
+        "What the recording takes: the computer's sound and the microphone · the full mixer is Kalango Audio",
+    )));
     head.append(&titles);
     head.append(&spacer());
     let chip = hbox(6);
@@ -206,7 +212,10 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
     routes.add_css_class("perf-panel");
     let rh = hbox(12);
     rh.append(&label(tr("Where each sound goes"), &["t13", "semibold"]));
-    rh.append(&label(tr("Recording is the Studio's switch; ISO puts each sound in a file of its own; streaming and monitoring come later"), &["t11", "muted"]));
+    rh.append(&label(
+        tr("Recording is the Studio's switch; ISO puts each sound in a file of its own; streaming and monitoring come later"),
+        &["t11", "muted"],
+    ));
     routes.append(&rh);
     let grid = gtk::Grid::builder().row_spacing(8).column_spacing(48).build();
     for (j, t) in [tr("Streaming"), tr("Recording · program"), tr("Own ISO track"), tr("Headphones (monitor)")].iter().enumerate() {
@@ -284,7 +293,10 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
         glib::spawn_future_local(async move {
             if let Ok((m, d)) = rx.recv().await {
                 mic_dev.set_label(&m.map(|s| cast_core::text::escape_unsafe(&s)).unwrap_or_else(|| tr("Default input").into()));
-                desk_dev.set_label(&d.map(|s| trf("Monitor of {name}", &[("name", cast_core::text::escape_unsafe(&s))])).unwrap_or_else(|| tr("Default output").into()));
+                desk_dev.set_label(
+                    &d.map(|s| trf("Monitor of {name}", &[("name", cast_core::text::escape_unsafe(&s))]))
+                        .unwrap_or_else(|| tr("Default output").into()),
+                );
             }
         });
     }

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use cast_core::{tr, trf};
-use gtk::prelude::*;
 use gtk::gio;
+use gtk::prelude::*;
 use serde_json::{json, Value};
 
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
@@ -29,7 +29,8 @@ pub fn read(folder: &Path) -> Reading {
     let status = crate::client::default_socket()
         .and_then(|s| crate::client::call(&s, "record.status", json!({}), std::time::Duration::from_millis(800)).ok())
         .filter(|v| v.get("recording") == Some(&json!(true)));
-    let file_bytes = status.as_ref().and_then(|v| v.get("path")?.as_str().map(PathBuf::from)).and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
+    let file_bytes =
+        status.as_ref().and_then(|v| v.get("path")?.as_str().map(PathBuf::from)).and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
     let disk = gio::File::for_path(folder)
         .query_filesystem_info("filesystem::free,filesystem::size", gio::Cancellable::NONE)
         .ok()
@@ -57,7 +58,11 @@ pub fn lasts(free: u64, kbps: f64) -> Option<String> {
 
 fn gb(bytes: u64) -> String {
     let v = bytes as f64 / 1e9;
-    if v >= 10.0 { format!("{v:.0}") } else { format!("{v:.1}").replace('.', ",") }
+    if v >= 10.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}").replace('.', ",")
+    }
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -120,7 +125,13 @@ pub type Update = Rc<dyn Fn(&Reading)>;
 
 /// The view and its update function. `stop` is the Studio's Record/Stop button (stopping goes through the same flow);
 /// `desktop` and `mic` are the Studio's sound switches (which tracks this recording has).
-pub fn view(stop: gtk::Button, pause: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: Rc<std::cell::RefCell<PathBuf>>) -> (gtk::Box, Update) {
+pub fn view(
+    stop: gtk::Button,
+    pause: gtk::Button,
+    desktop: gtk::Switch,
+    mic: gtk::Switch,
+    folder: Rc<std::cell::RefCell<PathBuf>>,
+) -> (gtk::Box, Update) {
     let root = vbox(0);
     // header
     let head = hbox(8);
@@ -200,7 +211,8 @@ pub fn view(stop: gtk::Button, pause: gtk::Button, desktop: gtk::Switch, mic: gt
     tracks.append(&t_prog);
     tracks.append(&t_desk);
     tracks.append(&t_mic);
-    let note = wrap(tr("Each piece of the file is closed about every 2 s: if the system goes down, at most the last piece is lost."), &["t11", "muted"]);
+    let note =
+        wrap(tr("Each piece of the file is closed about every 2 s: if the system goes down, at most the last piece is lost."), &["t11", "muted"]);
     note.set_margin_top(10);
     tracks.append(&note);
     left.append(&tracks);
@@ -223,7 +235,10 @@ pub fn view(stop: gtk::Button, pause: gtk::Button, desktop: gtk::Switch, mic: gt
         let c = vbox(8);
         c.add_css_class("perf-panel");
         c.append(&label(tr("Pause without breaking"), &["t13", "semibold"]));
-        c.append(&wrap(tr("Pausing leaves the video and the sound out together; on resuming, the file goes on from a keyframe on the same clock, with no gap."), &["t11", "muted"]));
+        c.append(&wrap(
+            tr("Pausing leaves the video and the sound out together; on resuming, the file goes on from a keyframe on the same clock, with no gap."),
+            &["t11", "muted"],
+        ));
         cards.append(&c);
     }
     let replay_note = wrap("", &["t11", "muted"]);
@@ -231,7 +246,10 @@ pub fn view(stop: gtk::Button, pause: gtk::Button, desktop: gtk::Switch, mic: gt
         let c = vbox(8);
         c.add_css_class("perf-panel");
         c.append(&label(tr("Replay buffer"), &["t13", "semibold"]));
-        c.append(&wrap(tr("Keeps the last 2 min in memory (not on disk). F9 or Save replay saves them as a clip next to the recording, without stopping it."), &["t11", "muted"]));
+        c.append(&wrap(
+            tr("Keeps the last 2 min in memory (not on disk). F9 or Save replay saves them as a clip next to the recording, without stopping it."),
+            &["t11", "muted"],
+        ));
         c.append(&replay_note);
         cards.append(&c);
     }

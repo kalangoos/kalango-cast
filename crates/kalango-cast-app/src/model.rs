@@ -160,7 +160,9 @@ impl Profile {
             // the replay buffer (2 min in memory, ~270 MB at 15 Mbit/s) comes on for games, the profile with clips
             Profile::Gamer => Preset { fps: 60, bitrate_kbps: 15_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false, replay: true },
             Profile::Work => Preset { fps: 30, bitrate_kbps: 6_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false, replay: false },
-            Profile::Podcast => Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true, cursor: true, iso_audio: false, replay: false },
+            Profile::Podcast => {
+                Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true, cursor: true, iso_audio: false, replay: false }
+            }
         }
     }
 }
@@ -247,11 +249,7 @@ impl Stats {
             path: v["path"].as_str().unwrap_or("").to_string(),
             markers: v["markers"]
                 .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|m| Some((m["at_s"].as_f64()?, cast_core::text::escape_unsafe(m["label"].as_str()?))))
-                        .collect()
-                })
+                .map(|a| a.iter().filter_map(|m| Some((m["at_s"].as_f64()?, cast_core::text::escape_unsafe(m["label"].as_str()?)))).collect())
                 .unwrap_or_default(),
             paused: v["paused"].as_bool().unwrap_or(false),
         }
@@ -735,7 +733,11 @@ mod tests {
     #[test]
     fn a_problem_at_the_end_is_said_not_saved() {
         let mut m = Model { phase: Phase::Stopping, ..Model::default() };
-        m.update(Msg::Stopped { path: "/home/a/Videos/a.mp4".into(), duration_s: 10.0, problem: Some("A gravação está em /home/a/Videos/.a.mp4.nova-1.mp4".into()) });
+        m.update(Msg::Stopped {
+            path: "/home/a/Videos/a.mp4".into(),
+            duration_s: 10.0,
+            problem: Some("A gravação está em /home/a/Videos/.a.mp4.nova-1.mp4".into()),
+        });
         let n = m.notice.clone().unwrap_or_default();
         assert!(n.contains(".nova-1.mp4"), "{n}");
         assert!(!n.contains(&trf("Saved {path} ({time})", &[("path", "/home/a/Videos/a.mp4".into()), ("time", "0:10".into())])));

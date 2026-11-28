@@ -14,7 +14,6 @@
 // The motion of the design: some springs wait for the slices that use them.
 #![allow(dead_code)]
 
-
 /// How a spring feels (mass 1 for every one of them).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Feel {
@@ -23,25 +22,13 @@ pub struct Feel {
 }
 
 /// `mola/rápida`: cards and tree rows expanding, toasts.
-pub const FAST: Feel = Feel {
-    stiffness: 520.0,
-    damping: 38.0,
-};
+pub const FAST: Feel = Feel { stiffness: 520.0, damping: 38.0 };
 /// `mola/suave`: panels and banners.
-pub const SMOOTH: Feel = Feel {
-    stiffness: 300.0,
-    damping: 30.0,
-};
+pub const SMOOTH: Feel = Feel { stiffness: 300.0, damping: 30.0 };
 /// `mola/elástica`: items entering a list (a little overshoot).
-pub const ELASTIC: Feel = Feel {
-    stiffness: 380.0,
-    damping: 20.0,
-};
+pub const ELASTIC: Feel = Feel { stiffness: 380.0, damping: 20.0 };
 /// `mola/lenta`: progress bars and meters.
-pub const SLOW: Feel = Feel {
-    stiffness: 180.0,
-    damping: 26.0,
-};
+pub const SLOW: Feel = Feel { stiffness: 180.0, damping: 26.0 };
 
 /// `coreografia/cascata_ms`, `coreografia/max_itens`, `coreografia/reduzido_ms`.
 pub const CASCADE_MS: f64 = 24.0;
@@ -72,12 +59,7 @@ pub struct Spring {
 
 impl Spring {
     pub fn new(value: f64, feel: Feel) -> Self {
-        Spring {
-            value,
-            velocity: 0.0,
-            target: value,
-            feel,
-        }
+        Spring { value, velocity: 0.0, target: value, feel }
     }
 
     pub fn value(&self) -> f64 {
@@ -102,8 +84,7 @@ impl Spring {
         let mut left = dt.clamp(0.0, MAX_FRAME);
         while left > 0.0 {
             let h = left.min(STEP);
-            let accel = -self.feel.stiffness * (self.value - self.target)
-                - self.feel.damping * self.velocity;
+            let accel = -self.feel.stiffness * (self.value - self.target) - self.feel.damping * self.velocity;
             self.velocity += accel * h;
             self.value += self.velocity * h;
             left -= h;
@@ -133,11 +114,7 @@ pub struct CountUp {
 
 impl CountUp {
     pub fn new(value: f64) -> Self {
-        CountUp {
-            from: value,
-            to: value,
-            elapsed_ms: COUNT_UP_MS,
-        }
+        CountUp { from: value, to: value, elapsed_ms: COUNT_UP_MS }
     }
 
     /// Starts counting from the value shown now to `to`.
@@ -171,8 +148,7 @@ pub fn cascade_delay_ms(index: usize) -> f64 {
 
 /// Whether the person asked for less motion (GTK's `gtk-enable-animations` is off).
 pub fn reduced() -> bool {
-    gtk::Settings::default()
-        .is_some_and(|s| !gtk::prelude::ObjectExt::property::<bool>(&s, "gtk-enable-animations"))
+    gtk::Settings::default().is_some_and(|s| !gtk::prelude::ObjectExt::property::<bool>(&s, "gtk-enable-animations"))
 }
 
 #[cfg(test)]
@@ -232,10 +208,7 @@ mod tests {
         let v = s.value();
         s.set_target(0.0);
         s.step(1.0 / 60.0);
-        assert!(
-            s.value() > v,
-            "still moving forward right after the target flips"
-        );
+        assert!(s.value() > v, "still moving forward right after the target flips");
     }
 
     #[test]
@@ -245,10 +218,7 @@ mod tests {
         assert_eq!(c.value(), 0.0);
         c.step(0.3);
         let half = c.value();
-        assert!(
-            half > 1284.0 * 0.8,
-            "ease-out is past 80 % at half time: {half}"
-        );
+        assert!(half > 1284.0 * 0.8, "ease-out is past 80 % at half time: {half}");
         assert!(!c.step(0.31));
         assert_eq!(c.value(), 1284.0);
         c.set(1300.0);

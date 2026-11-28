@@ -96,7 +96,9 @@ impl Section {
         match self {
             Section::Studio | Section::Recording | Section::Settings => "",
             Section::SceneEditor => tr("The engine has no scenes yet: a scene with its sources and their places comes with the scene editor."),
-            Section::Audio => tr("The engine records the computer's sound and the microphone, but has no live mixer yet (levels, voice isolation, tracks)."),
+            Section::Audio => {
+                tr("The engine records the computer's sound and the microphone, but has no live mixer yet (levels, voice isolation, tracks).")
+            }
             Section::Broadcast => tr("The engine records to a file; it does not broadcast to a destination yet."),
             Section::Director => tr("The AI Director (proposals of cuts, chapters and scenes) is not in the engine yet."),
             Section::Captions => tr("Live captions are not in the engine yet."),
@@ -251,9 +253,7 @@ fn vertical_text(text: &str, classes: &[&str]) -> gtk::Fixed {
     fixed.set_halign(gtk::Align::Center);
     fixed.set_size_request(natural_h, natural_w);
     fixed.put(&l, 0.0, 0.0);
-    let t = gtk::gsk::Transform::new()
-        .translate(&gtk::graphene::Point::new(0.0, natural_w as f32))
-        .rotate(-90.0);
+    let t = gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(0.0, natural_w as f32)).rotate(-90.0);
     fixed.set_child_transform(&l, Some(&t));
     fixed
 }
@@ -277,13 +277,32 @@ fn write_geometry_later(window: &gtk::ApplicationWindow) {
                     #[allow(deprecated)]
                     let (m, p) = (w.style_context().margin(), w.style_context().padding());
                     let text = if (m.top(), m.bottom(), m.left(), m.right(), p.top(), p.left()) != (0, 0, 0, 0, 0, 0) {
-                        format!("{text} m[{} {} {} {}] p[{} {} {} {}]", m.top(), m.right(), m.bottom(), m.left(), p.top(), p.right(), p.bottom(), p.left())
+                        format!(
+                            "{text} m[{} {} {} {}] p[{} {} {} {}]",
+                            m.top(),
+                            m.right(),
+                            m.bottom(),
+                            m.left(),
+                            p.top(),
+                            p.right(),
+                            p.bottom(),
+                            p.left()
+                        )
                     } else {
                         text
                     };
                     // the widget's minimum width too: what holds a window wide
                     let (min_w, _, _, _) = w.measure(gtk::Orientation::Horizontal, -1);
-                    out.push_str(&format!("{}{} {:.0} {:.0} {:.0} {:.0}{} min={min_w}\n", "  ".repeat(depth.min(12)), tag, r.x(), r.y(), r.width(), r.height(), text));
+                    out.push_str(&format!(
+                        "{}{} {:.0} {:.0} {:.0} {:.0}{} min={min_w}\n",
+                        "  ".repeat(depth.min(12)),
+                        tag,
+                        r.x(),
+                        r.y(),
+                        r.width(),
+                        r.height(),
+                        text
+                    ));
                 }
             }
             let mut c = w.first_child();
@@ -631,8 +650,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     banner_box.append(&banner_icon);
     banner_box.append(&banner_label);
     banner_box.append(&banner_dismiss);
-    let banner =
-        gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_box).build();
+    let banner = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_box).build();
 
     // ---- scenes column (240 px): the profiles are the scenes the engine knows
     let side = vbox(4);
@@ -681,11 +699,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         field.set_tooltip_text(Some(Section::SceneEditor.missing()));
         side.append(&field);
     }
-    let sidebar = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&side)
-        .css_classes(["scenes-scroll"])
-        .build();
+    let sidebar = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&side).css_classes(["scenes-scroll"]).build();
     sidebar.set_size_request(240, -1);
     sidebar.set_hexpand(false);
 
@@ -724,7 +738,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     markers.set_hexpand(false);
     let mk = label(tr("M marks now"), &["t11", "muted"]);
     markers_head.append(&mk);
-    let ml = label(tr("No markers yet: while recording, M or the flag marks the moment; they become the chapters in After recording."), &["t12", "muted"]);
+    let ml =
+        label(tr("No markers yet: while recording, M or the flag marks the moment; they become the chapters in After recording."), &["t12", "muted"]);
     ml.set_wrap(true);
     ml.set_valign(gtk::Align::Center);
     ml.set_vexpand(true);
@@ -787,12 +802,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     add_inner.append(&label(tr("Add"), &["t12", "medium"]));
     let add = gtk::Button::builder().child(&add_inner).css_classes(["studio-btn"]).build();
     sources_head.append(&add);
-    let sources_list =
-        gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["sources"]).build();
+    let sources_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["sources"]).build();
     let sources_empty = label("", &["t12", "muted"]);
     sources_empty.set_wrap(true);
-    let sources_scroll =
-        gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&sources_list).build();
+    let sources_scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&sources_list).build();
     sources_body.append(&sources_scroll);
     sources_body.append(&sources_empty);
 
@@ -938,12 +951,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     main_column.append(&center);
     // External: no sideways scrolling, and the content's width does not hold the window wide (the breakpoints
     // re-lay it out for the width the window gets)
-    let main_scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::External)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&main_column)
-        .build();
+    let main_scroll =
+        gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::External).hexpand(true).vexpand(true).child(&main_column).build();
 
     // the Director's strip (48 px), folded
     let director = vbox(12);

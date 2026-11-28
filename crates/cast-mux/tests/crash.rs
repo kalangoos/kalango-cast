@@ -204,7 +204,11 @@ fn reading_by_position_matches_reading_the_whole_file() {
         let p = scratch(&format!("by-position-{name}.mp4"));
         std::fs::write(&p, &bytes).unwrap();
         let (a, b) = (inspect(&bytes), inspect_file(&p).unwrap());
-        assert_eq!((a.fragments, a.tail_bytes, a.has_mfra, a.movie_duration_ms), (b.fragments, b.tail_bytes, b.has_mfra, b.movie_duration_ms), "{name}");
+        assert_eq!(
+            (a.fragments, a.tail_bytes, a.has_mfra, a.movie_duration_ms),
+            (b.fragments, b.tail_bytes, b.has_mfra, b.movie_duration_ms),
+            "{name}"
+        );
         assert_eq!(a.keyframes, b.keyframes, "{name}");
         assert_eq!(a.video().unwrap().samples, b.video().unwrap().samples, "{name}");
         assert!(b.is_ours(), "{name}: the writer marks its video track");

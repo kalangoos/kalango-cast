@@ -91,7 +91,12 @@ fn create_kept(dir: &File, dir_path: &Path, name: &str) -> io::Result<(File, Pat
         let c = CString::new(candidate.as_bytes()).map_err(|_| refuse("NUL in the file name"))?;
         // SAFETY: dir is an open directory fd, c a NUL-terminated name; the fd returned is owned right away.
         let fd = unsafe {
-            libc::openat(dir.as_raw_fd(), c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint)
+            libc::openat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
         };
         if fd >= 0 {
             // SAFETY: fd is a fresh, valid fd that nothing else owns.

@@ -109,7 +109,9 @@ mod tests {
         // the folder as cargo gives it when the test runs: the one baked in at build time can be another copy's (a
         // compiler cache hands over a binary built from the same sources somewhere else, and the test then read that
         // copy instead of this one)
-        let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf());
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf());
         let crates = manifest.parent().unwrap().to_path_buf();
         let mut used = BTreeSet::new();
         let mut dirs: Vec<_> = std::fs::read_dir(&crates).unwrap().flatten().map(|e| e.path().join("src")).filter(|p| p.is_dir()).collect();

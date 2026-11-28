@@ -133,7 +133,10 @@ fn row(f: &Found) -> gtk::Box {
     col.append(&name);
     let (sub, ok) = match &f.result {
         Ok(r) if r.cut_bytes > 0 => (
-            trf("{time} recovered · the incomplete last piece ({size}) was kept", &[("time", clock(r.duration_s)), ("size", crate::after_recording::human_size(r.cut_bytes))]),
+            trf(
+                "{time} recovered · the incomplete last piece ({size}) was kept",
+                &[("time", clock(r.duration_s)), ("size", crate::after_recording::human_size(r.cut_bytes))],
+            ),
             true,
         ),
         Ok(r) => (trf("{time} recovered · nothing was missing", &[("time", clock(r.duration_s))]), true),

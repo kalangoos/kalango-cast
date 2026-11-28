@@ -58,11 +58,7 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 fn when(secs: i64) -> String {
-    glib::DateTime::from_unix_local(secs)
-        .ok()
-        .and_then(|d| d.format("%d/%m %H:%M").ok())
-        .map(|s| s.to_string())
-        .unwrap_or_default()
+    glib::DateTime::from_unix_local(secs).ok().and_then(|d| d.format("%d/%m %H:%M").ok()).map(|s| s.to_string()).unwrap_or_default()
 }
 
 fn file_name(p: &Path) -> String {
@@ -70,15 +66,11 @@ fn file_name(p: &Path) -> String {
 }
 
 /// The Craft apps of the design's "Abrir em…", with what they get; only the ones installed here can be pressed.
-const CRAFT: [(&str, &str, &str); 3] = [
-    ("FilmCraft", "filmcraft", "video"),
-    ("EffectCraft", "effectcraft", "spark"),
-    ("SoundCraft", "soundcraft", "music"),
-];
+const CRAFT: [(&str, &str, &str); 3] =
+    [("FilmCraft", "filmcraft", "video"), ("EffectCraft", "effectcraft", "spark"), ("SoundCraft", "soundcraft", "music")];
 
 fn installed(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
 }
 
 fn open_in(bin: &str, file: &Path) {
@@ -216,7 +208,12 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
         b.set_hexpand(true);
         b
     };
-    let s1 = share_card(tr("Summary and chapters"), tr("The markers as chapters, in Markdown with the times: for the class or the meeting's notes."), "doc", true);
+    let s1 = share_card(
+        tr("Summary and chapters"),
+        tr("The markers as chapters, in Markdown with the times: for the class or the meeting's notes."),
+        "doc",
+        true,
+    );
     let s2 = share_card(tr("Highlights in 9:16"), tr("Not in the engine yet: the AI Director finds them."), "phone", false);
     let s3 = share_card(tr("Final file"), tr("The MP4 as recorded, with no re-encoding: show it in its folder."), "folder", true);
     share.append(&s1);
@@ -302,7 +299,8 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     // the chosen recording: title, player, chapters (its markers file)
     let current: Rc<RefCell<Vec<Recording>>> = Rc::new(RefCell::new(Vec::new()));
     let pick: Pick = {
-        let (title, video, selected, chapters, chapters_note, s1) = (title.clone(), video.clone(), selected.clone(), chapters.clone(), chapters_note.clone(), s1.clone());
+        let (title, video, selected, chapters, chapters_note, s1) =
+            (title.clone(), video.clone(), selected.clone(), chapters.clone(), chapters_note.clone(), s1.clone());
         Rc::new(move |r: Option<&Recording>| {
             while let Some(c) = chapters.first_child() {
                 chapters.remove(&c);
@@ -355,8 +353,17 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             std::thread::spawn(move || {
                 let _ = tx.send_blocking(list(&d2));
             });
-            let (rows, empty, summary, film, reveal, craft, chip_l, current, pick) =
-                (rows.clone(), empty.clone(), summary.clone(), film.clone(), reveal.clone(), craft.clone(), chip_l.clone(), current.clone(), pick.clone());
+            let (rows, empty, summary, film, reveal, craft, chip_l, current, pick) = (
+                rows.clone(),
+                empty.clone(),
+                summary.clone(),
+                film.clone(),
+                reveal.clone(),
+                craft.clone(),
+                chip_l.clone(),
+                current.clone(),
+                pick.clone(),
+            );
             glib::spawn_future_local(async move {
                 let Ok(recs) = rx.recv().await else { return };
                 while let Some(r) = rows.row_at_index(0) {
@@ -365,7 +372,11 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 let total: u64 = recs.iter().map(|r| r.bytes).sum();
                 summary.set_label(&trf(
                     "{n} recordings · {size} · {dir}",
-                    &[("n", recs.len().to_string()), ("size", human_size(total)), ("dir", cast_core::text::escape_unsafe(&dir.display().to_string()))],
+                    &[
+                        ("n", recs.len().to_string()),
+                        ("size", human_size(total)),
+                        ("dir", cast_core::text::escape_unsafe(&dir.display().to_string())),
+                    ],
                 ));
                 chip_l.set_label(&trf("0 s of re-encoding · {size} opened where it is", &[("size", human_size(total))]));
                 empty.set_label(if recs.is_empty() { tr("No recording in this folder yet: press Record in the Studio.") } else { "" });
@@ -430,7 +441,8 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             let marks = cast_core::markers::read(&r.path);
             let name = r.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let text = cast_core::markers::chapters_markdown(&name, &marks);
-            let dialog = gtk::FileDialog::builder().title(tr("Save the chapters")).initial_name(format!("{name} · {}.md", tr("chapters"))).modal(true).build();
+            let dialog =
+                gtk::FileDialog::builder().title(tr("Save the chapters")).initial_name(format!("{name} · {}.md", tr("chapters"))).modal(true).build();
             if let Some(dir) = r.path.parent() {
                 dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
             }

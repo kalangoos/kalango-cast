@@ -244,7 +244,15 @@ fn sound_without_frames_reaches_the_disk_on_time() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("s.mp4");
-    let video = cast_mux::VideoTrack { codec: cast_core::VideoCodec::H264, width: 1280, height: 720, config: cast_mux::avc::avcc(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]).unwrap() };
+    let video = cast_mux::VideoTrack {
+        codec: cast_core::VideoCodec::H264,
+        width: 1280,
+        height: 720,
+        config: cast_mux::avc::avcc(&[
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
+        ])
+        .unwrap(),
+    };
     let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
     let config = cast_mux::Config { video: Some(video), audio, fragment_ns: 2_000_000_000, sync: true };
     let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
@@ -302,7 +310,15 @@ fn sound_after_some_frames_and_a_still_screen_reaches_the_disk() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("s.mp4");
-    let video = cast_mux::VideoTrack { codec: cast_core::VideoCodec::H264, width: 1280, height: 720, config: cast_mux::avc::avcc(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]).unwrap() };
+    let video = cast_mux::VideoTrack {
+        codec: cast_core::VideoCodec::H264,
+        width: 1280,
+        height: 720,
+        config: cast_mux::avc::avcc(&[
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
+        ])
+        .unwrap(),
+    };
     let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
     let config = cast_mux::Config { video: Some(video), audio, fragment_ns: 2_000_000_000, sync: true };
     let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();

@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
-use super::icon_data::{IconData, ICONS};
 use super::chip::Chip;
+use super::icon_data::{IconData, ICONS};
 
 pub fn label(text: &str, classes: &[&str]) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
@@ -81,12 +81,7 @@ pub fn icon(name: &'static str, px: i32, classes: &[&str]) -> gtk::DrawingArea {
     d.set_draw_func(move |w, cr, width, height| {
         let Some(ic) = icon_data(name) else { return };
         let c = w.color();
-        cr.set_source_rgba(
-            f64::from(c.red()),
-            f64::from(c.green()),
-            f64::from(c.blue()),
-            f64::from(c.alpha()),
-        );
+        cr.set_source_rgba(f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), f64::from(c.alpha()));
         let ox = ((f64::from(width) - ic.width) / 2.0).round();
         let oy = ((f64::from(height) - ic.height) / 2.0).round();
         cr.translate(ox, oy);
@@ -154,10 +149,7 @@ pub fn button(text: &str, kind: Kind) -> gtk::Button {
 }
 
 /// A segmented control; the first item starts on. `on_pick(index)` runs when the person picks another one.
-pub fn segmented(
-    items: &[&str],
-    on_pick: impl Fn(usize) + 'static,
-) -> (gtk::Box, Vec<gtk::ToggleButton>) {
+pub fn segmented(items: &[&str], on_pick: impl Fn(usize) + 'static) -> (gtk::Box, Vec<gtk::ToggleButton>) {
     let b = hbox(2);
     b.add_css_class("segmented");
     b.set_valign(gtk::Align::Center);
@@ -241,7 +233,6 @@ pub fn flow_add(f: &gtk::FlowBox, w: &impl IsA<gtk::Widget>, min: i32) {
     c.set_focusable(false);
     f.append(&c);
 }
-
 
 /// A follower of the window's width.
 type WidthFollower = Box<dyn Fn(i32)>;

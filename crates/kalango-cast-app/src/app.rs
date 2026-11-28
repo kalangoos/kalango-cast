@@ -145,7 +145,6 @@ fn hbox(spacing: i32) -> gtk::Box {
     gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(spacing).build()
 }
 
-
 /// The person's Videos folder (`~/Videos`; the folder the engine requires to be theirs).
 pub fn default_folder() -> PathBuf {
     glib::user_special_dir(glib::UserDirectory::Videos).unwrap_or_else(|| glib::home_dir().join("Videos"))
@@ -260,7 +259,6 @@ fn build(application: &gtk::Application) {
     }
     app.w.window.present();
 }
-
 
 impl App {
     fn wire(self: &Rc<Self>) {
@@ -459,13 +457,11 @@ impl App {
             Effect::StopRecording => {
                 let _ = std::thread::Builder::new().name("cast-stop".into()).spawn(move || {
                     let msg = match client::call(&socket, "record.stop", json!({}), Duration::from_secs(30)) {
-                        Ok(v) => {
-                            Msg::Stopped {
-                                path: v["path"].as_str().unwrap_or("").to_string(),
-                                duration_s: v["duration_s"].as_f64().unwrap_or(0.0),
-                                problem: v["status"]["error"].as_str().map(str::to_string),
-                            }
-                        }
+                        Ok(v) => Msg::Stopped {
+                            path: v["path"].as_str().unwrap_or("").to_string(),
+                            duration_s: v["duration_s"].as_f64().unwrap_or(0.0),
+                            problem: v["status"]["error"].as_str().map(str::to_string),
+                        },
                         Err(e) => Msg::StopFailed(e.message()),
                     };
                     let _ = tx.send_blocking(msg);
@@ -982,7 +978,8 @@ impl App {
         dot.set_size_request(8, 8);
         dot.set_valign(gtk::Align::Start);
         warn.append(&dot);
-        let wl = label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
+        let wl =
+            label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
         wl.set_wrap(true);
         wl.set_max_width_chars(1);
         wl.set_hexpand(true);

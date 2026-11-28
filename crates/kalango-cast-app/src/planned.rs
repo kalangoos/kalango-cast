@@ -191,7 +191,10 @@ pub fn director() -> gtk::Box {
     left.set_size_request(400, -1);
     left.set_hexpand(false);
     left.append(&caps(tr("Proposals now")));
-    left.append(&empty_panel(tr("Nothing proposed"), tr("When the Director is in the engine, its proposals (switch scene, mark a chapter) show here with their confidence, waiting for you.")));
+    left.append(&empty_panel(
+        tr("Nothing proposed"),
+        tr("When the Director is in the engine, its proposals (switch scene, mark a chapter) show here with their confidence, waiting for you."),
+    ));
     left.append(&caps(tr("Done alone (allowed) · with undo")));
     left.append(&empty_panel(tr("Nothing done alone"), why));
     left.append(&caps(tr("Session history")));
@@ -273,7 +276,10 @@ pub fn scene_editor(cursor: gtk::CheckButton) -> gtk::Box {
     let frame = vbox(0);
     frame.add_css_class("plan-canvas");
     frame.set_vexpand(true);
-    let msg = wrap(tr("The live preview is not in the engine yet: the recording takes the source whole, scaled into 16:9 with its proportion."), &["t12", "muted"]);
+    let msg = wrap(
+        tr("The live preview is not in the engine yet: the recording takes the source whole, scaled into 16:9 with its proportion."),
+        &["t12", "muted"],
+    );
     msg.set_valign(gtk::Align::Center);
     msg.set_halign(gtk::Align::Center);
     msg.set_justify(gtk::Justification::Center);
@@ -388,7 +394,8 @@ pub fn broadcast() -> gtk::Box {
     let left = vbox(12);
     left.set_hexpand(true);
     left.append(&caps(tr("Destinations (none)")));
-    let dest = empty_panel(tr("No destination"), tr("RTMP, RTMPS, SRT and WHIP destinations, each with its key kept in the Vault, come with streaming."));
+    let dest =
+        empty_panel(tr("No destination"), tr("RTMP, RTMPS, SRT and WHIP destinations, each with its key kept in the Vault, come with streaming."));
     dest.set_vexpand(true);
     left.append(&dest);
     left.append(&off_button(tr("Add destination (RTMP, RTMPS, SRT, WHIP)"), "plus", why));
@@ -414,7 +421,10 @@ pub fn broadcast() -> gtk::Box {
     right.set_hexpand(false);
     right.append(&empty_panel(tr("Bandwidth test"), why));
     right.append(&label(tr("Quality governor"), &["t13", "semibold"]));
-    right.append(&wrap(tr("When the machine or the network is short, the live drops quality first and the recording never does: it comes with streaming."), &["t11", "muted"]));
+    right.append(&wrap(
+        tr("When the machine or the network is short, the live drops quality first and the recording never does: it comes with streaming."),
+        &["t11", "muted"],
+    ));
     right.append(&off_switches(&[(tr("Automatic"), "")], why));
     let rec = vbox(4);
     rec.add_css_class("perf-panel");

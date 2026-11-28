@@ -328,7 +328,10 @@ pub fn page(st: Studio) -> gtk::Box {
     list.append(&kbd_row(tr("Panic: safe scene + mute"), &["Ctrl", "Shift", "P"], false, not_engine));
     list.append(&kbd_row(tr("Hide private windows now"), &["Ctrl", "Shift", "H"], false, not_engine));
     left.append(&list);
-    left.append(&wrap(tr("With a game in full screen the shortcuts must be the compositor's (niri binds): that integration comes with the system's."), &["t11", "muted"]));
+    left.append(&wrap(
+        tr("With a game in full screen the shortcuts must be the compositor's (niri binds): that integration comes with the system's."),
+        &["t11", "muted"],
+    ));
     body.append(&left);
 
     // phone, compatibility, code
@@ -420,7 +423,8 @@ pub fn page(st: Studio) -> gtk::Box {
     {
         let (st, msg) = (st.clone(), msg.clone());
         export.connect_clicked(move |_| {
-            let dialog = gtk::FileDialog::builder().title(tr("Export the configuration")).initial_name("kalango-cast.kalcast.toml").modal(true).build();
+            let dialog =
+                gtk::FileDialog::builder().title(tr("Export the configuration")).initial_name("kalango-cast.kalcast.toml").modal(true).build();
             let (text, msg) = (to_toml(&st.choices()), msg.clone());
             dialog.save(Some(&st.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(path) = res.map(|f| f.path()) {
@@ -477,7 +481,13 @@ mod tests {
 
     #[test]
     fn the_file_round_trips() {
-        let c = Choices { profile: Profile::Podcast, desktop_audio: false, mic: true, cursor: false, folder: PathBuf::from("/home/eu/Gravações \"novas\"") };
+        let c = Choices {
+            profile: Profile::Podcast,
+            desktop_audio: false,
+            mic: true,
+            cursor: false,
+            folder: PathBuf::from("/home/eu/Gravações \"novas\""),
+        };
         assert_eq!(from_toml(&to_toml(&c), &base()), Ok(c));
     }
 

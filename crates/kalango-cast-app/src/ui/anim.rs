@@ -46,11 +46,7 @@ impl Anims {
         let last = self.last_us.clone();
         self.owner.add_tick_callback(move |_, clock| {
             let now = clock.frame_time();
-            let dt = if last.get() == 0 {
-                1.0 / 60.0
-            } else {
-                ((now - last.get()) as f64 / 1e6).clamp(0.0, 0.1)
-            };
+            let dt = if last.get() == 0 { 1.0 / 60.0 } else { ((now - last.get()) as f64 / 1e6).clamp(0.0, 0.1) };
             last.set(now);
             // steps may add new animations: run a taken list, then put back the ones still alive
             let mut current = std::mem::take(&mut *live.borrow_mut());
@@ -169,13 +165,7 @@ impl Anims {
     }
 
     /// A metric counting from what it shows to `to` (ease-out, 600 ms); reduced motion shows the final value.
-    pub fn count(
-        &self,
-        label: &gtk::Label,
-        from: f64,
-        to: f64,
-        fmt: impl Fn(f64) -> String + 'static,
-    ) {
+    pub fn count(&self, label: &gtk::Label, from: f64, to: f64, fmt: impl Fn(f64) -> String + 'static) {
         if motion::reduced() || (from - to).abs() < 0.5 {
             label.set_text(&fmt(to));
             return;

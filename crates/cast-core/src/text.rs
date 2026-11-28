@@ -114,11 +114,29 @@ mod tests {
             assert!(is_unsafe_char(c), "U+{:04X}", c as u32);
         }
         // the ranges the 4th critic named: format characters, lookalike spaces, the object replacement character
-        for c in ['\u{0890}', '\u{0891}', '\u{110CD}', '\u{13430}', '\u{13438}', '\u{1343F}', '\u{00A0}', '\u{2000}', '\u{2005}', '\u{200A}', '\u{202F}', '\u{205F}', '\u{3000}', '\u{2800}', '\u{FFFC}'] {
+        for c in [
+            '\u{0890}',
+            '\u{0891}',
+            '\u{110CD}',
+            '\u{13430}',
+            '\u{13438}',
+            '\u{1343F}',
+            '\u{00A0}',
+            '\u{2000}',
+            '\u{2005}',
+            '\u{200A}',
+            '\u{202F}',
+            '\u{205F}',
+            '\u{3000}',
+            '\u{2800}',
+            '\u{FFFC}',
+        ] {
             assert!(is_unsafe_char(c), "U+{:04X}", c as u32);
         }
         // every character of the Cf ranges listed is unsafe, walked one by one
-        for (a, b) in [(0x0600, 0x0605), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0x13430, 0x1343F), (0xE0001, 0xE007F)] {
+        for (a, b) in
+            [(0x0600, 0x0605), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0x13430, 0x1343F), (0xE0001, 0xE007F)]
+        {
             for u in a..=b {
                 let c = char::from_u32(u).unwrap();
                 assert!(is_unsafe_char(c), "U+{u:04X}");

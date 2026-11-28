@@ -263,12 +263,7 @@ textview, textview text { background: @k_field; color: @k_text2; }
 
 /// The full stylesheet for a theme.
 pub fn css(light: bool) -> String {
-    format!(
-        "{}{}{}",
-        if light { LIGHT } else { DARK },
-        if light { SELECT_LIGHT } else { SELECT_DARK },
-        RULES,
-    )
+    format!("{}{}{}", if light { LIGHT } else { DARK }, if light { SELECT_LIGHT } else { SELECT_DARK }, RULES,)
 }
 
 /// Light when asked (`KALANGO_CAST_TEMA=claro`) or when the system says so; dark otherwise (the KalangoOS default).

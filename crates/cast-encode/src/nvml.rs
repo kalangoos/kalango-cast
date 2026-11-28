@@ -41,7 +41,9 @@ impl Nvml {
             }
             let mut buf = [0 as std::ffi::c_char; 96];
             let name = match name_fn {
-                Some(f) if f(device, buf.as_mut_ptr(), buf.len() as u32) == 0 => std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned(),
+                Some(f) if f(device, buf.as_mut_ptr(), buf.len() as u32) == 0 => {
+                    std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+                }
                 _ => String::new(),
             };
             Some(Nvml { _lib: lib, device, utilization, encoder, memory, name })

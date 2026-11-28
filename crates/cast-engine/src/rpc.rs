@@ -337,7 +337,11 @@ impl Running for Recorder {
         Recorder::mark(self, label)
     }
     fn set_paused(&self, paused: bool) -> Result<(), String> {
-        if paused { Recorder::pause(self) } else { Recorder::resume(self) }
+        if paused {
+            Recorder::pause(self)
+        } else {
+            Recorder::resume(self)
+        }
     }
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         Recorder::replay_snapshot(self)
@@ -838,18 +842,22 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
         // each sound also in a file of its own: said, since it is more files with the person's sound
         facts.push((
             tr("ISO sound files"),
-            if o.overwrite { tr("one per sound, next to the file (replacing the ones of the same name)") } else { tr("one per sound, next to the file") }.to_string(),
+            if o.overwrite {
+                tr("one per sound, next to the file (replacing the ones of the same name)")
+            } else {
+                tr("one per sound, next to the file")
+            }
+            .to_string(),
         ));
     }
     if o.replay_s > 0 {
         // the last seconds kept in memory: said, since they can become a clip without another approval
-        facts.push((tr("Replay buffer"), trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", o.replay_s.to_string())])));
+        facts.push((
+            tr("Replay buffer"),
+            trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", o.replay_s.to_string())]),
+        ));
     }
-    facts
-    .iter()
-    .map(|(label, value)| format!("{label}: {value}"))
-    .collect::<Vec<_>>()
-    .join("\n")
+    facts.iter().map(|(label, value)| format!("{label}: {value}")).collect::<Vec<_>>().join("\n")
 }
 
 impl Daemon {
@@ -1164,7 +1172,8 @@ impl Daemon {
                         _ => return Err(app(tr("No recording is running").into())),
                     }
                 };
-                let summary = crate::replay::write_clip(&path, &config, &samples).map_err(|e| app(format!("{}: {e}", tr("The clip could not be saved"))))?;
+                let summary =
+                    crate::replay::write_clip(&path, &config, &samples).map_err(|e| app(format!("{}: {e}", tr("The clip could not be saved"))))?;
                 Ok(json!({"path": path.display().to_string(), "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
             }
             "record.pause" | "record.resume" => {
@@ -2012,7 +2021,10 @@ mod tests {
         assert!(describe(&o).lines().any(|l| l.starts_with(tr("ISO sound files"))), "{}", describe(&o));
         assert!(!describe(&o).contains(tr("Replay buffer")));
         o.overwrite = true;
-        assert!(describe(&o).contains(tr("one per sound, next to the file (replacing the ones of the same name)")), "the approval says the ISO files are replaced");
+        assert!(
+            describe(&o).contains(tr("one per sound, next to the file (replacing the ones of the same name)")),
+            "the approval says the ISO files are replaced"
+        );
         o.overwrite = false;
         o.replay_s = 120;
         assert!(describe(&o).lines().any(|l| l.starts_with(tr("Replay buffer")) && l.contains("120")), "the approval says the replay buffer");

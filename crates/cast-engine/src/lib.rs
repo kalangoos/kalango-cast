@@ -10,8 +10,8 @@
 //! run it in-process.
 
 pub mod recorder;
-pub mod rpc;
 pub mod replay;
+pub mod rpc;
 pub mod stats;
 
 pub use recorder::{AudioChoice, RecordOptions, Recorder};
