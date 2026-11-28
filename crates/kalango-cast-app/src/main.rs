@@ -1,6 +1,7 @@
 //! Kalango Cast's app: the studio window of the recording engine (`kalango-castd`).
 
 mod add_source;
+mod after_recording;
 mod app;
 mod client;
 mod daemon;

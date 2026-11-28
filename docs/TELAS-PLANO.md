@@ -37,12 +37,16 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
 ## Andamento
 - [x] Casca (trilho, barra, tokens, widgets, ícones do desenho) — `ui/`, `studio.rs`.
 - [x] Estúdio largo: geometria a 0–1 px do desenho (`KALANGO_CAST_GEOMETRIA`), Fontes reais com o estilo do desenho.
-- [ ] Estados: o quadro "Estados" é um catálogo de avisos dentro do Estúdio (sem encoder de hardware → OpenH264,
+- [x] Estados: o quadro "Estados" é um catálogo de avisos dentro do Estúdio (sem encoder de hardware → OpenH264,
       captura negada, disco quase cheio, transmissão caiu, ilha da barra). Fazer o `banner` com o cartão de aviso do
       desenho (560 px, borda ouro = atenção, coral = erro) e os textos reais do motor.
 - [x] Primeiro uso (3 passos, dados reais: perfis, sonda de encoders, fontes).
-- [ ] Adicionar fonte (+ aprovação do sistema),
-      Pós-gravação, Recuperação após falha, Desempenho, Gravação ISO.
+- [x] Adicionar fonte (12 tipos; Tela/Janela/Microfone/Som do sistema reais) + aprovação do sistema (texto exato do
+      serviço, "Só agora") + escurecer atrás dos diálogos. `fa0ecc8`.
+- [x] Pós-gravação: MP4 da pasta de saída (lista, player, Mostrar na pasta, Abrir em FilmCraft/EffectCraft/
+      SoundCraft instalados); capítulos/destaques/títulos dizem que dependem do Diretor IA. Captura com arquivos de
+      teste: `VIDEOS=~/.cache/cast-teste-videos kalango-cast-ver …`.
+- [ ] Recuperação após falha, Desempenho, Gravação ISO.
 - [ ] Telas sem motor com a ESTRUTURA do desenho e o estado vazio verdadeiro dentro (não a página genérica):
       Áudio, Controle, Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
 - [ ] Estreito (960 px), tema claro, comparação de pixel (ouro com `figcraft-cli export`).

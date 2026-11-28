@@ -828,8 +828,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     studio.append(&banner);
     studio.append(&studio_body);
     stack.add_named(&studio, Some(Section::Studio.key()));
+    let out_folder = std::rc::Rc::new(std::cell::RefCell::new(crate::app::default_folder()));
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
-        if s != Section::Studio {
+        if s == Section::AfterRecording {
+            stack.add_named(&crate::after_recording::page(&window, out_folder.clone()), Some(s.key()));
+        } else if s != Section::Studio {
             stack.add_named(&later_page(s), Some(s.key()));
         }
     }
@@ -933,6 +936,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         mic_switch,
         cursor_check,
         scrim,
+        out_folder,
         file_label,
     }
 }
