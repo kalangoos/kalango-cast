@@ -32,7 +32,7 @@ pub fn sidecar(recording: &Path) -> PathBuf {
 /// Writes the markers next to the recording: a new private file beside it, then renamed over the old one (never a
 /// half-written file, never through a link).
 /// `ino` is the recording file's inode: [`read`] ignores markers written for another file at that name.
-pub fn write(recording: &Path, ino: Option<u64>, markers: &[Marker]) -> io::Result<()> {
+pub fn write(recording: &Path, ino: u64, markers: &[Marker]) -> io::Result<()> {
     let target = sidecar(recording);
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(target.file_name().unwrap_or_default());
@@ -44,6 +44,15 @@ pub fn write(recording: &Path, ino: Option<u64>, markers: &[Marker]) -> io::Resu
     f.write_all(&body)?;
     f.sync_all()?;
     std::fs::rename(&tmp, &target)
+}
+
+/// Removes the markers file of `recording` (a regular file only): a new recording at a name where an older one, deleted
+/// since, had markers.
+pub fn forget(recording: &Path) {
+    let p = sidecar(recording);
+    if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /// The markers of a recording (none when there is no file or it is not a markers file).
@@ -106,14 +115,16 @@ mod tests {
         let d = dir("rt");
         let rec = d.join("Cast 2026-11-28.mp4");
         let ms = vec![Marker { at_s: 31.0, label: "Pergunta \"static\"".into() }, Marker { at_s: 12.5, label: "Abertura".into() }];
-        write(&rec, None, &ms).unwrap();
+        std::fs::write(&rec, b"the recording").unwrap();
+        let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&rec).unwrap());
+        write(&rec, ino, &ms).unwrap();
         assert_eq!(sidecar(&rec), d.join("Cast 2026-11-28.mp4.marcadores.json"));
         let back = read(&rec);
         assert_eq!(back.iter().map(|m| m.at_s).collect::<Vec<_>>(), vec![12.5, 31.0]);
         // written again whole, no temporary file left
-        write(&rec, None, &back[..1]).unwrap();
+        write(&rec, ino, &back[..1]).unwrap();
         assert_eq!(read(&rec).len(), 1);
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "the recording and its markers, no temporary file");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -125,7 +136,7 @@ mod tests {
         let rec = d.join("a.mp4");
         std::fs::write(&rec, b"old").unwrap();
         let old_ino = std::fs::metadata(&rec).unwrap().ino();
-        write(&rec, Some(old_ino), &[Marker { at_s: 1.0, label: "old".into() }]).unwrap();
+        write(&rec, old_ino, &[Marker { at_s: 1.0, label: "old".into() }]).unwrap();
         assert_eq!(read(&rec).len(), 1);
         // a new recording at the same name (a new file: another inode)
         let tmp = d.join(".a.new");

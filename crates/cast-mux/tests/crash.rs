@@ -297,3 +297,18 @@ fn recovery_refuses_what_is_not_an_interrupted_recording_of_ours() {
     assert!(cast_mux::recover::finish_interrupted(&link, &keep).is_err(), "a link is never followed");
     assert!(!inspect_file(&target).unwrap().has_mfra, "the link's target is untouched");
 }
+
+/// The kept tails' folder as a link: nothing is deleted where it points.
+#[test]
+fn cleaning_never_goes_through_a_link() {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-link");
+    let _ = std::fs::remove_dir_all(&base);
+    let target = base.join("elsewhere");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("someone.cauda"), b"x").unwrap();
+    let link = base.join(".recuperação");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(cast_mux::recover::clean_kept(&link, std::time::Duration::ZERO), 0);
+    assert!(target.join("someone.cauda").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}

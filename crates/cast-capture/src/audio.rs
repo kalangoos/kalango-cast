@@ -65,11 +65,17 @@ impl AudioCapture {
                 }
             })
             .map_err(|e| CaptureError(e.to_string()))?;
-        match ready_rx.recv() {
+        // never wait forever (a PipeWire that does not answer would freeze whoever started this, a window included):
+        // after 5 s the capture is told to quit and the start is an error
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(AudioCapture { quit: quit_tx, thread: Some(thread) }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = quit_tx.send(());
+                Err(CaptureError("PipeWire did not answer in 5 s".into()))
             }
             Err(_) => Err(CaptureError("audio thread".into())),
         }

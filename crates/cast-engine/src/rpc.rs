@@ -836,7 +836,10 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
     ];
     if o.iso_audio {
         // each sound also in a file of its own: said, since it is more files with the person's sound
-        facts.push((tr("ISO sound files"), tr("one per sound, next to the file").to_string()));
+        facts.push((
+            tr("ISO sound files"),
+            if o.overwrite { tr("one per sound, next to the file (replacing the ones of the same name)") } else { tr("one per sound, next to the file") }.to_string(),
+        ));
     }
     if o.replay_s > 0 {
         // the last seconds kept in memory: said, since they can become a clip without another approval
@@ -2008,6 +2011,9 @@ mod tests {
         o.iso_audio = true;
         assert!(describe(&o).lines().any(|l| l.starts_with(tr("ISO sound files"))), "{}", describe(&o));
         assert!(!describe(&o).contains(tr("Replay buffer")));
+        o.overwrite = true;
+        assert!(describe(&o).contains(tr("one per sound, next to the file (replacing the ones of the same name)")), "the approval says the ISO files are replaced");
+        o.overwrite = false;
         o.replay_s = 120;
         assert!(describe(&o).lines().any(|l| l.starts_with(tr("Replay buffer")) && l.contains("120")), "the approval says the replay buffer");
         assert!(parse_start(&json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": "/tmp/a.mp4", "iso_audio": "yes"})).is_err());

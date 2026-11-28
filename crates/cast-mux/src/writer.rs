@@ -472,6 +472,11 @@ impl Writer {
         })
     }
 
+    /// Fragments written (and, with `sync`, on disk): a recording with one is a playable file.
+    pub fn fragments(&self) -> u32 {
+        self.seq
+    }
+
     /// Bytes written so far.
     pub fn bytes(&self) -> u64 {
         self.end

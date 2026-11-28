@@ -70,6 +70,7 @@
   "new file (overwrite allowed, nothing there now)": "arquivo novo (substituir permitido, não há nada ali agora)",
   "off": "desligado",
   "one per sound, next to the file": "um por som, ao lado do arquivo",
+  "one per sound, next to the file (replacing the ones of the same name)": "um por som, ao lado do arquivo (substituindo os de mesmo nome)",
   "recording stopped: {path}": "gravação encerrada: {path}",
   "refused: the file already exists": "recusado: o arquivo já existe",
   "shown": "visível",

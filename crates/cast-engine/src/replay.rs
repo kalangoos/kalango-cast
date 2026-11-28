@@ -169,7 +169,7 @@ mod tests {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn replay_memory() {
-        for (kbps, fps, name) in [(6_000u32, 30u64, "Trabalho/Podcast 6 Mbit/s"), (15_000, 60, "Gamer 15 Mbit/s")] {
+        for (kbps, fps, name) in [(3_000u32, 30u64, "Podcast 3 Mbit/s"), (6_000, 30, "Trabalho 6 Mbit/s"), (15_000, 60, "Gamer 15 Mbit/s")] {
             let before = crate::stats::rss_mb();
             let mut r = Ring::new(120, Ring::bytes_for(120, kbps));
             let reserved = Ring::bytes_for(120, kbps) as f64 / 1e6;

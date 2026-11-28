@@ -334,4 +334,22 @@ mod tests {
         assert_eq!(p.media_ns(&clock, 9_000), Some(4_000), "right after: continues where the pause began");
         assert_eq!(p.media_ns(&clock, 10_000), Some(5_000));
     }
+
+    #[test]
+    fn a_poisoned_pause_lock_still_gives_the_pauses() {
+        let clock = MediaClock::with_origin(0);
+        let p = std::sync::Arc::new(Pauses::default());
+        assert!(p.pause(1_000));
+        let p2 = p.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = p2.inner.lock().unwrap();
+            panic!("a capture thread panicked holding the lock");
+        })
+        .join();
+        assert!(p.inner.is_poisoned());
+        assert!(p.is_paused(), "still paused");
+        assert_eq!(p.media_ns(&clock, 500), Some(500), "media before the pause is still placed (not dropped)");
+        assert!(p.resume(2_000));
+        assert_eq!(p.media_ns(&clock, 3_000), Some(2_000));
+    }
 }
