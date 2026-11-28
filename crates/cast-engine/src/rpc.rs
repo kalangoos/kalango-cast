@@ -1114,6 +1114,11 @@ impl Daemon {
                 }
             }
             "record.pause" | "record.resume" => {
+                // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
+                // the registered handler (the app the person uses) may take it, never another program of the user
+                if method == "record.resume" {
+                    self.may_decide(ctx)?;
+                }
                 let slot = lock(&self.core.slot);
                 match &*slot {
                     Slot::Running { rec, .. } => {
@@ -1367,6 +1372,26 @@ mod tests {
         assert!(paused.load(Ordering::SeqCst));
         assert!(call(&d, "record.pause", json!({}))["error"].is_object(), "twice is an error");
         assert_eq!(call(&d, "record.resume", json!({}))["result"]["paused"], false);
+        assert!(!paused.load(Ordering::SeqCst));
+    }
+
+    /// Resuming captures again: with a handler registered, only the handler may; pausing stays open to anyone.
+    #[test]
+    fn only_the_registered_handler_resumes() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let fake = Arc::new(Mutex::new(Some(Fake { path: "/home/me/Videos/h.mp4".into(), paused: paused.clone(), ..Fake::default() })));
+        let d = Daemon::default().with_consent(Consent::Allow).with_handler_secret(SECRET.into()).with_starter(Arc::new(move |_, _| {
+            fake.lock().unwrap().take().map(|f| Box::new(f) as Box<dyn Running>).ok_or_else(|| StartError::environment("no encoder"))
+        }));
+        let me = my_uid();
+        let (ui, _ui_in) = conn(1, me);
+        let (other, _other_in) = conn(2, me);
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/h.mp4"))).get("result").is_some());
+        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true, "anyone may stop capturing");
+        assert_eq!(call_from(&d, &other, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "another program may not capture again");
+        assert!(paused.load(Ordering::SeqCst), "still paused");
+        assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false);
         assert!(!paused.load(Ordering::SeqCst));
     }
 

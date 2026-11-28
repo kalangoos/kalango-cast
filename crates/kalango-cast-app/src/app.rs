@@ -284,12 +284,19 @@ impl App {
         });
         let app = self.clone();
         self.w.folder_btn.connect_clicked(move |_| app.choose_folder());
-        // the pause button: pauses, or resumes when paused (the next status says which)
-        self.w.pause_btn.connect_clicked(|b| {
-            let method = if b.has_css_class("paused") { "record.resume" } else { "record.pause" };
-            std::thread::spawn(move || {
+        // the pause button: pauses, or resumes when paused (the next status says which); resuming goes on the
+        // registered connection (the daemon takes it from there only)
+        let app = self.clone();
+        self.w.pause_btn.connect_clicked(move |b| {
+            if b.has_css_class("paused") {
+                if let Err(e) = app.link.resume() {
+                    eprintln!("{e}");
+                }
+                return;
+            }
+            std::thread::spawn(|| {
                 if let Some(socket) = client::default_socket() {
-                    let _ = client::call(&socket, method, json!({}), Duration::from_secs(3));
+                    let _ = client::call(&socket, "record.pause", json!({}), Duration::from_secs(3));
                 }
             });
         });

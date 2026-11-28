@@ -104,6 +104,7 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
 const REGISTER_ID: u64 = 1;
 const APPROVE_ID: u64 = 2;
 const DENY_ID: u64 = 3;
+const RESUME_ID: u64 = 4;
 
 /// The registered connection: approvals and denials go out on it (the daemon accepts them from it only).
 #[derive(Clone)]
@@ -124,6 +125,14 @@ impl EventLink {
 
     pub fn deny(&self, token: &str) -> Result<(), String> {
         self.send(DENY_ID, "consent.deny", token)
+    }
+
+    /// Resumes a paused recording: on this connection, since the daemon takes resuming (capturing again) only from
+    /// the registered handler.
+    pub fn resume(&self) -> Result<(), String> {
+        let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
+        let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
+        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": RESUME_ID, "method": "record.resume", "params": {}})).map_err(|e| e.to_string())
     }
 }
 
