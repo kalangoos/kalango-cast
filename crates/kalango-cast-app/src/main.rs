@@ -3,6 +3,7 @@
 mod add_source;
 mod after_recording;
 mod app;
+mod audio;
 mod client;
 mod daemon;
 mod first_use;

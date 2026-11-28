@@ -832,6 +832,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
             stack.add_named(&crate::after_recording::page(&window, out_folder.clone()), Some(s.key()));
+        } else if s == Section::Audio {
+            stack.add_named(&crate::audio::page(desktop_switch.clone(), mic_switch.clone()), Some(s.key()));
         } else if s == Section::Performance {
             stack.add_named(&crate::performance::page(), Some(s.key()));
         } else if s != Section::Studio && s != Section::Recording {

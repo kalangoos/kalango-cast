@@ -59,8 +59,11 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
       quanto cabe no ritmo, checklist real, Parar gravação pelo mesmo fluxo do Estúdio; ISO separado, pausa, replay e
       marcadores dizem que não estão no motor. Captura sem niri: `CASTD=~/.cache/cast-motor-falso/kalango-castd`
       (motor de mentira que só responde record.status; nunca usado em teste).
+- [x] Áudio: os dois sons que a gravação pega (microfone e som do computador) com nomes do PipeWire (wpctl),
+      medidores de pico reais (pw-record 8 kHz, só com a página aberta e o som ligado), M e a rota Gravação ligados aos
+      interruptores do Estúdio, Abrir no Kalango Audio; efeitos/fader/outras rotas no lugar, desligados.
 - [ ] Telas sem motor com a ESTRUTURA do desenho e o estado vazio verdadeiro dentro (não a página genérica):
-      Áudio, Controle, Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
+      Controle, Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
 - [ ] Estreito (960 px), tema claro, comparação de pixel (ouro com `figcraft-cli export`).
 
 ## Ferramentas
