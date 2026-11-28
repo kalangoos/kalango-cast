@@ -2863,6 +2863,20 @@ mod tests {
         assert!(pcm.capacity() >= 55_555, "from the pool");
     }
 
+    /// What the live has no room for goes back to its pool (no allocation per frame under congestion).
+    #[test]
+    fn a_refused_buffer_goes_back_to_its_pool() {
+        use crate::live::LiveIn;
+        let (tx, _rx) = mpsc::sync_channel::<LiveIn>(1);
+        let (video_back, video_pool) = mpsc::channel::<Vec<u8>>();
+        let (sound_back, sound_pool) = mpsc::channel::<Vec<f32>>();
+        offer_live(&tx, LiveIn::Video { body: vec![1], pts_ns: 0, key: true }, &video_back, Some(&sound_back));
+        offer_live(&tx, LiveIn::Video { body: Vec::with_capacity(4321), pts_ns: 1, key: false }, &video_back, Some(&sound_back));
+        assert!(video_pool.try_recv().is_ok_and(|b| b.capacity() >= 4321), "the refused frame's buffer came back");
+        offer_live(&tx, LiveIn::Pcm { track: 0, pts_ns: 0, pcm: Vec::with_capacity(777) }, &video_back, Some(&sound_back));
+        assert!(sound_pool.try_recv().is_ok_and(|b| b.capacity() >= 777), "and the sound's");
+    }
+
     /// Ending the live stops the sound tap, tells the writer, and ends the connections; only once.
     #[test]
     fn ending_the_live_stops_its_taps() {

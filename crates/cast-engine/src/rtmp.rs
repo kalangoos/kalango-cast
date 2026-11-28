@@ -145,6 +145,30 @@ pub struct Publisher {
     deadline: Option<std::time::Instant>,
 }
 
+impl Publisher {
+    /// Reads all of `buf`. While connecting, never past the deadline, however slowly the server drips its bytes: each
+    /// read waits at most what is left of it.
+    fn read_full(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let mut got = 0;
+        while got < buf.len() {
+            if let Some(d) = self.deadline {
+                let left = d.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, cast_core::tr("the server did not answer in time")));
+                }
+                self.sock.tcp().set_read_timeout(Some(left))?;
+            }
+            match self.sock.read(&mut buf[got..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
 fn bad(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.to_string())
 }
@@ -172,9 +196,22 @@ impl Publisher {
         tls: Option<Arc<rustls::ClientConfig>>,
         watch: Option<&std::sync::Mutex<Option<TcpStream>>>,
     ) -> io::Result<Publisher> {
+        Self::connect_stoppable(target, key, timeout, tls, watch, None)
+    }
+
+    /// [`Publisher::connect_watched`] that gives up as soon as `stop` is set (checked once the TCP connection exists,
+    /// so a live that ended while the connection was still being made never goes on with it).
+    pub fn connect_stoppable(
+        target: &Target,
+        key: &str,
+        timeout: Duration,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        watch: Option<&std::sync::Mutex<Option<TcpStream>>>,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Publisher> {
         // a connect never waits longer than `timeout` per address (an unreachable host would otherwise hold for minutes)
         use std::net::ToSocketAddrs;
-        let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
+        let mut last = io::Error::new(io::ErrorKind::NotFound, cast_core::tr("the server's address was not found"));
         let mut sock = None;
         for addr in (target.host.as_str(), target.port).to_socket_addrs()? {
             match TcpStream::connect_timeout(&addr, timeout) {
@@ -188,6 +225,10 @@ impl Publisher {
         let sock = sock.ok_or(last)?;
         if let Some(w) = watch {
             *w.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sock.try_clone().ok();
+        }
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, cast_core::tr("the live ended")));
         }
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
@@ -252,14 +293,14 @@ impl Publisher {
         self.sock.write_all(&[3])?;
         self.sock.write_all(&c1)?;
         let mut s0s1 = vec![0u8; 1 + 1536];
-        self.sock.read_exact(&mut s0s1)?;
+        self.read_full(&mut s0s1)?;
         if s0s1[0] != 3 {
             return Err(bad(cast_core::tr("the server does not speak RTMP 3")));
         }
         // C2: S1 back
         self.sock.write_all(&s0s1[1..])?;
         let mut s2 = vec![0u8; 1536];
-        self.sock.read_exact(&mut s2)?;
+        self.read_full(&mut s2)?;
         Ok(())
     }
 
@@ -300,17 +341,17 @@ impl Publisher {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, cast_core::tr("the server did not answer in time")));
             }
             let mut b = [0u8; 1];
-            self.sock.read_exact(&mut b)?;
+            self.read_full(&mut b)?;
             let fmt = b[0] >> 6;
             let csid = match b[0] & 0x3f {
                 0 => {
                     let mut x = [0u8; 1];
-                    self.sock.read_exact(&mut x)?;
+                    self.read_full(&mut x)?;
                     64 + u32::from(x[0])
                 }
                 1 => {
                     let mut x = [0u8; 2];
-                    self.sock.read_exact(&mut x)?;
+                    self.read_full(&mut x)?;
                     64 + u32::from(x[0]) + 256 * u32::from(x[1])
                 }
                 n => u32::from(n),
@@ -321,7 +362,7 @@ impl Publisher {
             let mut st = self.streams.remove(&csid).unwrap_or_default();
             let header_len = [11usize, 7, 3, 0][fmt as usize];
             let mut h = [0u8; 11];
-            self.sock.read_exact(&mut h[..header_len])?;
+            self.read_full(&mut h[..header_len])?;
             if header_len >= 3 {
                 st.timestamp = u32::from_be_bytes([0, h[0], h[1], h[2]]);
             }
@@ -338,7 +379,7 @@ impl Publisher {
             }
             if st.timestamp == 0x00ff_ffff {
                 let mut x = [0u8; 4];
-                self.sock.read_exact(&mut x)?;
+                self.read_full(&mut x)?;
             }
             if st.length > MAX_MESSAGE {
                 return Err(bad(cast_core::tr("a message from the server is too big")));
@@ -351,7 +392,7 @@ impl Publisher {
             let want =
                 st.length.checked_sub(st.partial.len()).ok_or_else(|| bad(cast_core::tr("a chunk does not fit its message")))?.min(self.in_chunk);
             let mut part = vec![0u8; want];
-            self.sock.read_exact(&mut part)?;
+            self.read_full(&mut part)?;
             st.partial.extend_from_slice(&part);
             if st.partial.len() < st.length {
                 self.streams.insert(csid, st);
@@ -407,8 +448,9 @@ impl Publisher {
             match field("code") {
                 Some(c) if c == code => return Ok(()),
                 Some(c) if field("level").as_deref() == Some("error") => {
+                    // whole (the destination takes the key out, then cuts it): cut first, a key could be left half shown
                     let said = format!("{c}: {}", field("description").unwrap_or_default());
-                    return Err(bad(&cast_core::text::escape_unsafe(&said.chars().take(300).collect::<String>())));
+                    return Err(bad(&cast_core::text::escape_unsafe(&said)));
                 }
                 _ => {}
             }

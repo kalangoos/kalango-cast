@@ -224,3 +224,101 @@ fn a_server_that_never_answers_is_given_up_on() {
     live.stop();
     assert!(t0.elapsed() < Duration::from_secs(3), "the end of the live waited {:?}", t0.elapsed());
 }
+
+/// A server that drips its handshake one byte at a time: the connect gives up at its deadline, and ending the live
+/// meanwhile returns at once.
+#[test]
+fn a_dripping_handshake_is_given_up_on() {
+    use std::io::{Read, Write};
+    let drip = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten().take(4) {
+                std::thread::spawn(move || {
+                    let mut c = c;
+                    let mut b = [0u8; 64];
+                    let _ = c.read(&mut b);
+                    for _ in 0..200 {
+                        if c.write_all(&[3]).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                });
+            }
+        });
+        port
+    };
+    let port = drip();
+    let target = cast_engine::rtmp::parse_url(&format!("rtmp://127.0.0.1:{port}/live")).unwrap();
+    let t0 = Instant::now();
+    assert!(cast_engine::rtmp::Publisher::connect(&target, "k", Duration::from_secs(1)).is_err());
+    assert!(t0.elapsed() < Duration::from_secs(5), "the connect took {:?}", t0.elapsed());
+    let port = drip();
+    let (rv, _keep_v) = mpsc::channel();
+    let (rp, _keep_p) = mpsc::channel();
+    let live =
+        Live::start(vec![Destination { name: "Gotas".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let t0 = Instant::now();
+    live.stop();
+    assert!(t0.elapsed() < cast_engine::live::STOP_WAIT + Duration::from_secs(1), "the end of the live waited {:?}", t0.elapsed());
+}
+
+/// Nobody listens: the tries follow the growing wait (1, 2, 4 s…), never a storm of reconnections.
+#[test]
+fn reconnections_wait_longer_each_time() {
+    let port = free_port();
+    let (rv, _keep_v) = mpsc::channel();
+    let (rp, _keep_p) = mpsc::channel();
+    let live =
+        Live::start(vec![Destination { name: "Fechado".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
+    std::thread::sleep(Duration::from_millis(4500));
+    let tries = live.status()[0].reconnects;
+    live.stop();
+    assert!((2..=4).contains(&tries), "{tries} tries in 4.5 s (1 + 2 s waits)");
+}
+
+/// A server that answers the publication with an error that repeats the stream key: the key never reaches the status.
+#[test]
+fn the_key_never_reaches_the_status() {
+    use cast_mux::flv::amf0::{encode, Value::*};
+    use std::io::Write;
+    let key = "live_123456789_SECRETKEYabcdefghij";
+    let port = fake_server(move |mut c| {
+        let mut b = chunk(20, &encode(&[String("_result".into()), Number(1.0), Null, Null]));
+        b.extend(chunk(20, &encode(&[String("_result".into()), Number(4.0), Null, Number(1.0)])));
+        let filler = "x".repeat(280);
+        b.extend(chunk(
+            20,
+            &encode(&[
+                String("onStatus".into()),
+                Number(0.0),
+                Null,
+                Object(vec![
+                    ("level".into(), String("error".into())),
+                    ("code".into(), String("NetStream.Publish.BadName".into())),
+                    ("description".into(), String(format!("{filler} stream {key} is not allowed"))),
+                ]),
+            ]),
+        ));
+        let _ = c.write_all(&b);
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let (rv, _keep_v) = mpsc::channel();
+    let (rp, _keep_p) = mpsc::channel();
+    let live =
+        Live::start(vec![Destination { name: "Eco".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: key.into() }], 0, rv, rp).unwrap();
+    let t0 = Instant::now();
+    while live.status()[0].error.is_none() && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let st = live.status();
+    live.stop();
+    let shown = format!("{st:?}");
+    assert!(st[0].error.is_some(), "{shown}");
+    for part in [key, &key[..12], &key[key.len() - 12..]] {
+        assert!(!shown.contains(part), "a piece of the key in the status: {shown}");
+    }
+}

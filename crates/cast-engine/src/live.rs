@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cast_mux::flv;
@@ -141,9 +140,13 @@ const DEST_QUEUE: usize = 512;
 /// Messages the hub may hold from the recorder.
 pub const HUB_QUEUE: usize = 1024;
 
+/// The longest the live's end waits for its threads.
+pub const STOP_WAIT: Duration = Duration::from_secs(2);
+
 pub struct Live {
     tx: SyncSender<LiveIn>,
-    hub: Option<JoinHandle<()>>,
+    /// Says when the hub and every destination's thread are done.
+    ended: Receiver<()>,
     names: Vec<String>,
     dests: Vec<Arc<DestShared>>,
     stop: Arc<AtomicBool>,
@@ -182,16 +185,18 @@ impl Live {
         }
         let (tx, rx) = mpsc::sync_channel::<LiveIn>(HUB_QUEUE);
         let stop_hub = stop.clone();
-        let hub = std::thread::Builder::new()
+        let (ended_tx, ended) = mpsc::channel::<()>();
+        std::thread::Builder::new()
             .name("cast-live".into())
             .spawn(move || {
                 hub(rx, outs, tracks, recycle_video, recycle_pcm, stop_hub);
                 for t in threads {
                     let _ = t.join();
                 }
+                let _ = ended_tx.send(());
             })
             .map_err(|e| e.to_string())?;
-        Ok(Live { tx, hub: Some(hub), names: dests.into_iter().map(|d| d.name).collect(), dests: shared, stop })
+        Ok(Live { tx, ended, names: dests.into_iter().map(|d| d.name).collect(), dests: shared, stop })
     }
 
     /// Where the recorder hands frames and sound (never blocks: `try_send`).
@@ -233,9 +238,9 @@ impl Live {
         }
         let (dead, _) = mpsc::sync_channel(1);
         drop(std::mem::replace(&mut self.tx, dead));
-        if let Some(h) = self.hub.take() {
-            let _ = h.join();
-        }
+        // the threads end on their own (a TCP connect still being made takes at most its 5 s, then sees the stop): the
+        // live's end never waits for them more than 2 s
+        let _ = self.ended.recv_timeout(STOP_WAIT);
         self.status()
     }
 }
@@ -486,9 +491,14 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
         } else {
             None
         };
-        let mut p = match Publisher::connect_watched(&target, &key, Duration::from_secs(5), tls, Some(&s.sock)) {
+        let mut p = match Publisher::connect_stoppable(&target, &key, Duration::from_secs(5), tls, Some(&s.sock), Some(&stop)) {
             Ok(p) => p,
             Err(e) => {
+                // that connection's socket goes now (the server sees the end at once, not at the next try)
+                *lock(&s.sock) = None;
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 set("reconnecting", Some(redact(&e.to_string(), &key)), None);
                 backoff = next_backoff(backoff, Duration::ZERO);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -569,6 +579,7 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 break;
             }
             Err(e) => {
+                *lock(&s.sock) = None;
                 set("reconnecting", Some(redact(&e.to_string(), &key)), None);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
                 backoff = next_backoff(backoff, up.elapsed());
