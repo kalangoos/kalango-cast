@@ -31,14 +31,15 @@ pub fn sidecar(recording: &Path) -> PathBuf {
 
 /// Writes the markers next to the recording: a new private file beside it, then renamed over the old one (never a
 /// half-written file, never through a link).
-pub fn write(recording: &Path, markers: &[Marker]) -> io::Result<()> {
+/// `ino` is the recording file's inode: [`read`] ignores markers written for another file at that name.
+pub fn write(recording: &Path, ino: Option<u64>, markers: &[Marker]) -> io::Result<()> {
     let target = sidecar(recording);
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(target.file_name().unwrap_or_default());
     tmp_name.push(format!(".{}.tmp", std::process::id()));
     let tmp = target.with_file_name(tmp_name);
     let _ = std::fs::remove_file(&tmp);
-    let body = serde_json::to_vec_pretty(&serde_json::json!({ "marcadores": markers })).map_err(io::Error::other)?;
+    let body = serde_json::to_vec_pretty(&serde_json::json!({ "ino": ino, "marcadores": markers })).map_err(io::Error::other)?;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
     f.write_all(&body)?;
     f.sync_all()?;
@@ -54,6 +55,13 @@ pub fn read(recording: &Path) -> Vec<Marker> {
     }
     let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    // markers of another recording that had this name (deleted or replaced since): not this one's
+    if let Some(ino) = v.get("ino").and_then(serde_json::Value::as_u64) {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(recording).map(|m| m.ino()).ok() != Some(ino) {
+            return Vec::new();
+        }
+    }
     let mut out: Vec<Marker> = v
         .get("marcadores")
         .and_then(|m| serde_json::from_value::<Vec<Marker>>(m.clone()).ok())
@@ -98,14 +106,32 @@ mod tests {
         let d = dir("rt");
         let rec = d.join("Cast 2026-11-28.mp4");
         let ms = vec![Marker { at_s: 31.0, label: "Pergunta \"static\"".into() }, Marker { at_s: 12.5, label: "Abertura".into() }];
-        write(&rec, &ms).unwrap();
+        write(&rec, None, &ms).unwrap();
         assert_eq!(sidecar(&rec), d.join("Cast 2026-11-28.mp4.marcadores.json"));
         let back = read(&rec);
         assert_eq!(back.iter().map(|m| m.at_s).collect::<Vec<_>>(), vec![12.5, 31.0]);
         // written again whole, no temporary file left
-        write(&rec, &back[..1]).unwrap();
+        write(&rec, None, &back[..1]).unwrap();
         assert_eq!(read(&rec).len(), 1);
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Markers of a recording that had this name before (deleted, replaced) are not shown as the new one's.
+    #[test]
+    fn markers_of_another_file_at_the_name_are_not_this_ones() {
+        use std::os::unix::fs::MetadataExt;
+        let d = dir("ino");
+        let rec = d.join("a.mp4");
+        std::fs::write(&rec, b"old").unwrap();
+        let old_ino = std::fs::metadata(&rec).unwrap().ino();
+        write(&rec, Some(old_ino), &[Marker { at_s: 1.0, label: "old".into() }]).unwrap();
+        assert_eq!(read(&rec).len(), 1);
+        // a new recording at the same name (a new file: another inode)
+        let tmp = d.join(".a.new");
+        std::fs::write(&tmp, b"new").unwrap();
+        std::fs::rename(&tmp, &rec).unwrap();
+        assert!(read(&rec).is_empty(), "the old recording's chapters are not shown");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

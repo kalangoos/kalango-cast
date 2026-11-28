@@ -195,11 +195,21 @@ pub fn first_sample_ns(now: i64, delay_ticks: i64, rate_num: u32, rate_denom: u3
     now.saturating_sub(delay_ns).saturating_sub(length_ns)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: reading the next buffer panics (it must be caught by the guard, never reach PipeWire's C frames).
+    static PANIC_IN_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The samples of a buffer: (interleaved F32 samples, frames), or None for an empty or malformed buffer.
 ///
 /// # Safety
 /// `buf` must be a dequeued, not yet queued pw_buffer of a stream with the F32 stereo format, mapped (MAP_BUFFERS).
 unsafe fn buffer_samples<'a>(buf: *mut pw::sys::pw_buffer) -> Option<(&'a [f32], usize)> {
+    #[cfg(test)]
+    if PANIC_IN_READ.with(std::cell::Cell::get) {
+        panic!("injected panic reading the buffer");
+    }
     // SAFETY: guaranteed by the caller.
     let spa_buf = unsafe { (*buf).buffer };
     if spa_buf.is_null() {
@@ -318,6 +328,15 @@ mod tests {
         // SAFETY: as above.
         unsafe { deliver(&mut bad, &mut pwb, &t) };
         assert_eq!((got.load(Ordering::SeqCst), quits.get()), (480, 1), "nothing reaches a failed sink");
+
+        // a panic in reading the buffer itself (not in the sink) is caught by the guard too
+        let mut fresh = make(false);
+        PANIC_IN_READ.with(|p| p.set(true));
+        // SAFETY: as above.
+        unsafe { deliver(&mut fresh, &mut pwb, &t) };
+        PANIC_IN_READ.with(|p| p.set(false));
+        assert_eq!(failed.lock().unwrap().as_deref(), Some("injected panic reading the buffer"), "the sink is told");
+        assert_eq!(quits.get(), 2, "and the loop is stopped");
     }
 
     #[test]

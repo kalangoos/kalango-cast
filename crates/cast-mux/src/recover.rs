@@ -149,6 +149,12 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
 
 /// Removes kept tails older than `max_age` from `keep_dir` (only regular files named `*.cauda*` of this user).
 pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
+    // only a real folder of this user: a link there would make this delete in the folder it points to
+    // SAFETY: geteuid has no preconditions.
+    let ours = std::fs::symlink_metadata(keep_dir).is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() });
+    if !ours {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(keep_dir) else { return 0 };
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };

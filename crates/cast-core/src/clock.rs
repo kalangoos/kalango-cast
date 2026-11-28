@@ -165,7 +165,7 @@ struct PauseState {
 impl Pauses {
     /// Pauses at `now` (monotonic ns); false if already paused.
     pub fn pause(&self, now: u64) -> bool {
-        let Ok(mut s) = self.inner.lock() else { return false };
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if s.open.is_some() {
             return false;
         }
@@ -175,19 +175,20 @@ impl Pauses {
 
     /// Resumes at `now`; false if not paused.
     pub fn resume(&self, now: u64) -> bool {
-        let Ok(mut s) = self.inner.lock() else { return false };
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(start) = s.open.take() else { return false };
         s.done.push((start, now.max(start)));
         true
     }
 
     pub fn is_paused(&self) -> bool {
-        self.inner.lock().map(|s| s.open.is_some()).unwrap_or(false)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).open.is_some()
     }
 
     /// The media time of `monotonic_ns` with the pauses before it taken off; `None` inside a pause (left out).
     pub fn media_ns(&self, clock: &MediaClock, monotonic_ns: u64) -> Option<i64> {
-        let s = self.inner.lock().ok()?;
+        // a poisoned lock still has the pauses: media is never dropped silently because a thread panicked
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if s.open.is_some_and(|start| monotonic_ns >= start) {
             return None;
         }
@@ -205,7 +206,7 @@ impl Pauses {
     /// The media time now, or at the pause's start while paused (the recording's length so far).
     pub fn media_now(&self, clock: &MediaClock) -> i64 {
         let now = monotonic_ns();
-        let at = self.inner.lock().ok().and_then(|s| s.open).unwrap_or(now);
+        let at = self.inner.lock().unwrap_or_else(|e| e.into_inner()).open.unwrap_or(now);
         // the instant just before the pause's start is still recorded
         self.media_ns(clock, at.saturating_sub(1)).unwrap_or(0).max(0)
     }

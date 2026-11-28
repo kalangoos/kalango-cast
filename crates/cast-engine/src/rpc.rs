@@ -515,6 +515,21 @@ impl Daemon {
         self.core.push_to_handler(e)
     }
 
+    /// Whether `ctx` may resume a paused recording (capture again). Where the person approves recordings (`Ask`), only
+    /// the registered handler's connection, and never without one: no handler (a daemon started by hand, the handler's
+    /// connection gone) means no program can resume, not that every program can. With `Allow` the person chose that
+    /// any client of theirs may record, so any may resume.
+    fn may_resume(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
+        if self.consent == Consent::Allow {
+            return Ok(());
+        }
+        let slot = lock(&self.core.handler);
+        match (slot.as_ref(), ctx) {
+            (Some(h), Some(c)) if h.conn == c.id => Ok(()),
+            _ => Err((NOT_HANDLER, tr("Only Kalango Cast, open, can resume a paused recording (the person decides)").to_string())),
+        }
+    }
+
     /// Whether `ctx` may approve or deny: with a handler registered, only its connection; otherwise anyone who
     /// holds the code (the terminal flow).
     fn may_decide(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
@@ -1149,7 +1164,7 @@ impl Daemon {
                 // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
                 // the registered handler (the app the person uses) may take it, never another program of the user
                 if method == "record.resume" {
-                    self.may_decide(ctx)?;
+                    self.may_resume(ctx)?;
                 }
                 let slot = lock(&self.core.slot);
                 match &*slot {
@@ -1411,20 +1426,35 @@ mod tests {
     #[test]
     fn only_the_registered_handler_resumes() {
         let paused = Arc::new(AtomicBool::new(false));
-        let fake = Arc::new(Mutex::new(Some(Fake { path: "/home/me/Videos/h.mp4".into(), paused: paused.clone(), ..Fake::default() })));
-        let d = Daemon::default().with_consent(Consent::Allow).with_handler_secret(SECRET.into()).with_starter(Arc::new(move |_, _| {
-            fake.lock().unwrap().take().map(|f| Box::new(f) as Box<dyn Running>).ok_or_else(|| StartError::environment("no encoder"))
-        }));
+        let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
+        let rec = Box::new(Fake { path: "/home/me/Videos/h.mp4".into(), paused: paused.clone(), ..Fake::default() }) as Box<dyn Running>;
+        *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
         let me = my_uid();
         let (ui, _ui_in) = conn(1, me);
         let (other, _other_in) = conn(2, me);
         assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
-        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/h.mp4"))).get("result").is_some());
         assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true, "anyone may stop capturing");
         assert_eq!(call_from(&d, &other, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "another program may not capture again");
         assert!(paused.load(Ordering::SeqCst), "still paused");
         assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false);
         assert!(!paused.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn without_a_handler_nobody_resumes_where_the_person_approves() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let fake = Arc::new(Mutex::new(Some(Fake { path: "/home/me/Videos/n.mp4".into(), paused: paused.clone(), ..Fake::default() })));
+        let d = Daemon::default().with_consent(Consent::Ask).with_starter(Arc::new(move |_, _| {
+            fake.lock().unwrap().take().map(|f| Box::new(f) as Box<dyn Running>).ok_or_else(|| StartError::environment("no encoder"))
+        }));
+        // the recording runs (put in place as an approved start would)
+        let rec = Box::new(Fake { path: "/home/me/Videos/n.mp4".into(), paused: paused.clone(), ..Fake::default() }) as Box<dyn Running>;
+        *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
+        let (anyone, _in) = conn(7, my_uid());
+        assert_eq!(call_from(&d, &anyone, "record.pause", json!({}))["result"]["paused"], true);
+        assert_eq!(call_from(&d, &anyone, "record.resume", json!({}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call(&d, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "nor without a connection");
+        assert!(paused.load(Ordering::SeqCst), "still paused");
     }
 
     #[test]

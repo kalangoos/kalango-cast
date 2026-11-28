@@ -541,6 +541,8 @@ fn mux_thread(
     let MuxExtras { mut replay, iso_paths, mut swap } = extras;
     // the ISO sound files: one audio-only writer per track; one that fails stops alone, the recording goes on
     let mut iso: Vec<Option<Writer>> = Vec::new();
+    // ISO files that replace old ones (temporary, final), put in place with the main file
+    let mut iso_swaps: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut open = Some(open);
     // the file's configuration, for the replay clips
     let mut file_config: Option<cast_mux::Config> = None;
@@ -574,7 +576,17 @@ fn mux_thread(
                 for (i, p) in iso_paths.iter().enumerate() {
                     let Some(track) = audio.get(i) else { break };
                     let c = cast_mux::Config { video: None, audio: vec![track.clone()], fragment_ns: KEYFRAME_NS, sync: true };
-                    iso.push(match Writer::create(p, &c, false) {
+                    // replacing a recording (approved overwrite) replaces its ISO files the same way: written beside
+                    // them, put in place with the main file at its first frame
+                    let opened = if swap.is_some() && std::fs::symlink_metadata(p).is_ok() {
+                        cast_mux::open_replacement(p).and_then(|(f, tmp)| {
+                            iso_swaps.push((tmp, p.clone()));
+                            Writer::from_file(f, &c)
+                        })
+                    } else {
+                        Writer::create(p, &c, false)
+                    };
+                    iso.push(match opened {
                         Ok(w) => Some(w),
                         Err(e) => {
                             note_iso_error(&error, &counters, format!("{}: {e}", p.display()));
@@ -592,15 +604,6 @@ fn mux_thread(
                             }
                             let _ = recycle_audio.send(data);
                         }
-                        // the new recording has its first frame: it takes the old one's place now (one rename)
-                        if let Some((tmp, final_path)) = swap.take() {
-                            if let Err(e) = cast_mux::commit_replacement(&tmp, &final_path) {
-                                {
-            let mut slot = lock(&error);
-                                    slot.get_or_insert(trf("The recording is in {path}: the old one could not be replaced ({why})", &[("path", tmp.display().to_string()), ("why", e.to_string())]));
-                                }
-                            }
-                        }
                         match result {
                             Ok(()) => writer = Some(w),
                             Err(e) => fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify),
@@ -613,6 +616,18 @@ fn mux_thread(
                 if let Some(w) = writer.as_mut() {
                     match w.write_video(&data, pts_ns, key) {
                         Ok(()) => {
+                            // the new recording has its first frame: it takes the old one's place now (one rename);
+                            // never before, so a start cancelled or failed before any frame loses nothing
+                            if let Some((tmp, final_path)) = swap.take() {
+                                for (t, f) in iso_swaps.drain(..).chain(std::iter::once((tmp, final_path))) {
+                                    if let Err(e) = cast_mux::commit_replacement(&t, &f) {
+                                        lock(&error).get_or_insert(trf(
+                                            "The recording is in {path}: the old one could not be replaced ({why})",
+                                            &[("path", t.display().to_string()), ("why", e.to_string())],
+                                        ));
+                                    }
+                                }
+                            }
                             let d = monotonic_ns().saturating_sub(arrived_ns);
                             Counters::add_max(&counters.disk_ns_sum, &counters.disk_ns_max, d);
                             counters.disk_samples.fetch_add(1, Ordering::Relaxed);
@@ -664,6 +679,18 @@ fn mux_thread(
             }
             MuxMsg::Finish => break,
         }
+    }
+    // no frame ever reached the file: the replacement does not take the old recording's place; what was opened
+    // beside it goes (it is ours: created exclusively, hidden, a regular file)
+    if let Some((tmp, _)) = swap.take() {
+        drop(writer.take());
+        iso.clear();
+        for t in iso_swaps.iter().map(|(t, _)| t).chain(std::iter::once(&tmp)) {
+            if std::fs::symlink_metadata(t).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(t);
+            }
+        }
+        return Err(failure.unwrap_or_else(|| tr("No video frame arrived").to_string()));
     }
     for w in iso.into_iter().flatten() {
         if let Err(e) = w.finish() {
@@ -985,7 +1012,10 @@ impl Recorder {
         }
         let m = Marker { at_s, label: label.to_string() };
         all.push(m.clone());
-        cast_core::markers::write(&self.options.path, &all).map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))?;
+        // the markers carry the recording's identity (its inode): an old recording's markers, left at the same name,
+        // are not shown as this one's
+        let ino = self.output.as_ref().and_then(|f| f.metadata().ok()).map(|m| std::os::unix::fs::MetadataExt::ino(&m));
+        cast_core::markers::write(&self.options.path, ino, &all).map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))?;
         Ok(m)
     }
 
@@ -1021,7 +1051,8 @@ impl Recorder {
             latency_ms_avg: c.disk_ns_sum.load(Ordering::Relaxed) as f64 / disk_n as f64 / 1e6,
             latency_ms_max: c.disk_ns_max.load(Ordering::Relaxed) as f64 / 1e6,
             fragments: c.fragments.load(Ordering::Relaxed),
-            cpu_percent: (stats::cpu_time_ns().saturating_sub(self.cpu_start)) as f64 / 1e9 / elapsed * 100.0,
+            // the process's CPU over the wall-clock time (a pause still spends time)
+            cpu_percent: (stats::cpu_time_ns().saturating_sub(self.cpu_start)) as f64 / 1e9 / stats::now_s(started).max(1e-3) * 100.0,
             rss_mb: stats::rss_mb(),
             gpu_percent: gpu,
             gpu_encoder_percent: enc,
@@ -1335,6 +1366,99 @@ mod tests {
         assert!(i.video().is_none());
         assert!(counters.iso_error.lock().unwrap().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The writer with a replacement: the old recording, the file opened beside it, and the writer's thread.
+    /// (old recording's path, its bytes, the replacement's path, the writer's queue, the writer's thread)
+    type ReplacingRig = (PathBuf, Vec<u8>, PathBuf, SyncSender<MuxMsg>, JoinHandle<Result<Summary, String>>);
+
+    fn replacing_rig(name: &str) -> ReplacingRig {
+        let dir = std::env::temp_dir().join(format!("cast-replace-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
+        let old = [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old recording"].concat();
+        std::fs::write(&path, &old).unwrap();
+        let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let swap = Some((tmp.clone(), path.clone()));
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras { swap, ..MuxExtras::default() })
+        });
+        (path, old, tmp, tx, mux)
+    }
+
+    /// With frames, the new recording takes the old one's place (one rename) and nothing is left beside it.
+    #[test]
+    fn a_replacement_takes_the_old_recordings_place_at_its_first_frame() {
+        let (path, old, tmp, tx, mux) = replacing_rig("ok");
+        tx.send(MuxMsg::Start(track())).unwrap();
+        // the header alone does not replace the old recording
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(std::fs::read(&path).unwrap(), old, "untouched until a frame is written");
+        for i in 0..10 {
+            tx.send(video(i * 100, i % 5 == 0)).unwrap();
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let i = cast_mux::inspect::inspect_file(&path).unwrap();
+        assert_eq!(i.video().unwrap().samples, 10, "the new recording is in place");
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A start cancelled (or failed) before any frame: the old recording stays, and the file opened beside it goes.
+    #[test]
+    fn a_replacement_with_no_frame_keeps_the_old_recording() {
+        let (path, old, tmp, tx, mux) = replacing_rig("none");
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_err(), "nothing was recorded");
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert!(!tmp.exists(), "the replacement does not stay behind");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The sound of a pause is left out like its frames: no packet from it, and the media time goes on with no gap.
+    #[test]
+    fn a_pause_leaves_the_sound_out_too() {
+        const S: u64 = 1_000_000_000;
+        let (mux, rx) = mpsc::sync_channel::<MuxMsg>(1024);
+        let (pool, _recycle) = Pool::new(1 << 10);
+        let pauses = Arc::new(Pauses::default());
+        let mut st = AudioState {
+            clock: MediaClock::with_origin(S),
+            pauses: pauses.clone(),
+            tracks: vec![AudioTrackState {
+                timeline: AudioTimeline::new(48_000, 10_000_000),
+                encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
+                pending: Vec::with_capacity(FRAME_SAMPLES * 2),
+                packets: 0,
+            }],
+            pool,
+            mux,
+            counters: Arc::new(Counters::default()),
+            error: Arc::new(Mutex::new(None)),
+            notify: Arc::new(|_| {}),
+        };
+        let pcm = vec![0.1f32; FRAME_SAMPLES * 2];
+        // 1 s of sound (50 × 20 ms) from 1 s of media; a pause of 3 s; 1 s more
+        let mut push = |from_ns: u64| {
+            for k in 0..50u64 {
+                AudioSink::samples(&mut st, 0, &pcm, FRAME_SAMPLES, (from_ns + k * 20_000_000) as i64);
+            }
+        };
+        push(2 * S);
+        pauses.pause(3 * S);
+        push(3 * S + S / 2);
+        pauses.resume(6 * S);
+        push(6 * S);
+        let pts: Vec<u64> = rx.try_iter().filter_map(|m| if let MuxMsg::Audio { pts_ns, .. } = m { Some(pts_ns) } else { None }).collect();
+        assert_eq!(pts.len(), 100, "the 50 packets of the pause are left out");
+        assert!(pts.windows(2).all(|w| w[1] - w[0] == 20_000_000), "no gap in the media time: {:?}", &pts[45..55]);
     }
 
     #[test]
