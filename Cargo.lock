@@ -1024,6 +1024,7 @@ dependencies = [
  "cast-core",
  "cast-encode",
  "cast-engine",
+ "cast-mux",
  "gtk4",
  "libc",
  "serde_json",
