@@ -40,6 +40,7 @@
   "The recording has ended": "A gravação terminou",
   "The recording is already paused": "A gravação já está pausada",
   "The recording is busy: try again": "A gravação está ocupada: tente de novo",
+  "The recording is in {path}: the old one could not be replaced ({why})": "A gravação está em {path}: a antiga não pôde ser substituída ({why})",
   "The recording is not paused": "A gravação não está pausada",
   "The replay buffer is empty": "O buffer de replay está vazio",
   "The screencast sent no frames": "A captura de tela não enviou quadros",

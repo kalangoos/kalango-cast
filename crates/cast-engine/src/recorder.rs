@@ -252,6 +252,8 @@ pub struct Recorder {
     pauses: Arc<Pauses>,
     /// The names of the sound tracks (for the ISO files' paths).
     iso_names: Vec<String>,
+    /// Where the file was opened when it replaces an old recording (until its first frame).
+    replacement: Option<PathBuf>,
 }
 
 struct VideoState {
@@ -513,6 +515,15 @@ fn fail_mux(
     notify(e);
 }
 
+/// What the writer does besides the recording: the replay buffer, the ISO sound files, and the old recording the new
+/// one replaces once it has frames (temporary path, final path).
+#[derive(Default)]
+struct MuxExtras {
+    replay: Option<crate::replay::Ring>,
+    iso_paths: Vec<PathBuf>,
+    swap: Option<(PathBuf, PathBuf)>,
+}
+
 fn mux_thread(
     open: Opener,
     audio: Vec<AudioTrack>,
@@ -522,9 +533,9 @@ fn mux_thread(
     counters: Arc<Counters>,
     error: Arc<Mutex<Option<String>>>,
     notify: FailNotify,
-    mut replay: Option<crate::replay::Ring>,
-    iso_paths: Vec<PathBuf>,
+    extras: MuxExtras,
 ) -> Result<Summary, String> {
+    let MuxExtras { mut replay, iso_paths, mut swap } = extras;
     // the ISO sound files: one audio-only writer per track; one that fails stops alone, the recording goes on
     let mut iso: Vec<Option<Writer>> = Vec::new();
     let mut open = Some(open);
@@ -577,6 +588,14 @@ fn mux_thread(
                                 result = w.write_audio(track, &data, pts, FRAME_SAMPLES as u32);
                             }
                             let _ = recycle_audio.send(data);
+                        }
+                        // the new recording has its first frame: it takes the old one's place now (one rename)
+                        if let Some((tmp, final_path)) = swap.take() {
+                            if let Err(e) = cast_mux::commit_replacement(&tmp, &final_path) {
+                                if let Ok(mut slot) = error.lock() {
+                                    slot.get_or_insert(trf("The recording is in {path}: the old one could not be replaced ({why})", &[("path", tmp.display().to_string()), ("why", e.to_string())]));
+                                }
+                            }
                         }
                         match result {
                             Ok(()) => writer = Some(w),
@@ -700,18 +719,26 @@ impl Recorder {
             )));
         }
         // the file is opened (safely, exclusively) before anything else is started: a path that cannot be written
-        // fails here, not minutes into a recording
-        let file = cast_mux::open_output(&options.path, options.overwrite).map_err(|e| {
+        // fails here, not minutes into a recording. Replacing a recording (approved overwrite) never touches the old
+        // one now: the new one goes to a private file beside it and takes its place once it has frames, so a start
+        // that fails loses nothing.
+        let replacing = options.overwrite && std::fs::symlink_metadata(&options.path).is_ok();
+        let opened = if replacing {
+            cast_mux::open_replacement(&options.path).map(|(f, tmp)| (f, Some(tmp)))
+        } else {
+            cast_mux::open_output(&options.path, false).map(|f| (f, None))
+        };
+        let (file, tmp) = opened.map_err(|e| {
             StartError::request(if e.kind() == std::io::ErrorKind::AlreadyExists {
                 tr("The file already exists").to_string()
             } else {
                 format!("{}: {e}", options.path.display())
             })
         })?;
-        let path = options.path.clone();
+        let path = tmp.clone().unwrap_or_else(|| options.path.clone());
         let ours = file.try_clone().ok();
         // a panic in the start (an encoder, a driver) is an error of the environment, and nothing is left behind
-        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::start_with_file(options, file, notify, ours.as_ref())))
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::start_with_file(options, file, notify, ours.as_ref(), tmp)))
             .unwrap_or_else(|p| Err(format!("{}: {}", tr("The start failed unexpectedly"), cast_capture::guard::panic_text(&*p))));
         started.map_err(StartError::environment).inspect_err(|_| {
             // nothing was recorded: do not leave an empty file behind (ours, by identity: never another file of that name)
@@ -721,7 +748,13 @@ impl Recorder {
         })
     }
 
-    fn start_with_file(options: RecordOptions, file: std::fs::File, notify: FailNotify, ours: Option<&std::fs::File>) -> Result<Recorder, String> {
+    fn start_with_file(
+        options: RecordOptions,
+        file: std::fs::File,
+        notify: FailNotify,
+        ours: Option<&std::fs::File>,
+        replacement: Option<PathBuf>,
+    ) -> Result<Recorder, String> {
         #[cfg(test)]
         if PANIC_IN_START.with(|p| p.get()) {
             panic!("injected panic in the start");
@@ -759,6 +792,8 @@ impl Recorder {
         }
 
         let iso_paths = options.iso_paths(&audio_tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
+        // the replacement goes in place of the old recording once the file has its video track
+        let swap = replacement.clone().map(|tmp| (tmp, options.path.clone()));
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(512);
         // the replay buffer, sized from the window and the bitrate (allocated once, here)
         let ring = (options.replay_s > 0).then(|| {
@@ -777,7 +812,7 @@ impl Recorder {
             .spawn(move || {
                 let (c3, e3, n3) = (c2.clone(), e2.clone(), mux_notify);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mux_thread(open, audio_tracks, mux_rx, recycle_video, recycle_audio, c2, e2, n3.clone(), ring, iso_paths)
+                    mux_thread(open, audio_tracks, mux_rx, recycle_video, recycle_audio, c2, e2, n3.clone(), MuxExtras { replay: ring, iso_paths, swap })
                 }))
                 .unwrap_or_else(|p| {
                     let why = cast_capture::guard::panic_text(&*p);
@@ -881,6 +916,7 @@ impl Recorder {
             clock,
             pauses,
             iso_names: targets.iter().map(|(_, n)| tr(n).to_string()).collect(),
+            replacement,
         })
     }
 
@@ -1008,8 +1044,12 @@ impl Recorder {
         let _ = self.mux_tx.send(MuxMsg::Finish);
         let summary = self.mux.take().map(|m| m.join().unwrap_or_else(|_| Err("mux thread panicked".into()))).unwrap_or(Err(String::new()));
         if summary.is_err() {
-            // nothing usable was written: the empty file we opened does not stay behind
+            // nothing usable was written: the empty file we opened does not stay behind (where it was opened, or
+            // where it went), and an old recording it was to replace is still there
             if let Some(f) = &self.output {
+                if let Some(tmp) = &self.replacement {
+                    cast_mux::remove_if_ours_and_empty(f, tmp);
+                }
                 cast_mux::remove_if_ours_and_empty(f, &self.options.path);
             }
         }
@@ -1146,6 +1186,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Approved overwrite: a start that fails leaves the old recording as it was, and no new file behind.
+    #[test]
+    fn replacing_a_recording_loses_nothing_when_the_start_fails() {
+        let dir = scratch("replace");
+        let path = dir.join("a.mp4");
+        let old = [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old recording"].concat();
+        std::fs::write(&path, &old).unwrap();
+        let mut o = RecordOptions::new(Source::Window { id: 1 }, path.clone());
+        o.overwrite = true;
+        // no compositor on this bus: the start fails after the file was opened
+        o.dbus_address = Some("unix:path=/nonexistent/kalango-cast-test-bus".into());
+        assert!(Recorder::start(o).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), old, "the old recording is untouched");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no new file is left behind: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_failed_start_never_removes_a_file_it_did_not_create() {
         let dir = scratch("foreign");
@@ -1196,7 +1254,7 @@ mod tests {
         let counters = Arc::new(Counters::default());
         let c2 = counters.clone();
         let ring = Some(crate::replay::Ring::new(10, 1 << 20));
-        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), ring, Vec::new()));
+        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras { replay: ring, ..MuxExtras::default() }));
         tx.send(MuxMsg::Start(track())).unwrap();
         for i in 0..10 {
             tx.send(video(1000 + i * 100, i % 5 == 0)).unwrap();
@@ -1232,7 +1290,7 @@ mod tests {
         let counters = Arc::new(Counters::default());
         let c2 = counters.clone();
         let paths = vec![iso.clone()];
-        let mux = std::thread::spawn(move || mux_thread(open, audio, rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), None, paths));
+        let mux = std::thread::spawn(move || mux_thread(open, audio, rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras { iso_paths: paths, ..MuxExtras::default() }));
         tx.send(MuxMsg::Start(track())).unwrap();
         for i in 0..150u64 {
             tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
@@ -1300,7 +1358,7 @@ mod tests {
         let notified = Arc::new(Mutex::new(Vec::new()));
         let log = notified.clone();
         let notify: FailNotify = Arc::new(move |e| log.lock().unwrap().push(e));
-        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, e2, notify, None, Vec::new()));
+        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, e2, notify, MuxExtras::default()));
         Rig { tx, mux, counters, error, file, opened, notified }
     }
 

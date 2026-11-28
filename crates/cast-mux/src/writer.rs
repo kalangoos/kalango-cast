@@ -170,6 +170,78 @@ pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
     Ok(f)
 }
 
+/// The folder of `path`, opened as a directory that is not a link and belongs to this user (as [`open_output`] does).
+fn our_folder(path: &Path) -> io::Result<(File, CString)> {
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| bad("the path has no folder"))?;
+    let name = path.file_name().ok_or_else(|| bad("the path has no file name"))?;
+    let cname = CString::new(name.as_bytes()).map_err(|_| bad("NUL in the file name"))?;
+    let cparent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| bad("NUL in the folder name"))?;
+    // SAFETY: cparent is a NUL-terminated path; the returned fd (if any) is owned below.
+    let raw = unsafe { libc::open(cparent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw is a fresh, valid fd that nothing else owns.
+    let dir = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    // SAFETY: geteuid has no preconditions.
+    if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("the folder {} is not yours", parent.display())));
+    }
+    Ok((dir, cname))
+}
+
+/// `name` in the open folder `dir`, never through a link.
+fn open_in(dir: &File, name: &CString, flags: libc::c_int) -> io::Result<File> {
+    // SAFETY: dir is an open directory fd, name a NUL-terminated name; the fd returned is owned right away.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh, valid fd that nothing else owns.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Whether the open file is a recording of ours that may be replaced: a regular file of this user with a single name,
+/// empty or an MP4 (`ftyp`). Read by position: the file is not changed.
+fn replaceable(f: &File) -> io::Result<()> {
+    let meta = f.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not a regular file of yours with a single name"));
+    }
+    let mut head = [0u8; 8];
+    let n = f.read_at(&mut head, 0)?;
+    if n != 0 && !(n == 8 && &head[4..8] == b"ftyp") {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the existing file is not an MP4 recording"));
+    }
+    Ok(())
+}
+
+/// Replacing a recording without losing it if the new one never starts: checks that `path` is a recording of ours (on
+/// the open file), then creates a new private file next to it (`.<name>.nova-<pid>.mp4`, exclusive, never through a
+/// link). The old file is not touched; [`commit_replacement`] puts the new one in its place once it has frames.
+pub fn open_replacement(path: &Path) -> io::Result<(File, std::path::PathBuf)> {
+    let (dir, cname) = our_folder(path)?;
+    replaceable(&open_in(&dir, &cname, libc::O_RDONLY)?)?;
+    let tmp_name = format!(".{}.nova-{}.mp4", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id());
+    let ctmp = CString::new(tmp_name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in the file name"))?;
+    let f = open_in(&dir, &ctmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+    Ok((f, path.with_file_name(tmp_name)))
+}
+
+/// Puts the replacement `tmp` in the place of `path` (one rename in the same folder), only if `path` is still a
+/// recording of ours (or is gone): a file that became something else is never replaced.
+pub fn commit_replacement(tmp: &Path, path: &Path) -> io::Result<()> {
+    let (dir, cname) = our_folder(path)?;
+    match open_in(&dir, &cname, libc::O_RDONLY) {
+        Ok(f) => replaceable(&f)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::rename(tmp, path)
+}
+
 /// Removes `path` if it is still the file `ours` (same device and inode, not a link) and it is empty: what a recording
 /// that never wrote anything leaves behind. A file someone else put at that name meanwhile, or a link, is not touched.
 /// Returns whether it was removed.

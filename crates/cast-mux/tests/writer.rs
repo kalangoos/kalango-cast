@@ -199,3 +199,39 @@ fn an_empty_output_is_removed_by_identity_not_by_name() {
     assert!(!remove_if_ours_and_empty(&f, &q));
     assert!(q.exists());
 }
+
+/// Replacing a recording: the old file stays as it was until the new one is put in its place (one rename), and only a
+/// recording of ours is ever replaced.
+#[test]
+fn a_replacement_keeps_the_old_recording_until_it_takes_its_place() {
+    let dir = scratch("replacement");
+    let old = dir.join("old.mp4");
+    let old_bytes = b"\0\0\0\x18ftypisom\0\0\0\0isomiso2old".to_vec();
+    std::fs::write(&old, &old_bytes).unwrap();
+    let (mut f, tmp) = cast_mux::open_replacement(&old).unwrap();
+    assert_eq!(tmp.parent(), old.parent(), "next to it (the rename stays in one folder)");
+    assert!(tmp.file_name().unwrap().to_string_lossy().starts_with('.'), "hidden while it is not in place");
+    std::io::Write::write_all(&mut f, b"new").unwrap();
+    assert_eq!(std::fs::read(&old).unwrap(), old_bytes, "untouched until the commit");
+    assert_eq!(std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600);
+    cast_mux::commit_replacement(&tmp, &old).unwrap();
+    assert_eq!(std::fs::read(&old).unwrap(), b"new");
+    assert!(!tmp.exists());
+
+    // not a recording of ours: refused before anything is created
+    let notes = dir.join("notes.mp4");
+    std::fs::write(&notes, b"#!/bin/sh\necho hi\n").unwrap();
+    assert_eq!(cast_mux::open_replacement(&notes).unwrap_err().kind(), ErrorKind::PermissionDenied);
+    let target = dir.join("target.mp4");
+    std::fs::write(&target, b"\0\0\0\x18ftypisom").unwrap();
+    let link = dir.join("link.mp4");
+    symlink(&target, &link).unwrap();
+    assert!(cast_mux::open_replacement(&link).is_err(), "a link is never followed");
+    // the old file became something else meanwhile: the replacement does not go over it
+    let (_f, tmp2) = cast_mux::open_replacement(&target).unwrap();
+    std::fs::write(&target, b"not a recording any more").unwrap();
+    assert!(cast_mux::commit_replacement(&tmp2, &target).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"not a recording any more");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5, "old, notes, target, link and the replacement that was not put in place");
+    let _ = std::fs::remove_dir_all(&dir);
+}
