@@ -940,6 +940,9 @@ button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 
 .vtext { margin-top: 8px; }
 .studio-empty-tile { min-width: 72px; min-height: 72px; border-radius: 8px; background: @k_control2; border: 1px solid @k_border; }
 list.sources { background: transparent; }
-list.sources row { min-height: 40px; border-radius: 6px; padding: 0 6px; }
+list.sources row { min-height: 40px; border-radius: 6px; padding: 0 4px 0 10px; margin: 0 0 2px 0; }
+.source-tile { border-radius: 4px; background: @k_control; }
+.dim-fg { color: @k_dim; }
+.teal-fg { color: @k_teal; }
 list.sources row:selected { background: @k_control2; }
 "#;

@@ -946,12 +946,39 @@ fn tilde(path: &std::path::Path) -> String {
     }
 }
 
+/// A source row as the design draws it: the drag mark, a 24 px tile with the kind (whole screen or window), the title
+/// (12 px Medium) and what it is (11 px). The design's eye and lock are left out: the engine has no per-source
+/// visibility or lock.
 fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str) {
-    let inner = vbox(2);
-    inner.append(&label(title, &[]));
-    inner.append(&label(sub, &["dim"]));
-    let row = gtk::ListBoxRow::builder().child(&inner).build();
+    use crate::ui::widgets::{icon, line_height};
+    let kind = if key.starts_with("m:") { "display" } else { "window" };
+    let row_box = hbox(8);
+    row_box.add_css_class("source-row");
+    row_box.append(&icon("drag", 12, &["dim-fg"]));
+    let tile = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    tile.add_css_class("source-tile");
+    tile.set_size_request(24, 24);
+    tile.set_valign(gtk::Align::Center);
+    tile.append(&icon(kind, 24, &["teal-fg"]));
+    row_box.append(&tile);
+    let texts = vbox(1);
+    texts.set_valign(gtk::Align::Center);
+    texts.set_hexpand(true);
+    let t = label(title, &["t12", "medium"]);
+    t.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    t.set_max_width_chars(1);
+    t.set_hexpand(true);
+    line_height(&t, 15);
+    let d = label(sub, &["t11", "muted"]);
+    d.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    d.set_max_width_chars(1);
+    line_height(&d, 13);
+    texts.append(&t);
+    texts.append(&d);
+    row_box.append(&texts);
+    let row = gtk::ListBoxRow::builder().child(&row_box).build();
     row.set_widget_name(key);
+    row.set_tooltip_text(Some(title));
     list.append(&row);
 }
 
