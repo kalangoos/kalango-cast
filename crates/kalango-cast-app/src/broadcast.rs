@@ -37,8 +37,9 @@ fn on() -> bool {
 
 /// The ingest addresses of the platforms (RTMP, or RTMPS where the platform takes only that).
 pub const PRESETS: [(&str, &str); 4] = [
-    ("YouTube", "rtmp://a.rtmp.youtube.com/live2"),
-    ("Twitch", "rtmp://live.twitch.tv/app"),
+    // TLS wherever the platform takes it: the stream key never crosses the network in the clear
+    ("YouTube", "rtmps://a.rtmps.youtube.com:443/live2"),
+    ("Twitch", "rtmps://live.twitch.tv:443/app"),
     ("Facebook", "rtmps://live-api-s.facebook.com:443/rtmp/"),
     ("RTMP", "rtmp://"),
 ];
@@ -96,7 +97,7 @@ fn time_text(s: f64) -> String {
 /// One destination's state, from the engine's `live.status` entry.
 pub fn status_line(v: &Value) -> String {
     let error = v["error"].as_str().unwrap_or("");
-    match v["state"].as_str().unwrap_or("") {
+    let line = match v["state"].as_str().unwrap_or("") {
         "live" => {
             let mut t = trf(
                 "On air · {rate} · {time}",
@@ -113,6 +114,10 @@ pub fn status_line(v: &Value) -> String {
         "reconnecting" => trf("Reconnecting: {why}", &[("why", error.to_string())]),
         "stopped" if !error.is_empty() => trf("Off · last error: {why}", &[("why", error.to_string())]),
         _ => tr("Off").to_string(),
+    };
+    match v["warning"].as_str().filter(|w| !w.is_empty()) {
+        Some(w) => format!("{line} · {w}"),
+        None => line,
     }
 }
 
@@ -379,8 +384,15 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
         let (rows, set_live, live_on) = (rows.clone(), set_live.clone(), live_on.clone());
         Rc::new(move |v: &Value| {
             let list = v["live"].as_array().cloned().unwrap_or_default();
-            if list.is_empty() && live_on.get() {
-                set_live(false);
+            if list.is_empty() {
+                // no live (the recording ended, and the live with it): no row says it is on the air
+                if live_on.get() {
+                    set_live(false);
+                }
+                for r in rows.borrow().iter() {
+                    r.state.set_label(tr("Off"));
+                }
+                return;
             }
             let rows = rows.borrow();
             let mut sent = list.iter();
@@ -486,6 +498,11 @@ mod tests {
         assert!(status_line(&lossy).contains('4'));
         assert!(status_line(&json!({"state": "reconnecting", "error": "Connection refused"})).contains("Connection refused"));
         assert_eq!(status_line(&json!({"state": "stopped"})), tr("Off"));
+        assert!(
+            status_line(&json!({"state": "live", "kbps": 1, "live_s": 1.0, "warning": "AAC: sem codificador"})).ends_with("AAC: sem codificador"),
+            "a warning is shown, not hidden by the state"
+        );
+        assert!(PRESETS.iter().filter(|(n, _)| *n != "RTMP").all(|(_, u)| u.starts_with("rtmps://")), "the platforms' keys go over TLS");
     }
 
     #[test]

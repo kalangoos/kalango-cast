@@ -25,6 +25,11 @@ const COOLDOWN_S: f64 = 45.0;
 /// A summary at most this often.
 const SUMMARY_EVERY: Duration = Duration::from_secs(120);
 
+/// Whether a new subject at `at` comes too soon after the last chapter (`last`): it is one chapter then.
+pub fn in_cooldown(at: f64, last: f64) -> bool {
+    at - last < COOLDOWN_S
+}
+
 /// How much the Director may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Autonomy {
@@ -269,10 +274,11 @@ pub fn page() -> gtk::Box {
                 off_thread(
                     move || call_engine("record.unmark", json!({"at_s": at, "label": title2})),
                     move |r| match r {
-                        Ok(_) => {
+                        Ok(v) if v["removed"] == json!(true) => {
                             row.set_sensitive(false);
                             add_history(trf("Undone: chapter at {time}", &[("time", clock(at))]));
                         }
+                        Ok(_) => add_history(trf("Nothing to undo at {time}: the chapter is not there any more", &[("time", clock(at))])),
                         Err(e) => add_history(e),
                     },
                 );
@@ -372,7 +378,7 @@ pub fn page() -> gtk::Box {
             }
             let Some((before, now, at)) = next_window(&st.lines, st.judged) else { return };
             st.judged = at;
-            if before.is_empty() || at - st.last_chapter < COOLDOWN_S {
+            if before.is_empty() || in_cooldown(at, st.last_chapter) {
                 // the first words (nothing to compare with yet), or just after a chapter: the next line
                 drop(st);
                 again();
@@ -429,13 +435,18 @@ pub fn page() -> gtk::Box {
     }
     // what the captions hear during a recording
     {
-        let (state, pump) = (state.clone(), pump.clone());
+        let (state, pump, proposals, no_proposal) = (state.clone(), pump.clone(), proposals.clone(), no_proposal.clone());
         crate::captions::on_line(move |at, text| {
             {
                 let mut st = state.borrow_mut();
                 // a new recording starts a new session
                 let path = crate::captions::recording_now().map(|(p, _)| p);
                 if path != st.recording && !st.busy {
+                    // a new recording: the old one's proposals go (marking one now would mark this recording)
+                    while let Some(c) = proposals.first_child() {
+                        proposals.remove(&c);
+                    }
+                    no_proposal.set_visible(true);
                     *st = State {
                         lines: Vec::new(),
                         judged: -1.0,
@@ -552,6 +563,13 @@ mod tests {
         assert_eq!(found.len(), 1, "one chapter: {found:?}");
         assert!(found[0].contains("0:36"), "where the bread starts: {found:?}");
         assert!(found[0].to_lowercase().contains("pão") || found[0].to_lowercase().contains("receita"), "{found:?}");
+    }
+
+    #[test]
+    fn one_subject_is_one_chapter() {
+        assert!(in_cooldown(60.0, 36.0), "24 s after a chapter: the same one");
+        assert!(!in_cooldown(90.0, 36.0));
+        assert!(!in_cooldown(0.0, f64::NEG_INFINITY), "the first chapter");
     }
 
     #[test]
