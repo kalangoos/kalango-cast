@@ -62,8 +62,11 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
 - [x] Áudio: os dois sons que a gravação pega (microfone e som do computador) com nomes do PipeWire (wpctl),
       medidores de pico reais (pw-record 8 kHz, só com a página aberta e o som ligado), M e a rota Gravação ligados aos
       interruptores do Estúdio, Abrir no Kalango Audio; efeitos/fader/outras rotas no lugar, desligados.
-- [ ] Telas sem motor com a ESTRUTURA do desenho e o estado vazio verdadeiro dentro (não a página genérica):
-      Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
+- [x] Telas sem motor com a ESTRUTURA do desenho e o estado verdadeiro dentro (planned.rs): Diretor IA (modelos LFM3
+      reais de $XDG_DATA_HOME/kalango/modelos com tamanho), Editor de cena (camadas = fonte do Estúdio + cursor real),
+      Legendas, Transmissão; controles que dependem do motor desligados dizendo por quê.
+- [ ] Integração com o sistema (ilha, menu, dock, barra lateral): é tela do SHELL do KalangoOS, não do app Cast
+      (não há item no trilho) — fica para a frente do shell.
 - [x] Controle: atalhos reais na janela (Ctrl+Shift+R grava/para, Ctrl+Shift+M microfone, Alt+1…3 perfil);
       configuração como código real (.kalcast.toml exporta/importa as escolhas do Estúdio, leitura estrita);
       celular e obs-websocket no lugar, desligados, sem QR/código falsos. A pasta de saída virou um estado só

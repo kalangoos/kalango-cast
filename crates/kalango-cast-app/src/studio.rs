@@ -832,6 +832,14 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
             stack.add_named(&crate::after_recording::page(&window, out_folder.clone()), Some(s.key()));
+        } else if s == Section::Director {
+            stack.add_named(&crate::planned::director(), Some(s.key()));
+        } else if s == Section::SceneEditor {
+            stack.add_named(&crate::planned::scene_editor(cursor_check.clone()), Some(s.key()));
+        } else if s == Section::Captions {
+            stack.add_named(&crate::planned::captions(), Some(s.key()));
+        } else if s == Section::Broadcast {
+            stack.add_named(&crate::planned::broadcast(), Some(s.key()));
         } else if s == Section::Control {
             let page = crate::control::page(crate::control::Studio {
                 window: window.clone(),
