@@ -63,15 +63,51 @@ pub struct DestStatus {
     pub reconnects: u32,
     /// Seconds on the air (since the last connection).
     pub live_s: f64,
+    /// Something wrong that does not stop the live (no sound: the AAC encoder is missing).
+    pub warning: Option<String>,
 }
 
-#[derive(Default)]
 struct DestShared {
+    /// The connection's socket while there is one: shut down to end a blocked send or connect.
+    sock: Mutex<Option<std::net::TcpStream>>,
+    /// Something wrong that does not stop the live (the sound encoder missing).
+    warning: Mutex<Option<String>>,
+    born: Instant,
+    /// When bytes last went out (ms since `born`): a blocked send shows 0 kbit/s, not the last rate.
+    sent_at_ms: AtomicU64,
     state: Mutex<(&'static str, Option<String>, Option<Instant>)>,
     sent: AtomicU64,
     kbps: AtomicU32,
     dropped: AtomicU64,
     reconnects: AtomicU32,
+}
+
+impl Default for DestShared {
+    fn default() -> DestShared {
+        DestShared {
+            sock: Mutex::new(None),
+            warning: Mutex::new(None),
+            born: Instant::now(),
+            sent_at_ms: AtomicU64::new(0),
+            state: Mutex::new(("connecting", None, None)),
+            sent: AtomicU64::new(0),
+            kbps: AtomicU32::new(0),
+            dropped: AtomicU64::new(0),
+            reconnects: AtomicU32::new(0),
+        }
+    }
+}
+
+impl DestShared {
+    /// The rate, or 0 when nothing went out for 2 s (a send blocked on the server).
+    fn kbps_now(&self) -> u32 {
+        let idle = (self.born.elapsed().as_millis() as u64).saturating_sub(self.sent_at_ms.load(Ordering::Relaxed));
+        if idle > 2000 {
+            0
+        } else {
+            self.kbps.load(Ordering::Relaxed)
+        }
+    }
 }
 
 /// A body shared by the destinations; whoever drops it last gives the buffer back.
@@ -134,7 +170,6 @@ impl Live {
         for (d, target) in dests.iter().zip(targets) {
             let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
             let s = Arc::new(DestShared::default());
-            *lock(&s.state) = ("connecting", None, None);
             let (s2, stop2, key) = (s.clone(), stop.clone(), d.key.clone());
             threads.push(
                 std::thread::Builder::new()
@@ -175,19 +210,27 @@ impl Live {
                     state,
                     error,
                     sent_bytes: s.sent.load(Ordering::Relaxed),
-                    kbps: s.kbps.load(Ordering::Relaxed),
+                    kbps: s.kbps_now(),
                     dropped: s.dropped.load(Ordering::Relaxed),
                     reconnects: s.reconnects.load(Ordering::Relaxed),
                     live_s: since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
+                    warning: lock(&s.warning).clone(),
                 }
             })
             .collect()
     }
 
-    /// Ends the live (each destination says goodbye to its server) and waits for its threads (bounded: the sockets'
-    /// timeouts).
+    /// Ends the live and waits for its threads: each destination's connection is shut down (a send or a connect
+    /// blocked on the server ends at once) and what is still queued is not sent. Bounded by a TCP connect still under
+    /// way (5 s per address).
     pub fn stop(mut self) -> Vec<DestStatus> {
         self.stop.store(true, Ordering::Release);
+        // a send or a connect blocked on a slow or hostile server ends now (it never holds the recording's end)
+        for d in &self.dests {
+            if let Some(sock) = lock(&d.sock).as_ref() {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+        }
         let (dead, _) = mpsc::sync_channel(1);
         drop(std::mem::replace(&mut self.tx, dead));
         if let Some(h) = self.hub.take() {
@@ -319,7 +362,7 @@ fn hub(
             Ok(a) => Some(a),
             Err(e) => {
                 for o in &outs {
-                    lock(&o.shared.state).1 = Some(e.0.clone());
+                    *lock(&o.shared.warning) = Some(e.0.clone());
                 }
                 None
             }
@@ -385,41 +428,86 @@ fn hub(
 /// The metadata, the video header and the audio header (sent first on every connection).
 type Headers = (Arc<Vec<u8>>, Arc<Vec<u8>>, Option<Arc<Vec<u8>>>);
 
-/// One destination: connect, send the headers, wait for a keyframe, then forward; on an error, reconnect.
+/// The wait before the next connection: it grows (1, 2, 4… 30 s) unless the last one stayed on the air a minute (then
+/// 1 s): a server that accepts and drops at once (a wrong key) is not hammered.
+pub fn next_backoff(current: Duration, stayed_up: Duration) -> Duration {
+    if stayed_up >= Duration::from_secs(60) {
+        Duration::from_secs(1)
+    } else {
+        (current * 2).clamp(Duration::from_secs(1), Duration::from_secs(30))
+    }
+}
+
+/// A text from or about the server, fit to show: the key taken out (a server may echo the stream's name), escaped.
+pub fn redact(text: &str, key: &str) -> String {
+    let t = if key.len() >= 3 { text.replace(key, "•••") } else { text.to_string() };
+    cast_core::text::escape_unsafe(&t.chars().take(300).collect::<String>())
+}
+
+/// Waits `d` keeping the headers that come and dropping the rest; false when the live ends meanwhile.
+fn wait_draining(rx: &Receiver<Out>, header: &mut Option<Headers>, d: Duration, stop: &AtomicBool) -> bool {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Out::Header { meta, video, audio }) => *header = Some((meta, video, audio)),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(_) => return false,
+        }
+    }
+    !stop.load(Ordering::Acquire)
+}
+
+/// One destination: connect, send the headers, wait for a keyframe, then forward; on an error, wait and reconnect.
+/// Ending the live shuts its socket down (see [`Live::stop`]): a send or a connect blocked on the server ends at once,
+/// and what is still queued is not sent.
 fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared>, stop: Arc<AtomicBool>) {
     let mut header: Option<Headers> = None;
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = Duration::from_millis(500);
     let set = |state: &'static str, error: Option<String>, since: Option<Instant>| *lock(&s.state) = (state, error, since);
-    'connect: loop {
+    loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let mut p = match Publisher::connect(&target, &key, Duration::from_secs(5)) {
+        let tls = if target.tls {
+            match crate::rtmp::system_tls() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    set("reconnecting", Some(redact(&e, &key)), None);
+                    backoff = next_backoff(backoff, Duration::ZERO);
+                    if !wait_draining(&rx, &mut header, backoff, &stop) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut p = match Publisher::connect_watched(&target, &key, Duration::from_secs(5), tls, Some(&s.sock)) {
             Ok(p) => p,
             Err(e) => {
-                set("reconnecting", Some(cast_core::text::escape_unsafe(&e.to_string())), None);
-                // wait, draining (the frames meanwhile are lost for this destination)
-                let until = Instant::now() + backoff;
-                while Instant::now() < until {
-                    match rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(Out::Header { meta, video, audio }) => header = Some((meta, video, audio)),
-                        Ok(_) => {}
-                        Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) => {}
-                        Err(_) => break 'connect,
-                    }
-                }
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                set("reconnecting", Some(redact(&e.to_string(), &key)), None);
+                backoff = next_backoff(backoff, Duration::ZERO);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
+                if !wait_draining(&rx, &mut header, backoff, &stop) {
+                    break;
+                }
                 continue;
             }
         };
-        backoff = Duration::from_secs(1);
-        set("live", None, Some(Instant::now()));
+        let up = Instant::now();
+        set("live", None, Some(up));
         let mut sent_headers = false;
         let mut base_ms: Option<u32> = None;
         let (mut window_start, mut window_bytes) = (Instant::now(), 0u64);
         let result: std::io::Result<()> = (|| {
             loop {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 if !sent_headers {
                     if let Some((meta, video, audio)) = &header {
                         p.metadata(meta)?;
@@ -432,9 +520,12 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 }
                 let out = match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(o) => o,
-                    Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) => continue,
+                    Err(RecvTimeoutError::Timeout) => continue,
                     Err(_) => return Ok(()),
                 };
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let n = match out {
                     Out::Header { meta, video, audio } => {
                         header = Some((meta, video, audio));
@@ -453,7 +544,10 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                     }
                     _ => 0,
                 };
-                s.sent.fetch_add(n as u64, Ordering::Relaxed);
+                if n > 0 {
+                    s.sent.fetch_add(n as u64, Ordering::Relaxed);
+                    s.sent_at_ms.store(s.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
                 window_bytes += n as u64;
                 let el = window_start.elapsed();
                 if el >= Duration::from_secs(1) {
@@ -462,18 +556,29 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 }
             }
         })();
+        s.kbps.store(0, Ordering::Relaxed);
         match result {
             Ok(()) => {
-                p.close();
+                if !stop.load(Ordering::Acquire) {
+                    p.close();
+                }
+                break;
+            }
+            Err(e) if stop.load(Ordering::Acquire) => {
+                let _ = e;
                 break;
             }
             Err(e) => {
-                set("reconnecting", Some(cast_core::text::escape_unsafe(&e.to_string())), None);
-                s.kbps.store(0, Ordering::Relaxed);
+                set("reconnecting", Some(redact(&e.to_string(), &key)), None);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
+                backoff = next_backoff(backoff, up.elapsed());
+                if !wait_draining(&rx, &mut header, backoff, &stop) {
+                    break;
+                }
             }
         }
     }
+    *lock(&s.sock) = None;
     let error = lock(&s.state).1.clone();
     *lock(&s.state) = ("stopped", error, None);
     s.kbps.store(0, Ordering::Relaxed);
@@ -516,6 +621,35 @@ mod tests {
         // late sound (its moment went out) is left out
         m.add(0, &tone(0.3));
         assert!(m.slots.is_empty());
+    }
+
+    #[test]
+    fn the_wait_grows_unless_the_live_stayed_up() {
+        let s = Duration::from_secs;
+        assert_eq!(next_backoff(Duration::from_millis(500), Duration::ZERO), s(1));
+        assert_eq!(next_backoff(s(1), Duration::ZERO), s(2));
+        assert_eq!(next_backoff(s(16), s(5)), s(30), "a connection that dropped at once does not reset it");
+        assert_eq!(next_backoff(s(30), Duration::ZERO), s(30));
+        assert_eq!(next_backoff(s(30), s(61)), s(1), "a minute on the air starts over");
+    }
+
+    #[test]
+    fn the_key_is_taken_out_of_what_the_server_says() {
+        assert_eq!(redact("publish live/abc-123 refused", "abc-123"), "publish live/••• refused");
+        assert!(!redact(&"x".repeat(1000), "k").is_empty());
+        assert!(redact(&"y".repeat(1000), "key").chars().count() <= 300);
+        assert_eq!(redact("a b", ""), "a b");
+    }
+
+    #[test]
+    fn a_blocked_send_shows_no_rate() {
+        let d = DestShared::default();
+        d.kbps.store(6000, Ordering::Relaxed);
+        d.sent_at_ms.store(d.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+        assert_eq!(d.kbps_now(), 6000);
+        d.sent_at_ms.store(0, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(2100));
+        assert_eq!(d.kbps_now(), 0, "nothing went out for 2 s");
     }
 
     #[test]

@@ -105,3 +105,122 @@ fn the_live_reaches_its_destination_and_reconnects_when_the_server_comes_late() 
     assert!(s.contains("aac,2"), "one stereo AAC track (the two sounds mixed): {s:?}");
     assert!(recycled_video.try_iter().count() > 30, "the video buffers come back to the recorder");
 }
+
+/// A fake RTMP server: shakes hands, then does `then` with the connection.
+fn fake_server(then: impl FnOnce(std::net::TcpStream) + Send + 'static) -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut c, _)) = l.accept() else { return };
+        let mut c0c1 = vec![0u8; 1537];
+        if c.read_exact(&mut c0c1).is_err() {
+            return;
+        }
+        let _ = c.write_all(&[3]);
+        let _ = c.write_all(&[0u8; 3072]);
+        let mut c2 = vec![0u8; 1536];
+        if c.read_exact(&mut c2).is_err() {
+            return;
+        }
+        then(c);
+    });
+    port
+}
+
+/// One message on chunk stream 3, split in 128-byte chunks.
+fn chunk(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let l = (payload.len() as u32).to_be_bytes();
+    let mut out = vec![3, 0, 0, 0, l[1], l[2], l[3], kind, 0, 0, 0, 0];
+    for (i, part) in payload.chunks(128).enumerate() {
+        if i > 0 {
+            out.push(0xC3);
+        }
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// The answers that put a publication on the air.
+fn on_the_air() -> Vec<u8> {
+    use cast_mux::flv::amf0::{encode, Value::*};
+    let mut b = chunk(20, &encode(&[String("_result".into()), Number(1.0), Null, Null]));
+    b.extend(chunk(20, &encode(&[String("_result".into()), Number(4.0), Null, Number(1.0)])));
+    b.extend(chunk(
+        20,
+        &encode(&[
+            String("onStatus".into()),
+            Number(0.0),
+            Null,
+            Object(vec![("level".into(), String("status".into())), ("code".into(), String("NetStream.Publish.Start".into()))]),
+        ]),
+    ));
+    b
+}
+
+fn wait_for(live: &Live, state: &str, secs: u64) {
+    let t0 = Instant::now();
+    while live.status()[0].state != state && t0.elapsed() < Duration::from_secs(secs) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(live.status()[0].state, state, "{:?}", live.status());
+}
+
+/// A server that reads very slowly (but always a little): ending the live does not wait for it.
+#[test]
+fn a_slow_server_never_holds_the_end_of_the_live() {
+    use std::io::{Read, Write};
+    let port = fake_server(|mut c| {
+        let _ = c.write_all(&on_the_air());
+        let mut b = [0u8; 1024];
+        while c.read(&mut b).is_ok_and(|n| n > 0) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+    let (rv, _keep_v) = mpsc::channel();
+    let (rp, _keep_p) = mpsc::channel();
+    let dest = Destination { name: "Lenta".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k-123".into() };
+    let live = Live::start(vec![dest], 0, rv, rp).unwrap();
+    wait_for(&live, "live", 10);
+    let tap = live.tap();
+    let _ = tap.try_send(LiveIn::Header { avcc: avc::avcc(PARAMS).unwrap(), width: 1920, height: 1080, fps: 30, kbps: 6000 });
+    // far more than the socket's buffers hold: the destination's send blocks on the server
+    for i in 0..400u64 {
+        let mut body = Vec::new();
+        video_body_into(&vec![i as u8; 100_000], i % 30 == 0, &mut body);
+        let _ = tap.try_send(LiveIn::Video { body, pts_ns: i * 33_000_000, key: i % 30 == 0 });
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let t0 = Instant::now();
+    let end = live.stop();
+    assert!(t0.elapsed() < Duration::from_secs(3), "the end of the live waited {:?}", t0.elapsed());
+    assert_eq!(end[0].state, "stopped");
+}
+
+/// A server that only sends control messages after the handshake: the connect gives up in time, and ending the live
+/// meanwhile is immediate.
+#[test]
+fn a_server_that_never_answers_is_given_up_on() {
+    use std::io::Write;
+    let spam = |mut c: std::net::TcpStream| {
+        // Window Acknowledgement Size, again and again, never an answer
+        while c.write_all(&chunk(5, &2_500_000u32.to_be_bytes())).is_ok() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let port = fake_server(spam);
+    let target = cast_engine::rtmp::parse_url(&format!("rtmp://127.0.0.1:{port}/live")).unwrap();
+    let t0 = Instant::now();
+    let e = cast_engine::rtmp::Publisher::connect(&target, "k", Duration::from_secs(1)).err().expect("given up on");
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}: {e}", t0.elapsed());
+    let port = fake_server(spam);
+    let (rv, _keep_v) = mpsc::channel();
+    let (rp, _keep_p) = mpsc::channel();
+    let live =
+        Live::start(vec![Destination { name: "Muda".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(live.status()[0].state, "connecting");
+    let t0 = Instant::now();
+    live.stop();
+    assert!(t0.elapsed() < Duration::from_secs(3), "the end of the live waited {:?}", t0.elapsed());
+}

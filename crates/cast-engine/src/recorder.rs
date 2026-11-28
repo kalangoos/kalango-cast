@@ -313,6 +313,8 @@ fn unfinished_at_its_name(why: &str, f: &std::fs::File, path: &std::path::Path) 
 struct LiveTap {
     tx: SyncSender<crate::live::LiveIn>,
     pool: Pool<u8>,
+    /// Gives a body the live had no room for back to the pool (never a new allocation per frame).
+    recycle: Sender<Vec<u8>>,
     fps: u32,
     kbps: u32,
 }
@@ -325,7 +327,40 @@ impl LiveTap {
 }
 
 /// The live's sound tap (shared with the sound thread): where 20 ms frames go and the pool they come from.
-type LiveSound = Arc<Mutex<Option<(SyncSender<crate::live::LiveIn>, Pool<f32>)>>>;
+type LiveSound = Arc<Mutex<Option<LiveSoundTap>>>;
+
+/// The live's sound tap: where the 20 ms go, the pool they come from, and the way back to it when the live had no room.
+struct LiveSoundTap {
+    tx: SyncSender<crate::live::LiveIn>,
+    pool: Pool<f32>,
+    recycle: Sender<Vec<f32>>,
+}
+
+/// Hands `msg` to the live without waiting; a buffer it had no room for goes back to its pool.
+fn offer_live(tx: &SyncSender<crate::live::LiveIn>, msg: crate::live::LiveIn, video: &Sender<Vec<u8>>, sound: Option<&Sender<Vec<f32>>>) {
+    use crate::live::LiveIn;
+    if let Err(mpsc::TrySendError::Full(m) | mpsc::TrySendError::Disconnected(m)) = tx.try_send(msg) {
+        match m {
+            LiveIn::Video { body, .. } => {
+                let _ = video.send(body);
+            }
+            LiveIn::Pcm { pcm, .. } => {
+                if let Some(s) = sound {
+                    let _ = s.send(pcm);
+                }
+            }
+            LiveIn::Header { .. } => {}
+        }
+    }
+}
+
+/// Ends the live: no more sound or frames go to it, then its connections are shut (bounded: see `Live::stop`).
+fn end_live(live: &Mutex<Option<crate::live::Live>>, sound: &LiveSound, mux: &SyncSender<MuxMsg>) -> Option<Vec<crate::live::DestStatus>> {
+    *lock(sound) = None;
+    let l = lock(live).take()?;
+    let _ = mux.try_send(MuxMsg::Live(None));
+    Some(l.stop())
+}
 
 /// A keyframe every 2 s of media time, which is also the MP4 fragment length.
 const KEYFRAME_NS: u64 = 2_000_000_000;
@@ -557,11 +592,12 @@ impl AudioState {
                 let start = t.timeline.start_ns().unwrap_or(0).max(0) as u64;
                 let pts = start + t.packets * 20_000_000;
                 // the live gets the same 20 ms (a reused buffer; never waits: a busy live loses it)
-                if let Some((tx, pool)) = lock(&self.live).as_ref() {
-                    let mut v = pool.get();
+                if let Some(tap) = lock(&self.live).as_ref() {
+                    let mut v = tap.pool.get();
                     v.clear();
                     v.extend_from_slice(&t.pending);
-                    let _ = tx.try_send(crate::live::LiveIn::Pcm { track: index, pts_ns: pts, pcm: v });
+                    let (dead, _) = mpsc::channel();
+                    offer_live(&tap.tx, crate::live::LiveIn::Pcm { track: index, pts_ns: pts, pcm: v }, &dead, Some(&tap.recycle));
                 }
                 let mut data = self.pool.get();
                 if t.encoder.encode_frame(&t.pending, &mut data).is_ok() {
@@ -842,7 +878,7 @@ fn mux_thread(
                     // waits for the next keyframe on its side)
                     let mut body = t.pool.get();
                     crate::live::video_body_into(&data, key, &mut body);
-                    let _ = t.tx.try_send(crate::live::LiveIn::Video { body, pts_ns, key });
+                    offer_live(&t.tx, crate::live::LiveIn::Video { body, pts_ns, key }, &t.recycle, None);
                 }
                 let _ = recycle_video.send(data);
             }
@@ -1388,9 +1424,9 @@ impl Recorder {
         }
         let (video_pool, recycle_video) = Pool::new(256 << 10);
         let (sound_pool, recycle_sound) = Pool::new(FRAME_SAMPLES * 2);
-        let live = crate::live::Live::start(dests, self.audio_tracks as usize, recycle_video, recycle_sound)?;
-        *lock(&self.live_sound) = Some((live.tap(), sound_pool));
-        let tap = LiveTap { tx: live.tap(), pool: video_pool, fps: self.options.fps, kbps: self.options.bitrate_kbps };
+        let live = crate::live::Live::start(dests, self.audio_tracks as usize, recycle_video.clone(), recycle_sound.clone())?;
+        *lock(&self.live_sound) = Some(LiveSoundTap { tx: live.tap(), pool: sound_pool, recycle: recycle_sound });
+        let tap = LiveTap { tx: live.tap(), pool: video_pool, recycle: recycle_video, fps: self.options.fps, kbps: self.options.bitrate_kbps };
         if self.mux_tx.send(MuxMsg::Live(Some(tap))).is_err() {
             *lock(&self.live_sound) = None;
             live.stop();
@@ -1402,10 +1438,7 @@ impl Recorder {
 
     /// Ends the live (the recording goes on); what each destination did.
     pub fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
-        let live = lock(&self.live).take().ok_or_else(|| tr("The live is not on").to_string())?;
-        *lock(&self.live_sound) = None;
-        let _ = self.mux_tx.send(MuxMsg::Live(None));
-        Ok(live.stop())
+        end_live(&self.live, &self.live_sound, &self.mux_tx).ok_or_else(|| tr("The live is not on").to_string())
     }
 
     pub fn live_status(&self) -> Vec<crate::live::DestStatus> {
@@ -1569,11 +1602,9 @@ impl Recorder {
         self.capture.halt();
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
         let end = stop_time(&self.pauses, &self.clock);
-        // the live ends with the recording
-        *lock(&self.live_sound) = None;
-        if let Some(l) = lock(&self.live).take() {
-            l.stop();
-        }
+        let _ = self.mux_tx.send(MuxMsg::EndAt(end));
+        // the live ends with the recording (bounded: it never holds the file's end)
+        let _ = end_live(&self.live, &self.live_sound, &self.mux_tx);
         let summary = finish_at(&self.mux_tx, end, self.mux.take());
         // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
         let status = Status { recording: false, ..self.status() };
@@ -2714,7 +2745,10 @@ mod tests {
             mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras::default())
         });
         let (live_tx, live_rx) = mpsc::sync_channel(64);
-        let tap = |tx| LiveTap { tx, pool: Pool::new(1 << 10).0, fps: 30, kbps: 6000 };
+        let tap = |tx| {
+            let (pool, recycle) = Pool::new(1 << 10);
+            LiveTap { tx, pool, recycle, fps: 30, kbps: 6000 }
+        };
         tx.send(MuxMsg::Live(Some(tap(live_tx)))).unwrap();
         tx.send(MuxMsg::Start(track())).unwrap();
         tx.send(video(0, true)).unwrap();
@@ -2736,6 +2770,103 @@ mod tests {
         assert!(matches!(late.first(), Some(LiveIn::Header { .. })), "the late live gets the header at once");
         assert_eq!(late.len(), 2, "the header and the one frame before the live ended");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A live with no room never holds the writer (its frames are dropped, not waited for), and its bodies come from
+    /// the pool and go back to it (no allocation per frame).
+    #[test]
+    fn a_full_live_never_holds_the_writer_and_buffers_are_reused() {
+        use crate::live::LiveIn;
+        let dir = scratch("live-full");
+        let file = cast_mux::open_output(&dir.join("f.mp4"), false).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras::default())
+        });
+        // room for the header and one frame, never drained
+        let (live_tx, live_rx) = mpsc::sync_channel(2);
+        let (pool, recycle) = Pool::new(1 << 10);
+        recycle.send(Vec::with_capacity(777_777)).unwrap();
+        tx.send(MuxMsg::Live(Some(LiveTap { tx: live_tx, pool, recycle, fps: 30, kbps: 6000 }))).unwrap();
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 0..60 {
+            tx.send(video(i * 33, i % 30 == 0)).unwrap();
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        let t0 = Instant::now();
+        while !mux.is_finished() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the writer waits for the live");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(mux.join().unwrap().is_ok());
+        let got: Vec<LiveIn> = live_rx.try_iter().collect();
+        let Some(LiveIn::Video { body, .. }) = got.get(1) else { panic!("a frame") };
+        assert!(body.capacity() >= 777_777, "the body came from the pool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The live's sound tap never waits either, and its 20 ms come from its pool.
+    #[test]
+    fn the_live_sound_never_waits_and_reuses_its_buffers() {
+        use crate::live::LiveIn;
+        let (mux, _rx) = mpsc::sync_channel::<MuxMsg>(1024);
+        let (pool, _recycle) = Pool::new(1 << 10);
+        let (live_tx, live_rx) = mpsc::sync_channel(1);
+        let (pcm_pool, pcm_recycle) = Pool::new(FRAME_SAMPLES * 2);
+        pcm_recycle.send(Vec::with_capacity(55_555)).unwrap();
+        let mut st = AudioState {
+            live: Arc::new(Mutex::new(Some(LiveSoundTap { tx: live_tx, pool: pcm_pool, recycle: pcm_recycle }))),
+            clock: MediaClock::with_origin(0),
+            pauses: Arc::new(Pauses::default()),
+            tracks: vec![AudioTrackState {
+                timeline: AudioTimeline::new(48_000, 10_000_000),
+                encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
+                pending: Vec::with_capacity(FRAME_SAMPLES * 2),
+                packets: 0,
+            }],
+            pool,
+            mux,
+            counters: Arc::new(Counters::default()),
+            error: Arc::new(Mutex::new(None)),
+            notify: Arc::new(|_| {}),
+        };
+        let pcm = vec![0.1f32; FRAME_SAMPLES * 2];
+        let done = std::thread::spawn(move || {
+            for k in 0..50i64 {
+                AudioSink::samples(&mut st, 0, &pcm, FRAME_SAMPLES, k * 20_000_000);
+            }
+        });
+        let t0 = Instant::now();
+        while !done.is_finished() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the sound waits for the live");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done.join().unwrap();
+        let Ok(LiveIn::Pcm { pcm, .. }) = live_rx.try_recv() else { panic!("the first 20 ms") };
+        assert!(pcm.capacity() >= 55_555, "from the pool");
+    }
+
+    /// Ending the live stops the sound tap, tells the writer, and ends the connections; only once.
+    #[test]
+    fn ending_the_live_stops_its_taps() {
+        let (rv, _) = mpsc::channel();
+        let (rp, _) = mpsc::channel();
+        let dest = crate::live::Destination { name: "Nada".into(), url: "rtmp://127.0.0.1:1/live".into(), key: "k".into() };
+        let live = crate::live::Live::start(vec![dest], 1, rv, rp).unwrap();
+        let (pcm_pool, pcm_recycle) = Pool::new(16);
+        let sound: LiveSound = Arc::new(Mutex::new(Some(LiveSoundTap { tx: live.tap(), pool: pcm_pool, recycle: pcm_recycle })));
+        let slot = Mutex::new(Some(live));
+        let (mux, mux_rx) = mpsc::sync_channel::<MuxMsg>(4);
+        let t0 = Instant::now();
+        let end = end_live(&slot, &sound, &mux).expect("it was on");
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert_eq!(end[0].state, "stopped");
+        assert!(lock(&sound).is_none(), "no more sound to it");
+        assert!(matches!(mux_rx.try_recv(), Ok(MuxMsg::Live(None))), "the writer stops its frames");
+        assert!(end_live(&slot, &sound, &mux).is_none(), "only once");
     }
 
     /// The sound of a pause is left out like its frames: no packet from it, and the media time goes on with no gap.

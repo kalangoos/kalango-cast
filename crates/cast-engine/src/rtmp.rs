@@ -141,6 +141,8 @@ pub struct Publisher {
     in_chunk: usize,
     streams: std::collections::HashMap<u32, InState>,
     stream_id: u32,
+    /// Until when the connect may go on (None once publishing).
+    deadline: Option<std::time::Instant>,
 }
 
 fn bad(m: &str) -> io::Error {
@@ -157,6 +159,19 @@ impl Publisher {
 
     /// [`Publisher::connect`] with this TLS configuration for `rtmps://`.
     pub fn connect_with(target: &Target, key: &str, timeout: Duration, tls: Option<Arc<rustls::ClientConfig>>) -> io::Result<Publisher> {
+        Self::connect_watched(target, key, timeout, tls, None)
+    }
+
+    /// [`Publisher::connect_with`], leaving a handle on the socket in `watch` as soon as it exists: shutting it down
+    /// (from another thread) ends a connect or a send blocked on a slow or hostile server at once. The whole connect
+    /// never takes longer than 3 × `timeout` (a server that only sends control messages never answers otherwise).
+    pub fn connect_watched(
+        target: &Target,
+        key: &str,
+        timeout: Duration,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        watch: Option<&std::sync::Mutex<Option<TcpStream>>>,
+    ) -> io::Result<Publisher> {
         // a connect never waits longer than `timeout` per address (an unreachable host would otherwise hold for minutes)
         use std::net::ToSocketAddrs;
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
@@ -171,19 +186,24 @@ impl Publisher {
             }
         }
         let sock = sock.ok_or(last)?;
+        if let Some(w) = watch {
+            *w.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sock.try_clone().ok();
+        }
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
         sock.set_nodelay(true)?;
         let sock = match (target.tls, tls) {
             (false, _) => Conn::Plain(sock),
             (true, Some(config)) => {
-                let name = rustls_pki_types::ServerName::try_from(target.host.clone()).map_err(|_| bad("the server's name is not valid for TLS"))?;
+                let name = rustls_pki_types::ServerName::try_from(target.host.clone())
+                    .map_err(|_| bad(cast_core::tr("the server's name is not valid for TLS")))?;
                 let conn = rustls::ClientConnection::new(config, name).map_err(io::Error::other)?;
                 Conn::Tls(Box::new(rustls::StreamOwned::new(conn, sock)))
             }
-            (true, None) => return Err(bad("rtmps:// needs TLS")),
+            (true, None) => return Err(bad(cast_core::tr("rtmps:// needs TLS"))),
         };
-        let mut p = Publisher { sock, in_chunk: 128, streams: Default::default(), stream_id: 0 };
+        let mut p =
+            Publisher { sock, in_chunk: 128, streams: Default::default(), stream_id: 0, deadline: Some(std::time::Instant::now() + timeout * 3) };
         p.handshake()?;
         // our chunk size first
         p.send(2, 0, 1, 0, &(CHUNK as u32).to_be_bytes())?;
@@ -210,13 +230,14 @@ impl Publisher {
             .iter()
             .rev()
             .find_map(|v| if let Value::Number(n) = v { Some(*n as u32) } else { None })
-            .ok_or_else(|| bad("createStream gave no stream"))?;
+            .ok_or_else(|| bad(cast_core::tr("createStream gave no stream")))?;
         p.command(
             8,
             p.stream_id,
             &[Value::String("publish".into()), Value::Number(5.0), Value::Null, Value::String(key.into()), Value::String("live".into())],
         )?;
         p.expect_status("NetStream.Publish.Start")?;
+        p.deadline = None;
         // from here on the server is not read (it could stall a slow reader); a write error ends the live
         p.sock.tcp().set_read_timeout(None)?;
         Ok(p)
@@ -233,7 +254,7 @@ impl Publisher {
         let mut s0s1 = vec![0u8; 1 + 1536];
         self.sock.read_exact(&mut s0s1)?;
         if s0s1[0] != 3 {
-            return Err(bad("the server does not speak RTMP 3"));
+            return Err(bad(cast_core::tr("the server does not speak RTMP 3")));
         }
         // C2: S1 back
         self.sock.write_all(&s0s1[1..])?;
@@ -275,6 +296,9 @@ impl Publisher {
     /// Reads one whole message (control messages are handled on the way).
     fn read_message(&mut self) -> io::Result<Message> {
         loop {
+            if self.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, cast_core::tr("the server did not answer in time")));
+            }
             let mut b = [0u8; 1];
             self.sock.read_exact(&mut b)?;
             let fmt = b[0] >> 6;
@@ -292,7 +316,7 @@ impl Publisher {
                 n => u32::from(n),
             };
             if !self.streams.contains_key(&csid) && self.streams.len() >= MAX_STREAMS {
-                return Err(bad("the server opened too many chunk streams"));
+                return Err(bad(cast_core::tr("the server opened too many chunk streams")));
             }
             let mut st = self.streams.remove(&csid).unwrap_or_default();
             let header_len = [11usize, 7, 3, 0][fmt as usize];
@@ -304,7 +328,7 @@ impl Publisher {
             if header_len >= 7 {
                 // a new message: never inside an unfinished one
                 if !st.partial.is_empty() {
-                    return Err(bad("the server began a message inside another"));
+                    return Err(bad(cast_core::tr("the server began a message inside another")));
                 }
                 st.length = u32::from_be_bytes([0, h[3], h[4], h[5]]) as usize;
                 st.kind = h[6];
@@ -317,14 +341,15 @@ impl Publisher {
                 self.sock.read_exact(&mut x)?;
             }
             if st.length > MAX_MESSAGE {
-                return Err(bad("a message from the server is too big"));
+                return Err(bad(cast_core::tr("a message from the server is too big")));
             }
             // everything the server left unfinished, over all its chunk streams, stays under one message's size
             let held: usize = self.streams.values().map(|s| s.partial.len()).sum::<usize>() + st.partial.len();
             if held > MAX_MESSAGE {
-                return Err(bad("the server sent too much unfinished data"));
+                return Err(bad(cast_core::tr("the server sent too much unfinished data")));
             }
-            let want = st.length.checked_sub(st.partial.len()).ok_or_else(|| bad("a chunk does not fit its message"))?.min(self.in_chunk);
+            let want =
+                st.length.checked_sub(st.partial.len()).ok_or_else(|| bad(cast_core::tr("a chunk does not fit its message")))?.min(self.in_chunk);
             let mut part = vec![0u8; want];
             self.sock.read_exact(&mut part)?;
             st.partial.extend_from_slice(&part);
@@ -358,12 +383,12 @@ impl Publisher {
             match (v.first(), v.get(1)) {
                 (Some(Value::String(name)), Some(Value::Number(n))) if *n == id && name == "_result" => return Ok(v),
                 (Some(Value::String(name)), Some(Value::Number(n))) if *n == id && name == "_error" => {
-                    return Err(bad("the server refused the request"))
+                    return Err(bad(cast_core::tr("the server refused the request")))
                 }
                 _ => {}
             }
         }
-        Err(bad("the server did not answer"))
+        Err(bad(cast_core::tr("the server did not answer")))
     }
 
     /// Waits for `onStatus` with `code` (another error code is an error, with the server's description).
@@ -388,7 +413,7 @@ impl Publisher {
                 _ => {}
             }
         }
-        Err(bad("the server did not start the publication"))
+        Err(bad(cast_core::tr("the server did not start the publication")))
     }
 
     /// `@setDataFrame onMetaData` (the bytes of [`cast_mux::flv::metadata`]).
