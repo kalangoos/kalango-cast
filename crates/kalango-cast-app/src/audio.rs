@@ -128,7 +128,7 @@ fn spacer_v() -> gtk::Box {
 }
 
 /// The page. `desktop` and `mic` are the Studio's sound switches (what the recording takes).
-pub fn page(desktop: gtk::Switch, mic: gtk::Switch) -> gtk::Box {
+pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gtk::Box {
     let root = vbox(0);
     root.add_css_class("after-page");
     let head = hbox(8);
@@ -191,7 +191,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch) -> gtk::Box {
     routes.add_css_class("perf-panel");
     let rh = hbox(12);
     rh.append(&label(tr("Where each sound goes"), &["t13", "semibold"]));
-    rh.append(&label(tr("Recording is the Studio's switch; the other routes come with streaming and Kalango Audio"), &["t11", "muted"]));
+    rh.append(&label(tr("Recording is the Studio's switch; ISO puts each sound in a file of its own; streaming and monitoring come later"), &["t11", "muted"]));
     routes.append(&rh);
     let grid = gtk::Grid::builder().row_spacing(8).column_spacing(48).build();
     for (j, t) in [tr("Streaming"), tr("Recording · program"), tr("Own ISO track"), tr("Headphones (monitor)")].iter().enumerate() {
@@ -203,6 +203,10 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch) -> gtk::Box {
             let c = gtk::CheckButton::new();
             if j == 1 {
                 sw.bind_property("active", &c, "active").bidirectional().sync_create().build();
+            } else if j == 2 {
+                // the engine writes every sound of the recording to its own file, or none: one choice for both
+                iso.bind_property("active", &c, "active").bidirectional().sync_create().build();
+                c.set_tooltip_text(Some(tr("Each sound also in a file of its own next to the recording (Opus, the same clock).")));
             } else {
                 c.set_sensitive(false);
                 c.set_tooltip_text(Some(tr("Not in the engine yet.")));

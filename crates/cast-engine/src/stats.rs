@@ -13,6 +13,8 @@ pub struct Counters {
     pub started_ns: AtomicU64,
     /// Milliseconds of video the replay buffer holds.
     pub replay_ms: AtomicU64,
+    /// Why an ISO sound file stopped being written (the recording goes on).
+    pub iso_error: std::sync::Mutex<Option<String>>,
     pub frames: AtomicU64,
     /// Frames the compositor sent empty/corrupted, or that failed to encode.
     pub dropped: AtomicU64,
@@ -109,6 +111,9 @@ pub struct Status {
     /// The replay buffer's window (0: none) and the seconds it holds now.
     pub replay_s: u32,
     pub replay_held_s: f64,
+    /// The ISO sound files (one per sound) and why one stopped, if it did.
+    pub iso_files: Vec<String>,
+    pub iso_error: Option<String>,
 }
 
 /// This process's CPU time (user + system), ns.

@@ -86,6 +86,8 @@ pub(crate) struct Widgets {
     pub(crate) mic_switch: gtk::Switch,
     /// "Capture the cursor" (the Add source dialog): sent as `record.start`'s `cursor`.
     pub(crate) cursor_check: gtk::CheckButton,
+    /// Each sound also in a file of its own (bound to the Audio page's "Own ISO track").
+    pub(crate) iso_check: gtk::CheckButton,
     /// Dims the window while a dialog is open.
     pub(crate) scrim: gtk::Box,
     /// The output folder, shared with the "After recording" page.
@@ -569,6 +571,7 @@ impl App {
         preset.desktop_audio = self.w.desktop_switch.is_active();
         preset.mic = self.w.mic_switch.is_active();
         preset.cursor = self.w.cursor_check.is_active();
+        preset.iso_audio = self.w.iso_check.is_active();
         Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset })
     }
 

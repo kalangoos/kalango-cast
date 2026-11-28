@@ -661,6 +661,9 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     if let Some(v) = params.get("overwrite").filter(|v| !v.is_null()) {
         o.overwrite = v.as_bool().ok_or_else(|| typed("overwrite", "true or false"))?;
     }
+    if let Some(v) = params.get("iso_audio").filter(|v| !v.is_null()) {
+        o.iso_audio = v.as_bool().ok_or_else(|| typed("iso_audio", "true or false"))?;
+    }
     if let Some(v) = params.get("replay_s").filter(|v| !v.is_null()) {
         let n = v.as_u64().filter(|n| *n <= u64::from(crate::recorder::MAX_REPLAY_S)).ok_or_else(|| typed("replay_s", "0 to 600"))?;
         o.replay_s = n as u32;
@@ -805,7 +808,7 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
     );
     let folder = quote_short(&o.path.parent().unwrap_or(Path::new("/")).to_string_lossy());
     let file = quote_short(&o.path.file_name().unwrap_or_default().to_string_lossy());
-    [
+    let mut facts = vec![
         // what decides the approval comes first (the mode and the file), then the free text that is cut to fit
         (tr("Mode"), mode.to_string()),
         (tr("File"), file),
@@ -814,7 +817,12 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
         (tr("Desktop sound"), audio_text(&o.desktop_audio)),
         (tr("Microphone"), audio_text(&o.mic)),
         (tr("Video"), video),
-    ]
+    ];
+    if o.iso_audio {
+        // each sound also in a file of its own: said, since it is more files with the person's sound
+        facts.push((tr("ISO sound files"), tr("one per sound, next to the file").to_string()));
+    }
+    facts
     .iter()
     .map(|(label, value)| format!("{label}: {value}"))
     .collect::<Vec<_>>()
@@ -1944,6 +1952,18 @@ mod tests {
         let named = |m: &str| parse_start(&json!({"source": {"kind": "window", "id": 3}, "path": "/tmp/a.mp4", "mic": m}));
         assert!(named("usb mic").is_ok());
         assert_eq!(named("x\u{202e}y").unwrap_err().0, -32602);
+    }
+
+    #[test]
+    fn the_description_says_when_each_sound_also_gets_its_own_file() {
+        let mut o = opts(json!({}));
+        assert!(!describe(&o).contains(tr("ISO sound files")));
+        o.iso_audio = true;
+        assert!(describe(&o).lines().any(|l| l.starts_with(tr("ISO sound files"))), "{}", describe(&o));
+        assert!(parse_start(&json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": "/tmp/a.mp4", "iso_audio": "yes"})).is_err());
+        let paths = o.iso_paths(&["Microphone".into(), "Desktop".into()]);
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].to_string_lossy().ends_with(" · ISO microphone.mp4"), "{paths:?}");
     }
 
     #[test]

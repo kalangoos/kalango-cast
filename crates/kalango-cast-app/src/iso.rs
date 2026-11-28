@@ -331,7 +331,11 @@ pub fn view(stop: gtk::Button, pause: gtk::Button, desktop: gtk::Switch, mic: gt
         t_desk.set_visible(desktop.is_active());
         t_mic.set_visible(mic.is_active());
         let audio_err = st.get("audio_error").and_then(Value::as_str).map(cast_core::text::escape_unsafe);
-        let audio_sub = audio_err.clone().unwrap_or_else(|| tr("Opus · 48 kHz · in the same file").to_string());
+        let iso_on = st.get("iso_files").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let iso_err = st.get("iso_error").and_then(Value::as_str).map(cast_core::text::escape_unsafe);
+        let audio_sub = audio_err.clone().or(iso_err.map(|e| trf("ISO file stopped: {why}", &[("why", e)]))).unwrap_or_else(|| {
+            if iso_on { tr("Opus · 48 kHz · in the file and in its own ISO file") } else { tr("Opus · 48 kHz · in the same file") }.to_string()
+        });
         desk_sub.set_label(&audio_sub);
         mic_sub.set_label(&audio_sub);
         let list: Vec<(f64, String)> = st

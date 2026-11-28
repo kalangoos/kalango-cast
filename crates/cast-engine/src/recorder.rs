@@ -77,6 +77,9 @@ pub struct RecordOptions {
     /// Seconds kept in memory for saving a clip (`record.replay`); 0: no replay buffer.
     #[serde(default)]
     pub replay_s: u32,
+    /// Each sound also in a file of its own next to the recording (`<name> · ISO <sound>.mp4`).
+    #[serde(default)]
+    pub iso_audio: bool,
 }
 
 /// The longest replay buffer, seconds.
@@ -113,7 +116,17 @@ impl RecordOptions {
             cursor: true,
             overwrite: false,
             replay_s: 0,
+            iso_audio: false,
         }
+    }
+
+    /// The files of the ISO sound tracks, one per sound of `names` (empty without `iso_audio`).
+    pub fn iso_paths(&self, names: &[String]) -> Vec<PathBuf> {
+        if !self.iso_audio {
+            return Vec::new();
+        }
+        let stem = self.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        names.iter().map(|n| self.path.with_file_name(format!("{stem} · ISO {}.mp4", n.to_lowercase()))).collect()
     }
 
     /// Brings numbers into the range the encoders and the muxer take, whoever filled them (the RPC and the command
@@ -237,6 +250,8 @@ pub struct Recorder {
     markers: Mutex<Vec<cast_core::markers::Marker>>,
     clock: MediaClock,
     pauses: Arc<Pauses>,
+    /// The names of the sound tracks (for the ISO files' paths).
+    iso_names: Vec<String>,
 }
 
 struct VideoState {
@@ -508,7 +523,10 @@ fn mux_thread(
     error: Arc<Mutex<Option<String>>>,
     notify: FailNotify,
     mut replay: Option<crate::replay::Ring>,
+    iso_paths: Vec<PathBuf>,
 ) -> Result<Summary, String> {
+    // the ISO sound files: one audio-only writer per track; one that fails stops alone, the recording goes on
+    let mut iso: Vec<Option<Writer>> = Vec::new();
     let mut open = Some(open);
     // the file's configuration, for the replay clips
     let mut file_config: Option<cast_mux::Config> = None;
@@ -539,6 +557,17 @@ fn mux_thread(
             MuxMsg::Start(video) => {
                 let config = cast_mux::Config { video: Some(video), audio: audio.clone(), fragment_ns: KEYFRAME_NS, sync: true };
                 file_config = Some(config.clone());
+                for (i, p) in iso_paths.iter().enumerate() {
+                    let Some(track) = audio.get(i) else { break };
+                    let c = cast_mux::Config { video: None, audio: vec![track.clone()], fragment_ns: KEYFRAME_NS, sync: true };
+                    iso.push(match Writer::create(p, &c, false) {
+                        Ok(w) => Some(w),
+                        Err(e) => {
+                            note_iso_error(&error, &counters, format!("{}: {e}", p.display()));
+                            None
+                        }
+                    });
+                }
                 let Some(open) = open.take() else { continue };
                 match open(&config) {
                     Ok(mut w) => {
@@ -586,6 +615,14 @@ fn mux_thread(
                     if let Some(ring) = replay.as_mut() {
                         ring.push_audio(track, &data, pts_ns);
                     }
+                    if let Some(slot) = iso.get_mut(track) {
+                        if let Some(w) = slot.as_mut() {
+                            if let Err(e) = w.write_audio(0, &data, pts_ns, FRAME_SAMPLES as u32) {
+                                note_iso_error(&error, &counters, e.to_string());
+                                *slot = None;
+                            }
+                        }
+                    }
                     let _ = recycle_audio.send(data);
                 }
                 None if early.len() < EARLY_AUDIO_MAX => early.push_back((track, data, pts_ns)),
@@ -605,6 +642,11 @@ fn mux_thread(
             MuxMsg::Finish => break,
         }
     }
+    for w in iso.into_iter().flatten() {
+        if let Err(e) = w.finish() {
+            note_iso_error(&error, &counters, e.to_string());
+        }
+    }
     if let Some(e) = failure {
         return Err(e);
     }
@@ -615,6 +657,14 @@ fn mux_thread(
             e
         }),
         None => Err(tr("No video frame arrived").into()),
+    }
+}
+
+/// An ISO sound file that could not be written: said in the status (the recording itself goes on).
+fn note_iso_error(_error: &Mutex<Option<String>>, counters: &Counters, why: String) {
+    eprintln!("{}: {why}", tr("ISO sound track"));
+    if let Ok(mut slot) = counters.iso_error.lock() {
+        slot.get_or_insert(why);
     }
 }
 
@@ -708,6 +758,7 @@ impl Recorder {
             });
         }
 
+        let iso_paths = options.iso_paths(&audio_tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(512);
         // the replay buffer, sized from the window and the bitrate (allocated once, here)
         let ring = (options.replay_s > 0).then(|| {
@@ -726,7 +777,7 @@ impl Recorder {
             .spawn(move || {
                 let (c3, e3, n3) = (c2.clone(), e2.clone(), mux_notify);
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mux_thread(open, audio_tracks, mux_rx, recycle_video, recycle_audio, c2, e2, n3.clone(), ring)
+                    mux_thread(open, audio_tracks, mux_rx, recycle_video, recycle_audio, c2, e2, n3.clone(), ring, iso_paths)
                 }))
                 .unwrap_or_else(|p| {
                     let why = cast_capture::guard::panic_text(&*p);
@@ -829,6 +880,7 @@ impl Recorder {
             markers: Mutex::new(Vec::new()),
             clock,
             pauses,
+            iso_names: targets.iter().map(|(_, n)| tr(n).to_string()).collect(),
         })
     }
 
@@ -938,6 +990,8 @@ impl Recorder {
             markers: self.markers.lock().map(|m| m.clone()).unwrap_or_default(),
             paused: self.pauses.is_paused(),
             replay_s: self.options.replay_s,
+            iso_files: self.options.iso_paths(&self.iso_names).iter().map(|p| p.display().to_string()).collect(),
+            iso_error: self.counters.iso_error.lock().ok().and_then(|e| e.clone()),
             replay_held_s: c.replay_ms.load(Ordering::Relaxed) as f64 / 1000.0,
         }
     }
@@ -1142,7 +1196,7 @@ mod tests {
         let counters = Arc::new(Counters::default());
         let c2 = counters.clone();
         let ring = Some(crate::replay::Ring::new(10, 1 << 20));
-        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), ring));
+        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), ring, Vec::new()));
         tx.send(MuxMsg::Start(track())).unwrap();
         for i in 0..10 {
             tx.send(video(1000 + i * 100, i % 5 == 0)).unwrap();
@@ -1156,6 +1210,42 @@ mod tests {
         assert!(counters.replay_ms.load(Ordering::Relaxed) >= 800);
         tx.send(MuxMsg::Finish).unwrap();
         assert!(mux.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn each_sound_also_goes_to_its_iso_file() {
+        let dir = std::env::temp_dir().join(format!("cast-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let iso = dir.join("a · ISO microphone.mp4");
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(|config| {
+            // SAFETY: memfd_create with a static NUL-terminated name; the fd is owned by the File made from it.
+            let fd = unsafe { libc::memfd_create(c"cast-iso".as_ptr(), 0) };
+            assert!(fd >= 0);
+            // SAFETY: fd is a fresh valid descriptor nothing else owns.
+            Writer::from_file(unsafe { std::fs::File::from_raw_fd(fd) }, config)
+        });
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let counters = Arc::new(Counters::default());
+        let c2 = counters.clone();
+        let paths = vec![iso.clone()];
+        let mux = std::thread::spawn(move || mux_thread(open, audio, rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), None, paths));
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 0..150u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        let _ = mux.join().unwrap();
+        let i = cast_mux::inspect::inspect_file(&iso).unwrap();
+        let a: Vec<_> = i.audio().collect();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].samples, 150, "every packet of the sound, in its own file");
+        assert!(i.video().is_none());
+        assert!(counters.iso_error.lock().unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1210,7 +1300,7 @@ mod tests {
         let notified = Arc::new(Mutex::new(Vec::new()));
         let log = notified.clone();
         let notify: FailNotify = Arc::new(move |e| log.lock().unwrap().push(e));
-        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, e2, notify, None));
+        let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, e2, notify, None, Vec::new()));
         Rig { tx, mux, counters, error, file, opened, notified }
     }
 

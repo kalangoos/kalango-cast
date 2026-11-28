@@ -157,9 +157,9 @@ impl Profile {
 
     pub fn preset(self) -> Preset {
         match self {
-            Profile::Gamer => Preset { fps: 60, bitrate_kbps: 15_000, desktop_audio: true, mic: true, cursor: true },
-            Profile::Work => Preset { fps: 30, bitrate_kbps: 6_000, desktop_audio: true, mic: true, cursor: true },
-            Profile::Podcast => Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true, cursor: true },
+            Profile::Gamer => Preset { fps: 60, bitrate_kbps: 15_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false },
+            Profile::Work => Preset { fps: 30, bitrate_kbps: 6_000, desktop_audio: true, mic: true, cursor: true, iso_audio: false },
+            Profile::Podcast => Preset { fps: 30, bitrate_kbps: 3_000, desktop_audio: false, mic: true, cursor: true, iso_audio: false },
         }
     }
 }
@@ -173,6 +173,8 @@ pub struct Preset {
     pub mic: bool,
     /// Whether the pointer is drawn into the picture (the Add source dialog's "Capture the cursor").
     pub cursor: bool,
+    /// Each sound also in a file of its own (the Audio page's "Own ISO track").
+    pub iso_audio: bool,
 }
 
 /// What the person chose to record: becomes `record.start`'s parameters.
@@ -196,6 +198,7 @@ impl StartConfig {
             "cursor": self.preset.cursor,
             // the last 2 minutes stay in memory to save as a clip (record.replay)
             "replay_s": REPLAY_S,
+            "iso_audio": self.preset.iso_audio,
         })
     }
 }
@@ -988,6 +991,7 @@ mod tests {
             assert_eq!(o.mic == Some(cast_engine::AudioChoice::Default), p.preset().mic);
             assert_eq!(o.cursor, p.preset().cursor);
             assert_eq!(o.replay_s, REPLAY_S, "the engine keeps the replay buffer the app asks for");
+            assert!(!o.iso_audio);
         }
         // the pointer can be left out of the picture
         let mut hidden = cfg(Profile::Work);
