@@ -40,7 +40,8 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
 - [ ] Estados: o quadro "Estados" é um catálogo de avisos dentro do Estúdio (sem encoder de hardware → OpenH264,
       captura negada, disco quase cheio, transmissão caiu, ilha da barra). Fazer o `banner` com o cartão de aviso do
       desenho (560 px, borda ouro = atenção, coral = erro) e os textos reais do motor.
-- [ ] Primeiro uso (perfil, teste da máquina, primeira cena), Adicionar fonte (+ aprovação do sistema),
+- [x] Primeiro uso (3 passos, dados reais: perfis, sonda de encoders, fontes).
+- [ ] Adicionar fonte (+ aprovação do sistema),
       Pós-gravação, Recuperação após falha, Desempenho, Gravação ISO.
 - [ ] Telas sem motor com a ESTRUTURA do desenho e o estado vazio verdadeiro dentro (não a página genérica):
       Áudio, Controle, Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
