@@ -281,7 +281,9 @@ fn write_geometry_later(window: &gtk::ApplicationWindow) {
                     } else {
                         text
                     };
-                    out.push_str(&format!("{}{} {:.0} {:.0} {:.0} {:.0}{}\n", "  ".repeat(depth.min(12)), tag, r.x(), r.y(), r.width(), r.height(), text));
+                    // the widget's minimum width too: what holds a window wide
+                    let (min_w, _, _, _) = w.measure(gtk::Orientation::Horizontal, -1);
+                    out.push_str(&format!("{}{} {:.0} {:.0} {:.0} {:.0}{} min={min_w}\n", "  ".repeat(depth.min(12)), tag, r.x(), r.y(), r.width(), r.height(), text));
                 }
             }
             let mut c = w.first_child();
@@ -304,7 +306,93 @@ fn divider_h() -> gtk::Box {
 }
 
 /// The widgets of the window, in the places of the design.
+/// The Studio's breakpoints (the design's "Janela estreita · como a tela cede"): ≥ 1600 px the design's layout; below
+/// 1600 the second row's side panels narrow; below 1280 the scenes column becomes a strip above the rows; below 1100 the
+/// first row stacks (program first); below 1024 the second row becomes tabs. Nothing disappears, nothing scrolls
+/// sideways; recording stays on top.
+pub struct Responsive {
+    sidebar: gtk::ScrolledWindow,
+    scene_strip: gtk::Box,
+    row1: gtk::Box,
+    left_col: gtk::Box,
+    program_col: gtk::Box,
+    markers: gtk::Box,
+    row2: gtk::Box,
+    row2_tabs: gtk::Box,
+    panels: [gtk::Box; 3],
+    /// The session bar's "Studio mode" (an off placeholder): it leaves narrow windows, as in the design.
+    studio_mode: gtk::Box,
+    /// The open tab of the second row below 1024 px.
+    tab: std::cell::Cell<usize>,
+    level: std::cell::Cell<i32>,
+}
+
+/// The breakpoint level of a window width.
+pub fn level_of(width: i32) -> i32 {
+    match width {
+        w if w >= 1600 => 0,
+        w if w >= 1280 => 1,
+        w if w >= 1100 => 2,
+        w if w >= 1024 => 3,
+        _ => 4,
+    }
+}
+
+impl Responsive {
+    /// Lays the Studio out for a window `width` (cheap when the level does not change).
+    pub fn adapt(&self, width: i32) {
+        self.apply(level_of(width));
+    }
+
+    fn apply(&self, level: i32) {
+        if level == self.level.get() {
+            return;
+        }
+        self.level.set(level);
+        self.sidebar.set_visible(level <= 1);
+        self.studio_mode.set_visible(level <= 2);
+        self.scene_strip.set_visible(level >= 2);
+        let stacked = level >= 3;
+        self.row1.set_orientation(if stacked { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
+        if stacked {
+            self.row1.reorder_child_after(&self.left_col, Some(&self.program_col));
+        } else {
+            self.row1.reorder_child_after(&self.program_col, Some(&self.left_col));
+        }
+        self.left_col.set_hexpand(stacked);
+        self.markers.set_hexpand(stacked);
+        self.markers.set_size_request(if stacked { -1 } else { 600 }, 153);
+        let [sources, mixer, health] = &self.panels;
+        let (sw, hw) = if level == 0 { (360, 320) } else { (300, 280) };
+        let tabs = level >= 4;
+        self.row2_tabs.set_visible(tabs);
+        for (i, p) in self.panels.iter().enumerate() {
+            p.set_visible(!tabs || i == self.tab.get());
+            p.set_hexpand(tabs || std::ptr::eq(p, mixer));
+        }
+        sources.set_size_request(if tabs { -1 } else { sw }, 339);
+        health.set_size_request(if tabs { -1 } else { hw }, 339);
+        mixer.set_size_request(if tabs { -1 } else { 240 }, 339);
+        for (i, b) in self.row2_tabs.observe_children().into_iter().flatten().filter_map(|o| o.downcast::<gtk::Widget>().ok()).enumerate() {
+            if i == self.tab.get() {
+                b.add_css_class("on");
+            } else {
+                b.remove_css_class("on");
+            }
+        }
+        let _ = &self.row2;
+    }
+}
+
+/// A page in a vertical scroll: on short or narrow windows (where columns stack) it scrolls instead of growing the
+/// window; never sideways.
+fn page_scroll(page: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).hexpand(true).child(page).build()
+}
+
 pub fn build_widgets(application: &gtk::Application) -> Widgets {
+    // the pages lay themselves out for the asked width before the first layout (a window never shrinks back)
+    crate::ui::widgets::set_window_width(initial_size().0);
     let (w, h) = initial_size();
     let window = gtk::ApplicationWindow::builder()
         .application(application)
@@ -336,6 +424,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     stack.set_transition_duration(160);
     stack.set_hexpand(true);
+    // the window takes the size of the page on show, not of the widest page (each page adapts to the width)
+    stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
     stack.set_vexpand(true);
     let mut navs: Vec<(Section, gtk::Button, gtk::Box)> = Vec::new();
     let mk_nav = |s: Section| {
@@ -563,7 +654,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         let t = label(tr(p.title()), &["t12", "medium"]);
         line_height(&t, 15);
         texts.append(&t);
-        let s = label(&cast_core::trf("Shortcut {n}", &[("n", (i + 1).to_string())]), &["t11", "muted"]);
+        let s = label(&cast_core::trf("Shortcut Alt+{n}", &[("n", (i + 1).to_string())]), &["t11", "muted"]);
         s.set_tooltip_text(Some(tr(p.blurb())));
         line_height(&s, 13);
         texts.append(&s);
@@ -701,7 +792,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     sources_body.append(&sources_empty);
 
     let (mixer, mixer_head, mixer_body) = panel(tr("Mixer"), None);
-    mixer.set_size_request(696, 339);
+    // the mixer takes the row's room (696 px at the design's width) and gives way first
+    mixer.set_size_request(240, 339);
+    mixer.set_hexpand(true);
     mixer.set_hexpand(true);
     let open_audio = not_yet_button(tr("Open Audio"), Some("sliders"), Section::Audio.missing());
     mixer_head.append(&open_audio);
@@ -791,17 +884,53 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     row2.append(&mixer);
     row2.append(&health);
 
+    // below 1024 px the second row becomes tabs (the design's narrow window)
+    let row2_tabs = hbox(2);
+    row2_tabs.add_css_class("approve-seg");
+    row2_tabs.set_halign(gtk::Align::Start);
+    row2_tabs.set_visible(false);
+    let mut tab_btns = Vec::new();
+    for t in [tr("Sources"), tr("Mixer"), tr("Output health")] {
+        let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
+        row2_tabs.append(&b);
+        tab_btns.push(b);
+    }
     let center = vbox(16);
     center.add_css_class("studio-center");
     center.append(&row1);
+    center.append(&row2_tabs);
     center.append(&row2);
-    // on narrow windows the scenes column comes above the rows
+    // below 1280 px the scenes column becomes a strip above the rows (the same scenes, the same shortcuts)
     let narrow_slot = vbox(0);
+    let scene_strip = hbox(6);
+    scene_strip.add_css_class("scene-strip");
+    scene_strip.set_visible(false);
+    for (p, b) in &profile_btns {
+        let s = gtk::Button::builder().label(tr(p.title())).css_classes(["approve-opt"]).build();
+        let sync = {
+            let s = s.clone();
+            move |b: &gtk::ToggleButton| {
+                if b.is_active() {
+                    s.add_css_class("on");
+                } else {
+                    s.remove_css_class("on");
+                }
+            }
+        };
+        sync(b);
+        b.connect_toggled(sync);
+        let b = b.clone();
+        s.connect_clicked(move |_| b.set_active(true));
+        scene_strip.append(&s);
+    }
+    narrow_slot.append(&scene_strip);
     let main_column = vbox(0);
     main_column.append(&narrow_slot);
     main_column.append(&center);
+    // External: no sideways scrolling, and the content's width does not hold the window wide (the breakpoints
+    // re-lay it out for the width the window gets)
     let main_scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .hscrollbar_policy(gtk::PolicyType::External)
         .hexpand(true)
         .vexpand(true)
         .child(&main_column)
@@ -817,6 +946,32 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     director.append(&open_director);
     director.append(&vertical_text(tr("AI Director · not available yet"), &["t11", "medium", "muted", "vtext"]));
 
+    let responsive = std::rc::Rc::new(Responsive {
+        sidebar: sidebar.clone(),
+        scene_strip,
+        row1: row1.clone(),
+        left_col: left_col.clone(),
+        program_col: program_col.clone(),
+        markers: markers.clone(),
+        row2: row2.clone(),
+        row2_tabs,
+        panels: [sources_panel.clone(), mixer.clone(), health.clone()],
+        studio_mode: studio_mode.clone(),
+        tab: std::cell::Cell::new(0),
+        level: std::cell::Cell::new(-1),
+    });
+    {
+        let r = responsive.clone();
+        crate::ui::widgets::on_window_width(move |w| r.adapt(w));
+    }
+    for (i, b) in tab_btns.iter().enumerate() {
+        let r = responsive.clone();
+        b.connect_clicked(move |_| {
+            r.tab.set(i);
+            r.level.set(-1);
+            r.apply(4);
+        });
+    }
     let studio_body = hbox(0);
     studio_body.append(&sidebar);
     studio_body.append(&main_scroll);
@@ -831,15 +986,15 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let out_folder = std::rc::Rc::new(std::cell::RefCell::new(crate::app::default_folder()));
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
-            stack.add_named(&crate::after_recording::page(&window, out_folder.clone()), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::after_recording::page(&window, out_folder.clone())), Some(s.key()));
         } else if s == Section::Director {
-            stack.add_named(&crate::planned::director(), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::planned::director()), Some(s.key()));
         } else if s == Section::SceneEditor {
-            stack.add_named(&crate::planned::scene_editor(cursor_check.clone()), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::planned::scene_editor(cursor_check.clone())), Some(s.key()));
         } else if s == Section::Captions {
-            stack.add_named(&crate::planned::captions(), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::planned::captions()), Some(s.key()));
         } else if s == Section::Broadcast {
-            stack.add_named(&crate::planned::broadcast(), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::planned::broadcast()), Some(s.key()));
         } else if s == Section::Control {
             let page = crate::control::page(crate::control::Studio {
                 window: window.clone(),
@@ -851,13 +1006,13 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 folder: out_folder.clone(),
                 folder_label: folder_label.clone(),
             });
-            stack.add_named(&page, Some(s.key()));
+            stack.add_named(&page_scroll(&page), Some(s.key()));
         } else if s == Section::Audio {
-            stack.add_named(&crate::audio::page(desktop_switch.clone(), mic_switch.clone()), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone())), Some(s.key()));
         } else if s == Section::Performance {
-            stack.add_named(&crate::performance::page(), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::performance::page()), Some(s.key()));
         } else if s != Section::Studio && s != Section::Recording {
-            stack.add_named(&later_page(s), Some(s.key()));
+            stack.add_named(&page_scroll(&later_page(s)), Some(s.key()));
         }
     }
     let go = {
@@ -893,13 +1048,13 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             desktop_switch.clone(),
             mic_switch.clone(),
         );
-        stack.add_named(&page, Some(Section::Recording.key()));
+        stack.add_named(&page_scroll(&page), Some(Section::Recording.key()));
     }
     let first_sources = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["sources"]).build();
     {
         let go = go.clone();
         let first = crate::first_use::page(profile_btns.clone(), &first_sources, move || go(Section::Studio));
-        stack.add_named(&first, Some("first-use"));
+        stack.add_named(&page_scroll(&first), Some("first-use"));
     }
     for (s, b, _) in &navs {
         let s = *s;
@@ -954,9 +1109,6 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         banner_box,
         banner_label,
         banner_dismiss,
-        sidebar,
-        side,
-        narrow_slot,
         profile_btns,
         sources_list,
         first_sources,

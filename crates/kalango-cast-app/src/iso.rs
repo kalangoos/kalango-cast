@@ -123,7 +123,7 @@ pub fn view(stop: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: R
     let title = label(tr("Recording session"), &["t16", "semibold"]);
     line_height(&title, 19);
     titles.append(&title);
-    titles.append(&label(tr("The program and the sound in one file, on the same clock"), &["t11", "muted"]));
+    titles.append(&crate::ui::widgets::subtitle(tr("The program and the sound in one file, on the same clock")));
     head.append(&titles);
     head.append(&spacer());
     let clock_chip = hbox(6);
@@ -255,6 +255,8 @@ pub fn view(stop: gtk::Button, desktop: gtk::Switch, mic: gtk::Switch, folder: R
     right.append(&wrap(tr("Markers come with the AI Director."), &["t11", "muted"]));
     body.append(&right);
     root.append(&body);
+    crate::ui::widgets::reflow(&body, 1300, vec![(right.clone().upcast(), 420)]);
+    crate::ui::widgets::reflow(&cards, 1100, vec![]);
 
     let update: Update = Rc::new(move |r: &Reading| {
         let dir = folder.borrow().clone();

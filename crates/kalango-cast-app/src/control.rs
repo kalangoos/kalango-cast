@@ -250,7 +250,7 @@ pub fn page(st: Studio) -> gtk::Box {
     let title = label(tr("Control"), &["t16", "semibold"]);
     line_height(&title, 19);
     titles.append(&title);
-    titles.append(&label(tr("Shortcuts, control by the phone, compatibility and configuration as code"), &["t11", "muted"]));
+    titles.append(&crate::ui::widgets::subtitle(tr("Shortcuts, control by the phone, compatibility and configuration as code")));
     head.append(&titles);
     root.append(&head);
     let line = hbox(0);
@@ -342,6 +342,7 @@ pub fn page(st: Studio) -> gtk::Box {
     right.append(&code);
     body.append(&right);
     root.append(&body);
+    crate::ui::widgets::reflow(&body, 1300, vec![(left.clone().upcast(), 560)]);
 
     let refresh = {
         let (st, view) = (st.clone(), view.clone());

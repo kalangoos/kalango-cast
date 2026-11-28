@@ -61,10 +61,6 @@ pub(crate) struct Widgets {
     pub(crate) banner_box: gtk::Box,
     pub(crate) banner_label: gtk::Label,
     pub(crate) banner_dismiss: gtk::Button,
-    pub(crate) sidebar: gtk::ScrolledWindow,
-    /// The sidebar's content: lives in `sidebar` when the window is wide and above the cards when it is narrow.
-    pub(crate) side: gtk::Box,
-    pub(crate) narrow_slot: gtk::Box,
     pub(crate) profile_btns: Vec<(Profile, gtk::ToggleButton)>,
     pub(crate) sources_list: gtk::ListBox,
     /// The first use's list of what the compositor offers (filled with the Studio's, never selectable).
@@ -278,30 +274,11 @@ impl App {
         let app = self.clone();
         self.w.folder_btn.connect_clicked(move |_| app.choose_folder());
         // a hidden-from-the-list sound choice is the person's: the profile only sets the starting point
-        // sizes: the sidebar gives way on narrow windows (the main cards then have the whole width)
-        let (sidebar, side, slot) = (self.w.sidebar.clone(), self.w.side.clone(), self.w.narrow_slot.clone());
-        let narrow_now = Rc::new(Cell::new(false));
-        // the surface tells us when its size changes (no frame clock needed): wide → the sidebar, narrow → above the cards
+        // sizes: the surface tells us when its size changes (no frame clock needed); the Studio follows the design's
+        // breakpoints
         self.w.window.connect_realize(move |w| {
             let Some(surface) = w.surface() else { return };
-            let narrow_now = narrow_now.clone();
-            let (sidebar, side, slot) = (sidebar.clone(), side.clone(), slot.clone());
-            surface.connect_layout(move |_, width, _| {
-                let narrow = width < 700;
-                if narrow == narrow_now.get() {
-                    return;
-                }
-                narrow_now.set(narrow);
-                if narrow {
-                    sidebar.set_child(None::<&gtk::Widget>);
-                    slot.append(&side);
-                    sidebar.set_visible(false);
-                } else {
-                    slot.remove(&side);
-                    sidebar.set_child(Some(&side));
-                    sidebar.set_visible(true);
-                }
-            });
+            surface.connect_layout(move |_, width, _| crate::ui::widgets::set_window_width(width));
         });
         // draw the dot from the spring
         let app = self.clone();

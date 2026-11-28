@@ -71,7 +71,12 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
       configuração como código real (.kalcast.toml exporta/importa as escolhas do Estúdio, leitura estrita);
       celular e obs-websocket no lugar, desligados, sem QR/código falsos. A pasta de saída virou um estado só
       (w.out_folder) usado por todas as telas.
-- [ ] Estreito (960 px), tema claro, comparação de pixel (ouro com `figcraft-cli export`).
+- [x] Estreito: pontos de quebra do desenho no Estúdio (≥1600 desenho; <1600 painéis da 2ª linha estreitam; <1280
+      faixa de cenas no alto; <1100 programa em cima e prévia embaixo; <1024 Fontes/Mixer/Saúde em abas; "Modo estúdio"
+      sai). Todas as páginas seguem a largura da janela (ui::widgets::on_window_width/reflow/subtitle), rolam na
+      vertical e nunca de lado; a pilha toma o tamanho da página visível. Medido: janela fica em 944 px em todas.
+      O despejo de geometria agora mostra min= (largura mínima) de cada widget.
+- [ ] Tema claro, comparação de pixel (ouro com `figcraft-cli export`).
 
 ## Ferramentas
 - `scripts/arvore.py ~/.cache/kalango-design/ds.json "<quadro>" 9`: árvore com posição, tamanho, cor, fonte, raio.

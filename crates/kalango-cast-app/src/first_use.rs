@@ -248,7 +248,15 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     let h = heading(tr("What will you use Kalango Cast for?"), tr("Choose a profile: it sets the frame rate, the quality and the sound."));
     h.set_margin_top(36);
     s1.append(&h);
-    let cards = hbox(20);
+    // four 340 px cards in a row on wide windows; they wrap (2 × 2, then 1) on narrow ones
+    let cards = gtk::FlowBox::builder()
+        .homogeneous(true)
+        .min_children_per_line(1)
+        .max_children_per_line(4)
+        .selection_mode(gtk::SelectionMode::None)
+        .column_spacing(20)
+        .row_spacing(20)
+        .build();
     cards.set_halign(gtk::Align::Center);
     cards.set_margin_top(40);
     let mut card_btns: Vec<(Profile, gtk::ToggleButton)> = Vec::new();
@@ -305,6 +313,15 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     progress.add_css_class("first-panel");
     progress.set_size_request(860, 300);
     progress.set_halign(gtk::Align::Center);
+    {
+        // 860 px from the design; the window's width on narrow ones
+        let progress = progress.clone();
+        crate::ui::widgets::on_window_width(move |w| {
+            let wide = w >= 1100;
+            progress.set_size_request(if wide { 860 } else { -1 }, 300);
+            progress.set_halign(if wide { gtk::Align::Center } else { gtk::Align::Fill });
+        });
+    }
     progress.set_margin_top(40);
     progress.append(&label(tr("Encoders found"), &["t13", "semibold"]));
     let enc_list = vbox(14);
@@ -312,7 +329,14 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     enc_list.append(&looking);
     progress.append(&enc_list);
     s2.append(&progress);
-    let measures = hbox(12);
+    let measures = gtk::FlowBox::builder()
+        .homogeneous(true)
+        .min_children_per_line(2)
+        .max_children_per_line(4)
+        .selection_mode(gtk::SelectionMode::None)
+        .column_spacing(12)
+        .row_spacing(12)
+        .build();
     measures.set_halign(gtk::Align::Center);
     measures.set_margin_top(20);
     for name in [tr("GPU"), tr("CPU"), tr("Frame rate"), tr("Dropped")] {
@@ -408,6 +432,7 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     found.append(&scroll);
     row.append(&found);
     s3.append(&row);
+    crate::ui::widgets::reflow(&row, 1300, vec![]);
     let gap3 = vbox(0);
     gap3.set_vexpand(true);
     s3.append(&gap3);

@@ -119,7 +119,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     let title = label(tr("After recording"), &["t16", "semibold"]);
     line_height(&title, 19);
     titles.append(&title);
-    let summary = label("", &["t11", "muted"]);
+    let summary = crate::ui::widgets::subtitle("");
     titles.append(&summary);
     head.append(&titles);
     head.append(&spacer());
@@ -193,6 +193,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     share_t.set_margin_top(16);
     tlb.append(&share_t);
     let share = hbox(12);
+    share.set_homogeneous(true);
     let share_card = |title: &str, what: &str, ic: &'static str, live: bool| {
         let c = hbox(12);
         c.append(&icon(ic, 20, &[if live { "accent-fg" } else { "muted-fg" }]));
@@ -201,7 +202,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
         col.append(&later_note(what));
         c.append(&col);
         let b = gtk::Button::builder().child(&c).css_classes(["after-share"]).sensitive(live).build();
-        b.set_size_request(408, 76);
+        b.set_size_request(-1, 76);
         b.set_hexpand(true);
         b
     };
@@ -283,6 +284,10 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     right.append(&later_note(tr("The AI Director (titles and thumbnails, which you approve before use) is not in the engine yet.")));
     body.append(&right);
     root.append(&body);
+    // narrow windows: the right column goes under, then the player over the list, then the sharing cards stack
+    crate::ui::widgets::reflow(&body, 1400, vec![(right.clone().upcast(), 420)]);
+    crate::ui::widgets::reflow(&top, 1100, vec![]);
+    crate::ui::widgets::reflow(&share, 1100, vec![]);
 
     // filling: the folder's recordings, read off the GTK thread
     let fill = {

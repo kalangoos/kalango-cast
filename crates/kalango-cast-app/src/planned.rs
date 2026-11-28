@@ -32,7 +32,7 @@ fn header(title: &str, subtitle: &str, right: &[gtk::Widget]) -> gtk::Box {
     let t = label(title, &["t16", "semibold"]);
     line_height(&t, 19);
     titles.append(&t);
-    titles.append(&label(subtitle, &["t11", "muted"]));
+    titles.append(&crate::ui::widgets::subtitle(subtitle));
     head.append(&titles);
     head.append(&spacer());
     for w in right {
@@ -228,6 +228,7 @@ pub fn director() -> gtk::Box {
     right.append(&models_panel());
     right.append(&local_card());
     body.append(&right);
+    crate::ui::widgets::reflow(&body, 1300, vec![(left.clone().upcast(), 400), (right.clone().upcast(), 380)]);
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&body).build();
     root.append(&scroll);
     root
@@ -300,6 +301,7 @@ pub fn scene_editor(cursor: gtk::CheckButton) -> gtk::Box {
     props.append(&grid);
     props.append(&wrap(why, &["t11", "muted"]));
     body.append(&props);
+    crate::ui::widgets::reflow(&body, 1100, vec![(layers.clone().upcast(), 240), (props.clone().upcast(), 320)]);
     root.append(&body);
     let sync = {
         let cursor_row = cursor_row.clone();
@@ -367,6 +369,7 @@ pub fn captions() -> gtk::Box {
     right.append(&label(tr("Live transcription"), &["t13", "semibold"]));
     right.append(&wrap(why, &["t11", "muted"]));
     body.append(&right);
+    crate::ui::widgets::reflow(&body, 1300, vec![(mid.clone().upcast(), 380), (right.clone().upcast(), 320)]);
     root.append(&body);
     root
 }
@@ -420,6 +423,7 @@ pub fn broadcast() -> gtk::Box {
     rec.append(&wrap(tr("The recording keeps its own quality and encoder, whatever the live does."), &["t11", "text2"]));
     right.append(&rec);
     body.append(&right);
+    crate::ui::widgets::reflow(&body, 1200, vec![(right.clone().upcast(), 420)]);
     root.append(&body);
     root
 }

@@ -242,3 +242,62 @@ pub fn flow_add(f: &gtk::FlowBox, w: &impl IsA<gtk::Widget>, min: i32) {
     f.append(&c);
 }
 
+
+/// A follower of the window's width.
+type WidthFollower = Box<dyn Fn(i32)>;
+
+thread_local! {
+    /// The window's width, as the surface last laid it out (or as asked before the first layout).
+    static WINDOW_WIDTH: std::cell::Cell<i32> = const { std::cell::Cell::new(i32::MAX) };
+    /// Who follows it: the pages' breakpoints.
+    static WIDTH_FOLLOWERS: std::cell::RefCell<Vec<WidthFollower>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tells the pages the window's width (cheap when it did not change).
+pub fn set_window_width(width: i32) {
+    if WINDOW_WIDTH.with(|w| w.replace(width)) == width {
+        return;
+    }
+    // the followers run outside the borrow: one may register another
+    let followers = WIDTH_FOLLOWERS.with(|f| std::mem::take(&mut *f.borrow_mut()));
+    for f in &followers {
+        f(width);
+    }
+    WIDTH_FOLLOWERS.with(|f| {
+        let mut now = f.borrow_mut();
+        let added = std::mem::take(&mut *now);
+        *now = followers;
+        now.extend(added);
+    });
+}
+
+/// Runs `f` with the window's width now (when known) and each time it changes.
+pub fn on_window_width(f: impl Fn(i32) + 'static) {
+    let now = WINDOW_WIDTH.with(std::cell::Cell::get);
+    if now != i32::MAX {
+        f(now);
+    }
+    WIDTH_FOLLOWERS.with(|v| v.borrow_mut().push(Box::new(f)));
+}
+
+/// Below `below` px of window, the row stacks (vertical) and the widths in `fixed` are let go; above, they come back.
+pub fn reflow(row: &gtk::Box, below: i32, fixed: Vec<(gtk::Widget, i32)>) {
+    let row = row.clone();
+    on_window_width(move |w| {
+        let stacked = w < below;
+        row.set_orientation(if stacked { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
+        for (wd, width) in &fixed {
+            let (_, h) = wd.size_request();
+            wd.set_size_request(if stacked { -1 } else { *width }, h);
+        }
+    });
+}
+
+/// A header's subtitle: one line that shortens with an ellipsis instead of holding the window wide.
+pub fn subtitle(text: &str) -> gtk::Label {
+    let l = label(text, &["t11", "muted"]);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    l.set_max_width_chars(1);
+    l.set_hexpand(true);
+    l
+}

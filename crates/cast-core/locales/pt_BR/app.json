@@ -321,7 +321,7 @@
   "Settings": "Ajustes",
   "Settings files are not in the engine yet.": "Arquivos de configuração ainda não estão no motor.",
   "Share": "Compartilhar",
-  "Shortcut {n}": "Atalho {n}",
+  "Shortcut Alt+{n}": "Atalho Alt+{n}",
   "Shortcuts (in Kalango Cast's window)": "Atalhos (na janela do Kalango Cast)",
   "Shortcuts, control by the phone, compatibility and configuration as code": "Atalhos, controle pelo celular, compatibilidade e configuração como código",
   "Show in folder": "Mostrar na pasta",

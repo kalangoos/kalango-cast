@@ -176,7 +176,7 @@ pub fn page(
     let title = label(tr("Recording session"), &["t16", "semibold"]);
     line_height(&title, 19);
     titles.append(&title);
-    titles.append(&label(tr("No recording running"), &["t11", "muted"]));
+    titles.append(&crate::ui::widgets::subtitle(tr("No recording running")));
     head.append(&titles);
     root.append(&head);
     let line = hbox(0);

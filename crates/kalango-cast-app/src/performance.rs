@@ -389,7 +389,7 @@ pub fn page() -> gtk::Box {
     let title = label(tr("Performance"), &["t16", "semibold"]);
     line_height(&title, 19);
     titles.append(&title);
-    titles.append(&label(tr("The lightest way: capture and encoding on the GPU, with no copies through the CPU"), &["t11", "muted"]));
+    titles.append(&crate::ui::widgets::subtitle(tr("The lightest way: capture and encoding on the GPU, with no copies through the CPU")));
     head.append(&titles);
     head.append(&spacer());
     let power_chip = hbox(6);
@@ -417,8 +417,15 @@ pub fn page() -> gtk::Box {
     root.append(&scroll);
 
     // indicators
-    let cards = hbox(12);
-    cards.set_homogeneous(true);
+    // the six indicators wrap into rows on narrow windows
+    let cards = gtk::FlowBox::builder()
+        .homogeneous(true)
+        .min_children_per_line(2)
+        .max_children_per_line(6)
+        .selection_mode(gtk::SelectionMode::None)
+        .column_spacing(12)
+        .row_spacing(12)
+        .build();
     let (c1, path_v, path_s) = indicator(tr("Path"), "check");
     let (c2, enc_v, enc_s) = indicator(tr("Encoder"), "cpu");
     let (c3, lat_v, lat_s) = indicator(tr("Latency to the file"), "clock");
@@ -579,6 +586,9 @@ pub fn page() -> gtk::Box {
     }
     bottom.append(&energy);
     body.append(&bottom);
+    crate::ui::widgets::reflow(&mid, 1100, vec![]);
+    crate::ui::widgets::reflow(&bottom, 1100, vec![]);
+    crate::ui::widgets::reflow(&graphs, 900, vec![]);
 
     // capacity results
     let show_capacity: Rc<dyn Fn(&Capacity)> = {

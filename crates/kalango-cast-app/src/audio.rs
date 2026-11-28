@@ -138,7 +138,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch) -> gtk::Box {
     let title = label(tr("Audio"), &["t16", "semibold"]);
     line_height(&title, 19);
     titles.append(&title);
-    titles.append(&label(tr("What the recording takes: the computer's sound and the microphone · the full mixer is Kalango Audio"), &["t11", "muted"]));
+    titles.append(&crate::ui::widgets::subtitle(tr("What the recording takes: the computer's sound and the microphone · the full mixer is Kalango Audio")));
     head.append(&titles);
     head.append(&spacer());
     let chip = hbox(6);
@@ -249,6 +249,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch) -> gtk::Box {
     }
     body.append(&right);
     root.append(&body);
+    crate::ui::widgets::reflow(&body, 1300, vec![(right.clone().upcast(), 420)]);
 
     // M = the Studio's switch off
     for (m, sw) in [(&mic_mute, &mic), (&desk_mute, &desktop)] {
