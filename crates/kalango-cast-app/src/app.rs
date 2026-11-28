@@ -92,7 +92,6 @@ pub(crate) struct Widgets {
 struct UiState {
     selected: Option<SourceKey>,
     rendered_sources: Option<SourceList>,
-    folder: PathBuf,
     last_config: Option<StartConfig>,
     dialog: Option<gtk::Window>,
     /// The request the open dialog shows (a different one means a new dialog).
@@ -182,7 +181,7 @@ fn build(application: &gtk::Application) {
     // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     provider.load_from_string(&format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(crate::ui::style::wants_light()),
         crate::studio::CSS,
         crate::first_use::CSS,
@@ -191,6 +190,7 @@ fn build(application: &gtk::Application) {
         crate::performance::CSS,
         crate::iso::CSS,
         crate::audio::CSS,
+        crate::control::CSS,
         crate::add_source::CSS,
         dialog_rules
     ));
@@ -207,14 +207,12 @@ fn build(application: &gtk::Application) {
     let secret = Arc::new(Mutex::new(None));
     let link = client::spawn_events(socket.clone(), tx.clone(), secret.clone());
     let w = crate::studio::build_widgets(application);
-    let folder = default_folder();
     let app = Rc::new(App {
         model: RefCell::new(Model::default()),
         w,
         st: RefCell::new(UiState {
             selected: None,
             rendered_sources: None,
-            folder,
             last_config: None,
             dialog: None,
             dialog_request: None,
@@ -542,7 +540,7 @@ impl App {
 
     fn build_config(&self) -> Result<StartConfig, String> {
         let key = self.st.borrow().selected.clone().ok_or_else(|| tr("Choose a screen or a window to record first.").to_string())?;
-        let folder = self.st.borrow().folder.clone();
+        let folder = self.w.out_folder.borrow().clone();
         if !folder.exists() && folder == default_folder() {
             std::fs::create_dir_all(&folder)
                 .map_err(|e| trf("The folder {dir} cannot be used: {why}", &[("dir", folder.display().to_string()), ("why", e.to_string())]))?;
@@ -563,13 +561,12 @@ impl App {
 
     fn choose_folder(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::builder().title(tr("Choose where recordings are saved")).modal(true).build();
-        dialog.set_initial_folder(Some(&gtk::gio::File::for_path(&self.st.borrow().folder)));
+        dialog.set_initial_folder(Some(&gtk::gio::File::for_path(&*self.w.out_folder.borrow())));
         let app = self.clone();
         dialog.select_folder(Some(&self.w.window), gtk::gio::Cancellable::NONE, move |res| {
             if let Ok(file) = res {
                 if let Some(path) = file.path() {
-                    *app.w.out_folder.borrow_mut() = path.clone();
-                    app.st.borrow_mut().folder = path;
+                    *app.w.out_folder.borrow_mut() = path;
                     app.render_output();
                 }
             }
@@ -768,7 +765,7 @@ impl App {
 
     fn render_output(&self) {
         let st = self.st.borrow();
-        self.w.folder_label.set_label(&tilde(&st.folder));
+        self.w.folder_label.set_label(&tilde(&self.w.out_folder.borrow()));
         let name = match &st.selected {
             Some(SourceKey::Monitor(c)) => trf("Records the screen {name}.", &[("name", c.clone())]),
             Some(SourceKey::Window(_)) => tr("Records the chosen window.").to_string(),

@@ -1,0 +1,448 @@
+//! "Controle (atalhos, celular, código)" (page "34 · Kalango Cast"). The shortcuts that work are the app's own
+//! (installed on the window here); global ones (with a game in full screen) need the compositor's bindings. The
+//! configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and import back, checked
+//! strictly. Pairing a phone and the obs-websocket protocol are not in the engine yet.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use cast_core::{tr, trf};
+use gtk::prelude::*;
+use gtk::{gio, glib};
+
+use crate::model::Profile;
+use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
+
+/// What a `.kalcast.toml` holds: the choices the Studio makes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choices {
+    pub profile: Profile,
+    pub desktop_audio: bool,
+    pub mic: bool,
+    pub cursor: bool,
+    pub folder: PathBuf,
+}
+
+fn profile_key(p: Profile) -> &'static str {
+    match p {
+        Profile::Gamer => "gamer",
+        Profile::Work => "trabalho",
+        Profile::Podcast => "podcast",
+    }
+}
+
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The file's text.
+pub fn to_toml(c: &Choices) -> String {
+    let p = c.profile.preset();
+    format!(
+        "# Kalango Cast · configuração do Estúdio\n\n[perfil]\ntipo = {}\n# {} quadros/s · {} kbit/s (definidos pelo perfil)\n\n[som]\ncomputador = {}\nmicrofone = {}\n\n[captura]\ncursor = {}\n\n[saida.gravacao]\nformato = \"fmp4\"\npasta = {}\n",
+        quote(profile_key(c.profile)),
+        p.fps,
+        p.bitrate_kbps,
+        c.desktop_audio,
+        c.mic,
+        c.cursor,
+        quote(&c.folder.to_string_lossy()),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum TomlValue {
+    Text(String),
+    Bool(bool),
+}
+
+fn parse_value(v: &str) -> Option<TomlValue> {
+    match v {
+        "true" => return Some(TomlValue::Bool(true)),
+        "false" => return Some(TomlValue::Bool(false)),
+        _ => {}
+    }
+    let inner = v.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                _ => return None,
+            },
+            '"' => return None,
+            c => out.push(c),
+        }
+    }
+    Some(TomlValue::Text(out))
+}
+
+/// Reads a `.kalcast.toml` strictly: every key known, every value of its type; what is missing keeps `base`.
+pub fn from_toml(text: &str, base: &Choices) -> Result<Choices, String> {
+    let mut c = base.clone();
+    let mut section = String::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = |why: &str| trf("Line {n}: {why}", &[("n", (n + 1).to_string()), ("why", why.to_string())]);
+        if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = s.trim().to_string();
+            continue;
+        }
+        let (k, v) = line.split_once('=').ok_or_else(|| bad(tr("expected key = value")))?;
+        let value = parse_value(v.trim()).ok_or_else(|| bad(tr("the value is not text in quotes, true or false")))?;
+        match (section.as_str(), k.trim(), value) {
+            ("perfil", "tipo", TomlValue::Text(t)) => {
+                c.profile = match t.as_str() {
+                    "gamer" => Profile::Gamer,
+                    "trabalho" => Profile::Work,
+                    "podcast" => Profile::Podcast,
+                    _ => return Err(bad(tr("the profile is gamer, trabalho or podcast"))),
+                }
+            }
+            ("som", "computador", TomlValue::Bool(b)) => c.desktop_audio = b,
+            ("som", "microfone", TomlValue::Bool(b)) => c.mic = b,
+            ("captura", "cursor", TomlValue::Bool(b)) => c.cursor = b,
+            ("saida.gravacao", "formato", TomlValue::Text(t)) if t == "fmp4" => {}
+            ("saida.gravacao", "pasta", TomlValue::Text(t)) => {
+                let p = PathBuf::from(&t);
+                if !p.is_absolute() {
+                    return Err(bad(tr("the folder must be a full path")));
+                }
+                c.folder = p;
+            }
+            _ => return Err(bad(tr("unknown key, or a value of the wrong kind"))),
+        }
+    }
+    Ok(c)
+}
+
+fn kbd_row(text: &str, keys: &[&str], live: bool, why: &str) -> gtk::Box {
+    let r = hbox(8);
+    r.add_css_class("ctl-row");
+    let l = label(text, &["t12", if live { "text2" } else { "muted" }]);
+    l.set_hexpand(true);
+    r.append(&l);
+    for k in keys {
+        r.append(&label(k, &["kbd"]));
+    }
+    if !live {
+        r.set_opacity(0.6);
+        r.set_tooltip_text(Some(why));
+    }
+    r
+}
+
+fn section(text: &str) -> gtk::Label {
+    label(&text.to_uppercase(), &["t11", "semibold", "muted", "caps"])
+}
+
+fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
+    let l = label(text, classes);
+    l.set_wrap(true);
+    l.set_max_width_chars(1);
+    l.set_hexpand(true);
+    l
+}
+
+/// The Studio's controls the page reads and drives.
+pub struct Studio {
+    pub window: gtk::ApplicationWindow,
+    pub record: gtk::Button,
+    pub mic: gtk::Switch,
+    pub desktop: gtk::Switch,
+    pub cursor: gtk::CheckButton,
+    pub profiles: Vec<(Profile, gtk::ToggleButton)>,
+    pub folder: Rc<RefCell<PathBuf>>,
+    pub folder_label: gtk::Label,
+}
+
+impl Studio {
+    fn choices(&self) -> Choices {
+        Choices {
+            profile: self.profiles.iter().find(|(_, b)| b.is_active()).map(|(p, _)| *p).unwrap_or(Profile::Work),
+            desktop_audio: self.desktop.is_active(),
+            mic: self.mic.is_active(),
+            cursor: self.cursor.is_active(),
+            folder: self.folder.borrow().clone(),
+        }
+    }
+
+    fn apply(&self, c: &Choices) {
+        if let Some((_, b)) = self.profiles.iter().find(|(p, _)| *p == c.profile) {
+            b.set_active(true);
+        }
+        self.desktop.set_active(c.desktop_audio);
+        self.mic.set_active(c.mic);
+        self.cursor.set_active(c.cursor);
+        *self.folder.borrow_mut() = c.folder.clone();
+        self.folder_label.set_label(&crate::app::tilde(&c.folder));
+    }
+}
+
+/// Installs the app's shortcuts on the window.
+fn install_shortcuts(st: &Rc<Studio>) {
+    let ctl = gtk::ShortcutController::new();
+    ctl.set_scope(gtk::ShortcutScope::Global);
+    let add = |trigger: &str, f: Box<dyn Fn() -> bool>| {
+        let action = gtk::CallbackAction::new(move |_, _| if f() { glib::Propagation::Stop } else { glib::Propagation::Proceed });
+        if let Some(t) = gtk::ShortcutTrigger::parse_string(trigger) {
+            ctl.add_shortcut(gtk::Shortcut::new(Some(t), Some(action)));
+        }
+    };
+    {
+        let st = st.clone();
+        add(
+            "<Control><Shift>r",
+            Box::new(move || {
+                let ok = st.record.is_sensitive();
+                if ok {
+                    st.record.emit_clicked();
+                }
+                ok
+            }),
+        );
+    }
+    {
+        let st = st.clone();
+        add(
+            "<Control><Shift>m",
+            Box::new(move || {
+                let ok = st.mic.is_sensitive();
+                if ok {
+                    st.mic.set_active(!st.mic.is_active());
+                }
+                ok
+            }),
+        );
+    }
+    for (i, key) in ["<Alt>1", "<Alt>2", "<Alt>3"].iter().enumerate() {
+        let st = st.clone();
+        add(
+            key,
+            Box::new(move || match st.profiles.get(i) {
+                Some((_, b)) if b.is_sensitive() => {
+                    b.set_active(true);
+                    true
+                }
+                _ => false,
+            }),
+        );
+    }
+    st.window.add_controller(ctl);
+}
+
+/// The page.
+pub fn page(st: Studio) -> gtk::Box {
+    let st = Rc::new(st);
+    install_shortcuts(&st);
+    let root = vbox(0);
+    root.add_css_class("after-page");
+    let head = hbox(8);
+    head.add_css_class("after-head");
+    let titles = vbox(3);
+    titles.set_valign(gtk::Align::Center);
+    let title = label(tr("Control"), &["t16", "semibold"]);
+    line_height(&title, 19);
+    titles.append(&title);
+    titles.append(&label(tr("Shortcuts, control by the phone, compatibility and configuration as code"), &["t11", "muted"]));
+    head.append(&titles);
+    root.append(&head);
+    let line = hbox(0);
+    line.add_css_class("hline");
+    root.append(&line);
+
+    let body = hbox(16);
+    body.add_css_class("perf-body");
+    body.set_vexpand(true);
+    // shortcuts
+    let left = vbox(8);
+    left.set_size_request(560, -1);
+    left.set_hexpand(false);
+    left.append(&section(tr("Shortcuts (in Kalango Cast's window)")));
+    let list = vbox(0);
+    list.add_css_class("perf-panel");
+    let not_engine = tr("Not in the engine yet.");
+    list.append(&kbd_row(tr("Start / stop recording"), &["Ctrl", "Shift", "R"], true, ""));
+    list.append(&kbd_row(tr("Start / end live"), &["Ctrl", "Shift", "L"], false, tr("Streaming is not in the engine yet.")));
+    list.append(&kbd_row(tr("Go to profile 1–3"), &["Alt", "1", "…", "3"], true, ""));
+    list.append(&kbd_row(tr("Mark the moment"), &["M"], false, not_engine));
+    list.append(&kbd_row(tr("Save the last 30 s"), &["F9"], false, tr("The replay buffer is not in the engine yet.")));
+    list.append(&kbd_row(tr("Microphone on / off (before recording)"), &["Ctrl", "Shift", "M"], true, ""));
+    list.append(&kbd_row(tr("Panic: safe scene + mute"), &["Ctrl", "Shift", "P"], false, not_engine));
+    list.append(&kbd_row(tr("Hide private windows now"), &["Ctrl", "Shift", "H"], false, not_engine));
+    left.append(&list);
+    left.append(&wrap(tr("With a game in full screen the shortcuts must be the compositor's (niri binds): that integration comes with the system's."), &["t11", "muted"]));
+    body.append(&left);
+
+    // phone, compatibility, code
+    let right = vbox(8);
+    right.set_hexpand(true);
+    right.append(&section(tr("Control by the phone")));
+    let phone = hbox(16);
+    phone.add_css_class("perf-panel");
+    phone.add_css_class("dim-stage");
+    let qr = vbox(0);
+    qr.add_css_class("ctl-qr");
+    qr.set_size_request(116, 116);
+    qr.append(&icon("phone", 32, &["muted-fg"]));
+    qr.set_valign(gtk::Align::Start);
+    phone.append(&qr);
+    let pc = vbox(6);
+    pc.set_hexpand(true);
+    pc.append(&label(tr("Pair a phone"), &["t13", "semibold"]));
+    pc.append(&wrap(tr("The Kalango Cast Control app, on the same network with no cloud and a certificate per device, is not in the engine yet: no code is shown until it is."), &["t11", "muted"]));
+    phone.append(&pc);
+    right.append(&phone);
+    right.append(&section(tr("Compatibility")));
+    let compat = vbox(6);
+    compat.add_css_class("perf-panel");
+    let ch = hbox(8);
+    let cl = vbox(2);
+    cl.set_hexpand(true);
+    cl.append(&label(tr("obs-websocket 5 protocol"), &["t12", "semibold"]));
+    cl.append(&label(tr("For the Stream Deck, macros and apps that speak it: not in the engine yet."), &["t11", "muted"]));
+    ch.append(&cl);
+    ch.append(&gtk::Switch::builder().sensitive(false).valign(gtk::Align::Center).build());
+    compat.append(&ch);
+    right.append(&compat);
+    right.append(&section(tr("Configuration as code")));
+    let code = vbox(8);
+    code.add_css_class("perf-panel");
+    code.set_vexpand(true);
+    let cbar = hbox(8);
+    let file_l = label(tr("The Studio's choices · kalango-cast.kalcast.toml"), &["t12", "semibold"]);
+    cbar.append(&file_l);
+    cbar.append(&spacer());
+    let btn = |text: &str, ic: &'static str, primary: bool| {
+        let r = hbox(6);
+        r.append(&icon(ic, 14, &[if primary { "on-accent" } else { "text2" }]));
+        r.append(&label(text, &["t12", "medium"]));
+        let b = gtk::Button::builder().child(&r).css_classes(["after-btn"]).build();
+        if primary {
+            b.add_css_class("primary");
+        }
+        b
+    };
+    let import = btn(tr("Import"), "download", false);
+    let export = btn(tr("Export"), "share", true);
+    cbar.append(&import);
+    cbar.append(&export);
+    code.append(&cbar);
+    let view = gtk::TextView::builder().editable(false).monospace(true).wrap_mode(gtk::WrapMode::None).css_classes(["ctl-code"]).build();
+    let scroll = gtk::ScrolledWindow::builder().child(&view).vexpand(true).build();
+    code.append(&scroll);
+    let msg = label("", &["t11", "muted"]);
+    code.append(&msg);
+    right.append(&code);
+    body.append(&right);
+    root.append(&body);
+
+    let refresh = {
+        let (st, view) = (st.clone(), view.clone());
+        move || view.buffer().set_text(&to_toml(&st.choices()))
+    };
+    let refresh = Rc::new(refresh);
+    {
+        let refresh = refresh.clone();
+        root.connect_map(move |_| refresh());
+    }
+    // the text follows the Studio's choices
+    for (_, b) in &st.profiles {
+        let refresh = refresh.clone();
+        b.connect_toggled(move |_| refresh());
+    }
+    for sw in [&st.mic, &st.desktop] {
+        let refresh = refresh.clone();
+        sw.connect_active_notify(move |_| refresh());
+    }
+    {
+        let refresh = refresh.clone();
+        st.cursor.connect_toggled(move |_| refresh());
+    }
+    {
+        let (st, msg) = (st.clone(), msg.clone());
+        export.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder().title(tr("Export the configuration")).initial_name("kalango-cast.kalcast.toml").modal(true).build();
+            let (text, msg) = (to_toml(&st.choices()), msg.clone());
+            dialog.save(Some(&st.window), gio::Cancellable::NONE, move |res| {
+                if let Ok(path) = res.map(|f| f.path()) {
+                    let Some(path) = path else { return };
+                    msg.set_label(&match std::fs::write(&path, &text) {
+                        Ok(()) => trf("Saved in {path}.", &[("path", cast_core::text::escape_unsafe(&path.display().to_string()))]),
+                        Err(e) => trf("Could not save: {why}", &[("why", e.to_string())]),
+                    });
+                }
+            });
+        });
+    }
+    {
+        let (st, msg, refresh) = (st.clone(), msg.clone(), refresh.clone());
+        import.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder().title(tr("Import a configuration")).modal(true).build();
+            let (st2, msg, refresh) = (st.clone(), msg.clone(), refresh.clone());
+            dialog.open(Some(&st.window), gio::Cancellable::NONE, move |res| {
+                let Some(path) = res.ok().and_then(|f| f.path()) else { return };
+                // a configuration is small: anything over 64 kB is not one
+                let text = match std::fs::metadata(&path) {
+                    Ok(m) if m.len() <= 64 * 1024 => std::fs::read_to_string(&path).map_err(|e| e.to_string()),
+                    Ok(_) => Err(tr("the file is too big for a configuration").into()),
+                    Err(e) => Err(e.to_string()),
+                };
+                match text.and_then(|t| from_toml(&t, &st2.choices())) {
+                    Ok(c) => {
+                        st2.apply(&c);
+                        refresh();
+                        msg.set_label(tr("Imported: the Studio now uses these choices."));
+                    }
+                    Err(e) => msg.set_label(&trf("Not imported: {why}", &[("why", cast_core::text::escape_unsafe(&e))])),
+                }
+            });
+        });
+    }
+    root
+}
+
+/// The page's rules.
+pub const CSS: &str = r#"
+.ctl-row { min-height: 36px; padding: 2px 10px; border-bottom: 1px solid @k_divider; }
+.ctl-qr { border-radius: 6px; background: @k_surface2; border: 1px dashed @k_border; }
+textview.ctl-code, textview.ctl-code text { background: @k_sunken; color: @k_text2; font-size: 12px; font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace; padding: 10px; }
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Choices {
+        Choices { profile: Profile::Work, desktop_audio: true, mic: true, cursor: true, folder: PathBuf::from("/home/eu/Vídeos") }
+    }
+
+    #[test]
+    fn the_file_round_trips() {
+        let c = Choices { profile: Profile::Podcast, desktop_audio: false, mic: true, cursor: false, folder: PathBuf::from("/home/eu/Gravações \"novas\"") };
+        assert_eq!(from_toml(&to_toml(&c), &base()), Ok(c));
+    }
+
+    #[test]
+    fn anything_unknown_or_of_the_wrong_kind_is_refused() {
+        assert!(from_toml("[som]\nmicrofone = \"sim\"\n", &base()).is_err());
+        assert!(from_toml("[perfil]\ntipo = \"cinema\"\n", &base()).is_err());
+        assert!(from_toml("[saida.gravacao]\npasta = \"relativa\"\n", &base()).is_err());
+        assert!(from_toml("[saida.gravacao]\nformato = \"mkv\"\n", &base()).is_err());
+        assert!(from_toml("[outra]\nx = true\n", &base()).is_err());
+        assert!(from_toml("sem igual\n", &base()).is_err());
+        assert!(from_toml("[perfil]\ntipo = \"a\"b\"\n", &base()).is_err());
+    }
+
+    #[test]
+    fn what_is_missing_keeps_the_current_choice() {
+        let c = from_toml("# só o som\n[som]\ncomputador = false\n", &base()).unwrap();
+        assert_eq!(c, Choices { desktop_audio: false, ..base() });
+    }
+}

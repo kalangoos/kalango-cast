@@ -63,7 +63,11 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
       medidores de pico reais (pw-record 8 kHz, só com a página aberta e o som ligado), M e a rota Gravação ligados aos
       interruptores do Estúdio, Abrir no Kalango Audio; efeitos/fader/outras rotas no lugar, desligados.
 - [ ] Telas sem motor com a ESTRUTURA do desenho e o estado vazio verdadeiro dentro (não a página genérica):
-      Controle, Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
+      Diretor IA, Editor de cena e fonte, Integração, Legendas, Transmissão.
+- [x] Controle: atalhos reais na janela (Ctrl+Shift+R grava/para, Ctrl+Shift+M microfone, Alt+1…3 perfil);
+      configuração como código real (.kalcast.toml exporta/importa as escolhas do Estúdio, leitura estrita);
+      celular e obs-websocket no lugar, desligados, sem QR/código falsos. A pasta de saída virou um estado só
+      (w.out_folder) usado por todas as telas.
 - [ ] Estreito (960 px), tema claro, comparação de pixel (ouro com `figcraft-cli export`).
 
 ## Ferramentas

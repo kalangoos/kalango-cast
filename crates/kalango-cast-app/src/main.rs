@@ -5,6 +5,7 @@ mod after_recording;
 mod app;
 mod audio;
 mod client;
+mod control;
 mod daemon;
 mod first_use;
 mod iso;
