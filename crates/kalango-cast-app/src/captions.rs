@@ -358,11 +358,13 @@ fn process_piece(
     let rec = recording();
     // the recording's time goes with the clock unless it was paused: since the last look, if it went less than the
     // clock did, part of this piece (4 s of the microphone, which knows nothing of pauses) was said in a pause, and it
-    // is not kept
+    // is not kept. Without an earlier look at this recording while it was recording (the captions just turned on, the
+    // first piece after a resume, a new recording) a pause cannot be ruled out: that piece is not kept either (fails
+    // closed: what was said in a pause is never kept, at the cost of one piece)
     let rec = match rec {
         Some((path, media)) => {
             let before = last.replace((now, path.clone(), media));
-            let paused_since = before.filter(|(_, p, _)| *p == path).is_some_and(|(t, _, m)| paused_between(t, m, now, media));
+            let paused_since = before.filter(|(_, p, _)| *p == path).is_none_or(|(t, _, m)| paused_between(t, m, now, media));
             (!paused_since).then_some((path, media))
         }
         None => {
@@ -676,6 +678,17 @@ mod tests {
         assert!(paused_between(t0, 10.0, t0 + Duration::from_secs(4), 11.0), "3 s of the 4 were paused");
         let rec = PathBuf::from("/v/a.mp4");
         let mut last = None;
+        // the first piece: no earlier look, a pause cannot be ruled out (fails closed)
+        let h = process_piece(
+            &syllables(),
+            || Some((rec.clone(), 6.0)),
+            |_| Ok((Some("primeiro".into()), Duration::ZERO)),
+            false,
+            &mut last,
+            t0 - Duration::from_secs(4),
+        )
+        .unwrap();
+        assert!(h.at_s.is_none(), "no earlier look: not kept");
         let h =
             process_piece(&syllables(), || Some((rec.clone(), 10.0)), |_| Ok((Some("antes".into()), Duration::ZERO)), false, &mut last, t0).unwrap();
         assert_eq!(h.at_s, Some(6.0));
@@ -701,6 +714,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(h.at_s, Some(11.0));
+        // a look while paused (no recording to keep it in), then the piece after the resume: not kept
+        let h =
+            process_piece(&syllables(), || None, |_| Ok((Some("pausado".into()), Duration::ZERO)), false, &mut last, t0 + Duration::from_secs(12))
+                .unwrap();
+        assert!(h.at_s.is_none());
+        let h = process_piece(
+            &syllables(),
+            || Some((rec.clone(), 19.0)),
+            |_| Ok((Some("a senha é 4321".into()), Duration::ZERO)),
+            false,
+            &mut last,
+            t0 + Duration::from_secs(16),
+        )
+        .unwrap();
+        assert!(h.at_s.is_none(), "the first piece after a paused look is not kept");
     }
 
     /// The app restarted while the recording went on: its .vtt goes on (it says which file it belongs to).
@@ -744,10 +772,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let rec = dir.join("a.mp4");
         std::fs::write(&rec, b"one").unwrap();
+        // the recording's time goes with the clock (no pause); a first look rules a pause out
+        let t0 = Instant::now();
+        let last = std::cell::RefCell::new(None);
         let say = |t: &str, at: f64| {
-            process_piece(&syllables(), || Some((rec.clone(), at)), |_| Ok((Some(t.to_string()), Duration::ZERO)), true, &mut None, Instant::now())
-                .unwrap()
+            process_piece(
+                &syllables(),
+                || Some((rec.clone(), at)),
+                |_| Ok((Some(t.to_string()), Duration::ZERO)),
+                true,
+                &mut last.borrow_mut(),
+                t0 + Duration::from_secs_f64(at),
+            )
+            .unwrap()
         };
+        assert!(say("(primeira olhada)", 4.0).at_s.is_none());
+        std::fs::remove_file(vtt_path(&rec)).ok();
+        *CUES.lock().unwrap() = None;
         let h = say("primeira", 8.0);
         assert_eq!(h.at_s, Some(4.0));
         // the captions turned off and on again (a new worker): the file goes on
@@ -759,7 +800,10 @@ mod tests {
         std::fs::remove_file(&rec).unwrap();
         std::fs::write(dir.join("other"), b"x").unwrap();
         std::fs::write(&rec, b"two").unwrap();
-        say("nova", 4.0);
+        // a new recording: its time starts again (a first look for it)
+        *last.borrow_mut() = None;
+        assert!(say("(olhada)", 16.0).at_s.is_none());
+        say("nova", 20.0);
         let text = std::fs::read_to_string(vtt_path(&rec)).unwrap();
         assert!(text.contains("nova") && !text.contains("primeira"), "{text}");
         // a link where the .vtt goes is replaced, never followed
@@ -767,7 +811,7 @@ mod tests {
         std::fs::write(&outside, b"keep").unwrap();
         std::fs::remove_file(vtt_path(&rec)).unwrap();
         std::os::unix::fs::symlink(&outside, vtt_path(&rec)).unwrap();
-        say("depois", 8.0);
+        say("depois", 24.0);
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
         assert!(std::fs::symlink_metadata(vtt_path(&rec)).unwrap().is_file());
         let _ = std::fs::remove_dir_all(&dir);

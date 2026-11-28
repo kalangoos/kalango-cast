@@ -328,11 +328,20 @@ impl App {
                             .default_button(0)
                             .modal(true)
                             .build();
-                        let answer = match d.choose_future(Some(&app.w.window)).await {
-                            Ok(1) if starting => app.obs_answer(ask.action),
-                            Ok(1) => app.link.resume().map(|_| serde_json::Value::Null).map_err(|e| (code::REQUEST_FAILED, e)),
-                            _ if starting => Err((code::REQUEST_FAILED, tr("The person did not start the recording.").to_string())),
-                            _ => Err((code::REQUEST_FAILED, tr("The person kept it paused.").to_string())),
+                        let yes = d.choose_future(Some(&app.w.window)).await == Ok(1);
+                        // decided again now: the recording may have started, resumed or ended while the dialog was open
+                        let (now_recording, now_paused) = {
+                            let m = app.model.borrow();
+                            (m.is_recording(), m.stats.paused)
+                        };
+                        let answer = match (yes, crate::obsws::after_yes(starting, now_recording, now_paused)) {
+                            (true, crate::obsws::AfterYes::Start) => app.obs_answer(crate::obsws::Action::StartRecord),
+                            (true, crate::obsws::AfterYes::Resume) => {
+                                app.link.resume().map(|_| serde_json::Value::Null).map_err(|e| (code::REQUEST_FAILED, e))
+                            }
+                            (true, crate::obsws::AfterYes::Nothing) => Ok(serde_json::Value::Null),
+                            (false, _) if starting => Err((code::REQUEST_FAILED, tr("The person did not start the recording.").to_string())),
+                            (false, _) => Err((code::REQUEST_FAILED, tr("The person kept it paused.").to_string())),
                         };
                         let _ = ask.reply.send(answer);
                         continue;

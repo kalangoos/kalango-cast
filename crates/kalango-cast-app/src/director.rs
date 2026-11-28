@@ -30,6 +30,23 @@ pub fn in_cooldown(at: f64, last: f64) -> bool {
     at - last < COOLDOWN_S
 }
 
+/// The next line worth asking the model about (each once, in order): lines with nothing before them (the first words)
+/// or just after a chapter (one subject is one chapter) are passed over. Moves `judged` past what it looked at.
+pub fn next_judgement(lines: &[(f64, String)], judged: &mut f64, last_chapter: f64) -> Option<(Vec<Value>, Vec<Value>, f64)> {
+    loop {
+        let (before, now, at) = next_window(lines, *judged)?;
+        *judged = at;
+        if !before.is_empty() && !in_cooldown(at, last_chapter) {
+            return Some((before, now, at));
+        }
+    }
+}
+
+/// Whether the engine took the marker back (the Director's undo says "undone" only then).
+pub fn undone(v: &Value) -> bool {
+    v["removed"] == json!(true)
+}
+
 /// How much the Director may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Autonomy {
@@ -274,7 +291,7 @@ pub fn page() -> gtk::Box {
                 off_thread(
                     move || call_engine("record.unmark", json!({"at_s": at, "label": title2})),
                     move |r| match r {
-                        Ok(v) if v["removed"] == json!(true) => {
+                        Ok(v) if undone(&v) => {
                             row.set_sensitive(false);
                             add_history(trf("Undone: chapter at {time}", &[("time", clock(at))]));
                         }
@@ -376,14 +393,8 @@ pub fn page() -> gtk::Box {
             if level < Autonomy::Proposes {
                 return;
             }
-            let Some((before, now, at)) = next_window(&st.lines, st.judged) else { return };
-            st.judged = at;
-            if before.is_empty() || in_cooldown(at, st.last_chapter) {
-                // the first words (nothing to compare with yet), or just after a chapter: the next line
-                drop(st);
-                again();
-                return;
-            }
+            let s2 = &mut *st;
+            let Some((before, now, _at)) = next_judgement(&s2.lines, &mut s2.judged, s2.last_chapter) else { return };
             st.busy = true;
             drop(st);
             let (state, allow_marks, note, autonomy, again) = (state.clone(), allow_marks.clone(), note.clone(), autonomy.clone(), again.clone());
@@ -466,6 +477,45 @@ pub fn page() -> gtk::Box {
         });
     }
     // the captions' state, as it changes
+    {
+        let (state, proposals, no_proposal) = (state.clone(), proposals.clone(), no_proposal.clone());
+        let reading = Rc::new(Cell::new(false));
+        glib::timeout_add_seconds_local(2, move || {
+            if reading.replace(true) {
+                return glib::ControlFlow::Continue;
+            }
+            let (state, proposals, no_proposal, reading) = (state.clone(), proposals.clone(), no_proposal.clone(), reading.clone());
+            off_thread(
+                || {
+                    call_engine("record.status", json!({}))
+                        .ok()
+                        .map(|v| (v["recording"] == json!(true)).then(|| PathBuf::from(v["path"].as_str().unwrap_or_default())))
+                },
+                move |r| {
+                    reading.set(false);
+                    let Some(now) = r else { return };
+                    let mut st = state.borrow_mut();
+                    if now.is_some() && now != st.recording && !st.busy {
+                        // a new recording: the old one's proposals go (marking one now would mark this recording)
+                        while let Some(c) = proposals.first_child() {
+                            proposals.remove(&c);
+                        }
+                        no_proposal.set_visible(true);
+                        *st = State {
+                            lines: Vec::new(),
+                            judged: -1.0,
+                            last_chapter: f64::NEG_INFINITY,
+                            recording: now,
+                            busy: false,
+                            last_summary: None,
+                            summary_lines: 0,
+                        };
+                    }
+                },
+            );
+            glib::ControlFlow::Continue
+        });
+    }
     {
         let cap_state = cap_state.clone();
         glib::timeout_add_seconds_local(1, move || {
@@ -563,6 +613,21 @@ mod tests {
         assert_eq!(found.len(), 1, "one chapter: {found:?}");
         assert!(found[0].contains("0:36"), "where the bread starts: {found:?}");
         assert!(found[0].to_lowercase().contains("pão") || found[0].to_lowercase().contains("receita"), "{found:?}");
+    }
+
+    #[test]
+    fn the_model_is_asked_only_about_lines_worth_it() {
+        let l: Vec<(f64, String)> = (0..30).map(|i| (i as f64 * 4.0, format!("fala {i}"))).collect();
+        let mut judged = -1.0;
+        // the first line has nothing before it: the next one is the first asked about
+        let (_, _, at) = next_judgement(&l, &mut judged, f64::NEG_INFINITY).unwrap();
+        assert_eq!(at, 4.0);
+        // a chapter at 36 s: nothing is asked about until 45 s after it
+        let mut judged = 36.0;
+        let (_, _, at) = next_judgement(&l, &mut judged, 36.0).unwrap();
+        assert_eq!(at, 84.0, "the first line 45 s after the chapter");
+        assert!(undone(&json!({"removed": true})));
+        assert!(!undone(&json!({"removed": false})));
     }
 
     #[test]

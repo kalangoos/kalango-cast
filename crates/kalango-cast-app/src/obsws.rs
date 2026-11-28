@@ -309,7 +309,58 @@ impl Drop for Server {
 /// Clients at once, at most (a Stream Deck, a macro, a companion app; never hundreds).
 pub const MAX_CLIENTS: usize = 8;
 /// A client that has not identified (the password) by then is closed.
+#[cfg(not(test))]
 const IDENTIFY_WITHIN: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const IDENTIFY_WITHIN: Duration = Duration::from_secs(1);
+/// The WebSocket opening (the HTTP upgrade) must be done by then.
+#[cfg(not(test))]
+const HANDSHAKE_WITHIN: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const HANDSHAKE_WITHIN: Duration = Duration::from_millis(800);
+
+/// A client's connection whose reads end at a deadline while it has one (the opening, then identifying): a client that
+/// drips its bytes one at a time cannot keep a place.
+struct Deadlined {
+    s: TcpStream,
+    until: Option<std::time::Instant>,
+}
+
+impl std::io::Read for Deadlined {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        if self.until.is_some_and(|u| std::time::Instant::now() > u) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.s.read(b)
+    }
+}
+
+impl std::io::Write for Deadlined {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.s.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.s.flush()
+    }
+}
+
+/// What a yes to the person's question does, decided again when the answer comes (the state may have changed while
+/// the dialog was open): a yes to "start recording?" only ever starts (never a toggle that would stop one that began
+/// meanwhile), a yes to "resume?" only resumes a recording still paused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterYes {
+    Start,
+    Resume,
+    Nothing,
+}
+
+pub fn after_yes(starting: bool, now_recording: bool, now_paused: bool) -> AfterYes {
+    match (starting, now_recording, now_paused) {
+        (true, false, _) => AfterYes::Start,
+        (false, true, true) => AfterYes::Resume,
+        _ => AfterYes::Nothing,
+    }
+}
 
 /// Whether a program connected by obs-websocket asking for `action` needs the person's yes first: capturing (again)
 /// is the person's decision, never a program's alone. The words to ask with, when it does.
@@ -377,7 +428,10 @@ fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop
     let _ = conn.set_nonblocking(false);
     let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
     let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+    let since = std::time::Instant::now();
+    let conn = Deadlined { s: conn, until: Some(since + HANDSHAKE_WITHIN) };
     let Ok(mut ws) = tungstenite::accept_with_config(conn, Some(config)) else { return };
+    ws.get_mut().until = Some(since + IDENTIFY_WITHIN);
     // no randomness, no challenge: the client is turned away rather than given a predictable one
     let (Some(salt), Some(challenge)) = (random_text(), random_text()) else { return };
     let hello = json!({"op": 0, "d": {"obsWebSocketVersion": WS_VERSION, "rpcVersion": 1, "authentication": {"challenge": challenge, "salt": salt}}});
@@ -386,7 +440,6 @@ fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop
     }
     let expected = auth_string(password, &salt, &challenge);
     let mut identified = false;
-    let since = std::time::Instant::now();
     while !stop.load(Ordering::Acquire) {
         if !identified && since.elapsed() > IDENTIFY_WITHIN {
             return;
@@ -415,6 +468,7 @@ fn serve(conn: TcpStream, password: &str, ask: &async_channel::Sender<Ask>, stop
                     return;
                 }
                 identified = true;
+                ws.get_mut().until = None;
                 let _ = ws.send(tungstenite::Message::text(json!({"op": 2, "d": {"negotiatedRpcVersion": 1}}).to_string()));
             }
             (Some(6), true) => {
@@ -566,6 +620,53 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(connect().is_err(), "one more is turned away");
         drop(held);
+    }
+
+    /// A client that opened the WebSocket but never identifies is closed; one that drips its opening is too.
+    #[test]
+    fn slow_clients_do_not_keep_a_place() {
+        use std::io::{Read as _, Write as _};
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        let (tx, _rx) = async_channel::unbounded();
+        let _server = start(&settings, tx).unwrap();
+        let t0 = std::time::Instant::now();
+        let mut ws = loop {
+            if let Ok(c) = tungstenite::connect(format!("ws://127.0.0.1:{port}")) {
+                break c.0;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(5));
+        };
+        let _hello = ws.read();
+        std::thread::sleep(IDENTIFY_WITHIN + Duration::from_millis(800));
+        let closed = (0..20).any(|_| ws.read().is_err());
+        assert!(closed, "not identified in time: closed");
+        // the opening dripped a byte at a time, never finished: cut at its deadline, not kept while bytes come
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let t0 = std::time::Instant::now();
+        let head = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nX-Pad: ";
+        let mut cut_after = None;
+        for b in head.iter().chain(std::iter::repeat(&b'a')) {
+            if c.write_all(&[*b]).is_err() {
+                cut_after = Some(t0.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            if t0.elapsed() > HANDSHAKE_WITHIN + Duration::from_secs(4) {
+                break;
+            }
+        }
+        let _ = c.read(&mut [0u8; 1]);
+        assert!(cut_after.is_some_and(|t| t < HANDSHAKE_WITHIN + Duration::from_secs(2)), "a dripped opening is cut at its deadline: {cut_after:?}");
+    }
+
+    #[test]
+    fn a_yes_is_decided_again_when_it_comes() {
+        assert_eq!(after_yes(true, false, false), AfterYes::Start);
+        assert_eq!(after_yes(true, true, false), AfterYes::Nothing, "it began meanwhile: a yes never stops it");
+        assert_eq!(after_yes(false, true, true), AfterYes::Resume);
+        assert_eq!(after_yes(false, true, false), AfterYes::Nothing, "resumed meanwhile");
+        assert_eq!(after_yes(false, false, false), AfterYes::Nothing, "it ended meanwhile");
     }
 
     #[test]

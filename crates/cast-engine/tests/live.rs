@@ -289,7 +289,8 @@ fn the_key_never_reaches_the_status() {
     let port = fake_server(move |mut c| {
         let mut b = chunk(20, &encode(&[String("_result".into()), Number(1.0), Null, Null]));
         b.extend(chunk(20, &encode(&[String("_result".into()), Number(4.0), Null, Number(1.0)])));
-        let filler = "x".repeat(280);
+        // the key starts just before the 300th character: cut before the key is taken out, a piece of it would show
+        let filler = "x".repeat(255);
         b.extend(chunk(
             20,
             &encode(&[
@@ -318,7 +319,7 @@ fn the_key_never_reaches_the_status() {
     live.stop();
     let shown = format!("{st:?}");
     assert!(st[0].error.is_some(), "{shown}");
-    for part in [key, &key[..12], &key[key.len() - 12..]] {
-        assert!(!shown.contains(part), "a piece of the key in the status: {shown}");
+    for i in 0..=key.len() - 8 {
+        assert!(!shown.contains(&key[i..i + 8]), "a piece of the key in the status: {shown}");
     }
 }
