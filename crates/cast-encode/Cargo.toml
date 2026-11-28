@@ -9,6 +9,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+gstreamer.workspace = true
+gstreamer-app.workspace = true
 bzip2-rs = "0.1.2"
 cast-core.workspace = true
 libc.workspace = true

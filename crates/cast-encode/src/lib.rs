@@ -10,6 +10,7 @@
 //!
 //! Every encoder takes frames on the capture thread (the GL context lives there) and writes Annex B access units.
 
+pub mod aac;
 pub mod capacity;
 pub mod convert;
 pub mod gl;
