@@ -460,7 +460,11 @@ impl App {
                 let _ = std::thread::Builder::new().name("cast-stop".into()).spawn(move || {
                     let msg = match client::call(&socket, "record.stop", json!({}), Duration::from_secs(30)) {
                         Ok(v) => {
-                            Msg::Stopped { path: v["path"].as_str().unwrap_or("").to_string(), duration_s: v["duration_s"].as_f64().unwrap_or(0.0) }
+                            Msg::Stopped {
+                                path: v["path"].as_str().unwrap_or("").to_string(),
+                                duration_s: v["duration_s"].as_f64().unwrap_or(0.0),
+                                problem: v["status"]["error"].as_str().map(str::to_string),
+                            }
                         }
                         Err(e) => Msg::StopFailed(e.message()),
                     };

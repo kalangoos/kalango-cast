@@ -242,20 +242,21 @@ pub fn commit_replacement(tmp: &Path, path: &Path) -> io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-/// Removes `path` if it is still the file `ours` (same device and inode, not a link) and it is empty: what a recording
-/// that never wrote anything leaves behind. A file someone else put at that name meanwhile, or a link, is not touched.
-/// Returns whether it was removed.
-/// Like [`remove_if_ours_and_empty`], also when the file holds only our header and no sample (a start that recorded
-/// nothing): never a file with a frame or a sound in it.
+/// Removes `path` if it is still the file `ours` (same device and inode, not a link) and it holds nothing recorded: empty,
+/// or only our header (a start that recorded nothing). Never a file with a frame or a sound in it, nor one with a torn
+/// fragment (a tail a recovery can read), nor a file someone else put at that name meanwhile, nor a link. Returns whether
+/// it was removed.
 pub fn remove_if_ours_and_unrecorded(ours: &File, path: &Path) -> bool {
     let (Ok(mine), Ok(there)) = (ours.metadata(), std::fs::symlink_metadata(path)) else { return false };
     if !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() {
         return false;
     }
-    let empty = there.len() == 0 || crate::inspect::inspect_file(path).is_ok_and(|i| i.tracks.iter().all(|t| t.samples == 0));
+    let empty = there.len() == 0 || crate::inspect::inspect_file(path).is_ok_and(|i| i.tracks.iter().all(|t| t.samples == 0) && i.tail_bytes == 0);
     empty && std::fs::remove_file(path).is_ok()
 }
 
+/// Removes `path` if it is still the file `ours` (same device and inode, not a link) and it is empty (0 bytes). A file
+/// someone else put at that name meanwhile, or a link, is not touched. Returns whether it was removed.
 pub fn remove_if_ours_and_empty(ours: &File, path: &Path) -> bool {
     let (Ok(mine), Ok(there)) = (ours.metadata(), std::fs::symlink_metadata(path)) else { return false };
     if !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() || there.len() != 0 || mine.len() != 0 {
@@ -374,11 +375,11 @@ impl Writer {
             }
         } else {
             let pending_bytes: usize = self.tracks.iter().map(|t| t.data.len()).sum();
-            // with no frame since the last fragment (a still screen, an encoder that lost them), the sound goes to disk
-            // on time anyway: it never waits in memory for frames that may not come (a crash would lose it)
-            let video_idle = self.video_index().is_some_and(|vi| self.tracks[vi].samples.is_empty());
-            let sound_waiting = self.tracks[first_audio + index].pending_ticks() >= 2 * ns_to_ticks(self.fragment_ns, AUDIO_TIMESCALE);
-            if pending_bytes > MAX_PENDING_BYTES || (video_idle && sound_waiting) {
+            // frames cut a fragment at a keyframe every 2 s; when they stop (a still screen, an encoder that lost them)
+            // the sound goes to disk on time anyway, with the frames it waited with: it never waits in memory for frames
+            // that may not come (a crash would lose it)
+            let sound_waiting = self.tracks[first_audio + index].pending_ticks() >= 3 * ns_to_ticks(self.fragment_ns, AUDIO_TIMESCALE);
+            if pending_bytes > MAX_PENDING_BYTES || sound_waiting {
                 self.flush()?;
             }
         }
@@ -503,6 +504,7 @@ impl Writer {
         self.video_fragments
     }
 
+    /// Fragments on disk (sound alone counts).
     pub fn fragments(&self) -> u32 {
         self.seq
     }

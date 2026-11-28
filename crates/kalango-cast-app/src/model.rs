@@ -301,6 +301,8 @@ pub enum Msg {
     Tick(Instant),
     StopClicked,
     Stopped {
+        /// What went wrong at the end, if anything (from the stop's status).
+        problem: Option<String>,
         path: String,
         duration_s: f64,
     },
@@ -595,11 +597,16 @@ impl Model {
                     return vec![Effect::StopRecording];
                 }
             }
-            Msg::Stopped { path, duration_s } => {
+            Msg::Stopped { path, duration_s, problem } => {
                 if matches!(self.phase, Phase::Stopping | Phase::Recording) {
                     self.phase = Phase::Idle;
                     self.started_at = None;
-                    self.notice = Some(trf("Saved {path} ({time})", &[("path", path), ("time", format_timer(duration_s as u64))]));
+                    // a problem the engine had at the end (the new recording could not take the old one's place) is what
+                    // is said, never a plain "Saved" of a file that is still the old recording
+                    self.notice = Some(match problem {
+                        Some(p) => cast_core::text::escape_unsafe(&p),
+                        None => trf("Saved {path} ({time})", &[("path", path), ("time", format_timer(duration_s as u64))]),
+                    });
                 }
             }
             Msg::StopFailed(why) => {
@@ -718,10 +725,20 @@ mod tests {
         assert_eq!(m.profile, Profile::Work);
         assert_eq!(m.update(Msg::StopClicked), vec![Effect::StopRecording]);
         assert_eq!(m.phase, Phase::Stopping);
-        m.update(Msg::Stopped { path: "/home/a/Videos/x.mp4".into(), duration_s: 75.4 });
+        m.update(Msg::Stopped { path: "/home/a/Videos/x.mp4".into(), duration_s: 75.4, problem: None });
         assert_eq!(m.phase, Phase::Idle);
         assert_eq!(m.elapsed_seconds(t0 + Duration::from_secs(99)), 0);
         assert!(m.notice.as_deref().unwrap().contains("x.mp4"));
+    }
+
+    /// A problem at the end (the new recording could not take the old one's place) is what is said, not "Saved".
+    #[test]
+    fn a_problem_at_the_end_is_said_not_saved() {
+        let mut m = Model { phase: Phase::Stopping, ..Model::default() };
+        m.update(Msg::Stopped { path: "/home/a/Videos/a.mp4".into(), duration_s: 10.0, problem: Some("A gravação está em /home/a/Videos/.a.mp4.nova-1.mp4".into()) });
+        let n = m.notice.clone().unwrap_or_default();
+        assert!(n.contains(".nova-1.mp4"), "{n}");
+        assert!(!n.contains(&trf("Saved {path} ({time})", &[("path", "/home/a/Videos/a.mp4".into()), ("time", "0:10".into())])));
     }
 
     #[test]

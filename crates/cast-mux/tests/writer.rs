@@ -248,19 +248,19 @@ fn sound_without_frames_reaches_the_disk_on_time() {
     let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
     let config = cast_mux::Config { video: Some(video), audio, fragment_ns: 2_000_000_000, sync: true };
     let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
-    for i in 0..250u64 {
+    for i in 0..400u64 {
         w.write_audio(0, &[0xfc, 0xff, 0xfe], i * 20_000_000, 960).unwrap();
     }
-    // not finished (as after a crash): the sound of the first seconds is on disk
+    // not finished (as after a crash): the sound of the first seconds is on disk (every 6 s at most)
     let i = cast_mux::inspect::inspect_file(&path).unwrap();
-    assert!(i.audio().next().map(|a| a.samples).unwrap_or(0) >= 150, "{:?}", i.audio().next().map(|a| a.samples));
+    assert!(i.audio().next().map(|a| a.samples).unwrap_or(0) >= 300, "{:?}", i.audio().next().map(|a| a.samples));
     assert!(w.fragments() > 0);
     assert_eq!(w.video_fragments(), 0, "no picture yet");
     let mut sample = Vec::new();
     for k in 0..120u64 {
         let au = [&[0u8, 0, 0, 1, if k % 30 == 0 { 0x65 } else { 0x41 }][..], &[7u8; 100][..]].concat();
         cast_mux::avc::annexb_to_sample(cast_core::VideoCodec::H264, &au, &mut sample);
-        w.write_video(&sample, 5_000_000_000 + k * 33_000_000, k % 30 == 0).unwrap();
+        w.write_video(&sample, 8_000_000_000 + k * 33_000_000, k % 30 == 0).unwrap();
     }
     assert!(w.video_fragments() > 0, "now one holds a picture");
     w.finish().unwrap();
@@ -292,5 +292,63 @@ fn an_unrecorded_file_goes_and_a_recorded_one_stays() {
     w.finish().unwrap();
     assert!(!cast_mux::remove_if_ours_and_unrecorded(&ours, &full), "something was recorded");
     assert!(full.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Some frames, then the screen stops (no frame for a minute): the sound still reaches the disk on time.
+#[test]
+fn sound_after_some_frames_and_a_still_screen_reaches_the_disk() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-still-screen");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.mp4");
+    let video = cast_mux::VideoTrack { codec: cast_core::VideoCodec::H264, width: 1280, height: 720, config: cast_mux::avc::avcc(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]).unwrap() };
+    let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+    let config = cast_mux::Config { video: Some(video), audio, fragment_ns: 2_000_000_000, sync: true };
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    let mut sample = Vec::new();
+    for k in 0..10u64 {
+        let au = [&[0u8, 0, 0, 1, if k == 0 { 0x65 } else { 0x41 }][..], &[7u8; 100][..]].concat();
+        cast_mux::avc::annexb_to_sample(cast_core::VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, k * 33_000_000, k == 0).unwrap();
+    }
+    for i in 0..3000u64 {
+        w.write_audio(0, &[0xfc; 320], i * 20_000_000, 960).unwrap();
+    }
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    assert!(i.audio().next().map(|a| a.samples).unwrap_or(0) >= 2500, "on disk: {:?}", i.audio().next().map(|a| a.samples));
+    w.finish().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A torn first fragment (what a full disk leaves: data written, the index not published) is not removed as
+/// "unrecorded": a recovery can read it. A link at the name is never removed either.
+#[test]
+fn a_torn_fragment_or_a_link_is_not_removed() {
+    use std::io::Write;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-torn-unrecorded");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+    let config = cast_mux::Config { video: None, audio, fragment_ns: 2_000_000_000, sync: true };
+    let torn = dir.join("torn.mp4");
+    let f = cast_mux::open_output(&torn, false).unwrap();
+    let ours = f.try_clone().unwrap();
+    cast_mux::Writer::from_file(f, &config).unwrap();
+    let mut a = std::fs::OpenOptions::new().append(true).open(&torn).unwrap();
+    a.write_all(&[0, 0, 0x10, 0, b'f', b'r', b'e', b'e', 1, 2, 3, 4]).unwrap();
+    assert!(!cast_mux::remove_if_ours_and_unrecorded(&ours, &torn), "a torn fragment is kept");
+    assert!(torn.exists());
+    let empty = dir.join("empty.mp4");
+    let f = cast_mux::open_output(&empty, false).unwrap();
+    let ours = f.try_clone().unwrap();
+    cast_mux::Writer::from_file(f, &config).unwrap();
+    let link = dir.join("link.mp4");
+    std::os::unix::fs::symlink(&empty, &link).unwrap();
+    assert!(!cast_mux::remove_if_ours_and_unrecorded(&ours, &link), "never a link");
+    assert!(empty.exists());
+    let other = dir.join("other.mp4");
+    std::fs::copy(&empty, &other).unwrap();
+    assert!(!cast_mux::remove_if_ours_and_unrecorded(&ours, &other), "never another file");
     let _ = std::fs::remove_dir_all(&dir);
 }
