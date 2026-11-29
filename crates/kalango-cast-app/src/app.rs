@@ -398,7 +398,7 @@ impl App {
                     );
                     // the handler secret is kept in memory only, ready before the first registration attempt
                     if let Ok(mut s) = secret.lock() {
-                        *s = svc.secret().zip(svc.pid()).map(|(s, p)| (s.to_string(), p));
+                        *s = svc.credential();
                     }
                     if let Ok(mut s) = slot.lock() {
                         *s = Some(svc);
@@ -1013,6 +1013,7 @@ impl App {
                     allow.set_sensitive(true);
                     if own {
                         dialog.set_default_widget(Some(&allow));
+                        allow.grab_focus();
                     }
                 }
             });

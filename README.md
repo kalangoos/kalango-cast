@@ -70,7 +70,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Consentimento (feito)**: `consent = "ask"` (padrão) ou `"allow"` em `$XDG_CONFIG_HOME/kalango/cast.toml`. Com `ask`,
   um cliente do socket não começa a gravar sozinho: recebe `consent_required` (erro -32001); o código de uso único
   (válido 120 s, cancelado após 5 erros, só para aquele pedido) aparece **apenas** no terminal do `kalango-castd`
-  (o `Hook` do daemon), e a pessoa roda `kalango-cast approve CÓDIGO`; o mesmo `record.start` passa uma vez. O
+  (o `Hook` do daemon), e a pessoa roda `kalango-cast approve CÓDIGO`; o mesmo `record.start` passa uma vez, para o
+  programa que pediu (o mesmo processo; um processo que já saiu, como um `kalango-cast rpc` repetido, manda o pedido de
+  novo com o `"request_id"` que o `approve` mostra e que veio no erro). O
   `kalango-cast record` na linha de comando é a própria pessoa pedindo e não passa por isso.
 - **Consentimento pela janela (feito, com autenticação por segredo)**: a `kalango-cast-app` se registra como **quem
   trata o consentimento** (`consent.handler.register`). Enquanto ela está registrada, o código e a descrição do

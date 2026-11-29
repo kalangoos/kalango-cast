@@ -126,6 +126,11 @@ impl Service {
         self.child.as_ref().map(Child::id)
     }
 
+    /// The secret and the daemon it goes to (both, or nothing: a daemon this app did not start gets no secret).
+    pub fn credential(&self) -> Option<(String, u32)> {
+        self.secret().map(str::to_string).zip(self.pid())
+    }
+
     /// Whether this app started the daemon (and so stops it on exit).
     pub fn started_by_app(&self) -> bool {
         self.child.is_some()
@@ -291,7 +296,7 @@ mod tests {
     #[test]
     fn the_secret_is_sent_only_after_ready_and_is_nowhere_else() {
         let dir = scratch("handshake");
-        let (mut child, secret) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
+        let (child, secret) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
         let secret = secret.expect("the daemon said ready");
         assert_eq!(secret.len(), 64);
         // nothing had been written to the daemon's end before it said ready
@@ -309,6 +314,14 @@ mod tests {
         assert!(!has(&cmdline), "not in the arguments");
         assert!(!has(&environ), "not in the environment");
         assert!(String::from_utf8_lossy(&cmdline).contains("--secret-fd"));
+        // the app keeps the secret with this very daemon's pid (the only process it goes to), never its own
+        let pid = child.id();
+        let svc = Service { child: Some(child), secret: Some(secret.clone()) };
+        assert_eq!(svc.credential(), Some((secret.clone(), pid)));
+        assert_ne!(pid, std::process::id());
+        assert!(Service { child: None, secret: Some(secret.clone()) }.credential().is_none(), "no daemon of ours: no secret");
+        let mut svc = svc;
+        let mut child = svc.child.take().expect("the stand-in");
         let (mut c2, s2) = spawn_with_secret(Command::new("/bin/sleep").arg("30"), Duration::from_millis(100)).unwrap();
         assert!(s2.is_none());
         let _ = (child.kill(), child.wait(), c2.kill(), c2.wait());

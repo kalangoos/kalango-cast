@@ -262,8 +262,9 @@ struct Pending {
     what: String,
     /// The request that was held (its parameters, as text): the approval is for this one only.
     fingerprint: String,
-    /// Who asked (its process): the approval is for it, or for whoever shows the request's id (which only it was given).
-    requester: Option<u32>,
+    /// Who asked (its process, by pid and start): the approval is for it, or for whoever shows the request's id (which
+    /// only it was given).
+    requester: Option<(u32, u64)>,
     created: Instant,
     approved: bool,
     wrong: u32,
@@ -279,7 +280,7 @@ struct Approval {
     restored: bool,
     /// The request's id and who asked: a restored approval stays theirs.
     id: String,
-    requester: Option<u32>,
+    requester: Option<(u32, u64)>,
 }
 
 /// The write side of a connection, shared between its own thread (replies) and the daemon (pushed events).
@@ -291,6 +292,9 @@ pub struct ConnCtx {
     uid: Option<u32>,
     /// The peer's process (`SO_PEERCRED`): who asked for a recording the person approves.
     pid: Option<u32>,
+    /// When that process started (`/proc/<pid>/stat`): with the pid, who it is (a pid given again to another process
+    /// later is another one).
+    start: Option<u64>,
     out: SharedOut,
 }
 
@@ -663,6 +667,22 @@ impl Daemon {
     }
 }
 
+/// Who asks: the peer's process by pid and start, when both are known (never pid 0, another namespace's); a call from
+/// inside the daemon (no connection, which no other program can make) is the daemon's own.
+fn requester_of(ctx: Option<&ConnCtx>) -> Option<(u32, u64)> {
+    match ctx {
+        None => Some((0, 0)),
+        Some(c) => c.pid.filter(|p| *p > 0).zip(c.start),
+    }
+}
+
+/// When process `pid` started (clock ticks since boot, `/proc/<pid>/stat`'s 22nd field).
+fn process_start(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // after the name in parentheses (which may hold spaces), the 3rd field on
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// The error code of a consent decision or registration by a connection that may not make it.
 pub const NOT_HANDLER: i64 = -32003;
 
@@ -954,7 +974,13 @@ impl Daemon {
 
     /// Holds a request until the person approves it, or lets it through when it was approved (once) or consent is
     /// not asked for.
-    fn check_consent(&self, fingerprint: String, what: String, requester: Option<u32>, shown_id: Option<&str>) -> Result<Option<Approval>, RpcError> {
+    fn check_consent(
+        &self,
+        fingerprint: String,
+        what: String,
+        requester: Option<(u32, u64)>,
+        shown_id: Option<&str>,
+    ) -> Result<Option<Approval>, RpcError> {
         if self.consent == Consent::Allow {
             return Ok(None);
         }
@@ -968,7 +994,8 @@ impl Daemon {
         }
         // the request is the one held when it comes from who asked, or shows the id only who asked was given
         // (an unknown process, pid 0 from another namespace or none, is never "the same" as another unknown one)
-        let theirs = |p: &Pending| (p.requester.is_some() && p.requester == requester) || shown_id.is_some_and(|i| i == p.id);
+        let theirs =
+            |p: &Pending| (p.requester.is_some() && p.requester == requester) || shown_id.is_some_and(|i| ct_eq(i.as_bytes(), p.id.as_bytes()));
         match slot.as_ref() {
             Some(p) if p.approved && p.fingerprint == fingerprint && theirs(p) => {
                 let used = Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester };
@@ -978,7 +1005,7 @@ impl Daemon {
             // the same request from another program: the person's answer is not for it (it gets no code and no id,
             // and the held one stays)
             Some(p) if p.fingerprint == fingerprint && !theirs(p) => {
-                return Err((CONSENT_REQUIRED, tr("A request like this one, from another program, is waiting for the person").to_string()));
+                return Err((CONSENT_REQUIRED, tr("This request waits for the person's answer and is the one of the program that asked it (from another process, send it with its request_id)").to_string()));
             }
             // asked already, still waiting: no new code, no new notice
             Some(p) if !p.approved && p.fingerprint == fingerprint => {}
@@ -1072,7 +1099,8 @@ impl Daemon {
             return Err(invalid());
         }
         p.approved = true;
-        Ok(json!({"approved": true}))
+        let approved_id = p.id.clone();
+        Ok(json!({"approved": true, "request_id": approved_id}))
     }
 
     /// The person said no: the held request is dropped (a new `record.start` asks again, with a new code).
@@ -1162,12 +1190,7 @@ impl Daemon {
                     }
                     let _ = rec.stop();
                 }
-                // who asks: the peer's process when it is known (never pid 0); a call from inside the daemon (no
-                // connection, which no other program can make) is the daemon's own
-                let requester = match ctx {
-                    None => Some(0),
-                    Some(c) => c.pid.filter(|p| *p > 0),
-                };
+                let requester = requester_of(ctx);
                 let used = self.check_consent(fp.clone(), what.clone(), requester, params.get("request_id").and_then(Value::as_str))?;
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
@@ -1387,7 +1410,13 @@ impl Daemon {
     fn client(&self, conn: UnixStream, cred: Option<(u32, u32)>) {
         let Ok(clone) = conn.try_clone() else { return };
         let out: SharedOut = Arc::new(Mutex::new(clone));
-        let ctx = ConnCtx { id: self.next_conn.fetch_add(1, Ordering::Relaxed), uid: cred.map(|c| c.1), pid: cred.map(|c| c.0), out: out.clone() };
+        let ctx = ConnCtx {
+            id: self.next_conn.fetch_add(1, Ordering::Relaxed),
+            uid: cred.map(|c| c.1),
+            pid: cred.map(|c| c.0),
+            start: cred.and_then(|c| process_start(c.0)),
+            out: out.clone(),
+        };
         // a panic while serving ends this connection only, and it stops being the handler
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.serve_connection(conn, &ctx)));
         self.connection_closed(ctx.id);
@@ -2653,7 +2682,7 @@ mod tests {
     fn conn(id: u64, uid: u32) -> (ConnCtx, BufReader<UnixStream>) {
         let (a, b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        (ConnCtx { id, uid: Some(uid), pid: Some(10_000 + id as u32), out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
+        (ConnCtx { id, uid: Some(uid), pid: Some(10_000 + id as u32), start: Some(1), out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
     }
 
     fn call_from(d: &Daemon, c: &ConnCtx, method: &str, params: Value) -> Value {
@@ -2788,9 +2817,9 @@ mod tests {
         let (d, log) = daemon(Consent::Ask);
         let params = start_params(&dir.join("a.mp4"));
         let (one, _a) = conn(1, my_uid());
-        let one = ConnCtx { pid: None, ..one };
+        let one = ConnCtx { pid: None, start: None, ..one };
         let (two, _b) = conn(2, my_uid());
-        let two = ConnCtx { pid: None, ..two };
+        let two = ConnCtx { pid: None, start: None, ..two };
         let first = call_from(&d, &one, "record.start", params.clone());
         let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
         assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
@@ -2799,6 +2828,49 @@ mod tests {
         shown["request_id"] = json!(id);
         assert_ne!(call_from(&d, &one, "record.start", shown)["error"]["code"], CONSENT_REQUIRED, "with the id it was given");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process that ended and whose pid was given to another one is not the one that asked (the start differs): the
+    /// terminal's way, a new process sending the request again, goes with the request's id, which the approval says.
+    #[test]
+    fn a_reused_pid_is_not_the_one_that_asked() {
+        let dir = scratch("approval-reused");
+        let (d, log) = daemon(Consent::Ask);
+        let params = start_params(&dir.join("a.mp4"));
+        let (asker, _a) = conn(1, my_uid());
+        let first = call_from(&d, &asker, "record.start", params.clone());
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let ok = approve(&d, &token_of(&log));
+        assert_eq!(ok["result"]["request_id"], id.as_str(), "the approval says the request's id");
+        // the same pid, another process (it started later)
+        let (thief, _t) = conn(1, my_uid());
+        let thief = ConnCtx { start: Some(2), ..thief };
+        assert_eq!(call_from(&d, &thief, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED, "a reused pid");
+        // the terminal: a new process, with the id
+        let (terminal, _r) = conn(5, my_uid());
+        let mut again = params.clone();
+        again["request_id"] = json!(id);
+        assert_ne!(call_from(&d, &terminal, "record.start", again)["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Who asks: a known process by pid and start; pid 0 (another namespace) or no start is unknown; inside the daemon,
+    /// the daemon itself. A process's start is read from /proc.
+    #[test]
+    fn who_asks_is_known_only_by_pid_and_start() {
+        let (c, _r) = conn(1, my_uid());
+        assert_eq!(requester_of(Some(&c)), Some((10_001, 1)));
+        assert_eq!(requester_of(Some(&ConnCtx { pid: Some(0), ..conn(2, my_uid()).0 })), None, "pid 0");
+        assert_eq!(requester_of(Some(&ConnCtx { start: None, ..conn(3, my_uid()).0 })), None, "no start");
+        assert_eq!(requester_of(None), Some((0, 0)));
+        let mine = process_start(std::process::id()).expect("this process's start");
+        assert_eq!(process_start(std::process::id()), Some(mine), "the same each time");
+        assert!(mine > 0, "ticks since boot");
+        let mut later = std::process::Command::new("sleep").arg("2").spawn().unwrap();
+        let theirs = process_start(later.id()).expect("the child's start");
+        assert!(theirs >= mine, "a process started later starts later: {theirs} < {mine}");
+        let _ = (later.kill(), later.wait());
+        assert!(process_start(u32::MAX).is_none());
     }
 
     #[test]

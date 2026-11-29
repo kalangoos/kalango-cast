@@ -256,7 +256,13 @@ fn main() {
                 .or_else(cast_engine::rpc::default_socket)
                 .unwrap_or_else(|| fail("XDG_RUNTIME_DIR"));
             match cast_engine::rpc::request(&socket, "consent.approve", serde_json::json!({"token": token})) {
-                Ok(v) if v.get("error").is_none() => eprintln!("{}", tr("Approved: the held recording may start now (ask the program to try again)")),
+                Ok(v) if v.get("error").is_none() => eprintln!(
+                    "{}",
+                    trf(
+                        "Approved: the held recording may start now. The program that asked starts it; from another process, send the same request with \"request_id\": \"{id}\"",
+                        &[("id", v["result"]["request_id"].as_str().unwrap_or_default().to_string())]
+                    )
+                ),
                 Ok(v) => fail(v["error"]["message"].as_str().unwrap_or("error")),
                 Err(e) => fail(format!("{}: {e}", socket.display())),
             }
