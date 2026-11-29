@@ -82,6 +82,9 @@ pub struct RecordOptions {
     /// Each sound also in a file of its own next to the recording (`<name> · ISO <sound>.mp4`).
     #[serde(default)]
     pub iso_audio: bool,
+    /// Where the live picture goes (the daemon's region for the person's app); never from a request.
+    #[serde(skip)]
+    pub preview: Option<Arc<cast_core::preview::Shared>>,
 }
 
 /// The longest replay buffer, seconds.
@@ -119,6 +122,7 @@ impl RecordOptions {
             overwrite: false,
             replay_s: 0,
             iso_audio: false,
+            preview: None,
         }
     }
 
@@ -473,7 +477,78 @@ pub struct Recorder {
     live_sound: LiveSound,
 }
 
+/// The live picture: the frame scaled down (on the GPU when the frame is there, on the CPU otherwise) into the shared
+/// region, at most [`PREVIEW_EVERY_NS`] apart and only while the app looks. Its buffers are reused.
+struct PreviewTap {
+    shared: Arc<cast_core::preview::Shared>,
+    /// The scaled texture (and its size) in the GL context of this thread.
+    tex: Option<(u32, u32, u32)>,
+    out: Vec<u8>,
+    last_ns: u64,
+    /// The GPU path failed once: the CPU one from then on (or none for DMA-BUF frames).
+    gpu_off: bool,
+}
+
+/// At most 20 pictures a second.
+const PREVIEW_EVERY_NS: u64 = 50_000_000;
+
+impl PreviewTap {
+    fn new(shared: Arc<cast_core::preview::Shared>) -> PreviewTap {
+        PreviewTap { shared, tex: None, out: Vec::new(), last_ns: 0, gpu_off: false }
+    }
+
+    fn frame(&mut self, frame: &VideoFrame, now_ns: u64, crop: Option<Rect>, gl: Option<&mut GlContext>) {
+        if !self.shared.wanted(now_ns) || now_ns.saturating_sub(self.last_ns) < PREVIEW_EVERY_NS {
+            return;
+        }
+        self.last_ns = now_ns;
+        let (fw, fh) = frame.size();
+        let (cw, ch) = crop.and_then(|c| c.clipped(fw, fh)).map_or((fw, fh), |c| (c.width, c.height));
+        let (w, h) = cast_core::preview::fit(cw, ch);
+        if w == 0 {
+            return;
+        }
+        match (frame, gl) {
+            (_, Some(gl)) if !self.gpu_off => {
+                let done = (|| -> Result<(), cast_encode::GlError> {
+                    let (src, sw, sh) = gl.frame_texture(frame)?;
+                    let tex = match self.tex {
+                        Some((t, tw, th)) if (tw, th) == (w, h) => t,
+                        other => {
+                            if let Some((t, _, _)) = other {
+                                gl.delete_texture(t);
+                            }
+                            let t = gl.create_texture(w, h);
+                            self.tex = Some((t, w, h));
+                            t
+                        }
+                    };
+                    gl.blit(src, sw, sh, crop, tex, w, h)?;
+                    gl.read_bgra(tex, w, h, &mut self.out);
+                    Ok(())
+                })();
+                match done {
+                    Ok(()) => {
+                        self.shared.write(w, h, w as usize * 4, &self.out, now_ns);
+                    }
+                    Err(e) => {
+                        eprintln!("{}: {e}", tr("live picture"));
+                        self.gpu_off = true;
+                    }
+                }
+            }
+            (VideoFrame::Shm(f), _) => {
+                cast_core::preview::scale_bgra(f.data, f.width, f.height, f.stride as usize, w, h, &mut self.out);
+                self.shared.write(w, h, w as usize * 4, &self.out, now_ns);
+            }
+            _ => {}
+        }
+    }
+}
+
 struct VideoState {
+    /// The live picture for the person's app, when it has the region.
+    preview: Option<PreviewTap>,
     kind: EncoderKind,
     codec: VideoCodec,
     fps: u32,
@@ -539,6 +614,15 @@ impl VideoSink for VideoState {
     fn frame(&mut self, frame: &VideoFrame, received_ns: u64) {
         if self.counters.failed.load(Ordering::Acquire) {
             return;
+        }
+        // the live picture (also while paused: the person sees the screen they will record), with this thread's GL
+        // context: the capture's own, or the encoder's (NVENC took it)
+        if let Some(p) = self.preview.as_mut() {
+            let gl = match self.gl.as_mut() {
+                Some(g) => Some(g),
+                None => self.encoder.as_mut().and_then(|e| e.gl()),
+            };
+            p.frame(frame, received_ns, self.crop, gl);
         }
         let Some(enc) = self.encoder.as_mut() else { return };
         // a paused recording leaves the frame out; the media time after a pause has the paused time taken off
@@ -1315,6 +1399,7 @@ impl Recorder {
         let e2 = error.clone();
         let mux_notify = notify.clone();
         let vnotify = notify.clone();
+        let vpreview = options.preview.clone();
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let placeable = closed_gate();
         let p2 = placeable.clone();
@@ -1365,6 +1450,7 @@ impl Recorder {
             let mut modifiers = gl.as_ref().map(|g| g.dmabuf_modifiers(fourcc::XRGB8888)).unwrap_or_default();
             modifiers.dedup();
             let st = VideoState {
+                preview: vpreview.map(PreviewTap::new),
                 kind,
                 codec,
                 fps,
@@ -1719,6 +1805,7 @@ mod tests {
             bitrate_kbps: 1000,
             crop: None,
             gl: None,
+            preview: None,
             encoder: Some(Box::new(TinyEncoder { info, key_next: false })),
             clock: MediaClock::with_origin(S),
             out: EncodedFrame::default(),

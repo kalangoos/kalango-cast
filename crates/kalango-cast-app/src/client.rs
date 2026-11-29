@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use async_channel::Sender;
 use serde_json::{json, Value};
 
+use cast_core::tr;
+
 use crate::model::{ConsentRequest, Msg};
 
 /// Why a call failed.
@@ -220,6 +222,44 @@ pub fn spawn_events(socket: PathBuf, tx: Sender<Msg>, secret: Arc<Mutex<Option<S
         std::thread::sleep(Duration::from_millis(700));
     });
     link
+}
+
+/// The live picture's region from the daemon (only the person's app gets it: `secret` is the daemon's handler secret):
+/// the request on a connection of its own, the region's descriptor with the answer (SCM_RIGHTS).
+pub fn open_preview(socket: &Path, secret: Option<&str>) -> Result<cast_core::preview::Shared, String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut s = UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    let params = secret.map_or(json!({}), |s| json!({"secret": s}));
+    writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "preview.open", "params": params})).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 4096];
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    // SAFETY: CMSG_SPACE only computes a size
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: a zeroed msghdr over local buffers; recvmsg fills them; a descriptor read from the control message is owned
+    // from here on (closed if it is not the one wanted)
+    let (n, fd) = unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        let n = libc::recvmsg(s.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+        if n <= 0 {
+            return Err(tr("The live picture could not be opened").to_string());
+        }
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        let fd = (!c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS)
+            .then(|| OwnedFd::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>())));
+        (n as usize, fd)
+    };
+    let line = String::from_utf8_lossy(&buf[..n]);
+    match (parse_reply(line.trim_end()), fd) {
+        (Ok(_), Some(fd)) => cast_core::preview::Shared::from_fd(fd).map_err(|e| e.to_string()),
+        (Err(e), _) => Err(e.message()),
+        (Ok(_), None) => Err(tr("The live picture could not be opened").to_string()),
+    }
 }
 
 #[cfg(test)]

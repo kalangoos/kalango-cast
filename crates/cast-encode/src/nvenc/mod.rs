@@ -336,6 +336,9 @@ impl VideoEncoder for NvencEncoder {
     fn info(&self) -> &EncoderInfo {
         &self.info
     }
+    fn gl(&mut self) -> Option<&mut GlContext> {
+        Some(&mut self.gl)
+    }
 
     fn parameter_sets(&self) -> &[u8] {
         &self.param_sets

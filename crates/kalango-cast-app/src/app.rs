@@ -57,6 +57,9 @@ pub(crate) struct Widgets {
     pub(crate) timer_label: gtk::Label,
     pub(crate) service_chip: gtk::Label,
     pub(crate) record_btn: gtk::Button,
+    /// The Program: its empty state or the live picture.
+    pub(crate) program_stack: gtk::Stack,
+    pub(crate) program_picture: gtk::Picture,
     pub(crate) banner: gtk::Revealer,
     pub(crate) banner_box: gtk::Box,
     pub(crate) banner_label: gtk::Label,
@@ -265,6 +268,7 @@ fn build(application: &gtk::Application) {
 
 impl App {
     fn wire(self: &Rc<Self>) {
+        self.wire_live_picture();
         let app = self.clone();
         self.w.record_btn.connect_clicked(move |_| app.on_record_clicked());
         let app = self.clone();
@@ -944,6 +948,68 @@ impl App {
         self.w.folder_btn.set_sensitive(can);
         self.w.desktop_switch.set_sensitive(can);
         self.w.mic_switch.set_sensitive(can);
+    }
+
+    // ---- the live picture ---------------------------------------------------------------------------------------
+
+    /// The live picture in the Program: the region from our own daemon (opened once its secret is known, again when
+    /// the daemon changes), read 30 times a second while the Program is on screen; the engine writes it only while we
+    /// say we look.
+    fn wire_live_picture(self: &Rc<Self>) {
+        let region: Rc<RefCell<Option<cast_core::preview::Shared>>> = Rc::new(RefCell::new(None));
+        let opening = Rc::new(Cell::new(false));
+        let (tx, rx) = async_channel::bounded::<Option<cast_core::preview::Shared>>(1);
+        {
+            let (region, opening) = (region.clone(), opening.clone());
+            glib::spawn_future_local(async move {
+                while let Ok(r) = rx.recv().await {
+                    *region.borrow_mut() = r;
+                    opening.set(false);
+                }
+            });
+        }
+        let (mut buf, mut last_seq, mut showing, mut tries) = (Vec::new(), 0u64, false, 0u32);
+        let app = self.clone();
+        glib::timeout_add_local(Duration::from_millis(33), move || {
+            let now = cast_core::clock::monotonic_ns();
+            if region.borrow().is_none() {
+                // asked again now and then (the daemon may not be up yet, or may have been restarted)
+                tries += 1;
+                let secret = app.secret.lock().ok().and_then(|s| s.clone());
+                if !opening.get() && tries % 60 == 1 && (secret.is_some() || app.model.borrow().daemon == crate::model::DaemonState::Ready) {
+                    opening.set(true);
+                    let (tx, socket) = (tx.clone(), app.socket.clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send_blocking(crate::client::open_preview(&socket, secret.as_deref()).ok());
+                    });
+                }
+                return glib::ControlFlow::Continue;
+            }
+            let reg = region.borrow();
+            let Some(r) = reg.as_ref() else { return glib::ControlFlow::Continue };
+            if app.w.program_stack.is_mapped() {
+                r.want_until(now + 2_000_000_000);
+            }
+            match r.read(&mut buf) {
+                Some(f) if f.seq != last_seq && now.saturating_sub(f.written_ns) < 1_500_000_000 => {
+                    last_seq = f.seq;
+                    let bytes = glib::Bytes::from(&buf[..]);
+                    let tex = gdk::MemoryTexture::new(f.width as i32, f.height as i32, gdk::MemoryFormat::B8g8r8x8, &bytes, f.stride as usize);
+                    app.w.program_picture.set_paintable(Some(&tex));
+                    if !showing {
+                        app.w.program_stack.set_visible_child_name("live");
+                        showing = true;
+                    }
+                }
+                Some(f) if showing && now.saturating_sub(f.written_ns) > 1_500_000_000 => {
+                    // no new picture for a while (stopped, or nothing records): the empty state again
+                    app.w.program_stack.set_visible_child_name("empty");
+                    showing = false;
+                }
+                _ => {}
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     // ---- the consent dialog -----------------------------------------------------------------------------------

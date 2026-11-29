@@ -786,11 +786,18 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     program_box.set_vexpand(false);
     program_box.set_hexpand(true);
     program_box.set_size_request(-1, 439);
-    program_box.append(&empty_state(
-        "display",
-        tr("The program is what the recording captures"),
-        tr("The engine does not send the picture to this window yet: the source chosen on the left is what goes into the file."),
-    ));
+    // the live picture of what is recorded, or (none yet) what the Program is
+    let program_stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(150).build();
+    program_stack.set_vexpand(true);
+    program_stack.add_named(
+        &empty_state("display", tr("The program is what the recording captures"), tr("While recording, the picture going into the file shows here.")),
+        Some("empty"),
+    );
+    let program_picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
+    program_picture.add_css_class("program-picture");
+    program_stack.add_named(&program_picture, Some("live"));
+    program_stack.set_visible_child_name("empty");
+    program_box.append(&program_stack);
     program_col.append(&program_box);
     let row1 = hbox(28);
     row1.set_valign(gtk::Align::Start);
@@ -1134,6 +1141,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         timer_label,
         service_chip,
         record_btn,
+        program_stack,
+        program_picture,
         banner,
         banner_box,
         banner_label,

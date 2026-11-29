@@ -27,7 +27,7 @@
 //! authentication succeeds.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
@@ -460,6 +460,8 @@ impl Drop for BackToIdle<'_> {
 /// its writer thread, so this lives behind an `Arc`).
 struct Core {
     slot: Mutex<Slot>,
+    /// The live picture's region (made on first use; only the person's app receives it).
+    preview: std::sync::OnceLock<Option<Arc<cast_core::preview::Shared>>>,
     /// When the person's app last asked about the live (it does every second while it shows one).
     live_seen: Mutex<Option<Instant>>,
     /// A watcher of the live is running.
@@ -487,6 +489,7 @@ impl Default for Core {
             ttl: CONSENT_TTL,
             next_id: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
+            preview: std::sync::OnceLock::new(),
             live_seen: Mutex::new(None),
             watching: AtomicBool::new(false),
             changed: std::sync::Condvar::new(),
@@ -551,6 +554,11 @@ impl Core {
         if spawned.is_err() {
             self.watching.store(false, Ordering::Release);
         }
+    }
+
+    /// The live picture's region, made on first use (None where no memfd can be made).
+    fn preview_region(&self) -> Option<Arc<cast_core::preview::Shared>> {
+        self.preview.get_or_init(|| cast_core::preview::Shared::create().ok().map(Arc::new)).clone()
     }
 
     fn recording_failed(self: &Arc<Self>, id: u64, error: String) {
@@ -1219,6 +1227,8 @@ impl Daemon {
             "record.start" => {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
+                // the live picture goes to the region only the person's app receives
+                o.preview = self.core.preview_region();
                 let window = match &o.source {
                     Source::Window { id } => self.window_info(*id),
                     _ => None,
@@ -1571,12 +1581,44 @@ impl Daemon {
             }
             // counted until its answer is written: the daemon's end waits for it (a stop's answer reaches its caller)
             let _answering = Answering::new(&self.core.answering);
+            // the live picture: its region's descriptor goes with the answer, over this connection only
+            if let Some((reply, fd)) = self.preview_open(&line) {
+                let sent = match fd {
+                    Some(fd) => send_with_fd(&lock(&ctx.out), &format!("{reply}\n"), fd.as_fd()).is_ok(),
+                    None => writeln!(lock(&ctx.out), "{reply}").is_ok(),
+                };
+                if !sent {
+                    break;
+                }
+                continue;
+            }
             if let Some(reply) = self.handle_from(Some(ctx), &line) {
                 let ok = writeln!(lock(&ctx.out), "{reply}").is_ok();
                 if !ok {
                     break;
                 }
             }
+        }
+    }
+
+    /// A `preview.open` request: its answer and the region's descriptor, for the person's app only (its secret), or for
+    /// any program of the person when consent is not asked. None for any other request.
+    fn preview_open(&self, line: &str) -> Option<(Value, Option<OwnedFd>)> {
+        let v: Value = serde_json::from_str(line).ok()?;
+        if v.get("method").and_then(Value::as_str) != Some("preview.open") {
+            return None;
+        }
+        let id = v.get("id").cloned().unwrap_or(Value::Null);
+        let params = v.get("params").cloned().unwrap_or(Value::Null);
+        if self.consent != Consent::Allow && self.authenticate(&params).is_err() {
+            return Some((error(&id, NOT_HANDLER, tr("Only the app the person uses sees the live picture").to_string()), None));
+        }
+        let Some(region) = self.core.preview_region() else {
+            return Some((error(&id, -32000, tr("The live picture could not be shared").to_string()), None));
+        };
+        match region.fd().try_clone_to_owned() {
+            Ok(fd) => Some((json!({"jsonrpc": "2.0", "id": id, "result": {"size": cast_core::preview::SIZE}}), Some(fd))),
+            Err(e) => Some((error(&id, -32000, e.to_string()), None)),
         }
     }
 
@@ -1641,6 +1683,41 @@ fn meant_for(params: &Value, rec: &dyn Running) -> Result<(), (i64, String)> {
 /// How long a stop or the daemon's end waits for a failed recording to be finished (closing a long file and keeping it
 /// takes a few seconds at most).
 pub const FINISH_WAIT: Duration = Duration::from_secs(30);
+
+/// Writes `line` with descriptor `fd` (SCM_RIGHTS) on `stream`: the descriptor reaches only the process at the other
+/// end of this connection.
+pub fn send_with_fd(stream: &UnixStream, line: &str, fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    let mut iov = libc::iovec { iov_base: line.as_ptr() as *mut libc::c_void, iov_len: line.len() };
+    // SAFETY: CMSG_SPACE only computes a size
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: a zeroed msghdr pointing at the local iovec and control buffer, filled with one SCM_RIGHTS message for one
+    // descriptor (CMSG_FIRSTHDR is non-null: the buffer is CMSG_SPACE bytes); sendmsg reads them and the line
+    let sent = unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>(), raw);
+        libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL)
+    };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (sent as usize) < line.len() {
+        // the rest of the line (the descriptor went with the first part)
+        use std::io::Write as _;
+        (&*stream).write_all(&line.as_bytes()[sent as usize..])?;
+    }
+    Ok(())
+}
 
 /// How long `shutdown` waits for a cancelled start to end.
 pub const SHUTDOWN_WAIT: Duration = FINISH_WAIT;
@@ -3128,6 +3205,49 @@ mod tests {
         let same = call(&d, "record.unmark", json!({"at_s": 12.5, "label": "Pão", "path": "/home/me/Videos/b.mp4"}));
         assert_eq!(same["result"]["removed"], true, "{same}");
         assert_eq!(*unmarks.lock().unwrap(), vec![(12.5, "Pão".to_string())]);
+    }
+
+    /// The live picture's region goes only to the person's app (its secret), with the answer, over its connection; a
+    /// request without the secret gets no descriptor.
+    #[test]
+    fn the_live_picture_goes_only_to_the_persons_app() {
+        let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
+        let req = |params: Value| json!({"jsonrpc": "2.0", "id": 5, "method": "preview.open", "params": params}).to_string();
+        let (refused, fd) = d.preview_open(&req(json!({}))).unwrap();
+        assert_eq!(refused["error"]["code"], NOT_HANDLER);
+        assert!(fd.is_none());
+        let (ok, fd) = d.preview_open(&req(json!({"secret": SECRET}))).unwrap();
+        assert_eq!(ok["result"]["size"], cast_core::preview::SIZE);
+        let region = cast_core::preview::Shared::from_fd(fd.unwrap()).unwrap();
+        // the same region the recordings write into
+        d.core.preview_region().unwrap().write(4, 2, 16, &[7u8; 32], 1);
+        let mut out = Vec::new();
+        assert_eq!(region.read(&mut out).map(|f| (f.width, f.height)), Some((4, 2)));
+        assert!(d.preview_open(&json!({"jsonrpc": "2.0", "id": 1, "method": "record.status"}).to_string()).is_none());
+        // the descriptor crosses a real connection with its line
+        let (a, b) = UnixStream::pair().unwrap();
+        send_with_fd(&a, "{\"ok\":1}\n", region.fd()).unwrap();
+        let mut buf = [0u8; 64];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        // SAFETY: CMSG_SPACE only computes a size
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+        let mut control = vec![0u8; space];
+        // SAFETY: a zeroed msghdr over local buffers; recvmsg fills them; the descriptor read is owned from here on
+        let (n, got) = unsafe {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            let n = libc::recvmsg(b.as_raw_fd(), &mut msg, 0);
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!c.is_null() && (*c).cmsg_type == libc::SCM_RIGHTS);
+            (n, OwnedFd::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>())))
+        };
+        assert_eq!(&buf[..n as usize], b"{\"ok\":1}\n");
+        let again = cast_core::preview::Shared::from_fd(got).unwrap();
+        assert_eq!(again.read(&mut out).map(|f| f.width), Some(4), "the same region on the other side");
     }
 
     #[test]

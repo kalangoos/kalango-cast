@@ -23,7 +23,7 @@ pub mod vaapi;
 use cast_core::{EncoderKind, Rect, VideoCodec, VideoFrame};
 use serde::Serialize;
 
-pub use gl::GlContext;
+pub use gl::{GlContext, GlError};
 
 #[derive(Debug, Clone)]
 pub struct EncodeError(pub String);
@@ -99,6 +99,11 @@ pub trait VideoEncoder {
     fn encode(&mut self, frame: &VideoFrame, crop: Option<Rect>, pts_ns: u64, out: &mut EncodedFrame) -> Result<(), EncodeError>;
     /// The next frame is a keyframe.
     fn force_keyframe(&mut self);
+    /// The GL context the encoder works in (current on its thread), when it has one: other GPU work on this thread
+    /// (the live picture) uses it rather than making another context current.
+    fn gl(&mut self) -> Option<&mut GlContext> {
+        None
+    }
 }
 
 /// One encoder family on this machine.
