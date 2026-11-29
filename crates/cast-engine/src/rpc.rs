@@ -967,7 +967,8 @@ impl Daemon {
             }
         }
         // the request is the one held when it comes from who asked, or shows the id only who asked was given
-        let theirs = |p: &Pending| p.requester == requester || shown_id.is_some_and(|i| i == p.id);
+        // (an unknown process, pid 0 from another namespace or none, is never "the same" as another unknown one)
+        let theirs = |p: &Pending| (p.requester.is_some() && p.requester == requester) || shown_id.is_some_and(|i| i == p.id);
         match slot.as_ref() {
             Some(p) if p.approved && p.fingerprint == fingerprint && theirs(p) => {
                 let used = Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester };
@@ -1161,7 +1162,13 @@ impl Daemon {
                     }
                     let _ = rec.stop();
                 }
-                let used = self.check_consent(fp.clone(), what.clone(), ctx.and_then(|c| c.pid), params.get("request_id").and_then(Value::as_str))?;
+                // who asks: the peer's process when it is known (never pid 0); a call from inside the daemon (no
+                // connection, which no other program can make) is the daemon's own
+                let requester = match ctx {
+                    None => Some(0),
+                    Some(c) => c.pid.filter(|p| *p > 0),
+                };
+                let used = self.check_consent(fp.clone(), what.clone(), requester, params.get("request_id").and_then(Value::as_str))?;
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
                     let mut slot = lock(&self.core.slot);
@@ -2768,8 +2775,29 @@ mod tests {
         assert!(lock(&d.pending).as_ref().is_some_and(|p| p.restored && p.id == id), "given back to who asked");
         let (third, _t) = conn(3, my_uid());
         assert_eq!(call_from(&d, &third, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
-        // the program that asked uses it again with no id: it is its own
+        // the program that asked uses it again with no id: it is its own (checked below, after the unknown ones)
         assert_ne!(call_from(&d, &asker, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Processes whose pid is not known (another namespace gives 0) are never taken for one another: an approval asked
+    /// by one of them goes only to whoever shows its id.
+    #[test]
+    fn unknown_processes_are_never_the_same_asker() {
+        let dir = scratch("approval-unknown");
+        let (d, log) = daemon(Consent::Ask);
+        let params = start_params(&dir.join("a.mp4"));
+        let (one, _a) = conn(1, my_uid());
+        let one = ConnCtx { pid: None, ..one };
+        let (two, _b) = conn(2, my_uid());
+        let two = ConnCtx { pid: None, ..two };
+        let first = call_from(&d, &one, "record.start", params.clone());
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
+        assert_eq!(call_from(&d, &two, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED, "another unknown process");
+        let mut shown = params.clone();
+        shown["request_id"] = json!(id);
+        assert_ne!(call_from(&d, &one, "record.start", shown)["error"]["code"], CONSENT_REQUIRED, "with the id it was given");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
