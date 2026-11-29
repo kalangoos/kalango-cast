@@ -278,7 +278,6 @@ fn stop_time(pauses: &Pauses, clock: &MediaClock) -> u64 {
 }
 
 /// The writer's end: the media time it was stopped at (the last picture lasts until it), then the file is finished.
-#[cfg(test)]
 fn finish_at(mux_tx: &SyncSender<MuxMsg>, end_ns: u64, mux: Option<JoinHandle<Result<Summary, String>>>) -> Result<Summary, String> {
     let _ = mux_tx.send(MuxMsg::EndAt(end_ns));
     let _ = mux_tx.send(MuxMsg::Finish);
@@ -400,10 +399,10 @@ fn wind_down(
     sound: &LiveSound,
     mux_tx: &SyncSender<MuxMsg>,
     mux: Option<JoinHandle<Result<Summary, String>>>,
+    end_ns: u64,
 ) -> Result<Summary, String> {
     let _ = end_live(live, sound, mux_tx);
-    let _ = mux_tx.send(MuxMsg::Finish);
-    mux.map(|m| m.join().unwrap_or_else(|_| Err("mux thread panicked".into()))).unwrap_or(Err(String::new()))
+    finish_at(mux_tx, end_ns, mux)
 }
 
 /// A keyframe every 2 s of media time, which is also the MP4 fragment length.
@@ -1642,8 +1641,7 @@ impl Recorder {
         self.capture.halt();
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
         let end = stop_time(&self.pauses, &self.clock);
-        let _ = self.mux_tx.send(MuxMsg::EndAt(end));
-        let summary = wind_down(&self.live, &self.live_sound, &self.mux_tx, self.mux.take());
+        let summary = wind_down(&self.live, &self.live_sound, &self.mux_tx, self.mux.take(), end);
         // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
         let status = Status { recording: false, ..self.status() };
         if summary.is_err() {
@@ -3011,7 +3009,7 @@ mod tests {
             }
         });
         let t0 = Instant::now();
-        assert!(wind_down(&slot, &sound, &mux_tx, Some(writer)).is_ok(), "the live ended, then the file");
+        assert!(wind_down(&slot, &sound, &mux_tx, Some(writer), 0).is_ok(), "the live ended, then the file");
         assert!(t0.elapsed() < Duration::from_secs(4), "bounded");
         let mut b = [0u8; 4096];
         let closed = (0..20).any(|_| matches!(platform.read(&mut b), Ok(0) | Err(_)));
