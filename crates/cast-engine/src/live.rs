@@ -495,7 +495,7 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
         } else {
             None
         };
-        let mut p = match Publisher::connect_stoppable(&target, &key, Duration::from_secs(5), tls, Some(&s.sock), Some(&stop)) {
+        let p = match Publisher::connect_stoppable(&target, &key, Duration::from_secs(5), tls, Some(&s.sock), Some(&stop)) {
             Ok(p) => p,
             Err(e) => {
                 // that connection's socket goes now (the server sees the end at once, not at the next try)
@@ -517,74 +517,76 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
         let mut sent_headers = false;
         let mut base_ms: Option<u32> = None;
         let (mut window_start, mut window_bytes) = (Instant::now(), 0u64);
-        let result: std::io::Result<()> = (|| {
-            loop {
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if !sent_headers {
-                    if let Some((meta, video, audio)) = &header {
-                        p.metadata(meta)?;
-                        p.video(0, video)?;
-                        if let Some(a) = audio {
-                            p.audio(0, a)?;
+        // the connection lives in this block only: whatever ends it, it is closed before any wait (the platform sees
+        // the end at once)
+        let result: std::io::Result<()> = {
+            let mut p = p;
+            let r = (|| {
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if !sent_headers {
+                        if let Some((meta, video, audio)) = &header {
+                            p.metadata(meta)?;
+                            p.video(0, video)?;
+                            if let Some(a) = audio {
+                                p.audio(0, a)?;
+                            }
+                            sent_headers = true;
                         }
-                        sent_headers = true;
+                    }
+                    let out = match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(o) => o,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(_) => return Ok(()),
+                    };
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let n = match out {
+                        Out::Header { meta, video, audio } => {
+                            header = Some((meta, video, audio));
+                            sent_headers = false;
+                            0
+                        }
+                        // the live starts at a keyframe, at time 0 on this connection
+                        Out::Video { ms, key, body } if sent_headers && (base_ms.is_some() || key) => {
+                            let base = *base_ms.get_or_insert(ms);
+                            p.video(ms.saturating_sub(base), body.bytes())?;
+                            body.bytes().len()
+                        }
+                        Out::Audio { ms, body } if base_ms.is_some_and(|b| ms >= b) => {
+                            p.audio(ms - base_ms.unwrap_or(0), body.bytes())?;
+                            body.bytes().len()
+                        }
+                        _ => 0,
+                    };
+                    if n > 0 {
+                        s.sent.fetch_add(n as u64, Ordering::Relaxed);
+                        s.sent_at_ms.store(s.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    window_bytes += n as u64;
+                    let el = window_start.elapsed();
+                    if el >= Duration::from_secs(1) {
+                        s.kbps.store((window_bytes * 8 / el.as_millis().max(1) as u64) as u32, Ordering::Relaxed);
+                        (window_start, window_bytes) = (Instant::now(), 0);
                     }
                 }
-                let out = match rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(o) => o,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(_) => return Ok(()),
-                };
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let n = match out {
-                    Out::Header { meta, video, audio } => {
-                        header = Some((meta, video, audio));
-                        sent_headers = false;
-                        0
-                    }
-                    // the live starts at a keyframe, at time 0 on this connection
-                    Out::Video { ms, key, body } if sent_headers && (base_ms.is_some() || key) => {
-                        let base = *base_ms.get_or_insert(ms);
-                        p.video(ms.saturating_sub(base), body.bytes())?;
-                        body.bytes().len()
-                    }
-                    Out::Audio { ms, body } if base_ms.is_some_and(|b| ms >= b) => {
-                        p.audio(ms - base_ms.unwrap_or(0), body.bytes())?;
-                        body.bytes().len()
-                    }
-                    _ => 0,
-                };
-                if n > 0 {
-                    s.sent.fetch_add(n as u64, Ordering::Relaxed);
-                    s.sent_at_ms.store(s.born.elapsed().as_millis() as u64, Ordering::Relaxed);
-                }
-                window_bytes += n as u64;
-                let el = window_start.elapsed();
-                if el >= Duration::from_secs(1) {
-                    s.kbps.store((window_bytes * 8 / el.as_millis().max(1) as u64) as u32, Ordering::Relaxed);
-                    (window_start, window_bytes) = (Instant::now(), 0);
-                }
+            })();
+            if r.is_ok() && !stop.load(Ordering::Acquire) {
+                p.close();
             }
-        })();
+            r
+        };
         s.kbps.store(0, Ordering::Relaxed);
         match result {
-            Ok(()) => {
-                if !stop.load(Ordering::Acquire) {
-                    p.close();
-                }
-                break;
-            }
+            Ok(()) => break,
             Err(e) if stop.load(Ordering::Acquire) => {
                 let _ = e;
                 break;
             }
             Err(e) => {
-                // the connection goes now, not after the wait (the platform sees the end at once)
-                drop(p);
                 *lock(&s.sock) = None;
                 set("reconnecting", Some(redact(&e.to_string(), &key)), None);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -603,6 +605,34 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
 
 #[cfg(test)]
 mod tests {
+    /// The hub sees the end of the live at once, also while frames keep coming (its last message can be lost on a full
+    /// queue).
+    #[test]
+    fn the_hub_ends_while_frames_keep_coming() {
+        let (rv, _) = mpsc::channel();
+        let (rp, _) = mpsc::channel();
+        let dest = Destination { name: "Nada".into(), url: "rtmp://127.0.0.1:1/live".into(), key: "k".into() };
+        let live = Live::start(vec![dest], 0, rv, rp).unwrap();
+        let tap = live.tap();
+        let feeding = Arc::new(AtomicBool::new(true));
+        let f2 = feeding.clone();
+        let feeder = std::thread::spawn(move || {
+            let mut pts = 0;
+            while f2.load(Ordering::Acquire) {
+                let _ = tap.try_send(LiveIn::Video { body: vec![1; 64], pts_ns: pts, key: pts == 0 });
+                pts += 5_000_000;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let t0 = Instant::now();
+        live.stop();
+        let took = t0.elapsed();
+        feeding.store(false, Ordering::Release);
+        let _ = feeder.join();
+        assert!(took < Duration::from_millis(1500), "the hub ended at once, not at the end of the wait: {took:?}");
+    }
+
     /// The wait between tries is only its own length, however much keeps coming meanwhile (the newest header is kept);
     /// the end of the live ends it at once.
     #[test]

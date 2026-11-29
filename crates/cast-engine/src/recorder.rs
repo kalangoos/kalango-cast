@@ -364,6 +364,27 @@ fn mark_moment(now: f64, at_s: Option<f64>) -> Result<f64, String> {
     }
 }
 
+/// Hands `msg` to the writer without ever waiting (the caller holds the daemon's lock): a writer that is behind says try
+/// again.
+fn hand_to_writer(mux_tx: &SyncSender<MuxMsg>, msg: MuxMsg) -> Result<(), String> {
+    mux_tx.try_send(msg).map_err(|e| match e {
+        std::sync::mpsc::TrySendError::Full(_) => tr("The recording is behind on the disk: try again in a moment").into(),
+        std::sync::mpsc::TrySendError::Disconnected(_) => tr("The recording is ending").into(),
+    })
+}
+
+/// Undoes a cancelled start's writer: its live ends, and nothing it recorded is kept.
+fn undo_writer(
+    live: &Mutex<Option<crate::live::Live>>,
+    sound: &LiveSound,
+    mux_tx: &SyncSender<MuxMsg>,
+    mux: Option<JoinHandle<Result<Summary, String>>>,
+) {
+    let _ = end_live(live, sound, mux_tx);
+    let _ = mux_tx.send(MuxMsg::Discard);
+    let _ = mux.map(|m| m.join());
+}
+
 /// Ends the live: no more sound or frames go to it, then its connections are shut (bounded: see `Live::stop`).
 fn end_live(live: &Mutex<Option<crate::live::Live>>, sound: &LiveSound, mux: &SyncSender<MuxMsg>) -> Option<Vec<crate::live::DestStatus>> {
     *lock(sound) = None;
@@ -1451,13 +1472,10 @@ impl Recorder {
         *lock(&self.live_sound) = Some(LiveSoundTap { tx: live.tap(), pool: sound_pool, recycle: recycle_sound });
         let tap = LiveTap { tx: live.tap(), pool: video_pool, recycle: recycle_video, fps: self.options.fps, kbps: self.options.bitrate_kbps };
         // never a wait on the writer here (the daemon's lock is held): a writer that is behind says try again
-        if let Err(e) = self.mux_tx.try_send(MuxMsg::Live(Some(tap))) {
+        if let Err(e) = hand_to_writer(&self.mux_tx, MuxMsg::Live(Some(tap))) {
             *lock(&self.live_sound) = None;
             live.stop();
-            return Err(match e {
-                std::sync::mpsc::TrySendError::Full(_) => tr("The recording is behind on the disk: try again in a moment").into(),
-                std::sync::mpsc::TrySendError::Disconnected(_) => tr("The recording is ending").into(),
-            });
+            return Err(e);
         }
         *slot = Some(live);
         Ok(())
@@ -1609,9 +1627,7 @@ impl Recorder {
     /// recording's place; what it created (the new file, its ISO files, a hidden replacement) goes.
     pub fn cancel(mut self) {
         self.capture.halt();
-        let _ = end_live(&self.live, &self.live_sound, &self.mux_tx);
-        let _ = self.mux_tx.send(MuxMsg::Discard);
-        let _ = self.mux.take().map(|m| m.join());
+        undo_writer(&self.live, &self.live_sound, &self.mux_tx, self.mux.take());
         if let Some(f) = &self.output {
             undo_files(f, &self.options.path, self.replacement.as_deref());
         }
@@ -2913,6 +2929,53 @@ mod tests {
         assert!(lock(&sound).is_none(), "no more sound to it");
         assert!(matches!(mux_rx.try_recv(), Ok(MuxMsg::Live(None))), "the writer stops its frames");
         assert!(end_live(&slot, &sound, &mux).is_none(), "only once");
+    }
+
+    /// Handing the live to a writer that is behind never waits: it says try again at once.
+    #[test]
+    fn handing_to_a_writer_that_is_behind_never_waits() {
+        let (tx, _rx) = mpsc::sync_channel::<MuxMsg>(1);
+        tx.send(MuxMsg::Finish).unwrap();
+        let t0 = Instant::now();
+        let e = std::thread::spawn(move || hand_to_writer(&tx, MuxMsg::Finish)).join().unwrap().expect_err("full");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(e, tr("The recording is behind on the disk: try again in a moment"));
+    }
+
+    /// A cancelled start's live ends too (the platform's connection closes), and nothing is kept.
+    #[test]
+    fn a_cancelled_start_ends_its_live() {
+        use std::io::Read as _;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (rv, _) = mpsc::channel();
+        let (rp, _) = mpsc::channel();
+        let dest = crate::live::Destination { name: "Teste".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() };
+        let live = crate::live::Live::start(vec![dest], 1, rv, rp).unwrap();
+        let (mut platform, _) = server.accept().expect("the live connects");
+        platform.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (pcm_pool, pcm_recycle) = Pool::new(16);
+        let sound: LiveSound = Arc::new(Mutex::new(Some(LiveSoundTap { tx: live.tap(), pool: pcm_pool, recycle: pcm_recycle })));
+        let slot = Mutex::new(Some(live));
+        let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(4);
+        let writer = std::thread::spawn(move || {
+            let mut discarded = false;
+            while let Ok(m) = mux_rx.recv() {
+                if matches!(m, MuxMsg::Discard) {
+                    discarded = true;
+                    break;
+                }
+            }
+            if discarded {
+                Err("cancelled".to_string())
+            } else {
+                Ok(Summary::default())
+            }
+        });
+        undo_writer(&slot, &sound, &mux_tx, Some(writer));
+        let mut b = [0u8; 4096];
+        assert!((0..20).any(|_| matches!(platform.read(&mut b), Ok(0) | Err(_))), "the platform's connection was closed");
+        assert!(lock(&slot).is_none() && lock(&sound).is_none());
     }
 
     /// Stopping the recording ends its live: the connection to the platform closes, then the file is finished.

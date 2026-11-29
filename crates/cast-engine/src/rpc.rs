@@ -460,6 +460,10 @@ impl Drop for BackToIdle<'_> {
 /// its writer thread, so this lives behind an `Arc`).
 struct Core {
     slot: Mutex<Slot>,
+    /// When the person's app last asked about the live (it does every second while it shows one).
+    live_seen: Mutex<Option<Instant>>,
+    /// A watcher of the live is running.
+    watching: AtomicBool,
     handler: Mutex<Option<HandlerSlot>>,
     hook: Option<Hook>,
     ttl: Duration,
@@ -483,6 +487,8 @@ impl Default for Core {
             ttl: CONSENT_TTL,
             next_id: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
+            live_seen: Mutex::new(None),
+            watching: AtomicBool::new(false),
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
@@ -518,6 +524,35 @@ impl Core {
     /// Recording `id` failed for good (its writer thread says so): it is finished now (its capture stopped, what it
     /// recorded closed and kept), and the person is told why and where what was recorded is (a replacement that could
     /// not take the old one's place keeps it under a name of its own: never just the old file's name).
+    /// Watches a live while the person's app is registered: when the app stops asking about it (it froze with its
+    /// connection still open), nothing shows the live any more, and it ends. One watcher at a time; it ends with the
+    /// live.
+    fn watch_live(self: &Arc<Self>) {
+        if self.watching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new().name("cast-live-watch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(LIVE_WATCH_EVERY);
+                let slot = lock(&me.slot);
+                let Slot::Running { rec, .. } = &*slot else { break };
+                if !rec.live_status().iter().any(|d| d.state != "stopped") {
+                    break;
+                }
+                let unseen = lock(&me.live_seen).is_none_or(|t| t.elapsed() > LIVE_UNSEEN);
+                if unseen && lock(&me.handler).is_some() {
+                    let _ = rec.live_stop();
+                    break;
+                }
+            }
+            me.watching.store(false, Ordering::Release);
+        });
+        if spawned.is_err() {
+            self.watching.store(false, Ordering::Release);
+        }
+    }
+
     fn recording_failed(self: &Arc<Self>, id: u64, error: String) {
         let rec = {
             let mut slot = lock(&self.slot);
@@ -722,6 +757,16 @@ impl Daemon {
         }
     }
 }
+
+/// How often the live's watcher looks, and how long the person's app may go without asking about the live.
+#[cfg(not(test))]
+const LIVE_WATCH_EVERY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const LIVE_WATCH_EVERY: Duration = Duration::from_millis(50);
+#[cfg(not(test))]
+const LIVE_UNSEEN: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const LIVE_UNSEEN: Duration = Duration::from_millis(400);
 
 /// The error code of a consent decision or registration by a connection that may not make it.
 pub const NOT_HANDLER: i64 = -32003;
@@ -1357,6 +1402,8 @@ impl Daemon {
                 match &*slot {
                     Slot::Running { rec, .. } => {
                         rec.live_start(dests).map_err(app)?;
+                        *lock(&self.core.live_seen) = Some(Instant::now());
+                        self.core.watch_live();
                         Ok(json!({"live": rec.live_status()}))
                     }
                     _ => Err(app(tr("No recording is running").into())),
@@ -1370,6 +1417,8 @@ impl Daemon {
                 }
             }
             "live.status" => {
+                // the app the person uses asks every second while it shows a live: that it asks is that it is alive
+                *lock(&self.core.live_seen) = Some(Instant::now());
                 let slot = lock(&self.core.slot);
                 match &*slot {
                     Slot::Running { rec, .. } => Ok(json!({"live": rec.live_status()})),
@@ -1575,6 +1624,12 @@ impl Daemon {
 /// A mark (or unmark) that names the recording it is meant for is refused when that recording is over: a chapter of one
 /// recording never lands in the next one.
 fn meant_for(params: &Value, rec: &dyn Running) -> Result<(), (i64, String)> {
+    // the recording's start too, when given: a new recording at the same name is another one
+    if let Some(o) = params.get("origin_ns").filter(|v| !v.is_null()) {
+        if o.as_u64() != Some(rec.status().origin_ns) {
+            return Err((-32000, tr("That recording is over: nothing was changed in this one").to_string()));
+        }
+    }
     match params.get("path") {
         None | Some(Value::Null) => Ok(()),
         Some(Value::String(p)) if *p == rec.status().path => Ok(()),
@@ -1661,6 +1716,7 @@ mod tests {
         lives: Arc<Mutex<Vec<(String, String, String)>>>,
         /// The lives ended, and the chapters undone.
         live_stops: Arc<AtomicUsize>,
+        live_on: Arc<AtomicBool>,
         unmarks: Arc<Mutex<Vec<(f64, String)>>>,
     }
 
@@ -1699,12 +1755,30 @@ mod tests {
             Ok(())
         }
         fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
+            self.live_on.store(true, Ordering::SeqCst);
             self.lives.lock().unwrap().extend(dests.into_iter().map(|d| (d.name, d.url, d.key)));
             Ok(())
         }
         fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
             self.live_stops.fetch_add(1, Ordering::SeqCst);
+            self.live_on.store(false, Ordering::SeqCst);
             Ok(Vec::new())
+        }
+        fn live_status(&self) -> Vec<crate::live::DestStatus> {
+            if !self.live_on.load(Ordering::SeqCst) {
+                return Vec::new();
+            }
+            vec![crate::live::DestStatus {
+                name: "YouTube".into(),
+                state: "live",
+                error: None,
+                sent_bytes: 0,
+                kbps: 0,
+                dropped: 0,
+                reconnects: 0,
+                live_s: 0.0,
+                warning: None,
+            }]
         }
         fn unmark(&self, at_s: f64, label: &str) -> Result<bool, String> {
             self.unmarks.lock().unwrap().push((at_s, label.to_string()));
@@ -2998,6 +3072,47 @@ mod tests {
         assert_eq!(live_stops.load(Ordering::SeqCst), 0, "another connection");
         d.connection_closed(1);
         assert_eq!(live_stops.load(Ordering::SeqCst), 1, "the person's app is gone: the live ends");
+    }
+
+    /// A live the person's app stops asking about (it froze, its connection still open) ends; one it keeps asking about
+    /// goes on; without the app (the terminal), it goes on.
+    #[test]
+    fn a_live_nothing_shows_ends() {
+        let live_stops = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let d = Arc::new(Arc::try_unwrap(d).ok().expect("one owner").with_handler_secret(SECRET.into()));
+        let (ui, _ui_in) = conn(1, my_uid());
+        assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
+        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
+        // asked about every 100 ms: it goes on
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(100));
+            call(&d, "live.status", json!({}));
+        }
+        assert_eq!(live_stops.load(Ordering::SeqCst), 0, "the app is alive: the live goes on");
+        // no more asking: it ends
+        let end = Instant::now() + Duration::from_secs(3);
+        while live_stops.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "nothing shows it: it ended");
+    }
+
+    /// A mark that names the recording's start is refused for a new recording at the same name.
+    #[test]
+    fn a_mark_for_an_earlier_recording_at_the_same_name_is_refused() {
+        let marks = Arc::new(Mutex::new(Vec::new()));
+        let fake = Fake { path: "/home/me/Videos/m.mp4".into(), marks: marks.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/m.mp4"))).get("error").is_none());
+        let old = call(&d, "record.mark", json!({"label": "Velho", "at_s": 1.0, "path": "/home/me/Videos/m.mp4", "origin_ns": 12345}));
+        assert!(old["error"].is_object(), "{old}");
+        assert!(marks.lock().unwrap().is_empty());
+        let now = call(&d, "record.mark", json!({"label": "Agora", "at_s": 1.0, "path": "/home/me/Videos/m.mp4", "origin_ns": 0}));
+        assert!(now.get("result").is_some(), "the recording's own start: {now}");
     }
 
     /// Undoing a chapter that names another recording (one that is over) is refused and undoes nothing here.

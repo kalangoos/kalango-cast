@@ -86,25 +86,30 @@ fn clock(s: f64) -> String {
 
 /// Runs `kalango-agente diretor` with `input`, at most 2 minutes (off the GTK thread).
 fn ask(bin: &Path, input: &Value) -> Result<Value, String> {
-    let mut child =
-        Command::new(bin).arg("diretor").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
-    if let Some(mut i) = child.stdin.take() {
-        let _ = i.write_all(input.to_string().as_bytes());
+    // the question goes in a private file (the answer is read as it comes: a model that writes on and on never holds it)
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).ok_or("XDG_RUNTIME_DIR")?.join("kalango-cast");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
     }
-    let t0 = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if t0.elapsed() < Duration::from_secs(120) => std::thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(tr("The local model took too long").into());
-            }
-        }
+    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let file = dir.join(format!("diretor-{}-{}.json", std::process::id(), ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&file)
+            .map_err(|e| e.to_string())?;
+        f.write_all(input.to_string().as_bytes()).map_err(|e| e.to_string())?;
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+    let stdin = std::fs::File::open(&file).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&file);
+    let out = crate::captions::run_within(Command::new(bin).arg("diretor").stdin(Stdio::from(stdin?)), Duration::from_secs(120))
+        .map_err(|_| tr("The local model took too long").to_string())?;
+    serde_json::from_slice(&out.1).map_err(|e| e.to_string())
 }
 
 fn call_engine(method: &'static str, params: Value) -> Result<Value, String> {
@@ -172,6 +177,12 @@ impl State {
         true
     }
 
+    /// The recording marks are meant for: its file, and its start when the captions said who it is.
+    fn target(&self) -> Option<(PathBuf, Option<u64>)> {
+        let origin = self.recording_id.as_deref().and_then(|i| i.rsplit_once('-')).and_then(|(_, o)| o.parse().ok());
+        self.recording.clone().map(|p| (p, origin))
+    }
+
     /// A caption line heard in recording `id` (its file `path`): a new recording starts a new session; a late line of
     /// one that ended is dropped (false), never a reason to start over.
     fn see_line(&mut self, id: &str, path: &Path) -> bool {
@@ -207,9 +218,13 @@ fn clear(list: &gtk::Box, none: &impl IsA<gtk::Widget>) {
 
 /// The parameters of a mark (or unmark) for the recording it was meant for: the engine refuses it if that recording
 /// is over, so a chapter of one recording never lands in another.
-fn for_recording(mut params: Value, recording: &Option<PathBuf>) -> Value {
-    if let Some(p) = recording {
+fn for_recording(mut params: Value, recording: &Option<(PathBuf, Option<u64>)>) -> Value {
+    if let Some((p, origin)) = recording {
         params["path"] = json!(p.display().to_string());
+        // and its start, when known: a new recording at the same name is another one
+        if let Some(o) = origin {
+            params["origin_ns"] = json!(o);
+        }
     }
     params
 }
@@ -345,7 +360,7 @@ pub fn page() -> gtk::Box {
     // a chapter the Director did alone: with its undo
     let done_row = {
         let (done, no_done, add_history) = (done.clone(), no_done.clone(), add_history.clone());
-        Rc::new(move |at: f64, title: String, recording: Option<PathBuf>| {
+        Rc::new(move |at: f64, title: String, recording: Option<(PathBuf, Option<u64>)>| {
             no_done.set_visible(false);
             let row = hbox(8);
             row.add_css_class("perf-panel");
@@ -375,7 +390,7 @@ pub fn page() -> gtk::Box {
     // a proposal waiting for the person
     let proposal_row = {
         let (proposals, no_proposal, add_history) = (proposals.clone(), no_proposal.clone(), add_history.clone());
-        Rc::new(move |at: f64, title: String, recording: Option<PathBuf>| {
+        Rc::new(move |at: f64, title: String, recording: Option<(PathBuf, Option<u64>)>| {
             no_proposal.set_visible(false);
             let row = hbox(8);
             row.add_css_class("perf-panel");
@@ -472,7 +487,7 @@ pub fn page() -> gtk::Box {
             let s2 = &mut *st;
             let Some((before, now, _at)) = next_judgement(&s2.lines, &mut s2.judged, s2.last_chapter) else { return };
             st.busy = true;
-            let (session, recording) = (st.session, st.recording.clone());
+            let (session, recording) = (st.session, st.target());
             drop(st);
             let (state, allow_marks, note, autonomy, again) = (state.clone(), allow_marks.clone(), note.clone(), autonomy.clone(), again.clone());
             let (proposal_row, done_row, add_history) = (proposal_row.clone(), done_row.clone(), add_history.clone());
@@ -720,7 +735,11 @@ mod tests {
     /// A mark carries the recording it is meant for (the engine refuses it if that one is over).
     #[test]
     fn a_mark_names_its_recording() {
-        let v = for_recording(json!({"label": "pão", "at_s": 36.0}), &Some(PathBuf::from("/v/a.mp4")));
+        let v = for_recording(json!({"label": "pão", "at_s": 36.0}), &Some((PathBuf::from("/v/a.mp4"), Some(77))));
+        assert_eq!(v["origin_ns"], 77, "and its start");
+        let mut st = State::new();
+        assert!(st.see_line("5-900", Path::new("/v/a.mp4")));
+        assert_eq!(st.target(), Some((PathBuf::from("/v/a.mp4"), Some(900))), "the start comes from the captions' identity");
         assert_eq!(v["path"], "/v/a.mp4");
         assert!(for_recording(json!({"at_s": 1.0}), &None).get("path").is_none());
     }

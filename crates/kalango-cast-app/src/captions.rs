@@ -102,8 +102,9 @@ pub fn is_speech_like(pcm: &[f32]) -> bool {
     let gaps = rms.iter().filter(|r| **r < quiet).count() as f64 / rms.len() as f64;
     // a fall is a loud frame then at least two quiet ones (40 ms: a gap between syllables, not a flicker)
     let falls = rms.windows(3).filter(|w| w[0] >= quiet && w[1] < quiet && w[2] < quiet).count() as f64;
-    let seconds = rms.len() as f64 / 50.0;
-    gaps >= 0.15 && falls >= 1.5 * seconds
+    // the rhythm is counted over the time something is heard (one short sentence and then silence is speech too)
+    let heard_s = rms.iter().filter(|r| **r >= quiet).count() as f64 / 50.0;
+    gaps >= 0.15 && falls >= 2.0 && falls >= 1.5 * heard_s
 }
 
 /// Whether the timbre of the loud frames changes, as speech's does (vowels and consonants: how often the wave crosses
@@ -149,7 +150,10 @@ pub fn looks_made_up(text: &str) -> bool {
         return true;
     }
     // hesitation sounds only ("So uhm, uh, uh…"), or one short syllable over and over ("Hehehehe")
-    const FILLER: [&str; 16] = ["uh", "uhm", "um", "umm", "hm", "hmm", "ah", "eh", "ehh", "hã", "ã", "é", "he", "ha", "la", "so"];
+    const FILLER: [&str; 24] = [
+        "uh", "uhm", "um", "umm", "hm", "hmm", "ah", "eh", "ehh", "hã", "ã", "é", "he", "ha", "la", "so", "beep", "bip", "ding", "dong", "plim",
+        "tum", "pá", "tic",
+    ];
     let fillers = words.iter().filter(|w| FILLER.contains(&w.as_str())).count();
     if !words.is_empty() && fillers * 10 >= words.len() * 6 {
         return true;
@@ -159,6 +163,10 @@ pub fn looks_made_up(text: &str) -> bool {
         c.len() >= 6 && (1..=3).any(|n| c.len() % n == 0 && c.chunks(n).all(|k| k == &c[..n]))
     };
     if words.iter().any(|w| repeated(w)) {
+        return true;
+    }
+    // a code made of letters and digits ("RKA4JL"): what a model writes out of a sound, not something said
+    if words.iter().any(|w| w.chars().count() >= 5 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().filter(|c| c.is_alphabetic()).count() >= 3) {
         return true;
     }
     words.len() >= 3 && words.iter().all(|w| *w == words[0])
@@ -264,6 +272,11 @@ pub fn vtt_path(recording: &Path) -> PathBuf {
 /// Writes the cues next to the recording: a new private file, then renamed over (never half-written, never by link).
 pub fn write_vtt(recording: &Path, id: &str, cues: &[Cue]) -> std::io::Result<()> {
     let target = vtt_path(recording);
+    // a .vtt already there that Kalango Cast did not write (the person's, or another program's) is never replaced; one of
+    // ours (an earlier recording at this name) is, and a link there is replaced itself, never followed
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) && read_vtt_file(&target).and_then(|t| read_vtt(&t)).is_none() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, tr("A .vtt that is not this recording's is already there")));
+    }
     let tmp = target.with_extension(format!("vtt.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
@@ -308,14 +321,21 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
         f.write_all(&wav_16k_mono(pcm)).map_err(|e| e.to_string())?;
     }
     let t0 = Instant::now();
+    // until the model answered once, it may still be loading (up to two minutes, cold): never killed while it does
+    static WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let within = if WARM.load(std::sync::atomic::Ordering::Acquire) { TRANSCRIBE_WITHIN } else { COLD_WITHIN };
     let out = run_within(
         std::process::Command::new(bin)
             .args(["--json", "transcrever"])
             .arg(&file)
             .env("LANG", locale_for(language))
-            .env("LC_ALL", locale_for(language)),
-        TRANSCRIBE_WITHIN,
+            .env("LC_ALL", locale_for(language))
+            .stdin(std::process::Stdio::null()),
+        within,
     );
+    if out.as_ref().is_ok_and(|(ok, _, _)| *ok) {
+        WARM.store(true, std::sync::atomic::Ordering::Release);
+    }
     let _ = std::fs::remove_file(&file);
     let (ok, stdout, stderr) = out?;
     if !ok {
@@ -327,13 +347,16 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
 /// How long the voice model may take for one piece: a piece it cannot do in that time is given up (the worker goes on
 /// with the next one, instead of losing everything said meanwhile).
 const TRANSCRIBE_WITHIN: Duration = Duration::from_secs(20);
+/// The same for the first piece, while the model may still be loading.
+const COLD_WITHIN: Duration = Duration::from_secs(150);
 
 /// Runs `cmd` for at most `within` (killed past it), reading at most 64 KiB of each of its outputs as it goes (a model
 /// that writes on and on never fills a pipe and holds it). (success, stdout, stderr).
-fn run_within(cmd: &mut std::process::Command, within: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+pub(crate) fn run_within(cmd: &mut std::process::Command, within: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     use std::io::Read as _;
     use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    // (the input is the caller's to set: none for the voice model, the question for the Director)
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let read = |r: Option<Box<dyn std::io::Read + Send>>| {
         std::thread::spawn(move || {
             let mut out = Vec::new();
@@ -363,7 +386,7 @@ fn run_within(cmd: &mut std::process::Command, within: Duration) -> Result<(bool
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     match status {
         Some(s) => Ok((s.success(), out, err)),
-        None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", TRANSCRIBE_WITHIN.as_secs().to_string())])),
+        None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", within.as_secs().to_string())])),
     }
 }
 
@@ -849,6 +872,106 @@ mod tests {
         assert!(is_speech_like(&speech), "speech 6 dB over noise with a dropout");
     }
 
+    /// One short sentence and then silence, or a narration with pauses, is speech (the rhythm is counted over the time
+    /// something is heard); a few long sounds with a pause between them are not; speech-like sounds with almost no
+    /// gaps are not either.
+    #[test]
+    fn a_short_sentence_or_a_narration_with_pauses_is_speech() {
+        let full = syllables();
+        let quarter = RATE / 4 * CHANNELS;
+        // three syllables, then silence
+        let mut short = vec![0.0f32; full.len()];
+        short[..3 * quarter].copy_from_slice(&full[..3 * quarter]);
+        assert!(is_speech_like(&short), "one short sentence");
+        // two sentences of a second with 1.5 s between
+        let mut narration = vec![0.0f32; full.len()];
+        narration[..4 * quarter].copy_from_slice(&full[..4 * quarter]);
+        narration[10 * quarter..14 * quarter].copy_from_slice(&full[..4 * quarter]);
+        assert!(is_speech_like(&narration), "a narration with pauses");
+        // three long sounds (a tone, a hiss, a tone) with pauses: a few falls over much time heard
+        let tau = std::f32::consts::TAU;
+        let mut seed = 21u64;
+        let long: Vec<f32> = (0..RATE * PIECE_S)
+            .flat_map(|i| {
+                let t = i as f32 / RATE as f32;
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
+                let at = t % 1.3;
+                let v = if at > 1.1 {
+                    0.0
+                } else if (t / 1.3) as u32 % 2 == 1 {
+                    hiss * 0.2
+                } else {
+                    (t * 300.0 * tau).sin() * 0.2
+                };
+                [v, v]
+            })
+            .collect();
+        assert!(!is_speech_like(&long), "a few long sounds");
+        // sounds that change their timbre with only short dips between them (no real gaps)
+        let dips: Vec<f32> = (0..RATE * PIECE_S)
+            .flat_map(|i| {
+                let t = i as f32 / RATE as f32;
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
+                let at = t % 0.5;
+                let v = if at > 0.44 {
+                    0.0
+                } else if (t / 0.25) as u32 % 2 == 1 {
+                    hiss * 0.2
+                } else {
+                    (t * 300.0 * tau).sin() * 0.2
+                };
+                [v, v]
+            })
+            .collect();
+        assert!(!is_speech_like(&dips), "almost no gaps");
+    }
+
+    /// The .vtt of a recording never replaces one Kalango Cast did not write (the person's, another program's).
+    #[test]
+    fn a_vtt_that_is_not_ours_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-vtt-theirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("aula.mp4");
+        std::fs::write(&rec, b"rec").unwrap();
+        std::fs::write(vtt_path(&rec), b"WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\nminha legenda\n").unwrap();
+        assert!(write_vtt(&rec, "1-2", &[Cue { start: 0.0, end: 4.0, text: "nova".into() }]).is_err());
+        assert!(std::fs::read_to_string(vtt_path(&rec)).unwrap().contains("minha legenda"), "the person's .vtt stays");
+        // ours (same recording) is written over, as the captions go on
+        std::fs::remove_file(vtt_path(&rec)).unwrap();
+        write_vtt(&rec, "1-2", &[Cue { start: 0.0, end: 4.0, text: "primeira".into() }]).unwrap();
+        write_vtt(&rec, "1-2", &[Cue { start: 0.0, end: 4.0, text: "segunda".into() }]).unwrap();
+        assert!(std::fs::read_to_string(vtt_path(&rec)).unwrap().contains("segunda"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each piece goes to the model in a file of its own, removed after it.
+    #[test]
+    fn each_piece_has_a_file_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-pieces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let bin = dir.join("fake-model");
+        std::fs::write(&bin, format!("#!/bin/sh\necho \"$3\" >> {}\n", log.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pieces = dir.join("pieces");
+        transcribe_in(&pieces, &bin, &syllables(), "pt").unwrap();
+        transcribe_in(&pieces, &bin, &syllables(), "pt").unwrap();
+        let names: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0], names[1], "a file of its own each");
+        assert_eq!(std::fs::read_dir(&pieces).unwrap().count(), 0, "removed after the model");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What the model makes up out of music: hesitation sounds only, a syllable over and over, or more words than fit
     /// in one piece. Real short answers stay.
     #[test]
@@ -856,7 +979,12 @@ mod tests {
         for t in ["So uhm, uh, uh…", "Hehehehehehe", "hahaha hahaha", "la la la la"] {
             assert!(looks_made_up(t), "{t}");
         }
-        assert!(looks_made_up(&"palavra ".repeat(60)), "too many words for 4 s");
+        let many = ["um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez"].repeat(6).join(" ");
+        assert!(looks_made_up(&many), "too many words for 4 s (different ones)");
+        for t in ["RKA4JL –", "Beep beep.", "Ding dong."] {
+            assert!(looks_made_up(t), "{t}");
+        }
+        assert!(!looks_made_up("Às 10h eu gravo o episódio 3"), "numbers people say");
         for t in ["E aí, tudo bem?", "Hoje eu vou mostrar a horta", "Uh, acho que sim", "Olá"] {
             assert!(!looks_made_up(t), "{t}");
         }
@@ -1208,6 +1336,8 @@ mod tests {
         let (text, took) = transcribe(&bin, &pcm, "pt").unwrap();
         println!("texto: {text:?} em {took:?}");
         let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("kalango-cast");
-        assert!(!dir.join(format!("legenda-{}.wav", std::process::id())).exists(), "the piece of sound is deleted");
+        let mine = format!("legenda-{}-", std::process::id());
+        let left = std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&mine)).count()).unwrap_or(0);
+        assert_eq!(left, 0, "the piece of sound is deleted");
     }
 }

@@ -8,6 +8,7 @@
   "1:1 · square": "1:1 · quadrado",
   "48 kHz · Opus in 20 ms packets": "48 kHz · Opus em pacotes de 20 ms",
   "9:16 · vertical": "9:16 · vertical",
+  "A .vtt that is not this recording's is already there": "Já há um .vtt ali que não é desta gravação",
   "A destination that drops tries again in 1, 2, 4… up to 30 s; the others go on.": "Um destino que cai tenta de novo em 1, 2, 4… até 30 s; os outros seguem.",
   "A monitor, whole": "Um monitor inteiro",
   "A program connected by obs-websocket (a Stream Deck, a macro) asked to capture the screen again.": "Um programa conectado pelo obs-websocket (um Stream Deck, uma macro) pediu para capturar a tela de novo.",
