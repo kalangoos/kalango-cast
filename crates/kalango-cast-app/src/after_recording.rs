@@ -225,58 +225,84 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     body.append(&left);
 
     // the right column (420 px): open in, suggestions
-    let right = vbox(10);
+    // the design's column: every gap as drawn (title, line, three 52 px editors 6 apart, chips, automatic, titles)
+    let right = vbox(0);
     right.add_css_class("after-right");
+    // 420 as drawn: its wrapped texts would otherwise ask it to share the window's extra width
     right.set_size_request(420, -1);
-    right.append(&label(tr("Open in…"), &["t14", "semibold"]));
-    right.append(&later_note(tr("The file goes as it is, with no re-encoding.")));
+    right.set_hexpand(false);
+    let open_t = label(tr("Open in…"), &["t14", "semibold"]);
+    line_height(&open_t, 17);
+    right.append(&open_t);
+    let open_s = later_note(tr("The file goes as it is, with no re-encoding."));
+    open_s.set_margin_top(3);
+    right.append(&open_s);
     let mut craft_btns: Vec<(gtk::Button, &'static str)> = Vec::new();
-    for (name, bin, ic) in CRAFT {
-        let r = hbox(12);
+    for (i, (name, bin, ic)) in CRAFT.into_iter().enumerate() {
+        let r = hbox(10);
         let tile = hbox(0);
         tile.add_css_class("add-tile");
         tile.set_size_request(32, 32);
         tile.set_valign(gtk::Align::Center);
         tile.append(&icon(ic, 32, &["accent-fg"]));
         r.append(&tile);
-        let col = vbox(2);
-        col.set_valign(gtk::Align::Center);
-        col.append(&label(name, &["t12", "semibold"]));
+        // the name 8 px from the top, as drawn (a one-line text below does not move it)
+        let col = vbox(3);
+        col.set_valign(gtk::Align::Start);
+        col.set_margin_top(7);
+        let n = label(name, &["t12", "semibold"]);
+        line_height(&n, 15);
+        col.append(&n);
         let have = installed(bin);
-        col.append(&label(if have { tr("Installed: opens the recording") } else { tr("Not installed") }, &["t11", "muted"]));
+        let d = label(if have { tr("Installed: opens the recording") } else { tr("Not installed") }, &["t11", "muted"]);
+        line_height(&d, 13);
+        col.append(&d);
         r.append(&col);
         let b = gtk::Button::builder().child(&r).css_classes(["after-open"]).build();
         b.set_size_request(388, 52);
+        b.set_margin_top(if i == 0 { 13 } else { 6 });
         b.set_sensitive(have);
         right.append(&b);
         craft_btns.push((b, bin));
     }
     let others = label(tr("Other editors (project file)"), &["t11", "medium", "muted"]);
+    line_height(&others, 13);
     others.set_margin_top(10);
     right.append(&others);
     let chips = hbox(6);
+    chips.set_margin_top(7);
     for n in ["DaVinci Resolve", "Premiere Pro", "Final Cut Pro", ".otio"] {
-        let c = label(n, &["first-chip"]);
+        let c = label(n, &["first-chip", "after-chip"]);
         c.set_tooltip_text(Some(tr("Project files are not in the engine yet.")));
         chips.append(&c);
     }
     right.append(&chips);
     // "Automático ao terminar": the Director sends the highlights when the recording ends (not in the engine yet)
-    let auto = hbox(12);
+    let auto = hbox(8);
     auto.add_css_class("after-auto");
+    auto.add_css_class("after-auto-row");
     auto.set_margin_top(14);
-    auto.append(&icon("spark", 16, &["accent-fg"]));
-    let ac = vbox(2);
+    auto.set_size_request(-1, 58);
+    let aic = icon("spark", 16, &["accent-fg"]);
+    aic.set_valign(gtk::Align::Start);
+    aic.set_margin_top(3);
+    auto.append(&aic);
+    let ac = vbox(3);
     ac.set_hexpand(true);
-    ac.append(&label(tr("Automatic when it ends"), &["t12", "semibold"]));
+    let at = label(tr("Automatic when it ends"), &["t12", "semibold"]);
+    line_height(&at, 15);
+    ac.append(&at);
     ac.append(&later_note(tr("The AI Director sends the highlights to FilmCraft when the recording ends: not in the engine yet.")));
     auto.append(&ac);
-    let auto_sw = gtk::Switch::builder().valign(gtk::Align::Center).sensitive(false).build();
+    let auto_sw = gtk::Switch::builder().valign(gtk::Align::Start).sensitive(false).css_classes(["toggle30"]).build();
+    auto_sw.set_margin_top(3);
     auto.append(&auto_sw);
     right.append(&auto);
     let chip = hbox(6);
     chip.add_css_class("first-chip");
+    chip.add_css_class("after-recode");
     chip.set_halign(gtk::Align::Start);
+    chip.set_margin_top(8);
     let chip_dot = hbox(0);
     chip_dot.add_css_class("after-dot");
     chip_dot.set_size_request(6, 6);
@@ -286,7 +312,8 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     chip.append(&chip_l);
     right.append(&chip);
     let sug = label(tr("Suggested titles"), &["t14", "semibold"]);
-    sug.set_margin_top(18);
+    line_height(&sug, 17);
+    sug.set_margin_top(14);
     right.append(&sug);
     right.append(&later_note(tr("The AI Director (titles and thumbnails, which you approve before use) is not in the engine yet.")));
     body.append(&right);
@@ -500,8 +527,11 @@ button.after-btn:disabled { opacity: 0.55; }
 .after-track { border-radius: 4px; background: alpha(@k_accent, 0.35); }
 button.after-share { padding: 12px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; }
 button.after-share:disabled { opacity: 0.6; }
-.after-right { padding: 17px 16px; background: @k_base; border-left: 1px solid @k_border; }
-button.after-open { padding: 0 10px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; }
+.after-right { padding: 16px 16px 16px 15px; background: @k_base; border-left: 1px solid @k_border; }
+.after-right .after-chip { min-height: 26px; padding: 0 8px; }
+.after-recode { min-height: 22px; padding: 0 8px; }
+.after-auto-row { padding: 8px 13px 4px 11px; }
+button.after-open { padding: 0 9px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; }
 button.after-open:disabled { opacity: 0.55; }
 "#;
 

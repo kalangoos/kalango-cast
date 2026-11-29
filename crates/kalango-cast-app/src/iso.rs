@@ -280,7 +280,9 @@ pub fn view(
     // right column: disk, nothing is lost, format, markers
     let right = vbox(10);
     right.add_css_class("after-right");
+    // 420 as drawn: its wrapped texts would otherwise ask it to share the window's extra width
     right.set_size_request(420, -1);
+    right.set_hexpand(false);
     right.append(&label(tr("Disk"), &["t14", "semibold"]));
     let disk_path = label("", &["t11", "muted"]);
     disk_path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
