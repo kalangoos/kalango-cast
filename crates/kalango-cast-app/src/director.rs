@@ -131,9 +131,53 @@ struct State {
     /// The moment of the last chapter proposed or marked (the cooldown).
     last_chapter: f64,
     recording: Option<PathBuf>,
+    /// One recording's session: a new recording makes a new one, and an answer asked in an older one is dropped.
+    session: u64,
+    /// A question is out to the model (never two at once, also across sessions).
     busy: bool,
     last_summary: Option<Instant>,
     summary_lines: usize,
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            lines: Vec::new(),
+            judged: -1.0,
+            last_chapter: f64::NEG_INFINITY,
+            recording: None,
+            session: 0,
+            busy: false,
+            last_summary: None,
+            summary_lines: 0,
+        }
+    }
+
+    /// The recording now (from a caption line or the engine's status): a different one starts a new session at once,
+    /// even with a question still out to the model (its answer is dropped when it comes). True when it did.
+    fn see(&mut self, recording: Option<PathBuf>) -> bool {
+        if recording == self.recording {
+            return false;
+        }
+        *self = State { recording, session: self.session + 1, busy: self.busy, ..State::new() };
+        true
+    }
+
+    /// The model answered a question asked in `session`: the next one may go; true when the answer still counts
+    /// (asked about this recording).
+    fn answered(&mut self, session: u64) -> bool {
+        self.busy = false;
+        session == self.session
+    }
+}
+
+/// The parameters of a mark (or unmark) for the recording it was meant for: the engine refuses it if that recording
+/// is over, so a chapter of one recording never lands in another.
+fn for_recording(mut params: Value, recording: &Option<PathBuf>) -> Value {
+    if let Some(p) = recording {
+        params["path"] = json!(p.display().to_string());
+    }
+    params
 }
 
 pub fn page() -> gtk::Box {
@@ -254,15 +298,7 @@ pub fn page() -> gtk::Box {
     crate::ui::widgets::reflow(&body, 1100, vec![(right.clone().upcast(), 380)]);
     root.append(&body);
 
-    let state = Rc::new(RefCell::new(State {
-        lines: Vec::new(),
-        judged: -1.0,
-        last_chapter: f64::NEG_INFINITY,
-        recording: None,
-        busy: false,
-        last_summary: None,
-        summary_lines: 0,
-    }));
+    let state = Rc::new(RefCell::new(State::new()));
     let add_history = {
         let (history, no_history) = (history.clone(), no_history.clone());
         Rc::new(move |text: String| {
@@ -275,7 +311,7 @@ pub fn page() -> gtk::Box {
     // a chapter the Director did alone: with its undo
     let done_row = {
         let (done, no_done, add_history) = (done.clone(), no_done.clone(), add_history.clone());
-        Rc::new(move |at: f64, title: String| {
+        Rc::new(move |at: f64, title: String, recording: Option<PathBuf>| {
             no_done.set_visible(false);
             let row = hbox(8);
             row.add_css_class("perf-panel");
@@ -287,9 +323,9 @@ pub fn page() -> gtk::Box {
             let (row, add_history) = (row.clone(), add_history.clone());
             undo.connect_clicked(move |b| {
                 b.set_sensitive(false);
-                let (row, add_history, title2) = (row.clone(), add_history.clone(), title.clone());
+                let (row, add_history, title2, recording) = (row.clone(), add_history.clone(), title.clone(), recording.clone());
                 off_thread(
-                    move || call_engine("record.unmark", json!({"at_s": at, "label": title2})),
+                    move || call_engine("record.unmark", for_recording(json!({"at_s": at, "label": title2}), &recording)),
                     move |r| match r {
                         Ok(v) if undone(&v) => {
                             row.set_sensitive(false);
@@ -305,7 +341,7 @@ pub fn page() -> gtk::Box {
     // a proposal waiting for the person
     let proposal_row = {
         let (proposals, no_proposal, add_history) = (proposals.clone(), no_proposal.clone(), add_history.clone());
-        Rc::new(move |at: f64, title: String| {
+        Rc::new(move |at: f64, title: String, recording: Option<PathBuf>| {
             no_proposal.set_visible(false);
             let row = hbox(8);
             row.add_css_class("perf-panel");
@@ -327,8 +363,9 @@ pub fn page() -> gtk::Box {
             yes.connect_clicked(move |b| {
                 b.set_sensitive(false);
                 let (row, proposals, add_history, t2, title) = (row.clone(), proposals.clone(), add_history.clone(), title.clone(), title.clone());
+                let recording = recording.clone();
                 off_thread(
-                    move || call_engine("record.mark", json!({"label": t2, "at_s": at})),
+                    move || call_engine("record.mark", for_recording(json!({"label": t2, "at_s": at}), &recording)),
                     move |r| match r {
                         Ok(_) => {
                             proposals.remove(&row);
@@ -376,12 +413,17 @@ pub fn page() -> gtk::Box {
                 st.last_summary = Some(Instant::now());
                 st.summary_lines = st.lines.len();
                 let input = json!({"falas": st.lines.iter().map(|(at, t)| json!({"at_s": at, "texto": t})).collect::<Vec<_>>()});
+                let session = st.session;
                 drop(st);
                 let (state, summary, again) = (state.clone(), summary.clone(), again.clone());
                 off_thread(
                     move || ask(&bin, &input),
                     move |r| {
-                        state.borrow_mut().busy = false;
+                        if !state.borrow_mut().answered(session) {
+                            // asked about a recording that is over
+                            again();
+                            return;
+                        }
                         if let Some(s) = r.ok().and_then(|v| v["resumo"].as_str().map(str::to_string)).filter(|s| !s.is_empty()) {
                             summary.set_label(&s);
                         }
@@ -396,16 +438,21 @@ pub fn page() -> gtk::Box {
             let s2 = &mut *st;
             let Some((before, now, _at)) = next_judgement(&s2.lines, &mut s2.judged, s2.last_chapter) else { return };
             st.busy = true;
+            let (session, recording) = (st.session, st.recording.clone());
             drop(st);
             let (state, allow_marks, note, autonomy, again) = (state.clone(), allow_marks.clone(), note.clone(), autonomy.clone(), again.clone());
             let (proposal_row, done_row, add_history) = (proposal_row.clone(), done_row.clone(), add_history.clone());
             off_thread(
                 move || ask(&bin, &json!({"antes": before, "agora": now})),
                 move |r| {
+                    if !state.borrow_mut().answered(session) {
+                        // asked about a recording that is over: its answer is not this one's
+                        again();
+                        return;
+                    }
                     let v = match r {
                         Ok(v) => v,
                         Err(e) => {
-                            state.borrow_mut().busy = false;
                             note.set_label(&trf("The local model did not answer: {why}", &[("why", e)]));
                             return;
                         }
@@ -413,22 +460,18 @@ pub fn page() -> gtk::Box {
                     note.set_label("");
                     let (Some(true), Some(at), Some(title)) = (v["novo"].as_bool(), v["at_s"].as_f64(), v["titulo"].as_str().map(str::to_string))
                     else {
-                        state.borrow_mut().busy = false;
                         again();
                         return;
                     };
-                    {
-                        let mut st = state.borrow_mut();
-                        st.busy = false;
-                        st.last_chapter = at;
-                    }
+                    state.borrow_mut().last_chapter = at;
                     if autonomy.get() == Autonomy::Acts && allow_marks.is_active() {
                         let (done_row, add_history, t2, title) = (done_row.clone(), add_history.clone(), title.clone(), title.clone());
+                        let (r1, r2) = (recording.clone(), recording);
                         off_thread(
-                            move || call_engine("record.mark", json!({"label": t2, "at_s": at})),
+                            move || call_engine("record.mark", for_recording(json!({"label": t2, "at_s": at}), &r1)),
                             move |r| match r {
                                 Ok(_) => {
-                                    done_row(at, title.clone());
+                                    done_row(at, title.clone(), r2);
                                     add_history(trf("Marked alone at {time}: {title}", &[("time", clock(at)), ("title", title)]));
                                 }
                                 Err(e) => add_history(e),
@@ -436,7 +479,7 @@ pub fn page() -> gtk::Box {
                         );
                     } else {
                         add_history(trf("Proposed: {title} ({time})", &[("title", title.clone()), ("time", clock(at))]));
-                        proposal_row(at, title);
+                        proposal_row(at, title, recording);
                     }
                     again();
                 },
@@ -452,21 +495,12 @@ pub fn page() -> gtk::Box {
                 let mut st = state.borrow_mut();
                 // a new recording starts a new session
                 let path = crate::captions::recording_now().map(|(p, _)| p);
-                if path != st.recording && !st.busy {
-                    // a new recording: the old one's proposals go (marking one now would mark this recording)
+                if st.see(path) {
+                    // a new recording: the old one's proposals go (the engine would refuse them anyway)
                     while let Some(c) = proposals.first_child() {
                         proposals.remove(&c);
                     }
                     no_proposal.set_visible(true);
-                    *st = State {
-                        lines: Vec::new(),
-                        judged: -1.0,
-                        last_chapter: f64::NEG_INFINITY,
-                        recording: path,
-                        busy: false,
-                        last_summary: None,
-                        summary_lines: 0,
-                    };
                 }
                 st.lines.push((at, text.to_string()));
             }
@@ -481,6 +515,10 @@ pub fn page() -> gtk::Box {
         let (state, proposals, no_proposal) = (state.clone(), proposals.clone(), no_proposal.clone());
         let reading = Rc::new(Cell::new(false));
         glib::timeout_add_seconds_local(2, move || {
+            // only while the captions listen or proposals wait (otherwise there is nothing to keep up to date)
+            if !crate::captions::listening() && proposals.first_child().is_none() {
+                return glib::ControlFlow::Continue;
+            }
             if reading.replace(true) {
                 return glib::ControlFlow::Continue;
             }
@@ -495,21 +533,12 @@ pub fn page() -> gtk::Box {
                     reading.set(false);
                     let Some(now) = r else { return };
                     let mut st = state.borrow_mut();
-                    if now.is_some() && now != st.recording && !st.busy {
-                        // a new recording: the old one's proposals go (marking one now would mark this recording)
+                    if now.is_some() && st.see(now) {
+                        // a new recording: the old one's proposals go (the engine would refuse them anyway)
                         while let Some(c) = proposals.first_child() {
                             proposals.remove(&c);
                         }
                         no_proposal.set_visible(true);
-                        *st = State {
-                            lines: Vec::new(),
-                            judged: -1.0,
-                            last_chapter: f64::NEG_INFINITY,
-                            recording: now,
-                            busy: false,
-                            last_summary: None,
-                            summary_lines: 0,
-                        };
                     }
                 },
             );
@@ -613,6 +642,34 @@ mod tests {
         assert_eq!(found.len(), 1, "one chapter: {found:?}");
         assert!(found[0].contains("0:36"), "where the bread starts: {found:?}");
         assert!(found[0].to_lowercase().contains("pão") || found[0].to_lowercase().contains("receita"), "{found:?}");
+    }
+
+    /// A new recording while the model is still thinking about the old one: the session changes at once, the old
+    /// answer is dropped when it comes (no chapter of A in B), and no second question goes out meanwhile.
+    #[test]
+    fn a_new_recording_while_the_model_thinks_drops_the_old_answer() {
+        let mut st = State::new();
+        assert!(st.see(Some(PathBuf::from("/v/a.mp4"))));
+        st.lines = lines(&[0.0, 4.0, 8.0]);
+        st.busy = true;
+        let asked = st.session;
+        assert!(st.see(Some(PathBuf::from("/v/b.mp4"))), "a new recording is seen while the model is busy");
+        assert!(st.lines.is_empty() && st.last_chapter == f64::NEG_INFINITY, "the old session's lines and cooldown go");
+        assert!(st.busy, "the question to the model is still out: no second one meanwhile");
+        assert!(!st.answered(asked), "the answer about A does not count for B");
+        assert!(!st.busy, "the next question may go");
+        let now = st.session;
+        st.busy = true;
+        assert!(st.answered(now), "an answer about this recording counts");
+        assert!(!st.see(Some(PathBuf::from("/v/b.mp4"))), "the same recording is the same session");
+    }
+
+    /// A mark carries the recording it is meant for (the engine refuses it if that one is over).
+    #[test]
+    fn a_mark_names_its_recording() {
+        let v = for_recording(json!({"label": "pão", "at_s": 36.0}), &Some(PathBuf::from("/v/a.mp4")));
+        assert_eq!(v["path"], "/v/a.mp4");
+        assert!(for_recording(json!({"at_s": 1.0}), &None).get("path").is_none());
     }
 
     #[test]

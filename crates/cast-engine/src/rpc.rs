@@ -1289,6 +1289,7 @@ impl Daemon {
                 let slot = lock(&self.core.slot);
                 match &*slot {
                     Slot::Running { rec, .. } => {
+                        meant_for(params, &**rec)?;
                         let m = rec.mark(&label, at_s).map_err(app)?;
                         Ok(json!({"at_s": m.at_s, "label": m.label}))
                     }
@@ -1341,6 +1342,7 @@ impl Daemon {
                 let slot = lock(&self.core.slot);
                 match &*slot {
                     Slot::Running { rec, .. } => {
+                        meant_for(params, &**rec)?;
                         rec.live_start(dests).map_err(app)?;
                         Ok(json!({"live": rec.live_status()}))
                     }
@@ -1554,6 +1556,17 @@ impl Daemon {
         while self.core.answering.load(Ordering::Acquire) > 0 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+/// A mark (or unmark) that names the recording it is meant for is refused when that recording is over: a chapter of one
+/// recording never lands in the next one.
+fn meant_for(params: &Value, rec: &dyn Running) -> Result<(), (i64, String)> {
+    match params.get("path") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(p)) if *p == rec.status().path => Ok(()),
+        Some(Value::String(_)) => Err((-32000, tr("That recording is over: nothing was changed in this one").to_string())),
+        Some(_) => Err((-32602, format!("path: {}", tr("expected text")))),
     }
 }
 
@@ -1785,6 +1798,14 @@ mod tests {
         assert!(call(&d, "record.mark", json!({"label": "x", "at_s": -1.0}))["error"].is_object());
         assert!(call(&d, "record.mark", json!({"label": "x", "at_s": "agora"}))["error"].is_object());
         assert_eq!(marks.lock().unwrap().last().unwrap(), "Pão@12.5");
+        // a mark meant for another recording (one that is over) is refused, and changes nothing here
+        let other = call(&d, "record.mark", json!({"label": "Velho", "at_s": 36.0, "path": "/home/me/Videos/a.mp4"}));
+        assert_eq!(other["error"]["message"], tr("That recording is over: nothing was changed in this one"), "{other}");
+        assert!(call(&d, "record.unmark", json!({"at_s": 12.5, "path": "/home/me/Videos/a.mp4"}))["error"].is_object());
+        assert!(call(&d, "record.mark", json!({"label": "x", "path": 3}))["error"].is_object());
+        let same = call(&d, "record.mark", json!({"label": "Esta", "at_s": 20.0, "path": "/home/me/Videos/m.mp4"}));
+        assert_eq!(same["result"]["label"], "Esta", "{same}");
+        assert_eq!(marks.lock().unwrap().len(), 4, "nothing else was marked: {:?}", marks.lock().unwrap());
     }
 
     fn call(d: &Daemon, method: &str, params: Value) -> Value {

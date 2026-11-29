@@ -31,6 +31,7 @@
   "Replay buffer": "Buffer de replay",
   "Request too long": "Pedido longo demais",
   "Source": "Fonte",
+  "That recording is over: nothing was changed in this one": "Essa gravação já terminou: nada foi mudado nesta",
   "The capture crashed": "A captura travou",
   "The clip could not be saved": "O clipe não pôde ser salvo",
   "The consent handler could not be authenticated": "Não foi possível autenticar quem trata o consentimento",
