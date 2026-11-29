@@ -247,7 +247,11 @@ enum MuxMsg {
     },
     /// A copy of the replay buffer, with the file's configuration (None without a buffer or before the video track).
     Replay(Sender<Option<(cast_mux::Config, Vec<crate::replay::Sample>)>>),
+    /// The media time the recording was stopped at (the last picture lasts until it).
+    EndAt(u64),
     Finish,
+    /// A start that was cancelled: nothing it recorded is kept or put in place (the old recording stays as it was).
+    Discard,
 }
 
 /// A keyframe every 2 s of media time, which is also the MP4 fragment length.
@@ -626,11 +630,17 @@ fn mux_thread(
     // audio that comes before the video track is known (the encoder opens on the first format)
     let mut early: VecDeque<(usize, Vec<u8>, u64)> = VecDeque::new();
     let mut fragments_seen = 0;
+    let mut discard = false;
     // After a failure the loop keeps draining, so the capture side never blocks and buffers keep cycling.
     for msg in rx {
         if failure.is_some() {
             match msg {
                 MuxMsg::Finish => break,
+                MuxMsg::Discard => {
+                    discard = true;
+                    break;
+                }
+                MuxMsg::EndAt(_) => {}
                 MuxMsg::Video { data, .. } => {
                     let _ = recycle_video.send(data);
                 }
@@ -776,7 +786,16 @@ fn mux_thread(
                 };
                 let _ = reply.send(snap);
             }
+            MuxMsg::EndAt(ns) => {
+                if let Some(w) = writer.as_mut() {
+                    w.end_at(ns);
+                }
+            }
             MuxMsg::Finish => break,
+            MuxMsg::Discard => {
+                discard = true;
+                break;
+            }
         }
     }
     // What the file holds decides. With nothing (no frame, no sound), what this recording opened or created goes and
@@ -784,12 +803,16 @@ fn mux_thread(
     // name; a replacement takes the old recording's place only with a picture, and one with sound but no frame (an
     // encoder that lost them all) keeps that sound beside the old recording, under a name of its own, never deleted.
     let replacing = swap.is_some();
-    if !(wrote_frame || wrote_audio) {
+    // a start that was cancelled keeps nothing either: never in the old recording's place (the person did not start it)
+    if discard || !(wrote_frame || wrote_audio) {
         drop(writer.take());
         iso.clear();
         let mut ours: Vec<PathBuf> = std::mem::take(&mut iso_swaps).into_iter().map(|(t, _)| t).chain(swap.take().map(|(t, _)| t)).collect();
         ours.extend(iso_created);
         remove_ours(&ours);
+        if discard {
+            return Err(tr("The start was cancelled").into());
+        }
         return Err(failure.unwrap_or_else(|| tr("No video frame arrived").to_string()));
     }
     for w in iso.into_iter().flatten() {
@@ -1355,8 +1378,26 @@ impl Recorder {
     }
 
     /// Stops capturing, writes the last fragment and the index; returns what the file holds.
+    /// Ends a start that was cancelled: the capture halts and nothing it recorded is kept, never put in the old
+    /// recording's place; what it created (the new file, its ISO files, a hidden replacement) goes.
+    pub fn cancel(mut self) {
+        self.capture.halt();
+        let _ = self.mux_tx.send(MuxMsg::Discard);
+        let _ = self.mux.take().map(|m| m.join());
+        if let Some(f) = &self.output {
+            cast_mux::remove_if_ours(f, &self.options.path);
+            if let Some(tmp) = &self.replacement {
+                cast_mux::remove_if_ours(f, tmp);
+            }
+        }
+    }
+
     pub fn stop(mut self) -> Result<(Summary, Status), String> {
         self.capture.halt();
+        // the picture on screen when it stopped lasts until then (a still screen at the end)
+        if let Some(ns) = self.pauses.media_ns(&self.clock, monotonic_ns()).and_then(|n| u64::try_from(n).ok()) {
+            let _ = self.mux_tx.send(MuxMsg::EndAt(ns));
+        }
         let _ = self.mux_tx.send(MuxMsg::Finish);
         let summary = self.mux.take().map(|m| m.join().unwrap_or_else(|_| Err("mux thread panicked".into()))).unwrap_or(Err(String::new()));
         // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
@@ -1369,6 +1410,17 @@ impl Recorder {
                     cast_mux::remove_if_ours_and_unrecorded(f, tmp);
                 }
                 cast_mux::remove_if_ours_and_unrecorded(f, &self.options.path);
+                // what was recorded is at its name but not finished (a full disk after it took its place): said so
+                if let (Err(why), Ok(m), Ok(there)) = (&summary, f.metadata(), std::fs::symlink_metadata(&self.options.path)) {
+                    use std::os::unix::fs::MetadataExt;
+                    if there.is_file() && there.ino() == m.ino() && there.dev() == m.dev() {
+                        let why = trf(
+                            "{why}: what was recorded is in {path}, unfinished; Kalango Cast finishes it the next time it opens",
+                            &[("why", why.clone()), ("path", self.options.path.display().to_string())],
+                        );
+                        return Err(why);
+                    }
+                }
             }
         }
         Ok((summary?, status))
@@ -2226,6 +2278,27 @@ mod tests {
         assert!(lock(&error).is_none(), "not a failure");
         assert_eq!(std::fs::read(&path).unwrap(), old);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A start cancelled after its first frames (and its first fragment on disk) never takes the old recording's place:
+    /// the old one and its ISO file stay as they were, and nothing hidden is left.
+    #[test]
+    fn a_cancelled_start_never_replaces_the_old_recording() {
+        let (path, old, iso, old_iso, tmp, tx, mux) = iso_rig("cancelled", None, None);
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 0..90u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+            tx.send(video(i * 33, i % 30 == 0)).unwrap();
+        }
+        tx.send(MuxMsg::Discard).unwrap();
+        let e = mux.join().unwrap().expect_err("cancelled");
+        assert_eq!(e, tr("The start was cancelled"));
+        assert_eq!(std::fs::read(&path).unwrap(), old, "the old recording stays");
+        assert_eq!(std::fs::read(&iso).unwrap(), old_iso, "and its ISO file");
+        assert!(!tmp.exists());
+        let dir = path.parent().unwrap();
+        assert!(hidden_in(dir).is_empty(), "{:?}", hidden_in(dir));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A replacement whose writer fails before it is in place leaves no hidden file, ISO ones included.

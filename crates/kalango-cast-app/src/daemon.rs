@@ -204,6 +204,11 @@ fn log_file(socket: &Path) -> Option<std::fs::File> {
 
 #[cfg(test)]
 mod tests {
+    /// Closing waits for the engine longer than the engine waits for a recording being stopped or finished.
+    #[test]
+    fn closing_waits_longer_than_the_engine_finishes() {
+        assert!(STOP_TIMEOUT > cast_engine::rpc::FINISH_WAIT);
+    }
     use super::*;
     use cast_engine::rpc::{self, Daemon};
     use std::sync::Arc;

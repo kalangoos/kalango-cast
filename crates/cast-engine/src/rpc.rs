@@ -308,6 +308,10 @@ pub trait Running: Send {
     /// daemon's lock held: stopping the capture joins threads and talks to the compositor.
     fn halt_handle(&self) -> Box<dyn FnOnce() + Send>;
     fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String>;
+    /// Ends a start that was cancelled: nothing it recorded is kept or put in place.
+    fn cancel(self: Box<Self>) {
+        let _ = self.stop();
+    }
     /// Marks this moment of the recording.
     fn mark(&self, _label: &str) -> Result<cast_core::markers::Marker, String> {
         Err(tr("This recording does not take markers").into())
@@ -332,6 +336,9 @@ impl Running for Recorder {
     }
     fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String> {
         Recorder::stop(*self)
+    }
+    fn cancel(self: Box<Self>) {
+        Recorder::cancel(*self)
     }
     fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
         Recorder::mark(self, label)
@@ -488,8 +495,8 @@ impl Core {
                 _ => error,
             };
             *lock(&me.last_failed) = Some((id, error.clone()));
-            drop(back);
             me.emit(Event::RecordingFailed { path, error });
+            drop(back);
         });
         if spawned.is_err() {
             // no thread to finish it on: the place is given back all the same and the person told (what it recorded is
@@ -1175,9 +1182,12 @@ impl Daemon {
                 let cancelled = cancel.load(Ordering::Acquire);
                 let out = match started {
                     Ok(rec) if cancelled => {
-                        *slot = Slot::Idle;
+                        // the place stays taken while it is undone (the daemon's end waits for it)
+                        *slot = Slot::Stopping { id };
                         drop(slot);
-                        let _ = rec.stop();
+                        let back = BackToIdle { core: &self.core, id };
+                        rec.cancel();
+                        drop(back);
                         Err(app(tr("The start was cancelled").into()))
                     }
                     Ok(rec) => {
@@ -1297,8 +1307,9 @@ impl Daemon {
                 // the place stays taken until the file is finished (the daemon's end waits for it), then is given back
                 let back = BackToIdle { core: &self.core, id };
                 let path = rec.status().path;
+                // (the place is given back when this ends: after the event went out)
+                let _back = back;
                 let stopped = rec.stop();
-                drop(back);
                 let (summary, status) = match stopped {
                     Ok(x) => x,
                     Err(e) => {
@@ -1421,7 +1432,7 @@ impl Daemon {
 
 /// How long a stop or the daemon's end waits for a failed recording to be finished (closing a long file and keeping it
 /// takes a few seconds at most).
-const FINISH_WAIT: Duration = Duration::from_secs(30);
+pub const FINISH_WAIT: Duration = Duration::from_secs(30);
 
 /// How long `shutdown` waits for a cancelled start to end.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(12);
@@ -1491,6 +1502,7 @@ mod tests {
         stop_error: Option<String>,
         stop_takes: Duration,
         stop_panics: bool,
+        cancels: Arc<AtomicUsize>,
     }
 
     impl Running for Fake {
@@ -1503,6 +1515,10 @@ mod tests {
                 std::thread::sleep(takes);
                 halted.fetch_add(1, Ordering::SeqCst);
             })
+        }
+        fn cancel(self: Box<Self>) {
+            std::thread::sleep(self.stop_takes);
+            self.cancels.fetch_add(1, Ordering::SeqCst);
         }
         fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String> {
             std::thread::sleep(self.stop_takes);
@@ -1613,8 +1629,14 @@ mod tests {
 
     #[test]
     fn status_and_stop_answer_while_a_start_is_under_way() {
-        let stopped = Arc::new(AtomicUsize::new(0));
-        let fake = Fake { path: "/home/me/Videos/a.mp4".into(), stopped: stopped.clone(), ..Fake::default() };
+        let (stopped, cancels) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let fake = Fake {
+            path: "/home/me/Videos/a.mp4".into(),
+            stopped: stopped.clone(),
+            cancels: cancels.clone(),
+            stop_takes: Duration::from_millis(300),
+            ..Fake::default()
+        };
         let (d, _log) = slow_daemon(Duration::from_millis(800), fake, Arc::default());
         let d2 = d.clone();
         let starter = std::thread::spawn(move || call(&d2, "record.start", start_params(Path::new("/home/me/Videos/a.mp4"))));
@@ -1629,10 +1651,23 @@ mod tests {
         assert_eq!(stop["result"]["cancelled"], true, "{stop}");
         let other = call(&d, "record.start", start_params(Path::new("/home/me/Videos/b.mp4")));
         assert_eq!(other["error"]["message"], tr("A recording is already starting"), "{other}");
-        // the cancelled start ends as an error and what it opened is stopped
+        // while it is undone, it still holds the place: no new recording meanwhile
+        let (mut saw, end) = (false, Instant::now() + Duration::from_secs(3));
+        while !starter.is_finished() && Instant::now() < end {
+            if call(&d, "record.status", json!({}))["result"]["stopping"] == true {
+                saw = true;
+                let again = call(&d, "record.start", start_params(Path::new("/home/me/Videos/c.mp4")));
+                assert!(again["error"].is_object(), "{again}");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw, "the place was held while the start was undone");
+        // the cancelled start ends as an error and what it opened is undone (never stopped like a recording: that would
+        // finish it and put it in the old one's place)
         let r = starter.join().unwrap();
         assert_eq!(r["error"]["message"], tr("The start was cancelled"), "{r}");
-        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        assert_eq!((cancels.load(Ordering::SeqCst), stopped.load(Ordering::SeqCst)), (1, 0));
         assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
     }
 
@@ -1721,11 +1756,19 @@ mod tests {
         }
         assert_eq!(call(&d, "record.status", json!({}))["result"]["stopping"], true);
         assert!(call(&d, "record.start", start_params(Path::new("/x/b.mp4")))["error"].is_object(), "a new one waits");
+        let (d3, stopped3) = (d.clone(), stopped.clone());
+        let second = std::thread::spawn(move || {
+            let r = call(&d3, "record.stop", json!({}));
+            (r, stopped3.load(Ordering::SeqCst))
+        });
         let t0 = Instant::now();
         d.shutdown();
         assert_eq!(stopped.load(Ordering::SeqCst), 1, "the process waited for the file to be finished");
         assert!(t0.elapsed() < Duration::from_secs(3));
         assert!(stopper.join().unwrap().get("result").is_some(), "the stop itself ended well");
+        let (r, at_its_end) = second.join().unwrap();
+        assert_eq!(r["error"]["message"], tr("The recording was already being stopped"), "{r}");
+        assert_eq!(at_its_end, 1, "the second stop waited for the first");
     }
 
     /// A panic while a failed recording is finished gives the place back and still tells the person.
@@ -1881,18 +1924,26 @@ mod tests {
     fn shutdown_waits_for_a_cancelled_start() {
         let dir = scratch("shutdown");
         let file = dir.join("a.mp4");
-        let stopped = Arc::new(AtomicUsize::new(0));
-        let s2 = stopped.clone();
+        let (stopped, cancels) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (s2, c2) = (stopped.clone(), cancels.clone());
         let d = Arc::new(Daemon::default().with_consent(Consent::Allow).with_starter(Arc::new(move |o, _| {
             std::thread::sleep(Duration::from_millis(400));
-            Ok(Box::new(Fake { path: o.path.display().to_string(), stopped: s2.clone(), ..Fake::default() }) as Box<dyn Running>)
+            let fake = Fake {
+                path: o.path.display().to_string(),
+                stopped: s2.clone(),
+                cancels: c2.clone(),
+                stop_takes: Duration::from_millis(300),
+                ..Fake::default()
+            };
+            Ok(Box::new(fake) as Box<dyn Running>)
         })));
         let d2 = d.clone();
         let params = start_params(&file);
         let h = std::thread::spawn(move || call(&d2, "record.start", params));
         std::thread::sleep(Duration::from_millis(100));
         d.shutdown();
-        assert_eq!(stopped.load(Ordering::SeqCst), 1, "shutdown returned before the start was finished");
+        assert_eq!(cancels.load(Ordering::SeqCst), 1, "shutdown returned before the start was undone");
+        assert_eq!(stopped.load(Ordering::SeqCst), 0, "a cancelled start is undone, never stopped like a recording (that would put it in place)");
         let r = h.join().unwrap();
         assert_eq!(r["error"]["message"], tr("The start was cancelled"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -83,6 +83,8 @@ struct TrackState {
     /// The held frame went early and no frame came since: the next one is never dropped as "back in time" (a keyframe
     /// that took long to encode can be stamped a little before where the early frame was made to end).
     early: bool,
+    /// That early frame was a keyframe: it can be shown again on its own (to last until the stop).
+    early_key: bool,
     last_duration: u32,
     count: u64,
 }
@@ -260,6 +262,13 @@ pub fn remove_if_ours_and_unrecorded(ours: &File, path: &Path) -> bool {
     empty && std::fs::remove_file(path).is_ok()
 }
 
+/// Removes `path` if it is still the file `ours` (same device and inode, not a link), whatever it holds: what a cancelled
+/// start created. A file someone else put at that name meanwhile, or a link, is not touched.
+pub fn remove_if_ours(ours: &File, path: &Path) -> bool {
+    let (Ok(mine), Ok(there)) = (ours.metadata(), std::fs::symlink_metadata(path)) else { return false };
+    there.is_file() && there.dev() == mine.dev() && there.ino() == mine.ino() && std::fs::remove_file(path).is_ok()
+}
+
 /// Removes `path` if it is still the file `ours` (same device and inode, not a link) and it is empty (0 bytes). A file
 /// someone else put at that name meanwhile, or a link, is not touched. Returns whether it was removed.
 pub fn remove_if_ours_and_empty(ours: &File, path: &Path) -> bool {
@@ -273,6 +282,8 @@ pub fn remove_if_ours_and_empty(ours: &File, path: &Path) -> bool {
 pub struct Writer {
     file: File,
     end: u64,
+    /// When the recording was stopped (media ns), once known.
+    stop_ns: Option<u64>,
     tracks: Vec<TrackState>,
     seq: u32,
     fragment_ns: u64,
@@ -312,6 +323,7 @@ impl Writer {
         let mut w = Writer {
             file,
             end: 0,
+            stop_ns: None,
             tracks,
             seq: 0,
             fragment_ns: config.fragment_ns.max(100_000_000),
@@ -415,6 +427,13 @@ impl Writer {
         // (the still period is not a frame's usual duration: the last frame of the file keeps the one it had)
         t.reopen = true;
         t.early = true;
+        t.early_key = key;
+    }
+
+    /// The recording was stopped at `ns` (media time): the picture on screen then lasts until it (a still screen at the
+    /// end is not cut short to one frame).
+    pub fn end_at(&mut self, ns: u64) {
+        self.stop_ns = Some(ns);
     }
 
     /// Writes the pending samples as one fragment: the index goes out as `free`, then the data, then (after a sync)
@@ -502,13 +521,22 @@ impl Writer {
 
     /// Writes what is pending, the seek index (`mfra`) and the final durations, and syncs.
     pub fn finish(mut self) -> io::Result<Summary> {
+        let stop = self.stop_ns.map(|ns| ns_to_ticks(ns, VIDEO_TIMESCALE));
         if let Some(vi) = self.video_index() {
             let t = &mut self.tracks[vi];
             if let Some((prev, key)) = t.held.take() {
-                let duration = if t.last_duration > 0 { t.last_duration } else { VIDEO_TIMESCALE / 60 };
+                let usual = if t.last_duration > 0 { t.last_duration } else { VIDEO_TIMESCALE / 60 };
                 let at = if t.base_ticks.is_none() { prev } else { t.end_ticks };
+                // the last picture lasts until the stop (a still screen at the end), at least a frame
+                let duration = stop.map_or(usual, |s| s.saturating_sub(at).clamp(u64::from(usual), u64::from(u32::MAX)) as u32);
                 let held = std::mem::take(&mut t.held_data);
                 t.push(at, duration, if key { FLAGS_SYNC } else { FLAGS_NON_SYNC }, &held);
+            } else if let Some(s) = stop.filter(|s| t.early && t.early_key && *s > t.end_ticks && !t.held_data.is_empty()) {
+                // the picture went to disk early (a still screen with sound) and nothing came since: shown again, a
+                // keyframe on its own, until the stop
+                let at = t.end_ticks;
+                let held = std::mem::take(&mut t.held_data);
+                t.push(at, (s - at).min(u64::from(u32::MAX)) as u32, FLAGS_SYNC, &held);
             }
         }
         self.flush()?;
@@ -561,6 +589,7 @@ impl TrackState {
             held_data: Vec::with_capacity(if video { 512 << 10 } else { 0 }),
             reopen: false,
             early: false,
+            early_key: false,
             last_duration: 0,
             count: 0,
         }

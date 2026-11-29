@@ -500,3 +500,65 @@ fn frames_after_a_still_screen_are_kept_with_their_times() {
     assert!(end < 9.2, "the video ends at {end}, not seconds later");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The picture on screen when the recording stopped lasts until the stop: a still screen at the end is not cut short (no
+/// sound: the frame still held; with sound: a keyframe that went to disk early is shown again until the stop). What a
+/// cancelled start created is removed only while it is still ours.
+#[test]
+fn the_last_picture_lasts_until_the_stop() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-end-at");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = cast_mux::VideoTrack {
+        codec: cast_core::VideoCodec::H264,
+        width: 1280,
+        height: 720,
+        config: cast_mux::avc::avcc(&[
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
+        ])
+        .unwrap(),
+    };
+    let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+    let mut sample = Vec::new();
+    let mut frame = |w: &mut cast_mux::Writer, ms: u64, key: bool| {
+        let au = [&[0u8, 0, 0, 1, if key { 0x65 } else { 0x41 }][..], &[9u8; 100][..]].concat();
+        cast_mux::avc::annexb_to_sample(cast_core::VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, ms * 1_000_000, key).unwrap();
+    };
+    let end = |p: &std::path::Path| cast_mux::inspect::inspect_file(p).unwrap().video().map(|v| v.end_s()).unwrap_or(0.0);
+    // no sound: two frames, then nothing until the stop at 3.5 s
+    let config = cast_mux::Config { video: Some(video.clone()), audio: vec![], fragment_ns: 2_000_000_000, sync: true };
+    let path = dir.join("still.mp4");
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    frame(&mut w, 0, true);
+    frame(&mut w, 33, false);
+    w.end_at(3_500_000_000);
+    w.finish().unwrap();
+    assert!((end(&path) - 3.5).abs() < 0.01, "the picture lasts until the stop: {}", end(&path));
+    // without the stop's time, a frame long as before
+    let path = dir.join("unknown.mp4");
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    frame(&mut w, 0, true);
+    frame(&mut w, 33, false);
+    w.finish().unwrap();
+    assert!(end(&path) < 0.1);
+    // with sound: the slide (a keyframe) went to disk early with it; the stop at 9.5 s
+    let config = cast_mux::Config { video: Some(video), audio, fragment_ns: 2_000_000_000, sync: true };
+    let path = dir.join("still-sound.mp4");
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    frame(&mut w, 0, true);
+    for t in (0..9500).step_by(20) {
+        w.write_audio(0, &[0xfc; 40], t * 1_000_000, 960).unwrap();
+    }
+    w.end_at(9_500_000_000);
+    w.finish().unwrap();
+    assert!((end(&path) - 9.5).abs() < 0.01, "the picture lasts until the stop: {}", end(&path));
+    // what a cancelled start created goes, only while it is ours
+    let mine = dir.join("mine.mp4");
+    let f = cast_mux::open_output(&mine, false).unwrap();
+    assert!(cast_mux::remove_if_ours(&f, &mine));
+    assert!(!mine.exists());
+    std::fs::write(&mine, b"someone else's").unwrap();
+    assert!(!cast_mux::remove_if_ours(&f, &mine), "another file at that name is not touched");
+    let _ = std::fs::remove_dir_all(&dir);
+}

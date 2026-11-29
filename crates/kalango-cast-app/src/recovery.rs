@@ -41,6 +41,12 @@ pub enum Engine {
     Busy,
 }
 
+/// Whether the engine's status says it may be writing a file: recording, or a recording starting, being stopped or being
+/// finished.
+fn writing(v: &serde_json::Value) -> bool {
+    v.get("recording") != Some(&json!(false)) || ["starting", "stopping", "finishing"].iter().any(|k| v.get(*k).is_some_and(|s| s != &json!(false)))
+}
+
 fn engine_state(socket: Option<&Path>) -> Engine {
     let Some(socket) = socket else { return Engine::Idle };
     match std::os::unix::net::UnixStream::connect(socket) {
@@ -49,13 +55,7 @@ fn engine_state(socket: Option<&Path>) -> Engine {
         Ok(_) => {}
     }
     match crate::client::call(socket, "record.status", json!({}), Duration::from_secs(2)) {
-        // a recording starting, being stopped or being finished is still writing
-        Ok(v)
-            if v.get("recording") == Some(&json!(false))
-                && ["starting", "stopping", "finishing"].iter().all(|k| v.get(*k).is_none_or(|s| s == &json!(false))) =>
-        {
-            Engine::Idle
-        }
+        Ok(v) if !writing(&v) => Engine::Idle,
         _ => Engine::Busy,
     }
 }
@@ -398,6 +398,16 @@ pub const CSS: &str = r#"
 
 #[cfg(test)]
 mod tests {
+    /// A recording starting, being stopped or being finished is still writing: its files are not touched.
+    #[test]
+    fn the_engine_is_writing_while_it_starts_stops_or_finishes() {
+        assert!(!writing(&json!({"recording": false})));
+        for k in ["starting", "stopping", "finishing"] {
+            assert!(writing(&json!({"recording": false, k: true})), "{k}");
+        }
+        assert!(writing(&json!({"recording": true})));
+        assert!(writing(&json!({})), "an answer that does not say: writing");
+    }
     use super::*;
 
     #[test]
