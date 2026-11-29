@@ -20,7 +20,9 @@ pub(crate) fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
 }
 
 pub(crate) fn caps(text: &str) -> gtk::Label {
-    label(&text.to_uppercase(), &["t11", "semibold", "muted", "caps"])
+    let l = label(&text.to_uppercase(), &["t11", "semibold", "muted", "caps"]);
+    line_height(&l, 12);
+    l
 }
 
 /// The page's header: title, subtitle and the widgets on the right.
@@ -86,19 +88,36 @@ pub(crate) fn empty_panel(title: &str, why: &str) -> gtk::Box {
     p
 }
 
-/// A list of switches, off, each with its text and sub-text.
+/// A permission as drawn: a 40 px row, its text 4 px from the top with the sub-text under it, the 30 × 18 switch.
+pub(crate) fn permission_row(text: &str, sub: &str, switch: Option<&gtk::Switch>) -> gtk::Box {
+    let r = hbox(10);
+    r.set_size_request(-1, 40);
+    let c = vbox(2);
+    c.set_hexpand(true);
+    c.set_valign(gtk::Align::Start);
+    c.set_margin_top(4);
+    let t = label(text, &["t12", "medium"]);
+    line_height(&t, 15);
+    c.append(&t);
+    if !sub.is_empty() {
+        let s = label(sub, &["t11", "muted"]);
+        line_height(&s, 13);
+        c.append(&s);
+    }
+    r.append(&c);
+    if let Some(sw) = switch {
+        sw.set_valign(gtk::Align::Center);
+        r.append(sw);
+    }
+    r
+}
+
+/// A list of permissions, off (not in the engine yet), 4 px apart.
 pub(crate) fn off_switches(items: &[(&str, &str)], why: &str) -> gtk::Box {
-    let b = vbox(10);
+    let b = vbox(4);
     for (t, sub) in items {
-        let r = hbox(10);
-        let c = vbox(2);
-        c.set_hexpand(true);
-        c.append(&label(t, &["t12", "text2"]));
-        if !sub.is_empty() {
-            c.append(&label(sub, &["t11", "muted"]));
-        }
-        r.append(&c);
-        r.append(&gtk::Switch::builder().sensitive(false).valign(gtk::Align::Center).build());
+        let sw = gtk::Switch::builder().sensitive(false).css_classes(["toggle30"]).build();
+        let r = permission_row(t, sub, Some(&sw));
         r.set_tooltip_text(Some(why));
         b.append(&r);
     }
@@ -137,9 +156,12 @@ fn model_use(name: &str) -> &'static str {
 
 /// A panel listing the local models, filled off the GTK thread.
 pub(crate) fn models_panel() -> gtk::Box {
-    let p = vbox(8);
-    p.append(&label(tr("Models (all on this machine)"), &["t13", "semibold"]));
-    let list = vbox(8);
+    let p = vbox(0);
+    let t = label(tr("Models (all on this machine)"), &["t13", "semibold"]);
+    line_height(&t, 16);
+    p.append(&t);
+    let list = vbox(10);
+    list.set_margin_top(10);
     p.append(&list);
     let (tx, rx) = async_channel::bounded::<Vec<(String, u64)>>(1);
     std::thread::spawn(move || {
@@ -148,15 +170,27 @@ pub(crate) fn models_panel() -> gtk::Box {
     glib::spawn_future_local(async move {
         let Ok(models) = rx.recv().await else { return };
         if models.is_empty() {
-            list.append(&wrap(tr("No LFM3 model installed yet."), &["t11", "muted"]));
+            // one line (a wrapping label here measured several lines tall in the narrow column)
+            let none = label(tr("No LFM3 model installed yet."), &["t11", "muted"]);
+            none.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            none.set_max_width_chars(1);
+            none.set_hexpand(true);
+            list.append(&none);
         }
         for (name, bytes) in models {
-            let r = hbox(10);
-            r.append(&icon("cpu", 14, &["muted-fg"]));
+            let r = hbox(8);
+            let ic = icon("cpu", 16, &["muted-fg"]);
+            ic.set_valign(gtk::Align::Start);
+            ic.set_margin_top(2);
+            r.append(&ic);
             let c = vbox(2);
             c.set_hexpand(true);
-            c.append(&label(&cast_core::text::escape_unsafe(name.trim_end_matches(".gguf")), &["t12", "medium"]));
-            c.append(&label(&format!("{} · {}", model_use(&name), crate::after_recording::human_size(bytes)), &["t11", "muted"]));
+            let n = label(&cast_core::text::escape_unsafe(name.trim_end_matches(".gguf")), &["t12", "medium"]);
+            line_height(&n, 15);
+            c.append(&n);
+            let u = label(&format!("{} · {}", model_use(&name), crate::after_recording::human_size(bytes)), &["t11", "muted"]);
+            line_height(&u, 13);
+            c.append(&u);
             r.append(&c);
             list.append(&r);
         }
@@ -261,6 +295,9 @@ pub fn scene_editor(cursor: gtk::CheckButton) -> gtk::Box {
 pub const CSS: &str = r#"
 .plan-empty { padding: 12px; border-radius: 6px; border: 1px dashed @k_border; min-height: 60px; }
 .plan-right { padding-left: 4px; }
+.dir-side { padding: 16px 16px 16px 15px; background: @k_base; border-left: 1px solid @k_border; }
+.dir-manual { min-height: 30px; padding: 0 10px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
+.approve-seg.seg32 { padding: 1px; }
 .plan-canvas { border-radius: 6px; background: @k_sunken; border: 1px solid @k_border; }
 .plan-caption { padding: 6px 12px; border-radius: 4px; background: alpha(#000000, 0.6); color: #ffffff; }
 "#;

@@ -16,7 +16,7 @@ use gtk::prelude::*;
 use serde_json::{json, Value};
 
 use crate::planned::{caps, empty_panel, header, off_switches, page_root, wrap};
-use crate::ui::widgets::{hbox, label, vbox};
+use crate::ui::widgets::{hbox, label, line_height, vbox};
 
 /// What came just before, for the comparison.
 const BEFORE_S: f64 = 60.0;
@@ -231,15 +231,20 @@ fn for_recording(mut params: Value, recording: &Option<(PathBuf, Option<u64>)>) 
 
 pub fn page() -> gtk::Box {
     let autonomy = Rc::new(Cell::new(Autonomy::Proposes));
+    // the header as drawn: "Modo manual" with its switch, then how far the Director goes (three choices)
+    let chosen = Rc::new(Cell::new(Autonomy::Proposes));
+    let manual_box = hbox(8);
+    manual_box.add_css_class("dir-manual");
+    let manual_l = label(tr("Manual mode"), &["t12", "medium", "text2"]);
+    manual_box.append(&manual_l);
+    let manual = gtk::Switch::builder().valign(gtk::Align::Center).css_classes(["toggle30"]).build();
+    manual.set_tooltip_text(Some(tr("Manual: the Director only listens, and proposes nothing")));
+    manual_box.append(&manual);
     let seg = hbox(2);
     seg.add_css_class("approve-seg");
+    seg.add_css_class("seg32");
     let mut opts: Vec<gtk::Button> = Vec::new();
-    for (a, t) in [
-        (Autonomy::Manual, tr("Manual")),
-        (Autonomy::Watches, tr("Only watches")),
-        (Autonomy::Proposes, tr("Proposes")),
-        (Autonomy::Acts, tr("Acts within limits")),
-    ] {
+    for (a, t) in [(Autonomy::Watches, tr("Only watches")), (Autonomy::Proposes, tr("Proposes")), (Autonomy::Acts, tr("Acts within limits"))] {
         let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
         if a == Autonomy::Proposes {
             b.add_css_class("on");
@@ -249,83 +254,133 @@ pub fn page() -> gtk::Box {
         opts.push(b);
     }
     for b in &opts {
-        let (all, autonomy) = (opts.clone(), autonomy.clone());
+        let (all, autonomy, chosen, manual) = (opts.clone(), autonomy.clone(), chosen.clone(), manual.clone());
         b.connect_clicked(move |me| {
             for x in &all {
                 x.remove_css_class("on");
             }
             me.add_css_class("on");
-            autonomy.set(match me.widget_name().as_str() {
-                "0" => Autonomy::Manual,
+            chosen.set(match me.widget_name().as_str() {
                 "1" => Autonomy::Watches,
                 "3" => Autonomy::Acts,
                 _ => Autonomy::Proposes,
             });
+            if !manual.is_active() {
+                autonomy.set(chosen.get());
+            }
         });
     }
+    {
+        let (autonomy, chosen, seg) = (autonomy.clone(), chosen.clone(), seg.clone());
+        manual.connect_active_notify(move |m| {
+            autonomy.set(if m.is_active() { Autonomy::Manual } else { chosen.get() });
+            seg.set_sensitive(!m.is_active());
+        });
+    }
+    let mode = hbox(8);
+    mode.append(&manual_box);
+    mode.append(&seg);
     let root = page_root(header(
         tr("AI Director"),
         tr("Watches and proposes. It acts alone only where you allow, and everything can be undone."),
-        &[seg.upcast()],
+        &[mode.upcast()],
     ));
+    // the design's three columns: proposals and history (560), what happens (720), and the Director's permissions
+    // (400, the whole height at the right)
+    let main = hbox(0);
+    main.set_vexpand(true);
     let body = hbox(16);
     body.add_css_class("perf-body");
-    body.set_vexpand(true);
-    let left = vbox(12);
-    left.set_hexpand(true);
+    body.set_hexpand(true);
+    let left = vbox(0);
+    left.set_size_request(560, -1);
+    left.set_hexpand(false);
+    // a message from the model (it is not installed, it did not answer): shown only when there is one
     let note = wrap("", &["t11", "muted"]);
+    note.set_visible(false);
+    note.connect_label_notify(|l| l.set_visible(!l.label().is_empty()));
+    let section = |text: &str, top: i32| {
+        let c = caps(text);
+        line_height(&c, 12);
+        c.set_margin_top(top);
+        c
+    };
     left.append(&note);
-    left.append(&caps(tr("Proposals now")));
+    left.append(&section(tr("Proposals now"), 3));
+    let prop_area = vbox(0);
+    prop_area.set_margin_top(8);
     let proposals = vbox(6);
     let no_proposal = empty_panel(tr("Nothing proposed"), tr("With the captions on and a recording running, each new subject the Director hears becomes a chapter proposal here, at the moment it started."));
-    left.append(&no_proposal);
-    left.append(&proposals);
-    left.append(&caps(tr("Done alone (allowed) · with undo")));
-    let done = vbox(6);
+    no_proposal.set_size_request(-1, 196);
+    // its empty state fills it, without growing the column (the history takes the rest)
+    no_proposal.set_vexpand(false);
+    prop_area.set_vexpand(false);
+    prop_area.append(&no_proposal);
+    prop_area.append(&proposals);
+    left.append(&prop_area);
+    left.append(&section(tr("Done alone (allowed) · with undo"), 12));
+    let done_area = vbox(0);
+    done_area.set_margin_top(8);
+    let done = vbox(8);
     let no_done = wrap(tr("Nothing done alone"), &["t11", "muted"]);
-    left.append(&no_done);
-    left.append(&done);
-    left.append(&caps(tr("Session history")));
+    done_area.append(&no_done);
+    done_area.append(&done);
+    left.append(&done_area);
+    left.append(&section(tr("Session history"), 16));
+    let hist_panel = vbox(0);
+    hist_panel.add_css_class("perf-panel");
+    hist_panel.set_margin_top(8);
+    hist_panel.set_vexpand(true);
     let history = vbox(4);
     let no_history = wrap(tr("Each proposal and what you decided will be listed here, with the time."), &["t11", "muted"]);
-    left.append(&no_history);
-    left.append(&history);
+    hist_panel.append(&no_history);
+    hist_panel.append(&history);
+    left.append(&hist_panel);
     body.append(&left);
 
-    let right = vbox(12);
-    right.add_css_class("plan-right");
-    right.set_size_request(380, -1);
-    right.set_hexpand(false);
-    right.append(&crate::planned::local_card());
-    right.append(&crate::planned::models_panel());
-    right.append(&empty_panel(tr("Who is speaking"), tr("Telling the voices apart is not in the local model yet.")));
-    let summary_panel = vbox(6);
-    summary_panel.add_css_class("perf-panel");
-    summary_panel.append(&label(tr("Summary of what happened"), &["t13", "semibold"]));
+    let middle = vbox(0);
+    middle.set_hexpand(true);
+    let boxed = |height: i32| {
+        let p = vbox(6);
+        p.add_css_class("perf-panel");
+        p.set_size_request(-1, height);
+        p.set_margin_top(8);
+        p
+    };
+    middle.append(&section(tr("Who is speaking"), 3));
+    let who = boxed(150);
+    who.append(&wrap(tr("Telling the voices apart is not in the local model yet."), &["t11", "muted"]));
+    middle.append(&who);
+    middle.append(&section(tr("Summary of what happened"), 16));
+    let summary_panel = boxed(260);
     let summary = wrap(tr("No summary yet: it comes after a few minutes of speech."), &["t12", "text2"]);
     summary_panel.append(&summary);
-    right.append(&summary_panel);
-    let cap_panel = vbox(6);
-    cap_panel.add_css_class("perf-panel");
-    cap_panel.append(&label(tr("Captions and translation"), &["t13", "semibold"]));
+    middle.append(&summary_panel);
+    middle.append(&section(tr("Captions and translation"), 16));
+    let cap_panel = boxed(90);
     let cap_state = wrap(tr("Captions are off: the Director listens through them. Turn them on on the Captions page."), &["t11", "muted"]);
     cap_panel.append(&cap_state);
-    right.append(&cap_panel);
-    right.append(&label(tr("What it may do alone"), &["t13", "semibold"]));
-    right.append(&wrap(tr("The rest becomes a proposal. Change whenever you like."), &["t11", "muted"]));
-    let allow_marks = gtk::Switch::builder().active(true).valign(gtk::Align::Center).build();
-    {
-        let r = hbox(10);
-        let c = vbox(2);
-        c.set_hexpand(true);
-        c.append(&label(tr("Mark chapters and highlights"), &["t12", "text2"]));
-        c.append(&label(tr("in \"Acts within limits\""), &["t11", "muted"]));
-        r.append(&c);
-        r.append(&allow_marks);
-        right.append(&r);
-    }
+    middle.append(&cap_panel);
+    body.append(&middle);
+    main.append(&body);
+
+    let right = vbox(0);
+    right.add_css_class("dir-side");
+    right.set_size_request(400, -1);
+    right.set_hexpand(false);
+    let rt = label(tr("What it may do alone"), &["t14", "semibold"]);
+    line_height(&rt, 17);
+    right.append(&rt);
+    let rs = wrap(tr("The rest becomes a proposal. Change whenever you like."), &["t11", "muted"]);
+    line_height(&rs, 13);
+    rs.set_margin_top(3);
+    right.append(&rs);
+    let allow_marks = gtk::Switch::builder().active(true).valign(gtk::Align::Center).css_classes(["toggle30"]).build();
+    let first = crate::planned::permission_row(tr("Mark chapters and highlights"), tr("in \"Acts within limits\""), Some(&allow_marks));
+    first.set_margin_top(23);
+    right.append(&first);
     let why = tr("Not in the engine yet.");
-    right.append(&off_switches(
+    let more = off_switches(
         &[
             (tr("Hide private windows and passwords"), ""),
             (tr("Save clips (last 30 s)"), ""),
@@ -333,19 +388,27 @@ pub fn page() -> gtk::Box {
             (tr("Change volume and mute"), tr("asks for approval")),
         ],
         why,
-    ));
-    {
-        let r = hbox(10);
-        let c = vbox(2);
-        c.set_hexpand(true);
-        c.append(&label(tr("Start or stop the live"), &["t12", "text2"]));
-        c.append(&label(tr("never alone"), &["t11", "muted"]));
-        r.append(&c);
-        right.append(&r);
-    }
-    body.append(&right);
-    crate::ui::widgets::reflow(&body, 1100, vec![(right.clone().upcast(), 380)]);
-    root.append(&body);
+    );
+    more.set_margin_top(4);
+    right.append(&more);
+    let live = crate::planned::permission_row(tr("Start or stop the live"), tr("never alone"), None);
+    live.set_margin_top(4);
+    right.append(&live);
+    let div = hbox(0);
+    div.add_css_class("hline");
+    div.set_margin_top(8);
+    right.append(&div);
+    let models = crate::planned::models_panel();
+    models.set_margin_top(13);
+    right.append(&models);
+    let local = crate::planned::local_card();
+    local.set_margin_top(16);
+    right.append(&local);
+    main.append(&right);
+    // narrow windows: the permissions go under, then the middle under the proposals
+    crate::ui::widgets::reflow(&main, 1300, vec![(right.clone().upcast(), 400)]);
+    crate::ui::widgets::reflow(&body, 1000, vec![(left.clone().upcast(), 560)]);
+    root.append(&main);
 
     let state = Rc::new(RefCell::new(State::new()));
     let add_history = {
