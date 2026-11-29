@@ -45,6 +45,7 @@
   "The recording is busy: try again": "A gravação está ocupada: tente de novo",
   "The recording is in {path}: the old one could not be replaced ({why})": "A gravação está em {path}: a antiga não pôde ser substituída ({why})",
   "The recording is not paused": "A gravação não está pausada",
+  "The recording that failed is still being finished: try again in a moment": "A gravação que falhou ainda está sendo finalizada: tente de novo em instantes",
   "The replay buffer is empty": "O buffer de replay está vazio",
   "The screencast sent no frames": "A captura de tela não enviou quadros",
   "The service is shutting down": "O serviço está encerrando",
@@ -85,5 +86,6 @@
   "{codec}, {fps} fps, bitrate {bitrate}, encoder {encoder}, cursor {cursor}": "{codec}, {fps} quadros/s, taxa de bits {bitrate}, codificador {encoder}, cursor {cursor}",
   "{n} kbit/s": "{n} kbit/s",
   "{why}: nothing playable was recorded; its unfinished data was kept in {path}": "{why}: nada tocável foi gravado; os dados inacabados ficaram em {path}",
-  "{why}: what was recorded was kept in {path}": "{why}: o que foi gravado ficou em {path}"
+  "{why}: what was recorded was kept in {path}": "{why}: o que foi gravado ficou em {path}",
+  "{why}: what was recorded was kept in {path}; unfinished data (nothing playable) in {rest}": "{why}: o que foi gravado ficou em {path}; dados inacabados (nada tocável) em {rest}"
 }

@@ -80,6 +80,9 @@ struct TrackState {
     held_data: Vec<u8>,
     /// The held frame went to disk early (a still screen): the next frame starts the timeline again at its own time.
     reopen: bool,
+    /// The held frame went early and no frame came since: the next one is never dropped as "back in time" (a keyframe
+    /// that took long to encode can be stamped a little before where the early frame was made to end).
+    early: bool,
     last_duration: u32,
     count: u64,
 }
@@ -345,10 +348,12 @@ impl Writer {
             t.push(at, duration, if prev_key { FLAGS_SYNC } else { FLAGS_NON_SYNC }, &held);
             t.held_data = held;
             t.last_duration = duration;
-        } else if t.count > 0 && ticks < t.end_ticks {
+        } else if t.count > 0 && ticks < t.end_ticks && !t.early {
             // never go back in time
             return Ok(());
         }
+        // a frame right after the early one: kept, at the end of what is written if it is stamped before it
+        let ticks = if std::mem::take(&mut self.tracks[vi].early) { ticks.max(self.tracks[vi].end_ticks) } else { ticks };
         let fragment_ticks = ns_to_ticks(self.fragment_ns, VIDEO_TIMESCALE);
         let pending = self.tracks[vi].pending_ticks();
         let pending_bytes: usize = self.tracks.iter().map(|t| t.data.len()).sum();
@@ -407,8 +412,9 @@ impl Writer {
         let held = std::mem::take(&mut t.held_data);
         t.push(at, duration, if key { FLAGS_SYNC } else { FLAGS_NON_SYNC }, &held);
         t.held_data = held;
-        t.last_duration = duration;
+        // (the still period is not a frame's usual duration: the last frame of the file keeps the one it had)
         t.reopen = true;
+        t.early = true;
     }
 
     /// Writes the pending samples as one fragment: the index goes out as `free`, then the data, then (after a sync)
@@ -554,6 +560,7 @@ impl TrackState {
             held: None,
             held_data: Vec::with_capacity(if video { 512 << 10 } else { 0 }),
             reopen: false,
+            early: false,
             last_duration: 0,
             count: 0,
         }

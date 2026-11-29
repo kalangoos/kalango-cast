@@ -827,17 +827,26 @@ fn mux_thread(
         Err(e) => e.clone(),
         Ok(_) => tr("No video frame arrived").to_string(),
     };
+    Err(kept_message(why, &kept))
+}
+
+/// What a failed replacement says: the reason, the files that play, and the ones with only unfinished data (a torn
+/// fragment, nothing a player can show yet), each said as it is.
+fn kept_message(why: String, kept: &[PathBuf]) -> String {
     if kept.is_empty() {
-        return Err(why);
+        return why;
     }
-    let paths = kept.iter().map(|k| k.display().to_string()).collect::<Vec<_>>().join(", ");
-    // only a torn fragment (nothing a player can show yet): said as it is
-    let playable = kept.iter().any(|k| cast_mux::inspect::inspect_file(k).is_ok_and(|i| i.tracks.iter().any(|t| t.samples > 0)));
-    Err(if playable {
-        trf("{why}: what was recorded was kept in {path}", &[("why", why), ("path", paths)])
-    } else {
-        trf("{why}: nothing playable was recorded; its unfinished data was kept in {path}", &[("why", why), ("path", paths)])
-    })
+    let plays = |k: &PathBuf| cast_mux::inspect::inspect_file(k).is_ok_and(|i| i.tracks.iter().any(|t| t.samples > 0));
+    let list = |v: Vec<&PathBuf>| v.iter().map(|k| k.display().to_string()).collect::<Vec<_>>().join(", ");
+    let (playable, unfinished): (Vec<&PathBuf>, Vec<&PathBuf>) = kept.iter().partition(|k| plays(k));
+    match (playable.is_empty(), unfinished.is_empty()) {
+        (false, true) => trf("{why}: what was recorded was kept in {path}", &[("why", why), ("path", list(playable))]),
+        (true, _) => trf("{why}: nothing playable was recorded; its unfinished data was kept in {path}", &[("why", why), ("path", list(unfinished))]),
+        (false, false) => trf(
+            "{why}: what was recorded was kept in {path}; unfinished data (nothing playable) in {rest}",
+            &[("why", why), ("path", list(playable)), ("rest", list(unfinished))],
+        ),
+    }
 }
 
 /// Whether a file of ours holds anything recorded: a sample, or a tail a recovery can read (unknown: yes, it is kept).
@@ -1906,6 +1915,15 @@ mod tests {
     }
 
     fn iso_rig_with(name: &str, markers: Option<Arc<MarkerBook>>, fail_after_frames: Option<u32>, fail_after_packets: Option<u32>) -> IsoRig {
+        iso_rig_full(name, markers, fail_after_frames, fail_after_packets).0
+    }
+
+    fn iso_rig_full(
+        name: &str,
+        markers: Option<Arc<MarkerBook>>,
+        fail_after_frames: Option<u32>,
+        fail_after_packets: Option<u32>,
+    ) -> (IsoRig, Arc<Counters>, Arc<Mutex<Option<String>>>) {
         let dir = std::env::temp_dir().join(format!("kalango-cast-recorder-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mp4");
@@ -1928,10 +1946,10 @@ mod tests {
             fail_after_packets,
             ..MuxExtras::default()
         };
-        let mux = std::thread::spawn(move || {
-            mux_thread(open, audio, rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
-        });
-        (path, old, iso, old_iso, tmp, tx, mux)
+        let (counters, error) = (Arc::new(Counters::default()), Arc::new(Mutex::new(None)));
+        let (c2, e2) = (counters.clone(), error.clone());
+        let mux = std::thread::spawn(move || mux_thread(open, audio, rx, rv, ra, c2, e2, Arc::new(|_| {}), extras));
+        ((path, old, iso, old_iso, tmp, tx, mux), counters, error)
     }
 
     fn hidden_in(dir: &std::path::Path) -> Vec<String> {
@@ -2057,6 +2075,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A replacement that cannot take the old one's place is a warning (the recording goes on), never the error.
+    #[test]
+    fn a_blocked_placement_is_a_warning() {
+        let dir = scratch("placement-warning");
+        let path = dir.join("a.mp4");
+        std::fs::write(&path, [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old"].concat()).unwrap();
+        let (_f, tmp) = cast_mux::open_replacement(&path).unwrap();
+        std::fs::hard_link(&path, dir.join("second-name.mp4")).unwrap();
+        let warning = Mutex::new(None);
+        let mut swap = Some((tmp.clone(), path.clone()));
+        put_in_place(&mut swap, &mut Vec::new(), &warning, None);
+        assert!(lock(&warning).as_deref().is_some_and(|w| w.contains(&tmp.display().to_string())), "the warning says where it is");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The message of a failed replacement says which kept file plays and which holds only unfinished data.
+    #[test]
+    fn the_message_says_what_plays() {
+        let dir = scratch("kept-message");
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let config = cast_mux::Config { video: None, audio, fragment_ns: 2_000_000_000, sync: true };
+        let plays = dir.join("a · ISO microphone · incompleta.mp4");
+        let mut w = Writer::create(&plays, &config, false).unwrap();
+        for i in 0..200u64 {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe], i * 20_000_000, 960).unwrap();
+        }
+        w.finish().unwrap();
+        let torn = dir.join("a · incompleta.mp4");
+        Writer::create(&torn, &config, false).unwrap();
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(&torn).unwrap().write_all(&[0, 0, 0x10, 0, b'f', b'r', b'e', b'e', 1, 2]).unwrap();
+        let both = kept_message("Disco cheio".into(), &[torn.clone(), plays.clone()]);
+        assert!(both.contains(&plays.display().to_string()) && both.contains(&torn.display().to_string()), "{both}");
+        let only_torn = kept_message("Disco cheio".into(), std::slice::from_ref(&torn));
+        assert_eq!(
+            only_torn,
+            trf(
+                "{why}: nothing playable was recorded; its unfinished data was kept in {path}",
+                &[("why", "Disco cheio".into()), ("path", torn.display().to_string())]
+            )
+        );
+        assert_eq!(kept_message("Disco cheio".into(), &[]), "Disco cheio");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The name of its own never replaces another file: an earlier kept one stays, the new one gets "(2)".
     #[test]
     fn keeping_beside_never_replaces_a_file() {
@@ -2109,7 +2172,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&probe, b"x").unwrap();
         let book = Arc::new(MarkerBook::new(dir.join("a.mp4"), Some(std::fs::metadata(&probe).unwrap().ino()), false));
-        let (path, old, iso, old_iso, _tmp, tx, mux) = iso_rig("replace-blocked", Some(book.clone()), None);
+        let ((path, old, iso, old_iso, _tmp, tx, mux), counters, error) = iso_rig_full("replace-blocked", Some(book.clone()), None, None);
         // after the replacement opened, the old recording gets a second name: it is no longer one it may replace
         std::fs::hard_link(&path, path.with_file_name("other-name.mp4")).unwrap();
         book.add(cast_core::markers::Marker { at_s: 1.0, label: "new chapter".into() }).unwrap();
@@ -2123,6 +2186,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), old, "the old recording stays");
         assert_eq!(std::fs::read(&iso).unwrap(), old_iso, "its ISO file stays with it");
         assert!(!cast_core::markers::sidecar(&path).exists(), "no markers written for a recording not in place");
+        assert!(lock(&counters.replace_warning).is_some(), "said as a warning");
+        assert!(lock(&error).is_none(), "the recording did not fail: it went on");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

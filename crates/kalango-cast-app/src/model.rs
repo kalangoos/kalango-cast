@@ -632,7 +632,8 @@ impl Model {
                 }
             }
             Msg::RecordingFailed { path, error } => {
-                if matches!(self.phase, Phase::Recording | Phase::Stopping | Phase::Starting) {
+                // also once the status said it failed: the event brings the final word (where what was recorded is)
+                if matches!(self.phase, Phase::Recording | Phase::Stopping | Phase::Starting | Phase::Error(_)) {
                     self.fail(trf("Recording failed ({path}): {error}", &[("path", path), ("error", error)]));
                 }
             }
@@ -674,6 +675,15 @@ pub fn window_row(win: &WindowInfo) -> (String, String) {
     let title = if title.is_empty() { tr("(untitled window)").to_string() } else { title };
     let sub = if app.is_empty() { tr("Window").to_string() } else { trf("Window · {app}", &[("app", app)]) };
     (title, sub)
+}
+
+/// The message for the engine's reply to `record.stop`.
+pub fn stopped(v: &serde_json::Value) -> Msg {
+    Msg::Stopped {
+        path: v["path"].as_str().unwrap_or("").to_string(),
+        duration_s: v["duration_s"].as_f64().unwrap_or(0.0),
+        problem: v["status"]["error"].as_str().or(v["status"]["warning"].as_str()).map(str::to_string),
+    }
 }
 
 #[cfg(test)]
@@ -743,6 +753,25 @@ mod tests {
         m.update(Msg::Status(serde_json::json!({"recording": true, "warning": "A gravação está em /v/.a.mp4.nova-1.mp4"})));
         assert_eq!(m.phase, Phase::Recording);
         assert!(m.notice.as_deref().is_some_and(|n| n.contains(".nova-1.mp4")));
+    }
+
+    /// The stop's reply: a warning in its status (the new recording could not take the old one's place) is the problem
+    /// said, like an error.
+    #[test]
+    fn the_stop_reply_carries_its_warning() {
+        let v = serde_json::json!({"path": "/v/a.mp4", "duration_s": 3.0, "status": {"warning": "A gravação está em /v/.a.mp4.nova-1.mp4"}});
+        assert!(matches!(stopped(&v), Msg::Stopped { problem: Some(ref p), .. } if p.contains(".nova-1.mp4")));
+        let v = serde_json::json!({"path": "/v/a.mp4", "duration_s": 3.0, "status": {}});
+        assert!(matches!(stopped(&v), Msg::Stopped { problem: None, .. }));
+    }
+
+    /// The final word of a failure (where what was recorded is) replaces the first one, also when the app already
+    /// shows the failure.
+    #[test]
+    fn the_final_word_of_a_failure_is_shown() {
+        let mut m = Model { phase: Phase::Error("Disco cheio".into()), ..Model::default() };
+        m.update(Msg::RecordingFailed { path: "/v/a.mp4".into(), error: "Disco cheio: ficou em /v/a · incompleta.mp4".into() });
+        assert!(matches!(m.phase, Phase::Error(ref e) if e.contains("incompleta")));
     }
 
     /// A problem at the end (the new recording could not take the old one's place) is what is said, not "Saved".

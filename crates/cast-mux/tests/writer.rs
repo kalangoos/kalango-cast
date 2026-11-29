@@ -421,3 +421,69 @@ fn a_still_screen_keeps_its_picture_on_disk() {
     assert_eq!(i.video().map(|v| v.samples), Some(10));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Right after a still screen's frame went early: a keyframe that took long to encode (stamped before where the early
+/// frame was made to end) is kept, never dropped; one stamped shortly before the sound's end keeps its own time; and the
+/// last frame of the file keeps a frame's duration, not the still period's.
+#[test]
+fn frames_after_a_still_screen_are_kept_with_their_times() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-late-frame");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = cast_mux::VideoTrack {
+        codec: cast_core::VideoCodec::H264,
+        width: 1280,
+        height: 720,
+        config: cast_mux::avc::avcc(&[
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
+        ])
+        .unwrap(),
+    };
+    let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+    let config = cast_mux::Config { video: Some(video), audio, fragment_ns: 2_000_000_000, sync: true };
+    let mut sample = Vec::new();
+    let mut frame = |w: &mut cast_mux::Writer, ms: u64, key: bool| {
+        let au = [&[0u8, 0, 0, 1, if key { 0x65 } else { 0x41 }][..], &[9u8; 100][..]].concat();
+        cast_mux::avc::annexb_to_sample(cast_core::VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, ms * 1_000_000, key).unwrap();
+    };
+    let sound = |w: &mut cast_mux::Writer, from_ms: u64, to_ms: u64| {
+        for t in (from_ms..to_ms).step_by(20) {
+            w.write_audio(0, &[0xfc; 40], t * 1_000_000, 960).unwrap();
+        }
+    };
+    // a slide, a still screen of 6 s (the cut), then a keyframe stamped 300 ms before the sound's end
+    let path = dir.join("late.mp4");
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    frame(&mut w, 0, true);
+    frame(&mut w, 33, false);
+    sound(&mut w, 0, 6000);
+    frame(&mut w, 5700, true);
+    frame(&mut w, 5733, false);
+    w.finish().unwrap();
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    assert_eq!(i.video().map(|v| v.samples), Some(4), "the late keyframe and the frame after it are kept");
+    assert_eq!(i.video().map(|v| v.sync_samples), Some(2), "it is still a keyframe");
+    // a frame stamped 100 ms before the sound's end keeps its own time
+    let path = dir.join("margin.mp4");
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    frame(&mut w, 0, true);
+    sound(&mut w, 0, 6000);
+    frame(&mut w, 5880, true);
+    frame(&mut w, 5913, false);
+    w.finish().unwrap();
+    let v = cast_mux::inspect::inspect_file(&path).unwrap();
+    let end = v.video().map(|v| v.end_s()).unwrap_or(0.0);
+    assert!((end - 5.946).abs() < 0.03, "video ends at {end}");
+    // a still screen, then one frame at 9 s and the end: the last frame lasts a frame, not the still period
+    let path = dir.join("last.mp4");
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    frame(&mut w, 0, true);
+    frame(&mut w, 33, false);
+    sound(&mut w, 0, 6000);
+    frame(&mut w, 9000, true);
+    w.finish().unwrap();
+    let end = cast_mux::inspect::inspect_file(&path).unwrap().video().map(|v| v.end_s()).unwrap_or(0.0);
+    assert!(end < 9.2, "the video ends at {end}, not seconds later");
+    let _ = std::fs::remove_dir_all(&dir);
+}
