@@ -185,6 +185,16 @@ impl Pauses {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).open.is_some()
     }
 
+    /// Since when (monotonic ns) a recording that started at `origin` has run without a pause: its start or its last
+    /// resume. None while paused.
+    pub fn running_since(&self, origin: u64) -> Option<u64> {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if s.open.is_some() {
+            return None;
+        }
+        Some(s.done.iter().map(|&(_, end)| end).max().unwrap_or(0).max(origin))
+    }
+
     /// The media time of `monotonic_ns` with the pauses before it taken off; `None` inside a pause (left out).
     pub fn media_ns(&self, clock: &MediaClock, monotonic_ns: u64) -> Option<i64> {
         // a poisoned lock still has the pauses: media is never dropped silently because a thread panicked
@@ -209,6 +219,24 @@ impl Pauses {
         let at = self.inner.lock().unwrap_or_else(|e| e.into_inner()).open.unwrap_or(now);
         // the instant just before the pause's start is still recorded
         self.media_ns(clock, at.saturating_sub(1)).unwrap_or(0).max(0)
+    }
+}
+
+#[cfg(test)]
+mod running_since_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_resume_is_when_it_runs_since() {
+        let p = Pauses::default();
+        assert_eq!(p.running_since(100), Some(100), "since the start");
+        p.pause(200);
+        assert_eq!(p.running_since(100), None, "paused");
+        p.resume(300);
+        assert_eq!(p.running_since(100), Some(300));
+        p.pause(400);
+        p.resume(450);
+        assert_eq!(p.running_since(100), Some(450), "the last resume");
     }
 }
 

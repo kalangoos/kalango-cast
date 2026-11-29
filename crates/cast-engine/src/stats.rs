@@ -117,6 +117,9 @@ pub struct Status {
     pub markers: Vec<cast_core::markers::Marker>,
     /// Paused: nothing is being added to the file until it resumes.
     pub paused: bool,
+    /// Since when (CLOCK_MONOTONIC ns) it has recorded without a pause: its start or its last resume (0 while paused).
+    /// Who hears the microphone apart (the captions) keeps only what was said after it.
+    pub running_since_ns: u64,
     /// The replay buffer's window (0: none) and the seconds it holds now.
     pub replay_s: u32,
     pub replay_held_s: f64,

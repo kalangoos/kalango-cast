@@ -490,12 +490,11 @@ pub fn page() -> gtk::Box {
     // what the captions hear during a recording
     {
         let (state, pump, proposals, no_proposal) = (state.clone(), pump.clone(), proposals.clone(), no_proposal.clone());
-        crate::captions::on_line(move |at, text| {
+        crate::captions::on_line(move |recording, at, text| {
             {
                 let mut st = state.borrow_mut();
-                // a new recording starts a new session
-                let path = crate::captions::recording_now().map(|(p, _)| p);
-                if st.see(path) {
+                // a new recording starts a new session (the line says which one it was heard in)
+                if st.see(Some(recording.to_path_buf())) {
                     // a new recording: the old one's proposals go (the engine would refuse them anyway)
                     while let Some(c) = proposals.first_child() {
                         proposals.remove(&c);
@@ -619,7 +618,7 @@ mod tests {
             "deixe a massa descansar por uma hora",
         ];
         for (i, f) in falas.iter().enumerate() {
-            crate::captions::tell(i as f64 * 4.0, f);
+            crate::captions::tell(Path::new("/v/aula.mp4"), i as f64 * 4.0, f);
         }
         let prefix = tr("New subject at {time}: {title}").split("{time}").next().unwrap().to_string();
         let ctx = glib::MainContext::default();

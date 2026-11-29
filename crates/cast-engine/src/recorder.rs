@@ -1572,6 +1572,7 @@ impl Recorder {
             origin_ns: started,
             markers: self.markers.list(),
             paused: self.pauses.is_paused(),
+            running_since_ns: self.pauses.running_since(started).unwrap_or(0),
             replay_s: self.options.replay_s,
             iso_files: self.options.iso_paths(&self.iso_names).iter().map(|p| p.display().to_string()).collect(),
             iso_error: lock(&self.counters.iso_error).clone(),
