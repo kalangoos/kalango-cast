@@ -1,10 +1,10 @@
 //! "Áudio (mixer completo)" (page "34 · Kalango Cast"). Kalango Cast records two sounds: the computer's (the default
 //! output's monitor) and the microphone (the default input), as Opus 48 kHz in the recording. Those are the channels
-//! here, with live level meters (PipeWire, 8 kHz mono, only while the page is open and only for the sounds turned on
-//! in the Studio), mute and the "Recording" route bound to the Studio's switches. Effects, faders and the other routes
+//! here, with live level meters (PipeWire, 48 kHz stereo: left and right, only while the page is open and only for the
+//! sounds turned on in the Studio), mute and the "Recording" route bound to the Studio's switches. Effects, faders and the other routes
 //! belong to Kalango Audio, which the page opens.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
@@ -30,22 +30,108 @@ pub fn peak_db(pcm: &[f32]) -> f64 {
 /// The meters' sink on Kalango Cast's own sound capture (the engine's PipeWire streams, in Rust): the peak of every
 /// 0,1 s of each stream goes to the page. No allocation per buffer; a full channel drops the reading, never blocks.
 struct MeterSink {
-    tx: async_channel::Sender<(usize, f64)>,
-    peak: [f32; 2],
+    /// (stream, left dBFS, right dBFS)
+    tx: async_channel::Sender<(usize, f64, f64)>,
+    /// Per stream: the left and right peaks so far.
+    peak: [[f32; 2]; 2],
     frames: [usize; 2],
 }
 
 impl cast_capture::audio::AudioSink for MeterSink {
     fn samples(&mut self, index: usize, pcm: &[f32], frames: usize, _first_ns: i64) {
         let Some(i) = (index < 2).then_some(index) else { return };
-        self.peak[i] = pcm.iter().fold(self.peak[i], |m, v| m.max(v.abs()));
+        // interleaved left, right (cast_capture::audio::CHANNELS)
+        for lr in pcm.chunks_exact(cast_capture::audio::CHANNELS) {
+            self.peak[i][0] = self.peak[i][0].max(lr[0].abs());
+            self.peak[i][1] = self.peak[i][1].max(lr[1].abs());
+        }
         self.frames[i] += frames;
         if self.frames[i] >= 4800 {
-            let db = peak_db(&[self.peak[i]]);
-            let _ = self.tx.try_send((i, db));
-            self.peak[i] = 0.0;
+            let _ = self.tx.try_send((i, peak_db(&[self.peak[i][0]]), peak_db(&[self.peak[i][1]])));
+            self.peak[i] = [0.0; 2];
             self.frames[i] = 0;
         }
+    }
+}
+
+/// The meter's and the fader's height, px (the design's).
+const METER_H: f64 = 220.0;
+
+/// Where a level sits on the strip's scale, px from the top of the meter: the design's labels (+6, 0, −12, −24, −48)
+/// are 52 px apart, so the scale is drawn in pieces; the floor is the bottom.
+fn meter_y(db: f64) -> f64 {
+    const POINTS: [(f64, f64); 6] = [(6.0, 0.0), (0.0, 52.0), (-12.0, 104.0), (-24.0, 156.0), (-48.0, 208.0), (FLOOR_DB, METER_H)];
+    let db = db.clamp(FLOOR_DB, 6.0);
+    for w in POINTS.windows(2) {
+        let ((d0, y0), (d1, y1)) = (w[0], w[1]);
+        if db >= d1 {
+            return y0 + (d0 - db) / (d0 - d1) * (y1 - y0);
+        }
+    }
+    METER_H
+}
+
+/// A channel's level meter as the design draws it: the left and right bars (5 px wide, 3 apart), teal up to 0 dB and
+/// gold above, and a line at the peak of the last 1,5 s.
+struct Meter {
+    root: gtk::Overlay,
+    /// Per side: (gold part, teal part).
+    bars: [(gtk::Box, gtk::Box); 2],
+    peak: gtk::Box,
+    /// (the peak held, until when, monotonic ns)
+    hold: Cell<(f64, u64)>,
+}
+
+impl Meter {
+    fn new() -> Rc<Self> {
+        let pair = hbox(3);
+        pair.set_size_request(-1, METER_H as i32);
+        let mk = || {
+            let bar = vbox(0);
+            bar.add_css_class("mix-bar");
+            bar.set_size_request(5, METER_H as i32);
+            bar.append(&spacer_v());
+            let gold = vbox(0);
+            gold.add_css_class("mix-gold");
+            let teal = vbox(0);
+            teal.add_css_class("mix-teal");
+            bar.append(&gold);
+            bar.append(&teal);
+            pair.append(&bar);
+            (gold, teal)
+        };
+        let bars = [mk(), mk()];
+        pair.set_vexpand(false);
+        let root = gtk::Overlay::builder().child(&pair).valign(gtk::Align::Start).halign(gtk::Align::Start).vexpand(false).build();
+        let peak = vbox(0);
+        peak.add_css_class("mix-peak");
+        peak.set_valign(gtk::Align::Start);
+        peak.set_can_target(false);
+        root.add_overlay(&peak);
+        let m = Rc::new(Meter { root, bars, peak, hold: Cell::new((FLOOR_DB, 0)) });
+        m.set(FLOOR_DB, FLOOR_DB);
+        m
+    }
+
+    /// Shows a reading (dBFS, left and right).
+    fn set(&self, left: f64, right: f64) {
+        let zero = meter_y(0.0);
+        for ((gold, teal), db) in self.bars.iter().zip([left, right]) {
+            let top = meter_y(db);
+            teal.set_size_request(5, (METER_H - top.max(zero)).round() as i32);
+            gold.set_size_request(5, (zero - top).max(0.0).round() as i32);
+        }
+        let now = cast_core::clock::monotonic_ns();
+        let loudest = left.max(right);
+        let (held, until) = self.hold.get();
+        let held = if loudest >= held || now > until {
+            self.hold.set((loudest, now + 1_500_000_000));
+            loudest
+        } else {
+            held
+        };
+        self.peak.set_visible(held > FLOOR_DB);
+        self.peak.set_margin_top((meter_y(held).round() as i32).clamp(0, METER_H as i32 - 2));
     }
 }
 
@@ -72,52 +158,55 @@ fn small_btn(text: &str, live: bool, why: &str) -> gtk::Button {
     b
 }
 
-/// One channel strip: (strip, device label, meter bar, dB label, mute button).
-fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, gtk::LevelBar, gtk::Label, gtk::ToggleButton) {
-    let s = vbox(8);
+/// One channel strip as the design draws it (176 × 574): (strip, device label, meter, dB label, mute button).
+fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk::Label, gtk::ToggleButton) {
+    let s = vbox(0);
     s.add_css_class("mix-strip");
-    s.set_size_request(176, -1);
+    // the design's 176 × 574 (a size request counts the border, as the design does)
+    s.set_size_request(176, 574);
     s.set_hexpand(false);
-    let h = hbox(8);
+    s.set_vexpand(false);
+    s.set_valign(gtk::Align::Start);
+    let h = hbox(6);
     h.append(&icon(ic, 14, &["teal-fg"]));
-    h.append(&label(title, &["t12", "semibold"]));
+    let t = label(title, &["t12", "semibold"]);
+    line_height(&t, 15);
+    h.append(&t);
     s.append(&h);
     let dev = label("", &["t11", "muted"]);
+    line_height(&dev, 13);
     dev.set_ellipsize(gtk::pango::EllipsizeMode::End);
     dev.set_max_width_chars(1);
     dev.set_hexpand(true);
+    dev.set_margin_top(6);
     s.append(&dev);
-    let body = hbox(10);
-    body.set_vexpand(true);
-    body.set_margin_top(8);
-    let bar = gtk::LevelBar::builder().orientation(gtk::Orientation::Vertical).inverted(true).min_value(0.0).max_value(1.0).build();
-    bar.add_css_class("mix-meter");
-    bar.set_size_request(10, 280);
-    bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_LOW));
-    bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_HIGH));
-    bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_FULL));
-    body.append(&bar);
-    let fader = gtk::Scale::with_range(gtk::Orientation::Vertical, -48.0, 6.0, 1.0);
-    fader.set_inverted(true);
-    fader.set_value(0.0);
-    fader.set_sensitive(false);
-    fader.set_tooltip_text(Some(tr("The channel's volume is set in Kalango Audio.")));
-    fader.add_css_class("mix-fader");
-    body.append(&fader);
-    let scale = vbox(0);
-    scale.set_vexpand(true);
-    for (i, t) in ["+6", "0", "−12", "−24", "−48"].iter().enumerate() {
-        if i > 0 {
-            scale.append(&spacer_v());
-        }
-        scale.append(&label(t, &["t11", "muted", "mono"]));
+    // meter, fader and scale: the scale's labels start 4 px above the meter (their middles sit on the levels)
+    let body = hbox(0);
+    body.set_margin_top(7);
+    // the meter's spacers grow inside the meter only: the strip keeps the design's spacing below it
+    body.set_vexpand(false);
+    let meter = Meter::new();
+    meter.root.set_margin_start(12);
+    meter.root.set_margin_top(4);
+    body.append(&meter.root);
+    body.append(&fader());
+    let scale = vbox(39);
+    scale.set_margin_start(12);
+    for t in ["+6", "0", "−12", "−24", "−48"] {
+        let l = label(t, &["t10", "dim", "mono"]);
+        line_height(&l, 13);
+        scale.append(&l);
     }
     body.append(&scale);
     s.append(&body);
     let db = label("—", &["t12", "medium", "mono"]);
+    line_height(&db, 16);
     db.set_halign(gtk::Align::Start);
+    db.set_margin_start(12);
+    db.set_margin_top(8);
     s.append(&db);
-    let btns = hbox(4);
+    let btns = hbox(6);
+    btns.set_margin_top(10);
     let mute = gtk::ToggleButton::builder()
         .label("M")
         .css_classes(["mix-btn"])
@@ -127,14 +216,47 @@ fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, gtk::LevelBar,
     btns.append(&small_btn("S", false, tr("Solo is in Kalango Audio.")));
     btns.append(&small_btn(tr("Headphones"), false, tr("Monitoring is in Kalango Audio.")));
     s.append(&btns);
-    for chip in [tr("Isolate voice"), "EQ", tr("Comp.")] {
-        let c = label(chip, &["t11", "medium", "first-chip"]);
+    // the effects of the chain live in Kalango Audio: shown as the design shows them, dimmed
+    let isolate = hbox(6);
+    isolate.add_css_class("mix-row");
+    isolate.set_margin_top(10);
+    isolate.append(&icon("mic", 14, &["muted-fg"]));
+    isolate.append(&label(tr("Isolate voice"), &["t11", "medium", "text2"]));
+    isolate.set_tooltip_text(Some(tr("Effects are in Kalango Audio.")));
+    isolate.set_opacity(0.6);
+    s.append(&isolate);
+    for (i, chip) in ["EQ", tr("Comp.")].into_iter().enumerate() {
+        let c = label(chip, &["t11", "medium", "text2", "mix-chip"]);
         c.set_halign(gtk::Align::Start);
+        c.set_margin_top(if i == 0 { 10 } else { 4 });
         c.set_tooltip_text(Some(tr("Effects are in Kalango Audio.")));
         c.set_opacity(0.6);
         s.append(&c);
     }
-    (s, dev, bar, db, mute)
+    (s, dev, meter, db, mute)
+}
+
+/// The channel's fader as the design draws it (a 4 px track, a 20 × 12 knob at unity): the volume itself is set in
+/// Kalango Audio.
+fn fader() -> gtk::Overlay {
+    let track = vbox(0);
+    track.add_css_class("mix-track");
+    track.set_size_request(4, METER_H as i32);
+    track.set_halign(gtk::Align::Center);
+    let lane = vbox(0);
+    lane.set_size_request(20, METER_H as i32);
+    lane.append(&track);
+    let f = gtk::Overlay::builder().child(&lane).valign(gtk::Align::Start).build();
+    let knob = vbox(0);
+    knob.add_css_class("mix-knob");
+    knob.set_size_request(20, 12);
+    knob.set_valign(gtk::Align::Start);
+    knob.set_margin_top(meter_y(0.0) as i32 - 6);
+    f.add_overlay(&knob);
+    f.set_margin_start(27);
+    f.set_margin_top(4);
+    f.set_tooltip_text(Some(tr("The channel's volume is set in Kalango Audio.")));
+    f
 }
 
 fn spacer_v() -> gtk::Box {
@@ -192,39 +314,60 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
     body.set_vexpand(true);
     let left = vbox(16);
     left.add_css_class("after-left");
+    left.add_css_class("mix-left");
     left.set_hexpand(true);
     let channels = hbox(12);
-    let (s_mic, mic_dev, mic_bar, mic_db, mic_mute) = strip(tr("Microphone"), "mic");
-    let (s_desk, desk_dev, desk_bar, desk_db, desk_mute) = strip(tr("Computer sound"), "volume");
+    channels.set_valign(gtk::Align::Start);
+    let (s_mic, mic_dev, mic_meter, mic_db, mic_mute) = strip(tr("Microphone"), "mic");
+    let (s_desk, desk_dev, desk_meter, desk_db, desk_mute) = strip(tr("Computer sound"), "volume");
     s_mic.add_css_class("selected");
     channels.append(&s_mic);
     channels.append(&s_desk);
     let more = vbox(8);
     more.add_css_class("mix-more");
-    more.set_size_request(176, -1);
+    more.set_size_request(176, 574);
     more.set_hexpand(false);
+    more.set_valign(gtk::Align::Start);
     more.append(&wrap(tr("Other sounds (a call, a song, a browser tab, chat alerts) are channels of Kalango Audio; the recording takes the computer's sound, which includes them."), &["t11", "muted"]));
     channels.append(&more);
     left.append(&channels);
 
     // routes
-    let routes = vbox(10);
+    let routes = vbox(0);
     routes.add_css_class("perf-panel");
-    let rh = hbox(12);
-    rh.append(&label(tr("Where each sound goes"), &["t13", "semibold"]));
-    rh.append(&label(
+    routes.set_vexpand(true);
+    let rh = hbox(37);
+    let rt = label(tr("Where each sound goes"), &["t13", "semibold"]);
+    line_height(&rt, 16);
+    rh.append(&rt);
+    let rs = label(
         tr("Recording is the Studio's switch; ISO puts each sound in a file of its own; streaming and monitoring come later"),
         &["t11", "muted"],
-    ));
+    );
+    rs.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    rs.set_valign(gtk::Align::End);
+    rh.append(&rs);
     routes.append(&rh);
-    let grid = gtk::Grid::builder().row_spacing(8).column_spacing(48).build();
+    let grid = gtk::Grid::builder().row_spacing(10).build();
+    grid.set_margin_top(16);
+    let names = vbox(0);
+    names.set_size_request(226, -1);
+    grid.attach(&names, 0, 0, 1, 1);
     for (j, t) in [tr("Streaming"), tr("Recording · program"), tr("Own ISO track"), tr("Headphones (monitor)")].iter().enumerate() {
-        grid.attach(&label(t, &["t11", "medium", "muted"]), j as i32 + 1, 0, 1, 1);
+        let l = label(t, &["t11", "semibold", "text2"]);
+        line_height(&l, 13);
+        l.set_size_request(255, -1);
+        l.set_margin_bottom(1);
+        grid.attach(&l, j as i32 + 1, 0, 1, 1);
     }
     for (i, (name, sw)) in [(tr("Microphone"), &mic), (tr("Computer sound"), &desktop)].into_iter().enumerate() {
-        grid.attach(&label(name, &["t12", "text2"]), 0, i as i32 + 1, 1, 1);
+        let n = label(name, &["t12"]);
+        line_height(&n, 16);
+        grid.attach(&n, 0, i as i32 + 1, 1, 1);
         for j in 0..4 {
             let c = gtk::CheckButton::new();
+            c.add_css_class("route-box");
+            c.set_halign(gtk::Align::Start);
             if j == 1 {
                 sw.bind_property("active", &c, "active").bidirectional().sync_create().build();
             } else if j == 2 {
@@ -243,37 +386,84 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
     body.append(&left);
 
     // the selected channel's chain
-    let right = vbox(10);
-    right.add_css_class("after-right");
+    let right = vbox(0);
+    right.add_css_class("mix-side");
+    // 420 with its left border; it never takes the room the strips need (its wrapped texts would ask to grow)
     right.set_size_request(420, -1);
-    right.append(&label(tr("Microphone"), &["t14", "semibold"]));
-    right.append(&wrap(tr("Chain: capture → Opus 48 kHz, with no effects in Kalango Cast."), &["t11", "muted"]));
-    let iso = hbox(10);
-    iso.add_css_class("after-auto");
-    let ic = vbox(2);
+    right.set_hexpand(false);
+    let rt = label(tr("Microphone"), &["t14", "semibold"]);
+    line_height(&rt, 17);
+    right.append(&rt);
+    let chain = wrap(tr("Chain: capture → Opus 48 kHz, with no effects in Kalango Cast."), &["t11", "muted"]);
+    line_height(&chain, 13);
+    chain.set_margin_top(3);
+    right.append(&chain);
+    let iso = hbox(8);
+    iso.add_css_class("mix-iso");
+    iso.set_margin_top(13);
+    let iic = icon("mic", 16, &["muted-fg"]);
+    iic.set_valign(gtk::Align::Start);
+    iso.append(&iic);
+    let ic = vbox(3);
     ic.set_hexpand(true);
-    ic.append(&label(tr("Isolate voice · real time"), &["t12", "semibold"]));
+    let it = label(tr("Isolate voice · real time"), &["t12", "semibold"]);
+    line_height(&it, 15);
+    ic.append(&it);
     ic.append(&wrap(tr("Removes keyboard, fan and echo: in Kalango Audio, before the sound reaches the recording."), &["t11", "muted"]));
     iso.append(&ic);
-    iso.append(&gtk::Switch::builder().sensitive(false).valign(gtk::Align::Center).build());
+    let isw = gtk::Switch::builder().sensitive(false).valign(gtk::Align::Start).css_classes(["toggle30"]).build();
+    iso.append(&isw);
     right.append(&iso);
-    for (t, d) in [
-        (tr("Equalizer"), tr("In Kalango Audio")),
-        (tr("Compressor"), tr("In Kalango Audio")),
-        (tr("Gate"), tr("In Kalango Audio")),
-        (tr("Ducking"), tr("In Kalango Audio")),
-        (tr("Delay"), tr("In Kalango Audio")),
-        (tr("Input gain"), tr("In Kalango Audio")),
-    ] {
-        let r = vbox(4);
-        r.set_margin_top(6);
-        r.append(&label(t, &["t12", "medium"]));
-        r.append(&label(d, &["t11", "muted"]));
-        let sc = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
-        sc.set_value(0.5);
-        sc.set_sensitive(false);
-        r.append(&sc);
-        right.append(&r);
+    let eq_caps = label(tr("EQUALIZER"), &["caps"]);
+    line_height(&eq_caps, 12);
+    eq_caps.set_margin_top(12);
+    right.append(&eq_caps);
+    // the curve lives in Kalango Audio: the design's box with its grid and the 0 dB line, flat, and where to set it
+    let eq = gtk::Overlay::new();
+    eq.set_margin_top(6);
+    let eq_box = hbox(0);
+    eq_box.add_css_class("mix-eq");
+    eq_box.set_size_request(388, 110);
+    for k in 0..8 {
+        if k > 0 {
+            let g = vbox(0);
+            g.add_css_class("mix-eq-grid");
+            g.set_size_request(1, -1);
+            eq_box.append(&g);
+        }
+        let cell = vbox(0);
+        cell.set_hexpand(true);
+        eq_box.append(&cell);
+    }
+    eq.set_child(Some(&eq_box));
+    let zero = vbox(0);
+    zero.add_css_class("mix-eq-zero");
+    zero.set_size_request(-1, 1);
+    zero.set_valign(gtk::Align::Center);
+    eq.add_overlay(&zero);
+    let eq_note = label(tr("In Kalango Audio"), &["t10", "dim"]);
+    eq_note.set_valign(gtk::Align::End);
+    eq_note.set_halign(gtk::Align::Start);
+    eq_note.set_margin_start(8);
+    eq_note.set_margin_bottom(6);
+    eq.add_overlay(&eq_note);
+    right.append(&eq);
+    for (i, t) in [tr("Compressor"), tr("Gate"), tr("Ducking"), tr("Delay"), tr("Input gain")].into_iter().enumerate() {
+        let n = label(t, &["t12", "medium"]);
+        line_height(&n, 15);
+        n.set_margin_top(if i == 0 { 12 } else { 10 });
+        right.append(&n);
+        let d = label(tr("In Kalango Audio"), &["t11", "muted"]);
+        line_height(&d, 13);
+        d.set_margin_top(2);
+        right.append(&d);
+        // the design's slider track (its value is set in Kalango Audio)
+        let track = vbox(0);
+        track.add_css_class("mix-slider");
+        track.set_size_request(-1, 3);
+        track.set_margin_top(12);
+        track.set_margin_bottom(5);
+        right.append(&track);
     }
     body.append(&right);
     root.append(&body);
@@ -319,10 +509,10 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
             let mut targets = Vec::new();
             let mut bars = Vec::new();
             for (on, target, bar, db) in [
-                (mic.is_active(), AudioTarget::Mic { source: None }, mic_bar.clone(), mic_db.clone()),
-                (desktop.is_active(), AudioTarget::Desktop { sink: None }, desk_bar.clone(), desk_db.clone()),
+                (mic.is_active(), AudioTarget::Mic { source: None }, mic_meter.clone(), mic_db.clone()),
+                (desktop.is_active(), AudioTarget::Desktop { sink: None }, desk_meter.clone(), desk_db.clone()),
             ] {
-                bar.set_value(0.0);
+                bar.set(FLOOR_DB, FLOOR_DB);
                 db.set_label(if on { "…" } else { tr("off") });
                 if on {
                     targets.push(target);
@@ -332,8 +522,8 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
             if targets.is_empty() {
                 return;
             }
-            let (tx, rx) = async_channel::bounded::<(usize, f64)>(16);
-            match cast_capture::audio::AudioCapture::start(targets, Box::new(MeterSink { tx, peak: [0.0; 2], frames: [0; 2] })) {
+            let (tx, rx) = async_channel::bounded::<(usize, f64, f64)>(16);
+            match cast_capture::audio::AudioCapture::start(targets, Box::new(MeterSink { tx, peak: [[0.0; 2]; 2], frames: [0; 2] })) {
                 Ok(c) => *capture.borrow_mut() = Some(c),
                 Err(_) => {
                     for (_, db) in &bars {
@@ -343,9 +533,10 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
                 }
             }
             glib::spawn_future_local(async move {
-                while let Ok((i, d)) = rx.recv().await {
+                while let Ok((i, l, r)) = rx.recv().await {
                     let Some((bar, db)) = bars.get(i) else { continue };
-                    bar.set_value((d - FLOOR_DB) / (6.0 - FLOOR_DB));
+                    bar.set(l, r);
+                    let d = l.max(r);
                     db.set_label(&if d <= FLOOR_DB { "−∞ dB".to_string() } else { format!("{} dB", d.round() as i64).replace('-', "−") });
                 }
             });
@@ -374,15 +565,27 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
 
 /// The page's rules.
 pub const CSS: &str = r#"
-.mix-strip { padding: 10px 12px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
-.mix-strip.selected { border-color: alpha(@k_text, 0.5); }
+.mix-strip { padding: 8px 11px 0 11px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
+.mix-strip.selected { border-color: @k_accent; }
+.mix-bar { background: @k_control; }
+.mix-teal { background: @k_teal; }
+.mix-gold { background: @k_gold; }
+.mix-peak { min-height: 2px; background: @k_text; }
+.mix-track { background: @k_control; }
+.mix-knob { background: @k_knob; border-radius: 2px; }
+.mix-row { min-height: 24px; padding: 0 8px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
+.mix-chip { min-height: 20px; padding: 0 8px; border-radius: 4px; background: @k_control; }
+.mix-left { padding-top: 16px; }
+.mix-side { padding: 14px 16px 14px 15px; background: @k_base; border-left: 1px solid @k_border; }
+.mix-iso { padding: 9px 13px 7px 11px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
+.mix-eq { border-radius: 4px; background: @k_sunken; border: 1px solid @k_border; }
+.mix-eq-grid { background: @k_border; }
+.mix-eq-zero { background: @k_divider; }
+.mix-slider { background: @k_control; border-radius: 2px; }
+checkbutton.route-box { padding: 0; min-height: 0; min-width: 0; }
 .mix-more { padding: 10px 12px; border-radius: 6px; border: 1px dashed @k_border; }
-button.mix-btn, togglebutton.mix-btn, button.mix-btn:checked { min-height: 24px; min-width: 24px; padding: 0 8px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; font-size: 11px; font-weight: 500; }
+button.mix-btn, togglebutton.mix-btn, button.mix-btn:checked { min-height: 24px; min-width: 0; padding: 0 8px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; font-size: 11px; font-weight: 600; }
 button.mix-btn:checked { background: @k_coral; color: @k_accent_fg; border-color: @k_coral; }
-levelbar.mix-meter trough { min-width: 8px; border-radius: 2px; background: @k_sunken; border: none; }
-levelbar.mix-meter block.filled { border-radius: 2px; background: @k_teal; }
-levelbar.mix-meter block.empty { background: transparent; }
-scale.mix-fader trough { min-width: 4px; background: @k_control2; }
 scale:disabled { opacity: 0.4; }
 "#;
 
@@ -403,17 +606,30 @@ mod tests {
     fn the_meter_sends_a_reading_every_tenth_of_a_second() {
         use cast_capture::audio::AudioSink;
         let (tx, rx) = async_channel::bounded(16);
-        let mut m = MeterSink { tx, peak: [0.0; 2], frames: [0; 2] };
-        let loud = vec![0.5f32; 960 * 2];
+        let mut m = MeterSink { tx, peak: [[0.0; 2]; 2], frames: [0; 2] };
+        // left at half, right at a quarter (interleaved)
+        let loud: Vec<f32> = (0..960 * 2).map(|i| if i % 2 == 0 { 0.5 } else { -0.25 }).collect();
         for _ in 0..4 {
             m.samples(1, &loud, 960, 0);
         }
         assert!(rx.try_recv().is_err(), "under 4800 frames: nothing yet");
         m.samples(1, &loud, 960, 0);
-        let (i, db) = rx.try_recv().unwrap();
+        let (i, left, right) = rx.try_recv().unwrap();
         assert_eq!(i, 1);
-        assert!((db + 6.02).abs() < 0.05);
+        assert!((left + 6.02).abs() < 0.05, "left {left}");
+        assert!((right + 12.04).abs() < 0.05, "right {right}: each side its own peak");
         m.samples(5, &loud, 960, 0);
         assert!(rx.try_recv().is_err(), "an unknown stream is ignored");
+    }
+
+    #[test]
+    fn the_scale_follows_the_strip_labels() {
+        // the labels +6, 0, −12, −24, −48 are 52 px apart; the floor is the bottom
+        for (db, y) in [(6.0, 0.0), (0.0, 52.0), (-12.0, 104.0), (-24.0, 156.0), (-48.0, 208.0), (FLOOR_DB, METER_H)] {
+            assert!((meter_y(db) - y).abs() < 1e-9, "{db} dB at {}", meter_y(db));
+        }
+        assert!((meter_y(-6.0) - 78.0).abs() < 1e-9, "linear between two labels");
+        assert_eq!(meter_y(20.0), 0.0, "above the top stays at the top");
+        assert_eq!(meter_y(-200.0), METER_H, "below the floor stays at the bottom");
     }
 }

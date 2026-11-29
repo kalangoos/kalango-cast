@@ -173,9 +173,15 @@ fn panel(title: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Box, gtk::Box) 
     head.add_css_class("studio-panel-head");
     let t = label(title, &["t13", "semibold"]);
     line_height(&t, 16);
+    // the design puts the title 12 px below the panel's top, 2 px above the middle of the head's buttons
+    t.set_valign(gtk::Align::Start);
+    t.set_margin_top(3);
     head.append(&t);
     if let Some(s) = subtitle {
         let s = label(s, &["t12", "muted"]);
+        line_height(&s, 15);
+        s.set_valign(gtk::Align::Start);
+        s.set_margin_top(4);
         head.append(&s);
     }
     head.append(&spacer());
@@ -385,19 +391,18 @@ impl Responsive {
         }
         self.left_col.set_hexpand(stacked);
         self.markers.set_hexpand(stacked);
-        self.markers.set_size_request(if stacked { -1 } else { 598 }, 151);
+        self.markers.set_size_request(if stacked { -1 } else { 600 }, 153);
         let [sources, mixer, health] = &self.panels;
-        // (the design's sizes include the 1 px border, which GTK adds outside the size asked for)
-        let (sw, hw) = if level == 0 { (358, 318) } else { (298, 278) };
+        let (sw, hw) = if level == 0 { (360, 320) } else { (300, 280) };
         let tabs = level >= 4;
         self.row2_tabs.set_visible(tabs);
         for (i, p) in self.panels.iter().enumerate() {
             p.set_visible(!tabs || i == self.tab.get());
             p.set_hexpand(tabs || std::ptr::eq(p, mixer));
         }
-        sources.set_size_request(if tabs { -1 } else { sw }, 337);
-        health.set_size_request(if tabs { -1 } else { hw }, 337);
-        mixer.set_size_request(if tabs { -1 } else { 238 }, 337);
+        sources.set_size_request(if tabs { -1 } else { sw }, 339);
+        health.set_size_request(if tabs { -1 } else { hw }, 339);
+        mixer.set_size_request(if tabs { -1 } else { 240 }, 339);
         for (i, b) in self.row2_tabs.observe_children().into_iter().flatten().filter_map(|o| o.downcast::<gtk::Widget>().ok()).enumerate() {
             if i == self.tab.get() {
                 b.add_css_class("on");
@@ -506,7 +511,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     search.set_size_request(300, 32);
     search.set_hexpand(false);
     search.set_valign(gtk::Align::Center);
-    search.append(&icon("spark", 13, &["accent-fg"]));
+    search.append(&icon("spark", 14, &["accent-fg"]));
     let entry = gtk::Entry::new();
     entry.set_placeholder_text(Some(tr("Search or ask the Director: “cut to the screen”")));
     entry.set_hexpand(true);
@@ -515,7 +520,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     entry.set_sensitive(false);
     entry.set_tooltip_text(Some(Section::Director.missing()));
     search.append(&entry);
-    search.append(&label("Ctrl K", &["kbd"]));
+    let kbd = label("Ctrl K", &["kbd"]);
+    // a 17 px chip in the middle of the box, as drawn (not the box's full height)
+    kbd.set_valign(gtk::Align::Center);
+    line_height(&kbd, 15);
+    search.append(&kbd);
     search.set_margin_end(10);
     toolbar.append(&search);
     let menu = gtk::Button::new();
@@ -728,8 +737,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     preview_col.append(&ph);
     let preview_box = vbox(0);
     preview_box.add_css_class("preview-box");
-    // 480 × 270 with its 2 px border (GTK draws the border outside the size asked for)
-    sized(&preview_box, 476, 266);
+    // (a size request counts the border, as the design's sizes do; a CSS min-width/min-height does not)
+    sized(&preview_box, 480, 270);
     let preview_title = label("", &["t13", "semibold"]);
     preview_title.set_halign(gtk::Align::Center);
     preview_title.set_xalign(0.5);
@@ -748,7 +757,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     preview_col.append(&preview_box);
     // markers (600 × 153)
     let (markers, markers_head, markers_body) = panel(tr("Markers"), None);
-    markers.set_size_request(598, 151);
+    markers.set_size_request(600, 153);
     markers.set_margin_top(16);
     markers.set_hexpand(false);
     // a taller window gives the markers the height the Program takes (their bottoms stay level, no empty band)
@@ -781,6 +790,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         transitions.append(&b);
     }
     let swap = not_yet_button(tr("Switch"), None, Section::SceneEditor.missing());
+    if let Some(inner) = swap.child() {
+        inner.set_halign(gtk::Align::Center);
+    }
     swap.add_css_class("swap");
     swap.set_size_request(104, 36);
     transitions.append(&swap);
@@ -803,7 +815,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // a taller window grows the Program (the picture); at the design's size there is nothing left over to give it
     program_box.set_vexpand(true);
     program_box.set_hexpand(true);
-    program_box.set_size_request(-1, 435);
+    program_box.set_size_request(-1, 439);
     // the live picture of what is recorded, or (none yet) what the Program is
     let program_stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(150).build();
     program_stack.set_vexpand(true);
@@ -827,7 +839,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
     // ---- second row: sources (360) + mixer (696) + output health (320)
     let (sources_panel, sources_head, sources_body) = panel(tr("Sources"), Some(tr("What the compositor offers")));
-    sources_panel.set_size_request(358, 337);
+    sources_panel.set_size_request(360, 339);
     let add_inner = hbox(6);
     add_inner.append(&icon("plus", 14, &["text2"]));
     add_inner.append(&label(tr("Add"), &["t12", "medium"]));
@@ -842,7 +854,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
     let (mixer, mixer_head, mixer_body) = panel(tr("Mixer"), None);
     // the mixer takes the row's room (696 px at the design's width) and gives way first
-    mixer.set_size_request(238, 337);
+    mixer.set_size_request(240, 339);
     mixer.set_hexpand(true);
     mixer.set_hexpand(true);
     let open_audio = not_yet_button(tr("Open Audio"), Some("sliders"), Section::Audio.missing());
@@ -875,10 +887,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     mixer_body.append(&mixer_note);
 
     let (health, health_head, health_body) = panel(tr("Output health"), None);
-    health.set_size_request(318, 337);
+    health.set_size_request(320, 339);
     health.set_vexpand(false);
     let _ = health_head;
-    let grid = gtk::Grid::builder().row_spacing(10).column_spacing(10).build();
+    let grid = gtk::Grid::builder().row_spacing(12).column_spacing(10).build();
     grid.set_margin_top(4);
     let rows = [
         ("video", tr("Frames per second")),
@@ -891,10 +903,13 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     ];
     let mut stat_values = Vec::new();
     for (i, (ic, name)) in rows.iter().enumerate() {
-        let n = hbox(8);
-        n.append(&icon(ic, 12, &["muted-fg"]));
-        n.append(&label(name, &["t12", "muted"]));
-        let v = label("—", &["t12", "tnum"]);
+        let n = hbox(4);
+        n.append(&icon(ic, 14, &["muted-fg"]));
+        let nl = label(name, &["t11", "muted"]);
+        line_height(&nl, 13);
+        n.append(&nl);
+        let v = label("—", &["t11", "medium", "tnum"]);
+        line_height(&v, 13);
         v.set_hexpand(true);
         v.set_halign(gtk::Align::End);
         v.set_xalign(1.0);
@@ -1242,8 +1257,9 @@ button.studio-btn.swap { min-height: 36px; background: alpha(@k_accent, 0.35); c
 .scenes .caps { margin: 8px 8px 2px 8px; }
 .scenes-head .caps { margin: 0; }
 .scenes-div { margin: 0 8px 1px 8px; }
-switch.toggle30 { min-width: 30px; min-height: 18px; }
-switch.toggle30 slider { min-width: 14px; min-height: 14px; margin: 1px; }
+switch.toggle30 { min-width: 0; min-height: 0; padding: 0; border: none; }
+switch.toggle30 image { -gtk-icon-size: 0; min-width: 0; min-height: 0; margin: 0; padding: 0; }
+switch.toggle30 slider { min-width: 13px; min-height: 14px; margin: 2px 1px; border: none; }
 button.scene { padding: 8px 10px; border-radius: 6px; background: transparent; border: none; box-shadow: none; color: @k_text; }
 button.scene:hover { background: @k_control2; }
 button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 0 @k_red; }
@@ -1254,8 +1270,8 @@ button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 
 .program-box { border-radius: 6px; border: 2px solid @k_border; background: @k_panel; }
 .on-air { font-size: 10px; font-weight: 700; color: @k_accent_fg; background: @k_dim; border-radius: 4px; padding: 3px 6px; }
 .studio-panel { border-radius: 8px; background: @k_surface; border: 1px solid @k_border; }
-.studio-panel-head { min-height: 28px; padding: 8px 8px 8px 14px; }
-.studio-panel-body { padding: 4px 14px 14px 14px; }
+.studio-panel-head { min-height: 28px; padding: 8px 12px 8px 13px; }
+.studio-panel-body { padding: 4px 13px 14px 13px; }
 .channel { min-height: 44px; padding: 0 0 0 0; }
 .meter { min-height: 4px; border-radius: 2px; background: @k_control; }
 .director-strip { padding: 12px 0; background: @k_base; border-left: 1px solid @k_border; }

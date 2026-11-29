@@ -3,7 +3,8 @@
 
 O app grava os textos com `KALANGO_CAST_DUMP_LAYOUT=<arquivo>` (uma linha JSON por texto, em coordenadas da janela);
 o desenho vem do JSON do FigCraft (`figcraft-cli convert`). Os textos iguais são comparados: a borda esquerda (ou o
-centro, se o texto é centralizado) e o centro vertical. Lista os que estão fora por mais de `tol` px.
+centro, se o texto é centralizado) e o centro vertical; um texto que o desenho repete é comparado com a ocorrência mais
+perto. Lista os que estão fora por mais de `tol` px.
 Uso: scripts/comparar-textos.py <ds.json> "<quadro>" <layout.jsonl> [tol]
 """
 import json, sys
@@ -36,9 +37,9 @@ def walk(n, ox, oy):
     x, y = tf[4] + ox, tf[5] + oy
     if n["type"] == "text":
         t = n.get("characters", "").strip()
-        if t and t not in design:
+        if t:
             align = (n.get("style") or {}).get("text_align_horizontal", "left").lower()
-            design[t] = (x, y, n.get("width", 0), n.get("height", 0), align)
+            design.setdefault(t, []).append((x, y, n.get("width", 0), n.get("height", 0), align))
     for c in n.get("children", []):
         walk(N[str(c)], x, y)
 
@@ -50,16 +51,22 @@ off = []
 seen = 0
 for line in open(layout):
     a = json.loads(line)
+    if "text" not in a:
+        continue
     t = a["text"].strip()
     if t not in design:
         continue
     seen += 1
-    x, y, w, h, align = design[t]
-    centred = a["xalign"] >= 0.4 or align == "center"
-    ax = a["x"] + a["w"] / 2 if centred else a["x"]
-    dx_ref = x + w / 2 if centred else x
-    dx = ax - dx_ref
-    dy = (a["y"] + a["h"] / 2) - (y + h / 2)
+
+    def delta(d):
+        x, y, w, h, align = d
+        centred = a["xalign"] >= 0.4 or align == "center"
+        ax = a["x"] + a["w"] / 2 if centred else a["x"]
+        return ax - (x + w / 2 if centred else x), (a["y"] + a["h"] / 2) - (y + h / 2)
+
+    best = min(design[t], key=lambda d: abs(delta(d)[0]) + abs(delta(d)[1]))
+    dx, dy = delta(best)
+    x, y = best[0], best[1]
     if abs(dx) > tol or abs(dy) > tol:
         off.append((abs(dx) + abs(dy), t, round(dx, 1), round(dy, 1), (round(a["x"]), round(a["y"])), (round(x), round(y))))
 print(f"textos comparados: {seen}; fora por mais de {tol} px: {len(off)}")

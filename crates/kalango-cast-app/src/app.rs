@@ -186,19 +186,24 @@ pub fn run() -> glib::ExitCode {
     app.run()
 }
 
-/// The texts on screen under `w`, with their place in `window` (for comparing the screens with the design).
+/// The texts and boxes on screen under `w`, with their place in `window` (for comparing the screens with the design).
 fn dump_labels(w: &gtk::Widget, window: &gtk::ApplicationWindow, out: &mut String) {
     if !w.is_mapped() {
         return;
     }
-    if let Some(l) = w.downcast_ref::<gtk::Label>() {
-        if let Some(b) = l.compute_bounds(window) {
-            out.push_str(
-                &serde_json::json!({"text": l.text().as_str(), "x": b.x(), "y": b.y(), "w": b.width(), "h": b.height(), "xalign": l.xalign()})
-                    .to_string(),
-            );
-            out.push('\n');
-        }
+    if let Some(b) = w.compute_bounds(window) {
+        let line = match w.downcast_ref::<gtk::Label>() {
+            Some(l) => serde_json::json!({"text": l.text().as_str(), "x": b.x(), "y": b.y(), "w": b.width(), "h": b.height(), "xalign": l.xalign()}),
+            // the boxes too (no text): what each is and its CSS classes, to measure sizes and gaps
+            None => serde_json::json!({
+                "kind": w.type_().name(),
+                "name": w.widget_name().as_str(),
+                "classes": w.css_classes().iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                "x": b.x(), "y": b.y(), "w": b.width(), "h": b.height(),
+            }),
+        };
+        out.push_str(&line.to_string());
+        out.push('\n');
     }
     let mut c = w.first_child();
     while let Some(x) = c {

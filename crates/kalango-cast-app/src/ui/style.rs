@@ -55,6 +55,7 @@ window.cast windowhandle, window.cast headerbar { background: transparent; box-s
 .searchbox entry, .searchbox text { background: transparent; border: none; box-shadow: none; outline: none; min-height: 0; padding: 0; color: @k_text; font-size: 12px; }
 .searchbox entry > text > placeholder, .searchbox placeholder { color: @k_muted; }
 .kbd { background: @k_control; border-radius: 4px; padding: 1px 6px; color: @k_muted; font-size: 12px; font-weight: 600; }
+.searchbox .kbd { min-height: 15px; }
 button.toolbtn { min-width: 30px; min-height: 30px; padding: 0; border-radius: 4px; background: transparent; border: none; box-shadow: none; color: @k_text2; }
 button.toolbtn:hover { background: @k_control; }
 button.winctl { min-width: 16px; min-height: 16px; margin: 0; padding: 0; border-radius: 99px; background: @k_surface2; border: none; box-shadow: none; color: @k_text; }
@@ -254,6 +255,10 @@ progressbar progress { background: @k_coral; border-radius: 99px; min-height: 4p
 checkbutton.mindradio { padding: 0; min-width: 0; min-height: 0; }
 checkbutton.mindradio radio { min-width: 14px; min-height: 14px; border-radius: 99px; border: 1px solid @k_border; background-color: @k_field; background-image: none; box-shadow: none; -gtk-icon-source: none; }
 checkbutton.mindradio radio:checked { border-color: @k_accent; background-image: radial-gradient(@k_accent 40%, transparent 46%); }
+checkbutton check { min-width: 14px; min-height: 14px; margin: 0 6px 0 0; padding: 0; border-radius: 4px; border: 1px solid @k_divider; background-color: @k_field; background-image: none; box-shadow: none; color: transparent; -gtk-icon-size: 12px; }
+checkbutton check:checked { background-color: @k_accent; border-color: @k_accent; color: @k_accent_fg; -gtk-icon-source: -gtk-icontheme("object-select-symbolic"); }
+checkbutton check:disabled { opacity: 0.6; }
+checkbutton.route-box check { margin: 0; }
 scrolledwindow, viewport { background: transparent; }
 scrolledwindow undershoot, scrolledwindow overshoot { background: none; }
 scrollbar { background: transparent; border: none; }
