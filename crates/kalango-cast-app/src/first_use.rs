@@ -106,10 +106,12 @@ fn profile_card(p: Option<Profile>, icon_name: &'static str) -> gtk::ToggleButto
     let card = vbox(0);
     let picture = vbox(0);
     picture.add_css_class("first-picture");
-    picture.set_size_request(340, 190);
+    // 190 px as drawn (inside the card's 1 px border); its icon centres itself without growing it
+    picture.set_size_request(338, 190);
     let pic_icon = icon(icon_name, 40, &["dim-fg"]);
     pic_icon.set_vexpand(true);
     picture.append(&pic_icon);
+    picture.set_vexpand(false);
     card.append(&picture);
     let body = vbox(0);
     body.add_css_class("first-card-body");
@@ -167,7 +169,8 @@ fn profile_card(p: Option<Profile>, icon_name: &'static str) -> gtk::ToggleButto
     body.append(&chips);
     body.set_vexpand(true);
     card.append(&body);
-    card.set_size_request(340, 420);
+    // 340 × 420 with the button's 1 px border (the chosen card's 2 px is drawn inside, so it does not grow)
+    card.set_size_request(338, 418);
     card.set_vexpand(false);
     let b = gtk::ToggleButton::builder().child(&card).css_classes(["first-card"]).build();
     b.set_size_request(340, 420);
@@ -428,12 +431,13 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     pv.set_vexpand(true);
     preview.append(&pv);
     row.append(&preview);
+    // what the compositor offers, as the design's cards (436 × 60, 8 apart), level with the picture's top
     let found = vbox(8);
-    found.set_size_request(436, 332);
+    found.set_size_request(436, 360);
     found.set_valign(gtk::Align::Start);
-    found.append(&label(tr("Found"), &["t13", "semibold"]));
+    sources.add_css_class("first-found");
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(sources).build();
-    scroll.set_size_request(436, 300);
+    scroll.set_size_request(436, 360);
     found.append(&scroll);
     row.append(&found);
     s3.append(&row);
@@ -489,12 +493,14 @@ pub const CSS: &str = r#"
 .step-disc.on { background: @k_accent; color: @k_accent_fg; }
 .step-line { min-height: 2px; background: @k_divider; }
 .first-title { font-size: 26px; font-weight: 600; color: @k_text; }
+list.sources.first-found { background: transparent; }
+list.sources.first-found > row { min-height: 58px; padding: 0 13px; margin: 0 0 8px 0; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 button.first-card { padding: 0; border-radius: 8px; background: @k_surface; border: 1px solid @k_border; box-shadow: none; }
-button.first-card:checked { border: 2px solid @k_accent; }
+button.first-card:checked { border-color: @k_accent; box-shadow: inset 0 0 0 1px @k_accent; }
 button.first-card:disabled { opacity: 0.6; }
 .first-picture { border-radius: 8px 8px 0 0; background: @k_sunken; }
 .first-row .first-picture, .first-step > box > .first-picture { border-radius: 8px; border: 1px solid @k_border; }
-.first-card-body { padding: 16px 20px 20px 20px; }
+.first-card-body { padding: 14px 19px 43px 19px; }
 .first-tile { border-radius: 6px; background: alpha(@k_accent, 0.14); }
 .first-card-title { font-size: 17px; font-weight: 600; color: @k_text; }
 .step-done { border-radius: 99px; background: @k_accent; }
