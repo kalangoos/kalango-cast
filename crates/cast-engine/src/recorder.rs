@@ -254,6 +254,16 @@ enum MuxMsg {
     Discard,
 }
 
+/// The gate of a replacement: closed until the start is published.
+fn closed_gate() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+/// The media time a recording stopped at: now, or the start of the pause it is in (the last picture lasts until then).
+fn stop_time(pauses: &Pauses, clock: &MediaClock) -> u64 {
+    pauses.media_now(clock).max(0) as u64
+}
+
 /// The writer's end: the media time it was stopped at (the last picture lasts until it), then the file is finished.
 fn finish_at(mux_tx: &SyncSender<MuxMsg>, end_ns: u64, mux: Option<JoinHandle<Result<Summary, String>>>) -> Result<Summary, String> {
     let _ = mux_tx.send(MuxMsg::EndAt(end_ns));
@@ -878,7 +888,15 @@ fn mux_thread(
     // ISO files stay; whatever this one recorded is kept beside them under names of its own (with its markers), never
     // deleted; only hidden files with nothing in them go
     let Some((tmp, final_path)) = swap.take() else { return finished };
-    let label = if wrote_frame { tr("unfinished") } else { tr("sound only") };
+    // a start that ended before it was published (a panic, nobody publishing) is kept under a name that says so
+    let unstarted = finished.is_ok() && wrote_frame && !may_place();
+    let label = if unstarted {
+        tr("not started")
+    } else if wrote_frame {
+        tr("unfinished")
+    } else {
+        tr("sound only")
+    };
     let mut kept: Vec<PathBuf> = keep_or_remove(&tmp, &final_path, label).into_iter().collect();
     for (t, f) in iso_swaps.drain(..) {
         kept.extend(keep_or_remove(&t, &f, label));
@@ -888,6 +906,7 @@ fn mux_thread(
     }
     let why = match &finished {
         Err(e) => e.clone(),
+        Ok(_) if unstarted => tr("The recording never started").to_string(),
         Ok(_) => tr("No video frame arrived").to_string(),
     };
     Err(kept_message(why, &kept))
@@ -1161,7 +1180,7 @@ impl Recorder {
         let mux_notify = notify.clone();
         let vnotify = notify.clone();
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
-        let placeable = Arc::new(AtomicBool::new(false));
+        let placeable = closed_gate();
         let p2 = placeable.clone();
         let mux = std::thread::Builder::new()
             .name("cast-mux".into())
@@ -1441,7 +1460,7 @@ impl Recorder {
     pub fn stop(mut self) -> Result<(Summary, Status), String> {
         self.capture.halt();
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
-        let end = self.pauses.media_now(&self.clock).max(0) as u64;
+        let end = stop_time(&self.pauses, &self.clock);
         let summary = finish_at(&self.mux_tx, end, self.mux.take());
         // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
         let status = Status { recording: false, ..self.status() };
@@ -2378,6 +2397,57 @@ mod tests {
                 assert_eq!(std::fs::read(&path).unwrap(), old, "cancelled: the old one stays");
                 assert!(!tmp.exists() && hidden_in(&dir).is_empty(), "{:?}", hidden_in(&dir));
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The gate starts closed; the stop's time is now, or the start of the pause it is in.
+    #[test]
+    fn the_gate_starts_closed_and_a_pause_holds_the_end() {
+        assert!(!closed_gate().load(Ordering::Acquire));
+        const S: u64 = 1_000_000_000;
+        let clock = MediaClock::with_origin(monotonic_ns().saturating_sub(6 * S));
+        let pauses = Pauses::default();
+        assert!(stop_time(&pauses, &clock) >= 6 * S - S / 10, "no pause: now");
+        pauses.pause(clock.origin_ns() + 4 * S);
+        let t = stop_time(&pauses, &clock);
+        assert!((4 * S - S / 100..=4 * S).contains(&t), "paused at 4 s: {t}");
+    }
+
+    /// Not published: neither the sound (a still screen) nor the end puts a replacement in the old one's place; ended
+    /// anyway, it is kept beside it under a name that says it never started.
+    #[test]
+    fn an_unpublished_replacement_never_takes_the_place() {
+        for (name, with_sound) in [("unpublished-sound", true), ("unpublished-end", false)] {
+            let dir = scratch(name);
+            let path = dir.join("a.mp4");
+            let old = [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old"].concat();
+            std::fs::write(&path, &old).unwrap();
+            let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
+            let (tx, rx) = mpsc::sync_channel::<MuxMsg>(1024);
+            let (rv, _) = mpsc::channel();
+            let (ra, _) = mpsc::channel();
+            let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+            let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+            let extras = MuxExtras { swap: Some((tmp.clone(), path.clone())), placeable: Some(closed_gate()), ..MuxExtras::default() };
+            let mux = std::thread::spawn(move || {
+                mux_thread(open, audio, rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+            });
+            tx.send(MuxMsg::Start(track())).unwrap();
+            tx.send(video(0, true)).unwrap();
+            tx.send(video(33, false)).unwrap();
+            if with_sound {
+                for i in 0..400u64 {
+                    tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                assert_eq!(std::fs::read(&path).unwrap(), old, "the sound brought a fragment to disk: still not in place");
+            }
+            tx.send(MuxMsg::Finish).unwrap();
+            let e = mux.join().unwrap().expect_err("never started");
+            assert_eq!(std::fs::read(&path).unwrap(), old, "the old one stays");
+            let kept = dir.join(format!("a · {}.mp4", tr("not started")));
+            assert!(kept.exists() && e.contains(tr("The recording never started")), "{e}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

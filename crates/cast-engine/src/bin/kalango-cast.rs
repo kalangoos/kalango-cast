@@ -20,6 +20,44 @@ use std::time::Duration;
 use cast_core::{tr, trf, EncoderKind, Source, VideoCodec};
 use cast_engine::recorder::{AudioChoice, RecordOptions, Recorder};
 
+/// A recording that just started: published (the person's from now on) or undone (a start interrupted meanwhile).
+trait Begun: Sized {
+    fn publish(&self);
+    fn cancel(self);
+}
+
+impl Begun for Recorder {
+    fn publish(&self) {
+        Recorder::publish(self)
+    }
+    fn cancel(self) {
+        Recorder::cancel(self)
+    }
+}
+
+/// After the start: undone when it was interrupted meanwhile (None), the person's otherwise.
+fn begin<R: Begun>(rec: R, interrupted: bool) -> Option<R> {
+    if interrupted {
+        rec.cancel();
+        return None;
+    }
+    rec.publish();
+    Some(rec)
+}
+
+/// Whether one of the signals of `set` (held, not delivered) came already.
+fn pending(set: &libc::sigset_t) -> bool {
+    // SAFETY: sigpending fills a local set; sigismember reads it and `set`, both initialized.
+    unsafe {
+        let mut now: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut now);
+        if libc::sigpending(&mut now) != 0 {
+            return false;
+        }
+        [libc::SIGINT, libc::SIGTERM].iter().any(|&sig| libc::sigismember(set, sig) == 1 && libc::sigismember(&now, sig) == 1)
+    }
+}
+
 fn usage() -> ! {
     eprintln!("{}", tr("usage: kalango-cast record|sources|caps|inspect|openh264|rpc …  (see the source's header or the README)"));
     std::process::exit(2)
@@ -114,8 +152,9 @@ fn record(args: &[String]) {
         set
     };
     let rec = Recorder::start(o).unwrap_or_else(|e| fail(e));
-    // the person ran it: its replacement (if any) may take the old recording's place
-    rec.publish();
+    // Ctrl+C or SIGTERM while it was starting (the signals are held meanwhile): the start is undone, never in the old
+    // recording's place; otherwise the person's, and its replacement (if any) may take the old one's place
+    let Some(rec) = begin(rec, pending(&set)) else { fail(tr("The start was cancelled")) };
     let s = rec.status();
     if !json {
         eprintln!(
@@ -283,5 +322,52 @@ fn main() {
             }
         }
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct Fake<'a>(&'a RefCell<Vec<&'static str>>);
+
+    impl Begun for Fake<'_> {
+        fn publish(&self) {
+            self.0.borrow_mut().push("publish");
+        }
+        fn cancel(self) {
+            self.0.borrow_mut().push("cancel");
+        }
+    }
+
+    /// A start interrupted while it was under way is undone (never published, so never in the old one's place); one
+    /// that was not is published.
+    #[test]
+    fn an_interrupted_start_is_undone() {
+        let log = RefCell::new(Vec::new());
+        assert!(begin(Fake(&log), true).is_none());
+        assert_eq!(*log.borrow(), ["cancel"]);
+        let log = RefCell::new(Vec::new());
+        assert!(begin(Fake(&log), false).is_some());
+        assert_eq!(*log.borrow(), ["publish"]);
+    }
+
+    /// A held SIGTERM is seen as pending; none is not.
+    #[test]
+    fn a_held_signal_is_seen() {
+        // SAFETY: the signal is blocked for this thread before it is raised at it, and taken back after
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            assert!(!pending(&set));
+            libc::pthread_kill(libc::pthread_self(), libc::SIGTERM);
+            assert!(pending(&set), "the held SIGTERM");
+            let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            assert_eq!(libc::sigtimedwait(&set, std::ptr::null_mut(), &zero), libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
     }
 }

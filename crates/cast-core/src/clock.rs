@@ -353,3 +353,19 @@ mod tests {
         assert_eq!(p.media_ns(&clock, 3_000), Some(2_000));
     }
 }
+
+#[cfg(test)]
+mod media_now_tests {
+    use super::*;
+
+    /// While paused, the media time now is where the pause started, however long it lasts.
+    #[test]
+    fn a_pause_holds_the_media_time() {
+        const S: u64 = 1_000_000_000;
+        let clock = MediaClock::with_origin(monotonic_ns().saturating_sub(10 * S));
+        let p = Pauses::default();
+        p.pause(clock.origin_ns() + 3 * S);
+        let t = p.media_now(&clock);
+        assert!((3 * S as i64 - (S / 100) as i64..=3 * S as i64).contains(&t), "{t}");
+    }
+}
