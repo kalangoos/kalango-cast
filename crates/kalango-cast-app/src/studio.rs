@@ -739,6 +739,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     markers.set_size_request(600, 153);
     markers.set_margin_top(16);
     markers.set_hexpand(false);
+    // a taller window gives the markers the height the Program takes (their bottoms stay level, no empty band)
+    markers.set_vexpand(true);
     let mk = label(tr("M marks now"), &["t11", "muted"]);
     markers_head.append(&mk);
     let ml =
@@ -754,6 +756,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let left_col = vbox(0);
     left_col.set_hexpand(false);
     let top_left = hbox(16);
+    // the preview keeps the design's 16:9 (480 × 270): a taller window gives its height to the markers below it
+    top_left.set_vexpand(false);
+    top_left.set_valign(gtk::Align::Start);
     top_left.append(&preview_col);
     let transitions = vbox(8);
     transitions.set_margin_top(25);
@@ -783,7 +788,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     program_col.append(&pgh);
     let program_box = vbox(0);
     program_box.add_css_class("program-box");
-    program_box.set_vexpand(false);
+    // a taller window grows the Program (the picture); at the design's size there is nothing left over to give it
+    program_box.set_vexpand(true);
     program_box.set_hexpand(true);
     program_box.set_size_request(-1, 439);
     // the live picture of what is recorded, or (none yet) what the Program is
@@ -800,7 +806,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     program_box.append(&program_stack);
     program_col.append(&program_box);
     let row1 = hbox(28);
-    row1.set_valign(gtk::Align::Start);
+    // the first row takes what the window has beyond the design (the Program and the markers grow; the second row stays
+    // right under it, never after an empty band)
+    row1.set_valign(gtk::Align::Fill);
+    row1.set_vexpand(true);
     row1.append(&left_col);
     row1.append(&program_col);
 
@@ -912,6 +921,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
     let row2 = hbox(16);
     row2.set_valign(gtk::Align::Start);
+    // its height is the design's: what a taller window has beyond it goes to the first row (a list inside asks to grow,
+    // which would otherwise split the extra height between the rows and leave an empty band under this one)
+    row2.set_vexpand(false);
     row2.append(&sources_panel);
     row2.append(&mixer);
     row2.append(&health);
@@ -929,6 +941,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     }
     let center = vbox(16);
     center.add_css_class("studio-center");
+    // the whole height of the window: what is beyond the design goes to the first row (see row1)
+    center.set_vexpand(true);
     center.append(&row1);
     center.append(&row2_tabs);
     center.append(&row2);
@@ -957,6 +971,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     }
     narrow_slot.append(&scene_strip);
     let main_column = vbox(0);
+    main_column.set_vexpand(true);
     main_column.append(&narrow_slot);
     main_column.append(&center);
     // External: no sideways scrolling, and the content's width does not hold the window wide (the breakpoints

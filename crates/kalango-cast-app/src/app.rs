@@ -191,6 +191,9 @@ fn build(application: &gtk::Application) {
     // GTK theme under light tokens leaves the buttons' text white on white
     let light = crate::ui::style::wants_light();
     if let Some(settings) = gtk::Settings::default() {
+        // GTK's own theme, never the desktop's (a theme like "Lunar" from the session would round, pad and size the
+        // widgets the sheet does not set): the design is drawn on GTK's defaults
+        settings.set_gtk_theme_name(Some("Default"));
         settings.set_gtk_application_prefer_dark_theme(!light);
     }
     let provider = gtk::CssProvider::new();
