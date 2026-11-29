@@ -705,9 +705,20 @@ impl Daemon {
 
     /// The connection ended: it stops being the handler.
     fn connection_closed(&self, id: u64) {
-        let mut slot = lock(&self.core.handler);
-        if slot.as_ref().is_some_and(|h| h.conn == id) {
-            *slot = None;
+        let was_handler = {
+            let mut slot = lock(&self.core.handler);
+            let was = slot.as_ref().is_some_and(|h| h.conn == id);
+            if was {
+                *slot = None;
+            }
+            was
+        };
+        if was_handler {
+            // the app the person uses is gone (closed, crashed, killed): nothing shows the live any more, so it ends now
+            // (the recording goes on, and the app finds it when it opens again; sending the screen out does not)
+            if let Slot::Running { rec, .. } = &*lock(&self.core.slot) {
+                let _ = rec.live_stop();
+            }
         }
     }
 }
@@ -1305,7 +1316,10 @@ impl Daemon {
                 let label = params.get("label").and_then(Value::as_str).ok_or_else(|| (-32602, format!("label: {}", tr("expected text"))))?;
                 let slot = lock(&self.core.slot);
                 match &*slot {
-                    Slot::Running { rec, .. } => Ok(json!({"removed": rec.unmark(at_s, label).map_err(app)?})),
+                    Slot::Running { rec, .. } => {
+                        meant_for(params, &**rec)?;
+                        Ok(json!({"removed": rec.unmark(at_s, label).map_err(app)?}))
+                    }
                     _ => Err(app(tr("No recording is running").into())),
                 }
             }
@@ -1342,7 +1356,6 @@ impl Daemon {
                 let slot = lock(&self.core.slot);
                 match &*slot {
                     Slot::Running { rec, .. } => {
-                        meant_for(params, &**rec)?;
                         rec.live_start(dests).map_err(app)?;
                         Ok(json!({"live": rec.live_status()}))
                     }
@@ -1646,6 +1659,9 @@ mod tests {
         published: Arc<AtomicUsize>,
         /// The destinations of the lives started (name, url; the key is kept apart to check it never shows).
         lives: Arc<Mutex<Vec<(String, String, String)>>>,
+        /// The lives ended, and the chapters undone.
+        live_stops: Arc<AtomicUsize>,
+        unmarks: Arc<Mutex<Vec<(f64, String)>>>,
     }
 
     impl Running for Fake {
@@ -1685,6 +1701,14 @@ mod tests {
         fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
             self.lives.lock().unwrap().extend(dests.into_iter().map(|d| (d.name, d.url, d.key)));
             Ok(())
+        }
+        fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
+            self.live_stops.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn unmark(&self, at_s: f64, label: &str) -> Result<bool, String> {
+            self.unmarks.lock().unwrap().push((at_s, label.to_string()));
+            Ok(true)
         }
         fn mark(&self, label: &str, at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
             if let Some(t) = at_s {
@@ -1801,7 +1825,6 @@ mod tests {
         // a mark meant for another recording (one that is over) is refused, and changes nothing here
         let other = call(&d, "record.mark", json!({"label": "Velho", "at_s": 36.0, "path": "/home/me/Videos/a.mp4"}));
         assert_eq!(other["error"]["message"], tr("That recording is over: nothing was changed in this one"), "{other}");
-        assert!(call(&d, "record.unmark", json!({"at_s": 12.5, "path": "/home/me/Videos/a.mp4"}))["error"].is_object());
         assert!(call(&d, "record.mark", json!({"label": "x", "path": 3}))["error"].is_object());
         let same = call(&d, "record.mark", json!({"label": "Esta", "at_s": 20.0, "path": "/home/me/Videos/m.mp4"}));
         assert_eq!(same["result"]["label"], "Esta", "{same}");
@@ -2958,6 +2981,38 @@ mod tests {
             true,
             "the same one may repeat"
         );
+    }
+
+    /// The app the person uses goes away (its connection closes: it was closed, crashed or killed): the live ends, since
+    /// nothing shows it any more; another program's connection closing does not end it.
+    #[test]
+    fn the_live_ends_when_the_persons_app_goes_away() {
+        let live_stops = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let d = Arc::try_unwrap(d).ok().expect("one owner").with_handler_secret(SECRET.into());
+        let (ui, _ui_in) = conn(1, my_uid());
+        assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        d.connection_closed(9);
+        assert_eq!(live_stops.load(Ordering::SeqCst), 0, "another connection");
+        d.connection_closed(1);
+        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "the person's app is gone: the live ends");
+    }
+
+    /// Undoing a chapter that names another recording (one that is over) is refused and undoes nothing here.
+    #[test]
+    fn undoing_a_chapter_of_another_recording_is_refused() {
+        let unmarks = Arc::new(Mutex::new(Vec::new()));
+        let fake = Fake { path: "/home/me/Videos/b.mp4".into(), unmarks: unmarks.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/b.mp4"))).get("error").is_none());
+        let other = call(&d, "record.unmark", json!({"at_s": 12.5, "label": "Pão", "path": "/home/me/Videos/a.mp4"}));
+        assert_eq!(other["error"]["message"], tr("That recording is over: nothing was changed in this one"), "{other}");
+        assert!(unmarks.lock().unwrap().is_empty(), "nothing undone");
+        let same = call(&d, "record.unmark", json!({"at_s": 12.5, "label": "Pão", "path": "/home/me/Videos/b.mp4"}));
+        assert_eq!(same["result"]["removed"], true, "{same}");
+        assert_eq!(*unmarks.lock().unwrap(), vec![(12.5, "Pão".to_string())]);
     }
 
     #[test]

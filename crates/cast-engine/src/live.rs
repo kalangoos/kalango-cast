@@ -389,6 +389,10 @@ fn hub(
         }
     }
     loop {
+        // the end is seen at once, also while frames keep coming (a writer's last message can be lost on a full queue)
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let msg = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(m) => m,
             Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) => continue,
@@ -579,6 +583,8 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 break;
             }
             Err(e) => {
+                // the connection goes now, not after the wait (the platform sees the end at once)
+                drop(p);
                 *lock(&s.sock) = None;
                 set("reconnecting", Some(redact(&e.to_string(), &key)), None);
                 s.reconnects.fetch_add(1, Ordering::Relaxed);

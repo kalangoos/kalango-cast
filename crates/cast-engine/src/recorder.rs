@@ -1450,10 +1450,14 @@ impl Recorder {
         let live = crate::live::Live::start(dests, self.audio_tracks as usize, recycle_video.clone(), recycle_sound.clone())?;
         *lock(&self.live_sound) = Some(LiveSoundTap { tx: live.tap(), pool: sound_pool, recycle: recycle_sound });
         let tap = LiveTap { tx: live.tap(), pool: video_pool, recycle: recycle_video, fps: self.options.fps, kbps: self.options.bitrate_kbps };
-        if self.mux_tx.send(MuxMsg::Live(Some(tap))).is_err() {
+        // never a wait on the writer here (the daemon's lock is held): a writer that is behind says try again
+        if let Err(e) = self.mux_tx.try_send(MuxMsg::Live(Some(tap))) {
             *lock(&self.live_sound) = None;
             live.stop();
-            return Err(tr("The recording is ending").into());
+            return Err(match e {
+                std::sync::mpsc::TrySendError::Full(_) => tr("The recording is behind on the disk: try again in a moment").into(),
+                std::sync::mpsc::TrySendError::Disconnected(_) => tr("The recording is ending").into(),
+            });
         }
         *slot = Some(live);
         Ok(())
@@ -1605,6 +1609,7 @@ impl Recorder {
     /// recording's place; what it created (the new file, its ISO files, a hidden replacement) goes.
     pub fn cancel(mut self) {
         self.capture.halt();
+        let _ = end_live(&self.live, &self.live_sound, &self.mux_tx);
         let _ = self.mux_tx.send(MuxMsg::Discard);
         let _ = self.mux.take().map(|m| m.join());
         if let Some(f) = &self.output {

@@ -48,6 +48,7 @@
   "The path must not contain ..": "O caminho não pode conter ..",
   "The recording has ended": "A gravação terminou",
   "The recording is already paused": "A gravação já está pausada",
+  "The recording is behind on the disk: try again in a moment": "A gravação está atrasada no disco: tente de novo em instantes",
   "The recording is busy: try again": "A gravação está ocupada: tente de novo",
   "The recording is ending": "A gravação está terminando",
   "The recording is in {path}: the old one could not be replaced ({why})": "A gravação está em {path}: a antiga não pôde ser substituída ({why})",
