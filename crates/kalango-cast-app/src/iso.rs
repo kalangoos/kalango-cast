@@ -125,6 +125,16 @@ pub type Update = Rc<dyn Fn(&Reading)>;
 
 /// The view and its update function. `stop` is the Studio's Record/Stop button (stopping goes through the same flow);
 /// `desktop` and `mic` are the Studio's sound switches (which tracks this recording has).
+/// A card's title as drawn: its 14 px icon, then the name.
+fn card_title(ic: &'static str, text: &str) -> gtk::Box {
+    let h = hbox(10);
+    h.append(&icon(ic, 14, &["accent-fg"]));
+    let t = label(text, &["t13", "semibold"]);
+    line_height(&t, 16);
+    h.append(&t);
+    h
+}
+
 pub fn view(
     stop: gtk::Button,
     pause: gtk::Button,
@@ -216,11 +226,13 @@ pub fn view(
     note.set_margin_top(10);
     tracks.append(&note);
     left.append(&tracks);
+    // the design's three 150 px cards: before recording, the replay buffer, pausing
     let cards = hbox(16);
     cards.set_homogeneous(true);
+    cards.set_size_request(-1, 150);
     let before = vbox(8);
     before.add_css_class("perf-panel");
-    before.append(&label(tr("Before recording"), &["t13", "semibold"]));
+    before.append(&card_title("check", tr("Before recording")));
     let disk_ok = label("", &["t11", "text2"]);
     let enc_ok = label("", &["t11", "text2"]);
     let (r1, m1) = check_row(&disk_ok);
@@ -231,26 +243,26 @@ pub fn view(
         before.append(r);
     }
     cards.append(&before);
-    {
-        let c = vbox(8);
-        c.add_css_class("perf-panel");
-        c.append(&label(tr("Pause without breaking"), &["t13", "semibold"]));
-        c.append(&wrap(
-            tr("Pausing leaves the video and the sound out together; on resuming, the file goes on from a keyframe on the same clock, with no gap."),
-            &["t11", "muted"],
-        ));
-        cards.append(&c);
-    }
     let replay_note = wrap("", &["t11", "muted"]);
     {
         let c = vbox(8);
         c.add_css_class("perf-panel");
-        c.append(&label(tr("Replay buffer"), &["t13", "semibold"]));
+        c.append(&card_title("download", tr("Replay buffer")));
         c.append(&wrap(
             tr("Keeps the last 2 min in memory (not on disk). F9 or Save replay saves them as a clip next to the recording, without stopping it."),
             &["t11", "muted"],
         ));
         c.append(&replay_note);
+        cards.append(&c);
+    }
+    {
+        let c = vbox(8);
+        c.add_css_class("perf-panel");
+        c.append(&card_title("pause", tr("Pause without breaking")));
+        c.append(&wrap(
+            tr("Pausing leaves the video and the sound out together; on resuming, the file goes on from a keyframe on the same clock, with no gap."),
+            &["t11", "muted"],
+        ));
         cards.append(&c);
     }
     {
@@ -278,25 +290,37 @@ pub fn view(
     body.append(&left);
 
     // right column: disk, nothing is lost, format, markers
-    let right = vbox(10);
+    // the design's column, every gap as drawn
+    let right = vbox(0);
     right.add_css_class("after-right");
-    // 420 as drawn: its wrapped texts would otherwise ask it to share the window's extra width
-    right.set_size_request(420, -1);
+    // 360 as drawn: its wrapped texts would otherwise ask it to share the window's extra width
+    right.set_size_request(360, -1);
     right.set_hexpand(false);
-    right.append(&label(tr("Disk"), &["t14", "semibold"]));
+    let disk_t = label(tr("Disk"), &["t14", "semibold"]);
+    line_height(&disk_t, 17);
+    right.append(&disk_t);
     let disk_path = label("", &["t11", "muted"]);
+    line_height(&disk_path, 13);
+    disk_path.set_margin_top(3);
     disk_path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     right.append(&disk_path);
     let bar = gtk::LevelBar::builder().min_value(0.0).max_value(1.0).build();
     bar.add_css_class("iso-disk");
+    bar.set_margin_top(13);
     right.append(&bar);
     let room = label("", &["t12", "semibold"]);
+    line_height(&room, 15);
+    room.set_margin_top(8);
     right.append(&room);
     let rate = label("", &["t11", "muted"]);
+    line_height(&rate, 13);
+    rate.set_margin_top(5);
     right.append(&rate);
     let safe = vbox(6);
     safe.add_css_class("perf-panel");
     safe.add_css_class("perf-capacity");
+    safe.set_margin_top(10);
+    safe.set_size_request(-1, 110);
     let sh = hbox(8);
     sh.append(&icon("shield", 14, &["teal-fg"]));
     sh.append(&label(tr("Nothing is lost"), &["t12", "semibold"]));
@@ -304,22 +328,27 @@ pub fn view(
     safe.append(&wrap(tr("Fragmented MP4: each file closes a piece about every 2 s. If the system goes down, you lose at most the last one, and Kalango Cast finishes the file when it opens."), &["t11", "text2"]));
     right.append(&safe);
     let fmt = label(&tr("Format").to_uppercase(), &["t11", "semibold", "muted", "caps"]);
-    fmt.set_margin_top(8);
+    line_height(&fmt, 12);
+    fmt.set_margin_top(16);
     right.append(&fmt);
     let fmt1 = label(tr("Fragmented MP4 (recommended)"), &["t12", "iso-field"]);
+    fmt1.set_margin_top(6);
     right.append(&fmt1);
     let fmt2 = label("", &["t12", "iso-field"]);
+    fmt2.set_margin_top(8);
     right.append(&fmt2);
     let mk = label(&tr("Markers").to_uppercase(), &["t11", "semibold", "muted", "caps"]);
-    mk.set_margin_top(8);
+    line_height(&mk, 12);
+    mk.set_margin_top(20);
     right.append(&mk);
     let markers = vbox(6);
+    markers.set_margin_top(10);
     right.append(&markers);
     let markers_note = wrap(tr("M or the flag marks this moment."), &["t11", "muted"]);
     right.append(&markers_note);
     body.append(&right);
     root.append(&body);
-    crate::ui::widgets::reflow(&body, 1300, vec![(right.clone().upcast(), 420)]);
+    crate::ui::widgets::reflow(&body, 1300, vec![(right.clone().upcast(), 360)]);
     crate::ui::widgets::reflow(&cards, 1100, vec![]);
 
     let update: Update = Rc::new(move |r: &Reading| {
@@ -407,8 +436,8 @@ pub const CSS: &str = r#"
 .iso-lane { min-height: 30px; border-radius: 4px; background: @k_sunken; }
 .iso-fill-video { border-radius: 4px; background: alpha(@k_accent, 0.35); }
 .iso-fill-audio { border-radius: 4px; background: alpha(@k_teal, 0.3); }
-.iso-field { padding: 8px 10px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
-levelbar.iso-disk trough { min-height: 8px; border-radius: 4px; background: @k_control2; border: none; }
+.iso-field { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
+levelbar.iso-disk trough { min-height: 10px; border-radius: 4px; background: @k_control2; border: none; }
 levelbar.iso-disk block.filled { border-radius: 4px; background: @k_accent; }
 button.after-btn.danger { background: @k_red; border-color: @k_red; color: @k_accent_fg; }
 "#;
