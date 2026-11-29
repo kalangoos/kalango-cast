@@ -312,6 +312,8 @@ pub trait Running: Send {
     fn cancel(self: Box<Self>) {
         let _ = self.stop();
     }
+    /// The start is published (running): a replacement may now take the old recording's place.
+    fn published(&self) {}
     /// Marks this moment of the recording.
     fn mark(&self, _label: &str) -> Result<cast_core::markers::Marker, String> {
         Err(tr("This recording does not take markers").into())
@@ -339,6 +341,9 @@ impl Running for Recorder {
     }
     fn cancel(self: Box<Self>) {
         Recorder::cancel(*self)
+    }
+    fn published(&self) {
+        Recorder::publish(self)
     }
     fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
         Recorder::mark(self, label)
@@ -387,6 +392,25 @@ enum Slot {
     Stopping { id: u64 },
 }
 
+/// A call counted while it is handled and answered.
+struct Answering<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Answering<'a> {
+    fn new(n: &'a std::sync::atomic::AtomicUsize) -> Answering<'a> {
+        n.fetch_add(1, Ordering::AcqRel);
+        Answering(n)
+    }
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// How long the daemon's end waits for the answers being written.
+const ANSWERS_WAIT: Duration = Duration::from_secs(2);
+
 /// Gives the place back when the stop or the finish of recording `id` ends, however it ends (a panic in it too): the
 /// place never stays taken, and who waits on it is woken.
 struct BackToIdle<'a> {
@@ -420,6 +444,8 @@ struct Core {
     changed: std::sync::Condvar,
     /// The final word of the last recording that failed (where what it recorded was kept), for a stop that waited.
     last_failed: Mutex<Option<(u64, String)>>,
+    /// Calls being handled or answered right now (the daemon's end waits for their answers to go out).
+    answering: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for Core {
@@ -433,6 +459,7 @@ impl Default for Core {
             shutting_down: AtomicBool::new(false),
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
+            answering: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -1192,6 +1219,7 @@ impl Daemon {
                     }
                     Ok(rec) => {
                         let status = rec.status();
+                        rec.published();
                         *slot = Slot::Running { id, rec, notified: false };
                         drop(slot);
                         self.emit(Event::RecordingStarted { path });
@@ -1389,6 +1417,8 @@ impl Daemon {
             if line.trim().is_empty() {
                 continue;
             }
+            // counted until its answer is written: the daemon's end waits for it (a stop's answer reaches its caller)
+            let _answering = Answering::new(&self.core.answering);
             if let Some(reply) = self.handle_from(Some(ctx), &line) {
                 let ok = writeln!(lock(&ctx.out), "{reply}").is_ok();
                 if !ok {
@@ -1411,14 +1441,18 @@ impl Daemon {
                         cancel.store(true, Ordering::Release);
                     }
                     *slot = s;
-                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| matches!(s, Slot::Starting { .. }));
+                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| {
+                        matches!(s, Slot::Starting { .. } | Slot::Stopping { .. } | Slot::Finishing { .. })
+                    });
                     None
                 }
                 s @ (Slot::Finishing { .. } | Slot::Stopping { .. }) => {
                     // a recording being stopped or finished: the process waits for it (its end, or its hidden copy, would
                     // be lost otherwise)
                     *slot = s;
-                    let _ = self.core.changed.wait_timeout_while(slot, FINISH_WAIT, |s| matches!(s, Slot::Finishing { .. } | Slot::Stopping { .. }));
+                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| {
+                        matches!(s, Slot::Starting { .. } | Slot::Stopping { .. } | Slot::Finishing { .. })
+                    });
                     None
                 }
                 Slot::Idle => None,
@@ -1426,6 +1460,11 @@ impl Daemon {
         };
         if let Some(r) = rec {
             let _ = r.stop();
+        }
+        // the answers of the calls under way go out before the process does (a stop's caller hears how it ended)
+        let end = Instant::now() + ANSWERS_WAIT;
+        while self.core.answering.load(Ordering::Acquire) > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -1435,7 +1474,7 @@ impl Daemon {
 pub const FINISH_WAIT: Duration = Duration::from_secs(30);
 
 /// How long `shutdown` waits for a cancelled start to end.
-pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(12);
+pub const SHUTDOWN_WAIT: Duration = FINISH_WAIT;
 
 /// A one-shot client: sends one request, returns the reply.
 pub fn request(socket: &Path, method: &str, params: Value) -> std::io::Result<Value> {
@@ -1503,6 +1542,7 @@ mod tests {
         stop_takes: Duration,
         stop_panics: bool,
         cancels: Arc<AtomicUsize>,
+        published: Arc<AtomicUsize>,
     }
 
     impl Running for Fake {
@@ -1515,6 +1555,9 @@ mod tests {
                 std::thread::sleep(takes);
                 halted.fetch_add(1, Ordering::SeqCst);
             })
+        }
+        fn published(&self) {
+            self.published.fetch_add(1, Ordering::SeqCst);
         }
         fn cancel(self: Box<Self>) {
             std::thread::sleep(self.stop_takes);
@@ -1629,11 +1672,12 @@ mod tests {
 
     #[test]
     fn status_and_stop_answer_while_a_start_is_under_way() {
-        let (stopped, cancels) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (stopped, cancels, published) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let fake = Fake {
             path: "/home/me/Videos/a.mp4".into(),
             stopped: stopped.clone(),
             cancels: cancels.clone(),
+            published: published.clone(),
             stop_takes: Duration::from_millis(300),
             ..Fake::default()
         };
@@ -1668,6 +1712,7 @@ mod tests {
         let r = starter.join().unwrap();
         assert_eq!(r["error"]["message"], tr("The start was cancelled"), "{r}");
         assert_eq!((cancels.load(Ordering::SeqCst), stopped.load(Ordering::SeqCst)), (1, 0));
+        assert_eq!(published.load(Ordering::SeqCst), 0, "a cancelled start is never published (its replacement never in place)");
         assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
     }
 
@@ -1769,6 +1814,47 @@ mod tests {
         let (r, at_its_end) = second.join().unwrap();
         assert_eq!(r["error"]["message"], tr("The recording was already being stopped"), "{r}");
         assert_eq!(at_its_end, 1, "the second stop waited for the first");
+    }
+
+    /// The event goes out while the place is still taken (a SIGTERM waiting on the place sees it delivered), and the
+    /// daemon's end waits for the answers being written.
+    #[test]
+    fn the_event_goes_out_before_the_place_is_given_back() {
+        let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let weak: Arc<std::sync::OnceLock<std::sync::Weak<Daemon>>> = Arc::default();
+        let (seen2, weak2) = (seen.clone(), weak.clone());
+        let published = Arc::new(AtomicUsize::new(0));
+        let fake = Arc::new(Mutex::new(Some(Fake { path: "/x/a.mp4".into(), published: published.clone(), ..Fake::default() })));
+        let d = Arc::new(
+            Daemon::default()
+                .with_consent(Consent::Allow)
+                .with_hook(Box::new(move |e| {
+                    let held = weak2.get().and_then(std::sync::Weak::upgrade).is_some_and(|d| !matches!(*lock(&d.core.slot), Slot::Idle));
+                    let kind = match e {
+                        Event::RecordingStopped { .. } => "stopped",
+                        Event::RecordingStarted { .. } => "started",
+                        _ => "other",
+                    };
+                    seen2.lock().unwrap().push((kind.to_string(), held));
+                }))
+                .with_starter(Arc::new(move |_, _| Ok(Box::new(fake.lock().unwrap().take().unwrap()) as Box<dyn Running>))),
+        );
+        let _ = weak.set(Arc::downgrade(&d));
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        assert_eq!(published.load(Ordering::SeqCst), 1, "a started recording is published (its replacement may take the place)");
+        assert!(call(&d, "record.stop", json!({})).get("result").is_some());
+        assert!(seen.lock().unwrap().iter().any(|(k, held)| k == "stopped" && *held), "{:?}", seen.lock().unwrap());
+        // an answer being written holds the end
+        d.core.answering.fetch_add(1, Ordering::AcqRel);
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            d2.core.answering.fetch_sub(1, Ordering::AcqRel);
+        });
+        let t0 = Instant::now();
+        d.shutdown();
+        assert!(t0.elapsed() >= Duration::from_millis(250), "it waited for the answer");
+        let _ = t.join();
     }
 
     /// A panic while a failed recording is finished gives the place back and still tells the person.

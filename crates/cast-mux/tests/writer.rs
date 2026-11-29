@@ -553,6 +553,20 @@ fn the_last_picture_lasts_until_the_stop() {
     w.end_at(9_500_000_000);
     w.finish().unwrap();
     assert!((end(&path) - 9.5).abs() < 0.01, "the picture lasts until the stop: {}", end(&path));
+    // the picture that went early is not a keyframe: never shown again on its own (a P-frame decoded twice would break
+    // the picture); the video ends where it went to disk
+    let path = dir.join("still-sound-p.mp4");
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    frame(&mut w, 0, true);
+    frame(&mut w, 33, false);
+    for t in (0..9500).step_by(20) {
+        w.write_audio(0, &[0xfc; 40], t * 1_000_000, 960).unwrap();
+    }
+    w.end_at(9_500_000_000);
+    w.finish().unwrap();
+    let v = cast_mux::inspect::inspect_file(&path).unwrap();
+    assert_eq!(v.video().map(|v| v.samples), Some(2), "no repeated P-frame");
+    assert!(end(&path) < 7.0, "{}", end(&path));
     // what a cancelled start created goes, only while it is ours
     let mine = dir.join("mine.mp4");
     let f = cast_mux::open_output(&mine, false).unwrap();

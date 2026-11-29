@@ -114,6 +114,8 @@ fn record(args: &[String]) {
         set
     };
     let rec = Recorder::start(o).unwrap_or_else(|e| fail(e));
+    // the person ran it: its replacement (if any) may take the old recording's place
+    rec.publish();
     let s = rec.status();
     if !json {
         eprintln!(

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -254,6 +254,39 @@ enum MuxMsg {
     Discard,
 }
 
+/// The writer's end: the media time it was stopped at (the last picture lasts until it), then the file is finished.
+fn finish_at(mux_tx: &SyncSender<MuxMsg>, end_ns: u64, mux: Option<JoinHandle<Result<Summary, String>>>) -> Result<Summary, String> {
+    let _ = mux_tx.send(MuxMsg::EndAt(end_ns));
+    let _ = mux_tx.send(MuxMsg::Finish);
+    mux.map(|m| m.join().unwrap_or_else(|_| Err("mux thread panicked".into()))).unwrap_or(Err(String::new()))
+}
+
+/// What a cancelled start created goes: the new file it opened at its name, or the hidden replacement (the old
+/// recording at that name is never touched). Only while it is still the file opened (`f`).
+fn undo_files(f: &std::fs::File, path: &std::path::Path, replacement: Option<&std::path::Path>) {
+    match replacement {
+        Some(tmp) => {
+            cast_mux::remove_if_ours(f, tmp);
+        }
+        None => {
+            cast_mux::remove_if_ours(f, path);
+        }
+    }
+}
+
+/// When the file at `path` is still the one written (`f`) after the writer failed, what was recorded is there but
+/// unfinished: said so, with what finishes it.
+fn unfinished_at_its_name(why: &str, f: &std::fs::File, path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let (m, there) = (f.metadata().ok()?, std::fs::symlink_metadata(path).ok()?);
+    (there.is_file() && there.ino() == m.ino() && there.dev() == m.dev()).then(|| {
+        trf(
+            "{why}: what was recorded is in {path}, unfinished; Kalango Cast's recovery finishes it (it looks in the recordings folder when the app opens)",
+            &[("why", why.to_string()), ("path", path.display().to_string())],
+        )
+    })
+}
+
 /// A keyframe every 2 s of media time, which is also the MP4 fragment length.
 const KEYFRAME_NS: u64 = 2_000_000_000;
 
@@ -295,6 +328,8 @@ impl Capture {
 }
 
 pub struct Recorder {
+    /// Set once the start is published: only then may a replacement take the old recording's place.
+    placeable: Arc<AtomicBool>,
     options: RecordOptions,
     counters: Arc<Counters>,
     capture: Arc<Capture>,
@@ -588,6 +623,9 @@ struct MuxExtras {
     iso_paths: Vec<PathBuf>,
     swap: Option<(PathBuf, PathBuf)>,
     markers: Option<Arc<MarkerBook>>,
+    /// The replacement may take the old recording's place only once this is set: the start was published (a start
+    /// still under way can be cancelled, and then the old one stays). None: at once.
+    placeable: Option<Arc<AtomicBool>>,
     /// Test seam: the writer fails after this many frames (a disk that fills up).
     #[cfg(test)]
     fail_after_frames: Option<u32>,
@@ -611,7 +649,8 @@ fn mux_thread(
     let (fail_after, mut frames_in) = (extras.fail_after_frames, 0u32);
     #[cfg(test)]
     let (fail_after_packets, mut packets_in) = (extras.fail_after_packets, 0u32);
-    let MuxExtras { mut replay, iso_paths, mut swap, markers, .. } = extras;
+    let MuxExtras { mut replay, iso_paths, mut swap, markers, placeable, .. } = extras;
+    let may_place = || placeable.as_ref().is_none_or(|p| p.load(Ordering::Acquire));
     let markers = markers.as_deref();
     // sound reached the file (a recording whose encoder lost every frame still has its sound)
     let mut wrote_audio = false;
@@ -713,7 +752,7 @@ fn mux_thread(
                             // the new recording takes the old one's place once its first fragment is ON DISK (synced):
                             // never before, so a start cancelled, a crash or a power cut in the first seconds loses
                             // nothing; the old recording stays until a playable new one exists
-                            if w.video_fragments() > 0 {
+                            if w.video_fragments() > 0 && may_place() {
                                 put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
                             }
                             let d = monotonic_ns().saturating_sub(arrived_ns);
@@ -746,7 +785,7 @@ fn mux_thread(
                         Ok(()) => {
                             wrote_audio = true;
                             // a cut on time (a still screen) can put the first fragment with video on disk: in place now
-                            if w.video_fragments() > 0 {
+                            if w.video_fragments() > 0 && may_place() {
                                 put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
                             }
                         }
@@ -829,7 +868,8 @@ fn mux_thread(
         }),
         (None, None) => Err(tr("No video frame arrived").into()),
     };
-    if finished.is_ok() && !(replacing && !wrote_frame) {
+    // (a start never published that ends anyway is kept beside the old recording below, never in its place)
+    if finished.is_ok() && !(replacing && !wrote_frame) && (!replacing || may_place()) {
         // a short recording that ended before its first fragment: finished (on disk) now, so it takes the old one's place now
         put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
         return finished;
@@ -1121,6 +1161,8 @@ impl Recorder {
         let mux_notify = notify.clone();
         let vnotify = notify.clone();
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let placeable = Arc::new(AtomicBool::new(false));
+        let p2 = placeable.clone();
         let mux = std::thread::Builder::new()
             .name("cast-mux".into())
             .spawn(move || {
@@ -1140,6 +1182,7 @@ impl Recorder {
                             iso_paths,
                             swap,
                             markers: Some(mux_markers),
+                            placeable: Some(p2),
                             #[cfg(test)]
                             fail_after_frames: None,
                             #[cfg(test)]
@@ -1228,6 +1271,7 @@ impl Recorder {
         };
         Ok(Recorder {
             audio_tracks: if audio.is_some() { targets.len() as u32 } else { 0 },
+            placeable,
             options,
             counters,
             output: ours.and_then(|f| f.try_clone().ok()),
@@ -1385,21 +1429,20 @@ impl Recorder {
         let _ = self.mux_tx.send(MuxMsg::Discard);
         let _ = self.mux.take().map(|m| m.join());
         if let Some(f) = &self.output {
-            cast_mux::remove_if_ours(f, &self.options.path);
-            if let Some(tmp) = &self.replacement {
-                cast_mux::remove_if_ours(f, tmp);
-            }
+            undo_files(f, &self.options.path, self.replacement.as_deref());
         }
+    }
+
+    /// The start is the person's now (published as running): a replacement may take the old recording's place.
+    pub fn publish(&self) {
+        self.placeable.store(true, Ordering::Release);
     }
 
     pub fn stop(mut self) -> Result<(Summary, Status), String> {
         self.capture.halt();
-        // the picture on screen when it stopped lasts until then (a still screen at the end)
-        if let Some(ns) = self.pauses.media_ns(&self.clock, monotonic_ns()).and_then(|n| u64::try_from(n).ok()) {
-            let _ = self.mux_tx.send(MuxMsg::EndAt(ns));
-        }
-        let _ = self.mux_tx.send(MuxMsg::Finish);
-        let summary = self.mux.take().map(|m| m.join().unwrap_or_else(|_| Err("mux thread panicked".into()))).unwrap_or(Err(String::new()));
+        // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
+        let end = self.pauses.media_now(&self.clock).max(0) as u64;
+        let summary = finish_at(&self.mux_tx, end, self.mux.take());
         // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
         let status = Status { recording: false, ..self.status() };
         if summary.is_err() {
@@ -1411,14 +1454,9 @@ impl Recorder {
                 }
                 cast_mux::remove_if_ours_and_unrecorded(f, &self.options.path);
                 // what was recorded is at its name but not finished (a full disk after it took its place): said so
-                if let (Err(why), Ok(m), Ok(there)) = (&summary, f.metadata(), std::fs::symlink_metadata(&self.options.path)) {
-                    use std::os::unix::fs::MetadataExt;
-                    if there.is_file() && there.ino() == m.ino() && there.dev() == m.dev() {
-                        let why = trf(
-                            "{why}: what was recorded is in {path}, unfinished; Kalango Cast finishes it the next time it opens",
-                            &[("why", why.clone()), ("path", self.options.path.display().to_string())],
-                        );
-                        return Err(why);
+                if let Err(why) = &summary {
+                    if let Some(said) = unfinished_at_its_name(why, f, &self.options.path) {
+                        return Err(said);
                     }
                 }
             }
@@ -2299,6 +2337,96 @@ mod tests {
         let dir = path.parent().unwrap();
         assert!(hidden_in(dir).is_empty(), "{:?}", hidden_in(dir));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A start still under way (not published) never puts its replacement in the old one's place, even with fragments on
+    /// disk: cancelled then, the old recording stays and nothing of the new one is left; published, it takes the place.
+    #[test]
+    fn a_replacement_waits_for_the_start_to_be_published() {
+        for publish in [false, true] {
+            let dir = scratch(if publish { "published" } else { "unpublished" });
+            let path = dir.join("a.mp4");
+            let old = [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old"].concat();
+            std::fs::write(&path, &old).unwrap();
+            let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
+            let held = file.try_clone().unwrap();
+            let placeable = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
+            let (rv, _) = mpsc::channel();
+            let (ra, _) = mpsc::channel();
+            let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+            let extras = MuxExtras { swap: Some((tmp.clone(), path.clone())), placeable: Some(placeable.clone()), ..MuxExtras::default() };
+            let mux = std::thread::spawn(move || {
+                mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+            });
+            tx.send(MuxMsg::Start(track())).unwrap();
+            for i in 0..150u64 {
+                tx.send(video(i * 33, i % 60 == 0)).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(std::fs::read(&path).unwrap(), old, "fragments on disk, but not published: the old one stays");
+            if publish {
+                placeable.store(true, Ordering::Release);
+                tx.send(video(150 * 33, false)).unwrap();
+                tx.send(MuxMsg::Finish).unwrap();
+                assert!(mux.join().unwrap().is_ok());
+                assert_ne!(std::fs::read(&path).unwrap(), old, "published: in place");
+            } else {
+                tx.send(MuxMsg::Discard).unwrap();
+                let _ = mux.join().unwrap();
+                undo_files(&held, &path, Some(&tmp));
+                assert_eq!(std::fs::read(&path).unwrap(), old, "cancelled: the old one stays");
+                assert!(!tmp.exists() && hidden_in(&dir).is_empty(), "{:?}", hidden_in(&dir));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A cancelled new recording's file goes; a replacement's undo never touches the file at the name. The stop's end
+    /// reaches the writer (the last picture lasts until it). A failure after the file took its name says it is there,
+    /// unfinished.
+    #[test]
+    fn the_recorders_end_its_undo_and_its_words() {
+        let dir = scratch("recorder-end");
+        let new = dir.join("n.mp4");
+        let f = cast_mux::open_output(&new, false).unwrap();
+        undo_files(&f, &new, None);
+        assert!(!new.exists(), "the new file of a cancelled start goes");
+        let kept = dir.join("k.mp4");
+        std::fs::write(&kept, b"the person's").unwrap();
+        let other = cast_mux::open_output(&dir.join("x.mp4"), false).unwrap();
+        undo_files(&other, &kept, Some(&dir.join("x.mp4")));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"the person's", "never the file at the name");
+        // even when the new one did take the name (it is ours there): undoing a replacement never deletes the file at
+        // the name (that would leave no recording at all)
+        let named = dir.join("r.mp4");
+        std::fs::write(&named, [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old"].concat()).unwrap();
+        let (rf, rtmp) = cast_mux::open_replacement(&named).unwrap();
+        std::fs::rename(&rtmp, &named).unwrap();
+        undo_files(&rf, &named, Some(&rtmp));
+        assert!(named.exists(), "the file at the name stays");
+        // the end time reaches the writer: a still frame lasts until it
+        let path = dir.join("still.mp4");
+        let file = cast_mux::open_output(&path, false).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(16);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras::default())
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(video(0, true)).unwrap();
+        tx.send(video(33, false)).unwrap();
+        assert!(finish_at(&tx, 3_000_000_000, Some(mux)).is_ok());
+        let end = cast_mux::inspect::inspect_file(&path).unwrap().video().map(|v| v.end_s()).unwrap_or(0.0);
+        assert!((end - 3.0).abs() < 0.01, "{end}");
+        // the words of a failure after the file took its name
+        let f = std::fs::File::open(&path).unwrap();
+        let said = unfinished_at_its_name("Disco cheio", &f, &path).expect("it is there");
+        assert!(said.contains("Disco cheio") && said.contains(&path.display().to_string()), "{said}");
+        assert!(unfinished_at_its_name("x", &f, &kept).is_none(), "another file at the name");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A replacement whose writer fails before it is in place leaves no hidden file, ISO ones included.
