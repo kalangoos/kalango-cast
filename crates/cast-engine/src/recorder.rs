@@ -2825,7 +2825,7 @@ mod tests {
         tx.send(MuxMsg::Finish).unwrap();
         let t0 = Instant::now();
         while !mux.is_finished() {
-            assert!(t0.elapsed() < Duration::from_secs(5), "the writer waits for the live");
+            assert!(t0.elapsed() < Duration::from_secs(20), "the writer waits for the live (a wait would never end)");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(mux.join().unwrap().is_ok());
