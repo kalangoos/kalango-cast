@@ -479,6 +479,7 @@
   "The studio cannot start now (no source, or the service is not ready).": "O estúdio não pode começar agora (sem fonte, ou o serviço não está pronto).",
   "The system approves the capture": "Captura aprovada pelo sistema",
   "The voice model did not answer: {why}": "O modelo de voz não respondeu: {why}",
+  "The voice model took longer than {s} s for one piece": "O modelo de voz levou mais de {s} s num pedaço",
   "These are the screens and windows the compositor offers. Pick one in the Studio and press Record.": "Estas são as telas e janelas que o compositor oferece. Escolha uma no Estúdio e aperte Gravar.",
   "This machine does not hold 720p60 with room": "Esta máquina não aguenta 720p60 com folga",
   "This machine holds {what}": "Esta máquina aguenta {what}",

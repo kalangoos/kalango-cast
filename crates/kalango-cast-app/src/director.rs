@@ -131,6 +131,9 @@ struct State {
     /// The moment of the last chapter proposed or marked (the cooldown).
     last_chapter: f64,
     recording: Option<PathBuf>,
+    /// Who the recording is (from the captions), and the recordings that ended (their late lines are dropped).
+    recording_id: Option<String>,
+    ended: Vec<String>,
     /// One recording's session: a new recording makes a new one, and an answer asked in an older one is dropped.
     session: u64,
     /// A question is out to the model (never two at once, also across sessions).
@@ -146,6 +149,8 @@ impl State {
             judged: -1.0,
             last_chapter: f64::NEG_INFINITY,
             recording: None,
+            recording_id: None,
+            ended: Vec::new(),
             session: 0,
             busy: false,
             last_summary: None,
@@ -159,7 +164,28 @@ impl State {
         if recording == self.recording {
             return false;
         }
-        *self = State { recording, session: self.session + 1, busy: self.busy, ..State::new() };
+        let mut ended = std::mem::take(&mut self.ended);
+        ended.extend(self.recording_id.take());
+        let skip = ended.len().saturating_sub(16);
+        ended.drain(..skip);
+        *self = State { recording, ended, session: self.session + 1, busy: self.busy, ..State::new() };
+        true
+    }
+
+    /// A caption line heard in recording `id` (its file `path`): a new recording starts a new session; a late line of
+    /// one that ended is dropped (false), never a reason to start over.
+    fn see_line(&mut self, id: &str, path: &Path) -> bool {
+        if self.ended.iter().any(|e| e == id) {
+            return false;
+        }
+        if self.recording_id.as_deref() != Some(id) {
+            let fresh = self.recording.as_deref() == Some(path) && self.recording_id.is_none() && self.lines.is_empty();
+            if !fresh {
+                self.see(None);
+            }
+            self.recording = Some(path.to_path_buf());
+            self.recording_id = Some(id.to_string());
+        }
         true
     }
 
@@ -169,6 +195,14 @@ impl State {
         self.busy = false;
         session == self.session
     }
+}
+
+/// Empties a list of rows (shows its "none" line again).
+fn clear(list: &gtk::Box, none: &impl IsA<gtk::Widget>) {
+    while let Some(c) = list.first_child() {
+        list.remove(&c);
+    }
+    none.set_visible(true);
 }
 
 /// The parameters of a mark (or unmark) for the recording it was meant for: the engine refuses it if that recording
@@ -490,16 +524,20 @@ pub fn page() -> gtk::Box {
     // what the captions hear during a recording
     {
         let (state, pump, proposals, no_proposal) = (state.clone(), pump.clone(), proposals.clone(), no_proposal.clone());
-        crate::captions::on_line(move |recording, at, text| {
+        let (done, no_done) = (done.clone(), no_done.clone());
+        crate::captions::on_line(move |id, recording, at, text| {
             {
                 let mut st = state.borrow_mut();
-                // a new recording starts a new session (the line says which one it was heard in)
-                if st.see(Some(recording.to_path_buf())) {
-                    // a new recording: the old one's proposals go (the engine would refuse them anyway)
-                    while let Some(c) = proposals.first_child() {
-                        proposals.remove(&c);
-                    }
-                    no_proposal.set_visible(true);
+                // a new recording starts a new session (the line says which one it was heard in); a late line of one
+                // that ended goes nowhere
+                let session = st.session;
+                if !st.see_line(id, recording) {
+                    return;
+                }
+                if st.session != session {
+                    // a new recording: the old one's proposals and chapters go (the engine would refuse them anyway)
+                    clear(&proposals, &no_proposal);
+                    clear(&done, &no_done);
                 }
                 st.lines.push((at, text.to_string()));
             }
@@ -512,6 +550,7 @@ pub fn page() -> gtk::Box {
     // the captions' state, as it changes
     {
         let (state, proposals, no_proposal) = (state.clone(), proposals.clone(), no_proposal.clone());
+        let (done, no_done) = (done.clone(), no_done.clone());
         let reading = Rc::new(Cell::new(false));
         glib::timeout_add_seconds_local(2, move || {
             // only while the captions listen or proposals wait (otherwise there is nothing to keep up to date)
@@ -522,6 +561,7 @@ pub fn page() -> gtk::Box {
                 return glib::ControlFlow::Continue;
             }
             let (state, proposals, no_proposal, reading) = (state.clone(), proposals.clone(), no_proposal.clone(), reading.clone());
+            let (done, no_done) = (done.clone(), no_done.clone());
             off_thread(
                 || {
                     call_engine("record.status", json!({}))
@@ -533,11 +573,9 @@ pub fn page() -> gtk::Box {
                     let Some(now) = r else { return };
                     let mut st = state.borrow_mut();
                     if now.is_some() && st.see(now) {
-                        // a new recording: the old one's proposals go (the engine would refuse them anyway)
-                        while let Some(c) = proposals.first_child() {
-                            proposals.remove(&c);
-                        }
-                        no_proposal.set_visible(true);
+                        // a new recording: the old one's proposals and chapters go (the engine would refuse them anyway)
+                        clear(&proposals, &no_proposal);
+                        clear(&done, &no_done);
                     }
                 },
             );
@@ -618,7 +656,7 @@ mod tests {
             "deixe a massa descansar por uma hora",
         ];
         for (i, f) in falas.iter().enumerate() {
-            crate::captions::tell(Path::new("/v/aula.mp4"), i as f64 * 4.0, f);
+            crate::captions::tell("1-1", Path::new("/v/aula.mp4"), i as f64 * 4.0, f);
         }
         let prefix = tr("New subject at {time}: {title}").split("{time}").next().unwrap().to_string();
         let ctx = glib::MainContext::default();
@@ -661,6 +699,22 @@ mod tests {
         st.busy = true;
         assert!(st.answered(now), "an answer about this recording counts");
         assert!(!st.see(Some(PathBuf::from("/v/b.mp4"))), "the same recording is the same session");
+    }
+
+    /// A late caption line of a recording that ended is dropped, never a new session; a line of a new one starts its own.
+    #[test]
+    fn a_late_line_of_an_ended_recording_is_dropped() {
+        let mut st = State::new();
+        assert!(st.see_line("a", Path::new("/v/a.mp4")));
+        st.lines = lines(&[0.0]);
+        assert!(st.see_line("b", Path::new("/v/b.mp4")), "a new recording");
+        let session = st.session;
+        st.lines = lines(&[0.0, 4.0]);
+        assert!(!st.see_line("a", Path::new("/v/a.mp4")), "a late line of A");
+        assert_eq!((st.session, st.lines.len()), (session, 2), "B's session goes on");
+        // the same file name, a new recording (another identity): its own session
+        assert!(st.see_line("a2", Path::new("/v/a.mp4")));
+        assert_ne!(st.session, session);
     }
 
     /// A mark carries the recording it is meant for (the engine refuses it if that one is over).

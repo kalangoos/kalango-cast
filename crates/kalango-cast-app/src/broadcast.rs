@@ -21,8 +21,15 @@ use serde_json::{json, Value};
 use crate::planned::{caps, empty_panel, header, off_switches, page_root, wrap};
 use crate::ui::widgets::{hbox, icon, label, vbox};
 
+/// The key never shows (logs, panics, test failures).
+impl std::fmt::Debug for Dest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dest").field("name", &self.name).field("url", &self.url).field("key", &"…").field("on", &self.on).finish()
+    }
+}
+
 /// One destination as the person set it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Dest {
     pub name: String,
     pub url: String,
@@ -174,6 +181,11 @@ impl Row {
 fn call(method: &'static str, timeout: Duration) -> Result<Value, String> {
     let socket = crate::client::default_socket().ok_or_else(|| tr("not connected to the service").to_string())?;
     crate::client::call(&socket, method, json!({}), timeout).map_err(|e| e.message())
+}
+
+/// Whether a `live.status` answer has a destination still on (connecting, live or reconnecting).
+pub fn is_on(v: &serde_json::Value) -> bool {
+    v["live"].as_array().is_some_and(|a| a.iter().any(|d| d["state"].as_str().is_some_and(|s| s != "stopped")))
 }
 
 pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
@@ -403,13 +415,29 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
             }
         })
     };
+    // a live may be on already (the app opened again during one): the engine says, at once
     {
-        let (live_on, show) = (live_on.clone(), show.clone());
+        let (set_live, show) = (set_live.clone(), show.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(call("live.status", Duration::from_secs(2)));
+        });
+        glib::spawn_future_local(async move {
+            if let Ok(Ok(v)) = rx.recv().await {
+                if is_on(&v) {
+                    set_live(true);
+                    show(&v);
+                }
+            }
+        });
+    }
+    {
+        let (live_on, show, set_live) = (live_on.clone(), show.clone(), set_live.clone());
         let busy = Rc::new(Cell::new(false));
         glib::timeout_add_seconds_local(1, move || {
             if live_on.get() && !busy.get() {
                 busy.set(true);
-                let (show, busy) = (show.clone(), busy.clone());
+                let (show, busy, set_live) = (show.clone(), busy.clone(), set_live.clone());
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
                     let _ = tx.send_blocking(call("live.status", Duration::from_secs(2)));
@@ -417,6 +445,10 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
                 glib::spawn_future_local(async move {
                     if let Ok(Ok(v)) = rx.recv().await {
                         show(&v);
+                        // it ended elsewhere (the recording stopped, the engine ended it): said so
+                        if !is_on(&v) {
+                            set_live(false);
+                        }
                     }
                     busy.set(false);
                 });
@@ -486,6 +518,15 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
 
 #[cfg(test)]
 mod tests {
+    /// The key never shows in a debug print; a live is on while any destination is not stopped.
+    #[test]
+    fn the_key_stays_out_and_the_state_is_read() {
+        let d = Dest { name: "YouTube".into(), url: "rtmps://a/live2".into(), key: "segredo-123".into(), ..Dest::default() };
+        assert!(!format!("{d:?}").contains("segredo"));
+        assert!(is_on(&serde_json::json!({"live": [{"state": "stopped"}, {"state": "live"}]})));
+        assert!(!is_on(&serde_json::json!({"live": [{"state": "stopped"}]})));
+        assert!(!is_on(&serde_json::json!({"live": []})));
+    }
     use super::*;
 
     #[test]

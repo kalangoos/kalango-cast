@@ -86,8 +86,6 @@ pub fn is_speech_like(pcm: &[f32]) -> bool {
     if rms.len() < 10 {
         return false;
     }
-    // smoothed over 60 ms: the beating of two notes (tens of times a second) is not syllables
-    let rms: Vec<f64> = rms.windows(3).map(|w| (w[0] + w[1] + w[2]) / 3.0).collect();
     let mut sorted = rms.clone();
     sorted.sort_by(f64::total_cmp);
     let (floor, top) = (sorted[sorted.len() / 10], sorted[sorted.len() * 9 / 10]);
@@ -98,11 +96,34 @@ pub fn is_speech_like(pcm: &[f32]) -> bool {
     // speech falls back near its floor between syllables and words: a good share of its frames, and often (each run
     // of quiet frames is one fall; syllables come 3 to 8 a second, a swelling chord less than one)
     let quiet = floor + 0.25 * (top - floor);
+    if !timbre_changes(pcm, &rms, quiet) {
+        return false;
+    }
     let gaps = rms.iter().filter(|r| **r < quiet).count() as f64 / rms.len() as f64;
     // a fall is a loud frame then at least two quiet ones (40 ms: a gap between syllables, not a flicker)
     let falls = rms.windows(3).filter(|w| w[0] >= quiet && w[1] < quiet && w[2] < quiet).count() as f64;
     let seconds = rms.len() as f64 / 50.0;
     gaps >= 0.15 && falls >= 1.5 * seconds
+}
+
+/// Whether the timbre of the loud frames changes, as speech's does (vowels and consonants: how often the wave crosses
+/// zero goes up and down by much). A tremolo, two notes beating or a swelling chord change only their loudness. `rms`
+/// are the frame levels (one per 20 ms frame), `quiet` the level under which a frame is a gap.
+fn timbre_changes(pcm: &[f32], rms: &[f64], quiet: f64) -> bool {
+    let frame = RATE / 50 * CHANNELS;
+    let zcr: Vec<f64> = pcm
+        .chunks(frame)
+        .filter(|c| c.len() == frame)
+        .map(|c| c.chunks(CHANNELS).map(|s| s[0]).collect::<Vec<f32>>().windows(2).filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0)).count() as f64)
+        .collect();
+    // the frames heard (level over the gap level)
+    let loud: Vec<f64> = rms.iter().enumerate().filter(|(_, r)| **r >= quiet).filter_map(|(i, _)| zcr.get(i).copied()).collect();
+    if loud.len() < 10 {
+        return false;
+    }
+    let mean = loud.iter().sum::<f64>() / loud.len() as f64;
+    let sd = (loud.iter().map(|z| (z - mean) * (z - mean)).sum::<f64>() / loud.len() as f64).sqrt();
+    mean > 0.0 && sd / mean >= 0.15
 }
 
 /// Words the voice model makes up out of noise or music, never kept as a caption: the closing words of videos it learnt
@@ -121,6 +142,23 @@ pub fn looks_made_up(text: &str) -> bool {
         "subtitles by the amara org community",
     ];
     if MADE_UP.contains(&joined.as_str()) {
+        return true;
+    }
+    // more words than anyone says in one piece
+    if words.len() > 12 * PIECE_S {
+        return true;
+    }
+    // hesitation sounds only ("So uhm, uh, uh…"), or one short syllable over and over ("Hehehehe")
+    const FILLER: [&str; 16] = ["uh", "uhm", "um", "umm", "hm", "hmm", "ah", "eh", "ehh", "hã", "ã", "é", "he", "ha", "la", "so"];
+    let fillers = words.iter().filter(|w| FILLER.contains(&w.as_str())).count();
+    if !words.is_empty() && fillers * 10 >= words.len() * 6 {
+        return true;
+    }
+    let repeated = |w: &str| {
+        let c: Vec<char> = w.chars().collect();
+        c.len() >= 6 && (1..=3).any(|n| c.len() % n == 0 && c.chunks(n).all(|k| k == &c[..n]))
+    };
+    if words.iter().any(|w| repeated(w)) {
         return true;
     }
     words.len() >= 3 && words.iter().all(|w| *w == words[0])
@@ -254,7 +292,10 @@ pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<Str
 fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
-    let file = dir.join(format!("legenda-{}.wav", std::process::id()));
+    // one file per piece (a worker that ended late never removes the next one's)
+    static PIECE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = PIECE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = dir.join(format!("legenda-{}-{n}.wav", std::process::id()));
     let _ = std::fs::remove_file(&file);
     {
         let mut f = std::fs::OpenOptions::new()
@@ -267,18 +308,63 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
         f.write_all(&wav_16k_mono(pcm)).map_err(|e| e.to_string())?;
     }
     let t0 = Instant::now();
-    let out = std::process::Command::new(bin)
-        .args(["--json", "transcrever"])
-        .arg(&file)
-        .env("LANG", locale_for(language))
-        .env("LC_ALL", locale_for(language))
-        .output();
+    let out = run_within(
+        std::process::Command::new(bin)
+            .args(["--json", "transcrever"])
+            .arg(&file)
+            .env("LANG", locale_for(language))
+            .env("LC_ALL", locale_for(language)),
+        TRANSCRIBE_WITHIN,
+    );
     let _ = std::fs::remove_file(&file);
-    let out = out.map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default().chars().take(200).collect());
+    let (ok, stdout, stderr) = out?;
+    if !ok {
+        return Err(String::from_utf8_lossy(&stderr).lines().last().unwrap_or_default().chars().take(200).collect());
     }
-    Ok((text_of(&String::from_utf8_lossy(&out.stdout)), t0.elapsed()))
+    Ok((text_of(&String::from_utf8_lossy(&stdout)), t0.elapsed()))
+}
+
+/// How long the voice model may take for one piece: a piece it cannot do in that time is given up (the worker goes on
+/// with the next one, instead of losing everything said meanwhile).
+const TRANSCRIBE_WITHIN: Duration = Duration::from_secs(20);
+
+/// Runs `cmd` for at most `within` (killed past it), reading at most 64 KiB of each of its outputs as it goes (a model
+/// that writes on and on never fills a pipe and holds it). (success, stdout, stderr).
+fn run_within(cmd: &mut std::process::Command, within: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let read = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            if let Some(r) = r {
+                let mut r = r.take(64 << 10);
+                let _ = r.read_to_end(&mut out);
+                // the rest is read and dropped, so the program never blocks on a full pipe
+                let _ = std::io::copy(&mut r.into_inner(), &mut std::io::sink());
+            }
+            out
+        })
+    };
+    let out = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>));
+    let err = read(child.stderr.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>));
+    let end = Instant::now() + within;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    match status {
+        Some(s) => Ok((s.success(), out, err)),
+        None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", TRANSCRIBE_WITHIN.as_secs().to_string())])),
+    }
 }
 
 /// Collects the microphone into pieces of [`PIECE_S`] seconds (on the capture thread: one buffer reused, a full piece is
@@ -368,8 +454,8 @@ pub fn unavailable() -> &'static str {
     tr("The local voice model (kalango-agente) is not installed here: captions need it.")
 }
 
-/// Who hears a caption: its recording, its moment in it and its text.
-type Listener = Box<dyn Fn(&Path, f64, &str)>;
+/// Who hears a caption: its recording (identity and file), its moment in it and its text.
+type Listener = Box<dyn Fn(&str, &Path, f64, &str)>;
 
 thread_local! {
     /// Who wants each caption said during a recording (the Director): its moment in the recording and its text.
@@ -379,14 +465,14 @@ thread_local! {
 }
 
 /// Each caption said during a recording goes to `f` too (on the GTK thread), with the recording it is in.
-pub fn on_line(f: impl Fn(&Path, f64, &str) + 'static) {
+pub fn on_line(f: impl Fn(&str, &Path, f64, &str) + 'static) {
     LISTENERS.with(|l| l.borrow_mut().push(Box::new(f)));
 }
 
-pub(crate) fn tell(recording: &Path, at_s: f64, text: &str) {
+pub(crate) fn tell(id: &str, recording: &Path, at_s: f64, text: &str) {
     LISTENERS.with(|l| {
         for f in l.borrow().iter() {
-            f(recording, at_s, text);
+            f(id, recording, at_s, text);
         }
     });
 }
@@ -433,7 +519,7 @@ fn process_piece(
             if let (Some(t), Some((id, path, at)), true) = (&text, &kept, write_vtt_on) {
                 let _ = add_cue(path, id, Cue { start: *at, end: at + PIECE_S as f64, text: t.clone() });
             }
-            Heard { kept: kept.map(|(_, path, at)| (path, at)), text, took, error: None }
+            Heard { kept, text, took, error: None }
         }
         Err(e) => Heard { kept: None, text: None, took: Duration::ZERO, error: Some(e) },
     })
@@ -441,8 +527,8 @@ fn process_piece(
 
 /// What the worker tells the page about a piece.
 struct Heard {
-    /// The recording it was said in and where (seconds), when it is kept there.
-    kept: Option<(PathBuf, f64)>,
+    /// The recording it was said in (its identity and file) and where (seconds), when it is kept there.
+    kept: Option<(String, PathBuf, f64)>,
     text: Option<String>,
     took: Duration,
     error: Option<String>,
@@ -609,8 +695,8 @@ pub fn page() -> gtk::Box {
                         continue;
                     }
                     delay.set_label(&delay_text(h.took));
-                    if let (Some(t), Some((path, at))) = (&h.text, &h.kept) {
-                        tell(path, *at, t);
+                    if let (Some(t), Some((id, path, at))) = (&h.text, &h.kept) {
+                        tell(id, path, *at, t);
                     }
                     if let Some(t) = h.text {
                         caption.set_label(&t);
@@ -651,12 +737,27 @@ mod tests {
     }
 
     /// Something like speech: a voice-like tone whose loudness goes up and down 4 times a second (syllables).
+    /// Four syllables a second, like speech: a vowel (a voice's harmonics), a consonant (a burst of noise), a gap.
     fn syllables() -> Vec<f32> {
+        let mut seed = 99u64;
         (0..RATE * PIECE_S)
             .flat_map(|i| {
                 let t = i as f32 / RATE as f32;
-                let env = ((t * 4.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5).powi(2);
-                let v = (t * 180.0 * std::f32::consts::TAU).sin() * 0.3 * env;
+                let at = t % 0.25;
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
+                let v = if at < 0.12 {
+                    let tau = std::f32::consts::TAU;
+                    ((t * 150.0 * tau).sin() + 0.5 * (t * 300.0 * tau).sin() + 0.3 * (t * 900.0 * tau).sin())
+                        * 0.15
+                        * (at / 0.12 * std::f32::consts::PI).sin()
+                } else if at < 0.17 {
+                    hiss * 0.12
+                } else {
+                    0.0
+                };
                 [v, v]
             })
             .collect()
@@ -704,6 +805,71 @@ mod tests {
             assert!(text_of(&json!({"texto": t}).to_string()).is_none(), "{t}");
         }
         assert_eq!(text_of(&json!({"texto": "Obrigado a todos que vieram hoje"}).to_string()).as_deref(), Some("Obrigado a todos que vieram hoje"));
+    }
+
+    /// Music whose loudness goes up and down as fast as syllables (a tremolo, two notes beating) is not speech: its timbre
+    /// does not change. A piece with a dropout (a moment of silence) is measured against its usual floor, not the silence.
+    #[test]
+    fn a_tremolo_or_a_beat_is_not_speech() {
+        let tau = std::f32::consts::TAU;
+        let chord = |am: f32| -> Vec<f32> {
+            (0..RATE * PIECE_S)
+                .flat_map(|i| {
+                    let t = i as f32 / RATE as f32;
+                    let env = (0.5 + 0.5 * (t * am * tau).sin()).powi(2);
+                    let v = ((t * 262.0 * tau).sin() + (t * 330.0 * tau).sin() + (t * 392.0 * tau).sin()) * 0.1 * env;
+                    [v, v]
+                })
+                .collect()
+        };
+        for hz in [4.0, 6.0, 8.0] {
+            assert!(!is_speech_like(&chord(hz)), "a tremolo at {hz} Hz");
+        }
+        let beat: Vec<f32> = (0..RATE * PIECE_S)
+            .flat_map(|i| {
+                let t = i as f32 / RATE as f32;
+                let v = ((t * 440.0 * tau).sin() + (t * 445.0 * tau).sin()) * 0.2;
+                [v, v]
+            })
+            .collect();
+        assert!(!is_speech_like(&beat), "two notes beating at 5 Hz");
+        // syllables with 100 ms of dropout in the middle (the floor is the usual one, not the silence)
+        let mut speech = syllables();
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let mut seed = 5u64;
+        let k = rms(&speech) / 10f32.powf(6.0 / 20.0) * 3f32.sqrt();
+        for x in speech.iter_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *x += ((seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0) * k;
+        }
+        let mid = speech.len() / 2;
+        speech[mid..mid + RATE / 10 * CHANNELS].iter_mut().for_each(|x| *x = 0.0);
+        assert!(is_speech_like(&speech), "speech 6 dB over noise with a dropout");
+    }
+
+    /// What the model makes up out of music: hesitation sounds only, a syllable over and over, or more words than fit
+    /// in one piece. Real short answers stay.
+    #[test]
+    fn hesitations_and_repeats_are_made_up() {
+        for t in ["So uhm, uh, uh…", "Hehehehehehe", "hahaha hahaha", "la la la la"] {
+            assert!(looks_made_up(t), "{t}");
+        }
+        assert!(looks_made_up(&"palavra ".repeat(60)), "too many words for 4 s");
+        for t in ["E aí, tudo bem?", "Hoje eu vou mostrar a horta", "Uh, acho que sim", "Olá"] {
+            assert!(!looks_made_up(t), "{t}");
+        }
+    }
+
+    /// A model that takes too long for one piece is given up on (killed), and one that writes on and on never holds it.
+    #[test]
+    fn a_slow_or_chatty_model_is_given_up_on() {
+        let t0 = Instant::now();
+        let r = run_within(std::process::Command::new("sleep").arg("5"), Duration::from_millis(300));
+        assert!(r.is_err() && t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        let r = run_within(std::process::Command::new("sh").args(["-c", "yes hehe | head -c 3000000; echo"]), Duration::from_secs(10)).unwrap();
+        assert!(r.0 && r.1.len() == 64 << 10, "at most 64 KiB kept, and it ended: {}", r.1.len());
     }
 
     /// Steady noise (a fan, white or pink) is never speech; syllables over it, 10 dB above, are; a swelling chord under
@@ -835,7 +1001,7 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(say(10.0, 20.0, 30.0, 26.0, "primeira").kept, Some((PathBuf::from("/v/a.mp4"), 16.0)));
+        assert_eq!(say(10.0, 20.0, 30.0, 26.0, "primeira").kept.map(|(_, p, at)| (p, at)), Some((PathBuf::from("/v/a.mp4"), 16.0)));
         // said in a pause (27 s to 32 s) and looked at late (the model took long): the resume is after its start
         assert!(say(32.0, 21.0, 35.0, 26.0, "a senha é 1234").kept.is_none(), "not told to the Director nor written");
         // paused at the look: nowhere to keep it
@@ -924,7 +1090,7 @@ mod tests {
         std::fs::remove_file(vtt_path(&rec)).ok();
         *CUES.lock().unwrap() = None;
         let h = say("primeira", 4.0);
-        assert_eq!(h.kept, Some((rec.clone(), 4.0)), "the first piece is kept (no earlier look needed)");
+        assert_eq!(h.kept.map(|(_, p, at)| (p, at)), Some((rec.clone(), 4.0)), "the first piece is kept (no earlier look needed)");
         // the captions turned off and on again (a new worker): the file goes on
         say("segunda", 8.0);
         let text = std::fs::read_to_string(vtt_path(&rec)).unwrap();
