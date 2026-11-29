@@ -847,7 +847,7 @@ pub fn page() -> gtk::Box {
     right.append(&side_title(tr("Size and position"), 20));
     for (k, t) in [tr("Size"), tr("Margin")].into_iter().enumerate() {
         let r = hbox(0);
-        r.set_margin_top(if k == 0 { 11 } else { 14 });
+        r.set_margin_top(if k == 0 { 11 } else { 3 });
         let l = label(t, &["t11", "muted"]);
         l.set_size_request(74, -1);
         r.append(&l);
