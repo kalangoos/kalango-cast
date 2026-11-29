@@ -121,6 +121,11 @@ impl Service {
         self.secret.as_deref()
     }
 
+    /// The pid of the daemon this app started (the only process its secret goes to).
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     /// Whether this app started the daemon (and so stops it on exit).
     pub fn started_by_app(&self) -> bool {
         self.child.is_some()

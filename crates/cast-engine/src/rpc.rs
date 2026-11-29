@@ -262,6 +262,8 @@ struct Pending {
     what: String,
     /// The request that was held (its parameters, as text): the approval is for this one only.
     fingerprint: String,
+    /// Who asked (its process): the approval is for it, or for whoever shows the request's id (which only it was given).
+    requester: Option<u32>,
     created: Instant,
     approved: bool,
     wrong: u32,
@@ -270,11 +272,14 @@ struct Pending {
 }
 
 /// What a used-up approval was, to give it back after an environment failure.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Approval {
     /// When the person gave it (the first approval's clock; a restore does not renew it).
     created: Instant,
     restored: bool,
+    /// The request's id and who asked: a restored approval stays theirs.
+    id: String,
+    requester: Option<u32>,
 }
 
 /// The write side of a connection, shared between its own thread (replies) and the daemon (pushed events).
@@ -284,6 +289,8 @@ type SharedOut = Arc<Mutex<UnixStream>>;
 pub struct ConnCtx {
     id: u64,
     uid: Option<u32>,
+    /// The peer's process (`SO_PEERCRED`): who asked for a recording the person approves.
+    pid: Option<u32>,
     out: SharedOut,
 }
 
@@ -947,7 +954,7 @@ impl Daemon {
 
     /// Holds a request until the person approves it, or lets it through when it was approved (once) or consent is
     /// not asked for.
-    fn check_consent(&self, fingerprint: String, what: String) -> Result<Option<Approval>, RpcError> {
+    fn check_consent(&self, fingerprint: String, what: String, requester: Option<u32>, shown_id: Option<&str>) -> Result<Option<Approval>, RpcError> {
         if self.consent == Consent::Allow {
             return Ok(None);
         }
@@ -959,11 +966,18 @@ impl Daemon {
                 *slot = None;
             }
         }
+        // the request is the one held when it comes from who asked, or shows the id only who asked was given
+        let theirs = |p: &Pending| p.requester == requester || shown_id.is_some_and(|i| i == p.id);
         match slot.as_ref() {
-            Some(p) if p.approved && p.fingerprint == fingerprint => {
-                let used = Approval { created: p.created, restored: p.restored };
+            Some(p) if p.approved && p.fingerprint == fingerprint && theirs(p) => {
+                let used = Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester };
                 *slot = None;
                 return Ok(Some(used));
+            }
+            // the same request from another program: the person's answer is not for it (it gets no code and no id,
+            // and the held one stays)
+            Some(p) if p.fingerprint == fingerprint && !theirs(p) => {
+                return Err((CONSENT_REQUIRED, tr("A request like this one, from another program, is waiting for the person").to_string()));
             }
             // asked already, still waiting: no new code, no new notice
             Some(p) if !p.approved && p.fingerprint == fingerprint => {}
@@ -979,6 +993,7 @@ impl Daemon {
                     id: id.clone(),
                     what: what.clone(),
                     fingerprint,
+                    requester,
                     created: Instant::now(),
                     approved: false,
                     wrong: 0,
@@ -1020,15 +1035,16 @@ impl Daemon {
         if used.restored || used.created.elapsed() > self.limits.ttl {
             return;
         }
-        let (Ok(token), Ok(id)) = (new_token(), new_token()) else { return };
+        let Ok(token) = new_token() else { return };
         {
             let mut slot = lock(&self.pending);
             if slot.is_none() {
                 *slot = Some(Pending {
                     token,
-                    id: id[..16].to_string(),
+                    id: used.id,
                     what,
                     fingerprint,
+                    requester: used.requester,
                     created: used.created,
                     approved: true,
                     wrong: 0,
@@ -1145,7 +1161,7 @@ impl Daemon {
                     }
                     let _ = rec.stop();
                 }
-                let used = self.check_consent(fp.clone(), what.clone())?;
+                let used = self.check_consent(fp.clone(), what.clone(), ctx.and_then(|c| c.pid), params.get("request_id").and_then(Value::as_str))?;
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
                     let mut slot = lock(&self.core.slot);
@@ -1364,7 +1380,7 @@ impl Daemon {
     fn client(&self, conn: UnixStream, cred: Option<(u32, u32)>) {
         let Ok(clone) = conn.try_clone() else { return };
         let out: SharedOut = Arc::new(Mutex::new(clone));
-        let ctx = ConnCtx { id: self.next_conn.fetch_add(1, Ordering::Relaxed), uid: cred.map(|c| c.1), out: out.clone() };
+        let ctx = ConnCtx { id: self.next_conn.fetch_add(1, Ordering::Relaxed), uid: cred.map(|c| c.1), pid: cred.map(|c| c.0), out: out.clone() };
         // a panic while serving ends this connection only, and it stops being the handler
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.serve_connection(conn, &ctx)));
         self.connection_closed(ctx.id);
@@ -2630,7 +2646,7 @@ mod tests {
     fn conn(id: u64, uid: u32) -> (ConnCtx, BufReader<UnixStream>) {
         let (a, b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        (ConnCtx { id, uid: Some(uid), out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
+        (ConnCtx { id, uid: Some(uid), pid: Some(10_000 + id as u32), out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
     }
 
     fn call_from(d: &Daemon, c: &ConnCtx, method: &str, params: Value) -> Value {
@@ -2716,6 +2732,45 @@ mod tests {
             true,
             "the same one may repeat"
         );
+    }
+
+    /// The person's approval is for the program that asked: another program sending the very same request neither uses
+    /// it nor learns the request's id; the one that asked can, and so can whoever shows the id (only it was given it).
+    #[test]
+    fn an_approval_is_for_who_asked() {
+        let dir = scratch("approval-owner");
+        let (d, log) = daemon(Consent::Ask);
+        let params = start_params(&dir.join("a.mp4"));
+        let (asker, _a) = conn(1, my_uid());
+        let (other, _o) = conn(2, my_uid());
+        let first = call_from(&d, &asker, "record.start", params.clone());
+        assert_eq!(first["error"]["code"], CONSENT_REQUIRED);
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        // another program, the same request while it waits: no id for it
+        let peek = call_from(&d, &other, "record.start", params.clone());
+        assert_eq!(peek["error"]["code"], CONSENT_REQUIRED);
+        assert!(peek["error"]["data"].get("request_id").is_none(), "{peek}");
+        assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
+        // after the yes: the other program does not get to use it
+        let stolen = call_from(&d, &other, "record.start", params.clone());
+        assert_eq!(stolen["error"]["code"], CONSENT_REQUIRED, "{stolen}");
+        let mut with_wrong = params.clone();
+        with_wrong["request_id"] = json!("0123456789abcdef");
+        assert_eq!(call_from(&d, &other, "record.start", with_wrong)["error"]["code"], CONSENT_REQUIRED);
+        // whoever shows the id (the program that asked, run again) does
+        let mut shown = params.clone();
+        shown["request_id"] = json!(id);
+        let ok = call_from(&d, &other, "record.start", shown);
+        // past the person's consent (it goes on to the compositor, absent in a test)
+        assert_ne!(ok["error"]["code"], CONSENT_REQUIRED, "{ok}");
+        // a start that failed for the environment gives the approval back once: still the asker's (same id), so a third
+        // program without the id does not get it
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.restored && p.id == id), "given back to who asked");
+        let (third, _t) = conn(3, my_uid());
+        assert_eq!(call_from(&d, &third, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        // the program that asked uses it again with no id: it is its own
+        assert_ne!(call_from(&d, &asker, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -292,7 +292,8 @@ pub enum Msg {
     HandlerUnavailable(String),
     /// We are the registered consent handler.
     HandlerRegistered,
-    Allow,
+    /// "Allow" on the request whose id this is (the one that was on the screen when it was pressed).
+    Allow(String),
     Deny,
     Approved,
     ApproveFailed(String),
@@ -526,8 +527,9 @@ impl Model {
             }
             Msg::HandlerUnavailable(why) => self.handler_problem = Some(why),
             Msg::HandlerRegistered => self.handler_problem = None,
-            Msg::Allow => {
-                if let Some((req, _)) = self.consent_dialog() {
+            Msg::Allow(shown) => {
+                // only the request that was on the screen: one that replaced it meanwhile was never seen
+                if let Some((req, _)) = self.consent_dialog().filter(|(r, _)| r.request_id == shown) {
                     let req = req.clone();
                     let token = req.token.clone();
                     // our own start: the same record.start is re-sent when the daemon confirms the approval
@@ -688,6 +690,11 @@ pub fn stopped(v: &serde_json::Value) -> Msg {
 
 #[cfg(test)]
 mod tests {
+    /// "Allow" on the request the dialog shows now.
+    fn allow_shown(m: &super::Model) -> super::Msg {
+        super::Msg::Allow(m.consent_dialog().map(|(r, _)| r.request_id.clone()).unwrap_or_default())
+    }
+
     use super::*;
 
     fn ready() -> Model {
@@ -726,7 +733,8 @@ mod tests {
         assert!(own, "the id matches the one the daemon gave our record.start");
         assert_eq!(r.token, "t0k3n");
         assert!(!m.can_start(), "no second start while waiting");
-        assert_eq!(m.update(Msg::Allow), vec![Effect::Approve("t0k3n".into())]);
+        assert!(m.update(Msg::Allow("another".into())).is_empty(), "a request that was not on the screen is never approved");
+        assert_eq!(m.update(allow_shown(&m)), vec![Effect::Approve("t0k3n".into())]);
         assert_eq!(m.update(Msg::Approved), vec![Effect::StartRecording]);
         assert_eq!(m.phase, Phase::Starting);
         assert!(m.consent_dialog().is_none());
@@ -811,7 +819,7 @@ mod tests {
         assert_eq!(r.request_id, "theirs");
         assert!(!own, "never shown as ours: the person must not approve it believing the app asked");
         // approving it does not start our recording
-        assert_eq!(m.update(Msg::Allow), vec![Effect::Approve("x".into())]);
+        assert_eq!(m.update(allow_shown(&m)), vec![Effect::Approve("x".into())]);
         assert!(m.update(Msg::Approved).is_empty());
         assert_eq!(m.phase, Phase::AwaitingConsent, "ours is still waiting");
         assert!(m.notice.is_some());
@@ -841,7 +849,7 @@ mod tests {
         let (r, own) = m.consent_dialog().expect("the dialog is up");
         assert!(!own);
         assert_eq!(r.token, "t0k3n");
-        assert_eq!(m.update(Msg::Allow), vec![Effect::Approve("t0k3n".into())]);
+        assert_eq!(m.update(allow_shown(&m)), vec![Effect::Approve("t0k3n".into())]);
         assert!(m.update(Msg::Approved).is_empty(), "approving another program's request does not start our recording");
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.consent_dialog().is_none());
@@ -895,7 +903,7 @@ mod tests {
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.notice.is_some());
         assert!(m.can_start());
-        assert!(m.update(Msg::Allow).is_empty());
+        assert!(m.update(allow_shown(&m)).is_empty());
         assert!(m.update(Msg::Deny).is_empty());
     }
 
@@ -935,7 +943,7 @@ mod tests {
         m.update(Msg::StartClicked);
         m.update(Msg::ConsentRequested(req("mine", "t", t0)));
         m.update(consent_failed(Some("mine")));
-        m.update(Msg::Allow);
+        m.update(allow_shown(&m));
         m.update(Msg::ApproveFailed("Invalid or expired approval code".into()));
         assert_eq!(m.phase, Phase::Error("Invalid or expired approval code".into()));
         assert!(m.requests.is_empty());

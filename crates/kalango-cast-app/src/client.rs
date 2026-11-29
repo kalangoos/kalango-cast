@@ -39,8 +39,38 @@ pub fn default_socket() -> Option<PathBuf> {
 
 /// One request on its own connection, with `timeout` for connecting-to-answer.
 pub fn call(socket: &Path, method: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
+    call_with(socket, method, params, &Credential::default(), timeout)
+}
+
+/// The secret of the daemon this app started, with that daemon's pid: the secret goes only on a connection whose other
+/// end is that very process (a program that took the socket's place never gets it).
+pub type Credential = Arc<Mutex<Option<(String, u32)>>>;
+
+/// The process at the other end of `stream` (`SO_PEERCRED`).
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: a valid socket descriptor, and `cred`/`len` point to a ucred and its size, which SO_PEERCRED fills
+    let r = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+    (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+/// `params` with the secret added when `stream`'s other end is the daemon it belongs to (`SO_PEERCRED`).
+pub fn with_secret(stream: &UnixStream, cred: &Credential, mut params: Value) -> Value {
+    if let Some((secret, pid)) = cred.lock().ok().and_then(|c| c.clone()) {
+        if peer_pid(stream) == Some(pid) {
+            params["secret"] = json!(secret);
+        }
+    }
+    params
+}
+
+/// [`call`], with the secret of `cred` when the other end is our own daemon.
+pub fn call_with(socket: &Path, method: &str, params: Value, cred: &Credential, timeout: Duration) -> Result<Value, CallError> {
     let transport = |e: std::io::Error| CallError::Transport(e.to_string());
     let mut s = UnixStream::connect(socket).map_err(transport)?;
+    let params = with_secret(&s, cred, params);
     s.set_read_timeout(Some(timeout)).map_err(transport)?;
     s.set_write_timeout(Some(timeout)).map_err(transport)?;
     writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).map_err(transport)?;
@@ -138,18 +168,16 @@ impl EventLink {
 
 /// Starts the event connection thread: connects, registers as the consent handler, forwards what the daemon pushes;
 /// reconnects (every 2 s) when the connection drops. Messages go to `tx` (the main loop).
-pub fn spawn_events(socket: PathBuf, tx: Sender<Msg>, secret: Arc<Mutex<Option<String>>>) -> EventLink {
+pub fn spawn_events(socket: PathBuf, tx: Sender<Msg>, secret: Credential) -> EventLink {
     let link = EventLink { out: Arc::new(Mutex::new(None)) };
     let shared = link.out.clone();
     let _ = std::thread::Builder::new().name("cast-events".into()).spawn(move || loop {
         match UnixStream::connect(&socket) {
             Ok(s) => {
                 let Ok(mut w) = s.try_clone() else { continue };
-                // the secret of the daemon this app spawned (memory only); none for a daemon someone else started
-                let params = match secret.lock().ok().and_then(|s| s.clone()) {
-                    Some(s) => json!({"secret": s}),
-                    None => json!({}),
-                };
+                // the secret of the daemon this app spawned (memory only), and only to it; none for a daemon someone
+                // else started, nor for a program that took the socket's place
+                let params = with_secret(&s, &secret, json!({}));
                 let registered =
                     writeln!(w, "{}", json!({"jsonrpc": "2.0", "id": REGISTER_ID, "method": "consent.handler.register", "params": params})).is_ok();
                 if let Ok(mut slot) = shared.lock() {
@@ -261,7 +289,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (dir, sock) = serve("consent", log.clone());
         let (tx, rx) = async_channel::unbounded();
-        let link = spawn_events(sock.clone(), tx, Arc::new(Mutex::new(Some(SECRET.to_string()))));
+        let link = spawn_events(sock.clone(), tx, Arc::new(Mutex::new(Some((SECRET.to_string(), std::process::id())))));
         let next = || {
             let end = Instant::now() + Duration::from_secs(5);
             loop {
@@ -307,7 +335,7 @@ mod tests {
         let _link = spawn_events(sock.clone(), tx, slot.clone());
         assert!(matches!(rx.recv_blocking().unwrap(), Msg::HandlerUnavailable(_)));
         // the secret arrives: the retry registers
-        *slot.lock().unwrap() = Some("s3cret-s3cret-s3cret-s3cret".into());
+        *slot.lock().unwrap() = Some(("s3cret-s3cret-s3cret-s3cret".into(), std::process::id()));
         loop {
             match rx.recv_blocking().unwrap() {
                 Msg::HandlerRegistered => break,
@@ -318,12 +346,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The secret goes only to the daemon it belongs to: on a connection whose other end is another process (one that
+    /// took the socket's place), it is not sent.
+    #[test]
+    fn the_secret_goes_only_to_our_own_daemon() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let ours: Credential = Arc::new(Mutex::new(Some((SECRET.to_string(), std::process::id()))));
+        assert_eq!(with_secret(&a, &ours, json!({}))["secret"], SECRET, "the other end is this very process");
+        let other: Credential = Arc::new(Mutex::new(Some((SECRET.to_string(), std::process::id() + 1))));
+        assert!(with_secret(&a, &other, json!({})).get("secret").is_none(), "another process at the socket");
+        assert!(with_secret(&a, &Credential::default(), json!({"x": 1})).get("secret").is_none());
+    }
+
     #[test]
     fn denying_goes_out_on_the_registered_connection() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (dir, sock) = serve("deny", log);
         let (tx, rx) = async_channel::unbounded();
-        let link = spawn_events(sock.clone(), tx, Arc::new(Mutex::new(Some(SECRET.to_string()))));
+        let link = spawn_events(sock.clone(), tx, Arc::new(Mutex::new(Some((SECRET.to_string(), std::process::id())))));
         assert!(matches!(rx.recv_blocking().unwrap(), Msg::HandlerRegistered));
         let params = start_params(&dir);
         let _ = call(&sock, "record.start", params.clone(), Duration::from_secs(5));

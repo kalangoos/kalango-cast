@@ -120,7 +120,7 @@ struct App {
     link: EventLink,
     socket: PathBuf,
     service: Arc<Mutex<Option<Service>>>,
-    secret: Arc<Mutex<Option<String>>>,
+    secret: client::Credential,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
 }
@@ -260,6 +260,9 @@ fn build(application: &gtk::Application) {
     app.w.window.present();
 }
 
+/// How long "Allow" stays off once a request is on the screen (ms).
+const ALLOW_AFTER_MS: u64 = 1000;
+
 impl App {
     fn wire(self: &Rc<Self>) {
         let app = self.clone();
@@ -395,7 +398,7 @@ impl App {
                     );
                     // the handler secret is kept in memory only, ready before the first registration attempt
                     if let Ok(mut s) = secret.lock() {
-                        *s = svc.secret().map(str::to_string);
+                        *s = svc.secret().zip(svc.pid()).map(|(s, p)| (s.to_string(), p));
                     }
                     if let Ok(mut s) = slot.lock() {
                         *s = Some(svc);
@@ -481,13 +484,10 @@ impl App {
             return;
         }
         let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.sources_busy.clone());
-        // the daemon this app spawned hands window titles to whoever holds its secret (the app does)
-        let params = match self.secret.lock().ok().and_then(|s| s.clone()) {
-            Some(s) => json!({"secret": s}),
-            None => json!({}),
-        };
+        // the daemon this app spawned hands window titles to whoever holds its secret (the app does: sent to it only)
+        let cred = self.secret.clone();
         let _ = std::thread::Builder::new().name("cast-sources".into()).spawn(move || {
-            let msg = match client::call(&socket, "sources.list", params, Duration::from_secs(10)) {
+            let msg = match client::call_with(&socket, "sources.list", json!({}), &cred, Duration::from_secs(10)) {
                 Ok(v) => Some(Msg::Sources(Ok(SourceList::from_json(&v)))),
                 Err(CallError::Rpc { message, .. }) => Some(Msg::Sources(Err(message))),
                 Err(CallError::Transport(m)) => {
@@ -863,13 +863,13 @@ impl App {
         }
         if let Some((id, what, own)) = want {
             if self.st.borrow().dialog_request.is_none() {
-                self.st.borrow_mut().dialog_request = Some(id);
-                self.open_dialog(&what, own);
+                self.st.borrow_mut().dialog_request = Some(id.clone());
+                self.open_dialog(&id, &what, own);
             }
         }
     }
 
-    fn open_dialog(self: &Rc<Self>, what: &str, own: bool) {
+    fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, own: bool) {
         use crate::ui::widgets::{icon, line_height, spacer};
         // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
         let dialog = gtk::Window::builder()
@@ -987,7 +987,10 @@ impl App {
         root.append(&line2);
         let buttons = hbox(8);
         buttons.add_css_class("approve-foot");
-        let keys = crate::ui::widgets::label(tr("Tab moves · Enter allows · Esc denies"), &["t11", "dim"]);
+        // Enter allows only our own start (the person just pressed Record); another program's request is allowed by a
+        // click on the button, never by a key pressed for something else
+        let keys =
+            crate::ui::widgets::label(if own { tr("Tab moves · Enter allows · Esc denies") } else { tr("Tab moves · Esc denies") }, &["t11", "dim"]);
         keys.set_valign(gtk::Align::Center);
         buttons.append(&keys);
         buttons.append(&spacer());
@@ -1000,16 +1003,30 @@ impl App {
         buttons.append(&allow);
         root.append(&buttons);
         dialog.set_child(Some(&root));
-        dialog.set_default_widget(Some(&allow));
+        // "Allow" waits a second before it can be pressed (a click or a key meant for what was there before never
+        // lands on it), and is the default only for our own start
+        allow.set_sensitive(false);
+        {
+            let (allow, dialog) = (allow.downgrade(), dialog.downgrade());
+            glib::timeout_add_local_once(Duration::from_millis(ALLOW_AFTER_MS), move || {
+                if let (Some(allow), Some(dialog)) = (allow.upgrade(), dialog.upgrade()) {
+                    allow.set_sensitive(true);
+                    if own {
+                        dialog.set_default_widget(Some(&allow));
+                    }
+                }
+            });
+        }
         let app = self.clone();
         deny.connect_clicked(move |_| app.dispatch(Msg::Deny));
         let app = self.clone();
         let allow_btn = allow.clone();
         let deny_btn = deny.clone();
+        let shown = request_id.to_string();
         allow.connect_clicked(move |_| {
             allow_btn.set_sensitive(false);
             deny_btn.set_sensitive(false);
-            app.dispatch(Msg::Allow);
+            app.dispatch(Msg::Allow(shown.clone()));
         });
         // Esc and closing the window mean no
         let key = gtk::EventControllerKey::new();

@@ -375,6 +375,7 @@
   "Switch scene": "Trocar de cena",
   "System sound": "Áudio do sistema",
   "Tab moves · Enter allows · Esc denies": "Tab percorre · Enter permite · Esc nega",
+  "Tab moves · Esc denies": "Tab percorre · Esc nega",
   "Test bandwidth": "Testar banda",
   "Test of the machine": "Teste da máquina",
   "Test of {when} · {encoder} · synthetic frames sent by the CPU (the real path is lighter)": "Teste de {when} · {encoder} · quadros sintéticos enviados pela CPU (o caminho real é mais leve)",
