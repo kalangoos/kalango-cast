@@ -81,17 +81,74 @@ pub fn tls_with(roots: rustls::RootCertStore) -> Result<Arc<rustls::ClientConfig
     Ok(Arc::new(c))
 }
 
+/// The TCP socket with the connect's deadline: every read and write under it waits at most what is left of it,
+/// however slowly the server drips its bytes, also the ones TLS reads for itself (its handshake, its records).
+struct Sock {
+    tcp: TcpStream,
+    /// Until when the connect may go on (None once publishing).
+    deadline: Option<std::time::Instant>,
+}
+
+/// The socket's own "would block" (a read or write timeout) said as what it is.
+fn late(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            io::Error::new(io::ErrorKind::TimedOut, cast_core::tr("the server did not answer in time"))
+        }
+        _ => e,
+    }
+}
+
+impl Sock {
+    /// What is left of the deadline, set as the socket's timeout for the next read or write; an error once it is over.
+    fn arm(&self, read: bool) -> io::Result<()> {
+        let Some(d) = self.deadline else { return Ok(()) };
+        let left = d.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, cast_core::tr("the server did not answer in time")));
+        }
+        if read {
+            self.tcp.set_read_timeout(Some(left))
+        } else {
+            self.tcp.set_write_timeout(Some(left))
+        }
+    }
+}
+
+impl Read for Sock {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.arm(true)?;
+        self.tcp.read(b).map_err(late)
+    }
+}
+
+impl Write for Sock {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.arm(false)?;
+        self.tcp.write(b).map_err(late)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 /// The connection: plain or TLS.
 enum Conn {
-    Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Plain(Sock),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Sock>>),
 }
 
 impl Conn {
-    fn tcp(&self) -> &TcpStream {
+    fn sock(&self) -> &Sock {
         match self {
             Conn::Plain(s) => s,
             Conn::Tls(t) => &t.sock,
+        }
+    }
+    fn sock_mut(&mut self) -> &mut Sock {
+        match self {
+            Conn::Plain(s) => s,
+            Conn::Tls(t) => &mut t.sock,
         }
     }
 }
@@ -141,23 +198,13 @@ pub struct Publisher {
     in_chunk: usize,
     streams: std::collections::HashMap<u32, InState>,
     stream_id: u32,
-    /// Until when the connect may go on (None once publishing).
-    deadline: Option<std::time::Instant>,
 }
 
 impl Publisher {
-    /// Reads all of `buf`. While connecting, never past the deadline, however slowly the server drips its bytes: each
-    /// read waits at most what is left of it.
+    /// Reads all of `buf` (while connecting, never past the deadline: the socket keeps it).
     fn read_full(&mut self, buf: &mut [u8]) -> io::Result<()> {
         let mut got = 0;
         while got < buf.len() {
-            if let Some(d) = self.deadline {
-                let left = d.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, cast_core::tr("the server did not answer in time")));
-                }
-                self.sock.tcp().set_read_timeout(Some(left))?;
-            }
             match self.sock.read(&mut buf[got..]) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => got += n,
@@ -233,6 +280,7 @@ impl Publisher {
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
         sock.set_nodelay(true)?;
+        let sock = Sock { tcp: sock, deadline: Some(std::time::Instant::now() + timeout * 3) };
         let sock = match (target.tls, tls) {
             (false, _) => Conn::Plain(sock),
             (true, Some(config)) => {
@@ -243,8 +291,7 @@ impl Publisher {
             }
             (true, None) => return Err(bad(cast_core::tr("rtmps:// needs TLS"))),
         };
-        let mut p =
-            Publisher { sock, in_chunk: 128, streams: Default::default(), stream_id: 0, deadline: Some(std::time::Instant::now() + timeout * 3) };
+        let mut p = Publisher { sock, in_chunk: 128, streams: Default::default(), stream_id: 0 };
         p.handshake()?;
         // our chunk size first
         p.send(2, 0, 1, 0, &(CHUNK as u32).to_be_bytes())?;
@@ -278,9 +325,12 @@ impl Publisher {
             &[Value::String("publish".into()), Value::Number(5.0), Value::Null, Value::String(key.into()), Value::String("live".into())],
         )?;
         p.expect_status("NetStream.Publish.Start")?;
-        p.deadline = None;
-        // from here on the server is not read (it could stall a slow reader); a write error ends the live
-        p.sock.tcp().set_read_timeout(None)?;
+        let sock = p.sock.sock_mut();
+        sock.deadline = None;
+        // from here on the server is not read (it could stall a slow reader); a write error ends the live (a server that
+        // stops taking the stream ends it after `timeout`)
+        sock.tcp.set_read_timeout(None)?;
+        sock.tcp.set_write_timeout(Some(timeout))?;
         Ok(p)
     }
 
@@ -337,7 +387,7 @@ impl Publisher {
     /// Reads one whole message (control messages are handled on the way).
     fn read_message(&mut self) -> io::Result<Message> {
         loop {
-            if self.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            if self.sock.sock().deadline.is_some_and(|d| std::time::Instant::now() > d) {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, cast_core::tr("the server did not answer in time")));
             }
             let mut b = [0u8; 1];

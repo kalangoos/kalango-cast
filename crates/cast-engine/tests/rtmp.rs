@@ -111,9 +111,8 @@ fn pump(mut tls: rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStre
     }
 }
 
-/// A TLS front (rustls, a self-signed certificate made by openssl) to a plain RTMP server: what rtmps:// platforms are.
-/// Returns its port and a root store that trusts its certificate.
-fn tls_front(dir: &std::path::Path, backend: u16) -> (u16, rustls::RootCertStore) {
+/// A test authority and a server certificate for localhost signed by it (openssl): the server side and the roots.
+fn test_tls(dir: &std::path::Path) -> (std::sync::Arc<rustls::ServerConfig>, rustls::RootCertStore) {
     use rustls_pki_types::pem::PemObject;
     // a test authority and a server certificate signed by it (a self-signed one is an authority, never a server's)
     let (ca, ca_key, cert, key, ext) = (dir.join("ca.pem"), dir.join("ca.key"), dir.join("cert.pem"), dir.join("key.pem"), dir.join("ext.cnf"));
@@ -167,6 +166,13 @@ fn tls_front(dir: &std::path::Path, backend: u16) -> (u16, rustls::RootCertStore
             .with_single_cert(certs, key)
             .unwrap(),
     );
+    (config, roots)
+}
+
+/// A TLS front (rustls, a self-signed certificate made by openssl) to a plain RTMP server: what rtmps:// platforms are.
+/// Returns its port and a root store that trusts its certificate.
+fn tls_front(dir: &std::path::Path, backend: u16) -> (u16, rustls::RootCertStore) {
+    let (config, roots) = test_tls(dir);
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -250,4 +256,47 @@ fn rtmps_checks_the_certificate_and_publishes_over_tls() {
         .unwrap();
     let streams = String::from_utf8_lossy(&probe.stdout).to_string();
     assert!(streams.starts_with("h264,"), "received over TLS: {streams:?}");
+}
+
+/// An rtmps:// server that shakes hands and then drips its answer one TLS record at a time, each well inside the
+/// per-read timeout: the connect still gives up at its deadline (3 × the timeout), with words a person reads, instead of
+/// waiting as long as the server keeps dripping (TLS reads its records for itself, past any check of ours).
+#[test]
+fn a_dripping_tls_server_does_not_hold_the_connect() {
+    use std::io::Write as _;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-rtmps-drip");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (config, roots) = test_tls(&dir);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let dripped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let d2 = dripped.clone();
+    std::thread::spawn(move || {
+        let Ok((mut tcp, _)) = l.accept() else { return };
+        let mut conn = rustls::ServerConnection::new(config).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        while conn.is_handshaking() {
+            if conn.complete_io(&mut tcp).is_err() {
+                return;
+            }
+        }
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        // S0 and S1 of the RTMP handshake, one byte per record, one record every 150 ms (for 8 s)
+        for _ in 0..53 {
+            if tls.write_all(&[3]).and_then(|()| tls.flush()).is_err() {
+                return;
+            }
+            d2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    });
+    let target = parse_url(&format!("rtmps://localhost:{port}/live")).unwrap();
+    let tls = cast_engine::rtmp::tls_with(roots).unwrap();
+    let t0 = Instant::now();
+    let e = Publisher::connect_with(&target, "k", Duration::from_millis(400), Some(tls)).err().expect("it gives up");
+    let took = t0.elapsed();
+    assert!(took < Duration::from_millis(2500), "the connect gave up at its deadline, not after {took:?}");
+    assert!(dripped.load(std::sync::atomic::Ordering::SeqCst) >= 3, "the server was dripping over TLS");
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(e.to_string(), cast_core::tr("the server did not answer in time"), "said in words, not \"os error 11\"");
 }
