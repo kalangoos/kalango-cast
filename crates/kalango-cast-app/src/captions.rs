@@ -583,6 +583,7 @@ pub fn page() -> gtk::Box {
     // the header as drawn: the delay chip, "Ligadas" and the switch
     let delay_chip = hbox(8);
     delay_chip.add_css_class("cap-delay-chip");
+    delay_chip.set_valign(gtk::Align::Center);
     delay_chip.append(&icon("clock", 14, &["muted-fg"]));
     delay_chip.append(&label(tr("Caption delay"), &["t12", "text2"]));
     let delay = label("—", &["t12", "semibold", "accent-fg"]);

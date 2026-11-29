@@ -18,8 +18,8 @@ use gtk::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::planned::{caps, empty_panel, header, off_switches, page_root, wrap};
-use crate::ui::widgets::{hbox, icon, label, vbox};
+use crate::planned::{caps, empty_panel, header, page_root, wrap};
+use crate::ui::widgets::{hbox, icon, label, line_height, vbox};
 
 /// The key never shows (logs, panics, test failures).
 impl std::fmt::Debug for Dest {
@@ -203,12 +203,17 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
         tr("One output, several destinations at once · the keys stay on this computer, in a private file"),
         &[chip.clone().upcast(), go.clone().upcast()],
     ));
+    // the design's two parts: the destinations (the rest of the width) and the bandwidth and governor (440, the
+    // whole height at the right)
+    let main = hbox(0);
+    main.set_vexpand(true);
     let body = hbox(16);
     body.add_css_class("perf-body");
-    body.set_vexpand(true);
-    let left = vbox(12);
+    body.set_hexpand(true);
+    let left = vbox(8);
     left.set_hexpand(true);
     let count = caps(&trf("Destinations ({n})", &[("n", "0".into())]));
+    count.set_margin_top(3);
     left.append(&count);
     let list = vbox(8);
     left.append(&list);
@@ -216,6 +221,9 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
         tr("No destination"),
         tr("Add YouTube, Twitch, Facebook or any RTMP or RTMPS server, with the stream key the platform gives you."),
     );
+    // as tall as one destination of the design; it does not grow (the page's height belongs to nothing here)
+    empty.set_size_request(-1, 116);
+    empty.set_vexpand(false);
     left.append(&empty);
     let add = gtk::MenuButton::builder().css_classes(["after-btn"]).halign(gtk::Align::Start).build();
     {
@@ -227,7 +235,9 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
     left.append(&add);
     let note = wrap("", &["t11", "muted"]);
     left.append(&note);
-    left.append(&caps(tr("How it works")));
+    let how_caps = caps(tr("How it works"));
+    how_caps.set_margin_top(8);
+    left.append(&how_caps);
     let how = hbox(12);
     how.set_homogeneous(true);
     for (t, d) in [
@@ -243,28 +253,57 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
     }
     left.append(&how);
     body.append(&left);
+    main.append(&body);
 
-    let right = vbox(12);
-    right.add_css_class("plan-right");
-    right.set_size_request(420, -1);
+    let right = vbox(0);
+    right.add_css_class("dir-side");
+    right.set_size_request(440, -1);
     right.set_hexpand(false);
     let why = tr("Not in the engine yet.");
-    right.append(&empty_panel(tr("Bandwidth test"), why));
-    right.append(&label(tr("Quality governor"), &["t13", "semibold"]));
-    right.append(&wrap(
-        tr("When the network is short, the live would drop quality first and the recording never: not in the engine yet."),
-        &["t11", "muted"],
-    ));
-    right.append(&off_switches(&[(tr("Automatic"), "")], why));
+    let title = |text: &str, top: i32| {
+        let l = label(text, &["t14", "semibold"]);
+        line_height(&l, 17);
+        l.set_margin_top(top);
+        l
+    };
+    right.append(&title(tr("Bandwidth test"), 0));
+    let bsub = label(why, &["t11", "muted"]);
+    line_height(&bsub, 13);
+    bsub.set_margin_top(3);
+    right.append(&bsub);
+    // the result's box of the design (84 px), empty until the test exists
+    let result = vbox(0);
+    result.add_css_class("perf-panel");
+    result.set_size_request(-1, 84);
+    result.set_margin_top(11);
+    let none = label("—", &["t20", "semibold", "dim"]);
+    none.set_halign(gtk::Align::Start);
+    result.append(&none);
+    right.append(&result);
+    let gov = hbox(8);
+    gov.set_margin_top(20);
+    let gt = title(tr("Quality governor"), 0);
+    gt.set_hexpand(true);
+    gov.append(&gt);
+    gov.append(&label(tr("Automatic"), &["t12", "medium", "text2"]));
+    let auto = gtk::Switch::builder().sensitive(false).valign(gtk::Align::Center).css_classes(["toggle30"]).build();
+    auto.set_tooltip_text(Some(why));
+    gov.append(&auto);
+    right.append(&gov);
+    let gtext =
+        wrap(tr("When the network is short, the live would drop quality first and the recording never: not in the engine yet."), &["t11", "muted"]);
+    gtext.set_margin_top(9);
+    right.append(&gtext);
     let rec = vbox(4);
     rec.add_css_class("perf-panel");
     rec.add_css_class("perf-capacity");
+    rec.set_margin_top(16);
     rec.append(&label(tr("Recording untouched"), &["t12", "semibold"]));
     rec.append(&wrap(tr("The recording keeps its own quality and encoder, whatever the live does."), &["t11", "text2"]));
     right.append(&rec);
-    body.append(&right);
-    crate::ui::widgets::reflow(&body, 1200, vec![(right.clone().upcast(), 420)]);
-    root.append(&body);
+    main.append(&right);
+    crate::ui::widgets::reflow(&main, 1200, vec![(right.clone().upcast(), 440)]);
+    root.append(&main);
 
     let rows: Rc<RefCell<Vec<Row>>> = Rc::new(RefCell::new(Vec::new()));
     let live_on = Rc::new(Cell::new(false));
