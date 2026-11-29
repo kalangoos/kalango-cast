@@ -728,6 +728,10 @@ mod tests {
         assert!(!is_speech_like(&scale(&white, 0.05)), "noise alone");
         let mix: Vec<f32> = speech.iter().zip(&white).map(|(a, b)| a + b).collect();
         assert!(is_speech_like(&mix), "syllables 10 dB over white noise");
+        // louder noise, 6 dB below: the gaps are measured against the piece's own floor, not against its loudness
+        let loud = scale(&white, rms(&speech) / 10f32.powf(6.0 / 20.0));
+        let mix: Vec<f32> = speech.iter().zip(&loud).map(|(a, b)| a + b).collect();
+        assert!(is_speech_like(&mix), "syllables 6 dB over white noise");
         let chord: Vec<f32> = (0..RATE * PIECE_S)
             .flat_map(|i| {
                 let t = i as f32 / RATE as f32;

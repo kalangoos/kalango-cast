@@ -300,3 +300,22 @@ fn a_dripping_tls_server_does_not_hold_the_connect() {
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(e.to_string(), cast_core::tr("the server did not answer in time"), "said in words, not \"os error 11\"");
 }
+
+/// A server that takes the connection and never says a word: the connect gives up at its deadline inside the socket's own
+/// wait, and says so in words ("os error 11" is the socket's, not a person's).
+#[test]
+fn a_silent_server_is_given_up_on_in_words() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let _hold = std::thread::spawn(move || {
+        let c = l.accept();
+        std::thread::sleep(Duration::from_secs(4));
+        drop(c);
+    });
+    let target = parse_url(&format!("rtmp://127.0.0.1:{port}/live")).unwrap();
+    let t0 = Instant::now();
+    let e = Publisher::connect(&target, "k", Duration::from_millis(300)).err().expect("it gives up");
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(e.to_string(), cast_core::tr("the server did not answer in time"));
+}
