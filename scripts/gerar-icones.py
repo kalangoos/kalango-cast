@@ -21,15 +21,23 @@ page = [N[str(p)] for p in d["pages"] if "Kalango Cast" in N[str(p)]["name"]][0]
 # nome no design -> nome no codigo (ingles)
 # every icon/* vector of the page, named by what follows "icon/"
 WANT = None
-found = {}
+# every instance of each icon: the one generated is of the size the design uses most (an icon is drawn at several sizes;
+# the first one found was often a small variant, two thirds of the usual size)
+import collections
+instances = collections.defaultdict(list)
 def walk(i):
     n = N[str(i)]
-    if n["type"] == "vector" and n["name"].startswith("icon/") and n["name"][5:] not in found and n.get("network"):
-        found[n["name"][5:]] = n
+    if n["type"] == "vector" and n["name"].startswith("icon/") and n.get("network"):
+        instances[n["name"][5:]].append(n)
     for c in n.get("children", []):
         walk(c)
 for c in page["children"]:
     walk(c)
+found = {}
+for name, ns in instances.items():
+    size = lambda n: (round(n["width"], 2), round(n["height"], 2))
+    common = collections.Counter(size(n) for n in ns).most_common(1)[0][0]
+    found[name] = next(n for n in ns if size(n) == common)
 shutil.rmtree(tmp, ignore_errors=True)
 
 print("""//! Icons of the Design System (page "34 · Kalango Cast"), copied from the FigCraft vector networks of the

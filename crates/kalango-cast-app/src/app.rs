@@ -186,6 +186,27 @@ pub fn run() -> glib::ExitCode {
     app.run()
 }
 
+/// The texts on screen under `w`, with their place in `window` (for comparing the screens with the design).
+fn dump_labels(w: &gtk::Widget, window: &gtk::ApplicationWindow, out: &mut String) {
+    if !w.is_mapped() {
+        return;
+    }
+    if let Some(l) = w.downcast_ref::<gtk::Label>() {
+        if let Some(b) = l.compute_bounds(window) {
+            out.push_str(
+                &serde_json::json!({"text": l.text().as_str(), "x": b.x(), "y": b.y(), "w": b.width(), "h": b.height(), "xalign": l.xalign()})
+                    .to_string(),
+            );
+            out.push('\n');
+        }
+    }
+    let mut c = w.first_child();
+    while let Some(x) = c {
+        dump_labels(&x, window, out);
+        c = x.next_sibling();
+    }
+}
+
 fn build(application: &gtk::Application) {
     // decide the theme first (it reads the system's preference), then put GTK's own widgets in the same one: a dark
     // GTK theme under light tokens leaves the buttons' text white on white
@@ -267,6 +288,15 @@ fn build(application: &gtk::Application) {
         });
     }
     app.w.window.present();
+    // a check of the screens against the design: where every text is, in window coordinates (one JSON line each)
+    if let Some(path) = std::env::var_os("KALANGO_CAST_DUMP_LAYOUT") {
+        let window = app.w.window.clone();
+        glib::timeout_add_seconds_local_once(4, move || {
+            let mut out = String::new();
+            dump_labels(window.upcast_ref(), &window, &mut out);
+            let _ = std::fs::write(path, out);
+        });
+    }
 }
 
 impl App {

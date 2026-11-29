@@ -195,6 +195,9 @@ fn not_yet_button(text: &str, icon_name: Option<&'static str>, why: &str) -> gtk
     }
     if !text.is_empty() {
         inner.append(&label(text, &["t12"]));
+    } else {
+        // an icon alone sits in the middle of its button, as in the design
+        inner.set_halign(gtk::Align::Center);
     }
     let b = gtk::Button::builder().child(&inner).css_classes(["studio-btn"]).sensitive(false).build();
     b.set_tooltip_text(Some(why));
@@ -382,18 +385,19 @@ impl Responsive {
         }
         self.left_col.set_hexpand(stacked);
         self.markers.set_hexpand(stacked);
-        self.markers.set_size_request(if stacked { -1 } else { 600 }, 153);
+        self.markers.set_size_request(if stacked { -1 } else { 598 }, 151);
         let [sources, mixer, health] = &self.panels;
-        let (sw, hw) = if level == 0 { (360, 320) } else { (300, 280) };
+        // (the design's sizes include the 1 px border, which GTK adds outside the size asked for)
+        let (sw, hw) = if level == 0 { (358, 318) } else { (298, 278) };
         let tabs = level >= 4;
         self.row2_tabs.set_visible(tabs);
         for (i, p) in self.panels.iter().enumerate() {
             p.set_visible(!tabs || i == self.tab.get());
             p.set_hexpand(tabs || std::ptr::eq(p, mixer));
         }
-        sources.set_size_request(if tabs { -1 } else { sw }, 339);
-        health.set_size_request(if tabs { -1 } else { hw }, 339);
-        mixer.set_size_request(if tabs { -1 } else { 240 }, 339);
+        sources.set_size_request(if tabs { -1 } else { sw }, 337);
+        health.set_size_request(if tabs { -1 } else { hw }, 337);
+        mixer.set_size_request(if tabs { -1 } else { 238 }, 337);
         for (i, b) in self.row2_tabs.observe_children().into_iter().flatten().filter_map(|o| o.downcast::<gtk::Widget>().ok()).enumerate() {
             if i == self.tab.get() {
                 b.add_css_class("on");
@@ -630,7 +634,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let studio_mode = hbox(8);
     studio_mode.set_valign(gtk::Align::Center);
     studio_mode.append(&label(tr("Studio mode"), &["t12", "medium", "text2"]));
-    let sm = gtk::Switch::builder().sensitive(false).valign(gtk::Align::Center).build();
+    let sm = gtk::Switch::builder().sensitive(false).valign(gtk::Align::Center).css_classes(["toggle30"]).build();
     sm.set_tooltip_text(Some(Section::SceneEditor.missing()));
     studio_mode.append(&sm);
     session_end.append(&studio_mode);
@@ -662,7 +666,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     scenes_head.add_css_class("scenes-head");
     scenes_head.append(&caps(tr("SCENES")));
     scenes_head.append(&spacer());
-    scenes_head.append(&not_yet_button("", Some("plus"), Section::SceneEditor.missing()));
+    // the design's "+" is the icon alone (no box)
+    let add_scene = not_yet_button("", Some("plus"), Section::SceneEditor.missing());
+    add_scene.add_css_class("square32");
+    scenes_head.append(&add_scene);
     side.append(&scenes_head);
     let mut profile_btns: Vec<(Profile, gtk::ToggleButton)> = Vec::new();
     for (i, p) in Profile::ALL.into_iter().enumerate() {
@@ -692,6 +699,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let side_gap = vbox(0);
     side_gap.set_vexpand(true);
     side.append(&side_gap);
+    // the design's line above the collection
+    let side_div = divider_h();
+    side_div.add_css_class("scenes-div");
+    side.append(&side_div);
     for (caption, value) in [(tr("COLLECTION"), tr("No collection")), (tr("DEFAULT TRANSITION"), tr("Cut"))] {
         side.append(&caps(caption));
         let field = hbox(0);
@@ -717,7 +728,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     preview_col.append(&ph);
     let preview_box = vbox(0);
     preview_box.add_css_class("preview-box");
-    sized(&preview_box, 480, 270);
+    // 480 × 270 with its 2 px border (GTK draws the border outside the size asked for)
+    sized(&preview_box, 476, 266);
     let preview_title = label("", &["t13", "semibold"]);
     preview_title.set_halign(gtk::Align::Center);
     preview_title.set_xalign(0.5);
@@ -736,7 +748,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     preview_col.append(&preview_box);
     // markers (600 × 153)
     let (markers, markers_head, markers_body) = panel(tr("Markers"), None);
-    markers.set_size_request(600, 153);
+    markers.set_size_request(598, 151);
     markers.set_margin_top(16);
     markers.set_hexpand(false);
     // a taller window gives the markers the height the Program takes (their bottoms stay level, no empty band)
@@ -791,7 +803,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // a taller window grows the Program (the picture); at the design's size there is nothing left over to give it
     program_box.set_vexpand(true);
     program_box.set_hexpand(true);
-    program_box.set_size_request(-1, 439);
+    program_box.set_size_request(-1, 435);
     // the live picture of what is recorded, or (none yet) what the Program is
     let program_stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(150).build();
     program_stack.set_vexpand(true);
@@ -815,7 +827,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
     // ---- second row: sources (360) + mixer (696) + output health (320)
     let (sources_panel, sources_head, sources_body) = panel(tr("Sources"), Some(tr("What the compositor offers")));
-    sources_panel.set_size_request(360, 339);
+    sources_panel.set_size_request(358, 337);
     let add_inner = hbox(6);
     add_inner.append(&icon("plus", 14, &["text2"]));
     add_inner.append(&label(tr("Add"), &["t12", "medium"]));
@@ -830,7 +842,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
     let (mixer, mixer_head, mixer_body) = panel(tr("Mixer"), None);
     // the mixer takes the row's room (696 px at the design's width) and gives way first
-    mixer.set_size_request(240, 339);
+    mixer.set_size_request(238, 337);
     mixer.set_hexpand(true);
     mixer.set_hexpand(true);
     let open_audio = not_yet_button(tr("Open Audio"), Some("sliders"), Section::Audio.missing());
@@ -863,7 +875,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     mixer_body.append(&mixer_note);
 
     let (health, health_head, health_body) = panel(tr("Output health"), None);
-    health.set_size_request(320, 339);
+    health.set_size_request(318, 337);
     health.set_vexpand(false);
     let _ = health_head;
     let grid = gtk::Grid::builder().row_spacing(10).column_spacing(10).build();
@@ -1082,6 +1094,13 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         }
     };
     let go = std::rc::Rc::new(go);
+    // a check of the screens against the design: open on this page (its key)
+    if let Some(key) = std::env::var("KALANGO_CAST_PAGINA").ok().filter(|k| !k.is_empty()) {
+        if let Some(s) = Section::RAIL.into_iter().chain([Section::Settings]).find(|s| s.key() == key) {
+            let go = go.clone();
+            glib::idle_add_local_once(move || go(s));
+        }
+    }
     {
         // the Recording page: finishes recordings cut short and brings the person there when it did
         let (to_after, to_here, st) = (go.clone(), go.clone(), stack.clone());
@@ -1211,22 +1230,25 @@ pub const CSS: &str = r#"
 .live-block .rec-state { color: @k_dim; }
 button.record { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_control; color: @k_text; border: none; box-shadow: none; font-size: 12px; font-weight: 600; }
 button.record.stop { color: @k_red; }
-button.studio-btn { min-height: 28px; padding: 0 12px 0 10px; border-radius: 4px; background: @k_control2; color: @k_text; border: 1px solid @k_border; box-shadow: none; }
+button.studio-btn { min-height: 26px; padding: 0 12px 0 10px; border-radius: 4px; background: @k_control2; color: @k_text; border: 1px solid @k_border; box-shadow: none; }
 button.studio-btn:disabled { color: @k_dim; }
-button.studio-btn.square36 { min-width: 36px; min-height: 36px; padding: 0; }
+button.studio-btn.square36 { min-width: 34px; min-height: 34px; padding: 0; }
 button.studio-btn.square32 { min-width: 32px; min-height: 32px; padding: 0; background: transparent; border: none; }
-button.studio-btn.transition { min-height: 30px; padding: 0 8px; }
+button.studio-btn.transition { min-height: 28px; padding: 0 8px; }
 button.studio-btn.swap { min-height: 36px; background: alpha(@k_accent, 0.35); color: @k_accent_fg; border: none; font-weight: 600; }
 .scenes { padding: 6px 8px 10px 8px; background: @k_base; }
 .scenes-scroll { background: @k_base; border-right: 1px solid @k_border; }
 .scenes-head { padding: 0 8px 8px 8px; }
-.scenes .caps { margin: 10px 8px 6px 8px; }
-.scenes-head .caps { margin: 0 0 0 8px; }
+.scenes .caps { margin: 8px 8px 2px 8px; }
+.scenes-head .caps { margin: 0; }
+.scenes-div { margin: 0 8px 1px 8px; }
+switch.toggle30 { min-width: 30px; min-height: 18px; }
+switch.toggle30 slider { min-width: 14px; min-height: 14px; margin: 1px; }
 button.scene { padding: 8px 10px; border-radius: 6px; background: transparent; border: none; box-shadow: none; color: @k_text; }
 button.scene:hover { background: @k_control2; }
 button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 0 @k_red; }
 .scene-thumb { border-radius: 4px; border: 1px solid @k_border; background: @k_panel; }
-.studio-field { min-height: 30px; padding: 0 10px; margin: 0 8px 6px 8px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; }
+.studio-field { min-height: 28px; padding: 0 10px; margin: 0 8px 0 8px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; }
 .studio-center { padding: 13px 16px 16px 16px; }
 .preview-box { border-radius: 6px; border: 2px solid @k_accent; background: @k_panel; }
 .program-box { border-radius: 6px; border: 2px solid @k_border; background: @k_panel; }
