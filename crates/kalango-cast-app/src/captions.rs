@@ -564,7 +564,7 @@ pub fn page() -> gtk::Box {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use crate::ui::widgets::{hbox, label, line_height, spacer, vbox};
+    use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
     let root = vbox(0);
     root.add_css_class("after-page");
@@ -580,25 +580,44 @@ pub fn page() -> gtk::Box {
     )));
     head.append(&titles);
     head.append(&spacer());
-    let delay = label(tr("Caption delay —"), &["t11", "medium", "perf-chip"]);
-    delay.set_valign(gtk::Align::Center);
-    head.append(&delay);
-    let on = gtk::Switch::builder().valign(gtk::Align::Center).tooltip_text(tr("Captions on: the microphone is read while this is on")).build();
+    // the header as drawn: the delay chip, "Ligadas" and the switch
+    let delay_chip = hbox(8);
+    delay_chip.add_css_class("cap-delay-chip");
+    delay_chip.append(&icon("clock", 14, &["muted-fg"]));
+    delay_chip.append(&label(tr("Caption delay"), &["t12", "text2"]));
+    let delay = label("—", &["t12", "semibold", "accent-fg"]);
+    delay_chip.append(&delay);
+    head.append(&delay_chip);
+    let on_l = label(tr("Captions are off"), &["t12", "medium", "text2"]);
+    on_l.set_margin_start(11);
+    head.append(&on_l);
+    let on = gtk::Switch::builder()
+        .valign(gtk::Align::Center)
+        .css_classes(["toggle30"])
+        .tooltip_text(tr("Captions on: the microphone is read while this is on"))
+        .build();
+    on.connect_active_notify({
+        let on_l = on_l.clone();
+        move |sw| on_l.set_label(if sw.is_active() { tr("Captions are on") } else { tr("Captions are off") })
+    });
     head.append(&on);
     root.append(&head);
     let line = hbox(0);
     line.add_css_class("hline");
     root.append(&line);
 
+    // the design's three parts: the picture with the styles under it (836), the delay and the tracks (424), and the
+    // settings at the right (420, the whole height)
+    let main = hbox(0);
+    main.set_vexpand(true);
     let body = hbox(16);
     body.add_css_class("perf-body");
-    body.set_vexpand(true);
-    let left = vbox(12);
+    body.set_hexpand(true);
+    let left = vbox(0);
     left.set_hexpand(true);
     let preview = vbox(0);
     preview.add_css_class("plan-canvas");
-    preview.set_vexpand(true);
-    preview.set_size_request(-1, 280);
+    preview.set_size_request(-1, 470);
     let caption = label(tr("…the captions appear here, over the picture."), &["t13", "plan-caption"]);
     caption.set_wrap(true);
     caption.set_max_width_chars(60);
@@ -608,21 +627,148 @@ pub fn page() -> gtk::Box {
     caption.set_vexpand(true);
     caption.set_margin_bottom(24);
     preview.append(&caption);
+    // 470 px as drawn: the caption's own growing stays inside it
+    preview.set_vexpand(false);
     left.append(&preview);
-    let note = label(if transcriber().is_some() { tr("Off: the microphone is not read.") } else { unavailable() }, &["t11", "muted"]);
-    note.set_wrap(true);
-    note.set_max_width_chars(1);
-    note.set_hexpand(true);
-    left.append(&note);
+    let style_caps = crate::planned::caps(tr("On-screen style"));
+    style_caps.set_margin_top(16);
+    left.append(&style_caps);
+    // the four styles of the design; the page draws the dark band, the others are not in the engine yet
+    let styles = hbox(12);
+    styles.set_margin_top(8);
+    for (i, name) in [tr("Dark band"), tr("Outline"), tr("Word by word"), tr("At the top")].into_iter().enumerate() {
+        let card = vbox(10);
+        card.add_css_class("cap-style");
+        card.set_size_request(200, 110);
+        let sample = vbox(0);
+        sample.add_css_class("cap-sample");
+        sample.set_size_request(180, 60);
+        let words = hbox(4);
+        words.set_halign(gtk::Align::Center);
+        words.set_valign(if i == 3 { gtk::Align::Start } else { gtk::Align::End });
+        words.set_margin_top(6);
+        words.set_margin_bottom(8);
+        words.set_vexpand(true);
+        match i {
+            2 => {
+                for (k, w) in ["e o", "borrow", "checker"].into_iter().enumerate() {
+                    words.append(&label(w, &["t10", "semibold", if k == 1 { "cap-word-on" } else { "cap-word" }]));
+                }
+            }
+            _ => words.append(&label("e o borrow checker…", &["t10", "semibold", if i == 1 { "cap-outline" } else { "cap-band" }])),
+        }
+        sample.append(&words);
+        sample.set_vexpand(false);
+        card.set_vexpand(false);
+        card.append(&sample);
+        let n = label(name, &["t12", "medium"]);
+        line_height(&n, 15);
+        card.append(&n);
+        if i == 0 {
+            card.add_css_class("on");
+        } else {
+            card.set_opacity(0.55);
+            card.set_tooltip_text(Some(tr("Only the dark band is in the engine yet.")));
+        }
+        styles.append(&card);
+    }
+    styles.set_vexpand(false);
+    left.append(&styles);
     body.append(&left);
 
-    let right = vbox(10);
-    right.set_size_request(320, -1);
+    // the delay (the voice model's time per piece, on the design's scale) and the tracks
+    let middle = vbox(16);
+    middle.set_size_request(424, -1);
+    middle.set_hexpand(false);
+    let dp = vbox(0);
+    dp.add_css_class("perf-panel");
+    dp.set_size_request(-1, 190);
+    let dt = label(tr("Caption delay"), &["t13", "semibold"]);
+    line_height(&dt, 16);
+    dp.append(&dt);
+    let delay_big = label("—", &["t28", "semibold", "teal-fg"]);
+    line_height(&delay_big, 34);
+    delay_big.set_margin_top(6);
+    dp.append(&delay_big);
+    let scale = gtk::Overlay::new();
+    scale.set_margin_top(8);
+    let zones = hbox(0);
+    zones.set_homogeneous(true);
+    zones.set_margin_top(6);
+    zones.set_margin_bottom(6);
+    for z in ["cap-z-ok", "cap-z-ok", "cap-z-good", "cap-z-good", "cap-z-slow"] {
+        let b = hbox(0);
+        b.add_css_class(z);
+        b.set_size_request(-1, 8);
+        zones.append(&b);
+    }
+    scale.set_child(Some(&zones));
+    let marker = hbox(0);
+    marker.add_css_class("cap-marker");
+    marker.set_size_request(2, 20);
+    marker.set_halign(gtk::Align::Start);
+    marker.set_visible(false);
+    scale.add_overlay(&marker);
+    dp.append(&scale);
+    let ticks = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    ticks.set_homogeneous(true);
+    ticks.set_margin_top(2);
+    // the marks at 0, 40 % and 80 % of the bar, each from its left edge (as drawn)
+    for t in ["0", "", "500 ms", "", "1 s"] {
+        let l = label(t, &["t10", "dim"]);
+        l.set_xalign(0.0);
+        ticks.append(&l);
+    }
+    dp.append(&ticks);
+    let dnote = crate::planned::wrap(
+        tr("Speech to text, by the local voice model. Each caption also waits for its piece of speech (4 s)."),
+        &["t11", "muted"],
+    );
+    dnote.set_margin_top(12);
+    dp.append(&dnote);
+    middle.append(&dp);
+    let tp = vbox(0);
+    tp.add_css_class("perf-panel");
+    tp.set_size_request(-1, 264);
+    let tt = label(tr("Tracks"), &["t13", "semibold"]);
+    line_height(&tt, 16);
+    tp.append(&tt);
+    let track_head = hbox(8);
+    track_head.set_margin_top(12);
+    let track_name = label("", &["t12", "medium"]);
+    line_height(&track_name, 15);
+    track_name.set_hexpand(true);
+    track_head.append(&track_name);
+    track_head.append(&label(tr("On screen"), &["t11", "medium", "perf-verdict", "ample"]));
+    tp.append(&track_head);
+    let track_last = label("—", &["t11", "muted"]);
+    track_last.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    track_last.set_max_width_chars(1);
+    track_last.set_hexpand(true);
+    tp.append(&track_last);
+    let tnote = crate::planned::wrap(tr("Translations are not in the engine yet."), &["t11", "dim"]);
+    tnote.set_margin_top(24);
+    tp.append(&tnote);
+    middle.append(&tp);
+    body.append(&middle);
+    main.append(&body);
+
+    let right = vbox(0);
+    right.add_css_class("dir-side");
+    right.set_size_request(420, -1);
     right.set_hexpand(false);
-    right.append(&label(tr("Language"), &["t13", "semibold"]));
+    let side_title = |text: &str, top: i32| {
+        let l = label(text, &["t14", "semibold"]);
+        line_height(&l, 17);
+        l.set_margin_top(top);
+        l
+    };
+    right.append(&side_title(tr("Languages"), 0));
     let seg = hbox(2);
     seg.add_css_class("approve-seg");
+    seg.add_css_class("seg30");
     seg.set_halign(gtk::Align::Start);
+    seg.set_margin_top(7);
     let language = Rc::new(RefCell::new(String::from("pt")));
     let mut lang_btns: Vec<gtk::Button> = Vec::new();
     for (code, name) in [("pt", "Português"), ("en", "English"), ("es", "Español")] {
@@ -634,10 +780,20 @@ pub fn page() -> gtk::Box {
         seg.append(&b);
         lang_btns.push(b);
     }
+    let speech_name = |code: &str| {
+        let n = match code {
+            "en" => "English",
+            "es" => "Español",
+            _ => "Português",
+        };
+        trf("{language} (speech)", &[("language", n.to_string())])
+    };
+    track_name.set_label(&speech_name("pt"));
     for b in &lang_btns {
-        let (language, all) = (language.clone(), lang_btns.clone());
+        let (language, all, track_name) = (language.clone(), lang_btns.clone(), track_name.clone());
         b.connect_clicked(move |me| {
             *language.borrow_mut() = me.widget_name().to_string();
+            track_name.set_label(&speech_name(me.widget_name().as_str()));
             for x in &all {
                 x.remove_css_class("on");
             }
@@ -645,20 +801,81 @@ pub fn page() -> gtk::Box {
         });
     }
     right.append(&seg);
-    right.append(&label(tr("Output"), &["t13", "semibold"]));
-    let vtt_check = gtk::CheckButton::builder().label(tr(".vtt file with the recording")).active(true).build();
-    right.append(&vtt_check);
-    for t in [tr("Burn into the video"), tr("Separate track on the live")] {
-        right.append(&gtk::CheckButton::builder().label(t).sensitive(false).tooltip_text(tr("Not in the engine yet.")).build());
+    let not_yet = tr("Not in the engine yet.");
+    let tr_l = label(tr("Translate also into"), &["t11", "muted"]);
+    line_height(&tr_l, 13);
+    tr_l.set_margin_top(12);
+    right.append(&tr_l);
+    let tr_chips = hbox(6);
+    tr_chips.set_margin_top(5);
+    for t in ["English", "Español", "Français", "+"] {
+        tr_chips.append(&label(t, &["first-chip", "after-chip", "t11"]));
     }
-    right.append(&label(tr("Live transcription"), &["t13", "semibold"]));
-    let history = vbox(4);
-    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&history).build();
-    scroll.set_size_request(-1, 200);
+    tr_chips.set_opacity(0.55);
+    tr_chips.set_tooltip_text(Some(not_yet));
+    right.append(&tr_chips);
+    right.append(&side_title(tr("Output"), 20));
+    // a choice as drawn: the box, its text and the line under it, 46 px apart
+    let first_output = Cell::new(true);
+    let output = |text: &str, sub: &str, live: bool, active: bool| {
+        let c = gtk::CheckButton::builder().active(active).sensitive(live).css_classes(["route-box"]).build();
+        c.set_valign(gtk::Align::Start);
+        c.set_margin_top(2);
+        let r = hbox(10);
+        r.set_margin_top(if first_output.replace(false) { 9 } else { 15 });
+        r.append(&c);
+        let col = vbox(3);
+        let t = label(text, &["t12", "medium"]);
+        line_height(&t, 15);
+        col.append(&t);
+        let st = label(sub, &["t11", "muted"]);
+        line_height(&st, 13);
+        col.append(&st);
+        r.append(&col);
+        if !live {
+            r.set_opacity(0.6);
+            r.set_tooltip_text(Some(tr("Not in the engine yet.")));
+        }
+        right.append(&r);
+        c
+    };
+    output(tr("Burn into the video"), tr("Shows for everyone, clips included"), false, false);
+    output(tr("Separate track on the live"), tr("CEA-608/708 · the audience turns it on and off"), false, false);
+    let vtt_check = output(tr(".vtt file with the recording"), tr("Next to the recording · goes to the editor with it"), true, true);
+    // size and place of the captions burned into the video (not in the engine yet)
+    right.append(&side_title(tr("Size and position"), 20));
+    for (k, t) in [tr("Size"), tr("Margin")].into_iter().enumerate() {
+        let r = hbox(0);
+        r.set_margin_top(if k == 0 { 11 } else { 14 });
+        let l = label(t, &["t11", "muted"]);
+        l.set_size_request(74, -1);
+        r.append(&l);
+        let sc = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+        sc.set_hexpand(true);
+        sc.set_sensitive(false);
+        sc.set_draw_value(false);
+        r.append(&sc);
+        r.set_opacity(0.55);
+        r.set_tooltip_text(Some(not_yet));
+        right.append(&r);
+    }
+    right.append(&side_title(tr("Live transcription"), 24));
+    let history = vbox(8);
+    history.add_css_class("cap-history");
+    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&history).css_classes(["cap-history-box"]).build();
+    scroll.set_size_request(-1, 170);
+    scroll.set_margin_top(7);
     right.append(&scroll);
-    body.append(&right);
-    root.append(&body);
-    crate::ui::widgets::reflow(&body, 1100, vec![(right.clone().upcast(), 320)]);
+    let note = label(if transcriber().is_some() { tr("Off: the microphone is not read.") } else { unavailable() }, &["t11", "dim"]);
+    note.set_wrap(true);
+    note.set_max_width_chars(1);
+    note.set_hexpand(true);
+    note.set_margin_top(8);
+    right.append(&note);
+    main.append(&right);
+    root.append(&main);
+    crate::ui::widgets::reflow(&main, 1300, vec![(right.clone().upcast(), 420)]);
+    crate::ui::widgets::reflow(&body, 1000, vec![(middle.clone().upcast(), 424)]);
 
     // the listening: the capture (microphone) and the worker that transcribes; a new start makes the old one's
     // results stale (generation)
@@ -708,6 +925,7 @@ pub fn page() -> gtk::Box {
             });
             let (gen_now, generation) = (generation.get(), generation.clone());
             let (caption, delay, note, history) = (caption.clone(), delay.clone(), note.clone(), history.clone());
+            let (delay_big, marker, scale, track_last) = (delay_big.clone(), marker.clone(), scale.clone(), track_last.clone());
             glib::spawn_future_local(async move {
                 while let Ok(h) = heard_rx.recv().await {
                     if generation.get() != gen_now {
@@ -717,12 +935,20 @@ pub fn page() -> gtk::Box {
                         note.set_label(&trf("The voice model did not answer: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
                         continue;
                     }
-                    delay.set_label(&delay_text(h.took));
+                    // the voice model's time, as the design shows it (0 … 1,25 s; the marker on its place)
+                    let ms = h.took.as_millis();
+                    delay.set_label(&format!("{ms} ms"));
+                    delay_big.set_label(&format!("{ms} ms"));
+                    delay_big.set_tooltip_text(Some(&delay_text(h.took)));
+                    let frac = (h.took.as_secs_f64() / 1.25).clamp(0.0, 1.0);
+                    marker.set_margin_start(((f64::from(scale.width()) - 2.0) * frac).round() as i32);
+                    marker.set_visible(true);
                     if let (Some(t), Some((id, path, at))) = (&h.text, &h.kept) {
                         tell(id, path, *at, t);
                     }
                     if let Some(t) = h.text {
                         caption.set_label(&t);
+                        track_last.set_label(&t);
                         let row = label(&t, &["t12", "text2"]);
                         row.set_wrap(true);
                         row.set_max_width_chars(1);

@@ -298,6 +298,23 @@ pub const CSS: &str = r#"
 .dir-side { padding: 16px 16px 16px 15px; background: @k_base; border-left: 1px solid @k_border; }
 .dir-manual { min-height: 30px; padding: 0 10px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
 .approve-seg.seg32 { padding: 1px; }
+.approve-seg.seg30 { padding: 0; }
+.t28 { font-size: 28px; }
+.cap-delay-chip { min-height: 30px; padding: 0 10px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
+.cap-style { padding: 9px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
+.cap-style.on { padding: 8px; border: 2px solid @k_accent; }
+.cap-sample { border-radius: 4px; background: @k_sunken; }
+.cap-band { padding: 2px 6px; border-radius: 3px; background: alpha(#000000, 0.7); color: #ffffff; }
+.cap-outline { color: #ffffff; text-shadow: 0 0 2px #000000, 0 0 2px #000000; }
+.cap-word { color: #ffffff; }
+.cap-word-on { padding: 0 4px; border-radius: 3px; background: @k_accent; color: @k_accent_fg; }
+.cap-z-ok { background: @k_teal; border-radius: 4px 0 0 4px; }
+.cap-z-ok + .cap-z-ok { border-radius: 0; }
+.cap-z-good { background: @k_gold; }
+.cap-z-slow { background: @k_coral; border-radius: 0 4px 4px 0; }
+.cap-marker { background: @k_text; border-radius: 1px; }
+.cap-history-box { border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
+.cap-history { padding: 10px 12px; }
 .plan-canvas { border-radius: 6px; background: @k_sunken; border: 1px solid @k_border; }
 .plan-caption { padding: 6px 12px; border-radius: 4px; background: alpha(#000000, 0.6); color: #ffffff; }
 "#;
