@@ -464,6 +464,19 @@ fn frames_after_a_still_screen_are_kept_with_their_times() {
     let i = cast_mux::inspect::inspect_file(&path).unwrap();
     assert_eq!(i.video().map(|v| v.samples), Some(4), "the late keyframe and the frame after it are kept");
     assert_eq!(i.video().map(|v| v.sync_samples), Some(2), "it is still a keyframe");
+    // a keyframe stamped 150 ms before the sound's end and the frame after it: both kept at their own times (with a
+    // smaller margin the first would be moved and the second dropped)
+    let path = dir.join("margin150.mp4");
+    let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+    frame(&mut w, 0, true);
+    sound(&mut w, 0, 6000);
+    frame(&mut w, 5850, true);
+    frame(&mut w, 5883, false);
+    w.finish().unwrap();
+    let v = cast_mux::inspect::inspect_file(&path).unwrap();
+    assert_eq!(v.video().map(|v| v.samples), Some(3), "the still frame and both after it");
+    let end = v.video().map(|v| v.end_s()).unwrap_or(0.0);
+    assert!((end - 5.916).abs() < 0.005, "at their own times, the last a frame long: video ends at {end}");
     // a frame stamped 100 ms before the sound's end keeps its own time
     let path = dir.join("margin.mp4");
     let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();

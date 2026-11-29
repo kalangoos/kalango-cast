@@ -18,7 +18,7 @@ pub const CASTD_ENV: &str = "KALANGO_CASTD";
 /// How long to wait for a daemon we just started to answer.
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a daemon gets to finish its recording after SIGTERM before it is killed.
-const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+const STOP_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Whether a daemon answers on `socket`.
 pub fn is_running(socket: &Path) -> bool {

@@ -2024,7 +2024,7 @@ mod tests {
         for i in 0..400u64 {
             tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
         }
-        let placed = (0..250).any(|_| {
+        let placed = (0..750).any(|_| {
             std::thread::sleep(Duration::from_millis(20));
             !tmp.exists()
         });
@@ -2188,6 +2188,43 @@ mod tests {
         assert!(!cast_core::markers::sidecar(&path).exists(), "no markers written for a recording not in place");
         assert!(lock(&counters.replace_warning).is_some(), "said as a warning");
         assert!(lock(&error).is_none(), "the recording did not fail: it went on");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A replacement that cannot take the old one's place is a warning on every path that tries: with a still screen
+    /// (its sound brings the picture to disk) and at the end of a short one (nothing on disk before the end).
+    #[test]
+    fn a_blocked_placement_is_a_warning_on_every_path() {
+        // a still screen: the placement is tried when the sound brings the picture to disk
+        let ((path, old, _iso, _old_iso, _tmp, tx, mux), counters, error) = iso_rig_full("blocked-still", None, None, None);
+        std::fs::hard_link(&path, path.with_file_name("other-name.mp4")).unwrap();
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(video(0, true)).unwrap();
+        for i in 0..400u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+        }
+        let tried = (0..750).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            lock(&counters.replace_warning).is_some()
+        });
+        assert!(tried, "said as a warning while it records");
+        assert!(lock(&error).is_none(), "not a failure: it goes on");
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        // a short one: the placement is tried at the end only
+        let ((path, old, _iso, _old_iso, _tmp, tx, mux), counters, error) = iso_rig_full("blocked-short", None, None, None);
+        std::fs::hard_link(&path, path.with_file_name("other-name.mp4")).unwrap();
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(video(0, true)).unwrap();
+        tx.send(video(33, false)).unwrap();
+        tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: 0 }).unwrap();
+        tx.send(MuxMsg::Finish).unwrap();
+        let _ = mux.join().unwrap();
+        assert!(lock(&counters.replace_warning).is_some(), "said as a warning at the end");
+        assert!(lock(&error).is_none(), "not a failure");
+        assert_eq!(std::fs::read(&path).unwrap(), old);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

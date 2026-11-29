@@ -49,7 +49,13 @@ fn engine_state(socket: Option<&Path>) -> Engine {
         Ok(_) => {}
     }
     match crate::client::call(socket, "record.status", json!({}), Duration::from_secs(2)) {
-        Ok(v) if v.get("recording") == Some(&json!(false)) && v.get("starting").is_none_or(|s| s == &json!(false)) => Engine::Idle,
+        // a recording starting, being stopped or being finished is still writing
+        Ok(v)
+            if v.get("recording") == Some(&json!(false))
+                && ["starting", "stopping", "finishing"].iter().all(|k| v.get(*k).is_none_or(|s| s == &json!(false))) =>
+        {
+            Engine::Idle
+        }
         _ => Engine::Busy,
     }
 }
