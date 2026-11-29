@@ -255,6 +255,7 @@ progressbar progress { background: @k_coral; border-radius: 99px; min-height: 4p
 checkbutton.mindradio { padding: 0; min-width: 0; min-height: 0; }
 checkbutton.mindradio radio { min-width: 14px; min-height: 14px; border-radius: 99px; border: 1px solid @k_border; background-color: @k_field; background-image: none; box-shadow: none; -gtk-icon-source: none; }
 checkbutton.mindradio radio:checked { border-color: @k_accent; background-image: radial-gradient(@k_accent 40%, transparent 46%); }
+flowboxchild { padding: 0; }
 checkbutton check { min-width: 14px; min-height: 14px; margin: 0 6px 0 0; padding: 0; border-radius: 4px; border: 1px solid @k_divider; background-color: @k_field; background-image: none; box-shadow: none; color: transparent; -gtk-icon-size: 12px; }
 checkbutton check:checked { background-color: @k_accent; border-color: @k_accent; color: @k_accent_fg; -gtk-icon-source: -gtk-icontheme("object-select-symbolic"); }
 checkbutton check:disabled { opacity: 0.6; }

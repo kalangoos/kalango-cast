@@ -128,17 +128,22 @@ fn caps(text: &str) -> gtk::Label {
 
 /// An indicator card: (value, sub) labels to update.
 fn indicator(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, gtk::Label) {
-    let c = vbox(6);
+    let c = vbox(0);
     c.add_css_class("perf-card");
     c.set_hexpand(true);
     let h = hbox(8);
-    h.append(&icon(ic, 14, &["muted-fg"]));
-    h.append(&label(title, &["t11", "medium", "muted"]));
+    h.append(&icon(ic, 16, &["muted-fg"]));
+    let t = label(title, &["t11", "medium", "muted"]);
+    line_height(&t, 13);
+    h.append(&t);
     c.append(&h);
     let value = label("—", &["t20", "semibold"]);
     line_height(&value, 24);
+    value.set_margin_top(8);
     c.append(&value);
     let sub = label("", &["t11", "muted"]);
+    line_height(&sub, 13);
+    sub.set_margin_top(4);
     sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
     sub.set_max_width_chars(1);
     sub.set_hexpand(true);
@@ -148,16 +153,26 @@ fn indicator(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, gtk::Label
 
 /// A frame path stage: (card, sub, value).
 fn stage(title: &str) -> (gtk::Box, gtk::Label, gtk::Label) {
-    let c = vbox(3);
+    let c = vbox(0);
     c.add_css_class("perf-stage");
     c.set_hexpand(true);
-    c.append(&label(title, &["t13", "semibold"]));
+    // every text ellipsizes and asks for one character: the five stages share the row equally, as drawn
+    let fit = |l: &gtk::Label, h: i32| {
+        line_height(l, h);
+        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        l.set_max_width_chars(1);
+        l.set_hexpand(true);
+    };
+    let t = label(title, &["t13", "semibold"]);
+    fit(&t, 16);
+    c.append(&t);
     let sub = label("", &["t11", "muted"]);
-    sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    sub.set_max_width_chars(1);
-    sub.set_hexpand(true);
+    fit(&sub, 13);
+    sub.set_margin_top(4);
     c.append(&sub);
     let value = label("—", &["t12", "semibold", "mono"]);
+    fit(&value, 16);
+    value.set_margin_top(5);
     c.append(&value);
     (c, sub, value)
 }
@@ -198,21 +213,32 @@ type Series = Rc<RefCell<VecDeque<f64>>>;
 type FillEncoders = Rc<dyn Fn(Option<&str>)>;
 
 fn graph_panel(title: &str, color_class: &str) -> (gtk::Box, gtk::Label, Series, Rc<Cell<f64>>, gtk::DrawingArea) {
-    let p = vbox(8);
+    let p = vbox(0);
     p.add_css_class("perf-panel");
+    p.add_css_class("perf-graph");
     p.set_hexpand(true);
     p.set_size_request(-1, 150);
     let h = hbox(8);
-    h.append(&label(title, &["t13", "semibold"]));
+    let t = label(title, &["t13", "semibold"]);
+    line_height(&t, 16);
+    h.append(&t);
     h.append(&spacer());
     let value = label("—", &["t13", "semibold", color_class]);
+    line_height(&value, 16);
     h.append(&value);
     p.append(&h);
     let data = Rc::new(RefCell::new(VecDeque::with_capacity(60)));
     let max = Rc::new(Cell::new(100.0));
     let d = chart(data.clone(), max.clone(), color_class);
+    d.add_css_class("perf-chart");
+    d.set_vexpand(false);
+    d.set_content_height(60);
+    d.set_margin_top(32);
     p.append(&d);
-    p.append(&label(tr("last 60 s"), &["t11", "muted"]));
+    let last = label(tr("last 60 s"), &["t10", "dim"]);
+    line_height(&last, 12);
+    last.set_margin_top(10);
+    p.append(&last);
     (p, value, data, max, d)
 }
 
@@ -423,7 +449,7 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     line.add_css_class("hline");
     root.append(&line);
 
-    let body = vbox(16);
+    let body = vbox(0);
     body.add_css_class("perf-body");
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&body).build();
     root.append(&scroll);
@@ -452,8 +478,11 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     body.append(&cards);
 
     // frame path
-    body.append(&caps(tr("Frame path (now)")));
-    let path_row = hbox(8);
+    let path_caps = caps(tr("Frame path (now)"));
+    path_caps.set_margin_top(16);
+    body.append(&path_caps);
+    let path_row = hbox(0);
+    path_row.set_margin_top(8);
     let (st_cap, capt_sub, cap_val) = stage(tr("Capture"));
     let (st_comp, comp_sub, _) = stage(tr("Composition"));
     comp_sub.set_label(tr("none: one source per recording"));
@@ -465,16 +494,23 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     st_live.add_css_class("dim-stage");
     for (i, st) in [&st_cap, &st_comp, &st_enc, &st_rec, &st_live].into_iter().enumerate() {
         if i > 0 {
-            path_row.append(&icon("next", 14, &["muted-fg"]));
+            // the arrow in the middle of a 40 px gap
+            let arrow = icon("next", 14, &["muted-fg"]);
+            arrow.set_size_request(40, -1);
+            path_row.append(&arrow);
         }
         path_row.append(st);
     }
     body.append(&path_row);
-    body.append(&label(tr("Stages in green do not pass through the CPU (shared video memory). Values appear while recording."), &["t11", "muted"]));
+    let path_note = label(tr("Stages in green do not pass through the CPU (shared video memory). Values appear while recording."), &["t11", "dim"]);
+    line_height(&path_note, 13);
+    path_note.set_margin_top(8);
+    body.append(&path_note);
 
     // graphs
     let graphs = hbox(16);
     graphs.set_homogeneous(true);
+    graphs.set_margin_top(18);
     let (g_gpu, gpu_v, gpu_data, _, gpu_d) = graph_panel("GPU", "accent-fg");
     let (g_cpu, cpu_v, cpu_data, _, cpu_d) = graph_panel("CPU", "teal-fg");
     let (g_vram, vram_v, vram_data, vram_max, vram_d) = graph_panel("VRAM", "gold-fg");
@@ -486,12 +522,18 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     // encode time per frame + encoders
     let mid = hbox(16);
     mid.set_homogeneous(true);
+    mid.set_margin_top(16);
     let hist = vbox(10);
     hist.add_css_class("perf-panel");
     hist.set_size_request(-1, 210);
-    let hh = hbox(10);
-    hh.append(&label(tr("Encode time per frame"), &["t13", "semibold"]));
-    hh.append(&label(tr("goal 16,7 ms (60 fps)"), &["t11", "muted"]));
+    let hh = hbox(20);
+    let ht = label(tr("Encode time per frame"), &["t13", "semibold"]);
+    line_height(&ht, 16);
+    hh.append(&ht);
+    let hs = label(tr("goal 16,7 ms (60 fps)"), &["t11", "muted"]);
+    line_height(&hs, 13);
+    hs.set_valign(gtk::Align::End);
+    hh.append(&hs);
     hist.append(&hh);
     let encode_ms: Rc<RefCell<VecDeque<f64>>> = Rc::new(RefCell::new(VecDeque::with_capacity(60)));
     let hist_d = gtk::DrawingArea::new();
@@ -526,10 +568,13 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     let hist_note = label(tr("Appears while recording: each second's average encode time."), &["t11", "muted"]);
     hist.append(&hist_note);
     mid.append(&hist);
-    let encs = vbox(10);
+    let encs = vbox(0);
     encs.add_css_class("perf-panel");
-    encs.append(&label(tr("Available encoders"), &["t13", "semibold"]));
-    let enc_rows = vbox(12);
+    let et = label(tr("Available encoders"), &["t13", "semibold"]);
+    line_height(&et, 16);
+    encs.append(&et);
+    let enc_rows = vbox(22);
+    enc_rows.set_margin_top(14);
     encs.append(&enc_rows);
     mid.append(&encs);
     body.append(&mid);
@@ -537,27 +582,48 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     // capacity + energy
     let bottom = hbox(16);
     bottom.set_homogeneous(true);
-    let cap = vbox(8);
+    bottom.set_margin_top(16);
+    let cap = vbox(0);
     cap.add_css_class("perf-panel");
     cap.add_css_class("perf-capacity");
-    let ct = hbox(10);
-    ct.append(&icon("gauge", 16, &["teal-fg"]));
+    cap.set_size_request(-1, 185);
+    // the icon beside the title and its line, as drawn
+    let ct = hbox(8);
+    let cic = icon("gauge", 16, &["teal-fg"]);
+    cic.set_valign(gtk::Align::Start);
+    cic.set_margin_top(2);
+    ct.append(&cic);
+    let ctexts = vbox(3);
+    ctexts.set_hexpand(true);
     let cap_title = label(tr("Capacity not measured yet"), &["t14", "semibold"]);
-    ct.append(&cap_title);
-    cap.append(&ct);
+    line_height(&cap_title, 17);
+    ctexts.append(&cap_title);
     let cap_sub =
         wrap(tr("Run the capacity test: real encoder sessions at 720p, 1080p and 1440p, alone and with 2 or 4 ISO tracks."), &["t11", "muted"]);
-    cap.append(&cap_sub);
-    let grid = gtk::Grid::builder().row_spacing(6).column_spacing(24).margin_top(6).build();
+    ctexts.append(&cap_sub);
+    ct.append(&ctexts);
+    cap.append(&ct);
+    // the table: sizes in a 126 px column, the three verdicts 120 px apart, rows 24 px apart
+    let grid = gtk::Grid::builder().row_spacing(4).margin_top(15).build();
+    let first = vbox(0);
+    first.set_size_request(126, -1);
+    grid.attach(&first, 0, 0, 1, 1);
     for (j, n) in SESSIONS.iter().enumerate() {
-        grid.attach(&label(&format!("+{} ISO", n - 1), &["t11", "semibold", "muted"]), j as i32 + 1, 0, 1, 1);
+        let h = label(&format!("+{} ISO", n - 1), &["t11", "semibold", "muted"]);
+        line_height(&h, 13);
+        h.set_size_request(120, -1);
+        h.set_margin_bottom(2);
+        grid.attach(&h, j as i32 + 1, 0, 1, 1);
     }
     let mut cells: Vec<Vec<gtk::Label>> = Vec::new();
     for (i, (_, _, name)) in SIZES.iter().enumerate() {
-        grid.attach(&label(name, &["t12", "mono"]), 0, i as i32 + 1, 1, 1);
+        let n = label(name, &["t12", "mono"]);
+        n.set_valign(gtk::Align::Center);
+        grid.attach(&n, 0, i as i32 + 1, 1, 1);
         let mut row = Vec::new();
         for j in 0..SESSIONS.len() {
             let c = label("—", &["t11", "medium", "perf-verdict"]);
+            c.set_halign(gtk::Align::Start);
             grid.attach(&c, j as i32 + 1, i as i32 + 1, 1, 1);
             row.push(c);
         }
@@ -565,12 +631,17 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     }
     cap.append(&grid);
     bottom.append(&cap);
-    let energy = vbox(10);
+    let energy = vbox(0);
     energy.add_css_class("perf-panel");
-    energy.append(&label(tr("Energy and lightness"), &["t13", "semibold"]));
+    energy.set_size_request(-1, 185);
+    let ent = label(tr("Energy and lightness"), &["t13", "semibold"]);
+    line_height(&ent, 16);
+    energy.append(&ent);
     let seg = hbox(2);
     seg.add_css_class("approve-seg");
+    seg.add_css_class("seg28");
     seg.set_halign(gtk::Align::Start);
+    seg.set_margin_top(10);
     let mut seg_btns: Vec<(&'static str, gtk::Button)> = Vec::new();
     for key in PROFILES {
         let b = gtk::Button::builder().label(profile_name(key)).css_classes(["approve-opt"]).build();
@@ -578,11 +649,19 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
         seg_btns.push((key, b));
     }
     energy.append(&seg);
+    // the rows 26 px apart from 14 px under the choice (the design has three, 30 apart; the replay buffer is a fourth)
+    let first_row = Cell::new(true);
     let switch_row = |text: &str, on: bool, live: bool, why: &str| {
         let r = hbox(12);
-        let l = wrap(text, &["t12", "text2"]);
+        r.set_margin_top(if first_row.replace(false) { 13 } else { 8 });
+        let l = label(text, &["t12", "text2"]);
+        line_height(&l, 15);
+        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        l.set_max_width_chars(1);
+        l.set_hexpand(true);
+        l.set_tooltip_text(Some(text));
         r.append(&l);
-        let sw = gtk::Switch::builder().active(on).sensitive(live).valign(gtk::Align::Center).build();
+        let sw = gtk::Switch::builder().active(on).sensitive(live).valign(gtk::Align::Center).css_classes(["toggle30"]).build();
         if !live {
             r.set_tooltip_text(Some(why));
         }
@@ -704,7 +783,7 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
             let caps = probe_result.borrow();
             let best = caps.iter().find(|c| c.available && c.hardware).map(|c| c.kind);
             for c in caps.iter() {
-                let r = hbox(12);
+                let r = hbox(0);
                 let col = vbox(2);
                 col.set_hexpand(true);
                 let mut name = kind_name(c.kind).to_string();
@@ -736,8 +815,14 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                 if !class.is_empty() {
                     badge.add_css_class(class);
                 }
+                badge.add_css_class("tall");
                 badge.set_valign(gtk::Align::Center);
-                r.append(&badge);
+                badge.set_halign(gtk::Align::Start);
+                // the chips start in a column, as drawn (not at the right edge)
+                let chip_col = hbox(0);
+                chip_col.set_size_request(106, -1);
+                chip_col.append(&badge);
+                r.append(&chip_col);
                 enc_rows.append(&r);
             }
         })
@@ -957,16 +1042,21 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
 
 /// The page's rules.
 pub const CSS: &str = r#"
-.perf-body { padding: 17px 16px 16px 16px; }
-.perf-card { padding: 14px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; min-height: 66px; }
+.perf-body { padding: 16px 16px 16px 16px; }
+.perf-card { padding: 13px 13px 16px 13px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 .t20 { font-size: 20px; }
-.perf-stage { padding: 12px 14px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
+.perf-stage { padding: 11px 13px 9px 13px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 .perf-stage.zero { border-color: alpha(@k_teal, 0.7); }
 .perf-stage.dim-stage { opacity: 0.55; }
-.perf-panel { padding: 12px 14px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
+.perf-panel { padding: 11px 13px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 .perf-capacity { border-color: alpha(@k_teal, 0.5); }
 .perf-chip { min-height: 28px; padding: 0 8px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
-.perf-verdict { padding: 2px 8px; border-radius: 4px; background: @k_surface2; }
+.perf-verdict { min-height: 19px; padding: 0 8px; border-radius: 4px; background: @k_surface2; }
+.perf-verdict.tall { min-height: 21px; }
+.approve-seg.seg28 { padding: 1px; }
+.approve-seg.seg28 button.approve-opt { min-height: 24px; }
+.perf-graph { padding: 11px 13px 7px 13px; }
+.perf-chart { background-image: linear-gradient(to bottom, transparent 4px, @k_border 4px, @k_border 5px, transparent 5px, transparent 28px, @k_border 28px, @k_border 29px, transparent 29px, transparent 52px, @k_border 52px, @k_border 53px, transparent 53px); }
 .perf-verdict.ample { color: @k_teal; background: alpha(@k_teal, 0.12); }
 .perf-verdict.limit { color: @k_gold; background: alpha(@k_gold, 0.12); }
 .perf-verdict.no { color: @k_coral; background: alpha(@k_coral, 0.12); }
