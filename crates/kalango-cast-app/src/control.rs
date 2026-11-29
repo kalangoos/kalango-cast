@@ -122,15 +122,20 @@ pub fn from_toml(text: &str, base: &Choices) -> Result<Choices, String> {
     Ok(c)
 }
 
+/// A shortcut as drawn: its text, then its keys (19 px caps, 4 apart) at the right, rows 45 px apart.
 fn kbd_row(text: &str, keys: &[&str], live: bool, why: &str) -> gtk::Box {
     let r = hbox(8);
     r.add_css_class("ctl-row");
     let l = label(text, &["t12", if live { "text2" } else { "muted" }]);
+    line_height(&l, 15);
     l.set_hexpand(true);
     r.append(&l);
+    let caps = hbox(4);
+    caps.set_valign(gtk::Align::Center);
     for k in keys {
-        r.append(&label(k, &["kbd"]));
+        caps.append(&label(k, &["kbd"]));
     }
+    r.append(&caps);
     if !live {
         r.set_opacity(0.6);
         r.set_tooltip_text(Some(why));
@@ -138,8 +143,12 @@ fn kbd_row(text: &str, keys: &[&str], live: bool, why: &str) -> gtk::Box {
     r
 }
 
+/// A section's caps title: 12 px tall, 19 px under the header's line (as drawn).
 fn section(text: &str) -> gtk::Label {
-    label(&text.to_uppercase(), &["t11", "semibold", "muted", "caps"])
+    let l = label(&text.to_uppercase(), &["t11", "semibold", "muted", "caps"]);
+    line_height(&l, 12);
+    l.set_margin_top(3);
+    l
 }
 
 fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
@@ -319,6 +328,8 @@ pub fn page(st: Studio) -> gtk::Box {
     left.append(&section(tr("Shortcuts (in Kalango Cast's window)")));
     let list = vbox(0);
     list.add_css_class("perf-panel");
+    list.add_css_class("ctl-list");
+    list.set_size_request(-1, 470);
     let not_engine = tr("Not in the engine yet.");
     list.append(&kbd_row(tr("Start / stop recording"), &["Ctrl", "Shift", "R"], true, ""));
     list.append(&kbd_row(tr("Start / end live"), &["Ctrl", "Shift", "L"], false, tr("Streaming is not in the engine yet.")));
@@ -340,26 +351,50 @@ pub fn page(st: Studio) -> gtk::Box {
     let right = vbox(8);
     right.set_hexpand(true);
     right.append(&section(tr("Control by the phone")));
-    let phone = hbox(16);
+    // the design's panel: the 140 px code square, the pairing text 20 px beside it, the paired devices below
+    let phone = vbox(0);
     phone.add_css_class("perf-panel");
+    phone.add_css_class("ctl-phone");
     phone.add_css_class("dim-stage");
+    phone.set_size_request(-1, 250);
+    let pair = hbox(20);
     let qr = vbox(0);
     qr.add_css_class("ctl-qr");
-    qr.set_size_request(116, 116);
-    qr.append(&icon("phone", 32, &["muted-fg"]));
+    qr.set_size_request(140, 140);
+    let qi = icon("phone", 32, &["muted-fg"]);
+    qi.set_vexpand(true);
+    qr.append(&qi);
     qr.set_valign(gtk::Align::Start);
-    phone.append(&qr);
-    let pc = vbox(6);
+    pair.append(&qr);
+    let pc = vbox(5);
     pc.set_hexpand(true);
-    pc.append(&label(tr("Pair a phone"), &["t13", "semibold"]));
+    let pt = label(tr("Pair a phone"), &["t14", "semibold"]);
+    line_height(&pt, 17);
+    pc.append(&pt);
     pc.append(&wrap(tr("The Kalango Cast Control app, on the same network with no cloud and a certificate per device, is not in the engine yet: no code is shown until it is."), &["t11", "muted"]));
-    phone.append(&pc);
+    pair.append(&pc);
+    // the icon centres itself in the square; nothing here grows the panel
+    pair.set_vexpand(false);
+    phone.set_vexpand(false);
+    phone.append(&pair);
+    let paired = label(tr("Paired devices"), &["t12", "semibold"]);
+    line_height(&paired, 15);
+    paired.set_margin_top(20);
+    phone.append(&paired);
+    let none = label(tr("No device paired."), &["t11", "muted"]);
+    none.set_margin_top(6);
+    phone.append(&none);
     right.append(&phone);
-    right.append(&section(tr("Compatibility")));
+    let compat = section(tr("Compatibility"));
+    compat.set_margin_top(8);
+    right.append(&compat);
     right.append(&obs_panel(st.obs_ask.clone()));
-    right.append(&section(tr("Configuration as code")));
+    let as_code = section(tr("Configuration as code"));
+    as_code.set_margin_top(8);
+    right.append(&as_code);
     let code = vbox(8);
     code.add_css_class("perf-panel");
+    code.add_css_class("ctl-code-panel");
     code.set_vexpand(true);
     let cbar = hbox(8);
     let file_l = label(tr("The Studio's choices · kalango-cast.kalcast.toml"), &["t12", "semibold"]);
@@ -459,18 +494,25 @@ pub fn page(st: Studio) -> gtk::Box {
 /// The obs-websocket panel: on/off (kept), port, password (show, copy, new), local network; the server runs while on.
 fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
     use crate::obsws::{self, Settings};
-    let compat = vbox(8);
+    // as drawn: title, line, the fields 11 px below, the state line 6 px below them (120 px in all)
+    let compat = vbox(0);
     compat.add_css_class("perf-panel");
+    compat.add_css_class("ctl-compat");
     let ch = hbox(8);
-    let cl = vbox(2);
+    let cl = vbox(4);
     cl.set_hexpand(true);
-    cl.append(&label(tr("obs-websocket 5 protocol"), &["t12", "semibold"]));
-    cl.append(&wrap(tr("For the Stream Deck, macros and apps that already speak it: record, pause, chapters, replay, scenes (the profiles). Starting a recording still asks for your approval."), &["t11", "muted"]));
+    let ct = label(tr("obs-websocket 5 protocol"), &["t13", "semibold"]);
+    line_height(&ct, 16);
+    cl.append(&ct);
+    let cd = wrap(tr("For the Stream Deck, macros and apps that already speak it: record, pause, chapters, replay, scenes (the profiles). Starting a recording still asks for your approval."), &["t11", "muted"]);
+    line_height(&cd, 13);
+    cl.append(&cd);
     ch.append(&cl);
-    let on = gtk::Switch::builder().valign(gtk::Align::Center).build();
+    let on = gtk::Switch::builder().valign(gtk::Align::Start).css_classes(["toggle30"]).build();
     ch.append(&on);
     compat.append(&ch);
     let row = hbox(8);
+    row.set_margin_top(11);
     let port = gtk::SpinButton::with_range(1024.0, 65535.0, 1.0);
     port.set_tooltip_text(Some(tr("Port")));
     row.append(&port);
@@ -482,10 +524,15 @@ fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
     row.append(&copy);
     row.append(&renew);
     compat.append(&row);
-    let lan = gtk::CheckButton::builder().label(tr("Allow the local network (private addresses only; never the internet)")).build();
-    compat.append(&lan);
+    // the state on the left and the network choice on the right, on the design's one line
+    let foot = hbox(12);
+    foot.set_margin_top(6);
     let note = wrap("", &["t11", "muted"]);
-    compat.append(&note);
+    foot.append(&note);
+    let lan = gtk::CheckButton::builder().label(tr("Allow the local network (private addresses only; never the internet)")).build();
+    lan.add_css_class("t11");
+    foot.append(&lan);
+    compat.append(&foot);
 
     let settings = Rc::new(RefCell::new(Settings::load()));
     let server: Rc<RefCell<Option<obsws::Server>>> = Rc::new(RefCell::new(None));
@@ -560,7 +607,15 @@ fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
 
 /// The page's rules.
 pub const CSS: &str = r#"
-.ctl-row { min-height: 36px; padding: 2px 10px; border-bottom: 1px solid @k_divider; }
+.ctl-list { padding: 2px 13px; }
+.ctl-phone { padding: 15px; }
+.ctl-compat button.after-btn { min-height: 28px; }
+.ctl-compat spinbutton, .ctl-compat entry { min-height: 27px; }
+.ctl-compat checkbutton { min-height: 0; padding: 0; }
+.ctl-code-panel { padding: 7px 13px 13px 13px; }
+.ctl-code-panel button.after-btn { min-height: 26px; }
+.ctl-row { min-height: 45px; }
+.ctl-row .kbd { min-height: 15px; padding: 2px 7px; font-size: 11px; }
 .ctl-qr { border-radius: 6px; background: @k_surface2; border: 1px dashed @k_border; }
 textview.ctl-code, textview.ctl-code text { background: @k_sunken; color: @k_text2; font-size: 12px; font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace; padding: 10px; }
 "#;
