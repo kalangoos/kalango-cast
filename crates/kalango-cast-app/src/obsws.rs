@@ -362,6 +362,15 @@ pub fn after_yes(starting: bool, now_recording: bool, now_paused: bool) -> After
     }
 }
 
+/// What the person's answer to the question does, with the studio as it is when the answer comes (`now`): refused, or
+/// what [`after_yes`] decides from the recording now (never from when the question was asked).
+pub fn decide(yes: bool, starting: bool, now: &crate::model::Model) -> Result<AfterYes, &'static str> {
+    if !yes {
+        return Err(if starting { cast_core::tr("The person did not start the recording.") } else { cast_core::tr("The person kept it paused.") });
+    }
+    Ok(after_yes(starting, now.is_recording(), now.stats.paused))
+}
+
 /// Whether a program connected by obs-websocket asking for `action` needs the person's yes first: capturing (again)
 /// is the person's decision, never a program's alone. The words to ask with, when it does.
 pub fn asks_person(action: &Action, recording: bool, paused: bool) -> Option<&'static str> {
@@ -585,6 +594,13 @@ mod tests {
         assert_eq!(r["d"]["responseData"]["rpcVersion"], 1);
         ws.send(tungstenite::Message::text(json!({"op": 6, "d": {"requestType": "Nope", "requestId": "n"}}).to_string())).unwrap();
         assert_eq!(read_json(&mut ws).unwrap()["d"]["requestStatus"]["code"], 204);
+        // past the time to identify, an identified client is still served (the deadline was only for identifying)
+        std::thread::sleep(IDENTIFY_WITHIN + Duration::from_millis(500));
+        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        }
+        ws.send(tungstenite::Message::text(json!({"op": 6, "d": {"requestType": "GetVersion", "requestId": "v2"}}).to_string())).unwrap();
+        assert_eq!(read_json(&mut ws).expect("answered after the deadline")["d"]["requestId"], "v2");
         let mut server = server;
         server.stop();
     }
@@ -658,6 +674,29 @@ mod tests {
         }
         let _ = c.read(&mut [0u8; 1]);
         assert!(cut_after.is_some_and(|t| t < HANDSHAKE_WITHIN + Duration::from_secs(2)), "a dripped opening is cut at its deadline: {cut_after:?}");
+        // the WebSocket open, then a frame dripped a byte at a time (each well inside a read's wait) and never an
+        // Identify: cut when the time to identify is over, not kept while bytes come
+        let (mut ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
+        let _hello = ws.read();
+        let tungstenite::stream::MaybeTlsStream::Plain(mut c) = ws.into_inner() else { panic!("plain") };
+        let t0 = std::time::Instant::now();
+        // a masked text frame of 256 bytes
+        let frame = [&[0x81u8, 0xfe, 0x01, 0x00, 1, 2, 3, 4][..], &[b'x'; 256][..]].concat();
+        let mut cut_after = None;
+        for b in &frame {
+            if c.write_all(&[*b]).is_err() {
+                cut_after = Some(t0.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            if t0.elapsed() > IDENTIFY_WITHIN + Duration::from_secs(4) {
+                break;
+            }
+        }
+        assert!(
+            cut_after.is_some_and(|t| t < IDENTIFY_WITHIN + Duration::from_secs(2)),
+            "a dripped frame is cut when the time to identify is over: {cut_after:?}"
+        );
     }
 
     #[test]
@@ -667,6 +706,23 @@ mod tests {
         assert_eq!(after_yes(false, true, true), AfterYes::Resume);
         assert_eq!(after_yes(false, true, false), AfterYes::Nothing, "resumed meanwhile");
         assert_eq!(after_yes(false, false, false), AfterYes::Nothing, "it ended meanwhile");
+    }
+
+    /// The answer is decided with the studio as it is when it comes: a yes to "start?" while a recording began
+    /// meanwhile does nothing (never a second start or a stop), a no is refused with the words for it.
+    #[test]
+    fn the_answer_reads_the_studio_when_it_comes() {
+        use crate::model::{Model, Phase};
+        let idle = Model::default();
+        assert_eq!(decide(true, true, &idle), Ok(AfterYes::Start));
+        let recording = Model { phase: Phase::Recording, ..Model::default() };
+        assert_eq!(decide(true, true, &recording), Ok(AfterYes::Nothing), "it began while the dialog was open");
+        let mut paused = Model { phase: Phase::Recording, ..Model::default() };
+        paused.stats.paused = true;
+        assert_eq!(decide(true, false, &paused), Ok(AfterYes::Resume));
+        assert_eq!(decide(true, false, &recording), Ok(AfterYes::Nothing), "resumed meanwhile");
+        assert_eq!(decide(false, true, &idle), Err(cast_core::tr("The person did not start the recording.")));
+        assert_eq!(decide(false, false, &paused), Err(cast_core::tr("The person kept it paused.")));
     }
 
     #[test]

@@ -323,3 +323,53 @@ fn the_key_never_reaches_the_status() {
         assert!(!shown.contains(&key[i..i + 8]), "a piece of the key in the status: {shown}");
     }
 }
+
+/// A connect whose TCP connection is made after the live ended does not go on with it: it gives up at once and closes
+/// the connection (the server sees its end).
+#[test]
+fn a_connect_made_after_the_end_does_not_go_on() {
+    use std::io::Read;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let target = cast_engine::rtmp::parse_url(&format!("rtmp://127.0.0.1:{port}/live")).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let t0 = Instant::now();
+    let e = cast_engine::rtmp::Publisher::connect_stoppable(&target, "k", Duration::from_secs(2), None, None, Some(&stop))
+        .err()
+        .expect("it does not go on");
+    assert!(t0.elapsed() < Duration::from_millis(500), "at once, not after the handshake's wait: {:?}", t0.elapsed());
+    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+    let (mut c, _) = l.accept().unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert!(matches!(c.read(&mut [0u8; 16]), Ok(0)), "the connection was closed, nothing was sent");
+}
+
+/// The socket of an attempt that failed goes at once: the server sees the end then, not at the next try (a second or
+/// more later).
+#[test]
+fn a_failed_attempt_lets_go_of_its_socket_at_once() {
+    use std::io::Read;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((mut c, _)) = l.accept() else { return };
+        let mut c0c1 = vec![0u8; 1537];
+        if c.read_exact(&mut c0c1).is_err() {
+            return;
+        }
+        // the server hangs up its side: the handshake fails on ours at once
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        let t0 = Instant::now();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let closed = matches!(c.read(&mut [0u8; 16]), Ok(0) | Err(_));
+        let _ = tx.send((closed, t0.elapsed()));
+    });
+    let (rv, _keep_v) = mpsc::channel();
+    let (rp, _keep_p) = mpsc::channel();
+    let live =
+        Live::start(vec![Destination { name: "Errada".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
+    let (closed, after) = rx.recv_timeout(Duration::from_secs(8)).expect("the server saw the end");
+    assert!(closed && after < Duration::from_millis(500), "the failed attempt's socket went at once, not at the next try: {after:?}");
+    live.stop();
+}

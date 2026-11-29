@@ -597,6 +597,34 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
 
 #[cfg(test)]
 mod tests {
+    /// The wait between tries is only its own length, however much keeps coming meanwhile (the newest header is kept);
+    /// the end of the live ends it at once.
+    #[test]
+    fn the_wait_between_tries_is_only_what_is_left() {
+        let (tx, rx) = mpsc::sync_channel::<Out>(64);
+        let feeder = std::thread::spawn(move || {
+            for i in 0..80u8 {
+                let h = Out::Header { meta: Arc::new(vec![i]), video: Arc::new(vec![]), audio: None };
+                if tx.send(h).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (stop, mut header) = (AtomicBool::new(false), None);
+        let t0 = Instant::now();
+        assert!(wait_draining(&rx, &mut header, Duration::from_millis(300), &stop), "not stopped");
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(290) && took < Duration::from_millis(600), "waited {took:?}");
+        assert!(header.is_some_and(|(m, _, _)| m[0] > 0), "the newest header is kept");
+        stop.store(true, Ordering::Release);
+        let t0 = Instant::now();
+        assert!(!wait_draining(&rx, &mut None, Duration::from_secs(5), &stop));
+        assert!(t0.elapsed() < Duration::from_millis(200), "the end of the live ends the wait");
+        drop(rx);
+        let _ = feeder.join();
+    }
+
     use super::*;
 
     fn tone(v: f32) -> Vec<f32> {

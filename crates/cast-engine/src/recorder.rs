@@ -278,6 +278,7 @@ fn stop_time(pauses: &Pauses, clock: &MediaClock) -> u64 {
 }
 
 /// The writer's end: the media time it was stopped at (the last picture lasts until it), then the file is finished.
+#[cfg(test)]
 fn finish_at(mux_tx: &SyncSender<MuxMsg>, end_ns: u64, mux: Option<JoinHandle<Result<Summary, String>>>) -> Result<Summary, String> {
     let _ = mux_tx.send(MuxMsg::EndAt(end_ns));
     let _ = mux_tx.send(MuxMsg::Finish);
@@ -369,6 +370,19 @@ fn end_live(live: &Mutex<Option<crate::live::Live>>, sound: &LiveSound, mux: &Sy
     let l = lock(live).take()?;
     let _ = mux.try_send(MuxMsg::Live(None));
     Some(l.stop())
+}
+
+/// The end of a recording once its capture halted: the live ends with it (bounded: it never holds the file's end), then
+/// the writer finishes the file.
+fn wind_down(
+    live: &Mutex<Option<crate::live::Live>>,
+    sound: &LiveSound,
+    mux_tx: &SyncSender<MuxMsg>,
+    mux: Option<JoinHandle<Result<Summary, String>>>,
+) -> Result<Summary, String> {
+    let _ = end_live(live, sound, mux_tx);
+    let _ = mux_tx.send(MuxMsg::Finish);
+    mux.map(|m| m.join().unwrap_or_else(|_| Err("mux thread panicked".into()))).unwrap_or(Err(String::new()))
 }
 
 /// A keyframe every 2 s of media time, which is also the MP4 fragment length.
@@ -1608,9 +1622,7 @@ impl Recorder {
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
         let end = stop_time(&self.pauses, &self.clock);
         let _ = self.mux_tx.send(MuxMsg::EndAt(end));
-        // the live ends with the recording (bounded: it never holds the file's end)
-        let _ = end_live(&self.live, &self.live_sound, &self.mux_tx);
-        let summary = finish_at(&self.mux_tx, end, self.mux.take());
+        let summary = wind_down(&self.live, &self.live_sound, &self.mux_tx, self.mux.take());
         // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
         let status = Status { recording: false, ..self.status() };
         if summary.is_err() {
@@ -2896,6 +2908,47 @@ mod tests {
         assert!(lock(&sound).is_none(), "no more sound to it");
         assert!(matches!(mux_rx.try_recv(), Ok(MuxMsg::Live(None))), "the writer stops its frames");
         assert!(end_live(&slot, &sound, &mux).is_none(), "only once");
+    }
+
+    /// Stopping the recording ends its live: the connection to the platform closes, then the file is finished.
+    #[test]
+    fn stopping_the_recording_ends_its_live() {
+        use std::io::Read as _;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (rv, _) = mpsc::channel();
+        let (rp, _) = mpsc::channel();
+        let dest = crate::live::Destination { name: "Teste".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() };
+        let live = crate::live::Live::start(vec![dest], 1, rv, rp).unwrap();
+        server.set_nonblocking(false).unwrap();
+        let (mut platform, _) = server.accept().expect("the live connects");
+        platform.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (pcm_pool, pcm_recycle) = Pool::new(16);
+        let sound: LiveSound = Arc::new(Mutex::new(Some(LiveSoundTap { tx: live.tap(), pool: pcm_pool, recycle: pcm_recycle })));
+        let slot = Mutex::new(Some(live));
+        let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(4);
+        let writer = std::thread::spawn(move || {
+            let mut saw_live_end = false;
+            while let Ok(m) = mux_rx.recv() {
+                match m {
+                    MuxMsg::Live(None) => saw_live_end = true,
+                    MuxMsg::Finish => break,
+                    _ => {}
+                }
+            }
+            if saw_live_end {
+                Ok(Summary::default())
+            } else {
+                Err("the live was not ended before the file".into())
+            }
+        });
+        let t0 = Instant::now();
+        assert!(wind_down(&slot, &sound, &mux_tx, Some(writer)).is_ok(), "the live ended, then the file");
+        assert!(t0.elapsed() < Duration::from_secs(4), "bounded");
+        let mut b = [0u8; 4096];
+        let closed = (0..20).any(|_| matches!(platform.read(&mut b), Ok(0) | Err(_)));
+        assert!(closed, "the platform's connection was closed");
+        assert!(lock(&slot).is_none() && lock(&sound).is_none());
     }
 
     /// The sound of a pause is left out like its frames: no packet from it, and the media time goes on with no gap.
