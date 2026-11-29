@@ -45,6 +45,25 @@ fn begin<R: Begun>(rec: R, interrupted: bool) -> Option<R> {
     Some(rec)
 }
 
+/// Holds SIGINT, SIGTERM and SIGHUP for this thread and every thread started after it; they are then waited for.
+fn hold_signals() -> libc::sigset_t {
+    // SAFETY: sigset operations on a local set; blocks the signals for this thread (and the ones it starts later)
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    }
+}
+
+/// After the start: undone when one of the held signals came meanwhile, the person's otherwise.
+fn after_start<R: Begun>(rec: R, set: &libc::sigset_t) -> Option<R> {
+    begin(rec, pending(set))
+}
+
 /// Whether one of the signals of `set` (held, not delivered) came already.
 fn pending(set: &libc::sigset_t) -> bool {
     // SAFETY: sigpending fills a local set; sigismember reads it and `set`, both initialized.
@@ -54,7 +73,7 @@ fn pending(set: &libc::sigset_t) -> bool {
         if libc::sigpending(&mut now) != 0 {
             return false;
         }
-        [libc::SIGINT, libc::SIGTERM].iter().any(|&sig| libc::sigismember(set, sig) == 1 && libc::sigismember(&now, sig) == 1)
+        [libc::SIGINT, libc::SIGTERM, libc::SIGHUP].iter().any(|&sig| libc::sigismember(set, sig) == 1 && libc::sigismember(&now, sig) == 1)
     }
 }
 
@@ -76,6 +95,10 @@ fn parse_area(s: &str) -> Option<Source> {
 }
 
 fn record(args: &[String]) {
+    // Ctrl+C, SIGTERM and SIGHUP (the terminal closing) end the recording cleanly (the file is finished, not cut). Held
+    // from the very start, before any thread exists (zbus starts its own on the first look at the sources): a thread
+    // that did not hold them would take one and the process would die with the file unfinished.
+    let set = hold_signals();
     let mut source = None;
     let mut seconds = 10.0f64;
     let mut out = None;
@@ -141,20 +164,16 @@ fn record(args: &[String]) {
     o.cursor = cursor;
     o.normalize();
 
-    // Ctrl+C / SIGTERM end the recording cleanly (the file is finished, not cut)
-    // SAFETY: sigset operations on a local set; blocks the signals for this thread and the ones started later.
-    let set = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        set
-    };
     let rec = Recorder::start(o).unwrap_or_else(|e| fail(e));
-    // Ctrl+C or SIGTERM while it was starting (the signals are held meanwhile): the start is undone, never in the old
-    // recording's place; otherwise the person's, and its replacement (if any) may take the old one's place
-    let Some(rec) = begin(rec, pending(&set)) else { fail(tr("The start was cancelled")) };
+    // Ctrl+C, SIGTERM or the terminal closing while it was starting (the signals are held meanwhile): the start is
+    // undone, never in the old recording's place; otherwise the person's, and its replacement (if any) may take the old
+    // one's place
+    let Some(rec) = after_start(rec, &set) else {
+        if json {
+            println!("{}", serde_json::json!({"cancelled": true}));
+        }
+        fail(tr("The start was cancelled"))
+    };
     let s = rec.status();
     if !json {
         eprintln!(
@@ -351,6 +370,39 @@ mod tests {
         let log = RefCell::new(Vec::new());
         assert!(begin(Fake(&log), false).is_some());
         assert_eq!(*log.borrow(), ["publish"]);
+    }
+
+    /// Each held signal (Ctrl+C, SIGTERM, the terminal closing) that came during the start undoes it; a thread started
+    /// after the signals were held holds them too.
+    #[test]
+    fn a_signal_during_the_start_undoes_it() {
+        std::thread::spawn(|| {
+            let set = hold_signals();
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                let log = RefCell::new(Vec::new());
+                // SAFETY: the signal is held by this thread (hold_signals) before it is raised at it, and taken after
+                unsafe { libc::pthread_kill(libc::pthread_self(), sig) };
+                assert!(after_start(Fake(&log), &set).is_none(), "signal {sig}");
+                assert_eq!(*log.borrow(), ["cancel"]);
+                let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                // SAFETY: takes the pending signal off (it is held)
+                assert_eq!(unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), &zero) }, sig);
+            }
+            let log = RefCell::new(Vec::new());
+            assert!(after_start(Fake(&log), &set).is_some(), "no signal: published");
+            // a thread started now holds them as well
+            let inner = std::thread::spawn(|| {
+                // SAFETY: reads this thread's mask
+                unsafe {
+                    let mut now: libc::sigset_t = std::mem::zeroed();
+                    libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut now);
+                    [libc::SIGINT, libc::SIGTERM, libc::SIGHUP].iter().all(|&s| libc::sigismember(&now, s) == 1)
+                }
+            });
+            assert!(inner.join().unwrap(), "later threads hold the signals");
+        })
+        .join()
+        .unwrap();
     }
 
     /// A held SIGTERM is seen as pending; none is not.

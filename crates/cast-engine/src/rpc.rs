@@ -540,6 +540,9 @@ impl Core {
 pub struct Daemon {
     core: Arc<Core>,
     starter: Option<Starter>,
+    /// Test seam: a wait between handling a call and writing its answer (a slow write).
+    #[cfg(test)]
+    answer_delay: Duration,
     /// Where the list of sources comes from (the compositor by default; tests plug a fixed list in).
     sources: Option<SourceList>,
     pending: Mutex<Option<Pending>>,
@@ -1212,6 +1215,7 @@ impl Daemon {
                         // the place stays taken while it is undone (the daemon's end waits for it)
                         *slot = Slot::Stopping { id };
                         drop(slot);
+                        self.core.changed.notify_all();
                         let back = BackToIdle { core: &self.core, id };
                         rec.cancel();
                         drop(back);
@@ -1420,6 +1424,8 @@ impl Daemon {
             // counted until its answer is written: the daemon's end waits for it (a stop's answer reaches its caller)
             let _answering = Answering::new(&self.core.answering);
             if let Some(reply) = self.handle_from(Some(ctx), &line) {
+                #[cfg(test)]
+                std::thread::sleep(self.answer_delay);
                 let ok = writeln!(lock(&ctx.out), "{reply}").is_ok();
                 if !ok {
                     break;
@@ -1855,6 +1861,42 @@ mod tests {
         d.shutdown();
         assert!(t0.elapsed() >= Duration::from_millis(250), "it waited for the answer");
         let _ = t.join();
+    }
+
+    /// The daemon's end waits for an answer being written over a real connection: the stop's caller hears how it ended
+    /// before the process goes.
+    #[test]
+    fn the_end_waits_for_the_answer_on_the_wire() {
+        use std::io::{BufRead as _, Write as _};
+        let dir = scratch("answer-on-the-wire");
+        let sock = dir.join("cast.sock");
+        let fake = Fake { path: "/x/a.mp4".into(), stop_takes: Duration::from_millis(200), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let mut d = Arc::try_unwrap(d).ok().expect("one owner");
+        d.answer_delay = Duration::from_millis(400);
+        let d = Arc::new(d);
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let mut c = UnixStream::connect(&sock).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(c, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.stop", "params": {}})).unwrap();
+        let answered = Arc::new(AtomicBool::new(false));
+        let a2 = answered.clone();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(c).read_line(&mut line);
+            a2.store(!line.is_empty(), Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        d.shutdown();
+        // the answer was written before the end returned: the reader has it a moment later (not 400 ms later)
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(answered.load(Ordering::SeqCst), "the answer was out when the end returned");
+        let _ = reader.join();
+        assert!(d.core.answering.load(Ordering::SeqCst) == 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A panic while a failed recording is finished gives the place back and still tells the person.

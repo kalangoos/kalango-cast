@@ -264,6 +264,16 @@ fn stop_time(pauses: &Pauses, clock: &MediaClock) -> u64 {
     pauses.media_now(clock).max(0) as u64
 }
 
+/// The end of a recording: the writer finishes the file at the time it stopped (now, or the start of its pause).
+fn finish_recording(
+    pauses: &Pauses,
+    clock: &MediaClock,
+    mux_tx: &SyncSender<MuxMsg>,
+    mux: Option<JoinHandle<Result<Summary, String>>>,
+) -> Result<Summary, String> {
+    finish_at(mux_tx, stop_time(pauses, clock), mux)
+}
+
 /// The writer's end: the media time it was stopped at (the last picture lasts until it), then the file is finished.
 fn finish_at(mux_tx: &SyncSender<MuxMsg>, end_ns: u64, mux: Option<JoinHandle<Result<Summary, String>>>) -> Result<Summary, String> {
     let _ = mux_tx.send(MuxMsg::EndAt(end_ns));
@@ -1460,8 +1470,7 @@ impl Recorder {
     pub fn stop(mut self) -> Result<(Summary, Status), String> {
         self.capture.halt();
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
-        let end = stop_time(&self.pauses, &self.clock);
-        let summary = finish_at(&self.mux_tx, end, self.mux.take());
+        let summary = finish_recording(&self.pauses, &self.clock, &self.mux_tx, self.mux.take());
         // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
         let status = Status { recording: false, ..self.status() };
         if summary.is_err() {
@@ -2412,6 +2421,31 @@ mod tests {
         pauses.pause(clock.origin_ns() + 4 * S);
         let t = stop_time(&pauses, &clock);
         assert!((4 * S - S / 100..=4 * S).contains(&t), "paused at 4 s: {t}");
+    }
+
+    /// A recording stopped while paused ends at the pause: its still picture lasts until then, not until now.
+    #[test]
+    fn a_recording_stopped_while_paused_ends_at_the_pause() {
+        const S: u64 = 1_000_000_000;
+        let dir = scratch("stopped-paused");
+        let path = dir.join("p.mp4");
+        let file = cast_mux::open_output(&path, false).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(16);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras::default())
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(video(0, true)).unwrap();
+        let clock = MediaClock::with_origin(monotonic_ns().saturating_sub(6 * S));
+        let pauses = Pauses::default();
+        pauses.pause(clock.origin_ns() + 2 * S);
+        assert!(finish_recording(&pauses, &clock, &tx, Some(mux)).is_ok());
+        let end = cast_mux::inspect::inspect_file(&path).unwrap().video().map(|v| v.end_s()).unwrap_or(0.0);
+        assert!((end - 2.0).abs() < 0.05, "it ends at the pause (2 s), not now (6 s): {end}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Not published: neither the sound (a still screen) nor the end puts a replacement in the old one's place; ended
