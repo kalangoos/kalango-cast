@@ -370,6 +370,7 @@ entry.ed-field text { min-width: 0; }
 .approve-seg.seg32 { padding: 1px; }
 .approve-seg.seg30 { padding: 0; }
 .t28 { font-size: 28px; }
+.dir-side .after-chip { min-height: 26px; padding: 0 8px; }
 .cap-delay-chip { min-height: 30px; padding: 0 10px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
 .cap-style { padding: 9px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 .cap-style.on { padding: 8px; border: 2px solid @k_accent; }
