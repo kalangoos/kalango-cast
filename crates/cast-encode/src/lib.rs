@@ -23,7 +23,7 @@ pub mod vaapi;
 use cast_core::{EncoderKind, Rect, VideoCodec, VideoFrame};
 use serde::Serialize;
 
-pub use gl::{GlContext, GlError};
+pub use gl::{Fence, GlContext, GlError, ShareRoot};
 
 #[derive(Debug, Clone)]
 pub struct EncodeError(pub String);
