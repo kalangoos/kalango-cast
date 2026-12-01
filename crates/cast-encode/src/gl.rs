@@ -849,6 +849,8 @@ impl GlContext {
         match frame {
             cast_core::VideoFrame::DmaBuf(f) => Ok((self.import(f)?, f.width, f.height)),
             cast_core::VideoFrame::Shm(f) => Ok((self.upload(f.data, f.width, f.height, f.stride, f.fourcc)?, f.width, f.height)),
+            // already a texture of this share group (a scene's canvas)
+            cast_core::VideoFrame::Texture(f) => Ok((f.id, f.width, f.height)),
         }
     }
 

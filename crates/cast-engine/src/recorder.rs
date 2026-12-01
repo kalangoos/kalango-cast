@@ -85,6 +85,9 @@ pub struct RecordOptions {
     /// Where the live picture goes (the daemon's region for the person's app); never from a request.
     #[serde(skip)]
     pub preview: Option<Arc<cast_core::preview::Shared>>,
+    /// Several sources at once, composed on the GPU (`source` alone when none).
+    #[serde(default)]
+    pub scene: Option<crate::scene::Scene>,
 }
 
 /// The longest replay buffer, seconds.
@@ -123,6 +126,7 @@ impl RecordOptions {
             replay_s: 0,
             iso_audio: false,
             preview: None,
+            scene: None,
         }
     }
 
@@ -428,10 +432,35 @@ type Opened = Result<(EncoderInfo, u32, u32), String>;
 
 /// The capture side (video, sound, the compositor's session), shareable so a failed recording's capture can be stopped
 /// from another thread without holding anything of the daemon.
+/// What gives the video its frames: one source's capture, or a scene's compositor over several.
+pub enum VideoInput {
+    Single(VideoCapture),
+    Scene(crate::scene::SceneCapture),
+}
+
+impl VideoInput {
+    fn stop(self) {
+        match self {
+            VideoInput::Single(v) => {
+                let _ = v.stop();
+            }
+            VideoInput::Scene(mut s) => s.stop(),
+        }
+    }
+
+    fn dmabuf(&self) -> bool {
+        match self {
+            VideoInput::Single(v) => v.counters.dmabuf.load(Ordering::Relaxed),
+            VideoInput::Scene(s) => s.dmabuf(),
+        }
+    }
+}
+
 pub struct Capture {
-    video: Mutex<Option<VideoCapture>>,
+    video: Mutex<Option<VideoInput>>,
     audio: Mutex<Option<AudioCapture>>,
-    stream: Mutex<cast_capture::Stream>,
+    /// The compositor's stream of a single source (a scene's layers have theirs).
+    stream: Mutex<Option<cast_capture::Stream>>,
     halted: std::sync::atomic::AtomicBool,
 }
 
@@ -439,12 +468,14 @@ impl Capture {
     /// Stops everything that captures. Safe to repeat and from any thread.
     pub fn halt(&self) {
         if let Some(v) = lock(&self.video).take() {
-            let _ = v.stop();
+            v.stop();
         }
         if let Some(a) = lock(&self.audio).take() {
             a.stop();
         }
-        lock(&self.stream).stop();
+        if let Some(s) = lock(&self.stream).as_ref() {
+            s.stop();
+        }
         self.halted.store(true, Ordering::Release);
     }
 }
@@ -648,6 +679,16 @@ impl VideoState {
         {
             let mut slot = lock(&self.error);
             slot.get_or_insert(e);
+        }
+    }
+}
+
+impl crate::scene::SceneSink for VideoState {
+    fn gl(&mut self) -> Option<&mut GlContext> {
+        // the context this thread draws in: the one made for it, or the encoder's (NVENC took it)
+        match self.gl.as_mut() {
+            Some(g) => Some(g),
+            None => self.encoder.as_mut().and_then(|e| e.gl()),
         }
     }
 }
@@ -1426,11 +1467,18 @@ impl Recorder {
         })?;
         let cast = ScreenCast::connect(options.dbus_address.as_deref()).map_err(|e| e.0)?;
         let cursor = if options.cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
-        let stream = match &options.source {
-            Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, cursor),
-            Source::Window { id } => cast.record_window(*id, cursor),
-        }
-        .map_err(|e| e.0)?;
+        // a scene opens a stream per layer (its compositor's job); one source opens its own here
+        let stream = if options.scene.is_some() {
+            None
+        } else {
+            Some(
+                match &options.source {
+                    Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, cursor),
+                    Source::Window { id } => cast.record_window(*id, cursor),
+                }
+                .map_err(|e| e.0)?,
+            )
+        };
 
         let clock = MediaClock::starting_now();
         let pauses = Arc::new(Pauses::default());
@@ -1509,57 +1557,67 @@ impl Recorder {
             .map_err(|e| e.to_string())?;
 
         let (opened_tx, opened_rx) = mpsc::channel::<Opened>();
-        let (codec, fps, bitrate_kbps, crop) = (options.codec, options.fps, options.bitrate_kbps, options.source.crop());
+        // a scene's canvas is the picture: nothing of it is cropped
+        let crop = if options.scene.is_some() { None } else { options.source.crop() };
+        let (codec, fps, bitrate_kbps) = (options.codec, options.fps, options.bitrate_kbps);
         let (vmux, vcounters, verror, vpauses) = (mux_tx.clone(), counters.clone(), error.clone(), pauses.clone());
-        let video = VideoCapture::start(stream.node_id, move || {
-            // the GPU context lives on this (the capture) thread; without one, only shared memory frames
-            let gl = GlContext::new(None).ok();
-            if kind == EncoderKind::Nvenc && gl.is_none() {
-                return Err(tr("NVENC needs the GPU's OpenGL context").into());
-            }
-            let mut modifiers = gl.as_ref().map(|g| g.dmabuf_modifiers(fourcc::XRGB8888)).unwrap_or_default();
-            modifiers.dedup();
-            let st = VideoState {
-                preview: vpreview.map(PreviewTap::new),
-                kind,
-                codec,
-                fps,
-                bitrate_kbps,
-                crop,
-                gl,
-                encoder: None,
-                clock,
-                out: EncodedFrame { data: Vec::with_capacity(1 << 20), keyframe: false },
-                pool: video_pool,
-                mux: vmux,
-                counters: vcounters,
-                opened: Some(opened_tx),
-                error: verror,
-                notify: vnotify,
-                last_key_pts: None,
-                pauses: vpauses,
-                after_pause: false,
-            };
-            Ok((Box::new(st) as Box<dyn VideoSink>, modifiers))
-        })
-        .map_err(|e| e.0)?;
+        let make_state = move |gl: Option<GlContext>| VideoState {
+            preview: vpreview.map(PreviewTap::new),
+            kind,
+            codec,
+            fps,
+            bitrate_kbps,
+            crop,
+            gl,
+            encoder: None,
+            clock,
+            out: EncodedFrame { data: Vec::with_capacity(1 << 20), keyframe: false },
+            pool: video_pool,
+            mux: vmux,
+            counters: vcounters,
+            opened: Some(opened_tx),
+            error: verror,
+            notify: vnotify,
+            last_key_pts: None,
+            pauses: vpauses,
+            after_pause: false,
+        };
+        let video = match (options.scene.clone(), stream.as_ref()) {
+            (Some(scene), _) => VideoInput::Scene(crate::scene::SceneCapture::start(scene, &cast, cursor, fps, move |gl| {
+                Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>)
+            })?),
+            (None, Some(stream)) => VideoInput::Single(
+                VideoCapture::start(stream.node_id, move || {
+                    // the GPU context lives on this (the capture) thread; without one, only shared memory frames
+                    let gl = GlContext::new(None).ok();
+                    if kind == EncoderKind::Nvenc && gl.is_none() {
+                        return Err(tr("NVENC needs the GPU's OpenGL context").into());
+                    }
+                    let mut modifiers = gl.as_ref().map(|g| g.dmabuf_modifiers(fourcc::XRGB8888)).unwrap_or_default();
+                    modifiers.dedup();
+                    Ok((Box::new(make_state(gl)) as Box<dyn VideoSink>, modifiers))
+                })
+                .map_err(|e| e.0)?,
+            ),
+            (None, None) => return Err(tr("Nothing to record").into()),
+        };
 
         let (info, w, h) = match opened_rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(Ok(x)) => x,
             Ok(Err(e)) => {
-                let _ = video.stop();
+                video.stop();
                 let _ = mux_tx.send(MuxMsg::Finish);
                 let _ = mux.join();
                 return Err(e);
             }
             Err(_) => {
-                let _ = video.stop();
+                video.stop();
                 let _ = mux_tx.send(MuxMsg::Finish);
                 let _ = mux.join();
                 return Err(tr("The screencast sent no frames").into());
             }
         };
-        counters.dmabuf.store(video.counters.dmabuf.load(Ordering::Relaxed), Ordering::Relaxed);
+        counters.dmabuf.store(video.dmabuf(), Ordering::Relaxed);
 
         let live_sound: LiveSound = Arc::new(Mutex::new(None));
         let (audio, audio_error) = if targets.is_empty() {

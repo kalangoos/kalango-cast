@@ -133,10 +133,20 @@ pub struct ShmFrame<'a> {
     pub data: &'a [u8],
 }
 
+/// A frame that already is a GL texture (a scene's canvas): it means something only in the GL context, or share
+/// group, that drew it.
+#[derive(Clone, Copy, Debug)]
+pub struct TextureFrame {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum VideoFrame<'a> {
     DmaBuf(DmaBufFrame<'a>),
     Shm(ShmFrame<'a>),
+    Texture(TextureFrame),
 }
 
 impl VideoFrame<'_> {
@@ -144,6 +154,7 @@ impl VideoFrame<'_> {
         match self {
             VideoFrame::DmaBuf(f) => (f.width, f.height),
             VideoFrame::Shm(f) => (f.width, f.height),
+            VideoFrame::Texture(f) => (f.width, f.height),
         }
     }
 
@@ -151,6 +162,8 @@ impl VideoFrame<'_> {
         match self {
             VideoFrame::DmaBuf(f) => f.fourcc,
             VideoFrame::Shm(f) => f.fourcc,
+            // the canvas is RGBA8, read as the encoders read BGRx (the GL path samples it, never its bytes)
+            VideoFrame::Texture(_) => crate::fourcc::XRGB8888,
         }
     }
 

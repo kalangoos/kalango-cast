@@ -926,7 +926,24 @@ fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
 /// Validates `record.start`'s parameters into options.
 pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     let bad = |m: String| (-32602, m);
-    let source: Source = serde_json::from_value(params.get("source").cloned().unwrap_or(Value::Null)).map_err(|e| bad(format!("source: {e}")))?;
+    // several sources at once: a scene (checked whole here; each layer's monitor name like a source's)
+    let scene: Option<crate::scene::Scene> = match params.get("scene").filter(|v| !v.is_null()) {
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(format!("scene: {e}")))?),
+        None => None,
+    };
+    if let Some(sc) = &scene {
+        sc.check().map_err(bad)?;
+        for l in &sc.layers {
+            if let Source::Monitor { connector } | Source::Area { connector, .. } = &l.source {
+                plain("source", connector)?;
+            }
+        }
+    }
+    let source: Source = match (&scene, params.get("source").filter(|v| !v.is_null())) {
+        // a scene's first layer stands for it where one source is asked for
+        (Some(sc), None) => sc.layers[0].source.clone(),
+        (_, v) => serde_json::from_value(v.cloned().unwrap_or(Value::Null)).map_err(|e| bad(format!("source: {e}")))?,
+    };
     let path_text = params.get("path").and_then(|p| p.as_str()).ok_or_else(|| bad("path".into()))?;
     plain_max("path", path_text, MAX_PATH_CHARS)?;
     if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
@@ -944,6 +961,7 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
         return Err(bad(tr("The path must end in .mp4").into()));
     }
     let mut o = RecordOptions::new(source, path);
+    o.scene = scene;
     // a field of the wrong type is an error, never silently the default: what the person approves is what runs
     let typed = |name: &str, want: &str| bad(format!("{name}: {want}"));
     if let Some(v) = params.get("overwrite").filter(|v| !v.is_null()) {
@@ -1091,7 +1109,18 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
         (false, true) => tr("refused: the file already exists"),
         (false, false) => tr("new file"),
     };
-    let source = describe_source(&o.source, window);
+    // a scene: every layer's source is approved (their places do not change what is captured)
+    let source = match &o.scene {
+        Some(sc) => trf(
+            "scene {width}×{height} of {sources}",
+            &[
+                ("width", sc.width.to_string()),
+                ("height", sc.height.to_string()),
+                ("sources", sc.layers.iter().map(|l| describe_source(&l.source, None)).collect::<Vec<_>>().join("; ")),
+            ],
+        ),
+        None => describe_source(&o.source, window),
+    };
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
         cast_core::VideoCodec::Hevc => "HEVC",
@@ -2166,6 +2195,33 @@ mod tests {
             shown.lock().unwrap().push(preview_key(source, cursor));
             Ok(Box::new(FakePreview(stops.clone())) as Box<dyn Previewing>)
         })
+    }
+
+    #[test]
+    fn a_scene_is_checked_and_every_source_is_in_the_approval() {
+        let layer = |c: &str, x: u32| json!({"source": {"kind": "monitor", "connector": c}, "place": {"x": x, "y": 0, "width": 640, "height": 720}});
+        let ok =
+            json!({"path": "/home/me/Videos/s.mp4", "scene": {"width": 1280, "height": 720, "layers": [layer("DP-1", 0), layer("HDMI-1", 640)]}});
+        let o = parse_start(&ok).unwrap();
+        let sc = o.scene.as_ref().expect("the scene");
+        assert_eq!(sc.layers.len(), 2);
+        assert_eq!(o.source, Source::Monitor { connector: "DP-1".into() }, "the first layer stands for the scene");
+        let what = describe_with(&o, None);
+        assert!(what.contains("DP-1") && what.contains("HDMI-1"), "every source is approved: {what}");
+        assert!(what.contains("1280×720"), "{what}");
+        assert_ne!(
+            fingerprint(&o),
+            fingerprint(&parse_start(&json!({"path": "/home/me/Videos/s.mp4", "source": {"kind": "monitor", "connector": "DP-1"}})).unwrap()),
+            "a scene is a different request than its first source"
+        );
+        for bad in [
+            json!({"path": "/home/me/Videos/s.mp4", "scene": {"width": 1281, "height": 720, "layers": [layer("DP-1", 0)]}}),
+            json!({"path": "/home/me/Videos/s.mp4", "scene": {"width": 1280, "height": 720, "layers": []}}),
+            json!({"path": "/home/me/Videos/s.mp4", "scene": {"width": 1280, "height": 720, "layers": [layer("a\u{202e}b", 0)]}}),
+            json!({"path": "/home/me/Videos/s.mp4", "scene": {"width": 1280, "height": 720, "layers": "x"}}),
+        ] {
+            assert_eq!(parse_start(&bad).unwrap_err().0, -32602, "{bad}");
+        }
     }
 
     #[test]
