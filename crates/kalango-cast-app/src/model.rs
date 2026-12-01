@@ -282,6 +282,20 @@ pub enum Msg {
         message: String,
         request_id: Option<String>,
     },
+    /// The person asked to see the source before recording.
+    PreviewClicked,
+    /// The source or the cursor changed while the preview shows: it is asked for again (a new approval).
+    PreviewSourceChanged,
+    /// The daemon shows the preview (or a recording shows its own picture: `recording`).
+    PreviewStarted {
+        recording: bool,
+    },
+    PreviewFailed {
+        code: i64,
+        message: String,
+        request_id: Option<String>,
+    },
+
     /// The daemon pushed a consent request to us, its registered handler.
     ConsentRequested(ConsentRequest),
     /// The daemon replaced a held request with a different one before it was answered.
@@ -318,6 +332,7 @@ pub enum Msg {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     StartRecording,
+    StartPreview,
     Approve(String),
     Deny(String),
     StopRecording,
@@ -346,6 +361,22 @@ pub struct Model {
     pub started_at: Option<Instant>,
     /// A one-line result of the last action (saved file, denied, expired...), shown until the next start.
     pub notice: Option<String>,
+    /// The preview before a recording.
+    pub preview: PreviewPhase,
+    /// The id the daemon gave our own `preview.start` when it held it for consent.
+    pub own_preview_request: Option<String>,
+    /// When we started waiting for an answer to the preview's request.
+    pub preview_since: Option<Instant>,
+}
+
+/// The preview before a recording: `Off → Asking → AwaitingConsent → Asking → On`; a recording ends it (it shows
+/// its own picture), and so does the daemon when nobody looks at it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewPhase {
+    Off,
+    Asking,
+    AwaitingConsent,
+    On,
 }
 
 impl Default for Model {
@@ -364,6 +395,9 @@ impl Default for Model {
             stats: Stats::default(),
             started_at: None,
             notice: None,
+            preview: PreviewPhase::Off,
+            own_preview_request: None,
+            preview_since: None,
         }
     }
 }
@@ -411,12 +445,31 @@ impl Model {
         if matches!(self.phase, Phase::Starting | Phase::Recording | Phase::Stopping) {
             return None;
         }
-        let own = self.own_request.as_deref().filter(|_| self.phase == Phase::AwaitingConsent);
+        let own = self.own_request.as_deref().filter(|_| self.phase == Phase::AwaitingConsent).or_else(|| {
+            // our own preview's request is ours too
+            self.own_preview_request.as_deref().filter(|_| self.preview == PreviewPhase::AwaitingConsent)
+        });
         own.and_then(|id| self.requests.iter().find(|r| r.request_id == id)).map(|r| (r, true)).or_else(|| self.requests.first().map(|r| (r, false)))
     }
 
     fn drop_request(&mut self, id: &str) {
         self.requests.retain(|r| r.request_id != id);
+    }
+
+    /// The person can ask for the preview: nothing records or starts, and the daemon can capture.
+    pub fn can_preview(&self) -> bool {
+        self.can_start() && self.preview == PreviewPhase::Off
+    }
+
+    fn preview_off(&mut self) {
+        self.preview = PreviewPhase::Off;
+        self.own_preview_request = None;
+        self.preview_since = None;
+    }
+
+    /// Whether `id` is the request of our own preview, still waiting.
+    fn is_own_preview(&self, id: &str) -> bool {
+        self.preview == PreviewPhase::AwaitingConsent && self.own_preview_request.as_deref() == Some(id)
     }
 
     /// What the preview area says. There is no live picture yet (the engine records but does not stream frames to
@@ -429,7 +482,7 @@ impl Model {
                 (
                     tr("Recording"),
                     trf(
-                        "{size} · {encoder}. The picture is not shown here yet: the engine records but does not send frames to this window.",
+                        "{size} · {encoder}",
                         &[("size", size), ("encoder", if self.stats.encoder.is_empty() { "…".to_string() } else { self.stats.encoder.clone() })],
                     ),
                 )
@@ -447,10 +500,9 @@ impl Model {
             (_, CaptureState::Available, _) if self.sources.is_empty() => {
                 (tr("No screen or window was found to record"), tr("Nothing is offered by the compositor right now.").to_string())
             }
-            (_, CaptureState::Available, _) => (
-                tr("Capture is available"),
-                tr("No live picture yet: the engine records but does not send frames to this window. Pick a source and press Record.").to_string(),
-            ),
+            (_, CaptureState::Available, _) => {
+                (tr("Capture is available"), tr("Pick a source and see it before recording, or press Record.").to_string())
+            }
         };
         Preview { title: title.to_string(), body }
     }
@@ -460,6 +512,8 @@ impl Model {
             Msg::DaemonReady => self.daemon = DaemonState::Ready,
             Msg::DaemonUnavailable(why) => {
                 self.daemon = DaemonState::Unavailable(why.clone());
+                // the daemon's preview went with it
+                self.preview_off();
                 if matches!(self.phase, Phase::Recording | Phase::Starting | Phase::AwaitingConsent | Phase::Stopping) {
                     self.fail(trf("The recording service stopped answering: {why}", &[("why", why)]));
                 }
@@ -479,6 +533,41 @@ impl Model {
                     self.profile = p;
                 }
             }
+            Msg::PreviewClicked => {
+                if self.can_preview() {
+                    self.preview = PreviewPhase::Asking;
+                    self.own_preview_request = None;
+                    self.notice = None;
+                    return vec![Effect::StartPreview];
+                }
+            }
+            Msg::PreviewSourceChanged => {
+                if self.preview == PreviewPhase::On && self.can_start() {
+                    self.preview = PreviewPhase::Asking;
+                    return vec![Effect::StartPreview];
+                }
+            }
+            Msg::PreviewStarted { recording } => {
+                if self.preview == PreviewPhase::Asking {
+                    if recording {
+                        self.preview_off();
+                    } else {
+                        self.preview = PreviewPhase::On;
+                    }
+                }
+            }
+            Msg::PreviewFailed { code, message, request_id } => {
+                if self.preview == PreviewPhase::Asking {
+                    if code == CONSENT_REQUIRED {
+                        self.preview = PreviewPhase::AwaitingConsent;
+                        self.own_preview_request = request_id;
+                        self.preview_since = None;
+                    } else {
+                        self.preview_off();
+                        self.notice = Some(message);
+                    }
+                }
+            }
             Msg::StartClicked => {
                 if self.can_start() {
                     self.phase = Phase::Starting;
@@ -490,6 +579,8 @@ impl Model {
             Msg::Started { at, status } => {
                 if self.phase == Phase::Starting {
                     self.phase = Phase::Recording;
+                    // the daemon ended the preview: the recording shows its own picture
+                    self.preview_off();
                     self.started_at = Some(at);
                     self.own_request = None;
                     self.stats = Stats::from_json(&status);
@@ -516,6 +607,10 @@ impl Model {
                 }
             }
             Msg::ConsentSuperseded { request_id } => {
+                if self.is_own_preview(&request_id) {
+                    self.preview_off();
+                    self.notice = Some(tr("The preview's request was replaced by a different one: ask for the preview again.").to_string());
+                }
                 self.drop_request(&request_id);
                 if self.phase == Phase::AwaitingConsent && self.own_request.as_deref() == Some(request_id.as_str()) {
                     self.phase = Phase::Idle;
@@ -538,6 +633,13 @@ impl Model {
             Msg::Approved => {
                 if let Some(req) = self.approving.take() {
                     self.drop_request(&req.request_id);
+                    // our preview: the same preview.start is sent again now that the daemon holds the approval
+                    if self.is_own_preview(&req.request_id) {
+                        self.preview = PreviewPhase::Asking;
+                        self.own_preview_request = None;
+                        self.preview_since = None;
+                        return vec![Effect::StartPreview];
+                    }
                     if self.phase == Phase::AwaitingConsent && self.own_request.as_deref() == Some(req.request_id.as_str()) {
                         self.phase = Phase::Starting;
                         self.own_request = None;
@@ -550,6 +652,11 @@ impl Model {
             Msg::ApproveFailed(why) => {
                 if let Some(req) = self.approving.take() {
                     self.drop_request(&req.request_id);
+                    if self.is_own_preview(&req.request_id) {
+                        self.preview_off();
+                        self.notice = Some(why);
+                        return Vec::new();
+                    }
                     if self.phase == Phase::AwaitingConsent && self.own_request.as_deref() == Some(req.request_id.as_str()) {
                         self.fail(why);
                     } else {
@@ -561,6 +668,11 @@ impl Model {
                 if let Some((req, own)) = self.consent_dialog() {
                     let req = req.clone();
                     self.drop_request(&req.request_id);
+                    if self.is_own_preview(&req.request_id) {
+                        self.preview_off();
+                        self.notice = Some(tr("You did not allow the preview: nothing is shown.").to_string());
+                        return vec![Effect::Deny(req.token)];
+                    }
                     if own {
                         self.phase = Phase::Idle;
                         self.own_request = None;
@@ -571,6 +683,19 @@ impl Model {
             }
             Msg::Tick(now) => {
                 self.requests.retain(|r| !r.expired(now));
+                // our preview's request expired or was answered elsewhere (the daemon's push may lag its reply a moment)
+                if self.preview == PreviewPhase::AwaitingConsent {
+                    let since = *self.preview_since.get_or_insert(now);
+                    let waited = now.saturating_duration_since(since);
+                    let gone = match &self.own_preview_request {
+                        Some(id) => waited >= Duration::from_secs(5) && !self.requests.iter().any(|r| &r.request_id == id),
+                        None => waited >= Duration::from_secs(130),
+                    };
+                    if gone {
+                        self.preview_off();
+                        self.notice = Some(tr("The preview's request expired without an answer.").to_string());
+                    }
+                }
                 if self.phase == Phase::AwaitingConsent {
                     let since = *self.awaiting_since.get_or_insert(now);
                     let waited = now.saturating_duration_since(since);
@@ -709,6 +834,96 @@ mod tests {
 
     fn consent_failed(id: Option<&str>) -> Msg {
         Msg::StartFailed { code: CONSENT_REQUIRED, message: "consent_required".into(), request_id: id.map(str::to_string) }
+    }
+
+    fn preview_held(id: &str) -> Msg {
+        Msg::PreviewFailed { code: CONSENT_REQUIRED, message: "consent_required".into(), request_id: Some(id.into()) }
+    }
+
+    #[test]
+    fn the_preview_asks_the_person_then_shows() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        assert!(m.can_preview());
+        assert_eq!(m.update(Msg::PreviewClicked), vec![Effect::StartPreview]);
+        assert_eq!(m.preview, PreviewPhase::Asking);
+        assert!(m.update(Msg::PreviewClicked).is_empty(), "one ask at a time");
+        m.update(Msg::ConsentRequested(req("prev", "t0k", t0)));
+        m.update(preview_held("prev"));
+        assert_eq!(m.preview, PreviewPhase::AwaitingConsent);
+        let (r, own) = m.consent_dialog().unwrap();
+        assert!(own, "our preview's request is ours");
+        assert_eq!(r.token, "t0k");
+        assert_eq!(m.update(Msg::Allow), vec![Effect::Approve("t0k".into())]);
+        assert_eq!(m.update(Msg::Approved), vec![Effect::StartPreview], "asked again once approved");
+        assert_eq!(m.preview, PreviewPhase::Asking);
+        assert!(m.consent_dialog().is_none());
+        m.update(Msg::PreviewStarted { recording: false });
+        assert_eq!(m.preview, PreviewPhase::On);
+        assert!(m.can_start(), "recording stays possible");
+        // another source: asked for again
+        assert_eq!(m.update(Msg::PreviewSourceChanged), vec![Effect::StartPreview]);
+        m.update(Msg::PreviewStarted { recording: false });
+        // the recording ends it
+        assert_eq!(m.update(Msg::StartClicked), vec![Effect::StartRecording]);
+        m.update(Msg::Started { at: t0, status: json!({}) });
+        assert_eq!(m.preview, PreviewPhase::Off);
+        assert!(m.update(Msg::PreviewClicked).is_empty(), "not while recording");
+        assert!(m.update(Msg::PreviewSourceChanged).is_empty());
+    }
+
+    #[test]
+    fn a_preview_the_person_refuses_or_that_fails_goes_off() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::PreviewClicked);
+        m.update(Msg::ConsentRequested(req("prev", "t0k", t0)));
+        m.update(preview_held("prev"));
+        assert_eq!(m.update(Msg::Deny), vec![Effect::Deny("t0k".into())]);
+        assert_eq!(m.preview, PreviewPhase::Off);
+        assert!(m.notice.as_deref().is_some_and(|n| n.contains(tr("You did not allow the preview: nothing is shown."))));
+        assert_eq!(m.phase, Phase::Idle, "the recording's phase is untouched");
+        // the compositor fails
+        m.update(Msg::PreviewClicked);
+        m.update(Msg::PreviewFailed { code: -32000, message: "no screencast".into(), request_id: None });
+        assert_eq!(m.preview, PreviewPhase::Off);
+        assert_eq!(m.notice.as_deref(), Some("no screencast"));
+        // the request expires unanswered
+        m.update(Msg::PreviewClicked);
+        m.update(preview_held("late"));
+        m.update(Msg::Tick(t0));
+        m.update(Msg::Tick(t0 + Duration::from_secs(6)));
+        assert_eq!(m.preview, PreviewPhase::Off, "its request never came or is gone");
+        // shown, then the daemon is gone (its preview with it)
+        m.update(Msg::PreviewClicked);
+        m.update(Msg::PreviewStarted { recording: false });
+        m.update(Msg::DaemonUnavailable("gone".into()));
+        assert_eq!(m.preview, PreviewPhase::Off);
+        m.update(Msg::DaemonReady);
+        assert!(m.can_preview());
+        // a recording that runs feeds the picture: nothing to show
+        m.update(Msg::PreviewClicked);
+        m.update(Msg::PreviewStarted { recording: true });
+        assert_eq!(m.preview, PreviewPhase::Off);
+    }
+
+    #[test]
+    fn approving_another_programs_request_does_not_touch_the_preview() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::PreviewClicked);
+        m.update(Msg::ConsentRequested(req("other", "o", t0)));
+        m.update(Msg::ConsentRequested(req("prev", "p", t0)));
+        m.update(preview_held("prev"));
+        // ours is shown first
+        assert_eq!(m.consent_dialog().map(|(r, own)| (r.request_id.clone(), own)), Some(("prev".to_string(), true)));
+        // another program's request replaces ours at the daemon: ours is off, said so
+        m.update(Msg::ConsentSuperseded { request_id: "prev".into() });
+        assert_eq!(m.preview, PreviewPhase::Off);
+        assert_eq!(m.consent_dialog().map(|(r, own)| (r.request_id.clone(), own)), Some(("other".to_string(), false)));
+        m.update(Msg::Allow);
+        assert!(m.update(Msg::Approved).is_empty(), "approving the other program's request starts nothing of ours");
+        assert_eq!(m.preview, PreviewPhase::Off);
     }
 
     #[test]

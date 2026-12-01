@@ -758,7 +758,24 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     pv.set_vexpand(true);
     pv.append(&preview_title);
     pv.append(&preview_body);
-    preview_box.append(&pv);
+    // the source before recording: asked for (the person approves it), then shown here and in the Program
+    let preview_btn = {
+        let inner = hbox(6);
+        inner.append(&icon("eye", 14, &["text2"]));
+        inner.append(&label(tr("Show the preview"), &["t12"]));
+        inner.set_halign(gtk::Align::Center);
+        gtk::Button::builder().child(&inner).css_classes(["studio-btn"]).halign(gtk::Align::Center).build()
+    };
+    preview_btn.set_margin_top(8);
+    pv.append(&preview_btn);
+    let preview_stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(150).build();
+    preview_stack.set_vexpand(true);
+    preview_stack.add_named(&pv, Some("empty"));
+    let preview_picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
+    preview_picture.add_css_class("program-picture");
+    preview_stack.add_named(&preview_picture, Some("live"));
+    preview_stack.set_visible_child_name("empty");
+    preview_box.append(&preview_stack);
     preview_col.append(&preview_box);
     // markers (600 × 153)
     let (markers, markers_head, markers_body) = panel(tr("Markers"), None);
@@ -1267,6 +1284,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         sources_empty,
         preview_title,
         preview_body,
+        preview_btn,
+        preview_stack,
+        preview_picture,
         stat_values,
         cpu_bar,
         gpu_bar,

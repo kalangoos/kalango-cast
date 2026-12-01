@@ -70,6 +70,10 @@ pub(crate) struct Widgets {
     pub(crate) first_sources: gtk::ListBox,
     pub(crate) sources_empty: gtk::Label,
     pub(crate) preview_title: gtk::Label,
+    /// "Show the preview", and the Prévia's empty state or live picture.
+    pub(crate) preview_btn: gtk::Button,
+    pub(crate) preview_stack: gtk::Stack,
+    pub(crate) preview_picture: gtk::Picture,
     pub(crate) preview_body: gtk::Label,
     pub(crate) stat_values: Vec<gtk::Label>,
     pub(crate) cpu_bar: gtk::LevelBar,
@@ -326,10 +330,24 @@ impl App {
                 return;
             }
             if let Some(row) = row {
-                app.st.borrow_mut().selected = parse_key(row.widget_name().as_str());
+                let key = parse_key(row.widget_name().as_str());
+                let changed = app.st.borrow().selected != key;
+                app.st.borrow_mut().selected = key;
                 app.render_output();
+                // the preview follows the source (a new source is approved again)
+                if changed {
+                    app.dispatch(Msg::PreviewSourceChanged);
+                }
             }
         });
+        let app = self.clone();
+        self.w.preview_btn.connect_clicked(move |_| app.dispatch(Msg::PreviewClicked));
+        let app = self.clone();
+        self.w.cursor_check.connect_toggled(move |_| app.dispatch(Msg::PreviewSourceChanged));
+        // back on the Studio: a preview the daemon stopped while nobody looked is asked for again (one still showing
+        // just answers yes)
+        let app = self.clone();
+        self.w.preview_stack.connect_map(move |_| app.dispatch(Msg::PreviewSourceChanged));
         let app = self.clone();
         self.w.folder_btn.connect_clicked(move |_| app.choose_folder());
         // the pause button: pauses, or resumes when paused (the next status says which); resuming goes on the
@@ -540,6 +558,28 @@ impl App {
                             let _ = tx.send_blocking(Msg::DaemonUnavailable(m.clone()));
                             return;
                         }
+                    };
+                    let _ = tx.send_blocking(msg);
+                });
+            }
+            Effect::StartPreview => {
+                let Some(key) = self.st.borrow().selected.clone() else {
+                    let _ = tx.send_blocking(Msg::PreviewFailed {
+                        code: -32000,
+                        message: tr("Choose a screen or a window to record first.").to_string(),
+                        request_id: None,
+                    });
+                    return;
+                };
+                let mut params = json!({"source": serde_json::to_value(key.source()).unwrap_or(serde_json::Value::Null), "cursor": self.w.cursor_check.is_active()});
+                if let Some(secret) = self.secret.lock().ok().and_then(|s| s.clone()) {
+                    params["secret"] = json!(secret);
+                }
+                let _ = std::thread::Builder::new().name("cast-preview".into()).spawn(move || {
+                    let msg = match client::call(&socket, "preview.start", params, Duration::from_secs(20)) {
+                        Ok(v) => Msg::PreviewStarted { recording: v["recording"].as_bool().unwrap_or(false) },
+                        Err(CallError::Rpc { code, message, request_id }) => Msg::PreviewFailed { code, message, request_id },
+                        Err(CallError::Transport(m)) => Msg::PreviewFailed { code: -32000, message: m, request_id: None },
                     };
                     let _ = tx.send_blocking(msg);
                 });
@@ -894,6 +934,13 @@ impl App {
         let p = m.preview();
         w.preview_title.set_label(&p.title);
         w.preview_body.set_label(&p.body);
+        // the preview's button: while it can be asked for, and saying when it waits for the person
+        let waiting = matches!(m.preview, crate::model::PreviewPhase::Asking | crate::model::PreviewPhase::AwaitingConsent);
+        w.preview_btn.set_visible(m.can_start() && m.preview != crate::model::PreviewPhase::On);
+        w.preview_btn.set_sensitive(m.can_preview());
+        if let Some(l) = w.preview_btn.child().and_then(|c| c.last_child()).and_then(|c| c.downcast::<gtk::Label>().ok()) {
+            l.set_label(if waiting { tr("Waiting for your permission…") } else { tr("Show the preview") });
+        }
         let live = m.is_recording() || m.phase == Phase::Stopping;
         let s = &m.stats;
         let dash = "—".to_string();
@@ -1007,7 +1054,7 @@ impl App {
                 }
             });
         }
-        let (mut buf, mut last_seq, mut showing, mut tries) = (Vec::new(), 0u64, false, 0u32);
+        let (mut buf, mut last_seq, mut showing, mut tries, mut started_ns) = (Vec::new(), 0u64, false, 0u32, 0u64);
         let app = self.clone();
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let now = cast_core::clock::monotonic_ns();
@@ -1026,24 +1073,40 @@ impl App {
             }
             let reg = region.borrow();
             let Some(r) = reg.as_ref() else { return glib::ControlFlow::Continue };
-            if app.w.program_stack.is_mapped() {
+            if app.w.program_stack.is_mapped() || app.w.preview_stack.is_mapped() {
                 r.want_until(now + 2_000_000_000);
             }
+            // a picture belongs on screen while a recording or the preview runs (a still screen sends no new frames:
+            // the last one stays); otherwise the empty states
+            let live = {
+                let m = app.model.borrow();
+                matches!(m.phase, Phase::Recording | Phase::Stopping) || m.preview == crate::model::PreviewPhase::On
+            };
+            if !live {
+                if showing {
+                    app.w.program_stack.set_visible_child_name("empty");
+                    app.w.preview_stack.set_visible_child_name("empty");
+                    showing = false;
+                    started_ns = 0;
+                }
+                return glib::ControlFlow::Continue;
+            }
+            if started_ns == 0 {
+                started_ns = now;
+            }
             match r.read(&mut buf) {
-                Some(f) if f.seq != last_seq && now.saturating_sub(f.written_ns) < 1_500_000_000 => {
+                // a frame of this run (older ones are another run's)
+                Some(f) if f.seq != last_seq && f.written_ns + 2_000_000_000 >= started_ns => {
                     last_seq = f.seq;
                     let bytes = glib::Bytes::from(&buf[..]);
                     let tex = gdk::MemoryTexture::new(f.width as i32, f.height as i32, gdk::MemoryFormat::B8g8r8x8, &bytes, f.stride as usize);
                     app.w.program_picture.set_paintable(Some(&tex));
+                    app.w.preview_picture.set_paintable(Some(&tex));
                     if !showing {
                         app.w.program_stack.set_visible_child_name("live");
+                        app.w.preview_stack.set_visible_child_name("live");
                         showing = true;
                     }
-                }
-                Some(f) if showing && now.saturating_sub(f.written_ns) > 1_500_000_000 => {
-                    // no new picture for a while (stopped, or nothing records): the empty state again
-                    app.w.program_stack.set_visible_child_name("empty");
-                    showing = false;
                 }
                 _ => {}
             }
