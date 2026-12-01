@@ -546,6 +546,76 @@ impl PreviewTap {
     }
 }
 
+/// What only shows a source in the person's app, before a recording: the same capture, its frames scaled into the
+/// live picture's region (on the GPU when it can), and nothing else: no encoder, no file, no sound.
+pub struct Preview {
+    video: Mutex<Option<VideoCapture>>,
+    stream: Mutex<cast_capture::Stream>,
+}
+
+/// The capture thread's side of a [`Preview`].
+struct PreviewOnly {
+    tap: PreviewTap,
+    gl: Option<GlContext>,
+    crop: Option<Rect>,
+}
+
+impl VideoSink for PreviewOnly {
+    fn format(&mut self, _f: &StreamFormat) {}
+
+    fn frame(&mut self, frame: &VideoFrame, received_ns: u64) {
+        self.tap.frame(frame, received_ns, self.crop, self.gl.as_mut());
+    }
+
+    fn skipped(&mut self) {}
+
+    fn failed(&mut self, why: &str) {
+        eprintln!("{}: {why}", tr("live picture"));
+    }
+}
+
+impl Preview {
+    /// Starts showing `source` (with the cursor or not) in `shared`, through the compositor at `dbus_address`.
+    pub fn start(source: &Source, cursor: bool, dbus_address: Option<&str>, shared: Arc<cast_core::preview::Shared>) -> Result<Preview, String> {
+        let cast = ScreenCast::connect(dbus_address).map_err(|e| e.0)?;
+        let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
+        let stream = match source {
+            Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, cursor),
+            Source::Window { id } => cast.record_window(*id, cursor),
+        }
+        .map_err(|e| e.0)?;
+        let crop = source.crop();
+        let video = VideoCapture::start(stream.node_id, move || {
+            // the GPU context lives on this (the capture) thread; without one, only shared memory frames are shown
+            let gl = GlContext::new(None).ok();
+            let mut modifiers = gl.as_ref().map(|g| g.dmabuf_modifiers(fourcc::XRGB8888)).unwrap_or_default();
+            modifiers.dedup();
+            Ok((Box::new(PreviewOnly { tap: PreviewTap::new(shared), gl, crop }) as Box<dyn VideoSink>, modifiers))
+        });
+        match video {
+            Ok(v) => Ok(Preview { video: Mutex::new(Some(v)), stream: Mutex::new(stream) }),
+            Err(e) => {
+                stream.stop();
+                Err(e.0)
+            }
+        }
+    }
+
+    /// Stops showing (the capture and the compositor's session). Safe to repeat.
+    pub fn stop(&self) {
+        if let Some(v) = lock(&self.video).take() {
+            let _ = v.stop();
+        }
+        lock(&self.stream).stop();
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct VideoState {
     /// The live picture for the person's app, when it has the region.
     preview: Option<PreviewTap>,

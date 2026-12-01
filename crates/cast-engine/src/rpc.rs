@@ -392,6 +392,35 @@ pub type SourceList = Arc<dyn Fn() -> Result<cast_capture::Sources, String> + Se
 /// How the daemon starts a recording (the real one by default; tests plug a slow or failing one in).
 pub type Starter = Arc<dyn Fn(RecordOptions, FailNotify) -> Result<Box<dyn Running>, StartError> + Send + Sync>;
 
+/// A preview that shows a source in the person's app before a recording.
+pub trait Previewing: Send {
+    fn stop(&self);
+}
+
+impl Previewing for crate::recorder::Preview {
+    fn stop(&self) {
+        crate::recorder::Preview::stop(self);
+    }
+}
+
+/// Starts a preview of a source (with the cursor or not) into the live picture's region (tests replace it; the
+/// default shows the real capture).
+pub type Previewer = Arc<dyn Fn(&Source, bool, Option<&str>, Arc<cast_core::preview::Shared>) -> Result<Box<dyn Previewing>, String> + Send + Sync>;
+
+/// The preview that is showing: what it shows, and its run.
+struct PreviewRun {
+    key: String,
+    run: Box<dyn Previewing>,
+}
+
+/// A preview nobody looked at for this long (the app's window left the screen, or the app went) stops by itself.
+const PREVIEW_UNSEEN: Duration = Duration::from_secs(10);
+
+/// What a preview shows: the source and the cursor (a recording of the same source and cursor may use its approval).
+fn preview_key(source: &Source, cursor: bool) -> String {
+    format!("preview {source:?} cursor={cursor}")
+}
+
 /// The one recording's state. Starting is a state of its own so the slow part runs without the lock: `record.status`
 /// and `record.stop` answer while a start is under way.
 #[derive(Default)]
@@ -478,6 +507,14 @@ struct Core {
     last_failed: Mutex<Option<(u64, String)>>,
     /// Calls being handled or answered right now (the daemon's end waits for their answers to go out).
     answering: std::sync::atomic::AtomicUsize,
+    /// The preview showing a source in the person's app before a recording, at most one.
+    previewing: Mutex<Option<PreviewRun>>,
+    /// One preview start at a time.
+    preview_starting: Mutex<()>,
+    /// The watcher that stops a preview nobody looks at is running.
+    preview_watching: AtomicBool,
+    /// How long a preview may go unseen before it stops ([`PREVIEW_UNSEEN`]; tests shorten it).
+    preview_unseen: Duration,
 }
 
 impl Default for Core {
@@ -495,6 +532,10 @@ impl Default for Core {
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
+            previewing: Mutex::new(None),
+            preview_starting: Mutex::new(()),
+            preview_watching: AtomicBool::new(false),
+            preview_unseen: PREVIEW_UNSEEN,
         }
     }
 }
@@ -561,6 +602,39 @@ impl Core {
         self.preview.get_or_init(|| cast_core::preview::Shared::create().ok().map(Arc::new)).clone()
     }
 
+    /// Stops the preview, if one shows (outside the lock: the compositor may take a moment).
+    fn stop_preview(&self) {
+        let run = lock(&self.previewing).take();
+        if let Some(p) = run {
+            p.run.stop();
+        }
+    }
+
+    /// Once: a watcher that stops a preview nobody looked at for [`PREVIEW_UNSEEN`] (the app says it looks every few
+    /// seconds while it shows the picture), and any preview when the daemon ends.
+    fn watch_preview(self: &Arc<Self>) {
+        if self.preview_watching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let core = self.clone();
+        let _ = std::thread::Builder::new().name("cast-preview-watch".into()).spawn(move || {
+            let mut unseen = Duration::ZERO;
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let showing = lock(&core.previewing).is_some();
+                let wanted = core.preview_region().is_some_and(|r| r.wanted(cast_core::clock::monotonic_ns()));
+                unseen = if !showing || wanted { Duration::ZERO } else { unseen + Duration::from_millis(500) };
+                if core.shutting_down.load(Ordering::Acquire) || unseen >= core.preview_unseen {
+                    core.stop_preview();
+                    unseen = Duration::ZERO;
+                }
+                if core.shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+        });
+    }
+
     fn recording_failed(self: &Arc<Self>, id: u64, error: String) {
         let rec = {
             let mut slot = lock(&self.slot);
@@ -612,6 +686,7 @@ const MAX_DESTINATIONS: usize = 8;
 pub struct Daemon {
     core: Arc<Core>,
     starter: Option<Starter>,
+    previewer: Option<Previewer>,
     /// Where the list of sources comes from (the compositor by default; tests plug a fixed list in).
     sources: Option<SourceList>,
     pending: Mutex<Option<Pending>>,
@@ -651,6 +726,20 @@ impl Daemon {
     /// Replaces how recordings are started (tests; the default starts a real [`Recorder`]).
     pub fn with_starter(mut self, starter: Starter) -> Self {
         self.starter = Some(starter);
+        self
+    }
+
+    /// Replaces how previews are started (tests; the default shows the real capture).
+    pub fn with_previewer(mut self, previewer: Previewer) -> Self {
+        self.previewer = Some(previewer);
+        self
+    }
+
+    /// How long a preview may go unseen before it stops (tests).
+    pub fn with_preview_unseen(mut self, unseen: Duration) -> Self {
+        if let Some(core) = Arc::get_mut(&mut self.core) {
+            core.preview_unseen = unseen;
+        }
         self
     }
 
@@ -762,6 +851,8 @@ impl Daemon {
             if let Slot::Running { rec, .. } = &*lock(&self.core.slot) {
                 let _ = rec.live_stop();
             }
+            // nobody is left to see the preview either
+            self.core.stop_preview();
         }
     }
 }
@@ -961,15 +1052,9 @@ fn describe(o: &RecordOptions) -> String {
 }
 
 /// [`describe`], naming the window (its app and title, as the compositor says) when they are known.
-fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
-    let exists = std::fs::symlink_metadata(&o.path).is_ok();
-    let mode = match (o.overwrite, exists) {
-        (true, true) => tr("REPLACES an existing recording"),
-        (true, false) => tr("new file (overwrite allowed, nothing there now)"),
-        (false, true) => tr("refused: the file already exists"),
-        (false, false) => tr("new file"),
-    };
-    let source = match &o.source {
+/// The source as the person reads it in an approval (the window's app and title when the compositor told them).
+fn describe_source(source: &Source, window: Option<(&str, &str)>) -> String {
+    match source {
         Source::Monitor { connector } => trf("monitor {name}", &[("name", quote_short(connector))]),
         Source::Window { id } => match window {
             Some((app, title)) => {
@@ -987,7 +1072,26 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
                 ("name", quote_short(connector)),
             ],
         ),
+    }
+}
+
+/// What the person approves for a preview: what it shows, and what the approval also allows.
+fn describe_preview(source: &Source, cursor: bool, window: Option<(&str, &str)>) -> String {
+    trf(
+        "Show {source} (cursor {cursor}) in Kalango Cast's preview: nothing is recorded. While the preview is open, recording this same source from Kalango Cast does not ask again.",
+        &[("source", describe_source(source, window)), ("cursor", if cursor { tr("shown") } else { tr("hidden") }.to_string())],
+    )
+}
+
+fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
+    let exists = std::fs::symlink_metadata(&o.path).is_ok();
+    let mode = match (o.overwrite, exists) {
+        (true, true) => tr("REPLACES an existing recording"),
+        (true, false) => tr("new file (overwrite allowed, nothing there now)"),
+        (false, true) => tr("refused: the file already exists"),
+        (false, false) => tr("new file"),
     };
+    let source = describe_source(&o.source, window);
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
         cast_core::VideoCodec::Hevc => "HEVC",
@@ -1063,6 +1167,55 @@ impl Daemon {
             }
             Err((code, msg)) => error(&id, code, msg),
         })
+    }
+
+    /// Shows a source in the person's app before a recording: only for that app (it holds the daemon's secret; the
+    /// picture goes to the region only it receives), after the person approves it, one at a time. A recording feeds
+    /// the region itself, so nothing starts while one is under way.
+    fn preview_start(&self, params: &Value) -> Result<Value, RpcError> {
+        let app = |e: String| (-32000, e);
+        self.authenticate(params)?;
+        let source: Source =
+            serde_json::from_value(params.get("source").cloned().unwrap_or(Value::Null)).map_err(|e| (-32602, format!("source: {e}")))?;
+        if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
+            plain("source", connector)?;
+        }
+        let cursor = params.get("cursor").and_then(Value::as_bool).unwrap_or(true);
+        let _one = lock(&self.core.preview_starting);
+        if !matches!(*lock(&self.core.slot), Slot::Idle) {
+            return Ok(json!({"previewing": false, "recording": true}));
+        }
+        let key = preview_key(&source, cursor);
+        if lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == key) {
+            return Ok(json!({"previewing": true}));
+        }
+        let window = match &source {
+            Source::Window { id } => self.window_info(*id),
+            _ => None,
+        };
+        let what = describe_preview(&source, cursor, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str())));
+        let used = self.check_consent(key.clone(), what.clone())?;
+        let region = self.core.preview_region().ok_or_else(|| app(tr("The live picture's region could not be made").into()))?;
+        // one capture at a time: the one showing something else stops first
+        self.core.stop_preview();
+        let started = match &self.previewer {
+            Some(p) => p(&source, cursor, self.dbus_address.as_deref(), region),
+            None => {
+                crate::recorder::Preview::start(&source, cursor, self.dbus_address.as_deref(), region).map(|p| Box::new(p) as Box<dyn Previewing>)
+            }
+        };
+        match started {
+            Ok(run) => {
+                *lock(&self.core.previewing) = Some(PreviewRun { key, run });
+                self.core.watch_preview();
+                Ok(json!({"previewing": true}))
+            }
+            Err(e) => {
+                // the compositor failed, not the request: the approval stands for a retry
+                self.restore_approval(key, what, used);
+                Err(app(e))
+            }
+        }
     }
 
     /// Holds a request until the person approves it, or lets it through when it was approved (once) or consent is
@@ -1224,6 +1377,12 @@ impl Daemon {
                 self.deny(params)
             }
             "consent.handler.register" => self.register_handler(ctx, params),
+            "preview.start" => self.preview_start(params),
+            "preview.stop" => {
+                self.authenticate(params)?;
+                self.core.stop_preview();
+                Ok(json!({"previewing": false}))
+            }
             "record.start" => {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
@@ -1267,7 +1426,11 @@ impl Daemon {
                     }
                     let _ = rec.stop();
                 }
-                let used = self.check_consent(fp.clone(), what.clone())?;
+                // the person approved a preview of exactly this source and it is showing in their app: recording it from
+                // their app (which holds the daemon's secret) does not ask again; any other source, or program, asks
+                let previewed = self.authenticate(params).is_ok()
+                    && lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == preview_key(&o.source, o.cursor));
+                let used = if previewed { None } else { self.check_consent(fp.clone(), what.clone())? };
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
                     let mut slot = lock(&self.core.slot);
@@ -1285,6 +1448,8 @@ impl Daemon {
                     *slot = Slot::Starting { id, cancel: cancel.clone(), failed: None };
                     (id, cancel)
                 };
+                // the recording shows its own picture in the region: the preview's capture goes first
+                self.core.stop_preview();
                 let notify: FailNotify = {
                     let core = self.core.clone();
                     Arc::new(move |e| core.recording_failed(id, e))
@@ -1625,6 +1790,7 @@ impl Daemon {
     /// Stops a running recording (the daemon is exiting). A start in progress is cancelled and waited for (up to
     /// [`SHUTDOWN_WAIT`]), so the file it opened is closed, or removed when empty, before the process goes.
     pub fn shutdown(&self) {
+        self.core.stop_preview();
         let rec = {
             let mut slot = lock(&self.core.slot);
             self.core.shutting_down.store(true, Ordering::Release);
@@ -1984,6 +2150,130 @@ mod tests {
 
     fn call(d: &Daemon, method: &str, params: Value) -> Value {
         d.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string()).unwrap()
+    }
+
+    /// A preview that is not real: what it was asked to show, and how many times it was stopped.
+    struct FakePreview(Arc<AtomicUsize>);
+
+    impl Previewing for FakePreview {
+        fn stop(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn fake_previewer(shown: Arc<Mutex<Vec<String>>>, stops: Arc<AtomicUsize>) -> Previewer {
+        Arc::new(move |source, cursor, _, _| {
+            shown.lock().unwrap().push(preview_key(source, cursor));
+            Ok(Box::new(FakePreview(stops.clone())) as Box<dyn Previewing>)
+        })
+    }
+
+    #[test]
+    fn a_preview_is_only_for_the_app_and_the_person_approves_it() {
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_previewer(fake_previewer(shown.clone(), stops.clone()));
+        let src = json!({"kind": "monitor", "connector": "DP-1"});
+        // another program (without the daemon's secret) is refused before anything is asked or shown
+        assert_eq!(call(&d, "preview.start", json!({"source": src}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": "x"}))["error"]["code"], NOT_HANDLER);
+        assert!(log.lock().unwrap().is_empty(), "nobody was asked");
+        // the app: the person is asked, and told what the approval also allows
+        let r = call(&d, "preview.start", json!({"source": src, "secret": SECRET}));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => {
+                assert!(what.contains("DP-1"), "{what}");
+                assert!(what.contains("recording this same source") || what.contains("gravar esta mesma fonte"), "{what}");
+            }
+            other => panic!("no consent request: {other:?}"),
+        }
+        assert!(shown.lock().unwrap().is_empty(), "nothing shown before the approval");
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["result"]["previewing"], true);
+        assert_eq!(*shown.lock().unwrap(), vec![preview_key(&Source::Monitor { connector: "DP-1".into() }, true)]);
+        // the same again changes nothing; a bad source is refused
+        assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["result"]["previewing"], true);
+        assert_eq!(shown.lock().unwrap().len(), 1);
+        let bad = json!({"source": {"kind": "monitor", "connector": "a\u{202e}b"}, "secret": SECRET});
+        assert!(call(&d, "preview.start", bad)["error"].is_object());
+        // only the app stops it
+        assert_eq!(call(&d, "preview.stop", json!({}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert_eq!(call(&d, "preview.stop", json!({"secret": SECRET}))["result"]["previewing"], false);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        // and a new one asks again (an approval is used once)
+        assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["error"]["code"], CONSENT_REQUIRED);
+    }
+
+    #[test]
+    fn recording_what_the_approved_preview_shows_does_not_ask_twice() {
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let recs = Arc::new(AtomicUsize::new(0));
+        let r2 = recs.clone();
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_previewer(fake_previewer(shown.clone(), stops.clone())).with_starter(Arc::new(move |_, _| {
+            r2.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Fake { path: "/home/me/Videos/p.mp4".into(), ..Fake::default() }) as Box<dyn Running>)
+        }));
+        let src = json!({"kind": "monitor", "connector": "DP-1"});
+        assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["error"]["code"], CONSENT_REQUIRED);
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["result"]["previewing"], true);
+        let with = |connector: &str, cursor: bool, secret: bool| {
+            let mut p = json!({"source": {"kind": "monitor", "connector": connector}, "path": "/home/me/Videos/p.mp4", "cursor": cursor});
+            if secret {
+                p["secret"] = json!(SECRET);
+            }
+            p
+        };
+        // another program recording the same monitor: asked (the preview's approval is the app's)
+        assert_eq!(call(&d, "record.start", with("DP-1", true, false))["error"]["code"], CONSENT_REQUIRED);
+        // the app recording another monitor, or the same one without the cursor the preview shows: asked
+        assert_eq!(call(&d, "record.start", with("HDMI-1", true, true))["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call(&d, "record.start", with("DP-1", false, true))["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(recs.load(Ordering::SeqCst), 0, "none of them started");
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "the preview goes on");
+        // the app recording exactly what the preview shows: no question, and the preview's capture stops first
+        let r = call(&d, "record.start", with("DP-1", true, true));
+        assert!(r.get("result").is_some(), "{r}");
+        assert_eq!(recs.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        // while it records, no preview starts (the recording shows its own picture)
+        let r = call(&d, "preview.start", json!({"source": src, "secret": SECRET}));
+        assert_eq!(r["result"]["recording"], true, "{r}");
+        assert_eq!(shown.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_preview_nobody_looks_at_stops_by_itself() {
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let d = Daemon::default()
+            .with_consent(Consent::Allow)
+            .with_handler_secret(SECRET.into())
+            .with_preview_unseen(Duration::from_millis(1500))
+            .with_previewer(fake_previewer(shown.clone(), stops.clone()));
+        let src = json!({"kind": "monitor", "connector": "DP-1"});
+        assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["result"]["previewing"], true);
+        // the app looks (it renews this while the picture is on screen): it goes on
+        let region = d.core.preview_region().expect("region");
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            region.want_until(cast_core::clock::monotonic_ns() + 1_000_000_000);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "seen: still showing");
+        // nobody looks any more: it stops within the limit (and the watcher's step)
+        let end = Instant::now() + Duration::from_secs(10);
+        while stops.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "unseen: stopped");
+        assert!(lock(&d.core.previewing).is_none());
+        // the daemon's end stops one that shows
+        assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["result"]["previewing"], true);
+        d.shutdown();
+        assert_eq!(stops.load(Ordering::SeqCst), 2);
     }
 
     fn slow_daemon(delay: Duration, fake: Fake, notify_out: Arc<Mutex<Option<FailNotify>>>) -> (Arc<Daemon>, Arc<Mutex<Vec<Event>>>) {
