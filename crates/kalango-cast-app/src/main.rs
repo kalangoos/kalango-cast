@@ -12,6 +12,7 @@ mod daemon;
 mod director;
 mod first_use;
 mod iso;
+mod levels;
 mod model;
 mod motion;
 mod obsws;

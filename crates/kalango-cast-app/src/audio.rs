@@ -4,136 +4,15 @@
 //! sounds turned on in the Studio), mute and the "Recording" route bound to the Studio's switches. Effects, faders and the other routes
 //! belong to Kalango Audio, which the page opens.
 
-use std::cell::{Cell, RefCell};
 use std::process::Command;
 use std::rc::Rc;
-use std::time::Duration;
 
 use cast_core::{tr, trf};
 use gtk::glib;
 use gtk::prelude::*;
 
+use crate::levels::{meter_y, Look, Meter, METER_H};
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
-
-/// The meters' floor, dBFS.
-const FLOOR_DB: f64 = -60.0;
-
-/// The peak of float samples, dBFS (`FLOOR_DB` for silence).
-pub fn peak_db(pcm: &[f32]) -> f64 {
-    let peak = pcm.iter().fold(0f32, |m, v| m.max(v.abs()));
-    if peak <= 0.0 {
-        return FLOOR_DB;
-    }
-    (20.0 * f64::from(peak).log10()).clamp(FLOOR_DB, 6.0)
-}
-
-/// The meters' sink on Kalango Cast's own sound capture (the engine's PipeWire streams, in Rust): the peak of every
-/// 0,1 s of each stream goes to the page. No allocation per buffer; a full channel drops the reading, never blocks.
-struct MeterSink {
-    /// (stream, left dBFS, right dBFS)
-    tx: async_channel::Sender<(usize, f64, f64)>,
-    /// Per stream: the left and right peaks so far.
-    peak: [[f32; 2]; 2],
-    frames: [usize; 2],
-}
-
-impl cast_capture::audio::AudioSink for MeterSink {
-    fn samples(&mut self, index: usize, pcm: &[f32], frames: usize, _first_ns: i64) {
-        let Some(i) = (index < 2).then_some(index) else { return };
-        // interleaved left, right (cast_capture::audio::CHANNELS)
-        for lr in pcm.chunks_exact(cast_capture::audio::CHANNELS) {
-            self.peak[i][0] = self.peak[i][0].max(lr[0].abs());
-            self.peak[i][1] = self.peak[i][1].max(lr[1].abs());
-        }
-        self.frames[i] += frames;
-        if self.frames[i] >= 4800 {
-            let _ = self.tx.try_send((i, peak_db(&[self.peak[i][0]]), peak_db(&[self.peak[i][1]])));
-            self.peak[i] = [0.0; 2];
-            self.frames[i] = 0;
-        }
-    }
-}
-
-/// The meter's and the fader's height, px (the design's).
-const METER_H: f64 = 220.0;
-
-/// Where a level sits on the strip's scale, px from the top of the meter: the design's labels (+6, 0, −12, −24, −48)
-/// are 52 px apart, so the scale is drawn in pieces; the floor is the bottom.
-fn meter_y(db: f64) -> f64 {
-    const POINTS: [(f64, f64); 6] = [(6.0, 0.0), (0.0, 52.0), (-12.0, 104.0), (-24.0, 156.0), (-48.0, 208.0), (FLOOR_DB, METER_H)];
-    let db = db.clamp(FLOOR_DB, 6.0);
-    for w in POINTS.windows(2) {
-        let ((d0, y0), (d1, y1)) = (w[0], w[1]);
-        if db >= d1 {
-            return y0 + (d0 - db) / (d0 - d1) * (y1 - y0);
-        }
-    }
-    METER_H
-}
-
-/// A channel's level meter as the design draws it: the left and right bars (5 px wide, 3 apart), teal up to 0 dB and
-/// gold above, and a line at the peak of the last 1,5 s.
-struct Meter {
-    root: gtk::Overlay,
-    /// Per side: (gold part, teal part).
-    bars: [(gtk::Box, gtk::Box); 2],
-    peak: gtk::Box,
-    /// (the peak held, until when, monotonic ns)
-    hold: Cell<(f64, u64)>,
-}
-
-impl Meter {
-    fn new() -> Rc<Self> {
-        let pair = hbox(3);
-        pair.set_size_request(-1, METER_H as i32);
-        let mk = || {
-            let bar = vbox(0);
-            bar.add_css_class("mix-bar");
-            bar.set_size_request(5, METER_H as i32);
-            bar.append(&spacer_v());
-            let gold = vbox(0);
-            gold.add_css_class("mix-gold");
-            let teal = vbox(0);
-            teal.add_css_class("mix-teal");
-            bar.append(&gold);
-            bar.append(&teal);
-            pair.append(&bar);
-            (gold, teal)
-        };
-        let bars = [mk(), mk()];
-        pair.set_vexpand(false);
-        let root = gtk::Overlay::builder().child(&pair).valign(gtk::Align::Start).halign(gtk::Align::Start).vexpand(false).build();
-        let peak = vbox(0);
-        peak.add_css_class("mix-peak");
-        peak.set_valign(gtk::Align::Start);
-        peak.set_can_target(false);
-        root.add_overlay(&peak);
-        let m = Rc::new(Meter { root, bars, peak, hold: Cell::new((FLOOR_DB, 0)) });
-        m.set(FLOOR_DB, FLOOR_DB);
-        m
-    }
-
-    /// Shows a reading (dBFS, left and right).
-    fn set(&self, left: f64, right: f64) {
-        let zero = meter_y(0.0);
-        for ((gold, teal), db) in self.bars.iter().zip([left, right]) {
-            let top = meter_y(db);
-            teal.set_size_request(5, (METER_H - top.max(zero)).round() as i32);
-            gold.set_size_request(5, (zero - top).max(0.0).round() as i32);
-        }
-        let now = cast_core::clock::monotonic_ns();
-        let loudest = left.max(right);
-        let (held, until) = self.hold.get();
-        let held = if loudest >= held || now > until {
-            self.hold.set((loudest, now + 1_500_000_000));
-            loudest
-        } else {
-            held
-        };
-        self.peak.set_visible(held > FLOOR_DB);
-        self.peak.set_margin_top((meter_y(held).round() as i32).clamp(0, METER_H as i32 - 2));
-    }
-}
 
 /// The default device's description (`wpctl`), off the GTK thread.
 fn device_name(target: &str) -> Option<String> {
@@ -185,7 +64,7 @@ fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk
     body.set_margin_top(7);
     // the meter's spacers grow inside the meter only: the strip keeps the design's spacing below it
     body.set_vexpand(false);
-    let meter = Meter::new();
+    let meter = Meter::new(Look::Tall);
     meter.root.set_margin_start(12);
     meter.root.set_margin_top(4);
     body.append(&meter.root);
@@ -257,12 +136,6 @@ fn fader() -> gtk::Overlay {
     f.set_margin_top(4);
     f.set_tooltip_text(Some(tr("The channel's volume is set in Kalango Audio.")));
     f
-}
-
-fn spacer_v() -> gtk::Box {
-    let b = vbox(0);
-    b.set_vexpand(true);
-    b
 }
 
 /// The page. `desktop` and `mic` are the Studio's sound switches (what the recording takes).
@@ -491,75 +364,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
         });
     }
     // meters while the page is open, only for the sounds the Studio takes
-    let capture: Rc<RefCell<Option<cast_capture::audio::AudioCapture>>> = Rc::new(RefCell::new(None));
-    let stop_all = {
-        let capture = capture.clone();
-        move || {
-            if let Some(c) = capture.borrow_mut().take() {
-                c.stop();
-            }
-        }
-    };
-    let start: Rc<dyn Fn()> = {
-        let (capture, stop_all) = (capture.clone(), stop_all.clone());
-        let (mic, desktop) = (mic.clone(), desktop.clone());
-        Rc::new(move || {
-            stop_all();
-            use cast_capture::audio::AudioTarget;
-            let mut targets = Vec::new();
-            let mut bars = Vec::new();
-            for (on, target, bar, db) in [
-                (mic.is_active(), AudioTarget::Mic { source: None }, mic_meter.clone(), mic_db.clone()),
-                (desktop.is_active(), AudioTarget::Desktop { sink: None }, desk_meter.clone(), desk_db.clone()),
-            ] {
-                bar.set(FLOOR_DB, FLOOR_DB);
-                db.set_label(if on { "…" } else { tr("off") });
-                if on {
-                    targets.push(target);
-                    bars.push((bar, db));
-                }
-            }
-            if targets.is_empty() {
-                return;
-            }
-            let (tx, rx) = async_channel::bounded::<(usize, f64, f64)>(16);
-            match cast_capture::audio::AudioCapture::start(targets, Box::new(MeterSink { tx, peak: [[0.0; 2]; 2], frames: [0; 2] })) {
-                Ok(c) => *capture.borrow_mut() = Some(c),
-                Err(_) => {
-                    for (_, db) in &bars {
-                        db.set_label(tr("no meter"));
-                    }
-                    return;
-                }
-            }
-            glib::spawn_future_local(async move {
-                while let Ok((i, l, r)) = rx.recv().await {
-                    let Some((bar, db)) = bars.get(i) else { continue };
-                    bar.set(l, r);
-                    let d = l.max(r);
-                    db.set_label(&if d <= FLOOR_DB { "−∞ dB".to_string() } else { format!("{} dB", d.round() as i64).replace('-', "−") });
-                }
-            });
-        })
-    };
-    {
-        let start = start.clone();
-        root.connect_map(move |_| start());
-    }
-    {
-        let stop_all = stop_all.clone();
-        root.connect_unmap(move |_| stop_all());
-    }
-    for sw in [&mic, &desktop] {
-        let (start, root) = (start.clone(), root.clone());
-        sw.connect_active_notify(move |_| {
-            if root.is_mapped() {
-                // a short pause so the old meter has gone before the new one opens the device
-                let start = start.clone();
-                glib::timeout_add_local_once(Duration::from_millis(50), move || start());
-            }
-        });
-    }
+    crate::levels::watch(root.upcast_ref(), &mic, &desktop, (mic_meter, mic_db), (desk_meter, desk_db));
     root
 }
 
@@ -567,10 +372,6 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
 pub const CSS: &str = r#"
 .mix-strip { padding: 8px 11px 0 11px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 .mix-strip.selected { border-color: @k_accent; }
-.mix-bar { background: @k_control; }
-.mix-teal { background: @k_teal; }
-.mix-gold { background: @k_gold; }
-.mix-peak { min-height: 2px; background: @k_text; }
 .mix-track { background: @k_control; }
 .mix-knob { background: @k_knob; border-radius: 2px; }
 .mix-row { min-height: 24px; padding: 0 8px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
@@ -588,48 +389,3 @@ button.mix-btn, togglebutton.mix-btn, button.mix-btn:checked { min-height: 24px;
 button.mix-btn:checked { background: @k_coral; color: @k_accent_fg; border-color: @k_coral; }
 scale:disabled { opacity: 0.4; }
 "#;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn peaks_are_in_dbfs() {
-        assert_eq!(peak_db(&[0.0, 0.0]), FLOOR_DB);
-        assert!(peak_db(&[0.0, 1.0]).abs() < 1e-9);
-        assert!((peak_db(&[0.5, -0.25]) + 6.02).abs() < 0.05);
-        assert!((peak_db(&[-0.5]) + 6.02).abs() < 0.05, "a negative peak counts the same");
-        assert_eq!(peak_db(&[1e-9]), FLOOR_DB);
-    }
-
-    #[test]
-    fn the_meter_sends_a_reading_every_tenth_of_a_second() {
-        use cast_capture::audio::AudioSink;
-        let (tx, rx) = async_channel::bounded(16);
-        let mut m = MeterSink { tx, peak: [[0.0; 2]; 2], frames: [0; 2] };
-        // left at half, right at a quarter (interleaved)
-        let loud: Vec<f32> = (0..960 * 2).map(|i| if i % 2 == 0 { 0.5 } else { -0.25 }).collect();
-        for _ in 0..4 {
-            m.samples(1, &loud, 960, 0);
-        }
-        assert!(rx.try_recv().is_err(), "under 4800 frames: nothing yet");
-        m.samples(1, &loud, 960, 0);
-        let (i, left, right) = rx.try_recv().unwrap();
-        assert_eq!(i, 1);
-        assert!((left + 6.02).abs() < 0.05, "left {left}");
-        assert!((right + 12.04).abs() < 0.05, "right {right}: each side its own peak");
-        m.samples(5, &loud, 960, 0);
-        assert!(rx.try_recv().is_err(), "an unknown stream is ignored");
-    }
-
-    #[test]
-    fn the_scale_follows_the_strip_labels() {
-        // the labels +6, 0, −12, −24, −48 are 52 px apart; the floor is the bottom
-        for (db, y) in [(6.0, 0.0), (0.0, 52.0), (-12.0, 104.0), (-24.0, 156.0), (-48.0, 208.0), (FLOOR_DB, METER_H)] {
-            assert!((meter_y(db) - y).abs() < 1e-9, "{db} dB at {}", meter_y(db));
-        }
-        assert!((meter_y(-6.0) - 78.0).abs() < 1e-9, "linear between two labels");
-        assert_eq!(meter_y(20.0), 0.0, "above the top stays at the top");
-        assert_eq!(meter_y(-200.0), METER_H, "below the floor stays at the bottom");
-    }
-}

@@ -352,6 +352,8 @@ pub struct Responsive {
     panels: [gtk::Box; 3],
     /// The session bar's "Studio mode" (an off placeholder): it leaves narrow windows, as in the design.
     studio_mode: gtk::Box,
+    /// The mixer's dimmed "Isolar voz" and gain: only at the widest level.
+    mixer_extras: Vec<gtk::Widget>,
     /// The open tab of the second row below 1024 px.
     tab: std::cell::Cell<usize>,
     level: std::cell::Cell<i32>,
@@ -381,6 +383,9 @@ impl Responsive {
         self.level.set(level);
         self.sidebar.set_visible(level <= 1);
         self.studio_mode.set_visible(level <= 2);
+        for x in &self.mixer_extras {
+            x.set_visible(level == 0);
+        }
         self.scene_strip.set_visible(level >= 2);
         let stacked = level >= 3;
         self.row1.set_orientation(if stacked { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
@@ -857,7 +862,17 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     mixer.set_size_request(240, 339);
     mixer.set_hexpand(true);
     mixer.set_hexpand(true);
-    let open_audio = not_yet_button(tr("Open Audio"), Some("sliders"), Section::Audio.missing());
+    // the format the sounds are recorded in, beside the title, and the way to the Audio page, at the right
+    let mixer_chip = label(tr("48 kHz · stereo"), &["t11", "medium", "muted", "studio-chip"]);
+    mixer_chip.set_valign(gtk::Align::Start);
+    mixer_chip.set_margin_top(3);
+    mixer_head.insert_child_after(&mixer_chip, mixer_head.first_child().as_ref());
+    let open_audio = {
+        let inner = hbox(6);
+        inner.append(&icon("sliders", 14, &["text2"]));
+        inner.append(&label(tr("Open Audio"), &["t12"]));
+        gtk::Button::builder().child(&inner).css_classes(["studio-btn", "ghost"]).build()
+    };
     mixer_head.append(&open_audio);
     let desktop_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
     let cursor_check = gtk::CheckButton::builder().label(tr("Capture the cursor")).active(true).build();
@@ -866,25 +881,70 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // the replay buffer's choice: the state behind Performance's switch (the profile sets where it starts)
     let replay_check = gtk::CheckButton::new();
     let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
-    for (name, ic, sw) in [(tr("Computer sound"), "volume", &desktop_switch), (tr("Microphone"), "mic", &mic_switch)] {
-        let ch = hbox(10);
+    // a channel as drawn (a 44 px row, 48 apart): its name over the left and right bars with the peak line, the level,
+    // the switch that puts the sound in the recording, then "Isolar voz" and the gain (Kalango Audio's, shown dimmed;
+    // they leave narrower windows)
+    let mut mixer_extras: Vec<gtk::Widget> = Vec::new();
+    let mut channel_meters = Vec::new();
+    for (i, (name, ic, sw)) in [(tr("Computer sound"), "volume", &desktop_switch), (tr("Microphone"), "mic", &mic_switch)].into_iter().enumerate() {
+        let ch = hbox(0);
         ch.add_css_class("channel");
-        ch.append(&icon(ic, 14, &["muted-fg"]));
-        let col = vbox(6);
+        ch.set_size_request(-1, 44);
+        ch.set_margin_top(if i == 0 { 6 } else { 4 });
+        let ci = icon(ic, 14, &["muted-fg"]);
+        ci.set_valign(gtk::Align::Start);
+        ci.set_margin_top(5);
+        ch.append(&ci);
+        let col = vbox(0);
         col.set_hexpand(true);
-        col.append(&label(name, &["t12", "medium"]));
-        let meter = hbox(0);
-        meter.add_css_class("meter");
-        meter.set_tooltip_text(Some(Section::Audio.missing()));
-        col.append(&meter);
+        col.set_margin_start(6);
+        let n = label(name, &["t12", "medium"]);
+        line_height(&n, 15);
+        n.set_margin_top(4);
+        col.append(&n);
+        let meter = crate::levels::Meter::new(crate::levels::Look::Bar);
+        meter.root.set_margin_top(7);
+        col.append(&meter.root);
         ch.append(&col);
+        let db = label("—", &["t11", "mono", "text2"]);
+        db.set_xalign(0.0);
+        db.set_size_request(54, -1);
+        db.set_margin_start(10);
+        ch.append(&db);
+        sw.add_css_class("toggle30");
+        sw.set_margin_start(6);
         ch.append(sw);
+        let iso = hbox(6);
+        iso.add_css_class("mix-row");
+        iso.set_valign(gtk::Align::Center);
+        iso.set_size_request(-1, 28);
+        iso.set_margin_start(12);
+        iso.append(&icon("mic", 14, &["muted-fg"]));
+        iso.append(&label(tr("Isolate voice"), &["t11", "medium", "text2"]));
+        let gain = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+        gain.set_value(0.72);
+        gain.set_draw_value(false);
+        gain.set_sensitive(false);
+        gain.set_size_request(48, -1);
+        gain.set_valign(gtk::Align::Center);
+        gain.set_margin_start(17);
+        gain.set_margin_end(6);
+        for x in [iso.upcast_ref::<gtk::Widget>(), gain.upcast_ref()] {
+            x.set_opacity(0.55);
+            x.set_tooltip_text(Some(tr("Effects are in Kalango Audio.")));
+            ch.append(x);
+            mixer_extras.push(x.clone());
+        }
         mixer_body.append(&ch);
+        channel_meters.push((meter, db));
     }
-    let mixer_note = label(Section::Audio.missing(), &["t11", "muted"]);
-    mixer_note.set_wrap(true);
-    mixer_note.set_margin_top(8);
-    mixer_body.append(&mixer_note);
+    // the levels while the Studio is on screen, for the sounds it takes
+    {
+        let mut it = channel_meters.into_iter();
+        if let (Some(desk), Some(mic_out)) = (it.next(), it.next()) {
+            crate::levels::watch(mixer.upcast_ref(), &mic_switch, &desktop_switch, mic_out, desk);
+        }
+    }
 
     let (health, health_head, health_body) = panel(tr("Output health"), None);
     health.set_size_request(320, 339);
@@ -1027,6 +1087,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         row2_tabs,
         panels: [sources_panel.clone(), mixer.clone(), health.clone()],
         studio_mode: studio_mode.clone(),
+        mixer_extras,
         tab: std::cell::Cell::new(0),
         level: std::cell::Cell::new(-1),
     });
@@ -1109,6 +1170,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         }
     };
     let go = std::rc::Rc::new(go);
+    {
+        let go = go.clone();
+        open_audio.connect_clicked(move |_| go(Section::Audio));
+    }
     // a check of the screens against the design: open on this page (its key)
     if let Some(key) = std::env::var("KALANGO_CAST_PAGINA").ok().filter(|k| !k.is_empty()) {
         if let Some(s) = Section::RAIL.into_iter().chain([Section::Settings]).find(|s| s.key() == key) {
@@ -1248,6 +1313,8 @@ button.record.stop { color: @k_red; }
 button.studio-btn { min-height: 26px; padding: 0 12px 0 10px; border-radius: 4px; background: @k_control2; color: @k_text; border: 1px solid @k_border; box-shadow: none; }
 button.studio-btn:disabled { color: @k_dim; }
 button.studio-btn.square36 { min-width: 34px; min-height: 34px; padding: 0; }
+button.studio-btn.ghost { background: transparent; border-color: transparent; }
+.studio-chip { min-height: 22px; padding: 0 8px; border-radius: 4px; background: @k_control; }
 button.studio-btn.square32 { min-width: 32px; min-height: 32px; padding: 0; background: transparent; border: none; }
 button.studio-btn.transition { min-height: 28px; padding: 0 8px; }
 button.studio-btn.swap { min-height: 36px; background: alpha(@k_accent, 0.35); color: @k_accent_fg; border: none; font-weight: 600; }
@@ -1258,7 +1325,7 @@ button.studio-btn.swap { min-height: 36px; background: alpha(@k_accent, 0.35); c
 .scenes-head .caps { margin: 0; }
 .scenes-div { margin: 0 8px 1px 8px; }
 switch.toggle30 { min-width: 0; min-height: 0; padding: 0; border: none; }
-switch.toggle30 image { -gtk-icon-size: 0; min-width: 0; min-height: 0; margin: 0; padding: 0; }
+switch.toggle30 image { -gtk-icon-size: 1px; opacity: 0; min-width: 0; min-height: 0; margin: 0; padding: 0; }
 switch.toggle30 slider { min-width: 13px; min-height: 14px; margin: 2px 1px; border: none; }
 button.scene { padding: 8px 10px; border-radius: 6px; background: transparent; border: none; box-shadow: none; color: @k_text; }
 button.scene:hover { background: @k_control2; }
