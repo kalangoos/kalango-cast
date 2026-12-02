@@ -3340,7 +3340,7 @@ mod tests {
     /// A process the kernel did not name (no pid) is nobody: it never renews the app's live, even when the app's own
     /// process is unknown too. The watcher's times are 2 s and 15 s unless changed.
     #[test]
-    fn an_unknown_process_never_renews_and_the_watch_times_are_set() {
+    fn an_unknown_process_never_renews_the_live_and_its_watch_times_are_set() {
         assert_eq!(Daemon::default().core.live_watch, (Duration::from_secs(2), Duration::from_secs(15)));
         let live_stops = Arc::new(AtomicUsize::new(0));
         let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
@@ -3352,12 +3352,13 @@ mod tests {
         assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
         let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
         assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
-        let end = Instant::now() + Duration::from_secs(3);
+        // it ends once the app went the unseen time without asking (400 ms here), not much later
+        let (t0, end) = (Instant::now(), Instant::now() + TEST_UNSEEN * 4);
         while live_stops.load(Ordering::SeqCst) == 0 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100));
             call_from(&d, &nobody, "live.status", json!({}));
         }
-        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "an unknown process asking keeps nothing on");
+        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "an unknown process asking keeps nothing on ({:?})", t0.elapsed());
     }
 
     /// Without the person's app (the terminal, or a script the person allowed), nothing is expected to ask about the

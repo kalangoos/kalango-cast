@@ -108,12 +108,19 @@ pub struct Gate {
     /// The piece at 16 kHz mono, and the detector's probabilities (reused from piece to piece).
     mono: Vec<f32>,
     probabilities: Vec<f32>,
+    /// The pieces the detector ran on (a silent one is not).
+    runs: u64,
 }
 
 impl Gate {
     pub fn new() -> Result<Gate, String> {
         let frames = PIECE_S * cast_vad::RATE;
-        Ok(Gate { vad: cast_vad::Vad::new()?, mono: Vec::with_capacity(frames), probabilities: Vec::with_capacity(frames / cast_vad::FRAME) })
+        Ok(Gate {
+            vad: cast_vad::Vad::new()?,
+            mono: Vec::with_capacity(frames),
+            probabilities: Vec::with_capacity(frames / cast_vad::FRAME),
+            runs: 0,
+        })
     }
 
     /// What the detector hears in a piece (48 kHz stereo, as captured), averaged down to 16 kHz mono as the voice
@@ -131,13 +138,21 @@ impl Gate {
         if 10.0 * loudest.max(1e-20).log10() < SILENCE_DBFS {
             return Hearing::default();
         }
+        self.runs += 1;
         if self.vad.probabilities(&self.mono, &mut self.probabilities).is_err() {
             return Hearing::default();
         }
+        Hearing::of(&self.probabilities)
+    }
+}
+
+impl Hearing {
+    /// What the detector's probabilities (one per 32 ms) say.
+    fn of(probabilities: &[f32]) -> Hearing {
         Hearing {
-            speech_ms: cast_vad::speech_ms(&self.probabilities, SPEECH_THRESHOLD, SPEECH_MIN_MS),
-            sure_ms: cast_vad::speech_ms(&self.probabilities, SURE_THRESHOLD, SURE_MIN_MS),
-            voice_ms: self.probabilities.iter().filter(|p| **p >= VOICE_THRESHOLD).count() as u32 * cast_vad::FRAME_MS,
+            speech_ms: cast_vad::speech_ms(probabilities, SPEECH_THRESHOLD, SPEECH_MIN_MS),
+            sure_ms: cast_vad::speech_ms(probabilities, SURE_THRESHOLD, SURE_MIN_MS),
+            voice_ms: probabilities.iter().filter(|p| **p >= VOICE_THRESHOLD).count() as u32 * cast_vad::FRAME_MS,
         }
     }
 }
@@ -1023,6 +1038,39 @@ mod tests {
         assert_eq!(gate.hear(&speech()), h);
     }
 
+    /// Speech, certainty and voice from the detector's probabilities: speech from 0,5 for 250 ms (the silero-vad
+    /// package's defaults), certainty from 0,95 for 250 ms, voice every step from 0,3.
+    #[test]
+    fn the_detectors_probabilities_make_the_hearing() {
+        let steps = |p: f32, n: usize| vec![p; n];
+        let h = Hearing::of(&steps(0.6, 10));
+        assert_eq!(h, Hearing { speech_ms: 320, sure_ms: 0, voice_ms: 320 });
+        assert!(h.is_speech() && !h.is_sure());
+        assert!(!Hearing::of(&steps(0.6, 7)).is_speech(), "224 ms: too short");
+        assert_eq!(Hearing::of(&steps(0.45, 20)), Hearing { speech_ms: 0, sure_ms: 0, voice_ms: 640 }, "under 0,5: a voice, not speech");
+        assert_eq!(Hearing::of(&steps(0.96, 8)), Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256 });
+        assert!(Hearing::of(&steps(0.96, 8)).is_sure());
+        assert_eq!(Hearing::of(&steps(0.94, 20)).sure_ms, 0, "under 0,95: not sure");
+        assert_eq!(Hearing::of(&steps(0.29, 20)).voice_ms, 0);
+        assert_eq!(Hearing::of(&steps(0.3, 20)).voice_ms, 640);
+    }
+
+    /// A silent piece (a muted microphone) is not even given to the detector; one channel of speech is speech.
+    #[test]
+    fn silence_skips_the_detector_and_one_channel_is_heard() {
+        let mut gate = Gate::new().unwrap();
+        assert_eq!(gate.hear(&vec![0.0; RATE * CHANNELS * PIECE_S]), Hearing::default());
+        let faint: Vec<f32> = speech().iter().map(|x| x * 1e-4).collect();
+        assert_eq!(gate.hear(&faint), Hearing::default(), "-80 dB: silence");
+        assert_eq!(gate.runs, 0, "the detector never ran");
+        assert!(gate.hear(&speech()).is_speech());
+        assert_eq!(gate.runs, 1);
+        // a microphone on the right channel only: the left one is silent
+        let right: Vec<f32> = speech().as_chunks::<2>().0.iter().flat_map(|c| [0.0, c[1]]).collect();
+        let h = gate.hear(&right);
+        assert!(h.is_speech() && h.is_sure(), "{h:?}");
+    }
+
     /// Music, noise, a tremolo, two notes beating, long sounds or a tone and a hiss in turn are not speech.
     #[test]
     fn music_and_noise_are_not_speech() {
@@ -1298,9 +1346,10 @@ mod tests {
         assert_eq!(pace.within(), RUNAWAY_WITHIN, "the first answer (loading the model) does not count");
         pace.answered(Duration::from_secs(4));
         assert_eq!(pace.within(), Duration::from_secs(12));
-        for n in 1..=PACE_WINDOW {
+        // (8 written out: the test pins the window, it does not follow it)
+        for n in 1..=8 {
             pace.answered(Duration::from_millis(300));
-            let want = if n < PACE_WINDOW { Duration::from_secs(12) } else { RUNAWAY_WITHIN };
+            let want = if n < 8 { Duration::from_secs(12) } else { RUNAWAY_WITHIN };
             assert_eq!(pace.within(), want, "after {n} faster answers");
         }
         pace.answered(Duration::from_secs(9));
@@ -1327,7 +1376,7 @@ mod tests {
         assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "never more");
         pace.answered(Duration::from_secs(7));
         assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "7 s answers: 20 s");
-        for _ in 0..PACE_WINDOW {
+        for _ in 0..8 {
             pace.answered(Duration::from_millis(500));
         }
         assert_eq!(pace.within(), RUNAWAY_WITHIN, "fast again");
