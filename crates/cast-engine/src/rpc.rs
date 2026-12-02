@@ -3253,6 +3253,26 @@ mod tests {
 
     /// The app the person uses goes away (its connection closes: it was closed, crashed or killed): the live ends, since
     /// nothing shows it any more; another program's connection closing does not end it.
+    /// A live the app stopped by hand is over: the watcher leaves it be (no second stop, no reason that it froze), however
+    /// long nothing asks about it afterwards.
+    #[test]
+    fn a_live_stopped_by_hand_is_not_ended_again() {
+        let live_stops = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let d = Arc::new(Arc::try_unwrap(d).ok().expect("one owner").with_handler_secret(SECRET.into()));
+        let (ui, _ui_in) = conn(1, my_uid());
+        assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
+        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
+        assert!(call_from(&d, &ui, "live.stop", json!({})).get("error").is_none());
+        assert_eq!(live_stops.load(Ordering::SeqCst), 1);
+        std::thread::sleep(TEST_UNSEEN * 3);
+        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "not stopped again");
+        assert!(call(&d, "live.status", json!({}))["result"]["ended"].is_null(), "no reason: it was stopped by hand");
+    }
+
     /// After a stop, the status says what the last recording covered (its file, who it is, its last stretch until the
     /// stop and its media time then): the captions place what was said up to the stop in it.
     #[test]

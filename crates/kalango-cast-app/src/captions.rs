@@ -1378,6 +1378,22 @@ mod tests {
         assert!(!says_starting(b"error: x") && !says_starting("a · b".as_bytes()));
     }
 
+    /// Only speech goes to the model, and silence never counts against the rest: after a long rest, the silent pieces
+    /// in between leave it as it was (the next unsure piece is still skipped).
+    #[test]
+    fn silence_never_counts_against_the_rest() {
+        let heard = Heard { kept: None, text: None, took: Duration::ZERO, error: None, unsaved: None };
+        let mut rest = Rest::default();
+        for _ in 0..6 {
+            rest.heard(&heard);
+        }
+        for _ in 0..20 {
+            assert!(!goes_to_model(Hearing::default(), &mut rest), "silence never goes");
+        }
+        assert!(!goes_to_model(UNSURE, &mut rest), "the rest is still there");
+        assert!(goes_to_model(SURE, &mut rest), "sure speech always goes");
+    }
+
     /// Pieces the model wastes one after another make the worker rest (1, 2, then 4 pieces skipped at most); a caption
     /// ends the rest.
     #[test]
@@ -1911,9 +1927,9 @@ mod tests {
     /// A caption is text, never markup: "&", "<" and ">" are escaped in the .vtt as WebVTT asks, and read back as said.
     #[test]
     fn a_caption_with_ampersands_and_angle_brackets_is_valid_webvtt() {
-        let said = "P&D <3 e a>b";
+        let said = "P&D <3 e a>b; em HTML, &lt; é < e &amp; é &";
         let v = vtt_of(&[Cue { start: 0.0, end: 4.0, text: said.into() }], Some("1-2"));
-        assert!(v.contains("\nP&amp;D &lt;3 e a&gt;b\n"), "{v}");
+        assert!(v.contains("\nP&amp;D &lt;3 e a&gt;b; em HTML, &amp;lt; é &lt; e &amp;amp; é &amp;\n"), "{v}");
         let body = v.split("\n\n").filter(|b| b.contains(" --> ")).collect::<String>();
         assert!(!body.contains('<') && !body.replace("&amp;", "").replace("&lt;", "").replace("&gt;", "").contains('&'), "{body}");
         let (_, cues) = read_vtt(&v).unwrap();
@@ -1951,6 +1967,15 @@ mod tests {
         }
         assert_eq!(crate::counting::allocations() - before, 0, "allocations in 40 s of microphone");
         assert_eq!(pieces, 12, "every piece handed over");
+        // the worker busy for 40 s (the model is slow): the pieces it cannot take are dropped, their buffer filled again
+        let before = crate::counting::allocations();
+        let mut at = 100_000_000_000i64;
+        for _ in 0..2000 {
+            at += 20_000_000;
+            s.samples(0, &chunk, 960, at);
+        }
+        assert_eq!(crate::counting::allocations() - before, 0, "allocations while the worker is busy");
+        assert_eq!(rx.len(), 1, "one piece waits, the others were dropped");
     }
 
     #[test]
