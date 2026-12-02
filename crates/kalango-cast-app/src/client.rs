@@ -723,6 +723,31 @@ mod tests {
         assert!(matches!(event_to_msg(r#"{"id":1,"error":{"code":-32003,"message":"no"}}"#, now), Some(Msg::HandlerUnavailable(_))));
     }
 
+    /// Probing the daemon the app just started: another process at the socket is named without a word sent to it (the
+    /// README's promise: nothing is written to a program that is not the service).
+    #[test]
+    fn the_probe_sends_nothing_to_another_process_at_the_socket() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-probe", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("cast.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let impostor = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut got = Vec::new();
+            let _ = c.read_to_end(&mut got);
+            got
+        });
+        let me = std::process::id();
+        // the daemon just started is another pid: the one at the socket (this test) is named, and told nothing
+        let who = probe(&sock, Some(me.wrapping_add(1)), Duration::from_secs(1));
+        assert_eq!(who.map(|w| w.0), Some(me));
+        assert!(impostor.join().unwrap().is_empty(), "nothing written to it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn denying_goes_out_on_the_registered_connection() {
         let log = Arc::new(Mutex::new(Vec::new()));
