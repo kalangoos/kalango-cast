@@ -339,6 +339,18 @@ pub enum Msg {
         error: String,
     },
     DismissError,
+    /// The service said on the connection checked to be it that a recording started (ours or another program's).
+    ServiceRecording {
+        path: String,
+        at: Instant,
+    },
+    /// The service said a recording stopped.
+    ServiceStopped {
+        path: String,
+    },
+    /// A call reached another process at the service's socket, not the service: it was refused, and nothing changes
+    /// but the warning (what is recording is known from the service's own word).
+    Impostor(String),
 }
 
 /// What the shell must do after an update.
@@ -384,6 +396,9 @@ pub struct Model {
     pub started_at: Option<Instant>,
     /// A one-line result of the last action (saved file, denied, expired...), shown until the next start.
     pub notice: Option<String>,
+    /// What the service itself says it is recording (on the connection checked to be it): the indicator follows it,
+    /// whatever any other reply said.
+    pub service_recording: Option<(String, Instant)>,
 }
 
 impl Default for Model {
@@ -406,6 +421,7 @@ impl Default for Model {
             stats: Stats::default(),
             started_at: None,
             notice: None,
+            service_recording: None,
         }
     }
 }
@@ -441,8 +457,29 @@ impl Model {
             // the engine's media time leaves the pauses out; until its first status, the time since the start
             (Phase::Recording | Phase::Stopping, Some(_)) if self.stats.duration_s > 0.0 => self.stats.duration_s as u64,
             (Phase::Recording | Phase::Stopping, Some(t)) => now.saturating_duration_since(t).as_secs(),
-            _ => 0,
+            // a recording the service says runs, which this window did not start (or lost track of)
+            _ => self.service_recording.as_ref().map_or(0, |(_, at)| now.saturating_duration_since(*at).as_secs()),
         }
+    }
+
+    /// What the indicator says, and whether its red dot and timer show: whenever something records, ours, or anything
+    /// the service itself says it is recording.
+    pub fn indicator(&self) -> (&'static str, bool) {
+        match &self.phase {
+            Phase::Recording if self.stats.paused => (tr("PAUSED"), true),
+            Phase::Recording => (tr("REC"), true),
+            Phase::Stopping => (tr("Finishing the file…"), true),
+            _ if self.service_recording.is_some() => (tr("REC · the service is recording"), true),
+            Phase::Starting => (tr("Starting…"), false),
+            Phase::AwaitingConsent => (tr("Waiting for your permission"), false),
+            Phase::Error(_) => (tr("Stopped with an error"), false),
+            Phase::Idle => (tr("Ready"), false),
+        }
+    }
+
+    /// The Stop button can be pressed: our recording, or one the service says runs (the person may always stop it).
+    pub fn can_stop(&self) -> bool {
+        self.phase == Phase::Recording || (self.service_recording.is_some() && !matches!(self.phase, Phase::Stopping | Phase::Starting))
     }
 
     /// The request the dialog shows, and whether it is our own start (true) or another program's (false). Ours only
@@ -711,7 +748,7 @@ impl Model {
                 }
             }
             Msg::StopClicked => {
-                if self.phase == Phase::Recording {
+                if self.can_stop() {
                     self.phase = Phase::Stopping;
                     return vec![Effect::StopRecording];
                 }
@@ -753,9 +790,28 @@ impl Model {
                 }
             }
             Msg::RecordingFailed { path, error } => {
+                self.service_recording = None;
                 // also once the status said it failed: the event brings the final word (where what was recorded is)
                 if matches!(self.phase, Phase::Recording | Phase::Stopping | Phase::Starting | Phase::Error(_)) {
                     self.fail(trf("Recording failed ({path}): {error}", &[("path", path), ("error", error)]));
+                }
+            }
+            Msg::ServiceRecording { path, at } => self.service_recording = Some((path, at)),
+            Msg::ServiceStopped { path } => {
+                self.service_recording = None;
+                // ours, stopped by somebody else (not by our Stop, which waits for its own reply)
+                if self.phase == Phase::Recording && (self.stats.path.is_empty() || self.stats.path == path) {
+                    self.phase = Phase::Idle;
+                    self.started_at = None;
+                    self.notice = Some(tr("The recording ended outside this app.").to_string());
+                }
+            }
+            Msg::Impostor(why) => {
+                // a start cannot go on; anything else stays as the service says
+                if self.phase == Phase::Starting {
+                    self.fail(why);
+                } else {
+                    self.notice = Some(why);
                 }
             }
             Msg::DismissError => {
@@ -1227,6 +1283,57 @@ mod tests {
         assert!(m.update(Msg::Tick(at(4))).is_empty(), "no asking again: the dialog is the way");
         m.update(Msg::Tick(at(5)));
         assert_eq!(m.phase, Phase::Idle);
+    }
+
+    /// The indicator follows the service's own word (pushed on the connection checked to be it): a recording it says
+    /// runs shows the red dot and can be stopped here, also when this window did not start it or lost track of its own
+    /// (a reply that could not be trusted); a refused impostor changes nothing but the warning, and never ends ours.
+    #[test]
+    fn the_indicator_follows_the_service_and_an_impostor_changes_nothing() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        assert_eq!(m.indicator(), (tr("Ready"), false));
+        assert!(!m.can_stop());
+        // another program's recording, approved here: the dot shows, with its time, and it can be stopped
+        m.update(Msg::ServiceRecording { path: "/v/theirs.mp4".into(), at: t0 });
+        assert_eq!(m.indicator(), (tr("REC · the service is recording"), true));
+        assert_eq!(m.elapsed_seconds(t0 + Duration::from_secs(7)), 7);
+        assert!(m.can_stop());
+        assert_eq!(m.update(Msg::StopClicked), vec![Effect::StopRecording]);
+        assert_eq!(m.phase, Phase::Stopping);
+        m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into() });
+        m.update(Msg::Stopped { path: "/v/theirs.mp4".into(), duration_s: 7.0, problem: None });
+        assert_eq!(m.indicator(), (tr("Ready"), false));
+        // our own recording: a reply from another program at the socket is refused (Impostor) and changes nothing
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::Started { at: t0, status: json!({"path": "/v/ours.mp4"}) });
+        m.update(Msg::ServiceRecording { path: "/v/ours.mp4".into(), at: t0 });
+        m.update(Msg::Impostor("another program".into()));
+        assert!(m.is_recording(), "still recording");
+        assert_eq!(m.notice.as_deref(), Some("another program"));
+        // the stop failed (no service answered): the dot stays, as the service says, and it can be stopped again
+        m.update(Msg::StopClicked);
+        m.update(Msg::StopFailed("another program".into()));
+        assert!(matches!(m.phase, Phase::Error(_)));
+        assert!(m.indicator().1, "the service still records");
+        assert!(m.can_stop());
+        // the service says it stopped: only then the dot goes
+        m.update(Msg::ServiceStopped { path: "/v/ours.mp4".into() });
+        assert!(!m.indicator().1);
+        // a start refused because another program is at the socket fails, with no request labelled ours
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::Impostor("another program".into()));
+        assert_eq!(m.phase, Phase::Error("another program".into()));
+        assert!(m.own_request.is_none() && m.consent_dialog().is_none());
+        // ours, stopped by somebody else: said so
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::Started { at: t0, status: json!({"path": "/v/ours.mp4"}) });
+        m.update(Msg::ServiceStopped { path: "/v/ours.mp4".into() });
+        assert_eq!(m.phase, Phase::Idle);
+        assert!(m.notice.is_some());
     }
 
     #[test]

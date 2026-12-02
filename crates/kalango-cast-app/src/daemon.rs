@@ -9,7 +9,6 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cast_core::{tr, trf};
-use serde_json::json;
 
 use crate::client;
 use crate::model::Msg;
@@ -24,8 +23,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Whether a daemon answers on `socket` (`record.status`: it answers at once, where `capabilities` first probes the
 /// encoders, which takes a good part of a second the app would wait before it registers as the consent handler).
+#[cfg(test)]
 pub fn is_running(socket: &Path) -> bool {
-    client::call(socket, "record.status", json!({}), Duration::from_secs(2)).is_ok()
+    client::probe(socket, Duration::from_secs(2)).is_some()
 }
 
 /// Looks for the daemon's program: `$KALANGO_CASTD`, then next to this program, then the directories of `$PATH`.
@@ -119,22 +119,22 @@ pub struct Service {
     secret: Option<String>,
     /// Our end of the secret's socket pair, open while the app lives: the daemon we started stops when it closes.
     owner: Option<UnixStream>,
+    /// The service's process (pid and start): the one every connection of the app must reach (the child we started,
+    /// which we do not reap while it lives, so its pid is never another's; or the daemon found running, as it was then).
+    daemon: Option<(u32, u64)>,
 }
 
 impl Service {
     /// The secret to register as the consent handler with (only for a daemon this app spawned).
+    #[cfg(test)]
     pub fn secret(&self) -> Option<&str> {
         self.secret.as_deref()
     }
 
-    /// The pid of the daemon this app started (the only process its secret goes to).
-    pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
-    }
-
-    /// The secret and the daemon it goes to (both, or nothing: a daemon this app did not start gets no secret).
-    pub fn credential(&self) -> Option<(String, u32)> {
-        self.secret().map(str::to_string).zip(self.pid())
+    /// Who the service is: its process, which every connection of the app must reach, and the secret (only for a
+    /// daemon this app started; one it did not start gets none).
+    pub fn credential(&self) -> client::Trust {
+        client::Trust { daemon: self.daemon, secret: self.secret.clone().filter(|_| self.child.is_some()) }
     }
 
     /// Whether this app started the daemon (and so stops it on exit).
@@ -144,8 +144,9 @@ impl Service {
 
     /// Uses the daemon on `socket` if there is one, otherwise starts `binary` on it and waits until it answers.
     pub fn ensure_running(socket: &Path, binary: Option<&Path>) -> Result<Service, String> {
-        if is_running(socket) {
-            return Ok(Service { child: None, secret: None, owner: None });
+        if let Some(found) = client::probe(socket, Duration::from_secs(2)) {
+            // a daemon the app did not start: the one that answered now is the one it talks to from now on
+            return Ok(Service { child: None, secret: None, owner: None, daemon: Some(found) });
         }
         let binary = binary.ok_or_else(|| tr("kalango-castd was not found: install it next to this app or set KALANGO_CASTD").to_string())?;
         let mut cmd = Command::new(binary);
@@ -159,8 +160,14 @@ impl Service {
         let (secret, owner) = handshake.map_or((None, None), |(s, o)| (Some(s), Some(o)));
         let end = Instant::now() + START_TIMEOUT;
         loop {
-            if is_running(socket) {
-                return Ok(Service { child: Some(child), secret, owner });
+            if let Some(answered) = client::probe(socket, Duration::from_secs(2)) {
+                // our own child, or somebody else who took the socket's place: never trusted as the service
+                if answered.0 == child.id() && client::process_start(child.id()) == Some(answered.1) {
+                    return Ok(Service { child: Some(child), secret, owner, daemon: Some(answered) });
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(client::impostor().message());
             }
             if let Ok(Some(status)) = child.try_wait() {
                 let how = match (status.code(), status.signal()) {
@@ -202,7 +209,7 @@ impl Service {
             }
             Err(e) => {
                 // no daemon of ours: the event connection still tries (one may be started later), with no secret
-                cred.set(None);
+                cred.set(client::Trust::default());
                 Msg::DaemonUnavailable(e)
             }
         }
@@ -256,6 +263,7 @@ mod tests {
     }
     use super::*;
     use cast_engine::rpc::{self, Daemon};
+    use serde_json::json;
     use std::sync::Arc;
 
     fn scratch(name: &str) -> PathBuf {
@@ -351,10 +359,12 @@ mod tests {
         assert!(String::from_utf8_lossy(&cmdline).contains("--secret-fd"));
         // the app keeps the secret with this very daemon's pid (the only process it goes to), never its own
         let pid = child.id();
-        let svc = Service { child: Some(child), secret: Some(secret.clone()), owner: Some(owner) };
-        assert_eq!(svc.credential(), Some((secret.clone(), pid)));
+        let started = client::process_start(pid).unwrap();
+        let svc = Service { child: Some(child), secret: Some(secret.clone()), owner: Some(owner), daemon: Some((pid, started)) };
+        assert_eq!(svc.credential(), client::Trust { daemon: Some((pid, started)), secret: Some(secret.clone()) });
         assert_ne!(pid, std::process::id());
-        assert!(Service { child: None, secret: Some(secret.clone()), owner: None }.credential().is_none(), "no daemon of ours: no secret");
+        let found = Service { child: None, secret: Some(secret.clone()), owner: None, daemon: Some((pid, started)) };
+        assert_eq!(found.credential().secret, None, "no daemon of ours: no secret");
         let mut svc = svc;
         let mut child = svc.child.take().expect("the stand-in");
         let (mut c2, s2) = spawn_with_secret(Command::new("/bin/sleep").arg("30"), Duration::from_millis(100)).unwrap();

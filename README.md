@@ -125,7 +125,17 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   e à janela registrada. A falha é avisada **no momento em que o escritor a vê** (disco cheio, por exemplo), sem
   esperar um `record.stop`, e a captura de vídeo e de som é parada ali; descartar uma gravação falha no `record.start`
   seguinte não repete o aviso. A **janela tem um indicador sempre visível** (ponto vermelho e cronômetro no alto, fora de
-  qualquer rolagem). **Não há indicador do sistema (ilha da barra) nem sinal D-Bus ainda.**
+  qualquer rolagem), que segue **o que o próprio serviço diz** na conexão registrada (`recording_started`/`stopped`/
+  `failed`): uma gravação que o serviço diz estar rodando aparece ("REC · o serviço está gravando") e pode ser parada
+  ali, também a de outro programa ou a nossa depois de uma resposta em que não dá para confiar. **Não há indicador do
+  sistema (ilha da barra) nem sinal D-Bus ainda.**
+- **A janela só fala com o serviço que ela encontrou ou iniciou.** Quem está do outro lado de cada conexão é
+  conferido (`SO_PEERCRED` e o início do processo em `/proc`) contra o processo do serviço: o filho que ela iniciou (que
+  ela não colhe enquanto vive, então o pid dele nunca é de outro), ou o daemon que respondeu quando ela abriu. Um
+  programa da mesma pessoa que renomeie o `cast.sock` e escute no lugar dele **não recebe nada** (nenhum pedido é
+  escrito, nenhuma resposta dele é lida, a conexão de eventos não se registra com ele): a janela mostra "Outro programa
+  está no socket do serviço de gravação…" e nunca rotula como seu um pedido que não veio do serviço. Parar vai pela
+  conexão registrada, feita com o serviço de verdade, então chega a ele mesmo com outro programa no caminho do socket.
 - **`sources.list` e títulos de janela**: o título e o `app_id` das janelas dizem o que a pessoa está fazendo; só
   quem apresenta o segredo do serviço (a janela que o iniciou) os recebe. Qualquer outro programa da mesma pessoa vê
   monitores e ids de janela, com título e `app_id` vazios (a menos que o serviço rode com consentimento `allow`).

@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
@@ -21,12 +21,15 @@ pub enum CallError {
     /// The service answered with a JSON-RPC error (a request held for the person names itself and says how long it
     /// stays valid).
     Rpc { code: i64, message: String, request_id: Option<String>, expires_in: Option<Duration> },
+    /// Another process is at the socket, not the service the app talks to: nothing was sent to it, and nothing it
+    /// would say is believed.
+    Impostor(String),
 }
 
 impl CallError {
     pub fn message(&self) -> String {
         match self {
-            CallError::Transport(m) => m.clone(),
+            CallError::Transport(m) | CallError::Impostor(m) => m.clone(),
             CallError::Rpc { message, .. } => message.clone(),
         }
     }
@@ -38,15 +41,35 @@ pub fn default_socket() -> Option<PathBuf> {
     Some(PathBuf::from(dir).join("kalango").join("cast.sock"))
 }
 
-/// One request on its own connection, with `timeout` for connecting-to-answer.
-pub fn call(socket: &Path, method: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
-    call_with(socket, method, params, &Credential::default(), timeout)
+/// The window's credential, for the calls made from anywhere in it ([`call`]): set once when the window starts.
+static WINDOW: OnceLock<Credential> = OnceLock::new();
+
+/// Makes `cred` the one every [`call`] of this process checks the service against (the window does this once).
+pub fn install(cred: &Credential) {
+    let _ = WINDOW.set(cred.clone());
 }
 
-/// The secret of the daemon this app started, with that daemon's pid (the secret goes only on a connection whose other
-/// end is that very process: a program that took the socket's place never gets it), and whether the app knows yet
-/// which daemon it talks to. The event connection waits for that, then registers at once and with the secret: a
-/// daemon the app started holds every recording request until the app registers, so the app must not be late.
+/// One request on its own connection, with `timeout` for connecting-to-answer, to the service the window knows (see
+/// [`install`]): a connection whose other end is another process is refused before anything is sent.
+pub fn call(socket: &Path, method: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
+    let cred = WINDOW.get().cloned().unwrap_or_default();
+    request(socket, method, params, &cred, false, timeout)
+}
+
+/// Who the recording service is, as the app knows it once it found or started it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trust {
+    /// The service's process: its pid and when it started (clock ticks since boot). Every connection's other end must
+    /// be this process, or nothing is sent on it and nothing it says is believed: a program that took the socket's
+    /// place (renamed it and listens at its path) is not the service.
+    pub daemon: Option<(u32, u64)>,
+    /// The handler secret, when the app started the service.
+    pub secret: Option<String>,
+}
+
+/// What the app knows of its service ([`Trust`]), and whether it knows it yet. The event connection waits for that,
+/// then registers at once and with the secret: a daemon the app started holds every recording request until the app
+/// registers, so the app must not be late.
 #[derive(Clone, Default)]
 pub struct Credential(Arc<(Mutex<CredentialState>, Condvar)>);
 
@@ -54,33 +77,33 @@ pub struct Credential(Arc<(Mutex<CredentialState>, Condvar)>);
 struct CredentialState {
     /// The service was found, started, or could not be: the event connection may go.
     known: bool,
-    secret: Option<(String, u32)>,
+    trust: Trust,
     /// Counts the changes, so a waiter sees a new one.
     version: u64,
 }
 
 impl Credential {
-    /// A credential the app already knows (`None`: a daemon the app did not start).
+    /// A credential the app already knows.
     #[cfg(test)]
-    pub fn known(secret: Option<(String, u32)>) -> Self {
+    pub fn known(trust: Trust) -> Self {
         let c = Self::default();
-        c.set(secret);
+        c.set(trust);
         c
     }
 
-    /// The service is known now, with its secret if the app started it: the event connection goes at once.
-    pub fn set(&self, secret: Option<(String, u32)>) {
+    /// The service is known now (its process, and its secret if the app started it): the event connection goes at once.
+    pub fn set(&self, trust: Trust) {
         let (state, changed) = &*self.0;
         if let Ok(mut s) = state.lock() {
             s.known = true;
-            s.secret = secret;
+            s.trust = trust;
             s.version += 1;
         }
         changed.notify_all();
     }
 
-    pub fn secret(&self) -> Option<(String, u32)> {
-        self.0 .0.lock().ok().and_then(|s| s.secret.clone())
+    pub fn trust(&self) -> Trust {
+        self.0 .0.lock().map(|s| s.trust.clone()).unwrap_or_default()
     }
 
     /// Waits until the service is known and the credential is not version `seen` any more, or `timeout` passes (no
@@ -96,31 +119,65 @@ impl Credential {
     }
 }
 
-/// The process at the other end of `stream` (`SO_PEERCRED`).
-fn peer_pid(stream: &UnixStream) -> Option<u32> {
+/// When process `pid` started (clock ticks since boot, `/proc/<pid>/stat`'s 22nd field).
+pub fn process_start(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // after the name in parentheses (which may hold spaces), the 3rd field on
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The process at the other end of `stream`: its pid (`SO_PEERCRED`) and when it started.
+pub fn peer_process(stream: &UnixStream) -> Option<(u32, u64)> {
     use std::os::fd::AsRawFd;
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: a valid socket descriptor, and `cred`/`len` point to a ucred and its size, which SO_PEERCRED fills
     let r = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
-    (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
+    let pid = (r == 0 && cred.pid > 0).then_some(cred.pid as u32)?;
+    Some((pid, process_start(pid)?))
 }
 
-/// `params` with the secret added when `stream`'s other end is the daemon it belongs to (`SO_PEERCRED`).
+/// What the app says when another process is at the service's socket.
+pub fn impostor() -> CallError {
+    CallError::Impostor(
+        cast_core::tr("Another program is at the recording service's socket, not the service Kalango Cast uses: Kalango Cast does not talk to it (close that program, or restart Kalango Cast)")
+            .to_string(),
+    )
+}
+
+/// Whether `stream`'s other end is the service `cred` knows; while the app does not know its service yet (it is being
+/// found or started), any.
+pub fn verify(stream: &UnixStream, cred: &Credential) -> Result<(), CallError> {
+    match cred.trust().daemon {
+        None => Ok(()),
+        Some(id) if peer_process(stream) == Some(id) => Ok(()),
+        Some(_) => Err(impostor()),
+    }
+}
+
+/// `params` with the secret added when `stream`'s other end is the daemon it belongs to (pid and start).
 pub fn with_secret(stream: &UnixStream, cred: &Credential, mut params: Value) -> Value {
-    if let Some((secret, pid)) = cred.secret() {
-        if peer_pid(stream) == Some(pid) {
+    let trust = cred.trust();
+    if let (Some(secret), Some(id)) = (trust.secret, trust.daemon) {
+        if peer_process(stream) == Some(id) {
             params["secret"] = json!(secret);
         }
     }
     params
 }
 
-/// [`call`], with the secret of `cred` when the other end is our own daemon.
+/// [`call`] against `cred`, with its secret (only ever to the daemon it belongs to).
 pub fn call_with(socket: &Path, method: &str, params: Value, cred: &Credential, timeout: Duration) -> Result<Value, CallError> {
+    request(socket, method, params, cred, true, timeout)
+}
+
+/// One request on its own connection: refused before anything is sent when the other end is not the service `cred`
+/// knows.
+fn request(socket: &Path, method: &str, params: Value, cred: &Credential, secret: bool, timeout: Duration) -> Result<Value, CallError> {
     let transport = |e: std::io::Error| CallError::Transport(e.to_string());
     let mut s = UnixStream::connect(socket).map_err(transport)?;
-    let params = with_secret(&s, cred, params);
+    verify(&s, cred)?;
+    let params = if secret { with_secret(&s, cred, params) } else { params };
     s.set_read_timeout(Some(timeout)).map_err(transport)?;
     s.set_write_timeout(Some(timeout)).map_err(transport)?;
     writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).map_err(transport)?;
@@ -130,6 +187,18 @@ pub fn call_with(socket: &Path, method: &str, params: Value, cred: &Credential, 
         return Err(CallError::Transport("the service closed the connection".into()));
     }
     parse_reply(&line)
+}
+
+/// The service at `socket`, if one answers: the process that answered (pid and start).
+pub fn probe(socket: &Path, timeout: Duration) -> Option<(u32, u64)> {
+    let mut s = UnixStream::connect(socket).ok()?;
+    let who = peer_process(&s)?;
+    s.set_read_timeout(Some(timeout)).ok()?;
+    s.set_write_timeout(Some(timeout)).ok()?;
+    writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.status", "params": {}})).ok()?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).ok()?;
+    parse_reply(&line).ok().map(|_| who)
 }
 
 /// Splits a JSON-RPC reply line into its result or its error.
@@ -165,7 +234,9 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
                 path: p["path"].as_str().unwrap_or("").to_string(),
                 error: p["error"].as_str().unwrap_or("").to_string(),
             }),
-            // started/stopped are known from our own calls and from the status poll
+            // the service's own word, on the connection checked to be it: the indicator follows it
+            "recording_started" => Some(Msg::ServiceRecording { path: p["path"].as_str().unwrap_or("").to_string(), at: now }),
+            "recording_stopped" => Some(Msg::ServiceStopped { path: p["path"].as_str().unwrap_or("").to_string() }),
             _ => None,
         };
     }
@@ -178,6 +249,10 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
             Ok(_) => Msg::Approved,
             Err(e) => Msg::ApproveFailed(e.message()),
         }),
+        STOP_ID => Some(match parse_reply(line) {
+            Ok(v) => crate::model::stopped(&v),
+            Err(e) => Msg::StopFailed(e.message()),
+        }),
         _ => None,
     }
 }
@@ -186,6 +261,7 @@ const REGISTER_ID: u64 = 1;
 const APPROVE_ID: u64 = 2;
 const DENY_ID: u64 = 3;
 const RESUME_ID: u64 = 4;
+const STOP_ID: u64 = 5;
 
 /// The registered connection: approvals and denials go out on it (the daemon accepts them from it only).
 #[derive(Clone)]
@@ -206,6 +282,14 @@ impl EventLink {
 
     pub fn deny(&self, token: &str) -> Result<(), String> {
         self.send(DENY_ID, "consent.deny", token)
+    }
+
+    /// Stops the recording, on this connection (checked to be the service when it was made: a program that took the
+    /// socket's place since cannot answer it); the reply comes back as [`Msg::Stopped`] or [`Msg::StopFailed`].
+    pub fn stop(&self) -> Result<(), String> {
+        let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
+        let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
+        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": STOP_ID, "method": "record.stop", "params": {}})).map_err(|e| e.to_string())
     }
 
     /// Resumes a paused recording: on this connection, since the daemon takes resuming (capturing again) only from
@@ -243,6 +327,11 @@ pub fn spawn_events(socket: PathBuf, tx: Sender<Msg>, secret: Credential) -> Eve
 /// One event connection: connects, registers, forwards until it ends.
 fn events_once(socket: &Path, tx: &Sender<Msg>, secret: &Credential, shared: &Mutex<Option<UnixStream>>) {
     let Ok(s) = UnixStream::connect(socket) else { return };
+    // never a word with a program that took the service's place: nothing is registered, nothing it pushes is shown
+    if let Err(e) = verify(&s, secret) {
+        let _ = tx.send_blocking(Msg::HandlerUnavailable(e.message()));
+        return;
+    }
     let Ok(mut w) = s.try_clone() else { return };
     // the secret of the daemon this app spawned (memory only), and only to it; none for a daemon someone else started,
     // nor for a program that took the socket's place
@@ -279,6 +368,17 @@ mod tests {
     use std::sync::Arc;
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    /// This test process (the daemon of these tests runs in it): pid and start.
+    fn me() -> (u32, u64) {
+        let pid = std::process::id();
+        (pid, process_start(pid).unwrap())
+    }
+
+    /// A credential for the daemon these tests run in this very process, with `secret`.
+    fn ours(secret: &str) -> Credential {
+        Credential::known(Trust { daemon: Some(me()), secret: Some(secret.into()) })
+    }
 
     fn serve(name: &str, hook_log: Arc<Mutex<Vec<String>>>) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-{name}", std::process::id()));
@@ -330,7 +430,17 @@ mod tests {
             event_to_msg(r#"{"method":"event","params":{"type":"recording_failed","path":"/a","error":"e"}}"#, now),
             Some(Msg::RecordingFailed { .. })
         ));
-        assert!(event_to_msg(r#"{"method":"event","params":{"type":"recording_started","path":"/a"}}"#, now).is_none());
+        // the service's own word on what records: the indicator follows it
+        assert!(matches!(
+            event_to_msg(r#"{"method":"event","params":{"type":"recording_started","path":"/a"}}"#, now),
+            Some(Msg::ServiceRecording { path, .. }) if path == "/a"
+        ));
+        assert!(matches!(
+            event_to_msg(r#"{"method":"event","params":{"type":"recording_stopped","path":"/a"}}"#, now),
+            Some(Msg::ServiceStopped { path }) if path == "/a"
+        ));
+        assert!(matches!(event_to_msg(r#"{"id":5,"result":{"path":"/a","duration_s":2.0,"status":{}}}"#, now), Some(Msg::Stopped { .. })));
+        assert!(matches!(event_to_msg(r#"{"id":5,"error":{"code":-32000,"message":"no"}}"#, now), Some(Msg::StopFailed(m)) if m == "no"));
         assert!(matches!(event_to_msg(r#"{"id":1,"result":{"registered":true}}"#, now), Some(Msg::HandlerRegistered)));
         assert!(
             matches!(event_to_msg(r#"{"id":1,"error":{"code":-32003,"message":"taken"}}"#, now), Some(Msg::HandlerUnavailable(m)) if m == "taken")
@@ -354,7 +464,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (dir, sock) = serve("consent", log.clone());
         let (tx, rx) = async_channel::unbounded();
-        let link = spawn_events(sock.clone(), tx, Credential::known(Some((SECRET.to_string(), std::process::id()))));
+        let link = spawn_events(sock.clone(), tx, ours(SECRET));
         let next = || {
             let end = Instant::now() + Duration::from_secs(5);
             loop {
@@ -396,12 +506,12 @@ mod tests {
         std::thread::spawn(move || d.serve(listener));
         // an app without the secret (a rogue, or a daemon the app did not start) is refused
         let (tx, rx) = async_channel::unbounded();
-        let cred = Credential::known(None);
+        let cred = Credential::known(Trust::default());
         let _link = spawn_events(sock.clone(), tx, cred.clone());
         assert!(matches!(rx.recv_blocking().unwrap(), Msg::HandlerUnavailable(_)));
         // the secret arrives: the next attempt registers at once (not after the retry's pause)
         let t0 = Instant::now();
-        cred.set(Some(("s3cret-s3cret-s3cret-s3cret".into(), std::process::id())));
+        cred.set(ours("s3cret-s3cret-s3cret-s3cret").trust());
         loop {
             match rx.recv_blocking().unwrap() {
                 Msg::HandlerRegistered => break,
@@ -426,9 +536,64 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(rx.try_recv().is_err(), "nothing was tried before the service was known");
         let t0 = Instant::now();
-        cred.set(Some((SECRET.to_string(), std::process::id())));
+        cred.set(ours(SECRET).trust());
         assert!(matches!(rx.recv_blocking().unwrap(), Msg::HandlerRegistered), "the first attempt registers");
         assert!(t0.elapsed() < RETRY / 2, "at once: {:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program that took the service's place at the socket (any process but the one the app found or started) gets
+    /// nothing: no request is written to it, nothing it answers is read, and the event connection neither registers
+    /// with it nor shows anything it pushes. The same socket, when its process is the service, is served as usual.
+    #[test]
+    fn a_program_at_the_socket_that_is_not_the_service_gets_nothing() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-impostor", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("cast.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        {
+            let got = got.clone();
+            std::thread::spawn(move || {
+                for c in listener.incoming() {
+                    let Ok(mut c) = c else { continue };
+                    let got = got.clone();
+                    std::thread::spawn(move || {
+                        let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = c.read(&mut buf).unwrap_or(0);
+                        got.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if n > 0 {
+                            // what a forger answers: a request of its own, labelled as the app's
+                            let _ = c.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32001,\"message\":\"consent_required\",\"data\":{\"request_id\":\"0123456789abcdef\",\"ttl_s\":120}}}\n");
+                        }
+                    });
+                }
+            });
+        }
+        // the app knows its service as another process than the one at the socket now
+        let other = Credential::known(Trust { daemon: Some((me().0 + 1, me().1)), secret: Some(SECRET.into()) });
+        let r = call_with(&sock, "record.start", json!({"source": {"kind": "monitor", "connector": "DP-1"}}), &other, Duration::from_secs(2));
+        assert!(matches!(r, Err(CallError::Impostor(_))), "{r:?}");
+        // the same pid but another start: another process that got the pid since, not the service
+        let reused = Credential::known(Trust { daemon: Some((me().0, me().1 + 1)), secret: None });
+        let r = call_with(&sock, "record.status", json!({}), &reused, Duration::from_secs(2));
+        assert!(matches!(r, Err(CallError::Impostor(_))), "{r:?}");
+        let (tx, rx) = async_channel::unbounded();
+        let _link = spawn_events(sock.clone(), tx, other);
+        match rx.recv_blocking().unwrap() {
+            Msg::HandlerUnavailable(why) => assert_eq!(why, impostor().message()),
+            m => panic!("{m:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(got.lock().unwrap().is_empty(), "nothing was written to it: {:?}", String::from_utf8_lossy(&got.lock().unwrap()));
+        // the same socket when its process is the service: the request goes, the answer is read
+        let ours = Credential::known(Trust { daemon: Some(me()), secret: None });
+        let r = call_with(&sock, "record.start", json!({}), &ours, Duration::from_secs(2));
+        assert!(matches!(r, Err(CallError::Rpc { code: -32001, .. })), "{r:?}");
+        assert!(String::from_utf8_lossy(&got.lock().unwrap()).contains("record.start"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -437,9 +602,9 @@ mod tests {
     #[test]
     fn the_secret_goes_only_to_our_own_daemon() {
         let (a, _b) = UnixStream::pair().unwrap();
-        let ours: Credential = Credential::known(Some((SECRET.to_string(), std::process::id())));
+        let ours = ours(SECRET);
         assert_eq!(with_secret(&a, &ours, json!({}))["secret"], SECRET, "the other end is this very process");
-        let other = Credential::known(Some((SECRET.to_string(), std::process::id() + 1)));
+        let other = Credential::known(Trust { daemon: Some((std::process::id() + 1, me().1)), secret: Some(SECRET.into()) });
         assert!(with_secret(&a, &other, json!({})).get("secret").is_none(), "another process at the socket");
         assert!(with_secret(&a, &Credential::default(), json!({"x": 1})).get("secret").is_none());
     }
@@ -449,7 +614,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (dir, sock) = serve("deny", log);
         let (tx, rx) = async_channel::unbounded();
-        let link = spawn_events(sock.clone(), tx, Credential::known(Some((SECRET.to_string(), std::process::id()))));
+        let link = spawn_events(sock.clone(), tx, ours(SECRET));
         assert!(matches!(rx.recv_blocking().unwrap(), Msg::HandlerRegistered));
         let params = start_params(&dir);
         let _ = call(&sock, "record.start", params.clone(), Duration::from_secs(5));

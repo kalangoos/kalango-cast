@@ -218,6 +218,8 @@ fn build(application: &gtk::Application) {
     };
     // the event connection waits until the service is known, then registers at once with its secret
     let secret = client::Credential::default();
+    // every call of the window, from any part of it, checks that the other end is the service it found or started
+    client::install(&secret);
     let link = client::spawn_events(socket.clone(), tx.clone(), secret.clone());
     let w = crate::studio::build_widgets(application);
     let app = Rc::new(App {
@@ -322,7 +324,8 @@ impl App {
         // draw the dot from the spring
         let app = self.clone();
         self.w.dot.set_draw_func(move |_, cr, width, height| {
-            let recording = app.model.borrow().is_recording();
+            // the red dot: whatever records, ours or what the service itself says it records
+            let recording = app.model.borrow().indicator().1;
             let k = app.anim.borrow().dot.value().clamp(0.0, 1.6);
             let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
             let radius = f64::from(width.min(height)) / 2.0 * 0.62;
@@ -433,6 +436,8 @@ impl App {
                             let _ = tx.send_blocking(Msg::DaemonUnavailable(m.clone()));
                             return;
                         }
+                        // another program at the socket: its answer (a request it made, labelled ours) is never read
+                        Err(CallError::Impostor(m)) => Msg::Impostor(m),
                     };
                     let _ = tx.send_blocking(msg);
                 });
@@ -446,6 +451,11 @@ impl App {
                 let _ = self.link.deny(&token);
             }
             Effect::StopRecording => {
+                // on the registered connection, checked to be the service when it was made (a program that took the
+                // socket's place since cannot answer it); a new connection, checked too, only without one
+                if self.link.stop().is_ok() {
+                    return;
+                }
                 let _ = std::thread::Builder::new().name("cast-stop".into()).spawn(move || {
                     let msg = match client::call(&socket, "record.stop", json!({}), Duration::from_secs(30)) {
                         Ok(v) => crate::model::stopped(&v),
@@ -482,6 +492,7 @@ impl App {
                     let _ = tx.send_blocking(Msg::DaemonUnavailable(m));
                     None
                 }
+                Err(CallError::Impostor(m)) => Some(Msg::Sources(Err(m))),
             };
             busy.store(false, Ordering::Release);
             if let Some(m) = msg {
@@ -492,36 +503,38 @@ impl App {
 
     fn on_second(self: &Rc<Self>) {
         let now = Instant::now();
-        let (recording, awaiting) = {
+        let (recording, shown, awaiting) = {
             let m = self.model.borrow();
-            (m.is_recording(), m.phase == Phase::AwaitingConsent)
+            (m.is_recording(), m.indicator().1, m.phase == Phase::AwaitingConsent)
         };
         if awaiting {
             self.dispatch(Msg::Tick(now));
         }
-        if recording {
+        // the timer runs for whatever the indicator shows (also a recording only the service told us about)
+        if shown {
             self.render_indicator();
-            if !self.status_busy.swap(true, Ordering::AcqRel) {
-                let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone());
-                let _ = std::thread::Builder::new().name("cast-status".into()).spawn(move || {
-                    let msg = match client::call(&socket, "record.status", json!({}), Duration::from_secs(5)) {
-                        Ok(v) => Msg::Status(v),
-                        // the service answers but says the recording has a problem
-                        Err(CallError::Rpc { message, .. }) => Msg::Status(json!({"recording": true, "error": message})),
-                        Err(CallError::Transport(m)) => Msg::DaemonUnavailable(m),
-                    };
-                    busy.store(false, Ordering::Release);
-                    let _ = tx.send_blocking(msg);
-                });
-            }
+        }
+        if recording && !self.status_busy.swap(true, Ordering::AcqRel) {
+            let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone());
+            let _ = std::thread::Builder::new().name("cast-status".into()).spawn(move || {
+                let msg = match client::call(&socket, "record.status", json!({}), Duration::from_secs(5)) {
+                    Ok(v) => Msg::Status(v),
+                    // the service answers but says the recording has a problem
+                    Err(CallError::Rpc { message, .. }) => Msg::Status(json!({"recording": true, "error": message})),
+                    Err(CallError::Transport(m)) => Msg::DaemonUnavailable(m),
+                    // another program at the socket: not believed, and not taken for the end of the recording
+                    Err(CallError::Impostor(m)) => Msg::Impostor(m),
+                };
+                busy.store(false, Ordering::Release);
+                let _ = tx.send_blocking(msg);
+            });
         }
         self.update_countdown(now);
         self.apply_dialog_keys(now);
     }
 
     fn on_record_clicked(self: &Rc<Self>) {
-        let phase = self.model.borrow().phase.clone();
-        if phase == Phase::Recording {
+        if self.model.borrow().can_stop() {
             self.dispatch(Msg::StopClicked);
             return;
         }
@@ -595,15 +608,7 @@ impl App {
         let m = self.model.borrow();
         let now = Instant::now();
         let w = &self.w;
-        let (state, recording) = match &m.phase {
-            Phase::Recording if m.stats.paused => (tr("PAUSED"), true),
-            Phase::Recording => (tr("REC"), true),
-            Phase::Starting => (tr("Starting…"), false),
-            Phase::AwaitingConsent => (tr("Waiting for your permission"), false),
-            Phase::Stopping => (tr("Finishing the file…"), true),
-            Phase::Error(_) => (tr("Stopped with an error"), false),
-            Phase::Idle => (tr("Ready"), false),
-        };
+        let (state, recording) = m.indicator();
         w.state_label.set_label(state);
         w.timer_label.set_visible(recording);
         w.timer_label.set_label(&format_timer(m.elapsed_seconds(now)));
@@ -633,6 +638,8 @@ impl App {
         let (text, enabled, stop) = match &m.phase {
             Phase::Recording => (tr("Stop"), true, true),
             Phase::Stopping => (tr("Stopping…"), false, true),
+            // a recording the service says runs, that this window did not start or lost track of: it can be stopped here
+            _ if m.can_stop() => (tr("Stop"), true, true),
             Phase::Starting | Phase::AwaitingConsent => (tr("Record"), false, false),
             _ => (tr("Record"), m.can_start(), false),
         };
