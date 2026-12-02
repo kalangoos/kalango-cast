@@ -1393,6 +1393,34 @@ mod tests {
         assert_eq!(m.lost_text(), None, "only while it records");
     }
 
+    /// Recording after the preview, with sound on: the engine asks the person again (the preview's approval covers only
+    /// the same source, without sound, to a new file). The preview stays on, the app's own dialog shows the engine's
+    /// full text (the microphone in it), and allowing it starts the same recording.
+    #[test]
+    fn recording_after_a_preview_with_sound_asks_and_the_dialog_says_what() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        assert_eq!(m.update(Msg::PreviewClicked), vec![Effect::StartPreview]);
+        m.update(Msg::PreviewStarted { recording: false });
+        assert_eq!(m.preview, PreviewPhase::On);
+        assert_eq!(m.update(Msg::StartClicked), vec![Effect::StartRecording]);
+        // the request may be pushed before record.start's answer: not shown while starting, never as another program's
+        let what = "Gravar a tela\nArquivo: \"a.mp4\"\nFonte: monitor DP-1\nMicrofone: dispositivo padrão";
+        m.update(Msg::ConsentRequested(ConsentRequest { what: what.into(), ..req("rec", "tok", t0) }));
+        assert!(m.consent_dialog().is_none(), "not while our own start is on its way");
+        m.update(Msg::StartFailed { code: CONSENT_REQUIRED, message: "approval required".into(), request_id: Some("rec".into()) });
+        assert_eq!(m.phase, Phase::AwaitingConsent);
+        assert_eq!(m.preview, PreviewPhase::On, "the preview goes on while the person reads");
+        let (r, own) = m.consent_dialog().expect("the dialog");
+        assert!(own, "our own request");
+        assert!(clip_what(&r.what).contains("Microfone: dispositivo padrão"), "the dialog says what is asked: {}", r.what);
+        assert_eq!(m.update(Msg::Allow), vec![Effect::Approve("tok".into())]);
+        assert_eq!(m.update(Msg::Approved), vec![Effect::StartRecording], "the same recording starts");
+        m.update(Msg::Started { at: t0, status: json!({}) });
+        assert!(m.is_recording());
+        assert_eq!(m.preview, PreviewPhase::Off, "the recording shows its own picture");
+    }
+
     #[test]
     fn a_programs_camera_is_said_to_be_one() {
         let v = json!({"cameras": [
