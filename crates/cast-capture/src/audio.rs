@@ -82,43 +82,57 @@ pub struct ClientFacts {
     pub unrestricted: bool,
 }
 
-/// The session managers' binaries.
-const SESSION_MANAGERS: [&str; 2] = ["wireplumber", "pipewire-media-session"];
+/// The session managers' binaries, where the system installs them (the only places trusted: a copy elsewhere, of any
+/// name, is a program's).
+const SESSION_MANAGERS: [&str; 4] = ["/usr/bin/wireplumber", "/usr/bin/pipewire-media-session", "/bin/wireplumber", "/bin/pipewire-media-session"];
 
-/// The client trusted as the session manager: of the unsandboxed clients whose process runs a session manager's binary
-/// (`exe_name` of its pid), the only one, or else the only one that made sound devices. None when it cannot be told:
-/// then no sound node is a sound card's (every one is warned about).
-pub fn session_manager(clients: &[ClientFacts], devices: &[DeviceFacts], exe_name: impl Fn(u32) -> Option<String>) -> Option<u32> {
-    let managers: Vec<u32> = clients
-        .iter()
-        .filter(|c| c.unrestricted && c.pid.and_then(&exe_name).is_some_and(|e| SESSION_MANAGERS.contains(&e.as_str())))
-        .map(|c| c.id)
-        .collect();
-    if let [one] = managers.as_slice() {
-        return Some(*one);
+/// Whether `exe` (what `/proc/<pid>/exe` says, maybe with " (deleted)" after an upgrade replaced the file) is a session
+/// manager's binary at its system path, the file there owned by root and writable by nobody else (`owner`, `mode`: of
+/// the file now at that path).
+pub fn manager_binary(exe: &str, owner: u32, mode: u32) -> bool {
+    let path = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+    SESSION_MANAGERS.contains(&path) && owner == 0 && mode & 0o022 == 0
+}
+
+/// Whether process `pid` is the session manager as installed by the system, run by this user: its executable at a
+/// system path ([`manager_binary`]) and the process ours.
+fn system_manager(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else { return false };
+    let exe = exe.to_string_lossy().into_owned();
+    let path = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    let (Ok(file), Ok(proc_dir)) = (std::fs::metadata(path), std::fs::metadata(format!("/proc/{pid}"))) else { return false };
+    // SAFETY: getuid has no preconditions
+    let me = unsafe { libc::getuid() };
+    manager_binary(&exe, file.uid(), file.mode()) && proc_dir.uid() == me
+}
+
+/// The clients trusted as the session manager: those of the one process that is the system's session manager
+/// (`is_manager` of its pid; WirePlumber may have several clients). None at all (every sound node is then warned about)
+/// when no process is, when more than one process claims to be, or when an unsandboxed client of another process made a
+/// sound device (something else is making cards: nothing is told apart).
+pub fn session_manager(clients: &[ClientFacts], devices: &[DeviceFacts], is_manager: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut pids: Vec<u32> = clients.iter().filter(|c| c.unrestricted).filter_map(|c| c.pid).filter(|p| is_manager(*p)).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    let [pid] = pids.as_slice() else { return Vec::new() };
+    let trusted: Vec<u32> = clients.iter().filter(|c| c.unrestricted && c.pid == Some(*pid)).map(|c| c.id).collect();
+    let others_made_cards = devices.iter().any(|d| d.sound && d.client_id.is_some_and(|c| !trusted.contains(&c)));
+    if others_made_cards {
+        return Vec::new();
     }
-    let with_cards: Vec<u32> = managers.into_iter().filter(|m| devices.iter().any(|d| d.sound && d.client_id == Some(*m))).collect();
-    match with_cards.as_slice() {
-        [one] => Some(*one),
-        _ => None,
-    }
+    trusted
 }
 
 /// Whether a sound node is a sound card's, decided only on what its creator cannot forge (all set by the PipeWire
 /// server): the node and the sound device it names were made by the same client, and that client is the session manager
 /// (`trusted`). Everything else (a null sink, a loopback, a mix, any program's node, whatever its `media.class` says) is
 /// not: what it plays may carry a microphone.
-pub fn device_backed(node: NodeFacts, devices: &[DeviceFacts], trusted: Option<u32>) -> bool {
-    match (node.device_id, node.client_id, trusted) {
-        (Some(d), Some(c), Some(t)) if c == t => devices.iter().any(|v| v.id == d && v.sound && v.client_id == Some(c)),
+pub fn device_backed(node: NodeFacts, devices: &[DeviceFacts], trusted: &[u32]) -> bool {
+    match (node.device_id, node.client_id) {
+        (Some(d), Some(c)) if trusted.contains(&c) => devices.iter().any(|v| v.id == d && v.sound && v.client_id == Some(c)),
         _ => false,
     }
-}
-
-/// The binary process `pid` runs (`/proc/<pid>/exe`), by name.
-fn exe_name(pid: u32) -> Option<String> {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    Some(exe.file_name()?.to_string_lossy().into_owned())
 }
 
 /// The sound devices PipeWire offers now: its sinks and sources (see [`device_kind`]; duplex nodes are left out). Asked
@@ -202,11 +216,11 @@ fn list_devices() -> Result<Vec<AudioDevice>, CaptureError> {
         mainloop.run();
     }
     let (devices, clients) = (devices.borrow().clone(), clients.borrow().clone());
-    let trusted = session_manager(&clients, &devices, exe_name);
+    let trusted = session_manager(&clients, &devices, system_manager);
     let list = found
         .borrow()
         .iter()
-        .map(|(d, facts)| AudioDevice { virtual_device: d.virtual_device && !device_backed(*facts, &devices, trusted), ..d.clone() })
+        .map(|(d, facts)| AudioDevice { virtual_device: d.virtual_device && !device_backed(*facts, &devices, &trusted), ..d.clone() })
         .collect();
     Ok(list)
 }
@@ -486,30 +500,77 @@ mod tests {
     /// real card but was made by another client, nor anything when the session manager cannot be told.
     #[test]
     fn only_the_session_managers_card_nodes_are_not_virtual() {
-        let exe = |pid: u32| Some(if pid == 100 { "wireplumber" } else { "python3" }.to_string());
-        let clients = [ClientFacts { id: 30, pid: Some(100), unrestricted: true }, ClientFacts { id: 31, pid: Some(200), unrestricted: true }];
-        let devices = [DeviceFacts { id: 40, client_id: Some(30), sound: true }, DeviceFacts { id: 41, client_id: Some(31), sound: true }];
-        let wp = session_manager(&clients, &devices, exe);
-        assert_eq!(wp, Some(30));
+        let is_manager = |pid: u32| pid == 100;
+        let clients = [
+            ClientFacts { id: 30, pid: Some(100), unrestricted: true },
+            ClientFacts { id: 33, pid: Some(100), unrestricted: true },
+            ClientFacts { id: 31, pid: Some(200), unrestricted: true },
+        ];
+        let devices = [DeviceFacts { id: 40, client_id: Some(30), sound: true }, DeviceFacts { id: 41, client_id: Some(31), sound: false }];
+        let wp = session_manager(&clients, &devices, is_manager);
+        assert_eq!(wp, vec![30, 33], "the manager's clients (WirePlumber has several)");
         let card = NodeFacts { device_id: Some(40), client_id: Some(30) };
-        assert!(device_backed(card, &devices, wp), "the card's output");
+        assert!(device_backed(card, &devices, &wp), "the card's output");
         for (fake, what) in [
             (NodeFacts { device_id: None, client_id: Some(31) }, "a program's null sink"),
             (NodeFacts { device_id: Some(40), client_id: Some(31) }, "a program's node naming the real card"),
             (NodeFacts { device_id: Some(41), client_id: Some(31) }, "a program's own device"),
             (NodeFacts { device_id: None, client_id: Some(30) }, "the session manager's null sink (a loopback)"),
+            (NodeFacts { device_id: Some(40), client_id: Some(33) }, "another client's node naming the card"),
             (NodeFacts { device_id: Some(40), client_id: None }, "no client said"),
         ] {
-            assert!(!device_backed(fake, &devices, wp), "{what}");
+            assert!(!device_backed(fake, &devices, &wp), "{what}");
         }
-        // a sandboxed process running the session manager's binary is not it; two of them, the one with the cards
+        // sandboxed: not the manager
         let sandboxed = [ClientFacts { id: 30, pid: Some(100), unrestricted: false }];
-        assert_eq!(session_manager(&sandboxed, &devices, exe), None);
-        assert!(!device_backed(card, &devices, None), "nothing trusted: everything warned about");
-        let two = [ClientFacts { id: 30, pid: Some(100), unrestricted: true }, ClientFacts { id: 32, pid: Some(100), unrestricted: true }];
-        assert_eq!(session_manager(&two, &devices, exe), Some(30));
-        let none_with_cards = [DeviceFacts { id: 40, client_id: Some(99), sound: true }];
-        assert_eq!(session_manager(&two, &none_with_cards, exe), None);
+        assert!(session_manager(&sandboxed, &devices, is_manager).is_empty());
+        assert!(!device_backed(card, &devices, &[]), "nothing trusted: everything warned about");
+        // two processes claim to be the manager: trust none
+        let two = [ClientFacts { id: 30, pid: Some(100), unrestricted: true }, ClientFacts { id: 32, pid: Some(101), unrestricted: true }];
+        assert!(session_manager(&two, &devices, |p| p == 100 || p == 101).is_empty());
+        // another unsandboxed client made a sound card: trust none
+        let cards_elsewhere = [DeviceFacts { id: 40, client_id: Some(30), sound: true }, DeviceFacts { id: 42, client_id: Some(31), sound: true }];
+        assert!(session_manager(&clients, &cards_elsewhere, is_manager).is_empty());
+    }
+
+    /// The session manager's binary only at its system path, root's and writable by nobody else (" (deleted)" after an
+    /// upgrade is still it); a copy named `wireplumber` anywhere else is not. And a real process running such a copy (a
+    /// copy of `sleep` named wireplumber in a temporary folder) is not taken for the session manager.
+    #[test]
+    fn a_copy_named_wireplumber_is_not_the_session_manager() {
+        assert!(manager_binary("/usr/bin/wireplumber", 0, 0o100755));
+        assert!(manager_binary("/usr/bin/wireplumber (deleted)", 0, 0o100755));
+        assert!(manager_binary("/usr/bin/pipewire-media-session", 0, 0o100755));
+        assert!(!manager_binary("/home/me/bin/wireplumber", 0, 0o100755), "elsewhere");
+        assert!(!manager_binary("/tmp/x/wireplumber", 1000, 0o100755));
+        assert!(!manager_binary("/usr/bin/wireplumber", 1000, 0o100755), "not root's");
+        assert!(!manager_binary("/usr/bin/wireplumber", 0, 0o100775), "group-writable");
+        assert!(!manager_binary("/usr/bin/wireplumber", 0, 0o100757), "writable by others");
+        let dir = std::env::temp_dir().join(format!("cast-capture-{}-fake-wp", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("wireplumber");
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| std::path::Path::new(p).exists()).expect("sleep");
+        std::fs::copy(sleep, &fake).unwrap();
+        // (a copy just written may be "busy" for a moment if another test thread forks: try again)
+        let mut child = None;
+        for _ in 0..100 {
+            match std::process::Command::new(&fake).arg("30").spawn() {
+                Ok(c) => {
+                    child = Some(c);
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let mut child = child.expect("the copy runs");
+        assert!(!system_manager(child.id()), "a copy named wireplumber");
+        let clients = [ClientFacts { id: 30, pid: Some(child.id()), unrestricted: true }];
+        assert!(session_manager(&clients, &[], system_manager).is_empty());
+        let _ = (child.kill(), child.wait());
+        assert!(!system_manager(std::process::id()), "this test is not it either");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A PipeWire that never answers: the start is an error after the wait, never a freeze (the window that started it
