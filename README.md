@@ -166,8 +166,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   decisão da pessoa: sob `consent = "ask"` só a janela registrada pode (`live.start`). A janela pergunta pela
   transmissão que ela começou a cada segundo; se para de perguntar por 15 s (travou) ou fecha, o serviço encerra essa
   transmissão e diz por quê (`live.status` traz `ended`, o terminal do `kalango-castd` e a janela mostram). Uma
-  transmissão que um script começou (sob `consent = "allow"`) é do script: segue com a janela aberta, fechada ou
-  travada. A chave nunca vai para registros nem mensagens.
+  transmissão que um script começou (sob `consent = "allow"`) é do script: segue com a janela aberta ou travada, e com
+  ela fechada quando o serviço roda à parte (o `kalango-castd` iniciado no terminal ou pelo sistema). Se foi a janela
+  que iniciou o serviço, fechá-la encerra o serviço, e com ele a gravação e a transmissão, de quem quer que sejam. A
+  chave nunca vai para registros nem mensagens.
 - **Legendas ao vivo** (página Legendas): só com a chave ligada o microfone é lido; cada 4 s de fala vira uma legenda
   na tela e, durante uma gravação, uma deixa de `<arquivo>.vtt` ao lado dela (nunca troca um `.vtt` de outro programa;
   se não puder salvar, a página diz por quê). O começo e o fim da gravação também: o pedaço que cruza o começo, uma
