@@ -325,6 +325,7 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
     }
     let t0 = Instant::now();
     let within = pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).within();
+    // (its own start, not the file's: a model that could not even start is not slow)
     let out = run_within(
         std::process::Command::new(bin)
             .args(["--json", "transcrever"])
@@ -339,6 +340,8 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
         // it failed (its server crashed, or could not start): it may be starting again, so the next piece waits as a
         // cold one does (a model cut for running on is still loaded: that stays warm)
         Ok((false, _, _)) => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed(),
+        // cut at its deadline: the computer may have got busy (a game started), so the next piece may take longer
+        Err(_) if t0.elapsed() >= within => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cut(),
         Err(_) => {}
     }
     let _ = std::fs::remove_file(&file);
@@ -360,19 +363,27 @@ const RUNAWAY_WITHIN: Duration = Duration::from_millis(PIECE_S as u64 * 1500);
 
 /// How long the voice model has been taking, and so how long the next piece may take. An answer that runs on (the
 /// model repeating one sound until it fills its context, over a minute) is cut at three times the slowest of the last
-/// answers, at least [`RUNAWAY_WITHIN`]: on a GPU (answers under 2 s) that is 6 s, and no piece after it is dropped; a
-/// slower computer gets the room its answers need.
+/// [`PACE_WINDOW`] answers, at least [`RUNAWAY_WITHIN`]: on a GPU (answers under 2 s) that is 6 s, and no piece after it
+/// is dropped; a slower computer gets the room its answers need. A computer that gets slower (a game starts, and every
+/// answer now takes 7 s) has its answers cut at first: each cut in a row doubles the next deadline, up to
+/// [`TRANSCRIBE_WITHIN`], and the first answer that comes sets the pace again (its time counts from then on, until
+/// [`PACE_WINDOW`] faster ones follow it).
 #[derive(Debug)]
 struct Pace {
     /// It answered once: it is loaded.
     warm: bool,
     /// The last answers' times (not the first one's, which may include loading the model).
     recent: std::collections::VecDeque<Duration>,
+    /// Answers cut at their deadline since the last answer.
+    cuts: u32,
 }
+
+/// How many of the last answers set the pace.
+const PACE_WINDOW: usize = 8;
 
 impl Pace {
     const fn new() -> Self {
-        Pace { warm: false, recent: std::collections::VecDeque::new() }
+        Pace { warm: false, recent: std::collections::VecDeque::new(), cuts: 0 }
     }
 
     /// How long the next piece may take.
@@ -381,24 +392,31 @@ impl Pace {
             return COLD_WITHIN;
         }
         let slowest = self.recent.iter().max().copied().unwrap_or_default();
-        (slowest * 3).clamp(RUNAWAY_WITHIN, TRANSCRIBE_WITHIN)
+        ((slowest * 3).max(RUNAWAY_WITHIN) * (1u32 << self.cuts.min(3))).min(TRANSCRIBE_WITHIN)
     }
 
     /// The model failed: back to cold (it may be loading again).
     fn failed(&mut self) {
         self.warm = false;
         self.recent.clear();
+        self.cuts = 0;
+    }
+
+    /// An answer was cut at its deadline.
+    fn cut(&mut self) {
+        self.cuts = self.cuts.saturating_add(1);
     }
 
     /// The model answered a piece in `took`.
     fn answered(&mut self, took: Duration) {
         if self.warm {
             self.recent.push_back(took);
-            if self.recent.len() > 8 {
+            if self.recent.len() > PACE_WINDOW {
                 self.recent.pop_front();
             }
         }
         self.warm = true;
+        self.cuts = 0;
     }
 }
 
@@ -501,7 +519,8 @@ impl Rest {
         }
         self.wasted += 1;
         if self.wasted >= 2 {
-            self.skip = (1u32 << (self.wasted - 2).min(2)).min(4);
+            // 1, 2, then 4 pieces
+            self.skip = 1 << (self.wasted - 2).min(2);
         }
     }
 }
@@ -1255,8 +1274,8 @@ mod tests {
             }
             seen
         };
-        let junk: Vec<Option<&str>> = vec![None; 16];
-        assert_eq!(run(&junk), "xx-x--x----x----", "a game's engine: the model sees 1 piece in 5 at most");
+        let junk: Vec<Option<&str>> = vec![None; 26];
+        assert_eq!(run(&junk), "xx-x--x----x----x----x----", "a game's engine: the model sees 1 piece in 5, never fewer");
         assert_eq!(run(&[None, None, Some("olá"), Some("tudo bem"), None, None, None]), "xx-Cxx-", "a caption ends the rest");
         assert_eq!(run(&[None, Some("olá"), None, Some("sim")]), "xCxC", "speech with a pause: never skipped");
         // a piece the detector is sure of is never skipped, however long the rest, and does not shorten it
@@ -1266,6 +1285,75 @@ mod tests {
         }
         assert!((0..10).all(|_| !rest.skips(SURE)), "sure speech always goes to the model");
         assert_eq!((0..5).map(|_| rest.skips(UNSURE)).collect::<Vec<_>>(), [true, true, true, true, false], "the rest is still there");
+    }
+
+    /// The deadline is three times the slowest of the last 8 answers (6 s at least, 20 s at most); a slow answer stops
+    /// counting once 8 faster ones followed it.
+    #[test]
+    fn the_pace_is_the_slowest_of_the_last_eight_answers() {
+        let mut pace = Pace::new();
+        assert_eq!(pace.within(), COLD_WITHIN);
+        pace.answered(Duration::from_secs(40));
+        assert_eq!(pace.within(), RUNAWAY_WITHIN, "the first answer (loading the model) does not count");
+        pace.answered(Duration::from_secs(4));
+        assert_eq!(pace.within(), Duration::from_secs(12));
+        for n in 1..=PACE_WINDOW {
+            pace.answered(Duration::from_millis(300));
+            let want = if n < PACE_WINDOW { Duration::from_secs(12) } else { RUNAWAY_WITHIN };
+            assert_eq!(pace.within(), want, "after {n} faster answers");
+        }
+        pace.answered(Duration::from_secs(9));
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "27 s: at most 20");
+    }
+
+    /// A computer that gets slower: an answer cut at its deadline doubles the next one (6, 12, 20 s at most); the first
+    /// answer that comes sets the pace again, and a faster computer brings it back down.
+    #[test]
+    fn the_pace_grows_when_answers_are_cut_and_comes_back() {
+        let mut pace = Pace::new();
+        pace.answered(Duration::from_secs(30));
+        for _ in 0..3 {
+            pace.answered(Duration::from_millis(500));
+        }
+        assert_eq!(pace.within(), RUNAWAY_WITHIN);
+        pace.cut();
+        assert_eq!(pace.within(), RUNAWAY_WITHIN * 2);
+        pace.cut();
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "24 s: at most 20");
+        for _ in 0..10 {
+            pace.cut();
+        }
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "never more");
+        pace.answered(Duration::from_secs(7));
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "7 s answers: 20 s");
+        for _ in 0..PACE_WINDOW {
+            pace.answered(Duration::from_millis(500));
+        }
+        assert_eq!(pace.within(), RUNAWAY_WITHIN, "fast again");
+        pace.failed();
+        pace.cut();
+        assert_eq!(pace.within(), COLD_WITHIN);
+    }
+
+    /// The model given up on at its deadline makes the next deadline longer; one that could not start does not.
+    #[test]
+    fn a_cut_answer_lengthens_the_next_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-pace-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slow = dir.join("slow-model");
+        std::fs::write(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pieces = dir.join("pieces");
+        let pace = std::sync::Mutex::new(Pace { warm: true, recent: [Duration::from_millis(300)].into(), cuts: 0 });
+        assert!(transcribe_with(&pieces, Path::new("/nonexistent/model"), &speech(), "pt", &pace).is_err());
+        assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "could not start: not slow");
+        let t0 = Instant::now();
+        assert!(transcribe_with(&pieces, &slow, &speech(), "pt", &pace).is_err());
+        assert!(t0.elapsed() < RUNAWAY_WITHIN + Duration::from_secs(2), "cut at 6 s: {:?}", t0.elapsed());
+        assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN * 2, "the next piece may take 12 s");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The pace learns from the model's answers, and only from them: a failure says nothing of it.
