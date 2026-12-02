@@ -1132,7 +1132,11 @@ impl Daemon {
     /// started, the same executable: a terminal's `kalango-cast rpc record.stop` after its `record.start`), or anything
     /// in a daemon that does not ask (consent "allow") and in-process calls. Any other program is refused: it would
     /// change what the person approved (a mark in their file, a replay saved in their folder, a pause).
-    fn may_control(&self, ctx: Option<&ConnCtx>, exe: Option<&Exe>) -> Result<(), RpcError> {
+    ///
+    /// Called with the recording's slot locked (`_slot`): who started what is there is set under the same lock, when
+    /// the slot becomes Starting, so the answer is about this very recording. An owner that is not known (none
+    /// recorded) is nobody's: only the window passes.
+    fn may_control(&self, _slot: &Slot, ctx: Option<&ConnCtx>, exe: Option<&Exe>) -> Result<(), RpcError> {
         if ctx.is_none() || self.consent == Consent::Allow {
             return Ok(());
         }
@@ -1141,7 +1145,7 @@ impl Daemon {
             return Ok(());
         }
         let ok = match lock(&self.core.started_by).as_ref() {
-            None => true,
+            None => false,
             Some(by) => (by.requester.is_some() && by.requester == requester) || (!by.window && by.exe.is_some() && by.exe.as_ref() == exe),
         };
         if ok {
@@ -2236,6 +2240,9 @@ impl Daemon {
                     let id = self.core.next_id.fetch_add(1, Ordering::Relaxed) + 1;
                     let cancel = Arc::new(AtomicBool::new(false));
                     *slot = Slot::Starting { id, cancel: cancel.clone(), failed: None };
+                    // who started it, set with the slot under its lock: never a moment where a recording is there and
+                    // its owner is not known
+                    *lock(&self.core.started_by) = Some(StartedBy { requester, exe: exe.clone(), window: from_window });
                     (id, cancel)
                 };
                 let notify: FailNotify = {
@@ -2270,7 +2277,6 @@ impl Daemon {
                         rec.published();
                         *slot = Slot::Running { id, rec, notified: false };
                         drop(slot);
-                        *lock(&self.core.started_by) = Some(StartedBy { requester, exe: exe.clone(), window: from_window });
                         // a new recording: the last one's failure is no longer what the status says
                         *lock(&self.core.last_failed) = None;
                         self.emit(Event::RecordingStarted { path });
@@ -2294,7 +2300,6 @@ impl Daemon {
                 out
             }
             "record.mark" => {
-                self.may_control(ctx, exe.as_ref())?;
                 let label = match params.get("label") {
                     None | Some(Value::Null) => tr("Marker").to_string(),
                     Some(Value::String(l)) if !l.trim().is_empty() => {
@@ -2304,6 +2309,7 @@ impl Daemon {
                     Some(_) => return Err((-32602, format!("label: {}", tr("expected text")))),
                 };
                 let slot = lock(&self.core.slot);
+                self.may_control(&slot, ctx, exe.as_ref())?;
                 match &*slot {
                     Slot::Running { rec, .. } => {
                         let m = rec.mark(&label).map_err(app)?;
@@ -2313,10 +2319,10 @@ impl Daemon {
                 }
             }
             "record.replay" => {
-                self.may_control(ctx, exe.as_ref())?;
                 // the copy is taken under the lock; the clip is written after it (status and stop keep answering)
                 let (config, samples, path) = {
                     let slot = lock(&self.core.slot);
+                    self.may_control(&slot, ctx, exe.as_ref())?;
                     match &*slot {
                         Slot::Running { rec, .. } => rec.replay_snapshot().map_err(app)?,
                         _ => return Err(app(tr("No recording is running").into())),
@@ -2327,13 +2333,13 @@ impl Daemon {
                 Ok(json!({"path": path.display().to_string(), "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
             }
             "record.pause" | "record.resume" => {
-                self.may_control(ctx, exe.as_ref())?;
                 // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
                 // the registered handler (the app the person uses) may take it, never another program of the user
                 if method == "record.resume" {
                     self.may_resume(ctx)?;
                 }
                 let slot = lock(&self.core.slot);
+                self.may_control(&slot, ctx, exe.as_ref())?;
                 match &*slot {
                     Slot::Running { rec, .. } => {
                         rec.set_paused(method == "record.pause").map_err(app)?;
@@ -2358,9 +2364,9 @@ impl Daemon {
                 }
             }
             "record.stop" => {
-                self.may_control(ctx, exe.as_ref())?;
                 let (id, rec, notified) = {
                     let mut slot = lock(&self.core.slot);
+                    self.may_control(&slot, ctx, exe.as_ref())?;
                     match std::mem::take(&mut *slot) {
                         Slot::Idle => return Err(app(tr("No recording is running").into())),
                         s @ Slot::Stopping { .. } => {
@@ -2778,7 +2784,8 @@ mod tests {
         assert!(!paused.load(Ordering::SeqCst));
     }
 
-    /// Resuming captures again: with a handler registered, only the handler may; pausing stays open to anyone.
+    /// Resuming captures again: with a handler registered, only the handler may; pausing is for the program that started
+    /// the recording (and the window).
     #[test]
     fn only_the_registered_handler_resumes() {
         let paused = Arc::new(AtomicBool::new(false));
@@ -2789,7 +2796,9 @@ mod tests {
         let (ui, _ui_in) = conn(1, me);
         let (other, _other_in) = conn(2, me);
         assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
-        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true, "anyone may stop capturing");
+        // `other` started it
+        *lock(&d.core.started_by) = Some(StartedBy { requester: requester_of(Some(&other)), exe: None, window: false });
+        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true, "its program may stop capturing");
         assert_eq!(call_from(&d, &other, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "another program may not capture again");
         assert!(paused.load(Ordering::SeqCst), "still paused");
         assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false);
@@ -2807,6 +2816,7 @@ mod tests {
         let rec = Box::new(Fake { path: "/home/me/Videos/n.mp4".into(), paused: paused.clone(), ..Fake::default() }) as Box<dyn Running>;
         *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
         let (anyone, _in) = conn(7, my_uid());
+        *lock(&d.core.started_by) = Some(StartedBy { requester: requester_of(Some(&anyone)), exe: None, window: false });
         assert_eq!(call_from(&d, &anyone, "record.pause", json!({}))["result"]["paused"], true);
         assert_eq!(call_from(&d, &anyone, "record.resume", json!({}))["error"]["code"], NOT_HANDLER);
         assert_eq!(call(&d, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "nor without a connection");
@@ -4436,16 +4446,13 @@ mod tests {
         let token = code();
         assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
         assert!(call_from(&d, &ui, "record.start", params.clone())["result"].is_object());
-        for (method, p) in [
-            ("record.mark", json!({"label": "intruso"})),
-            ("record.replay", json!({})),
-            ("record.pause", json!({})),
-            ("record.resume", json!({})),
-            ("record.stop", json!({})),
-        ] {
+        for (method, p) in
+            [("record.mark", json!({"label": "intruso"})), ("record.replay", json!({})), ("record.pause", json!({})), ("record.stop", json!({}))]
+        {
             let r = call_from(&d, &intruder, method, p);
             assert_eq!(r["error"]["code"], NOT_YOURS, "{method}: {r}");
         }
+        assert_eq!(call_from(&d, &intruder, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "resuming is the window's");
         assert!(marks.lock().unwrap().is_empty(), "no mark written");
         assert!(!paused.load(Ordering::SeqCst), "not paused");
         assert_eq!(call_from(&d, &intruder, "record.status", json!({}))["result"]["recording"], true, "still recording");
@@ -4465,6 +4472,59 @@ mod tests {
         assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true);
         assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false, "the window may");
         assert!(call_from(&d, &other, "record.stop", json!({}))["result"].is_object());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner is known from the moment the recording's place is taken (set with the slot, under its lock): while the
+    /// window's start is under way, and the instant it is running, another program's stop (which would cancel the start),
+    /// mark or pause is refused; nothing ever reads "owner unknown" as "anyone".
+    #[test]
+    fn the_owner_is_known_from_the_start_on() {
+        let dir = scratch("owner-from-start");
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Arc::new(Mutex::new(go_rx));
+        let marks = Arc::new(Mutex::new(Vec::new()));
+        let m2 = marks.clone();
+        let (d, _log) = spawned_daemon();
+        let d = Arc::new(d.with_starter(Arc::new(move |o, _| {
+            // the start takes as long as the test wants
+            let _ = go_rx.lock().unwrap().recv();
+            Ok(Box::new(Fake { path: o.path.display().to_string(), marks: m2.clone(), ..Fake::default() }) as Box<dyn Running>)
+        })));
+        let me = my_uid();
+        let (ui, mut ui_in) = conn(1, me);
+        let (intruder, _i) = conn(2, me);
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        // before anything was ever started: nobody's, so only the window
+        assert_eq!(call_from(&d, &intruder, "record.stop", json!({}))["error"]["code"], NOT_YOURS);
+        let params = start_params(&dir.join("a.mp4"));
+        assert_eq!(call_from(&d, &ui, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = loop {
+            let ev = next_event(&mut ui_in);
+            if ev["type"] == "consent_requested" {
+                break ev["token"].as_str().unwrap().to_string();
+            }
+        };
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        let starting = {
+            let ui = ConnCtx { id: ui.id, uid: ui.uid, pid: ui.pid, start: ui.start, exe: ui.exe.clone(), pidfd: None, out: ui.out.clone() };
+            let d = d.clone();
+            std::thread::spawn(move || call_from(&d, &ui, "record.start", params))
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while !matches!(*lock(&d.core.slot), Slot::Starting { .. }) {
+            assert!(Instant::now() < end, "the start never began");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // mid start: the place is taken and its owner known
+        for method in ["record.stop", "record.mark", "record.pause"] {
+            assert_eq!(call_from(&d, &intruder, method, json!({}))["error"]["code"], NOT_YOURS, "{method} mid start");
+        }
+        go_tx.send(()).unwrap();
+        assert!(starting.join().unwrap()["result"].is_object(), "the start was not cancelled by the intruder");
+        assert_eq!(call_from(&d, &intruder, "record.mark", json!({"label": "x"}))["error"]["code"], NOT_YOURS);
+        assert!(marks.lock().unwrap().is_empty());
+        assert!(call_from(&d, &ui, "record.stop", json!({}))["result"].is_object());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
