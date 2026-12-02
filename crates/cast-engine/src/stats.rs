@@ -120,6 +120,10 @@ pub struct Status {
     /// Since when (CLOCK_MONOTONIC ns) it has recorded without a pause: its start or its last resume (0 while paused).
     /// Who hears the microphone apart (the captions) keeps only what was said after it.
     pub running_since_ns: u64,
+    /// The stretch without a pause it is in, or (paused) the one the pause ended: since (its start or a resume) …
+    pub stretch_since_ns: u64,
+    /// … and since when it is paused (None while it records). The media time at that moment is `duration_s`.
+    pub paused_since_ns: Option<u64>,
     /// The replay buffer's window (0: none) and the seconds it holds now.
     pub replay_s: u32,
     pub replay_held_s: f64,

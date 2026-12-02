@@ -89,14 +89,15 @@ pub struct Hearing {
 }
 
 impl Hearing {
-    /// Someone spoke: the piece goes to the voice model.
+    /// Someone spoke (a stretch of [`SPEECH_MIN_MS`] or more: shorter ones are not counted): the piece goes to the
+    /// voice model.
     pub fn is_speech(&self) -> bool {
-        self.speech_ms >= SPEECH_MIN_MS
+        self.speech_ms > 0
     }
 
-    /// The detector is sure someone spoke: the piece is never skipped, and a short answer is kept.
+    /// The detector is sure someone spoke (a stretch of [`SURE_MIN_MS`] or more): the piece is never skipped.
     pub fn is_sure(&self) -> bool {
-        self.sure_ms >= SURE_MIN_MS
+        self.sure_ms > 0
     }
 }
 
@@ -552,6 +553,16 @@ pub struct PieceSink {
     pub back: std::sync::mpsc::Receiver<Vec<f32>>,
 }
 
+/// The captions going off (the capture ends): the piece being filled is handed over too, so what was said up to then
+/// (the end of a recording) is not lost; less than half a second is not worth it.
+impl Drop for PieceSink {
+    fn drop(&mut self) {
+        if self.buf.len() >= RATE * CHANNELS / 2 {
+            let _ = self.tx.try_send((std::mem::take(&mut self.buf), self.start_ns));
+        }
+    }
+}
+
 impl cast_capture::audio::AudioSink for PieceSink {
     fn samples(&mut self, _index: usize, pcm: &[f32], _frames: usize, first_ns: i64) {
         let want = RATE * CHANNELS * PIECE_S;
@@ -577,52 +588,117 @@ impl cast_capture::audio::AudioSink for PieceSink {
     }
 }
 
-/// The engine's recording now, when it is capturing: (its file, its media seconds). None with no recording, or a paused
-/// one: what is said in a pause is not the recording's and is never kept.
+/// The engine's recording now (or the last one, stopped): what it is recording or recorded last, without a pause.
 pub fn recording_now() -> Option<Look> {
     let socket = crate::client::default_socket()?;
     let v = crate::client::call(&socket, "record.status", json!({}), Duration::from_secs(2)).ok()?;
     recording_of(&v, cast_core::clock::monotonic_ns())
 }
 
-/// A look at the engine's recording, taken at `at_ns` (CLOCK_MONOTONIC).
+/// A look at the engine's recording, taken at `at_ns` (CLOCK_MONOTONIC): a stretch of it without a pause.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub path: PathBuf,
-    /// Its media seconds then.
-    pub media_s: f64,
-    /// Since when it has recorded without a pause (its start or its last resume).
-    pub running_since_ns: u64,
     /// The engine's start of this recording (one per recording: who its captions belong to).
     pub origin_ns: u64,
+    /// The stretch: since (its start or a resume) …
+    pub since_ns: u64,
+    /// … until (a pause or the stop; None: it goes on, the look is at `at_ns`) …
+    pub until_ns: Option<u64>,
+    /// … and its media seconds at `until_ns` (or at `at_ns`).
+    pub media_s: f64,
     pub at_ns: u64,
 }
 
-/// [`recording_now`] from a `record.status` answer: None when nothing records, it is paused, or the answer does not
-/// say since when it runs (then nothing heard can be placed in it).
+/// [`recording_now`] from a `record.status` answer: the stretch it records (or, paused, the one before the pause),
+/// or the last recording's last stretch after a stop. None when the answer does not say (then nothing heard can be
+/// placed in it).
 pub fn recording_of(v: &Value, at_ns: u64) -> Option<Look> {
-    if v["recording"] != json!(true) || v["paused"] == json!(true) {
-        return None;
+    let num = |v: &Value| v.as_u64().filter(|n| *n > 0);
+    let media = |v: &Value| v.as_f64().filter(|d| d.is_finite() && *d >= 0.0);
+    let path = |v: &Value| v.as_str().filter(|p| !p.is_empty()).map(PathBuf::from);
+    if v["recording"] == json!(true) {
+        let paused = v["paused"] == json!(true);
+        return Some(Look {
+            path: path(&v["path"])?,
+            origin_ns: num(&v["origin_ns"])?,
+            since_ns: if paused { num(&v["stretch_since_ns"])? } else { num(&v["running_since_ns"])? },
+            until_ns: if paused { Some(num(&v["paused_since_ns"])?) } else { None },
+            media_s: media(&v["duration_s"])?,
+            at_ns,
+        });
     }
+    let last = &v["last"];
     Some(Look {
-        path: PathBuf::from(v["path"].as_str().filter(|p| !p.is_empty())?),
-        media_s: v["duration_s"].as_f64().filter(|d| d.is_finite() && *d >= 0.0)?,
-        running_since_ns: v["running_since_ns"].as_u64().filter(|n| *n > 0)?,
-        origin_ns: v["origin_ns"].as_u64().filter(|n| *n > 0)?,
+        path: path(&last["path"])?,
+        origin_ns: num(&last["origin_ns"])?,
+        since_ns: num(&last["since_ns"])?,
+        until_ns: Some(num(&last["until_ns"])?),
+        media_s: media(&last["media_s"])?,
         at_ns,
     })
 }
 
-/// Where in the recording a piece that began at `start_ns` goes: only when the recording ran without a pause through
-/// all of it (started or resumed before its first sample, with a margin, and still running at the look). The
-/// microphone's 4 s know nothing of pauses: what was said in a pause, or before the recording, is never kept.
-pub fn place(look: &Look, start_ns: Option<u64>) -> Option<f64> {
-    const MARGIN_NS: u64 = 250_000_000;
+/// The part of a piece that goes in a recording: skip this much of it, keep this much, at these media seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Keep {
+    pub skip_ns: u64,
+    pub keep_ns: u64,
+    pub at_s: f64,
+}
+
+/// Less of a piece than this inside the recording is not kept.
+const MIN_KEEP_NS: u64 = 500_000_000;
+
+/// The part of a piece that began at `start_ns` and lasts `len_ns` inside the stretch `look` is about: what was said
+/// before the recording, in a pause or after the stop is never kept, and what was said inside it always is (the piece
+/// that straddles the start, a resume, a pause or the stop gives its part).
+pub fn place(look: &Look, start_ns: Option<u64>, len_ns: u64) -> Option<Keep> {
     let start = start_ns?;
-    if look.running_since_ns.saturating_add(MARGIN_NS) > start || start > look.at_ns {
+    let end = look.until_ns.unwrap_or(look.at_ns);
+    let (from, to) = (start.max(look.since_ns), start.saturating_add(len_ns).min(end));
+    if start > look.at_ns || to < from.saturating_add(MIN_KEEP_NS) {
         return None;
     }
-    Some((look.media_s - (look.at_ns - start) as f64 / 1e9).max(0.0))
+    Some(Keep { skip_ns: from - start, keep_ns: to - from, at_s: (look.media_s - (end - from) as f64 / 1e9).max(0.0) })
+}
+
+/// Where a piece (the part of it kept) goes: the recording (who it is and its file), and the media seconds it starts
+/// at and lasts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    pub id: String,
+    pub path: PathBuf,
+    pub at_s: f64,
+    pub len_s: f64,
+}
+
+/// The samples of `piece` (48 kHz stereo) that `keep` keeps, in whole groups of 3 frames (what goes down to 16 kHz).
+fn kept_samples(piece: &[f32], keep: &Keep) -> std::ops::Range<usize> {
+    let frames = |ns: u64| (ns as u128 * RATE as u128 / 1_000_000_000) as usize;
+    let skip = frames(keep.skip_ns).div_ceil(3) * 3 * CHANNELS;
+    let len = frames(keep.keep_ns) / 3 * 3 * CHANNELS;
+    skip.min(piece.len())..(skip + len).min(piece.len())
+}
+
+/// How long `samples` (48 kHz stereo) last.
+fn length_ns(samples: usize) -> u64 {
+    (samples / CHANNELS) as u64 * 1_000_000_000 / RATE as u64
+}
+
+/// What of a piece (its first sample captured at `start_ns`) goes to the gate and the model, and where it is kept: the
+/// part inside the recording `look` shows, or all of it when it is in none (shown on the page, never kept).
+fn to_hear(piece: &[f32], start_ns: Option<u64>, look: Option<Look>) -> (&[f32], Option<Kept>) {
+    let Some((look, keep)) = look.and_then(|l| place(&l, start_ns, length_ns(piece.len())).map(|k| (l, k))) else { return (piece, None) };
+    let part = &piece[kept_samples(piece, &keep)];
+    let kept = Kept { id: identity(&look.path, look.origin_ns), path: look.path, at_s: keep.at_s, len_s: length_ns(part.len()) as f64 / 1e9 };
+    (part, Some(kept))
+}
+
+/// Whether a piece in which the gate heard `hearing` goes to the model: speech, and not skipped by the rest (silence
+/// never counts against the rest).
+fn goes_to_model(hearing: Hearing, rest: &mut Rest) -> bool {
+    hearing.is_speech() && !rest.skips(hearing)
 }
 
 /// "Atraso da legenda": how far behind the speech the text comes.
@@ -680,34 +756,30 @@ fn add_cue(recording: &Path, id: &str, cue: Cue) -> std::io::Result<()> {
     write_vtt(recording, id, cues)
 }
 
-/// One piece of the microphone (its first sample captured at `start_ns`), in which the gate `heard` what it did:
-/// transcribed only when that is speech; its caption (an answer that is not [`looks_made_up`]) goes to the `.vtt` (when
-/// asked) and to the page, at its moment in the recording. `recording` looks at the recording now (None: none, or
-/// paused); the piece is kept in it only when it ran without a pause through all of the piece ([`place`]).
-/// `transcribe` is the model.
+/// One piece of the microphone (or the part of it inside a recording, [`to_hear`]), in which the gate `heard` what it
+/// did: transcribed only when that is speech; its caption (an answer that is not [`looks_made_up`]) goes to the page
+/// and, when `kept` says where, to the `.vtt` (when asked) at its moment in the recording. `transcribe` is the model.
 fn process_piece(
     piece: &[f32],
     heard: Hearing,
-    start_ns: Option<u64>,
-    recording: impl FnOnce() -> Option<Look>,
+    kept: Option<Kept>,
     transcribe: impl FnOnce(&[f32]) -> Result<(Option<String>, Duration), String>,
     write_vtt_on: bool,
 ) -> Option<Heard> {
     if !heard.is_speech() {
         return None;
     }
-    let kept = recording().and_then(|look| place(&look, start_ns).map(|at| (identity(&look.path, look.origin_ns), look.path, at)));
     Some(match transcribe(piece) {
         Ok((text, took)) => {
             let text = text.filter(|t| !looks_made_up(t, heard));
             let mut unsaved = None;
-            if let (Some(t), Some((id, path, at)), true) = (&text, &kept, write_vtt_on) {
+            if let (Some(t), Some(k), true) = (&text, &kept, write_vtt_on) {
                 // the person is told when the captions are not being kept (another program's .vtt there, a folder that
                 // cannot be written): never a recording that ends without the captions they counted on
-                if let Err(e) = add_cue(path, id, Cue { start: *at, end: at + PIECE_S as f64, text: t.clone() }) {
+                if let Err(e) = add_cue(&k.path, &k.id, Cue { start: k.at_s, end: k.at_s + k.len_s, text: t.clone() }) {
                     unsaved = Some(trf(
                         "The captions are not being saved in {file}: {why}",
-                        &[("file", vtt_path(path).display().to_string()), ("why", e.to_string())],
+                        &[("file", vtt_path(&k.path).display().to_string()), ("why", e.to_string())],
                     ));
                 }
             }
@@ -719,8 +791,8 @@ fn process_piece(
 
 /// What the worker tells the page about a piece.
 struct Heard {
-    /// The recording it was said in (its identity and file) and where (seconds), when it is kept there.
-    kept: Option<(String, PathBuf, f64)>,
+    /// Where in a recording it was said, when it is kept there.
+    kept: Option<Kept>,
     text: Option<String>,
     took: Duration,
     error: Option<String>,
@@ -881,12 +953,14 @@ pub fn page() -> gtk::Box {
             std::thread::spawn(move || {
                 let mut rest = Rest::default();
                 while let Ok((piece, start_ns)) = piece_rx.recv_blocking() {
-                    let hearing = gate.hear(&piece);
-                    if !hearing.is_speech() || rest.skips(hearing) {
+                    // the part inside the recording (all of it when there is none), and only what is heard in it
+                    let (part, kept) = to_hear(&piece, start_ns, recording_now());
+                    let hearing = gate.hear(part);
+                    if !goes_to_model(hearing, &mut rest) {
                         let _ = back_tx.try_send(piece);
                         continue;
                     }
-                    let heard = process_piece(&piece, hearing, start_ns, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on);
+                    let heard = process_piece(part, hearing, kept, |p| transcribe(&bin, p, &lang), write_vtt_on);
                     let _ = back_tx.try_send(piece);
                     let Some(heard) = heard else { continue };
                     rest.heard(&heard);
@@ -911,8 +985,8 @@ pub fn page() -> gtk::Box {
                         None => note.set_label(tr("Listening: each 4 s of speech becomes a caption.")),
                     }
                     delay.set_label(&delay_text(h.took));
-                    if let (Some(t), Some((id, path, at))) = (&h.text, &h.kept) {
-                        tell(id, path, *at, t);
+                    if let (Some(t), Some(k)) = (&h.text, &h.kept) {
+                        tell(&k.id, &k.path, k.at_s, t);
                     }
                     if let Some(t) = h.text {
                         caption.set_label(&t);
@@ -1022,8 +1096,7 @@ mod tests {
         let r = process_piece(
             &tone(220.0, 0.3),
             hears(&tone(220.0, 0.3)),
-            Some(S),
-            || None,
+            None,
             |_| {
                 asked.set(asked.get() + 1);
                 Ok((Some("x".into()), Duration::ZERO))
@@ -1205,9 +1278,9 @@ mod tests {
         assert!(looks_made_up("So, what do you think about the new rules?", beep), "a sentence out of a beep cut by the piece's end");
         // the model's answer for the piece goes through it: a short one from a piece the detector was not sure of is
         // shown nowhere
-        let h = process_piece(&speech(), UNSURE, None, || None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
+        let h = process_piece(&speech(), UNSURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
         assert_eq!(h.text, None);
-        let h = process_piece(&speech(), SURE, None, || None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
+        let h = process_piece(&speech(), SURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
         assert_eq!(h.text.as_deref(), Some("Obrigado."));
     }
 
@@ -1557,43 +1630,81 @@ mod tests {
         MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A look at "/v/a.mp4": recording since `since` s (its start or last resume), `media` s in, taken at `at` s.
-    fn look(since: f64, media: f64, at: f64) -> Look {
+    /// A look at "/v/a.mp4": a stretch since `since` s until `until` s (None: it goes on), `media` s in at its end (or at
+    /// the look, `at` s).
+    fn look(since: f64, until: Option<f64>, media: f64, at: f64) -> Look {
         let ns = |t: f64| (t * S as f64) as u64;
-        Look { path: PathBuf::from("/v/a.mp4"), media_s: media, running_since_ns: ns(since), origin_ns: ns(1.0), at_ns: ns(at) }
+        Look { path: PathBuf::from("/v/a.mp4"), origin_ns: ns(1.0), since_ns: ns(since), until_ns: until.map(ns), media_s: media, at_ns: ns(at) }
     }
 
-    /// A piece is kept only when the recording ran without a pause through all of it, whatever came before (no earlier
-    /// look needed: the first piece of speech after silence, after a resume or after the app restarted is kept), and its
-    /// moment is where its first sample was.
+    /// What of a piece goes in the recording: all of it when the recording ran through it; the part after the start
+    /// (or a resume) and the part before a pause or the stop when it straddles one; nothing said before the recording,
+    /// in a pause or after the stop. Its moment is its first kept sample's.
     #[test]
-    fn a_piece_is_kept_only_when_the_recording_ran_through_it() {
+    fn the_part_of_a_piece_inside_the_recording_is_kept() {
+        const P: u64 = 4 * S;
         // recording since 10 s, 20 s in at the look (30 s)
-        let l = look(10.0, 20.0, 30.0);
-        assert_eq!(place(&l, Some(20 * S)), Some(10.0), "its moment is its first sample's");
-        assert_eq!(place(&l, Some(10 * S + S / 10)), None, "began right at the resume: within the margin, not kept");
-        assert_eq!(place(&l, Some(9 * S)), None, "began before the recording ran (a pause ended, or it started, inside)");
-        assert_eq!(place(&l, None), None, "when it began is not known");
-        assert_eq!(place(&l, Some(31 * S)), None, "after the look");
-        // the first piece of speech, with no look before it (silence before, the app just restarted): kept
-        let say = |since: f64, media: f64, at: f64, start: f64, text: &str| {
-            process_piece(
-                &speech(),
-                SURE,
-                Some((start * S as f64) as u64),
-                || Some(look(since, media, at)),
-                |_| Ok((Some(text.into()), Duration::ZERO)),
-                false,
-            )
-            .unwrap()
-        };
-        assert_eq!(say(10.0, 20.0, 30.0, 26.0, "primeira").kept.map(|(_, p, at)| (p, at)), Some((PathBuf::from("/v/a.mp4"), 16.0)));
-        // said in a pause (27 s to 32 s) and looked at late (the model took long): the resume is after its start
-        assert!(say(32.0, 21.0, 35.0, 26.0, "a senha é 1234").kept.is_none(), "not told to the Director nor written");
-        // paused at the look: nowhere to keep it
-        let h = process_piece(&speech(), SURE, Some(26 * S), || None, |_| Ok((Some("segredo".into()), Duration::ZERO)), true).unwrap();
-        assert!(h.kept.is_none());
-        assert_eq!(h.text.as_deref(), Some("segredo"), "shown on the page, never kept");
+        let l = look(10.0, None, 20.0, 30.0);
+        assert_eq!(place(&l, Some(20 * S), P), Some(Keep { skip_ns: 0, keep_ns: P, at_s: 10.0 }), "all of it, at its first sample");
+        assert_eq!(place(&l, Some(8 * S), P), Some(Keep { skip_ns: 2 * S, keep_ns: 2 * S, at_s: 0.0 }), "it straddles the start: from it");
+        assert_eq!(place(&l, Some(6 * S + 3 * S / 10), P), None, "0,3 s inside: not worth it");
+        assert_eq!(place(&l, Some(5 * S), P), None, "all before the recording");
+        assert_eq!(place(&l, None, P), None, "when it began is not known");
+        assert_eq!(place(&l, Some(31 * S), P), None, "after the look");
+        // said in a pause (27 s to 32 s) and looked at late (the model took long): the resume is after it
+        assert_eq!(place(&look(32.0, None, 21.0, 35.0), Some(26 * S), P), None);
+        // stopped (or paused) at 25 s, 15 s in then
+        let stopped = look(10.0, Some(25.0), 15.0, 30.0);
+        assert_eq!(place(&stopped, Some(23 * S), P), Some(Keep { skip_ns: 0, keep_ns: 2 * S, at_s: 13.0 }), "it straddles the stop: up to it");
+        assert_eq!(place(&stopped, Some(12 * S), P), Some(Keep { skip_ns: 0, keep_ns: P, at_s: 2.0 }));
+        assert_eq!(place(&stopped, Some(26 * S), P), None, "after the stop");
+        // the samples kept: whole groups of 3 frames, from where the part starts
+        let piece = vec![0.0f32; RATE * CHANNELS * PIECE_S];
+        assert_eq!(kept_samples(&piece, &Keep { skip_ns: 2 * S, keep_ns: 2 * S, at_s: 0.0 }), RATE * CHANNELS * 2..RATE * CHANNELS * 4);
+        // what is heard and where it goes: the part inside, from the start of the recording
+        let (part, kept) = to_hear(&piece, Some(8 * S), Some(l.clone()));
+        assert_eq!(part.len(), RATE * CHANNELS * 2);
+        assert_eq!(kept.map(|k| (k.path, k.at_s, k.len_s)), Some((PathBuf::from("/v/a.mp4"), 0.0, 2.0)));
+        let (part, kept) = to_hear(&piece, Some(5 * S), Some(l));
+        assert_eq!((part.len(), kept), (piece.len(), None), "in no recording: all of it, for the page only");
+        assert_eq!(to_hear(&piece, Some(5 * S), None).0.len(), piece.len());
+        // a caption from the part kept lasts the part
+        let dir = std::env::temp_dir().join(format!("kalango-cast-vtt-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("p.mp4");
+        std::fs::write(&rec, b"rec").unwrap();
+        *CUES.lock().unwrap() = None;
+        let kept = Kept { id: identity(&rec, 5), path: rec.clone(), at_s: 22.0, len_s: 2.5 };
+        let h = process_piece(&piece[..RATE * CHANNELS * 5 / 2], SURE, Some(kept), |_| Ok((Some("até logo".into()), Duration::ZERO)), true).unwrap();
+        assert!(h.unsaved.is_none());
+        let (_, cues) = read_vtt(&std::fs::read_to_string(vtt_path(&rec)).unwrap()).unwrap();
+        assert_eq!((cues[0].start, cues[0].end), (22.0, 24.5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The captions going off with a piece half filled: it is handed over (what was said up to the end of a recording
+    /// is not lost); a sliver (under half a second) is not.
+    #[test]
+    fn the_piece_being_filled_is_handed_over_when_the_captions_go_off() {
+        use cast_capture::audio::AudioSink;
+        let (tx, rx) = async_channel::bounded(1);
+        let (_back_tx, back) = std::sync::mpsc::sync_channel(2);
+        let mut s = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx, back };
+        for k in 0..125 {
+            s.samples(0, &[0.1; 960 * 2], 960, 1_000_000_000 + k * 20_000_000);
+        }
+        drop(s);
+        let (piece, start) = rx.try_recv().expect("handed over");
+        assert_eq!((piece.len(), start), (125 * 960 * 2, Some(1_000_000_000)), "2,5 s, from its first sample");
+        let (tx, rx) = async_channel::bounded(1);
+        let (_back_tx, back) = std::sync::mpsc::sync_channel(2);
+        let mut s = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx, back };
+        for k in 0..20 {
+            s.samples(0, &[0.1; 960 * 2], 960, 1_000_000_000 + k * 20_000_000);
+        }
+        drop(s);
+        assert!(rx.try_recv().is_err(), "0,4 s: not worth it");
     }
 
     /// When the captions cannot be kept next to the recording (another program's .vtt is there, or the folder cannot
@@ -1605,9 +1716,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let say = |rec: &Path| {
-            let l = Look { path: rec.to_path_buf(), media_s: 8.0, running_since_ns: S, origin_ns: S, at_ns: 9 * S };
+            let kept = Kept { id: identity(rec, S), path: rec.to_path_buf(), at_s: 3.0, len_s: 4.0 };
             *CUES.lock().unwrap() = None;
-            process_piece(&speech(), SURE, Some(4 * S), || Some(l), |_| Ok((Some("olá".into()), Duration::ZERO)), true).unwrap()
+            process_piece(&speech(), SURE, Some(kept), |_| Ok((Some("olá".into()), Duration::ZERO)), true).unwrap()
         };
         let theirs = dir.join("deles.mp4");
         std::fs::write(&theirs, b"rec").unwrap();
@@ -1654,19 +1765,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What the engine's status says: a recording, since when it runs, and who it is; paused or not saying since when
-    /// it runs, nothing heard can be placed in it.
+    /// What the engine's status says: the stretch it records, since when; paused, the stretch before the pause and until
+    /// when (what is said in the pause is outside it); stopped, the last recording's last stretch. Not saying since
+    /// when: nothing can be placed.
     #[test]
-    fn what_is_said_in_a_pause_is_never_kept() {
-        let v = json!({"recording": true, "paused": false, "path": "/v/a.mp4", "duration_s": 12.0, "running_since_ns": 5, "origin_ns": 3});
-        assert_eq!(recording_of(&v, 9), Some(Look { path: PathBuf::from("/v/a.mp4"), media_s: 12.0, running_since_ns: 5, origin_ns: 3, at_ns: 9 }));
+    fn what_is_said_in_a_pause_or_after_the_stop_is_never_kept() {
+        let v = json!({"recording": true, "paused": false, "path": "/v/a.mp4", "duration_s": 12.0, "running_since_ns": 5, "stretch_since_ns": 5, "origin_ns": 3});
+        let running = Look { path: PathBuf::from("/v/a.mp4"), origin_ns: 3, since_ns: 5, until_ns: None, media_s: 12.0, at_ns: 9 };
+        assert_eq!(recording_of(&v, 9), Some(running.clone()));
         let mut paused = v.clone();
         paused["paused"] = json!(true);
-        assert_eq!(recording_of(&paused, 9), None);
+        paused["running_since_ns"] = json!(0);
+        paused["paused_since_ns"] = json!(8);
+        assert_eq!(recording_of(&paused, 9), Some(Look { until_ns: Some(8), ..running.clone() }));
+        let mut old = paused.clone();
+        old.as_object_mut().unwrap().remove("paused_since_ns");
+        assert_eq!(recording_of(&old, 9), None, "paused, an engine that does not say since when: fails closed");
         let mut unknown = v.clone();
         unknown.as_object_mut().unwrap().remove("running_since_ns");
         assert_eq!(recording_of(&unknown, 9), None, "an engine that does not say since when it runs: fails closed");
         assert_eq!(recording_of(&json!({"recording": false}), 9), None);
+        let stopped = json!({"recording": false, "last": {"path": "/v/a.mp4", "origin_ns": 3, "since_ns": 5, "until_ns": 8, "media_s": 6.0}});
+        assert_eq!(recording_of(&stopped, 9), Some(Look { until_ns: Some(8), media_s: 6.0, ..running }));
     }
 
     /// The `.vtt` read back to go on with is only a regular file of ours, never through a link, never a pipe (that
@@ -1707,13 +1827,15 @@ mod tests {
         let origin = std::cell::Cell::new(S);
         let say = |t: &str, at: f64| {
             let (o, start) = (origin.get(), origin.get() + (at * S as f64) as u64);
-            let l = Look { path: rec.clone(), media_s: at + 4.0, running_since_ns: o, origin_ns: o, at_ns: start + 4 * S };
-            process_piece(&speech(), SURE, Some(start), || Some(l), |_| Ok((Some(t.to_string()), Duration::ZERO)), true).unwrap()
+            let l = Look { path: rec.clone(), origin_ns: o, since_ns: o, until_ns: None, media_s: at + 4.0, at_ns: start + 4 * S };
+            let piece = speech();
+            let (part, kept) = to_hear(&piece, Some(start), Some(l));
+            process_piece(part, SURE, kept, |_| Ok((Some(t.to_string()), Duration::ZERO)), true).unwrap()
         };
         std::fs::remove_file(vtt_path(&rec)).ok();
         *CUES.lock().unwrap() = None;
         let h = say("primeira", 4.0);
-        assert_eq!(h.kept.map(|(_, p, at)| (p, at)), Some((rec.clone(), 4.0)), "the first piece is kept (no earlier look needed)");
+        assert_eq!(h.kept.map(|k| (k.path, k.at_s)), Some((rec.clone(), 4.0)), "the first piece is kept (no earlier look needed)");
         let (_, cues) = read_vtt(&std::fs::read_to_string(vtt_path(&rec)).unwrap()).unwrap();
         assert_eq!((cues[0].start, cues[0].end), (4.0, 4.0 + PIECE_S as f64), "the cue lasts the piece: from its start, 4 s");
         // the captions turned off and on again (a new worker): the file goes on

@@ -1621,6 +1621,8 @@ impl Recorder {
             markers: self.markers.list(),
             paused: self.pauses.is_paused(),
             running_since_ns: self.pauses.running_since(started).unwrap_or(0),
+            stretch_since_ns: self.pauses.stretch(started).0,
+            paused_since_ns: self.pauses.stretch(started).1,
             replay_s: self.options.replay_s,
             iso_files: self.options.iso_paths(&self.iso_names).iter().map(|p| p.display().to_string()).collect(),
             iso_error: lock(&self.counters.iso_error).clone(),

@@ -507,6 +507,9 @@ struct Core {
     changed: std::sync::Condvar,
     /// The final word of the last recording that failed (where what it recorded was kept), for a stop that waited.
     last_failed: Mutex<Option<(u64, String)>>,
+    /// What the last recording stopped here covered (its file, who it is, its last stretch without a pause and its media
+    /// time at the end): `record.status` says it after the stop, so what was said up to the stop is placed in it.
+    last_recording: Mutex<Option<Value>>,
     /// Calls being handled or answered right now (the daemon's end waits for their answers to go out).
     answering: std::sync::atomic::AtomicUsize,
 }
@@ -529,6 +532,7 @@ impl Default for Core {
             watch_exit: Mutex::new(None),
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
+            last_recording: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -1548,13 +1552,17 @@ impl Daemon {
             }
             "record.status" => {
                 let slot = lock(&self.core.slot);
-                match &*slot {
-                    Slot::Idle => Ok(json!({"recording": false})),
-                    Slot::Starting { .. } => Ok(json!({"recording": false, "starting": true})),
-                    Slot::Finishing { error, .. } => Ok(json!({"recording": false, "finishing": true, "error": error})),
-                    Slot::Stopping { .. } => Ok(json!({"recording": false, "stopping": true})),
-                    Slot::Running { rec, .. } => serde_json::to_value(rec.status()).map_err(|e| app(e.to_string())),
+                let mut v = match &*slot {
+                    Slot::Idle => json!({"recording": false}),
+                    Slot::Starting { .. } => json!({"recording": false, "starting": true}),
+                    Slot::Finishing { error, .. } => json!({"recording": false, "finishing": true, "error": error}),
+                    Slot::Stopping { .. } => json!({"recording": false, "stopping": true}),
+                    Slot::Running { rec, .. } => return serde_json::to_value(rec.status()).map_err(|e| app(e.to_string())),
+                };
+                if let Some(last) = lock(&self.core.last_recording).clone() {
+                    v["last"] = last;
                 }
+                Ok(v)
             }
             "record.stop" => {
                 let (id, rec, notified) = {
@@ -1592,7 +1600,16 @@ impl Daemon {
                 };
                 // the place stays taken until the file is finished (the daemon's end waits for it), then is given back
                 let back = BackToIdle { core: &self.core, id };
-                let path = rec.status().path;
+                let before = rec.status();
+                let path = before.path.clone();
+                // what it covered: its last stretch until now (or until the pause it was in) and its media time then
+                *lock(&self.core.last_recording) = Some(json!({
+                    "path": before.path,
+                    "origin_ns": before.origin_ns,
+                    "since_ns": before.stretch_since_ns,
+                    "until_ns": before.paused_since_ns.unwrap_or_else(cast_core::clock::monotonic_ns),
+                    "media_s": before.duration_s,
+                }));
                 // (the place is given back when this ends: after the event went out)
                 let _back = back;
                 let stopped = rec.stop();
@@ -3236,6 +3253,24 @@ mod tests {
 
     /// The app the person uses goes away (its connection closes: it was closed, crashed or killed): the live ends, since
     /// nothing shows it any more; another program's connection closing does not end it.
+    /// After a stop, the status says what the last recording covered (its file, who it is, its last stretch until the
+    /// stop and its media time then): the captions place what was said up to the stop in it.
+    #[test]
+    fn the_status_after_a_stop_says_what_the_last_recording_covered() {
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        assert!(call(&d, "record.status", json!({}))["result"].get("last").is_none(), "nothing recorded yet");
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        assert!(call(&d, "record.status", json!({}))["result"].get("last").is_none(), "recording: its own status");
+        let before = cast_core::clock::monotonic_ns();
+        assert!(call(&d, "record.stop", json!({})).get("error").is_none());
+        let last = call(&d, "record.status", json!({}))["result"]["last"].clone();
+        assert_eq!(last["path"], "/home/me/Videos/l.mp4");
+        let until = last["until_ns"].as_u64().unwrap();
+        assert!(until >= before && until <= cast_core::clock::monotonic_ns(), "the stop's moment");
+        assert!(last["media_s"].is_number() && last["since_ns"].is_number() && last["origin_ns"].is_number(), "{last}");
+    }
+
     #[test]
     fn the_live_ends_when_the_persons_app_goes_away() {
         let live_stops = Arc::new(AtomicUsize::new(0));

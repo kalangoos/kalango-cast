@@ -170,7 +170,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   travada. A chave nunca vai para registros nem mensagens.
 - **Legendas ao vivo** (página Legendas): só com a chave ligada o microfone é lido; cada 4 s de fala vira uma legenda
   na tela e, durante uma gravação, uma deixa de `<arquivo>.vtt` ao lado dela (nunca troca um `.vtt` de outro programa;
-  se não puder salvar, a página diz por quê). Antes do modelo de voz, um detector de fala treinado (Silero VAD, MIT,
+  se não puder salvar, a página diz por quê). O começo e o fim da gravação também: o pedaço que cruza o começo, uma
+  pausa, a volta dela ou o fim entra pela parte de dentro da gravação, e desligar as legendas entrega o pedaço que
+  estava enchendo; o que se diz antes da gravação, numa pausa ou depois do fim nunca entra. Antes do modelo de voz, um detector de fala treinado (Silero VAD, MIT,
   embutido no binário e rodado na CPU com o tract: `crates/cast-vad`, detalhes e medidas em `docs/MODELO-VAD.md`)
   decide se alguém falou: ruído, música, sons do sistema e de jogos não vão ao modelo; uma resposta curta só vira
   legenda quando o detector teve certeza da fala. Precisa do `kalango-agente` do KalangoOS com o modelo de voz

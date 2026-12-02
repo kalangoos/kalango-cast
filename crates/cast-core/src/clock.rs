@@ -195,6 +195,13 @@ impl Pauses {
         Some(s.done.iter().map(|&(_, end)| end).max().unwrap_or(0).max(origin))
     }
 
+    /// The stretch of a recording that started at `origin` without a pause: since (its start or its last resume) and
+    /// until (the start of the pause under way; None while it records).
+    pub fn stretch(&self, origin: u64) -> (u64, Option<u64>) {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (s.done.iter().map(|&(_, end)| end).max().unwrap_or(0).max(origin), s.open)
+    }
+
     /// The media time of `monotonic_ns` with the pauses before it taken off; `None` inside a pause (left out).
     pub fn media_ns(&self, clock: &MediaClock, monotonic_ns: u64) -> Option<i64> {
         // a poisoned lock still has the pauses: media is never dropped silently because a thread panicked
@@ -237,6 +244,19 @@ mod running_since_tests {
         p.pause(400);
         p.resume(450);
         assert_eq!(p.running_since(100), Some(450), "the last resume");
+    }
+
+    /// The stretch without a pause: since the start or the last resume, until the pause under way.
+    #[test]
+    fn the_stretch_runs_from_the_last_resume_to_the_pause() {
+        let p = Pauses::default();
+        assert_eq!(p.stretch(100), (100, None));
+        p.pause(200);
+        assert_eq!(p.stretch(100), (100, Some(200)), "paused: the stretch before it, until it");
+        p.resume(300);
+        assert_eq!(p.stretch(100), (300, None));
+        p.pause(400);
+        assert_eq!(p.stretch(100), (300, Some(400)));
     }
 }
 
