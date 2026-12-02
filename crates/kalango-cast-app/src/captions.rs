@@ -2051,7 +2051,7 @@ mod tests {
             .collect();
         files.sort();
         let dir = std::env::temp_dir().join(format!("kalango-cast-corpus-{}", std::process::id()));
-        let (mut passed, mut captions, mut gate) = (0, 0, Gate::new().unwrap());
+        let (mut passed, mut captions, mut errors, mut gate) = (0, 0, 0, Gate::new().unwrap());
         for p in &files {
             let name = p.file_stem().unwrap().to_string_lossy().to_string();
             let raw = std::fs::read(p).unwrap();
@@ -2063,13 +2063,19 @@ mod tests {
             }
             passed += 1;
             for lang in langs.split(',') {
-                let (text, took) = transcribe_in(&dir, &bin, &pcm, lang).unwrap_or_else(|e| (Some(format!("ERRO {e}")), Duration::ZERO));
+                // an error (a model cut for running on, a failure) is never a caption
+                let (text, took, error) = match transcribe_in(&dir, &bin, &pcm, lang) {
+                    Ok((text, took)) => (text, took, None),
+                    Err(e) => (None, Duration::ZERO, Some(e)),
+                };
                 let caption = text.as_deref().is_some_and(|t| !looks_made_up(t, heard));
                 captions += usize::from(caption);
-                println!("{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}", took.as_secs_f64());
+                errors += usize::from(error.is_some());
+                let error = error.map(|e| format!("\terror={e}")).unwrap_or_default();
+                println!("{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}{error}", took.as_secs_f64());
             }
         }
-        println!("pieces: {}, through the gate: {passed}, captions: {captions}", files.len());
+        println!("pieces: {}, through the gate: {passed}, captions: {captions}, errors (no caption): {errors}", files.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

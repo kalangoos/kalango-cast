@@ -95,7 +95,10 @@ detector tem certeza: só os incertos.
 Com o modelo de voz real (LFM3-Audio pelo `kalango-agente`, numa GPU), em português e em inglês, pelo próprio código
 das legendas: o teste `a_corpus_through_the_gate_and_the_model` (portão, modelo, `looks_made_up`). Pedaços de 4 s,
 48 kHz estéreo. "Antes" é o código da rodada 7 (portão `voice.rs` e listas de frases), com as mesmas respostas do
-modelo; no r8 ele dá exatamente os números do 8º crítico.
+modelo; no r8 ele dá exatamente os números do 8º crítico. Uma resposta que deu erro (o modelo cortado por correr) nunca
+conta como legenda: o teste imprimia o erro como texto e o marcava `caption=true` (o 9º crítico viu); agora o imprime
+à parte (`error=…`) e conta à parte. Os números desta tabela já os deixavam de fora (contados por script a partir das
+linhas do teste).
 
 | Conjunto | Não fala: passam o portão | Legendas falsas pt / en | Respostas cortadas (corridas) pt / en | Fala: passa o portão | Fala com legenda pt / en |
 |---|---|---|---|---|---|
