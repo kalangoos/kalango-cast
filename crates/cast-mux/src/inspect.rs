@@ -45,6 +45,8 @@ pub struct Inspection {
     /// Bytes after the last complete fragment (a torn fragment, an unpublished `free` index, or `mfra`).
     pub tail_bytes: u64,
     pub has_mfra: bool,
+    /// Track runs in the fragments that name no track of the file (none in a file of ours).
+    pub unknown_runs: u32,
     /// Movie duration from `mvhd` in ms (0 until the recording is finished).
     pub movie_duration_ms: u64,
     /// The video fragments' (decode time, moof offset), as the `mfra` seek index lists them.
@@ -342,7 +344,10 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
         }
         let Some(id) = child(traf, b"tfhd").and_then(|b| be32(b, 4)) else { continue };
         let base = child(traf, b"tfdt").and_then(|b| if b.first() == Some(&1) { be64(b, 4) } else { be32(b, 4).map(u64::from) });
-        let Some(t) = out.tracks.iter_mut().find(|t| t.id == id) else { continue };
+        let Some(t) = out.tracks.iter_mut().find(|t| t.id == id) else {
+            out.unknown_runs += 1;
+            continue;
+        };
         let mut time = base.unwrap_or(t.end_ticks);
         let first_time = time;
         let mut first_sync = true;

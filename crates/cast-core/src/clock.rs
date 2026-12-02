@@ -273,6 +273,15 @@ impl Pauses {
 mod tests {
     use super::*;
 
+    /// A timescale of 0 (a broken file) is no time at all, never a division by zero; and nothing overflows.
+    #[test]
+    fn ticks_of_no_timescale_are_no_time() {
+        assert_eq!(ticks_to_ns(90_000, 0), 0);
+        assert_eq!(ticks_to_ns(90_000, 90_000), 1_000_000_000);
+        assert_eq!(ticks_to_ns(u64::MAX, 1), u64::MAX);
+        assert_eq!(ns_to_ticks(u64::MAX, u32::MAX), u64::MAX);
+    }
+
     /// Time the process did not run is off the media time, as a pause is: what came before keeps its time, what came
     /// after plays on with no gap, and the end (the media time now) does not count it.
     #[test]

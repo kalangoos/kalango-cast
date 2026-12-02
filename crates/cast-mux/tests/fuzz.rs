@@ -21,11 +21,22 @@ fn dir() -> PathBuf {
 /// A recording written by the writer: `video` (60 fps, a keyframe every 2 s) and/or one Opus track, `seconds` long;
 /// finished or not. Returns its bytes.
 fn recording(name: &str, video: bool, seconds: u64, finish: bool) -> Vec<u8> {
+    recording_as(name, video.then_some(VideoCodec::H264), 1, seconds, finish)
+}
+
+/// [`recording`] with video in `codec` (or none) and `sounds` Opus tracks.
+fn recording_as(name: &str, codec: Option<VideoCodec>, sounds: usize, seconds: u64, finish: bool) -> Vec<u8> {
     let path = dir().join(name);
     let _ = std::fs::remove_file(&path);
+    let video = codec.is_some();
     let config = Config {
-        video: video.then(|| VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
-        audio: vec![AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microfone".into() }],
+        video: codec.map(|codec| VideoTrack {
+            codec,
+            width: 640,
+            height: 360,
+            config: if codec == VideoCodec::H264 { avc::avcc(PARAMS).unwrap() } else { vec![1, 2, 3, 4] },
+        }),
+        audio: (0..sounds).map(|k| AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: format!("Som {k}") }).collect(),
         fragment_ns: 2_000_000_000,
         sync: false,
     };
@@ -36,13 +47,21 @@ fn recording(name: &str, video: bool, seconds: u64, finish: bool) -> Vec<u8> {
         let pts = i * 1_000_000_000 / 60;
         if video {
             let key = i % 120 == 0;
-            let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
-            au.extend(std::iter::repeat_n((i % 251) as u8, if key { 400 } else { 60 }));
-            avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+            let hevc = codec == Some(VideoCodec::Hevc);
+            let mut au = match (hevc, key) {
+                (false, _) => vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }],
+                // IDR_W_RADL / TRAIL_R, layer 0, temporal id 0 (+1)
+                (true, true) => vec![0, 0, 0, 1, 0x26, 0x01],
+                (true, false) => vec![0, 0, 0, 1, 0x02, 0x01],
+            };
+            au.extend(std::iter::repeat_n((i % 251) as u8 | 1, if key { 400 } else { 60 }));
+            avc::annexb_to_sample(codec.unwrap(), &au, &mut sample);
             w.write_video(&sample, pts, key).unwrap();
         }
         while audio_at <= pts {
-            w.write_audio(0, &[0xfc, 0xff, 0xfe, (audio_at / 20_000_000) as u8], audio_at, 960).unwrap();
+            for k in 0..sounds {
+                w.write_audio(k, &[0xfc, 0xff, 0xfe, (audio_at / 20_000_000) as u8], audio_at, 960).unwrap();
+            }
             audio_at += 20_000_000;
         }
     }
@@ -133,9 +152,10 @@ fn mutate(base: &[u8], rng: &mut Rng) -> Vec<u8> {
     d
 }
 
-/// Thousands of mutated recordings (unfinished, finished, sound-only, empty): reading and recovering never panic nor
-/// take long; the recovery either refuses without changing a byte, or leaves a finished recording of ours no longer
-/// than the one the input was made from.
+/// Thousands of mutated recordings (unfinished, finished, sound-only, empty, with an unpublished fragment): reading and
+/// recovering never panic nor take long; the recovery either refuses without changing a byte, or sets aside (never
+/// deletes) a file that is exactly a header, or leaves a finished recording of ours no longer (but for a frame's 5 s past
+/// its sound) than the one the input was made from.
 #[test]
 fn forged_and_corrupt_files_never_panic_nor_hang() {
     let bases = [
@@ -143,7 +163,21 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
         recording("base-finished.mp4", true, 4, true),
         recording("base-iso.mp4", false, 6, false),
         recording("base-empty.mp4", true, 0, false),
+        with_pending(&recording("base-pending.mp4", true, 6, true)),
+        with_pending(&recording("base-iso-pending.mp4", false, 6, true)),
     ];
+    // how long each base plays once recovered as it is (its unpublished fragment published)
+    let longest: Vec<f64> = bases
+        .iter()
+        .map(|b| {
+            let p = dir().join("longest.mp4");
+            let _ = std::fs::remove_file(&p);
+            std::fs::write(&p, b).unwrap();
+            let d = cast_mux::recover::finish_interrupted(&p, &dir().join(".recuperação-longest")).map_or(inspect(b).duration_s(), |r| r.duration_s);
+            let _ = std::fs::remove_file(&p);
+            d
+        })
+        .collect();
     let mut rng = Rng(0x5eed_1234_abcd_0001);
     let keep = dir().join(".recuperação");
     let path = dir().join("case.mp4");
@@ -189,7 +223,8 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
                 let in_published =
                     data.iter().zip(base.iter()).enumerate().any(|(at, (a, b))| a != b && published.iter().any(|p| (p.0..p.0 + p.1).contains(&at)));
                 if !in_published {
-                    let most = inspect(base).duration_s() + 0.5;
+                    // (a frame may end up to 5 s past its fragment's sound: IN_TIME_WITH_SOUND_NS)
+                    let most = longest[n % bases.len()] + 5.5;
                     assert!(r.duration_s <= most, "case {n}: {} s from a {most} s recording", r.duration_s);
                 }
                 finished += 1;
@@ -266,4 +301,199 @@ fn a_finished_sound_track_is_refused_before_anything_is_written() {
     assert!(cast_mux::recover::check(&path).unwrap().is_none());
     assert!(cast_mux::recover::finish_interrupted(&path, &dir().join(".recuperação-iso")).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), data, "not a byte written");
+}
+
+/// A finished recording made interrupted with its last fragment whole but unpublished (its index still `free`): the
+/// seek index dropped, the last `moof` renamed. Its durations stay written (a finished ISO track would read finished):
+/// they are set back to 0, as the writer leaves them until it finishes.
+fn with_pending(finished: &[u8]) -> Vec<u8> {
+    let boxes = top_level(finished);
+    let end = boxes.iter().filter(|b| &b.2 != b"mfra").map(|b| b.0 + b.1).max().unwrap();
+    let mut d = finished[..end].to_vec();
+    let (last, _, _) = *boxes.iter().rev().find(|b| &b.2 == b"moof").unwrap();
+    d[last + 4..last + 8].copy_from_slice(b"free");
+    let i = inspect(&d);
+    for at in [i.mvhd_duration_at, i.mehd_duration_at].into_iter().flatten() {
+        d[at as usize..at as usize + 8].copy_from_slice(&0u64.to_be_bytes());
+    }
+    d
+}
+
+/// A run of a fragment: its track, and where its `tfhd`, `tfdt` and `trun` boxes are.
+type RunAt = (u32, usize, usize, usize);
+
+/// The unpublished fragment of `d` (offset of its index), its runs' (track, offset of the `tfhd`, `tfdt` and `trun`
+/// boxes) and where its data starts.
+fn pending_parts(d: &[u8]) -> (usize, Vec<RunAt>, usize) {
+    let (at, size, _) = *top_level(d).iter().find(|b| &b.2 == b"free").unwrap();
+    let mut runs = Vec::new();
+    for (k, a, s) in children_of(d, at + 8, at + size) {
+        if &k == b"traf" {
+            let kids = children_of(d, a + 8, a + s);
+            let find = |t: &[u8; 4]| kids.iter().find(|x| &x.0 == t).unwrap().1;
+            let tfhd = find(b"tfhd");
+            runs.push((u32::from_be_bytes(d[tfhd + 12..tfhd + 16].try_into().unwrap()), tfhd, find(b"tfdt"), find(b"trun")));
+        }
+    }
+    (at, runs, at + size + 8)
+}
+
+fn children_of(d: &[u8], mut at: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    while at + 8 <= end {
+        let size = u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+        out.push((d[at + 4..at + 8].try_into().unwrap(), at, size));
+        at += size;
+    }
+    out
+}
+
+fn be32_at(d: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(d[at..at + 4].try_into().unwrap())
+}
+
+fn put32(d: &mut [u8], at: usize, v: u32) {
+    d[at..at + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+/// Recovers `d` (written as `name`): (whether the unpublished fragment was published, the file's fragments after).
+fn recovered(name: &str, d: &[u8]) -> (bool, u32) {
+    let path = dir().join(name);
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, d).unwrap();
+    let before = inspect(d).fragments;
+    let r = cast_mux::recover::finish_interrupted(&path, &dir().join(".recuperação-named")).unwrap();
+    let after = inspect_file(&path).unwrap();
+    assert!(!after.is_unfinished(), "{name}: finished");
+    let published = r.cut_bytes == 0 && after.fragments == before + 1;
+    assert!(published || after.fragments == before, "{name}: {r:?}");
+    let _ = std::fs::remove_file(&path);
+    (published, after.fragments)
+}
+
+/// An unpublished fragment is published only when its sound is real Opus lasting what its index says, its decode times
+/// follow the recording's and its data offsets are exact (round 25: zeros, "10 hours later", an offset into the
+/// previous fragment were published). Each forged one is cut instead; the untouched one is published.
+#[test]
+fn a_forged_unpublished_fragment_is_cut() {
+    let base = with_pending(&recording("named-pending.mp4", true, 6, true));
+    assert!(recovered("control.mp4", &base).0, "the whole one is published");
+    let (_, runs, data) = pending_parts(&base);
+    let video = runs.iter().find(|r| r.0 == 1).copied().unwrap();
+    let sound = runs.iter().find(|r| r.0 == 2).copied().unwrap();
+    let samples = |trun: usize| be32_at(&base, trun + 12);
+    let first_sample = |trun: usize| trun + 8 + 12;
+    // the sound's data: after the video's
+    let video_bytes: u32 = (0..samples(video.3)).map(|k| be32_at(&base, first_sample(video.3) + k as usize * 12 + 4)).sum();
+    let sound_at = data + video_bytes as usize;
+    let sound_bytes: u32 = (0..samples(sound.3)).map(|k| be32_at(&base, first_sample(sound.3) + k as usize * 12 + 4)).sum();
+
+    let mut zeros = base.clone();
+    zeros[sound_at..sound_at + sound_bytes as usize].fill(0);
+    assert!(!recovered("t5-zero-sound.mp4", &zeros).0, "sound of zeros");
+
+    // zeros lasting what a packet of zeros would (a 10 ms SILK frame): still no sound
+    let mut silent = zeros.clone();
+    for k in 0..samples(sound.3) as usize {
+        put32(&mut silent, first_sample(sound.3) + k * 12, 480);
+    }
+    assert!(!recovered("zeros-480.mp4", &silent).0, "packets of zeros");
+
+    let mut not_opus = base.clone();
+    // code 1 (two frames of equal length) over an odd number of bytes: no Opus packet
+    not_opus[sound_at] = 0xfd;
+    assert!(!recovered("not-opus.mp4", &not_opus).0, "not an Opus packet");
+
+    let mut longer = base.clone();
+    put32(&mut longer, first_sample(sound.3), 961);
+    assert!(!recovered("opus-duration.mp4", &longer).0, "a packet lasting other than its index says");
+
+    for (name, run) in [("t6-video-later.mp4", video), ("t6-sound-later.mp4", sound)] {
+        let mut later = base.clone();
+        let t = u64::from_be_bytes(later[run.2 + 12..run.2 + 20].try_into().unwrap());
+        later[run.2 + 12..run.2 + 20].copy_from_slice(&(t + 90_000 * 36_000).to_be_bytes());
+        assert!(!recovered(name, &later).0, "{name}: 10 hours later");
+    }
+    let mut earlier = base.clone();
+    let t = u64::from_be_bytes(earlier[sound.2 + 12..sound.2 + 20].try_into().unwrap());
+    earlier[sound.2 + 12..sound.2 + 20].copy_from_slice(&(t - 960).to_be_bytes());
+    assert!(!recovered("sound-overlaps.mp4", &earlier).0, "sound going back over itself");
+
+    let mut long_frame = base.clone();
+    put32(&mut long_frame, first_sample(video.3), 0xffff_0000);
+    assert!(!recovered("frame-13-hours.mp4", &long_frame).0, "a frame lasting 13 hours");
+
+    for delta in [-200_000i64, -4, 4] {
+        let mut off = base.clone();
+        let v = be32_at(&off, video.3 + 16) as i64 + delta;
+        put32(&mut off, video.3 + 16, v as u32);
+        assert!(!recovered("t7-data-offset.mp4", &off).0, "data offset {delta}");
+    }
+
+    let mut hvc1 = base.clone();
+    // the sample entry's (the first "avc1" is a brand of the ftyp)
+    let (moov, size, _) = top_level(&base)[1];
+    let at = moov + hvc1[moov..moov + size].windows(4).position(|w| w == b"avc1").unwrap();
+    hvc1[at..at + 4].copy_from_slice(b"hvc1");
+    assert!(!recovered("t9-hvc1-label.mp4", &hvc1).0, "H.264 data under an HEVC label");
+}
+
+/// The sound-only ISO track: its unpublished fragment of zeros (a hole after a power cut) is cut, the whole one is
+/// published.
+#[test]
+fn an_iso_track_with_a_fragment_of_zeros_is_cut() {
+    let base = with_pending(&recording("named-iso-pending.mp4", false, 6, true));
+    assert!(recovered("iso-control.mp4", &base).0);
+    let (_, _, data) = pending_parts(&base);
+    let mut zeros = base.clone();
+    zeros[data..].fill(0);
+    assert!(!recovered("t8-iso-zeros.mp4", &zeros).0);
+}
+
+/// Two runs of one track in a fragment (the second where the first ends: the times alone would let it through) are no
+/// fragment of the writer's: cut.
+#[test]
+fn a_fragment_naming_a_track_twice_is_cut() {
+    let base = with_pending(&recording_as("named-two-sounds.mp4", Some(VideoCodec::H264), 2, 6, true));
+    assert!(recovered("two-control.mp4", &base).0);
+    let (_, runs, _) = pending_parts(&base);
+    let (a, b) = (runs.iter().find(|r| r.0 == 2).copied().unwrap(), runs.iter().find(|r| r.0 == 3).copied().unwrap());
+    let mut twice = base.clone();
+    put32(&mut twice, b.1 + 12, 2);
+    let start = u64::from_be_bytes(base[a.2 + 12..a.2 + 20].try_into().unwrap());
+    let n = be32_at(&base, a.3 + 12) as u64;
+    twice[b.2 + 12..b.2 + 20].copy_from_slice(&(start + 960 * n).to_be_bytes());
+    assert!(!recovered("track-twice.mp4", &twice).0);
+}
+
+/// HEVC: a NAL unit with a temporal id of 0 + 1 = 0 (forbidden) in an unpublished fragment is no whole picture: cut;
+/// the whole one is published.
+#[test]
+fn an_hevc_fragment_with_a_forbidden_temporal_id_is_cut() {
+    let base = with_pending(&recording_as("named-hevc.mp4", Some(VideoCodec::Hevc), 1, 6, true));
+    assert!(recovered("hevc-control.mp4", &base).0);
+    let (_, _, data) = pending_parts(&base);
+    let mut tid = base.clone();
+    // the first video sample: a 4-byte length, then its NAL header's 2 bytes
+    assert_eq!(tid[data + 4..data + 6], [0x26, 0x01]);
+    tid[data + 5] = 0x00;
+    assert!(!recovered("hevc-tid0.mp4", &tid).0);
+}
+
+/// A published fragment whose run names a track the file does not have (a forged id) is no recording of ours to
+/// finish: refused, not a byte changed.
+#[test]
+fn a_run_naming_no_track_is_refused() {
+    let mut d = recording("named-unknown-run.mp4", true, 6, false);
+    let (moof, size, _) = *top_level(&d).iter().find(|b| &b.2 == b"moof").unwrap();
+    let traf = children_of(&d, moof + 8, moof + size).into_iter().filter(|k| &k.0 == b"traf").nth(1).unwrap();
+    let tfhd = children_of(&d, traf.1 + 8, traf.1 + traf.2).into_iter().find(|k| &k.0 == b"tfhd").unwrap().1;
+    assert_eq!(be32_at(&d, tfhd + 12), 2);
+    put32(&mut d, tfhd + 12, 9);
+    let path = dir().join("unknown-run.mp4");
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, &d).unwrap();
+    assert!(cast_mux::recover::check(&path).unwrap().is_none());
+    assert!(cast_mux::recover::finish_interrupted(&path, &dir().join(".recuperação-unknown")).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), d);
 }

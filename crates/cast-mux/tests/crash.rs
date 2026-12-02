@@ -567,8 +567,9 @@ fn cut_after(data: &[u8], n: usize) -> (Vec<u8>, u32) {
     panic!("not {n} fragments")
 }
 
-/// A fragment index as the writer makes it, unpublished (`free`), for one track: `samples` as (size, flags).
-fn crafted_index(seq: u32, track: u32, samples: &[(u32, u32)]) -> Vec<u8> {
+/// A fragment index as the writer makes it, unpublished (`free`), for one track starting at `start` (ticks): `samples`
+/// as (duration, size, flags), its data right after it.
+fn crafted_index(seq: u32, track: u32, start: u64, samples: &[(u32, u32, u32)]) -> Vec<u8> {
     let bx = |t: &[u8; 4], body: Vec<u8>| {
         let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
         b.extend_from_slice(t);
@@ -582,17 +583,22 @@ fn crafted_index(seq: u32, track: u32, samples: &[(u32, u32)]) -> Vec<u8> {
     };
     let mfhd = full(b"mfhd", 0, seq.to_be_bytes().to_vec());
     let tfhd = full(b"tfhd", 0x02_0000, track.to_be_bytes().to_vec());
-    let tfdt = full(b"tfdt", 1 << 24, 0u64.to_be_bytes().to_vec());
+    let tfdt = full(b"tfdt", 1 << 24, start.to_be_bytes().to_vec());
     let mut run = (samples.len() as u32).to_be_bytes().to_vec();
+    let offset_at = run.len();
     run.extend(0u32.to_be_bytes());
-    for (size, flags) in samples {
-        run.extend(1000u32.to_be_bytes());
+    for (duration, size, flags) in samples {
+        run.extend(duration.to_be_bytes());
         run.extend(size.to_be_bytes());
         run.extend(flags.to_be_bytes());
     }
+    // the data offset (from the index's first byte): right after the index and the mdat header
+    let len = 8 + mfhd.len() + 8 + tfhd.len() + tfdt.len() + 8 + 4 + run.len();
+    run[offset_at..offset_at + 4].copy_from_slice(&((len + 8) as u32).to_be_bytes());
     let trun = full(b"trun", 0x0001 | 0x0100 | 0x0200 | 0x0400, run);
     let traf = bx(b"traf", [tfhd, tfdt, trun].concat());
     let mut moof = bx(b"moof", [mfhd, traf].concat());
+    assert_eq!(moof.len(), len);
     moof[4..8].copy_from_slice(b"free");
     moof
 }
@@ -616,14 +622,14 @@ fn recovery_never_publishes_what_does_not_fit() {
     record(&path, 9).finish().unwrap();
     let data = std::fs::read(&path).unwrap();
     let (base, next) = cut_after(&data, 2);
-    let tracks = inspect(&base).tracks.iter().map(|t| (t.handler.clone(), t.id)).collect::<Vec<_>>();
-    let video = tracks.iter().find(|t| t.0 == "vide").unwrap().1;
-    let sound = tracks.iter().find(|t| t.0 == "soun").unwrap().1;
+    let tracks = inspect(&base).tracks.iter().map(|t| (t.handler.clone(), t.id, t.end_ticks)).collect::<Vec<_>>();
+    let (_, video, vend) = tracks.iter().find(|t| t.0 == "vide").unwrap().clone();
+    let (_, sound, send) = tracks.iter().find(|t| t.0 == "soun").unwrap().clone();
     // a sample as the writer stores it: one IDR NAL of 20 bytes
     let mut idr = 20u32.to_be_bytes().to_vec();
     idr.push(0x65);
     idr.extend([7u8; 19]);
-    let good = |seq: u32| [crafted_index(seq, video, &[(idr.len() as u32, SYNC)]), mdat(&idr)].concat();
+    let good = |seq: u32| [crafted_index(seq, video, vend, &[(1500, idr.len() as u32, SYNC)]), mdat(&idr)].concat();
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-variants");
     let recover = |name: &str, tail: Vec<u8>| {
         let p = scratch(&format!("variant-{name}.mp4"));
@@ -639,11 +645,11 @@ fn recovery_never_publishes_what_does_not_fit() {
     let (r, frags, _) = recover("seq", good(next + 1));
     assert!(r.cut_bytes > 0 && frags == 2, "{r:?}");
     // R3: the data is not the size the index lists
-    let short = [crafted_index(next, video, &[(idr.len() as u32 + 4, SYNC)]), mdat(&idr)].concat();
+    let short = [crafted_index(next, video, vend, &[(1500, idr.len() as u32 + 4, SYNC)]), mdat(&idr)].concat();
     let (r, frags, _) = recover("size", short);
     assert!(r.cut_bytes > 0 && frags == 2, "{r:?}");
     // v5: a track the file does not have; the file still plays
-    let v5 = [crafted_index(next, 99, &[(idr.len() as u32, SYNC)]), mdat(&idr)].concat();
+    let v5 = [crafted_index(next, 99, vend, &[(1500, idr.len() as u32, SYNC)]), mdat(&idr)].concat();
     let (r, frags, p) = recover("track", v5);
     assert!(r.cut_bytes > 0 && frags == 2, "{r:?}");
     if let Some((ok, packets, _)) = ffprobe_packets(&p, "v:0") {
@@ -655,24 +661,24 @@ fn recovery_never_publishes_what_does_not_fit() {
     bad.extend([0x65; 6]);
     bad.extend(12u32.to_be_bytes());
     bad.extend([0x5f; 6]);
-    let v3 = [crafted_index(next, video, &[(bad.len() as u32, SYNC)]), mdat(&bad)].concat();
+    let v3 = [crafted_index(next, video, vend, &[(1500, bad.len() as u32, SYNC)]), mdat(&bad)].concat();
     let (r, frags, _) = recover("random", v3);
     assert!(r.cut_bytes > 0 && frags == 2, "{r:?}");
     // a sync sample with no IDR picture
     let mut p_frame = 20u32.to_be_bytes().to_vec();
     p_frame.push(0x41);
     p_frame.extend([7u8; 19]);
-    let no_idr = [crafted_index(next, video, &[(p_frame.len() as u32, SYNC)]), mdat(&p_frame)].concat();
+    let no_idr = [crafted_index(next, video, vend, &[(1500, p_frame.len() as u32, SYNC)]), mdat(&p_frame)].concat();
     let (r, frags, _) = recover("no-idr", no_idr);
     assert!(r.cut_bytes > 0 && frags == 2, "{r:?}");
     // R5: an index over 1 MB (90 000 one-byte sound samples: well formed, but no index of ours is that large)
-    let many: Vec<(u32, u32)> = vec![(1, SYNC); 90_000];
-    let big = [crafted_index(next, sound, &many), mdat(&[0xfcu8; 90_000])].concat();
+    let many: Vec<(u32, u32, u32)> = vec![(960, 1, SYNC); 90_000];
+    let big = [crafted_index(next, sound, send, &many), mdat(&[0xfcu8; 90_000])].concat();
     let (r, frags, _) = recover("big-index", big);
     assert!(r.cut_bytes > 0 && frags == 2, "{r:?}");
     // the same well formed sound fragment, small: published (the limit is what refused the large one)
-    let few: Vec<(u32, u32)> = vec![(1, SYNC); 100];
-    let (r, frags, _) = recover("small-index", [crafted_index(next, sound, &few), mdat(&[0xfcu8; 100])].concat());
+    let few: Vec<(u32, u32, u32)> = vec![(960, 1, SYNC); 100];
+    let (r, frags, _) = recover("small-index", [crafted_index(next, sound, send, &few), mdat(&[0xfcu8; 100])].concat());
     assert_eq!((r.cut_bytes, frags), (0, 3), "{r:?}");
     // v4: another program's file (no Kalango Cast mark, no Kalango Cast track): refused, and not one byte changes
     let mut theirs_data = [base.clone(), good(next)].concat();
@@ -694,9 +700,9 @@ fn a_huge_sparse_tail_is_cut_cheaply() {
     record(&path, 9).finish().unwrap();
     let data = std::fs::read(&path).unwrap();
     let (base, next) = cut_after(&data, 2);
-    let video = inspect(&base).video().unwrap().id;
+    let (video, vend) = inspect(&base).video().map(|v| (v.id, v.end_ticks)).unwrap();
     let p = scratch("variant-sparse.mp4");
-    let mut head = [base.clone(), crafted_index(next, video, &[(0xffff_0000, SYNC)])].concat();
+    let mut head = [base.clone(), crafted_index(next, video, vend, &[(1500, 0xffff_0000, SYNC)])].concat();
     head.extend(0xffff_0008u32.to_be_bytes());
     head.extend_from_slice(b"mdat");
     head.extend([0u8; 16_000]);
@@ -735,4 +741,35 @@ fn only_an_empty_recording_is_set_aside() {
     assert_eq!(cast_mux::recover::set_aside_if_nothing(&full, &keep, true).unwrap(), None);
     assert!(full.exists());
     let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// A torn tail larger than any fragment (70 MB of data that is no box) is cut whole, but only its first 64 MB are kept:
+/// a recording's tail is one fragment at most, and the disk is not filled with a copy of anything larger.
+#[test]
+fn at_most_64_mb_of_a_tail_is_kept() {
+    use std::os::unix::fs::MetadataExt;
+    let path = scratch("kept-cap-base.mp4");
+    record(&path, 5).finish().unwrap();
+    let (base, _) = cut_after(&std::fs::read(&path).unwrap(), 2);
+    let p = scratch("kept-cap.mp4");
+    let mut f = std::fs::File::create(&p).unwrap();
+    std::io::Write::write_all(&mut f, &base).unwrap();
+    let block = vec![0x5au8; 1 << 20];
+    for _ in 0..70 {
+        std::io::Write::write_all(&mut f, &block).unwrap();
+    }
+    drop(f);
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-cap");
+    // (in its own thread: a copy that never stops at the cap fails here instead of hanging the suite)
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (p2, keep2) = (p.clone(), keep.clone());
+    std::thread::spawn(move || tx.send(cast_mux::recover::finish_interrupted(&p2, &keep2)));
+    let r = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the tail is copied in time").unwrap();
+    assert_eq!(r.cut_bytes, 70 << 20);
+    let kept = std::fs::metadata(r.kept.as_ref().unwrap()).unwrap();
+    assert_eq!(kept.len(), 70 << 20, "the tail's length");
+    let stored = kept.blocks() * 512;
+    assert!(((64 << 20)..(65 << 20)).contains(&stored), "{stored} bytes stored");
+    let _ = std::fs::remove_file(r.kept.unwrap());
+    let _ = std::fs::remove_file(&p);
 }

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use cast_core::clock::{ns_to_ticks, ticks_to_ns};
 
 use crate::inspect::{inspect_open, inspect_open_published, Inspection};
-use crate::writer::{mfra_box, MOVIE_TIMESCALE};
+use crate::writer::{mfra_box, AUDIO_TIMESCALE, MOVIE_TIMESCALE, VIDEO_TIMESCALE};
 use crate::{AudioTrack, Config, VideoTrack};
 use cast_core::VideoCodec;
 
@@ -96,18 +96,37 @@ fn examine(f: &File) -> io::Result<Plan> {
     }
     let pending = whole_pending(f, &first)?;
     let after = if pending.is_empty() { first } else { inspect_open_published(f, &pending)? };
-    if !after.is_unfinished() || after.has_mfra || !real_tracks(&after) || after.tail_bytes > len {
+    // (every fragment's runs name tracks of the file, and a sound-only one ends finished: its duration is what says so)
+    let movie = ns_to_ticks(after.tracks.iter().map(|t| ticks_to_ns(t.end_ticks, t.timescale)).max().unwrap_or(0), MOVIE_TIMESCALE);
+    if !after.is_unfinished()
+        || after.has_mfra
+        || !real_tracks(&after)
+        || after.tail_bytes > len
+        || after.unknown_runs > 0
+        || (after.video().is_none() && movie == 0)
+    {
         return Err(not_ours());
     }
     Ok(Plan { pending, after, len })
 }
 
-/// Every track has a timescale and an id no other track has (a file where one does not is no recording of ours).
+/// The tracks are the writer's: at most one video track and sound ones, each with an id no other track has and the
+/// writer's timescale for its kind (a file where one is not is no recording of ours; a forged timescale of 1 would make
+/// 6 s "100 hours").
 fn real_tracks(i: &Inspection) -> bool {
     let mut ids: Vec<u32> = i.tracks.iter().map(|t| t.id).collect();
     ids.sort_unstable();
     ids.dedup();
-    !i.tracks.is_empty() && ids.len() == i.tracks.len() && i.tracks.iter().all(|t| t.timescale > 0 && t.id > 0)
+    let kinds_ok = i.tracks.iter().all(|t| match t.handler.as_str() {
+        "vide" => t.timescale == VIDEO_TIMESCALE,
+        "soun" => t.timescale == AUDIO_TIMESCALE,
+        _ => false,
+    });
+    !i.tracks.is_empty()
+        && ids.len() == i.tracks.len()
+        && i.tracks.iter().all(|t| t.id > 0)
+        && kinds_ok
+        && i.tracks.iter().filter(|t| t.handler == "vide").count() <= 1
 }
 
 /// Creates (or opens) the folder that keeps the moved-aside bytes: a real folder of this user, mode 0700.
@@ -181,19 +200,11 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
         None
     };
     // fragments whole and real in the file but not yet published (the process stopped between its data and its index)
-    // are published; the file must then read as the gate said (it is locked: anything else is put back and refused)
+    // are published (the file is locked: it reads as the gate read it)
     for at in &pending {
         f.write_all_at(b"moof", at + 4)?;
     }
     if !pending.is_empty() {
-        let now = inspect_open(&f, true)?;
-        if now.fragments != i.fragments || now.tail_bytes != i.tail_bytes || f.metadata()?.len() != len {
-            for at in &pending {
-                f.write_all_at(b"free", at + 4)?;
-            }
-            f.sync_data()?;
-            return Err(refuse(cast_core::tr("the recording changed while it was being finished")));
-        }
         f.sync_data()?;
     }
     let good = len - i.tail_bytes;
@@ -247,50 +258,120 @@ fn children(b: &[u8], from: usize) -> Option<Vec<([u8; 4], usize, usize)>> {
     Some(out)
 }
 
-/// The sample sizes of a fragment index as the writer makes it (`mfhd` then `traf`s of `tfhd`, `tfdt` and one `trun`
-/// with duration, size and flags per sample), each with its track; with its sequence number. None when it is not one.
-/// A fragment index read back: its sequence number, and per track its id and its samples' (size, flags).
-type FragmentSamples = (u32, Vec<(u32, Vec<(u32, u32)>)>);
+/// A track's run in a fragment index as the writer makes it.
+struct Run {
+    track: u32,
+    /// Decode time of its first sample (`tfdt`), in the track's timescale.
+    start: u64,
+    /// Each sample's (duration, size, flags).
+    samples: Vec<(u32, u32, u32)>,
+}
 
-/// The samples of a fragment index as the writer makes it (`mfhd` then `traf`s of `tfhd`, `tfdt` and one `trun` with
-/// duration, size and flags per sample), each with its track; with its sequence number. None when it is not one.
+/// A fragment index read back: its sequence number and its runs.
+type FragmentSamples = (u32, Vec<Run>);
+
+/// The runs of a fragment index `b` (the whole box) as the writer makes it, None when it is not that: `mfhd` then
+/// `traf`s of `tfhd` (default-base-is-moof), `tfdt` (version 1) and one `trun` with a data offset and duration, size and
+/// flags per sample, its sample count exactly what its bytes hold, and each data offset exactly where that track's data
+/// starts in the `mdat` right after it (the tracks' data one after the other, as the writer puts it).
 fn writer_fragment(b: &[u8]) -> Option<FragmentSamples> {
     let kids = children(b, 8)?;
-    let (mut seq, mut trafs) = (None, Vec::new());
+    let (mut seq, mut runs) = (None, Vec::new());
+    // where the next track's data starts, from the index's first byte
+    let mut offset = b.len().checked_add(8)?;
     for (t, start, end) in kids {
         match &t {
             b"mfhd" => seq = be32(&b[..end], start + 4),
             b"traf" => {
-                let (mut track, mut samples) = (None, None);
+                let (mut track, mut base, mut samples) = (None, None, None);
                 for (k, s, e) in children(&b[..end], start)? {
+                    let body = &b[s..e];
                     match &k {
-                        b"tfhd" => track = be32(&b[..e], s + 4),
+                        b"tfhd" if body.len() == 8 && be32(body, 0)? == 0x02_0000 => track = be32(body, 4),
+                        b"tfdt" if body.len() == 12 && body[0] == 1 => base = Some(u64::from_be_bytes(body[4..12].try_into().ok()?)),
                         b"trun" => {
-                            let flags = be32(&b[..e], s)? & 0x00ff_ffff;
-                            if flags != 0x0001 | 0x0100 | 0x0200 | 0x0400 {
+                            if be32(body, 0)? != 0x0001 | 0x0100 | 0x0200 | 0x0400 {
                                 return None;
                             }
-                            let n = be32(&b[..e], s + 4)? as usize;
-                            let first = s + 12;
-                            if first + n * 12 != e {
+                            let n = be32(body, 4)? as usize;
+                            if n.checked_mul(12)?.checked_add(12)? != body.len() || be32(body, 8)? as usize != offset {
                                 return None;
                             }
-                            samples = Some(
-                                (0..n)
-                                    .map(|k| Some((be32(&b[..e], first + k * 12 + 4)?, be32(&b[..e], first + k * 12 + 8)?)))
-                                    .collect::<Option<Vec<(u32, u32)>>>()?,
-                            );
+                            let s: Vec<(u32, u32, u32)> =
+                                body[12..].chunks_exact(12).map(|x| Some((be32(x, 0)?, be32(x, 4)?, be32(x, 8)?))).collect::<Option<_>>()?;
+                            offset = offset.checked_add(s.iter().map(|x| x.1 as usize).sum())?;
+                            samples = Some(s);
                         }
-                        b"tfdt" => {}
                         _ => return None,
                     }
                 }
-                trafs.push((track?, samples?));
+                runs.push(Run { track: track?, start: base?, samples: samples? });
             }
             _ => return None,
         }
     }
-    Some((seq?, trafs)).filter(|(_, t)| !t.is_empty())
+    Some((seq?, runs)).filter(|(_, r)| !r.is_empty())
+}
+
+/// How long one Opus packet plays, in 48 kHz samples, when it is one by its structure (RFC 6716 3.1 and 3.2: the TOC
+/// byte, the frame count, the frame lengths fitting the packet); None when it is not. A packet of zeros (a hole of a
+/// sparse file, a page the disk never wrote) is not one: it is read as nothing at all.
+fn opus_samples(p: &[u8]) -> Option<u32> {
+    let (&toc, rest) = p.split_first()?;
+    if p.iter().all(|b| *b == 0) {
+        return None;
+    }
+    let config = toc >> 3;
+    // the frame length of each configuration, in 48 kHz samples (SILK, hybrid, CELT)
+    let frame = match config {
+        0..=11 => [480, 960, 1920, 2880][usize::from(config % 4)],
+        12..=15 => [480, 960][usize::from(config % 2)],
+        _ => [120, 240, 480, 960][usize::from(config % 4)],
+    };
+    let frames = match toc & 3 {
+        0 => (rest.len() <= 1275).then_some(1)?,
+        1 => (rest.len() % 2 == 0 && rest.len() / 2 <= 1275).then_some(2)?,
+        2 => {
+            let (&b0, after) = rest.split_first()?;
+            let (first, after) = if b0 < 252 { (usize::from(b0), after) } else { (usize::from(*after.first()?) * 4 + usize::from(b0), &after[1..]) };
+            (first <= after.len() && first <= 1275 && after.len() - first <= 1275).then_some(2)?
+        }
+        _ => {
+            let (&count, mut after) = rest.split_first()?;
+            let m = u32::from(count & 0x3f);
+            if m == 0 || m * frame > 5760 {
+                return None;
+            }
+            if count & 0x40 != 0 {
+                // padding: its length in bytes of 255 (each meaning 254 and more) and a last one
+                let mut padding = 0usize;
+                loop {
+                    let (&b, next) = after.split_first()?;
+                    after = next;
+                    padding += if b == 255 { 254 } else { usize::from(b) };
+                    if b != 255 {
+                        break;
+                    }
+                }
+                after = after.get(..after.len().checked_sub(padding)?)?;
+            }
+            if count & 0x80 == 0 {
+                (after.len() % m as usize == 0 && after.len() / m as usize <= 1275).then_some(m)?
+            } else {
+                // variable: m - 1 frame lengths, then the frames, the last one taking the rest
+                let mut total = 0usize;
+                for _ in 1..m {
+                    let (&b0, next) = after.split_first()?;
+                    let (len, next) =
+                        if b0 < 252 { (usize::from(b0), next) } else { (usize::from(*next.first()?) * 4 + usize::from(b0), &next[1..]) };
+                    after = next;
+                    total += len;
+                }
+                (total <= after.len() && after.len() - total <= 1275).then_some(m)?
+            }
+        }
+    };
+    Some(frames * frame)
 }
 
 /// The largest fragment index looked at (the writer's are a few kB), and the largest media data of one fragment (the
@@ -344,14 +425,18 @@ fn whole_access_unit(sample: &[u8], codec: &str, sync: bool) -> bool {
 /// is written here. A `free` right after the published fragments counts only when every check holds:
 /// - its index is the writer's form, not larger than [`MAX_INDEX`], with the next sequence number;
 /// - every track it names is a track of the file, each once, with the writer's sample flags;
-/// - the `mdat` right after it is whole in the file, not larger than [`MAX_FRAGMENT_DATA`], and exactly the sizes listed;
+/// - the `mdat` right after it is whole in the file, not larger than [`MAX_FRAGMENT_DATA`], and exactly the sizes listed,
+///   each track's data where its data offset says ([`writer_fragment`]);
 /// - every video sample is a whole access unit ([`whole_access_unit`]: holes of a sparse file and random data fail) and
-///   every sound sample is at least one byte.
+///   every sound sample a whole Opus packet that is not zeros, lasting what the index says ([`opus_samples`]);
+/// - its times follow the recording's ([`in_time`]).
 ///
 /// The first one that does not stops the look: it and what follows stay the tail.
 fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
     let len = f.metadata()?.len();
     let (mut at, mut seq, mut found) = (0u64, 0u32, Vec::new());
+    // where each track's media ends so far (None: nothing of it yet)
+    let mut ends: Vec<Option<u64>> = i.tracks.iter().map(|t| (t.samples > 0).then_some(t.end_ticks)).collect();
     while let Some((size, t)) = box_at(f, at, len) {
         match &t {
             b"moof" if found.is_empty() => {
@@ -376,24 +461,26 @@ fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
                 let mut b = vec![0u8; size as usize];
                 f.read_exact_at(&mut b, at)?;
                 let Some((n, trafs)) = writer_fragment(&b) else { return Ok(found) };
-                let total: u64 = trafs.iter().flat_map(|(_, s)| s.iter()).map(|(sz, _)| u64::from(*sz)).sum();
-                let mut ids: Vec<u32> = trafs.iter().map(|(t, _)| *t).collect();
+                let total: u64 = trafs.iter().flat_map(|r| r.samples.iter()).map(|s| u64::from(s.1)).sum();
+                let mut ids: Vec<u32> = trafs.iter().map(|r| r.track).collect();
                 ids.sort_unstable();
                 ids.dedup();
-                if n != seq + 1 || total + 8 != mdat_size || ids.len() != trafs.len() {
+                if n != seq.wrapping_add(1) || total + 8 != mdat_size || ids.len() != trafs.len() {
                     return Ok(found);
                 }
+                let Some(new_ends) = in_time(i, &ends, &trafs) else { return Ok(found) };
                 let mut data = vec![0u8; total as usize];
                 f.read_exact_at(&mut data, at + size + 8)?;
                 let mut pos = 0usize;
-                for (track, samples) in &trafs {
-                    let Some(info) = i.tracks.iter().find(|t| t.id == *track) else { return Ok(found) };
-                    for (sz, flags) in samples {
+                for run in &trafs {
+                    let Some(info) = i.tracks.iter().find(|t| t.id == run.track) else { return Ok(found) };
+                    for (duration, sz, flags) in &run.samples {
                         let sample = &data[pos..pos + *sz as usize];
                         pos += *sz as usize;
                         let ok = match info.handler.as_str() {
                             "vide" => matches!(*flags, SYNC | NON_SYNC) && whole_access_unit(sample, &info.codec, *flags == SYNC),
-                            "soun" => *flags == SYNC && !sample.is_empty(),
+                            // (Opus in MP4 is timed at 48 kHz)
+                            "soun" => *flags == SYNC && info.timescale == AUDIO_TIMESCALE && opus_samples(sample) == Some(*duration),
                             _ => false,
                         };
                         if !ok {
@@ -401,6 +488,7 @@ fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
                         }
                     }
                 }
+                ends = new_ends;
                 found.push(at);
                 seq = n;
                 at += size + mdat_size;
@@ -412,6 +500,52 @@ fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
         at += size;
     }
     Ok(found)
+}
+
+/// How far past what the recording reached a fragment's media may end: with its sound in it, the frames are never more
+/// than a moment ahead of the sound (both are cut together); without it (no sound came), a still screen's frame lasts
+/// until the next one.
+const IN_TIME_WITH_SOUND_NS: u64 = 5_000_000_000;
+const IN_TIME_SLACK_NS: u64 = 30_000_000_000;
+
+/// Whether an unpublished fragment's `runs` follow the recording, whose tracks' media end at `ends` (in `i`'s tracks'
+/// order; None: nothing yet); returns the ends with it. Every track it names is a track of the file; every sample lasts
+/// at least a tick; a sound track that has media goes on exactly where it ended (the writer puts its packets one after
+/// the other); a video track never goes back, and goes on exactly where it ended when the file has no sound (only the
+/// sound makes the writer leave a still screen's frame early); and no run ends more than [`IN_TIME_WITH_SOUND_NS`] past
+/// where the fragment's sound ends, or [`IN_TIME_SLACK_NS`] past what the recording reached when the fragment has no
+/// sound going on (a forged decode time "10 hours later", a duration of 13 hours: round 25).
+fn in_time(i: &Inspection, ends: &[Option<u64>], runs: &[Run]) -> Option<Vec<Option<u64>>> {
+    let mut new = ends.to_vec();
+    let sound = i.audio().next().is_some();
+    let mut reach = i.tracks.iter().zip(ends).filter_map(|(t, e)| e.map(|e| ticks_to_ns(e, t.timescale))).max().unwrap_or(0);
+    let mut slack = IN_TIME_SLACK_NS;
+    // sound that goes on where it ended first: it says how far the recording reached
+    let mut order: Vec<&Run> = runs.iter().collect();
+    order.sort_by_key(|r| i.tracks.iter().position(|t| t.id == r.track).is_none_or(|k| !(i.tracks[k].handler == "soun" && ends[k].is_some())));
+    for run in order {
+        let k = i.tracks.iter().position(|t| t.id == run.track)?;
+        let t = &i.tracks[k];
+        if run.samples.iter().any(|s| s.0 == 0) {
+            return None;
+        }
+        let end = run.samples.iter().try_fold(run.start, |at, s| at.checked_add(u64::from(s.0)))?;
+        match (new[k], t.handler.as_str()) {
+            (Some(e), "soun") if run.start != e => return None,
+            (Some(e), "vide") if run.start < e || (!sound && run.start != e) => return None,
+            (Some(e), _) if run.start < e => return None,
+            (Some(_), "soun") => {
+                reach = reach.max(ticks_to_ns(end, t.timescale));
+                slack = IN_TIME_WITH_SOUND_NS;
+            }
+            _ => {}
+        }
+        if ticks_to_ns(end, t.timescale) > reach.saturating_add(slack) {
+            return None;
+        }
+        new[k] = Some(end);
+    }
+    Some(new)
 }
 
 /// The most of a torn tail kept, in bytes actually stored (a real tail is one fragment at most: the writer flushes before
@@ -434,10 +568,11 @@ fn copy_tail(f: &File, from: u64, to: u64, out: &File) -> io::Result<()> {
         let data = data as u64;
         // SAFETY: as above
         let hole = unsafe { libc::lseek(f.as_raw_fd(), data as libc::off_t, libc::SEEK_HOLE) };
-        let end = if hole < 0 { to } else { (hole as u64).min(to) };
+        // this run of data, as much of it as may still be kept
+        let end = if hole < 0 { to } else { (hole as u64).min(to) }.min(data + (MAX_KEPT - kept));
         let mut at = data;
-        while at < end && kept < MAX_KEPT {
-            let n = ((end - at) as usize).min(buf.len()).min((MAX_KEPT - kept) as usize);
+        while at < end {
+            let n = ((end - at) as usize).min(buf.len());
             f.read_exact_at(&mut buf[..n], at)?;
             out.write_all_at(&buf[..n], at - from)?;
             at += n as u64;
