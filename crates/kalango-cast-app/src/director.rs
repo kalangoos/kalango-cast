@@ -293,6 +293,7 @@ fn director_support(bin: &Path) -> bool {
 }
 
 /// What is known about `bin` this session (None: not looked at yet).
+#[cfg(test)]
 fn director_known(bin: &Path) -> Option<bool> {
     FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|l| l.path == bin).map(|l| l.yes)
 }
@@ -461,7 +462,11 @@ fn off_note() -> &'static str {
 /// the page says why.
 /// While it looks (`pending`), what is said is kept; then `after(true)` (it is on: the judging starts) or
 /// `after(false)` (it stays off: what was kept is dropped).
-fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label, pending: &Rc<Cell<bool>>, after: &After) {
+fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label, turning: &Rc<Turning>, after: &After) {
+    // this pick is the latest: a check still running for an earlier one decides nothing
+    let me = turning.latest.get().wrapping_add(1);
+    turning.latest.set(me);
+    turning.pending.set(false);
     if level == Autonomy::Manual {
         select(Autonomy::Manual);
         note.set_label(off_note());
@@ -473,9 +478,13 @@ fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label, pe
         return;
     };
     let decided = {
-        let (select, note, pending, after) = (select.clone(), note.clone(), pending.clone(), after.clone());
+        let (select, note, turning, after) = (select.clone(), note.clone(), turning.clone(), after.clone());
         move |yes: bool| {
-            pending.set(false);
+            if turning.latest.get() != me {
+                // the person picked another level meanwhile (Manual, another one): theirs stands
+                return;
+            }
+            turning.pending.set(false);
             if yes {
                 select(level);
                 note.set_label("");
@@ -489,15 +498,19 @@ fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label, pe
             }
         }
     };
-    match director_known(&bin) {
-        Some(yes) => decided(yes),
-        None => {
-            // what is said while it looks is kept (the person turned it on: nothing of it is lost)
-            pending.set(true);
-            note.set_label(tr("Looking at the local model (kalango-agente)…"));
-            off_thread(move || director_support(&bin), decided);
-        }
-    }
+    // looked at off the GTK thread every time a level is picked (a program that was found without the command and was
+    // updated since is seen: its file changed); what is said while it looks is kept (the person turned it on)
+    turning.pending.set(true);
+    note.set_label(tr("Looking at the local model (kalango-agente)…"));
+    off_thread(move || director_support(&bin), decided);
+}
+
+/// The level being turned to: whether its check runs (what is said meanwhile is kept), and which pick is the latest
+/// (only its check decides).
+#[derive(Default)]
+struct Turning {
+    pending: Cell<bool>,
+    latest: Cell<u64>,
 }
 
 /// What happens once the Director was found on or off.
@@ -566,9 +579,9 @@ pub fn page() -> gtk::Box {
     left.set_hexpand(true);
     let note = wrap(off_note(), &["t11", "muted"]);
     left.append(&note);
-    let (pending, after): (Rc<Cell<bool>>, After) = (Rc::new(Cell::new(false)), Rc::new(RefCell::new(None)));
+    let (turning, after): (Rc<Turning>, After) = (Rc::default(), Rc::new(RefCell::new(None)));
     for b in &opts {
-        let (select, note, pending, after) = (select.clone(), note.clone(), pending.clone(), after.clone());
+        let (select, note, turning, after) = (select.clone(), note.clone(), turning.clone(), after.clone());
         b.connect_clicked(move |me| {
             let level = match me.widget_name().as_str() {
                 "1" => Autonomy::Watches,
@@ -576,7 +589,7 @@ pub fn page() -> gtk::Box {
                 "3" => Autonomy::Acts,
                 _ => Autonomy::Manual,
             };
-            turn_to(level, &select, &note, &pending, &after);
+            turn_to(level, &select, &note, &turning, &after);
         });
     }
     left.append(&caps(tr("Proposals now")));
@@ -868,10 +881,10 @@ pub fn page() -> gtk::Box {
     // what the captions hear during a recording
     {
         let (state, pump, proposals, no_proposal) = (state.clone(), pump.clone(), proposals.clone(), no_proposal.clone());
-        let (done, no_done, autonomy, pending) = (done.clone(), no_done.clone(), autonomy.clone(), pending.clone());
+        let (done, no_done, autonomy, turning) = (done.clone(), no_done.clone(), autonomy.clone(), turning.clone());
         crate::captions::on_line(move |id, recording, at, text| {
             // off (and not being turned on): what is said is not even kept
-            if autonomy.get() == Autonomy::Manual && !pending.get() {
+            if autonomy.get() == Autonomy::Manual && !turning.pending.get() {
                 return;
             }
             {
@@ -1286,6 +1299,78 @@ mod tests {
             assert!(calls.lines().any(|l| l == "diretor"), "asked: {calls:?}");
             assert!(calls.lines().all(|l| l == "diretor"), "only the command: {calls:?}");
             // SAFETY: as above (the real-model test after this one reads the person's own)
+            unsafe {
+                match &before {
+                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
+                    None => std::env::remove_var("KALANGO_AGENTE"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Only the latest pick decides: "Proposes" then "Manual" before the look ends stays off (the model is never asked);
+    /// a kalango-agente found without the command and updated in place is seen when a level is picked again.
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the page is built)"]
+    fn a_late_look_never_turns_the_director_on_against_the_person() {
+        on_gtk(move || {
+            let dir = std::env::temp_dir().join(format!("kalango-cast-director-latest-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let ctx = glib::MainContext::default();
+            let spin = |secs: f64| {
+                let t0 = Instant::now();
+                while t0.elapsed().as_secs_f64() < secs {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let say = |from: usize, n: usize| {
+                for i in from..from + n {
+                    crate::captions::tell("2-2", Path::new("/v/aula.mp4"), i as f64 * 4.0, &format!("frase {i} sobre a horta"));
+                }
+            };
+            let page_text = |page: &gtk::Box| {
+                let mut all = Vec::new();
+                texts(page.upcast_ref(), &mut all);
+                all.join(" | ")
+            };
+            let before = std::env::var_os("KALANGO_AGENTE");
+            let (marked, log) = logging_agente(&dir, "integracao", true);
+            // SAFETY: the page tests run one at a time on the GTK thread (on_gtk), and set the variable before reading it
+            unsafe { std::env::set_var("KALANGO_AGENTE", &marked) };
+            let page = super::page();
+            // both clicks before the look's answer can come (it comes through this thread's main loop)
+            press(&page, tr("Proposes"));
+            press(&page, tr("Manual"));
+            spin(2.0);
+            say(0, 12);
+            spin(4.0);
+            assert!(page_text(&page).contains(off_note()), "off, as picked: {}", page_text(&page));
+            assert!(!log.exists(), "never asked: {:?}", std::fs::read_to_string(&log));
+            drop(page);
+            // found without the command, then updated in place: picking a level again sees the new one
+            let (plain, _) = logging_agente(&dir, "atualiza", false);
+            // SAFETY: as above
+            unsafe { std::env::set_var("KALANGO_AGENTE", &plain) };
+            let page = super::page();
+            press(&page, tr("Proposes"));
+            spin(2.0);
+            assert!(page_text(&page).contains(no_director()), "{}", page_text(&page));
+            let (newer, newer_log) = logging_agente(&dir, "novo", true);
+            std::fs::rename(&newer, &plain).unwrap();
+            press(&page, tr("Proposes"));
+            spin(2.0);
+            assert!(!page_text(&page).contains(no_director()), "the update is seen: {}", page_text(&page));
+            say(100, 12);
+            spin(5.0);
+            let calls = std::fs::read_to_string(&newer_log).unwrap_or_default();
+            assert!(calls.lines().any(|l| l == "diretor"), "the new one is asked: {calls:?}");
+            press(&page, tr("Manual"));
+            drop(page);
+            spin(1.0);
+            // SAFETY: as above
             unsafe {
                 match &before {
                     Some(v) => std::env::set_var("KALANGO_AGENTE", v),
