@@ -489,6 +489,9 @@ struct Core {
     live_watch: (Duration, Duration),
     /// Why the last live was ended here (not by the person), to tell them: the live's status says it.
     live_ended: Mutex<Option<String>>,
+    /// The live was started by the person's app (it shows it, and asks about it): only such a live ends when the app
+    /// stops asking or goes away; one a script started (under Allow) is the script's.
+    live_by_app: AtomicBool,
     /// A watcher of the live is running.
     watching: AtomicBool,
     /// What a test runs as the watcher is ending (the moment a live.start could slip in).
@@ -520,6 +523,7 @@ impl Default for Core {
             live_seen: Mutex::new(None),
             live_watch: (LIVE_WATCH_EVERY, LIVE_UNSEEN),
             live_ended: Mutex::new(None),
+            live_by_app: AtomicBool::new(false),
             watching: AtomicBool::new(false),
             #[cfg(test)]
             watch_exit: Mutex::new(None),
@@ -570,8 +574,9 @@ impl Core {
             let (done, ended) = match &*slot {
                 Slot::Running { rec, .. } if rec.live_status().iter().any(|d| d.state != "stopped") => {
                     let unseen = lock(&me.live_seen).is_none_or(|t| t.elapsed() > unseen_after);
-                    // without the person's app (the terminal, a script under Allow) nothing is expected to ask
-                    if unseen && lock(&me.handler).is_some() {
+                    // only a live the person's app started is expected to be asked about (without the app, or for a
+                    // live a script started under Allow, nothing asks)
+                    if unseen && lock(&me.handler).is_some() && me.live_by_app.load(Ordering::Acquire) {
                         let _ = rec.live_stop();
                         let why = trf(
                             "The live ended: Kalango Cast stopped showing it (it did not ask about it for {s} s; it may have frozen)",
@@ -825,9 +830,10 @@ impl Daemon {
             }
             was
         };
-        if was_handler {
-            // the app the person uses is gone (closed, crashed, killed): nothing shows the live any more, so it ends now
-            // (the recording goes on, and the app finds it when it opens again; sending the screen out does not)
+        if was_handler && self.core.live_by_app.load(Ordering::Acquire) {
+            // the app the person uses is gone (closed, crashed, killed): nothing shows the live it started any more, so
+            // it ends now (the recording goes on, and the app finds it when it opens again; sending the screen out does
+            // not); a live a script started is the script's
             let ended = match &*lock(&self.core.slot) {
                 Slot::Running { rec, .. } => {
                     let was_on = rec.live_status().iter().any(|d| d.state != "stopped");
@@ -1498,6 +1504,7 @@ impl Daemon {
                         rec.live_start(dests).map_err(app)?;
                         *lock(&self.core.live_seen) = Some(Instant::now());
                         *lock(&self.core.live_ended) = None;
+                        self.core.live_by_app.store(self.is_the_persons_app(ctx), Ordering::Release);
                         self.core.watch_live();
                         Ok(json!({"live": rec.live_status()}))
                     }
@@ -3101,7 +3108,8 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             let mut d = UnixStream::connect(&sock).unwrap();
-            writeln!(d, r#"{{"id":1,"method":"record.status"}}"#).unwrap();
+            // still full: the daemon answers with the error and closes, maybe before this is written (EPIPE)
+            let _ = writeln!(d, r#"{{"id":1,"method":"record.status"}}"#);
             if read_reply(&d).get("result").is_some() {
                 break;
             }
@@ -3297,6 +3305,59 @@ mod tests {
         // a new live is not explained by the last one's end
         assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
         assert!(call(&d, "live.status", json!({}))["result"]["ended"].is_null());
+    }
+
+    /// A live a script started (under Allow) while the person's app is open is the script's: the app does not show
+    /// it (it did not start it), so neither its silence nor its closing ends it.
+    #[test]
+    fn a_live_a_script_started_goes_on_with_the_app_open() {
+        let live_stops = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let d = Arc::new(Arc::try_unwrap(d).ok().expect("one owner").with_handler_secret(SECRET.into()));
+        let (ui, _ui_in) = conn(1, my_uid());
+        let (script, _s) = conn(2, my_uid());
+        assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
+        assert!(call_from(&d, &script, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
+        assert!(call_from(&d, &script, "live.start", dest.clone()).get("error").is_none());
+        std::thread::sleep(TEST_UNSEEN * 3);
+        assert_eq!(live_stops.load(Ordering::SeqCst), 0, "the app never asked about it: the script's live goes on");
+        d.connection_closed(1);
+        assert_eq!(live_stops.load(Ordering::SeqCst), 0, "the app closing does not end it either");
+        // the app starting one itself makes it the app's again
+        assert!(call_from(&d, &script, "live.stop", json!({})).get("error").is_none());
+        let (ui2, _u2) = conn(3, my_uid());
+        assert!(call_from(&d, &ui2, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
+        assert!(call_from(&d, &ui2, "live.start", dest).get("error").is_none());
+        let end = Instant::now() + Duration::from_secs(3);
+        while live_stops.load(Ordering::SeqCst) < 2 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(live_stops.load(Ordering::SeqCst), 2, "the app's own live, never asked about, ends");
+    }
+
+    /// A process the kernel did not name (no pid) is nobody: it never renews the app's live, even when the app's own
+    /// process is unknown too. The watcher's times are 2 s and 15 s unless changed.
+    #[test]
+    fn an_unknown_process_never_renews_and_the_watch_times_are_set() {
+        assert_eq!(Daemon::default().core.live_watch, (Duration::from_secs(2), Duration::from_secs(15)));
+        let live_stops = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let d = Arc::new(Arc::try_unwrap(d).ok().expect("one owner").with_handler_secret(SECRET.into()));
+        let (ui, _ui_in) = conn_of(1, my_uid(), None);
+        let (nobody, _n) = conn_of(2, my_uid(), None);
+        assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
+        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
+        let end = Instant::now() + Duration::from_secs(3);
+        while live_stops.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+            call_from(&d, &nobody, "live.status", json!({}));
+        }
+        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "an unknown process asking keeps nothing on");
     }
 
     /// Without the person's app (the terminal, or a script the person allowed), nothing is expected to ask about the

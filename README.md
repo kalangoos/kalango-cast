@@ -164,9 +164,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Transmissão** (página Transmissão, `live.*` no serviço): a gravação vai também para os destinos ligados (YouTube,
   Twitch e outros por RTMPS, ou um servidor RTMP), sem codificar de novo; acaba com a gravação. Começar a transmitir é
   decisão da pessoa: sob `consent = "ask"` só a janela registrada pode (`live.start`). A janela pergunta pela
-  transmissão a cada segundo; se ela para de perguntar por 15 s (travou) ou fecha, o serviço encerra a transmissão e
-  diz por quê (`live.status` traz `ended`, o terminal do `kalango-castd` e a janela mostram). A chave nunca vai para
-  registros nem mensagens.
+  transmissão que ela começou a cada segundo; se para de perguntar por 15 s (travou) ou fecha, o serviço encerra essa
+  transmissão e diz por quê (`live.status` traz `ended`, o terminal do `kalango-castd` e a janela mostram). Uma
+  transmissão que um script começou (sob `consent = "allow"`) é do script: segue com a janela aberta, fechada ou
+  travada. A chave nunca vai para registros nem mensagens.
 - **Legendas ao vivo** (página Legendas): só com a chave ligada o microfone é lido; cada 4 s de fala vira uma legenda
   na tela e, durante uma gravação, uma deixa de `<arquivo>.vtt` ao lado dela (nunca troca um `.vtt` de outro programa;
   se não puder salvar, a página diz por quê). Antes do modelo de voz, um detector de fala treinado (Silero VAD, MIT,
