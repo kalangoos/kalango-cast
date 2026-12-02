@@ -1180,12 +1180,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The copy that runs is sealed: it cannot be written, shrunk or grown, nor its seals changed.
+    /// The copy that runs is sealed: it cannot be written, shrunk or grown, nor its seals changed. The very file
+    /// `director_program` gives (the one `ask_at` runs) is the one checked.
     #[test]
     fn the_copy_that_runs_is_sealed() {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::FileExt as _;
-        let f = sealed_copy(b"#!/bin/sh\necho oi\n").unwrap();
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-seal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("kalango-agente");
+        std::fs::write(&bin, "#!/bin/sh\n# kalango-agente:comando:diretor\necho oi\n").unwrap();
+        let f = director_program(&bin).expect("it has the command");
+        let _ = std::fs::remove_dir_all(&dir);
         // SAFETY: fcntl F_GET_SEALS on our own valid descriptor
         let seals = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GET_SEALS) };
         let all = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
