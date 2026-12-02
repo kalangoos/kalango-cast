@@ -545,5 +545,11 @@
   "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.": "{when} · a gravação parou no meio (o computador, a sessão ou o serviço caiu). Os arquivos fragmentados foram fechados até o último pedaço salvo.",
   "{why}\n\nKalango Cast captures through the compositor's screen-cast, so it needs a KalangoOS (niri) session.": "{why}\n\nO Kalango Cast captura pelo screen-cast do compositor, então precisa de uma sessão do KalangoOS (niri).",
   "…the captions appear here, over the picture.": "…as legendas aparecem aqui, sobre a imagem.",
-  "← → choose · Enter continues": "← → escolhem · Enter continua"
+  "← → choose · Enter continues": "← → escolhem · Enter continua",
+  "This page is not built yet. Meanwhile each setting is where it acts: the output folder, the profile, the sound and the cursor on the Studio; the keys on Control; the recording service's consent in ~/.config/kalango/cast.toml.": "Esta página ainda não foi feita. Enquanto isso, cada ajuste fica onde age: a pasta de saída, o perfil, o som e o cursor no Estúdio; as teclas em Controle; o consentimento do serviço de gravação em ~/.config/kalango/cast.toml.",
+  "Open the recordings folder": "Abrir a pasta das gravações",
+  "Keys and control": "Teclas e controle",
+  "About Kalango Cast": "Sobre o Kalango Cast",
+  "Close the window": "Fechar a janela",
+  "Screen recording and streaming studio of KalangoOS.": "Estúdio de gravação e transmissão de tela do KalangoOS."
 }

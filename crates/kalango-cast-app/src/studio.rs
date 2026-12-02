@@ -94,7 +94,10 @@ impl Section {
     /// What the page needs from the engine that it does not have yet (said on the page, never hidden).
     pub fn missing(self) -> &'static str {
         match self {
-            Section::Studio | Section::Recording | Section::Settings => "",
+            Section::Studio | Section::Recording => "",
+            Section::Settings => tr(
+                "This page is not built yet. Meanwhile each setting is where it acts: the output folder, the profile, the sound and the cursor on the Studio; the keys on Control; the recording service's consent in ~/.config/kalango/cast.toml.",
+            ),
             Section::SceneEditor => tr("The engine has no scenes yet: a scene with its sources and their places comes with the scene editor."),
             Section::Audio => {
                 tr("The engine records the computer's sound and the microphone, but has no live mixer yet (levels, voice isolation, tracks).")
@@ -223,6 +226,84 @@ fn empty_state(icon_name: &'static str, title: &str, body: &str) -> gtk::Box {
     s.set_max_width_chars(46);
     b.append(&s);
     b
+}
+
+/// What the toolbar's menu offers: every entry does something real.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MenuItem {
+    Settings,
+    Folder,
+    Keys,
+    About,
+    Close,
+}
+
+impl MenuItem {
+    const ALL: [MenuItem; 5] = [MenuItem::Settings, MenuItem::Folder, MenuItem::Keys, MenuItem::About, MenuItem::Close];
+
+    fn title(self) -> &'static str {
+        match self {
+            MenuItem::Settings => tr("Settings"),
+            MenuItem::Folder => tr("Open the recordings folder"),
+            MenuItem::Keys => tr("Keys and control"),
+            MenuItem::About => tr("About Kalango Cast"),
+            MenuItem::Close => tr("Close the window"),
+        }
+    }
+}
+
+/// The toolbar's menu: Settings, the recordings folder, the keys (Control), About and closing the window.
+fn menu_popover(
+    button: &gtk::Button,
+    window: &gtk::ApplicationWindow,
+    go: std::rc::Rc<dyn Fn(Section)>,
+    folder: std::rc::Rc<std::cell::RefCell<std::path::PathBuf>>,
+) {
+    let pop = gtk::Popover::new();
+    pop.set_parent(button);
+    pop.add_css_class("app-menu");
+    let col = vbox(2);
+    for item in MenuItem::ALL {
+        let b = gtk::Button::builder().label(item.title()).css_classes(["flat", "app-menu-item"]).build();
+        if let Some(l) = b.child().and_downcast::<gtk::Label>() {
+            l.set_xalign(0.0);
+        }
+        let (pop2, window, go, folder) = (pop.clone(), window.clone(), go.clone(), folder.clone());
+        b.connect_clicked(move |_| {
+            pop2.popdown();
+            match item {
+                MenuItem::Settings => go(Section::Settings),
+                MenuItem::Keys => go(Section::Control),
+                MenuItem::Folder => {
+                    let dir = folder.borrow().clone();
+                    gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir))).launch(Some(&window), gtk::gio::Cancellable::NONE, |_| {});
+                }
+                MenuItem::About => about(&window),
+                MenuItem::Close => window.close(),
+            }
+        });
+        col.append(&b);
+    }
+    pop.set_child(Some(&col));
+    button.connect_clicked(move |_| pop.popup());
+}
+
+/// "Sobre o Kalango Cast": the name, the version, the licence and where the code is.
+fn about(window: &gtk::ApplicationWindow) {
+    let logo = gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)).ok();
+    let d = gtk::AboutDialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .program_name(tr("Kalango Cast"))
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments(tr("Screen recording and streaming studio of KalangoOS."))
+        .license_type(gtk::License::Gpl30)
+        .website(env!("CARGO_PKG_REPOSITORY"))
+        .build();
+    if let Some(t) = logo {
+        d.set_logo(Some(&t));
+    }
+    d.present();
 }
 
 /// The page of a rail destination the engine does not support yet: its title, what it will do and what is missing.
@@ -1082,6 +1163,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         let go = go.clone();
         b.connect_clicked(move |_| go(s));
     }
+    menu_popover(&menu, &window, go.clone(), out_folder.clone());
     if crate::first_use::needed() {
         stack.set_visible_child_name("first-use");
     } else {
@@ -1160,6 +1242,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
 /// The rules of the Studio on top of the sibling apps' sheet (`ui::style`): sizes and colours of the design.
 pub const CSS: &str = r#"
+.app-menu > contents { padding: 6px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
+button.app-menu-item { min-height: 30px; padding: 0 12px; border-radius: 4px; background: transparent; box-shadow: none; }
+button.app-menu-item:hover { background: @k_surface2; }
 .caps { font-size: 10px; font-weight: 600; color: @k_dim; letter-spacing: 0; }
 .accent-text { color: @k_accent_text; }
 .accent-fg { color: @k_accent_text; }
@@ -1235,3 +1320,28 @@ list.sources row { min-height: 40px; border-radius: 6px; padding: 0 4px 0 10px; 
 .teal-fg { color: @k_teal; }
 list.sources row:selected { background: @k_control2; }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every destination drawn but not built says what is missing (never "Ainda não disponível" alone).
+    #[test]
+    fn every_page_not_built_yet_says_what_is_missing() {
+        for s in Section::RAIL.into_iter().chain([Section::Settings]) {
+            let built = matches!(s, Section::Studio | Section::Recording);
+            assert_eq!(s.missing().is_empty(), built, "{s:?}");
+        }
+    }
+
+    /// The toolbar's menu: each entry named, none twice.
+    #[test]
+    fn the_menu_entries_are_named_and_distinct() {
+        let titles: Vec<&str> = MenuItem::ALL.iter().map(|m| m.title()).collect();
+        assert!(titles.iter().all(|t| !t.is_empty()));
+        let mut dedup = titles.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(dedup.len(), titles.len());
+    }
+}
