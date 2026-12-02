@@ -384,24 +384,23 @@ pub fn transition_progress(t: Transition, elapsed_ns: u64) -> f64 {
     a * a * (3.0 - 2.0 * a)
 }
 
-/// What a transition draws at progress `a` on a `w` × `h` canvas, in order: (the old scene's canvas or the new
-/// one's, the part of it, where it goes, its opacity).
-pub fn transition_draws(t: Transition, a: f64, w: u32, h: u32) -> Vec<(bool, Rect, Rect, f32)> {
+/// One draw of a transition: (the new scene's canvas or the old one's, the part of it, where it goes, its opacity).
+pub type TransitionDraw = (bool, Rect, Rect, f32);
+
+/// What a transition draws at progress `a` on a `w` × `h` canvas, in order (at most two draws; none is allocated:
+/// this runs every frame of a transition).
+pub fn transition_draws(t: Transition, a: f64, w: u32, h: u32) -> [Option<TransitionDraw>; 2] {
     let whole = Rect { x: 0, y: 0, width: w, height: h };
     match t {
-        Transition::Cut => vec![(true, whole, whole, 1.0)],
-        Transition::Fade { .. } => vec![(false, whole, whole, 1.0), (true, whole, whole, a as f32)],
+        Transition::Cut => [Some((true, whole, whole, 1.0)), None],
+        Transition::Fade { .. } => [Some((false, whole, whole, 1.0)), Some((true, whole, whole, a as f32))],
         Transition::Slide { .. } => {
             // the new one's left `off` columns come in at the right; the old one's right part slides to the left
             let off = ((a * f64::from(w)).round() as u32).min(w);
-            let mut d = Vec::new();
-            if off < w {
-                d.push((false, Rect { x: off, y: 0, width: w - off, height: h }, Rect { x: 0, y: 0, width: w - off, height: h }, 1.0));
-            }
-            if off > 0 {
-                d.push((true, Rect { x: 0, y: 0, width: off, height: h }, Rect { x: w - off, y: 0, width: off, height: h }, 1.0));
-            }
-            d
+            [
+                (off < w).then(|| (false, Rect { x: off, y: 0, width: w - off, height: h }, Rect { x: 0, y: 0, width: w - off, height: h }, 1.0)),
+                (off > 0).then(|| (true, Rect { x: 0, y: 0, width: off, height: h }, Rect { x: w - off, y: 0, width: off, height: h }, 1.0)),
+            ]
         }
     }
 }
@@ -421,11 +420,13 @@ pub fn layer_crop(source: &Source, crop: Option<Rect>) -> Option<Option<Rect>> {
     }
 }
 
-/// A scene's layers, each with the capture (slot) it draws from.
-type Drawn = Vec<(Layer, usize)>;
+/// A scene's layers, each with the capture (slot) it draws from: shared, never copied (the compositor reads it every
+/// frame).
+type Drawn = Arc<[(Layer, usize)]>;
 
 /// What is on the air: the scene's layers with the capture each draws from, and the scene coming in (its layers, the
-/// transition, when it began).
+/// transition, when it began). Never changed in place: a switch puts a new one in (an `Arc` swap), so the compositor
+/// holds the one it draws without copying it.
 #[derive(Clone, Default)]
 struct Program {
     current: Drawn,
@@ -467,7 +468,7 @@ pub struct SceneCapture {
     shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>>,
     /// Pictures' textures no scene shows any more, for the compositor to delete (in its context).
     retired: Arc<Mutex<Vec<u32>>>,
-    program: Arc<Mutex<Program>>,
+    program: Arc<Mutex<Arc<Program>>>,
     root: ShareRoot,
     node: String,
     cursor: u32,
@@ -502,7 +503,7 @@ impl SceneCapture {
         let frames = Arc::new(AtomicU64::new(0));
         let shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>> = Arc::default();
         let retired: Arc<Mutex<Vec<u32>>> = Arc::default();
-        let program: Arc<Mutex<Program>> = Arc::default();
+        let program: Arc<Mutex<Arc<Program>>> = Arc::default();
         let (root_tx, root_rx) = mpsc::channel::<Result<(ShareRoot, String), String>>();
         let (w, h) = (scene.width, scene.height);
         let compositor = {
@@ -557,17 +558,17 @@ impl SceneCapture {
             frames,
         };
         let layers = out.layers_of(&scene)?;
-        lock(&out.program).current = layers;
+        *lock(&out.program) = Arc::new(Program { current: layers, ..Program::default() });
         Ok(out)
     }
 
     /// The scene's layers, each with the capture of its source (a running one when the source is already captured).
-    fn layers_of(&mut self, scene: &Scene) -> Result<Vec<(Layer, usize)>, String> {
-        let mut out = Vec::new();
+    fn layers_of(&mut self, scene: &Scene) -> Result<Drawn, String> {
+        let mut out = Vec::with_capacity(scene.layers.len());
         for l in &scene.layers {
             out.push((l.clone(), self.slot_for(&l.source)?));
         }
-        Ok(out)
+        Ok(out.into())
     }
 
     /// The capture of `source`: the running one, or a new one (its own context, sharing the compositor's textures).
@@ -649,13 +650,15 @@ impl SceneCapture {
         }
         self.prune();
         let layers = self.layers_of(scene)?;
-        let mut p = lock(&self.program);
+        let mut on_air = lock(&self.program);
+        let mut p = Program::clone(&on_air);
         p.generation += 1;
         if transition == Transition::Cut {
             p.current = layers;
         } else {
             p.next = Some((layers, transition, monotonic_ns()));
         }
+        *on_air = Arc::new(p);
         Ok(())
     }
 
@@ -749,6 +752,35 @@ fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[(usize, Optio
     Ok(())
 }
 
+/// What the compositor keeps from frame to frame so a steady frame allocates nothing: the layers' textures it knows of
+/// (the list only grows, so it is copied only when it grew), and a tick's lists, emptied and filled again.
+struct Scratch {
+    slots: Vec<Arc<Mutex<LayerShared>>>,
+    /// The captures the scenes on the air draw from, each once.
+    used: Vec<usize>,
+    /// Each used capture's frame for this tick.
+    this_tick: Vec<(usize, Option<Buf>)>,
+    /// (capture, texture) let go this tick: each gets a fence once the draws that read it are queued.
+    released: Vec<(usize, usize)>,
+}
+
+impl Scratch {
+    fn new() -> Scratch {
+        // two scenes on the air at most (one coming in), each of at most MAX_LAYERS captures
+        let n = 2 * MAX_LAYERS;
+        Scratch { slots: Vec::with_capacity(4 * n), used: Vec::with_capacity(n), this_tick: Vec::with_capacity(n), released: Vec::with_capacity(n) }
+    }
+
+    /// Catches up with the captures started since the last tick (new ones only come at the end).
+    fn sync_slots(&mut self, shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>) {
+        let all = lock(shared);
+        if all.len() > self.slots.len() {
+            let known = self.slots.len();
+            self.slots.extend(all[known..].iter().cloned());
+        }
+    }
+}
+
 /// The compositor's loop: the encoder's side learns the canvas's format, then gets a canvas every frame until `stop`
 /// (the scene on the air; during a transition, the two scenes mixed).
 #[allow(clippy::too_many_arguments)]
@@ -757,7 +789,7 @@ fn compose(
     h: u32,
     shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>,
     retired: &Mutex<Vec<u32>>,
-    program: &Mutex<Program>,
+    program: &Mutex<Arc<Program>>,
     sink: &mut dyn SceneSink,
     fps: u32,
     stop: &AtomicBool,
@@ -767,6 +799,7 @@ fn compose(
     let step = 1_000_000_000 / u64::from(fps.clamp(1, 240));
     // the canvas handed to the encoder, and the two scenes' own during a transition
     let mut canvases: [Option<u32>; 3] = [None; 3];
+    let mut scratch = Scratch::new();
     let mut next = monotonic_ns();
     while !stop.load(Ordering::Acquire) {
         let now = monotonic_ns();
@@ -780,8 +813,9 @@ fn compose(
         if !sink.wanted(now) {
             continue;
         }
-        let p = lock(program).clone();
-        let slots = lock(shared).clone();
+        // the program on the air, held (not copied) for this tick
+        let p = Arc::clone(&lock(program));
+        scratch.sync_slots(shared);
         let Some(gl) = sink.gl() else {
             sink.failed(tr("The scene has no GPU context"));
             return;
@@ -795,12 +829,14 @@ fn compose(
             *t = *c.get_or_insert_with(|| gl.create_texture(w, h));
         }
         // every capture used now gives its newest frame once (a source in both scenes is read once)
-        let mut used: Vec<usize> = p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i).collect();
+        let Scratch { slots, used, this_tick, released } = &mut scratch;
+        used.clear();
+        used.extend(p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i));
         used.sort_unstable();
         used.dedup();
-        let mut this_tick = Vec::new();
-        let mut released = Vec::new();
-        for i in used {
+        this_tick.clear();
+        released.clear();
+        for &i in used.iter() {
             let Some(sh) = slots.get(i) else { continue };
             // a picture shown for the first time: uploaded now, once (its texture is then its frame for good)
             let picture = lock(sh).picture.take();
@@ -823,29 +859,28 @@ fn compose(
                 gl.wait(f);
             }
             if let Some(pv) = prev {
-                released.push((sh.clone(), pv));
+                released.push((i, pv));
             }
             this_tick.push((i, buf));
         }
         let drawn = match &p.next {
-            None => render(gl, &p.current, &this_tick, tex[0], w, h),
+            None => render(gl, &p.current, this_tick, tex[0], w, h),
             Some((incoming, t, began)) => {
                 let a = transition_progress(*t, now.saturating_sub(*began));
                 if a >= 1.0 {
                     // the transition is over: the new scene is on the air (unless another switch came meanwhile)
                     let mut g = lock(program);
                     if g.generation == p.generation {
-                        g.current = incoming.clone();
-                        g.next = None;
+                        *g = Arc::new(Program { current: incoming.clone(), next: None, generation: p.generation });
                     }
                     drop(g);
-                    render(gl, incoming, &this_tick, tex[0], w, h)
+                    render(gl, incoming, this_tick, tex[0], w, h)
                 } else {
-                    render(gl, &p.current, &this_tick, tex[1], w, h)
-                        .and_then(|_| render(gl, incoming, &this_tick, tex[2], w, h))
+                    render(gl, &p.current, this_tick, tex[1], w, h)
+                        .and_then(|_| render(gl, incoming, this_tick, tex[2], w, h))
                         .and_then(|_| gl.clear(tex[0], w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0))
                         .and_then(|_| {
-                            for (new, part, place, alpha) in transition_draws(*t, a, w, h) {
+                            for (new, part, place, alpha) in transition_draws(*t, a, w, h).into_iter().flatten() {
                                 let src = if new { tex[2] } else { tex[1] };
                                 gl.draw_layer(src, w, h, Some(part), tex[0], w, h, place, alpha, &LayerEffects::NONE).map_err(|e| e.0)?;
                             }
@@ -859,13 +894,14 @@ fn compose(
             return;
         }
         // what the draws read is free once they ran: each texture let go carries a fence for its capture
-        for (sh, pv) in released {
+        for &(i, pv) in released.iter() {
             let f = gl.fence();
-            let old = lock(&sh).released[pv].replace(f);
+            let old = lock(&slots[i]).released[pv].replace(f);
             if let Some(o) = old {
                 gl.drop_fence(o);
             }
         }
+        drop(p);
         sink.frame(&VideoFrame::Texture(TextureFrame { id: tex[0], width: w, height: h }), now);
         frames.fetch_add(1, Ordering::Relaxed);
     }
@@ -1165,17 +1201,20 @@ mod tests {
         assert_eq!(transition_progress(fade, 900_000_000), 1.0);
         let whole = Rect { x: 0, y: 0, width: 1280, height: 720 };
         // a fade: the old scene, then the new one over it at the progress
-        assert_eq!(transition_draws(fade, 0.25, 1280, 720), vec![(false, whole, whole, 1.0), (true, whole, whole, 0.25)]);
+        assert_eq!(transition_draws(fade, 0.25, 1280, 720), [Some((false, whole, whole, 1.0)), Some((true, whole, whole, 0.25))]);
         // a slide at a quarter: the old one's right three quarters on the left, the new one's left quarter on the right
         let d = transition_draws(Transition::Slide { ms: 300 }, 0.25, 1280, 720);
         assert_eq!(
             d,
-            vec![
-                (false, Rect { x: 320, y: 0, width: 960, height: 720 }, Rect { x: 0, y: 0, width: 960, height: 720 }, 1.0),
-                (true, Rect { x: 0, y: 0, width: 320, height: 720 }, Rect { x: 960, y: 0, width: 320, height: 720 }, 1.0),
+            [
+                Some((false, Rect { x: 320, y: 0, width: 960, height: 720 }, Rect { x: 0, y: 0, width: 960, height: 720 }, 1.0)),
+                Some((true, Rect { x: 0, y: 0, width: 320, height: 720 }, Rect { x: 960, y: 0, width: 320, height: 720 }, 1.0)),
             ]
         );
-        assert_eq!(transition_draws(Transition::Slide { ms: 300 }, 1.0, 1280, 720).len(), 1, "at the end, only the new one");
+        let end = transition_draws(Transition::Slide { ms: 300 }, 1.0, 1280, 720);
+        assert_eq!(end.iter().flatten().count(), 1, "at the end, only the new one");
+        assert!(end[1].is_some_and(|(new, ..)| new));
+        assert_eq!(transition_draws(Transition::Cut, 0.0, 1280, 720), [Some((true, whole, whole, 1.0)), None]);
         assert!(Transition::Fade { ms: MAX_TRANSITION_MS + 1 }.check().is_err());
         assert!(Transition::Slide { ms: 320 }.check().is_ok());
         // as the app sends them
