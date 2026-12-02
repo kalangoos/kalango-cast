@@ -409,14 +409,52 @@ fn safe(t: &str) -> String {
 }
 
 /// Draws a scene's shown layers in a `width` × `height` box (the canvas scaled): each a tinted box (turned with its
-/// rotation, cut as its mask), the picked one outlined; with `text`, each with its name. Used by the editor's stage,
-/// the Studio's thumbnails and its Prévia.
+/// rotation, cut as its mask), the picked one outlined; with `text`, each with its name (stacked where two would
+/// meet). Used by the Studio's thumbnails and its Prévia.
 pub fn draw_layers(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[SceneLayer], picked: Option<usize>, text: Option<&gdk::RGBA>) {
-    draw_boxes(cr, width, height, layers, picked.as_slice(), text, true, Format::Landscape);
+    draw_boxes(cr, width, height, layers, picked.as_slice(), text.map(|t| (t, Named::All)), true, Format::Landscape);
+}
+
+/// Which layers' names a drawing of layers writes.
+#[derive(Clone, Copy)]
+enum Named<'a> {
+    /// Every shown layer's (the Studio's Prévia: no layer picked there).
+    All,
+    /// These layers' only (the editor's stage: the picked ones and the one under the pointer, as the design shows
+    /// no names over the canvas).
+    Only(&'a [usize]),
+}
+
+/// The height of a layer's name on a drawing of layers (its line and the gap to the next), px.
+const NAME_LINE: f64 = 16.0;
+
+/// Where the names of `boxes` (each a layer's box on the drawing: x, y, width, height) go: each in its box's top-left
+/// corner, moved down a line at a time while it would meet a name already placed (two full-canvas layers wrote theirs
+/// over each other), and never below its box. `widths` are the names' widths; the result is each name's baseline.
+fn name_spots<const N: usize>(boxes: &[(f64, f64, f64, f64)], widths: &[f64]) -> [Option<(f64, f64)>; N] {
+    let mut out = [None; N];
+    let mut placed: [(f64, f64, f64); N] = [(0.0, 0.0, 0.0); N];
+    let mut n = 0;
+    for (k, (&(x, y, w, h), &tw)) in boxes.iter().zip(widths).enumerate().take(N) {
+        let left = x + 8.0;
+        let mut top = y + 4.0;
+        while placed[..n].iter().any(|&(px, py, pw)| (top - py).abs() < NAME_LINE && left < px + pw && px < left + tw) {
+            top += NAME_LINE;
+        }
+        // a box too short for its name lower down: not written (its box still shows)
+        if top + NAME_LINE > y + h.max(NAME_LINE) || w < 24.0 {
+            continue;
+        }
+        placed[n] = (left, top, tw);
+        n += 1;
+        out[k] = Some((left, top + 13.0));
+    }
+    out
 }
 
 /// As `draw_layers`, each layer where format `format` puts it (the box is that format's canvas scaled); without
-/// `tint`, only the outlines (over the live picture).
+/// `tint`, only the outlines (over the live picture). Names are written (with `text`, as `Named` says) over the boxes,
+/// level, each where [`name_spots`] puts it.
 #[allow(clippy::too_many_arguments)]
 fn draw_boxes(
     cr: &gtk::cairo::Context,
@@ -424,7 +462,7 @@ fn draw_boxes(
     height: f64,
     layers: &[SceneLayer],
     picked: &[usize],
-    text: Option<&gdk::RGBA>,
+    text: Option<(&gdk::RGBA, Named<'_>)>,
     tint: bool,
     format: Format,
 ) {
@@ -452,13 +490,38 @@ fn draw_boxes(
         cr.set_line_width(if on { 2.0 } else { line });
         outline(cr, -w / 2.0 + line / 2.0, -h / 2.0 + line / 2.0, w - line, h - line, l.mask, sw);
         let _ = cr.stroke();
-        if let Some(t) = text.filter(|_| tint) {
-            cr.set_source_rgba(f64::from(t.red()), f64::from(t.green()), f64::from(t.blue()), 0.9);
-            cr.set_font_size(12.0);
-            cr.move_to(-w / 2.0 + 8.0, -h / 2.0 + 18.0);
-            let _ = cr.show_text(&l.title());
-        }
         cr.restore().ok();
+    }
+    if let Some((t, named)) = text.filter(|_| tint) {
+        // the names, level and stacked, in the layers' order (bottom first)
+        const MAX: usize = crate::scenes::MAX_LAYERS;
+        cr.set_font_size(12.0);
+        let mut boxes = [(0.0, 0.0, 0.0, 0.0); MAX];
+        let mut widths = [0.0; MAX];
+        let mut which = [0usize; MAX];
+        let mut n = 0;
+        for (i, l) in layers
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| l.visible && matches!(named, Named::All) || matches!(named, Named::Only(o) if o.contains(i) && l.visible))
+        {
+            if n == MAX {
+                break;
+            }
+            let p = l.place_in(format);
+            boxes[n] = (f64::from(p.x) * sw, f64::from(p.y) * sh, f64::from(p.width) * sw, f64::from(p.height) * sh);
+            widths[n] = cr.text_extents(&l.title()).map_or(80.0, |e| e.x_advance());
+            which[n] = i;
+            n += 1;
+        }
+        let spots = name_spots::<MAX>(&boxes[..n], &widths[..n]);
+        cr.set_source_rgba(f64::from(t.red()), f64::from(t.green()), f64::from(t.blue()), 0.9);
+        for (k, spot) in spots.iter().enumerate().take(n) {
+            if let Some((x, y)) = spot {
+                cr.move_to(x.max(4.0), y.max(13.0));
+                let _ = cr.show_text(&layers[which[k]].title());
+            }
+        }
     }
     cr.restore().ok();
 }
@@ -538,6 +601,8 @@ pub struct Editor {
     guides: RefCell<Vec<Guide>>,
     /// The scene's live preview is on the stage.
     live: Cell<bool>,
+    /// The layer under the pointer on the stage (its name is written).
+    hovered: Cell<Option<usize>>,
     /// The app's "show the preview".
     preview_asked: RefCell<Option<Rc<dyn Fn()>>>,
     /// The layer the inspector's fields show (profile, scene, layer): another one rewrites every field.
@@ -2321,6 +2386,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         snap: Cell::new(true),
         guides: RefCell::new(Vec::new()),
         live: Cell::new(false),
+        hovered: Cell::new(None),
         preview_asked: RefCell::new(None),
         shown: Cell::new(None),
         force_fields: Cell::new(false),
@@ -2910,7 +2976,17 @@ fn wire_stage(ed: &Rc<Editor>) {
         }
         cr.save().ok();
         cr.translate(ox, oy);
-        draw_boxes(cr, bw, bh, &layers, &picked, Some(&text), !e.live.get(), format);
+        // the names of the picked layers and of the one under the pointer only, as the design (never all of them on
+        // top of each other)
+        let mut named = [0usize; crate::scenes::MAX_LAYERS + 1];
+        let mut n = 0;
+        for i in picked.iter().copied().chain(e.hovered.get()) {
+            if n < named.len() && !named[..n].contains(&i) {
+                named[n] = i;
+                n += 1;
+            }
+        }
+        draw_boxes(cr, bw, bh, &layers, &picked, Some((&text, Named::Only(&named[..n]))), !e.live.get(), format);
         cr.restore().ok();
         if layers.is_empty() {
             cr.set_source_rgba(f64::from(text.red()), f64::from(text.green()), f64::from(text.blue()), 0.6);
@@ -3149,6 +3225,22 @@ fn wire_stage(ed: &Rc<Editor>) {
         });
     }
     w.stage.add_controller(click);
+    // the layer under the pointer: its name is written while it is there
+    let motion = gtk::EventControllerMotion::new();
+    let e = ed.clone();
+    motion.connect_motion(move |_, x, y| {
+        let now = e.layer_at(x, y);
+        if e.hovered.replace(now) != now {
+            e.w.stage.queue_draw();
+        }
+    });
+    let e = ed.clone();
+    motion.connect_leave(move |_| {
+        if e.hovered.take().is_some() {
+            e.w.stage.queue_draw();
+        }
+    });
+    w.stage.add_controller(motion);
 }
 
 /// The page's rules.
@@ -3470,5 +3562,26 @@ mod tests {
         assert_eq!(signed(-4.0), "−4");
         assert_eq!(arrow(90.0), "↓");
         assert_eq!(arrow(0.0), "→");
+    }
+
+    /// The critic's stage: two full-canvas layers wrote their names in the same corner, one over the other. Names that
+    /// would meet are stacked a line apart; ones far apart stay in their corners; a box too short for its name
+    /// lower down gets none (its box still shows).
+    #[test]
+    fn names_on_a_drawing_never_overlap() {
+        let full = (0.0, 0.0, 640.0, 360.0);
+        let spots = name_spots::<8>(&[full, full, full], &[90.0, 120.0, 60.0]);
+        let ys: Vec<f64> = spots.iter().take(3).map(|s| s.expect("written").1).collect();
+        assert_eq!(ys, [17.0, 17.0 + NAME_LINE, 17.0 + 2.0 * NAME_LINE], "stacked");
+        assert!(spots.iter().all(|s| s.is_none_or(|(x, _)| x == 8.0)));
+        // a corner box away from the full one: its name in its own corner
+        let spots = name_spots::<8>(&[full, (400.0, 240.0, 240.0, 120.0)], &[90.0, 90.0]);
+        assert_eq!(spots[1], Some((408.0, 257.0)));
+        // two names side by side on the same line do not meet: both stay
+        let spots = name_spots::<8>(&[(0.0, 0.0, 300.0, 100.0), (320.0, 0.0, 300.0, 100.0)], &[90.0, 90.0]);
+        assert_eq!((spots[0].unwrap().1, spots[1].unwrap().1), (17.0, 17.0));
+        // a thin bar under a name already there: no room lower down, so no name
+        let spots = name_spots::<8>(&[(0.0, 0.0, 640.0, 360.0), (0.0, 0.0, 640.0, 20.0)], &[90.0, 90.0]);
+        assert_eq!(spots[1], None);
     }
 }
