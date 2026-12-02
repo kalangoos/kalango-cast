@@ -300,8 +300,11 @@ mod tests {
         let sock = dir.join("kalango").join("cast.sock");
         // `false` ignores its arguments and exits 1: a daemon that cannot start
         let false_bin = ["/bin/false", "/usr/bin/false"].into_iter().map(PathBuf::from).find(|p| p.exists()).expect("false");
+        let t = Instant::now();
         let e = Service::ensure_running(&sock, Some(&false_bin)).err().unwrap();
         assert!(e.contains("castd.log"), "the reason points at the log: {e}");
+        // seen at once: the app holds no copy of the daemon's end of the pair, so the ready byte's wait ends when it exits
+        assert!(t.elapsed() < READY_TIMEOUT, "not after the ready byte's whole wait: {:?}", t.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
