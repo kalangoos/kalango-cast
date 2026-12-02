@@ -1468,17 +1468,23 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     details.set_margin_top(3);
     side.append(&details);
     let inspector = vbox(0);
-    let sections: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
-    let s2 = sections.clone();
+    // the tabs: one section at a time (Transform first), each under its caption
+    let sections = [vbox(0), vbox(0), vbox(0), vbox(0)];
+    let shown = sections.clone();
     let (tabs, _) = crate::ui::widgets::segmented(&[tr("Transform"), tr("Crop"), tr("Mask"), tr("Filters")], move |i| {
-        if let Some(w) = s2.borrow().get(i) {
-            w.grab_focus();
+        for (j, s) in shown.iter().enumerate() {
+            s.set_visible(j == i);
         }
     });
     tabs.add_css_class("ed-seg");
     tabs.set_halign(gtk::Align::Start);
     tabs.set_margin_top(11);
     inspector.append(&tabs);
+    for (i, s) in sections.iter().enumerate() {
+        s.set_visible(i == 0);
+        inspector.append(s);
+    }
+    let [transform_s, crop_s, mask_s, filters_s] = &sections;
     let grid2 = |a: (&str, gtk::Widget), b: (&str, gtk::Widget), top: i32| {
         let r = hbox(8);
         r.set_margin_top(top);
@@ -1488,42 +1494,42 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     };
     let tc = caps(tr("Transform"));
     tc.set_margin_top(14);
-    inspector.append(&tc);
+    transform_s.append(&tc);
     let fields = [
         field(f64::from(CANVAS.0 - 1), 0.0, " px", 150),
         field(f64::from(CANVAS.1 - 1), 0.0, " px", 150),
         field(f64::from(CANVAS.0 * 4), MIN_SIDE, " px", 150),
         field(f64::from(CANVAS.1 * 4), MIN_SIDE, " px", 150),
     ];
-    inspector.append(&grid2(("X", fields[0].entry.clone().upcast()), ("Y", fields[1].entry.clone().upcast()), 8));
-    inspector.append(&grid2((tr("Width"), fields[2].entry.clone().upcast()), (tr("Height"), fields[3].entry.clone().upcast()), 5));
+    transform_s.append(&grid2(("X", fields[0].entry.clone().upcast()), ("Y", fields[1].entry.clone().upcast()), 8));
+    transform_s.append(&grid2((tr("Width"), fields[2].entry.clone().upcast()), (tr("Height"), fields[3].entry.clone().upcast()), 5));
     let rotation = field(360.0, -360.0, "°", 150);
     let mut anchors: Vec<&str> = Placement::ALL.iter().map(|p| tr(p.title())).collect();
     anchors.push(tr("Custom"));
     let anchor = gtk::DropDown::from_strings(&anchors);
     anchor.add_css_class("studio-dd");
     anchor.set_size_request(150, 30);
-    inspector.append(&grid2((tr("Rotation"), rotation.entry.clone().upcast()), (tr("Anchor"), anchor.clone().upcast()), 5));
+    transform_s.append(&grid2((tr("Rotation"), rotation.entry.clone().upcast()), (tr("Anchor"), anchor.clone().upcast()), 5));
     let cc = caps(tr("Crop"));
-    cc.set_margin_top(17);
-    inspector.append(&cc);
+    cc.set_margin_top(14);
+    crop_s.append(&cc);
     let trim = [field(4000.0, 0.0, "", 70), field(4000.0, 0.0, "", 70), field(4000.0, 0.0, "", 70), field(4000.0, 0.0, "", 70)];
     let trow = hbox(8);
     trow.set_margin_top(8);
     for (t, f) in [tr("Top"), tr("Right"), tr("Bottom"), tr("Left")].iter().zip(&trim) {
         trow.append(&labelled(t, &f.entry));
     }
-    inspector.append(&trow);
+    crop_s.append(&trow);
     let mc = caps(tr("Mask"));
-    mc.set_margin_top(17);
-    inspector.append(&mc);
+    mc.set_margin_top(14);
+    mask_s.append(&mc);
     let (mask_seg, masks) = crate::ui::widgets::segmented(&[tr("Rectangle"), tr("Ellipse"), tr("Gradient")], |_| {});
     mask_seg.add_css_class("ed-seg");
     mask_seg.set_halign(gtk::Align::Start);
     mask_seg.set_margin_top(8);
     masks[0].set_tooltip_text(Some(tr("Click again to round the corners: 0, 6, 12, 24 px")));
     masks[2].set_tooltip_text(Some(tr("Click again to turn the fade a quarter")));
-    inspector.append(&mask_seg);
+    mask_s.append(&mask_seg);
     let frow = hbox(8);
     frow.set_margin_top(8);
     let fl = label(tr("Soften the edge"), &["t11", "muted"]);
@@ -1534,13 +1540,13 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     feather.set_draw_value(false);
     feather.set_hexpand(true);
     frow.append(&feather);
-    inspector.append(&frow);
+    mask_s.append(&frow);
     let fc = caps(tr("Filters"));
-    fc.set_margin_top(9);
-    inspector.append(&fc);
+    fc.set_margin_top(14);
+    filters_s.append(&fc);
     let filters = vbox(6);
     filters.set_margin_top(8);
-    inspector.append(&filters);
+    filters_s.append(&filters);
     let add_filter = gtk::MenuButton::builder().css_classes(["flat", "ed-add-filter"]).build();
     {
         let r = hbox(6);
@@ -1550,9 +1556,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     }
     add_filter.set_halign(gtk::Align::Start);
     add_filter.set_margin_top(6);
-    inspector.append(&add_filter);
-    *sections.borrow_mut() =
-        vec![fields[0].entry.clone().upcast(), trim[0].entry.clone().upcast(), masks[0].clone().upcast(), add_filter.clone().upcast()];
+    filters_s.append(&add_filter);
     side.append(&inspector);
     main.append(&side);
     crate::ui::widgets::reflow(&main, 1300, vec![(col.clone().upcast(), 268), (side.clone().upcast(), 340)]);
