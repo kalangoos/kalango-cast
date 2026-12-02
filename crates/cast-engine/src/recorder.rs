@@ -1647,8 +1647,6 @@ mod tests {
         (st, rx)
     }
 
-    /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
-    /// status has the error, and the daemon is told (it sends recording_failed).
     /// The recording of an area with nothing of it on the monitor (or too little to show anything) fails with a
     /// reason: no encoder is opened on the whole monitor instead.
     #[test]
@@ -1707,6 +1705,8 @@ mod tests {
         assert_eq!(o.audio_targets()[0].0, AudioTarget::Mic { source: Some("42".into()) });
     }
 
+    /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
+    /// status has the error, and the daemon is told (it sends recording_failed).
     #[test]
     fn a_failing_video_sink_ends_the_recording_visibly() {
         let told = Arc::new(Mutex::new(Vec::new()));
