@@ -9,6 +9,7 @@
   "A layer's mask angle goes from -360 to 360 degrees": "O ângulo da máscara de uma camada vai de -360 a 360 graus",
   "A layer's mask radius and feather go from 0 to 2000 px": "O raio e a suavização da máscara de uma camada vão de 0 a 2000 px",
   "A layer's opacity goes from 0 to 1": "A opacidade de uma camada vai de 0 a 1",
+  "A layer's place in {format} must be on that canvas and not empty": "O lugar de uma camada em {format} deve estar nessa tela e não ser vazio",
   "A layer's place must be on the canvas and not empty": "O lugar de uma camada deve estar na tela e não ser vazio",
   "A layer's rotation goes from -360 to 360 degrees": "A rotação de uma camada vai de -360 a 360 graus",
   "A layer's temperature and contrast go from -100 to 100": "A temperatura e o contraste de uma camada vão de -100 a 100",

@@ -16,9 +16,11 @@ use gtk::{gdk, glib};
 use crate::model::{Profile, SourceList};
 use crate::planned::{caps, page_root, wrap};
 use crate::scenes::{
-    full, BackgroundBlur, ChromaKey, Collection, ColorFix, Mask, Placement, SceneLayer, SceneSource, Scenes, BLUR_STRENGTH, CANVAS, MAX_LAYERS,
+    canvas_of, full, BackgroundBlur, ChromaKey, Collection, ColorFix, Mask, Placement, SceneLayer, SceneSource, Scenes, BLUR_STRENGTH, CANVAS,
+    MAX_LAYERS,
 };
 use crate::ui::widgets::{hbox, icon, label, line_height, vbox};
+use cast_core::Format;
 
 /// The stage's size, px, and the 9:16 and 1:1 ones: inside their 1 px border, so the boxes are the design's screens
 /// (760 × 428, 241 × 428, 260 × 260).
@@ -270,12 +272,24 @@ fn safe(t: &str) -> String {
 /// rotation, cut as its mask), the picked one outlined; with `text`, each with its name. Used by the editor's stage,
 /// the Studio's thumbnails and its Prévia.
 pub fn draw_layers(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[SceneLayer], picked: Option<usize>, text: Option<&gdk::RGBA>) {
-    draw_boxes(cr, width, height, layers, picked, text, true);
+    draw_boxes(cr, width, height, layers, picked, text, true, Format::Landscape);
 }
 
-/// As `draw_layers`; without `tint`, only the outlines (over the live picture).
-fn draw_boxes(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[SceneLayer], picked: Option<usize>, text: Option<&gdk::RGBA>, tint: bool) {
-    let (sw, sh) = (width / f64::from(CANVAS.0), height / f64::from(CANVAS.1));
+/// As `draw_layers`, each layer where format `format` puts it (the box is that format's canvas scaled); without
+/// `tint`, only the outlines (over the live picture).
+#[allow(clippy::too_many_arguments)]
+fn draw_boxes(
+    cr: &gtk::cairo::Context,
+    width: f64,
+    height: f64,
+    layers: &[SceneLayer],
+    picked: Option<usize>,
+    text: Option<&gdk::RGBA>,
+    tint: bool,
+    format: Format,
+) {
+    let canvas = canvas_of(format);
+    let (sw, sh) = (width / f64::from(canvas.0), height / f64::from(canvas.1));
     let palette = [(0.557, 0.824, 0.765), (0.647, 0.631, 0.886), (0.898, 0.788, 0.549), (0.878, 0.424, 0.459)];
     cr.save().ok();
     cr.rectangle(0.0, 0.0, width, height);
@@ -283,9 +297,10 @@ fn draw_boxes(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[Scene
     let line = if text.is_some() { 1.0 } else { 0.75 };
     for (i, l) in layers.iter().enumerate().filter(|(_, l)| l.visible) {
         let (r, g, b) = palette[i % palette.len()];
-        let (w, h) = (f64::from(l.place.width) * sw, f64::from(l.place.height) * sh);
+        let place = l.place_in(format);
+        let (w, h) = (f64::from(place.width) * sw, f64::from(place.height) * sh);
         cr.save().ok();
-        cr.translate(f64::from(l.place.x) * sw + w / 2.0, f64::from(l.place.y) * sh + h / 2.0);
+        cr.translate(f64::from(place.x) * sw + w / 2.0, f64::from(place.y) * sh + h / 2.0);
         cr.rotate(f64::from(l.rotation).to_radians());
         if tint {
             outline(cr, -w / 2.0, -h / 2.0, w, h, l.mask, sw);
@@ -1933,17 +1948,12 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             e.edit_layer_in(Some(Gesture::Feather), |l| l.mask = l.mask.with_feather(v));
         });
     }
-    // the other formats: the scene's middle part in them, under a veil
-    for (area, aspect) in [(&w.vertical, 9.0 / 16.0), (&w.square, 1.0)] {
+    // the other formats: each layer where that format puts it, under a veil
+    for (area, format) in [(&w.vertical, Format::Vertical), (&w.square, Format::Square)] {
         let e = ed.clone();
         area.set_draw_func(move |_, cr, width, height| {
             let (wd, ht) = (f64::from(width), f64::from(height));
-            let cw = f64::from(CANVAS.1) * aspect;
-            let k = ht / f64::from(CANVAS.1);
-            cr.save().ok();
-            cr.translate(-(f64::from(CANVAS.0) - cw) / 2.0 * k, 0.0);
-            draw_layers(cr, f64::from(CANVAS.0) * k, ht, &e.layers(), None, None);
-            cr.restore().ok();
+            draw_boxes(cr, wd, ht, &e.layers(), None, None, true, format);
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
             cr.rectangle(0.0, 0.0, wd, ht);
             let _ = cr.fill();
@@ -2057,7 +2067,7 @@ fn wire_stage(ed: &Rc<Editor>) {
         let layers = e.layers();
         let picked = e.layer.get();
         let text = area.color();
-        draw_boxes(cr, wd, ht, &layers, picked, Some(&text), !e.live.get());
+        draw_boxes(cr, wd, ht, &layers, picked, Some(&text), !e.live.get(), Format::Landscape);
         if layers.is_empty() {
             cr.set_source_rgba(f64::from(text.red()), f64::from(text.green()), f64::from(text.blue()), 0.6);
             cr.set_font_size(13.0);

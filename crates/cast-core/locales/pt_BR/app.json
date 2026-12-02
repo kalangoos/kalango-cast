@@ -669,6 +669,8 @@
   "in \"Acts within limits\"": "em \"Age dentro dos limites\"",
   "its crop must not be empty": "o corte dela não pode ser vazio",
   "its opacity goes from 0 to 1": "a opacidade dela vai de 0 a 1",
+  "its place in 1:1 must be on that canvas and not empty": "o lugar dela em 1:1 deve estar nessa tela e não ser vazio",
+  "its place in 9:16 must be on that canvas and not empty": "o lugar dela em 9:16 deve estar nessa tela e não ser vazio",
   "its place must be on the canvas and not empty": "o lugar dela deve estar na tela e não ser vazio",
   "kalango-castd did not answer in time": "o kalango-castd não respondeu a tempo",
   "kalango-castd exited right away ({how}); see {log}": "o kalango-castd saiu logo ao iniciar ({how}); veja {log}",

@@ -28,7 +28,7 @@ use std::time::Duration;
 use cast_capture::video::{StreamFormat, VideoCapture, VideoSink};
 use cast_capture::ScreenCast;
 use cast_core::clock::monotonic_ns;
-use cast_core::{fourcc, tr, trf, Rect, Source, TextureFrame, VideoFrame};
+use cast_core::{fourcc, tr, trf, Format, FormatPlaces, Rect, Source, TextureFrame, VideoFrame};
 use cast_encode::gl::{LayerEffects, LayerMask};
 use cast_encode::{Fence, GlContext, ShareRoot};
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,11 @@ pub struct Layer {
     /// The background blurred around the person (a camera's, a window's or a screen's layer; never a picture's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_blur: Option<BackgroundBlur>,
+    /// Where it goes in the other formats a recording makes at the same time (9:16, 1:1), each in that format's canvas
+    /// pixels; a format left out puts it where the whole canvas, fitted to that format and centred, does
+    /// ([`cast_core::formats::fitted_place`]).
+    #[serde(default, skip_serializing_if = "FormatPlaces::is_empty")]
+    pub places: FormatPlaces,
 }
 
 fn opaque() -> f32 {
@@ -169,7 +174,24 @@ pub struct ColorAdjust {
 impl Layer {
     /// A layer of `source` at `place`, as it is (no crop, opaque, no effect).
     pub fn plain(source: Source, place: Rect) -> Layer {
-        Layer { source, place, crop: None, opacity: 1.0, trim: None, rotation: 0.0, mask: None, chroma_key: None, color: None, background_blur: None }
+        Layer {
+            source,
+            place,
+            crop: None,
+            opacity: 1.0,
+            trim: None,
+            rotation: 0.0,
+            mask: None,
+            chroma_key: None,
+            color: None,
+            background_blur: None,
+            places: FormatPlaces::default(),
+        }
+    }
+
+    /// Where it goes in format `f` of a scene whose canvas is `main`: its place there, or the fitted one.
+    pub fn place_in(&self, f: Format, main: (u32, u32)) -> Rect {
+        cast_core::formats::place_in(self.place, &self.places, main, f)
     }
 
     /// How strong its background blur is, when it is blurred at all (on, and stronger than nothing).
@@ -265,9 +287,14 @@ impl Scene {
             return Err(trf("A scene has from 1 to {n} layers", &[("n", MAX_LAYERS.to_string())]));
         }
         for l in &self.layers {
-            let p = l.place;
-            if p.width == 0 || p.height == 0 || p.width > 4 * self.width || p.height > 4 * self.height || p.x >= self.width || p.y >= self.height {
+            if !cast_core::formats::place_fits(l.place, (self.width, self.height)) {
                 return Err(tr("A layer's place must be on the canvas and not empty").into());
+            }
+            // its own places in the other formats, each on that format's canvas (a fitted one always is)
+            for f in Format::ALL {
+                if l.places.get(f).is_some_and(|p| !cast_core::formats::place_fits(p, f.canvas((self.width, self.height)))) {
+                    return Err(trf("A layer's place in {format} must be on that canvas and not empty", &[("format", f.name().to_string())]));
+                }
             }
             if l.crop.is_some_and(|c| c.width == 0 || c.height == 0) {
                 return Err(tr("A layer's crop must not be empty").into());
@@ -1302,6 +1329,43 @@ mod tests {
         .unwrap();
         assert_eq!(s.layers[0].opacity, 1.0);
         assert!(s.layers[0].crop.is_none());
+    }
+
+    #[test]
+    fn a_layers_places_in_the_other_formats_come_in_the_apps_json_and_are_checked() {
+        let monitor = json!({"kind": "monitor", "connector": "DP-1"});
+        let place = json!({"x": 1408, "y": 778, "width": 480, "height": 270});
+        let l: Layer = serde_json::from_value(json!({
+            "source": monitor, "place": place,
+            "places": {"9:16": {"x": 40, "y": 1400, "width": 1000, "height": 480}}
+        }))
+        .unwrap();
+        assert_eq!(l.places.vertical, Some(Rect { x: 40, y: 1400, width: 1000, height: 480 }));
+        assert_eq!(l.place_in(Format::Vertical, (1920, 1080)), Rect { x: 40, y: 1400, width: 1000, height: 480 });
+        // none of its own in 1:1: where the whole canvas fitted and centred puts it
+        assert_eq!(l.place_in(Format::Square, (1920, 1080)), Rect { x: 792, y: 674, width: 270, height: 152 });
+        assert_eq!(l.place_in(Format::Landscape, (1920, 1080)), l.place);
+        // it goes back out as it came in; a layer without any is the JSON of before
+        let again: Layer = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
+        assert_eq!(again, l);
+        assert!(serde_json::to_value(layer(0, 0, 10, 10)).unwrap().get("places").is_none());
+        // a format the engine does not make is refused, not dropped
+        assert!(serde_json::from_value::<Layer>(json!({"source": monitor, "place": place, "places": {"4:5": place}})).is_err());
+        // each of its own places is on its format's canvas and not empty
+        let scene = |places: FormatPlaces| Scene { width: 1920, height: 1080, layers: vec![Layer { places, ..layer(0, 0, 640, 360) }] };
+        let at = |x, y, w, h| Some(Rect { x, y, width: w, height: h });
+        assert_eq!(scene(FormatPlaces { vertical: at(1079, 1919, 10, 10), square: at(0, 0, 4320, 4320) }).check(), Ok(()));
+        let vertical = trf("A layer's place in {format} must be on that canvas and not empty", &[("format", "9:16".into())]);
+        let square = trf("A layer's place in {format} must be on that canvas and not empty", &[("format", "1:1".into())]);
+        for (bad, why) in [
+            (FormatPlaces { vertical: at(1080, 0, 10, 10), square: None }, &vertical),
+            (FormatPlaces { vertical: at(0, 1920, 10, 10), square: None }, &vertical),
+            (FormatPlaces { vertical: at(0, 0, 0, 10), square: None }, &vertical),
+            (FormatPlaces { vertical: None, square: at(0, 1080, 10, 10) }, &square),
+            (FormatPlaces { vertical: None, square: at(0, 0, 4321, 10) }, &square),
+        ] {
+            assert_eq!(scene(bad).check(), Err(why.clone()), "{bad:?}");
+        }
     }
 
     #[test]

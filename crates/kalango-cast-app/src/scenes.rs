@@ -9,7 +9,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use cast_core::i18n::n_;
-use cast_core::{tr, trf, Rect};
+use cast_core::{tr, trf, Format, FormatPlaces, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -96,6 +96,10 @@ pub struct SceneLayer {
     /// The background blurred around the person (a camera's, a screen's or a window's layer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_blur: Option<BackgroundBlur>,
+    /// Where it goes in the 9:16 and 1:1 formats (their canvases' pixels); a format without one shows the 16:9
+    /// canvas fitted and centred there (`cast_core::formats::fitted_place`), until the person lays it out there.
+    #[serde(default, skip_serializing_if = "FormatPlaces::is_empty")]
+    pub places: FormatPlaces,
 }
 
 fn opaque() -> f32 {
@@ -215,6 +219,16 @@ impl SceneLayer {
     pub fn title(&self) -> String {
         self.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| source_name(&self.source))
     }
+
+    /// Where it goes in format `f`: its place there, or where the 16:9 canvas fitted there puts it.
+    pub fn place_in(&self, f: Format) -> Rect {
+        cast_core::formats::place_in(self.place, &self.places, CANVAS, f)
+    }
+}
+
+/// The canvas of format `f` (16:9 is the scene's).
+pub fn canvas_of(f: Format) -> (u32, u32) {
+    f.canvas(CANVAS)
 }
 
 /// A scene: its name and its layers, bottom to top.
@@ -321,6 +335,7 @@ pub fn full(source: SceneSource) -> SceneLayer {
         chroma_key: None,
         color: None,
         background_blur: None,
+        places: FormatPlaces::default(),
     }
 }
 
@@ -479,6 +494,12 @@ fn lenient(mut v: Value) -> Loaded {
                         unsigned(p, keys, u64::from(u32::MAX));
                     }
                 }
+                // the places in the other formats, each read like the 16:9 one
+                if let Some(places) = l.get_mut("places").and_then(Value::as_object_mut) {
+                    for p in places.values_mut() {
+                        unsigned(p, &["x", "y", "width", "height"], u64::from(u32::MAX));
+                    }
+                }
                 if let Some(color) = l.get_mut("chroma_key").and_then(|k| k.get_mut("color")).and_then(Value::as_array_mut) {
                     for c in color.iter_mut() {
                         clamp_unsigned(c, 255);
@@ -554,11 +575,13 @@ pub fn sanitize(l: &mut SceneLayer) {
     let finite = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
     l.opacity = finite(l.opacity, 0.0, 1.0, 1.0);
     l.rotation = finite(l.rotation, -360.0, 360.0, 0.0);
-    l.place.width = l.place.width.clamp(1, CANVAS.0 * 4);
-    l.place.height = l.place.height.clamp(1, CANVAS.1 * 4);
-    // on the canvas, as moving it keeps it: at least a quarter of it (and a pixel) on it
-    l.place.x = l.place.x.min(CANVAS.0 - (l.place.width / 4).clamp(1, CANVAS.0));
-    l.place.y = l.place.y.min(CANVAS.1 - (l.place.height / 4).clamp(1, CANVAS.1));
+    // each format's place on its canvas, as moving it keeps it
+    on_canvas(&mut l.place, CANVAS);
+    for f in [Format::Vertical, Format::Square] {
+        if let Some(Some(p)) = l.places.slot(f) {
+            on_canvas(p, canvas_of(f));
+        }
+    }
     // a crop of nothing shows nothing: the whole source instead
     if l.crop.is_some_and(|c| c.width == 0 || c.height == 0) {
         l.crop = None;
@@ -590,6 +613,16 @@ pub fn sanitize(l: &mut SceneLayer) {
     if let Some(n) = &mut l.name {
         *n = n.chars().take(60).collect();
     }
+}
+
+/// A place kept on a `canvas`, as moving it keeps it: not empty, at most four canvases big, at least a quarter of it
+/// (and a pixel) on the canvas.
+fn on_canvas(p: &mut Rect, canvas: (u32, u32)) {
+    let (w, h) = canvas;
+    p.width = p.width.clamp(1, w * 4);
+    p.height = p.height.clamp(1, h * 4);
+    p.x = p.x.min(w - (p.width / 4).clamp(1, w));
+    p.y = p.y.min(h - (p.height / 4).clamp(1, h));
 }
 
 /// Keeps the scenes in a private file (written aside, then put in place).
@@ -707,10 +740,14 @@ pub fn resolve_source(s: &SceneSource, list: &SourceList) -> Option<Value> {
 /// What the engine would refuse in a layer (as it checks a scene), in English (translate with `tr`), None when it
 /// takes it.
 pub fn layer_problem(l: &SceneLayer) -> Option<&'static str> {
-    let p = l.place;
-    let (w, h) = CANVAS;
-    if p.width == 0 || p.height == 0 || p.width > 4 * w || p.height > 4 * h || p.x >= w || p.y >= h {
+    if !cast_core::formats::place_fits(l.place, CANVAS) {
         return Some(n_("its place must be on the canvas and not empty"));
+    }
+    if l.places.vertical.is_some_and(|p| !cast_core::formats::place_fits(p, canvas_of(Format::Vertical))) {
+        return Some(n_("its place in 9:16 must be on that canvas and not empty"));
+    }
+    if l.places.square.is_some_and(|p| !cast_core::formats::place_fits(p, canvas_of(Format::Square))) {
+        return Some(n_("its place in 1:1 must be on that canvas and not empty"));
     }
     if l.crop.is_some_and(|c| c.width == 0 || c.height == 0) {
         return Some(n_("its crop must not be empty"));
@@ -745,6 +782,9 @@ pub fn resolve(scene: &SceneDef, list: &SourceList) -> Result<Value, String> {
 /// A layer as the engine takes it (its effects only when they change something).
 pub fn layer_json(l: &SceneLayer, source: Value) -> Value {
     let mut v = json!({"source": source, "place": l.place, "opacity": l.opacity});
+    if !l.places.is_empty() {
+        v["places"] = json!(l.places);
+    }
     if let Some(c) = l.crop {
         v["crop"] = json!(c);
     }
@@ -915,6 +955,50 @@ mod tests {
         wild.background_blur = Some(BackgroundBlur { on: true, strength: f32::NAN });
         sanitize(&mut wild);
         assert_eq!(wild.background_blur.map(|b| b.strength), Some(BLUR_STRENGTH));
+    }
+
+    #[test]
+    fn a_layers_places_in_the_other_formats_are_kept_brought_onto_their_canvases_and_reach_the_engine() {
+        let mut l = SceneLayer { place: Placement::CornerBottomRight.rect(), ..full(SceneSource::Monitor { connector: "DP-1".into() }) };
+        // none of its own: the 16:9 canvas fitted, and nothing is sent for them (the engine fits it the same way)
+        assert_eq!(l.place_in(Format::Square), Rect { x: 792, y: 674, width: 270, height: 152 });
+        assert!(layer_json(&l, json!({"kind": "monitor", "connector": "DP-1"})).get("places").is_none());
+        // its own in 9:16: that one there, the 16:9 and the 1:1 ones as they were
+        l.places.vertical = Some(Rect { x: 792, y: 1500, width: 270, height: 152 });
+        assert_eq!(l.place_in(Format::Vertical), Rect { x: 792, y: 1500, width: 270, height: 152 });
+        assert_eq!(
+            (l.place_in(Format::Landscape), l.place_in(Format::Square)),
+            (Placement::CornerBottomRight.rect(), Rect { x: 792, y: 674, width: 270, height: 152 })
+        );
+        // out of its canvas (a hand-edited file): brought onto it as the 16:9 one is
+        l.places.square = Some(Rect { x: 5000, y: 0, width: 400, height: 0 });
+        assert_eq!(layer_problem(&l), Some("its place in 1:1 must be on that canvas and not empty"));
+        sanitize(&mut l);
+        assert_eq!(l.places.square, Some(Rect { x: 1080 - 100, y: 0, width: 400, height: 1 }));
+        assert_eq!(layer_problem(&l), None);
+        // the engine reads them as the app sends them, and takes them
+        let v =
+            resolve(&SceneDef { name: "Formatos".into(), layers: vec![full(SceneSource::Monitor { connector: "DP-1".into() }), l.clone()] }, &list())
+                .unwrap();
+        assert_eq!(v["layers"][1]["places"]["9:16"], json!({"x": 792, "y": 1500, "width": 270, "height": 152}));
+        let engine: cast_engine::scene::Scene = serde_json::from_value(v).expect("the engine reads the app's places");
+        engine.check().expect("and takes them");
+        assert_eq!(engine.layers[1].place_in(Format::Vertical, CANVAS), Rect { x: 792, y: 1500, width: 270, height: 152 });
+        // one without places: the engine fits it where the app's stage shows it
+        let whole = full(SceneSource::Monitor { connector: "DP-1".into() });
+        assert_eq!(engine.layers[0].place_in(Format::Vertical, CANVAS), whole.place_in(Format::Vertical));
+        assert_eq!(whole.place_in(Format::Vertical), Rect { x: 0, y: 656, width: 1080, height: 608 });
+        // kept in the file and read back, a negative number brought to 0 as the 16:9 place's
+        let text = json!({"collections": {"work": {"scenes": [{"name": "F", "layers": [{
+            "source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "places": {"9:16": {"x": -30, "y": 400.4, "width": 1080, "height": 608}}
+        }]}]}}});
+        let path = scratch("cenas-formatos");
+        std::fs::write(&path, text.to_string()).unwrap();
+        let got = load(&path);
+        assert_eq!(got.left_out, 0);
+        assert_eq!(got.scenes.collections["work"].scenes[0].layers[0].places.vertical, Some(Rect { x: 0, y: 400, width: 1080, height: 608 }));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     fn list() -> SourceList {
