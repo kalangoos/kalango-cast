@@ -10,7 +10,10 @@
 //! screen and the microphone. With `consent = "ask"` (the default; `$XDG_CONFIG_HOME/kalango/cast.toml`), `record.start`
 //! answers error -32001 `consent_required` and gives a one-time approval code only to the daemon's own trusted
 //! channel (the [`Hook`], which `kalango-castd` prints on the person's terminal); the person runs
-//! `kalango-cast approve CODE`, and the same `record.start` is then accepted once. This stops clients that cannot see
+//! `kalango-cast approve CODE`, and the same `record.start` is then accepted once, for the program that asked: the same
+//! process (pid and start), or one that names the request with the `request_id` its error carried (`params.request_id`,
+//! sent on the socket, never typed: `kalango-cast rpc record.start` keeps it in memory and asks again by itself while
+//! it waits). A request that names one never makes a new request. This stops clients that cannot see
 //! the terminal (agents through kalangod, scripts); it does **not** stop a hostile program of the same user that can
 //! read the terminal or the daemon's memory.
 //!
@@ -1053,13 +1056,18 @@ impl Daemon {
                     *slot = None;
                     return Ok(Some(used));
                 }
+                // asked already, still waiting: no new code, no new notice
+                Some(p) if !p.approved && p.fingerprint == fingerprint && theirs(p) => {}
+                // a request that names one (a client asking again while it waits) never makes a new one: it would
+                // replace whatever another program asked meanwhile
+                _ if shown_id.is_some() => {
+                    return Err((-32000, tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again").to_string()))
+                }
                 // the same request from another program: the person's answer is not for it (it gets no code and no id,
                 // and the held one stays)
                 Some(p) if p.fingerprint == fingerprint && !theirs(p) => {
                     return Err((CONSENT_REQUIRED, tr("This request waits for the person's answer and is the one of the program that asked it (from another process, send it with its request_id)").to_string()));
                 }
-                // asked already, still waiting: no new code, no new notice
-                Some(p) if !p.approved && p.fingerprint == fingerprint => {}
                 // a new request, on a daemon whose handler is not registered (yet): it waits for one, once
                 _ if handler_only && !self.has_handler() => {
                     drop(slot);
@@ -1173,8 +1181,7 @@ impl Daemon {
             return Err(invalid());
         }
         p.approved = true;
-        let approved_id = p.id.clone();
-        Ok(json!({"approved": true, "request_id": approved_id}))
+        Ok(json!({"approved": true}))
     }
 
     /// The person said no: the held request is dropped (a new `record.start` asks again, with a new code).
@@ -2866,7 +2873,12 @@ mod tests {
         assert_eq!(stolen["error"]["code"], CONSENT_REQUIRED, "{stolen}");
         let mut with_wrong = params.clone();
         with_wrong["request_id"] = json!("0123456789abcdef");
-        assert_eq!(call_from(&d, &other, "record.start", with_wrong)["error"]["code"], CONSENT_REQUIRED);
+        let wrong = call_from(&d, &other, "record.start", with_wrong);
+        assert_eq!(
+            wrong["error"]["message"],
+            tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again"),
+            "{wrong}"
+        );
         // whoever shows the id (the program that asked, run again) does
         let mut shown = params.clone();
         shown["request_id"] = json!(id);
@@ -2880,6 +2892,42 @@ mod tests {
         assert_eq!(call_from(&d, &third, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
         // the program that asked uses it again with no id: it is its own (checked below, after the unknown ones)
         assert_ne!(call_from(&d, &asker, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client asking again while it waits names its request (`request_id`, kept in its memory): such a request never
+    /// makes a new one, which would replace whatever another program asked meanwhile, and a stale or wrong id is told so.
+    #[test]
+    fn a_request_that_names_one_never_makes_a_new_one() {
+        let dir = scratch("retry-id");
+        let (d, log) = daemon(Consent::Ask);
+        let gone = tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again");
+        let (cli, _c) = conn(1, my_uid());
+        let (other, _o) = conn(2, my_uid());
+        let a = start_params(&dir.join("a.mp4"));
+        let first = call_from(&d, &cli, "record.start", a.clone());
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let mut again = a.clone();
+        again["request_id"] = json!(id);
+        // waiting: the same answer, no new code
+        assert_eq!(call_from(&d, &cli, "record.start", again.clone())["error"]["data"]["request_id"], id.as_str());
+        assert_eq!(log.lock().unwrap().len(), 1);
+        // with that id, other parameters are not that request (and never replace it)
+        let mut changed = start_params(&dir.join("b.mp4"));
+        changed["request_id"] = json!(id);
+        assert_eq!(call_from(&d, &cli, "record.start", changed)["error"]["message"], gone);
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(id.clone()), "the held request stays");
+        // another program's request replaces it meanwhile: asking again with the old id is told so and replaces nothing
+        let theirs = call_from(&d, &other, "record.start", start_params(&dir.join("c.mp4")));
+        let their_id = theirs["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let r = call_from(&d, &cli, "record.start", again.clone());
+        assert_eq!(r["error"]["message"], gone, "{r}");
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(their_id), "the other program's request stays");
+        assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 2, "no third code");
+        // nothing held at all: the same
+        *lock(&d.pending) = None;
+        assert_eq!(call_from(&d, &cli, "record.start", again)["error"]["message"], gone);
+        assert!(lock(&d.pending).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2915,7 +2963,7 @@ mod tests {
         let first = call_from(&d, &asker, "record.start", params.clone());
         let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
         let ok = approve(&d, &token_of(&log));
-        assert_eq!(ok["result"]["request_id"], id.as_str(), "the approval says the request's id");
+        assert_eq!(ok["result"], json!({"approved": true}), "the id is not handed to whoever approves (a terminal)");
         // the same pid, another process (it started later)
         let (thief, _t) = conn(1, my_uid());
         let thief = ConnCtx { start: Some(2), ..thief };

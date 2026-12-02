@@ -71,8 +71,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   um cliente do socket não começa a gravar sozinho: recebe `consent_required` (erro -32001); o código de uso único
   (válido 120 s, cancelado após 5 erros, só para aquele pedido) aparece **apenas** no terminal do `kalango-castd`
   (o `Hook` do daemon), e a pessoa roda `kalango-cast approve CÓDIGO`; o mesmo `record.start` passa uma vez, para o
-  programa que pediu (o mesmo processo; um processo que já saiu, como um `kalango-cast rpc` repetido, manda o pedido de
-  novo com o `"request_id"` que o `approve` mostra e que veio no erro). O
+  programa que pediu: o mesmo processo (pid e início), ou quem manda no pedido o `"request_id"` que veio no erro, **pelo
+  socket, nunca digitado** (um argumento fica em `/proc/<pid>/cmdline`, que qualquer processo lê, e no histórico do
+  shell). O `kalango-cast rpc record.start` faz isso sozinho: espera no próprio processo e pede de novo a cada segundo,
+  com o id guardado na memória, até a pessoa responder ou o pedido acabar; o `approve` não mostra o id. Um pedido que
+  traz um `request_id` nunca vira um pedido novo (não troca o que outro programa pediu enquanto isso). O
   `kalango-cast record` na linha de comando é a própria pessoa pedindo e não passa por isso.
 - **Consentimento pela janela (feito, com autenticação por segredo)**: a `kalango-cast-app` se registra como **quem
   trata o consentimento** (`consent.handler.register`). Enquanto ela está registrada, o código e a descrição do
@@ -178,8 +181,8 @@ target/release/kalango-cast record --area DP-1:100,100,1280x720 --codec hevc --o
 target/release/kalango-cast caps                            # codificadores desta máquina
 
 target/release/kalango-castd &                              # o serviço
-target/release/kalango-cast rpc record.start '{"source":{"kind":"monitor","connector":"DP-1"},"path":"'"$HOME"'/Videos/a.mp4"}'   # consent_required: o código aparece no terminal do kalango-castd
-target/release/kalango-cast approve CÓDIGO                  # a pessoa aprova; repita o record.start
+target/release/kalango-cast rpc record.start '{"source":{"kind":"monitor","connector":"DP-1"},"path":"'"$HOME"'/Videos/a.mp4"}'   # consent_required: o código aparece no terminal do kalango-castd, e este comando espera
+target/release/kalango-cast approve CÓDIGO                  # a pessoa aprova (outro terminal); o record.start que espera segue sozinho
 target/release/kalango-cast rpc record.status
 target/release/kalango-cast rpc record.stop
 ```

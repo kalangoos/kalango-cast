@@ -57,6 +57,7 @@
   "This recording cannot be paused": "Esta gravação não pode ser pausada",
   "This recording does not take markers": "Esta gravação não aceita marcadores",
   "This recording has no replay buffer": "Esta gravação não tem buffer de replay",
+  "This request is no longer waiting: it was answered, replaced or has expired. Ask again": "Este pedido não está mais esperando: foi respondido, trocado ou expirou. Peça de novo",
   "This request waits for the person's answer and is the one of the program that asked it (from another process, send it with its request_id)": "Este pedido espera a resposta da pessoa e é do programa que o fez (de outro processo, mande-o com o seu request_id)",
   "Too many connections": "Conexões demais",
   "Unknown method": "Método desconhecido",

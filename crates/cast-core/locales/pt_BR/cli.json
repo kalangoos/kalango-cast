@@ -1,5 +1,5 @@
 {
-  "Approved: the held recording may start now. The program that asked starts it; from another process, send the same request with \"request_id\": \"{id}\"": "Aprovado: a gravação retida pode começar agora. O programa que pediu a começa; de outro processo, mande o mesmo pedido com \"request_id\": \"{id}\"",
+  "Approved: the program that asked can start the held recording now (a waiting kalango-cast rpc record.start does it by itself)": "Aprovado: o programa que pediu já pode começar a gravação retida (um kalango-cast rpc record.start que espera faz isso sozinho)",
   "DBUS_ADDRESS": "ENDEREÇO_DBUS",
   "Done: {path} · {dur} s · {frames} frames · {dropped} dropped · {mb} MB · {frags} fragments · encode {enc} ms (max {encmax}) · latency {lat} ms (max {latmax}) · CPU {cpu} % · RSS {rss} MB": "Pronto: {path} · {dur} s · {frames} quadros · {dropped} perdidos · {mb} MB · {frags} fragmentos · codificação {enc} ms (máx. {encmax}) · latência {lat} ms (máx. {latmax}) · CPU {cpu} % · RSS {rss} MB",
   "Downloading OpenH264 from Cisco (openh264.org); Cisco licenses the H.264 patents for its binary.": "Baixando o OpenH264 da Cisco (openh264.org); a Cisco licencia as patentes do H.264 para o binário dela.",
@@ -9,6 +9,7 @@
   "Recording {w}×{h} with {encoder} ({device}{zc}) to {path}": "Gravando {w}×{h} com {encoder} ({device}{zc}) em {path}",
   "The held recording request was replaced by a different one; its code no longer works": "O pedido de gravação em espera foi trocado por outro; o código dele não vale mais",
   "Verified and installed": "Conferido e instalado",
+  "Waiting for the person's approval (in Kalango Cast, or with kalango-cast approve CODE on the terminal of kalango-castd)…": "Esperando a aprovação da pessoa (no Kalango Cast, ou com kalango-cast approve CÓDIGO no terminal do kalango-castd)…",
   "XDG_RUNTIME_DIR is not set: pass --socket": "XDG_RUNTIME_DIR não está definido: use --socket",
   "fragments": "fragmentos",
   "listening on": "escutando em",

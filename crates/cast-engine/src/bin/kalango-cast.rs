@@ -12,7 +12,9 @@
 //! kalango-cast rpc MÉTODO [JSON] [--socket CAMINHO]
 //! kalango-cast approve CÓDIGO [--socket CAMINHO]
 //! ```
-//! `record` runs the engine in this process (Ctrl+C stops early); `rpc` talks to kalango-castd.
+//! `record` runs the engine in this process (Ctrl+C stops early); `rpc` talks to kalango-castd. `rpc record.start`
+//! held for the person's approval waits for it in this process and asks again by itself (the request's id never has to
+//! be typed).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -217,6 +219,32 @@ fn record(args: &[String]) {
     }
 }
 
+/// How often a held `record.start` is asked again while the person decides.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+
+/// The longest a held `record.start` is waited for (an approval request lives 120 s; the daemon says when it ended).
+const LONGEST_WAIT: Duration = Duration::from_secs(130);
+
+/// `record.start` held for the person's approval (`reply` is its first answer): this process waits and asks again
+/// every [`ASK_AGAIN`] with the request's id, kept in memory and sent on the socket only (never an argument, which
+/// any process could read in `/proc/<pid>/cmdline` and which lands in the shell's history), until the person answers
+/// or the request ends. Returns the last answer.
+fn wait_for_approval(socket: &std::path::Path, mut params: serde_json::Value, mut reply: serde_json::Value) -> serde_json::Value {
+    let held = |r: &serde_json::Value| r["error"]["code"] == cast_engine::rpc::CONSENT_REQUIRED;
+    let Some(id) = reply["error"]["data"]["request_id"].as_str().filter(|_| held(&reply)).map(str::to_string) else { return reply };
+    eprintln!("{}", tr("Waiting for the person's approval (in Kalango Cast, or with kalango-cast approve CODE on the terminal of kalango-castd)…"));
+    params["request_id"] = serde_json::json!(id);
+    let end = std::time::Instant::now() + LONGEST_WAIT;
+    while held(&reply) && std::time::Instant::now() < end {
+        std::thread::sleep(ASK_AGAIN);
+        match cast_engine::rpc::request(socket, "record.start", params.clone()) {
+            Ok(v) => reply = v,
+            Err(e) => fail(format!("{}: {e}", socket.display())),
+        }
+    }
+    reply
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else { usage() };
@@ -256,13 +284,9 @@ fn main() {
                 .or_else(cast_engine::rpc::default_socket)
                 .unwrap_or_else(|| fail("XDG_RUNTIME_DIR"));
             match cast_engine::rpc::request(&socket, "consent.approve", serde_json::json!({"token": token})) {
-                Ok(v) if v.get("error").is_none() => eprintln!(
-                    "{}",
-                    trf(
-                        "Approved: the held recording may start now. The program that asked starts it; from another process, send the same request with \"request_id\": \"{id}\"",
-                        &[("id", v["result"]["request_id"].as_str().unwrap_or_default().to_string())]
-                    )
-                ),
+                Ok(v) if v.get("error").is_none() => {
+                    eprintln!("{}", tr("Approved: the program that asked can start the held recording now (a waiting kalango-cast rpc record.start does it by itself)"))
+                }
                 Ok(v) => fail(v["error"]["message"].as_str().unwrap_or("error")),
                 Err(e) => fail(format!("{}: {e}", socket.display())),
             }
@@ -281,8 +305,11 @@ fn main() {
                 .map(PathBuf::from)
                 .or_else(cast_engine::rpc::default_socket)
                 .unwrap_or_else(|| fail("XDG_RUNTIME_DIR"));
-            match cast_engine::rpc::request(&socket, method, params) {
-                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+            match cast_engine::rpc::request(&socket, method, params.clone()) {
+                Ok(v) => {
+                    let v = if method == "record.start" { wait_for_approval(&socket, params, v) } else { v };
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default())
+                }
                 Err(e) => fail(format!("{}: {e}", socket.display())),
             }
         }

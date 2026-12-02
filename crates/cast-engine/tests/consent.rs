@@ -209,3 +209,91 @@ fn a_daemon_the_app_started_never_writes_a_code_to_its_log() {
     assert!(text.contains("kalango-castd"), "the log is written (the daemon's other lines are there): {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const CLI: &str = env!("CARGO_BIN_EXE_kalango-cast");
+
+/// Whether `text` holds a run of exactly 16 hex digits (a request's id).
+fn has_id(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_hexdigit()).any(|w| w.len() == 16)
+}
+
+/// The arguments of every process that runs one of our programs, as `/proc/<pid>/cmdline` shows them to any process.
+fn our_command_lines() -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(raw) = std::fs::read(e.path().join("cmdline")) else { continue };
+        let text = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if text.contains(CLI) || text.contains(CASTD) {
+            out.push((pid, text));
+        }
+    }
+    out
+}
+
+/// The terminal flow: `kalango-cast rpc record.start` is held, waits in its own process and asks again by itself with
+/// the request's id, which it keeps in memory: while it waits, no command line of any of our processes (which any
+/// process can read) holds the id; the person approves with `kalango-cast approve CODE`, whose message has no id
+/// either, and the waiting program goes on (here to the compositor nobody runs, which fails: not a consent error).
+#[test]
+fn the_terminal_flow_never_puts_the_request_id_on_a_command_line() {
+    let dir = scratch("cli");
+    let daemon = castd(&dir, None);
+    wait_for_socket(&dir);
+    let params = record_params(&dir, "a.mp4").to_string();
+    let mut cli = Command::new(CLI)
+        .args(["rpc", "record.start", &params, "--socket"])
+        .arg(socket(&dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // the person reads the code on the daemon's terminal
+    let end = Instant::now() + Duration::from_secs(10);
+    let code = loop {
+        if let Some(c) = std::fs::read_to_string(dir.join("castd.log")).ok().as_deref().and_then(code_in) {
+            break c;
+        }
+        assert!(Instant::now() < end, "no code on the daemon's terminal");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // while the program waits, nobody finds the id on a command line
+    let mut scans = 0;
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        let lines = our_command_lines();
+        assert!(lines.iter().any(|(pid, _)| *pid == cli.id()), "the waiting program is seen");
+        for (pid, text) in lines {
+            assert!(!text.contains("request_id") && !has_id(&text), "process {pid}: {text}");
+        }
+        scans += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(cli.try_wait().unwrap().is_none(), "it waits for the person");
+    // the person approves on the terminal
+    let approved = Command::new(CLI).args(["approve", &code, "--socket"]).arg(socket(&dir)).output().unwrap();
+    assert!(approved.status.success(), "{approved:?}");
+    let said = String::from_utf8_lossy(&approved.stderr);
+    assert!(!has_id(&said) && !said.contains("request_id"), "{said}");
+    // the waiting program goes on by itself
+    let t = Instant::now();
+    let end = t + Duration::from_secs(10);
+    while cli.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the program did not go on after the approval");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let went_on = t.elapsed();
+    let mut out = String::new();
+    cli.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    let mut err = String::new();
+    cli.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let reply: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_ne!(reply["error"]["code"], -32001, "past the person's consent: {reply}");
+    assert_eq!(reply["error"]["code"], -32000, "it went on to the compositor, which is not there: {reply}");
+    assert!(!has_id(&err) && !has_id(&out), "the id is never printed: {err} {out}");
+    assert!(went_on < Duration::from_secs(3), "asked again about every second: {went_on:?}");
+    eprintln!("{scans} scans of every command line found no id; the program went on {went_on:?} after the approval");
+    stop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
+}
