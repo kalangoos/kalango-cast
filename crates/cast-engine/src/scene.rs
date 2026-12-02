@@ -5,6 +5,12 @@
 //! masked, chroma keyed, colour adjusted, with an opacity; bottom to top, one draw each) and hands the canvas to the
 //! encoder as a frame. No frame goes through the CPU.
 //!
+//! A source lost during a recording (a window closed, a camera unplugged, its PipeWire node gone) does not end it: one
+//! closed window must not end a live show. Its layer is no longer drawn (what is under it shows, never a frozen
+//! picture), it is logged, listed in [`LostSources`] (the recording's status) and told at once (the daemon's event).
+//! A capture is never moved to another node; the next switch to a scene that shows the source captures it anew, under
+//! the same checks as any switch (a window still the approved app's), and it leaves the list.
+//!
 //! A picture (a background, a name tag) is no capture: its file is read once when the layer first appears, and the
 //! compositor uploads it once as a texture of its own, drawn with its transparency over the layers under it (frames of
 //! the screen are opaque).
@@ -267,10 +273,67 @@ struct LayerShared {
     picture: Option<cast_core::picture::Picture>,
     /// A picture no scene on the air shows any more: its texture goes (the compositor deletes it).
     retired: bool,
+    /// Its capture ended on its own (the source went away): nothing of it is drawn any more.
+    lost: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A source of a scene whose capture ended on its own during the recording.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LostSource {
+    /// The source as it is captured (an area's monitor, for an area: one capture serves the monitor and its areas).
+    pub source: Source,
+    /// Why, as the capture says it.
+    pub error: String,
+}
+
+/// Who is told at once that a scene's source was lost (the daemon: an event for the person's app). Its `Debug` says
+/// nothing of it: it is no part of what a request asks for.
+#[derive(Clone)]
+pub struct LostNotify(pub Arc<dyn Fn(&LostSource) + Send + Sync>);
+
+impl std::fmt::Debug for LostNotify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LostNotify")
+    }
+}
+
+/// The sources a scene recording lost and has not captured again (shared with its status), and who is told at once.
+#[derive(Clone, Default)]
+pub struct LostSources {
+    list: Arc<Mutex<Vec<LostSource>>>,
+    notify: Option<LostNotify>,
+}
+
+impl LostSources {
+    pub fn new(notify: Option<LostNotify>) -> LostSources {
+        LostSources { list: Arc::default(), notify }
+    }
+
+    /// The sources lost now (oldest first).
+    pub fn now(&self) -> Vec<LostSource> {
+        lock(&self.list).clone()
+    }
+
+    /// `l` was lost: listed (once per source, the newest reason) and told.
+    fn lose(&self, l: LostSource) {
+        {
+            let mut list = lock(&self.list);
+            list.retain(|o| o.source != l.source);
+            list.push(l.clone());
+        }
+        if let Some(n) = &self.notify {
+            (n.0)(&l);
+        }
+    }
+
+    /// `source` is captured again.
+    fn found(&self, source: &Source) {
+        lock(&self.list).retain(|o| &o.source != source);
+    }
 }
 
 /// The capture thread's side of a layer: each frame copied into a texture of the share group.
@@ -279,6 +342,16 @@ struct LayerSink {
     shared: Arc<Mutex<LayerShared>>,
     /// The layer's capture hands DMA-BUF frames (no copy through memory).
     dmabuf: Arc<AtomicBool>,
+    /// What it captures, and where its end is told.
+    source: Source,
+    lost: LostSources,
+}
+
+/// A layer's capture ended on its own: nothing more of it is drawn, and it is logged, listed and told.
+fn lose_layer(shared: &Mutex<LayerShared>, lost: &LostSources, source: &Source, why: &str) {
+    lock(shared).lost = true;
+    eprintln!("{} {source:?}: {why}", tr("A source of the scene was lost, the recording goes on without it:"));
+    lost.lose(LostSource { source: source.clone(), error: why.to_string() });
 }
 
 impl VideoSink for LayerSink {
@@ -338,8 +411,10 @@ impl VideoSink for LayerSink {
         }
     }
 
+    /// The capture is over (its node went away, the link could not be made, a callback panicked): the recording goes
+    /// on without this layer.
     fn failed(&mut self, why: &str) {
-        eprintln!("{}: {why}", tr("scene layer"));
+        lose_layer(&self.shared, &self.lost, &self.source, why);
     }
 }
 
@@ -384,24 +459,23 @@ pub fn transition_progress(t: Transition, elapsed_ns: u64) -> f64 {
     a * a * (3.0 - 2.0 * a)
 }
 
-/// What a transition draws at progress `a` on a `w` × `h` canvas, in order: (the old scene's canvas or the new
-/// one's, the part of it, where it goes, its opacity).
-pub fn transition_draws(t: Transition, a: f64, w: u32, h: u32) -> Vec<(bool, Rect, Rect, f32)> {
+/// One draw of a transition: (the new scene's canvas or the old one's, the part of it, where it goes, its opacity).
+pub type TransitionDraw = (bool, Rect, Rect, f32);
+
+/// What a transition draws at progress `a` on a `w` × `h` canvas, in order (at most two draws; none is allocated:
+/// this runs every frame of a transition).
+pub fn transition_draws(t: Transition, a: f64, w: u32, h: u32) -> [Option<TransitionDraw>; 2] {
     let whole = Rect { x: 0, y: 0, width: w, height: h };
     match t {
-        Transition::Cut => vec![(true, whole, whole, 1.0)],
-        Transition::Fade { .. } => vec![(false, whole, whole, 1.0), (true, whole, whole, a as f32)],
+        Transition::Cut => [Some((true, whole, whole, 1.0)), None],
+        Transition::Fade { .. } => [Some((false, whole, whole, 1.0)), Some((true, whole, whole, a as f32))],
         Transition::Slide { .. } => {
             // the new one's left `off` columns come in at the right; the old one's right part slides to the left
             let off = ((a * f64::from(w)).round() as u32).min(w);
-            let mut d = Vec::new();
-            if off < w {
-                d.push((false, Rect { x: off, y: 0, width: w - off, height: h }, Rect { x: 0, y: 0, width: w - off, height: h }, 1.0));
-            }
-            if off > 0 {
-                d.push((true, Rect { x: 0, y: 0, width: off, height: h }, Rect { x: w - off, y: 0, width: off, height: h }, 1.0));
-            }
-            d
+            [
+                (off < w).then(|| (false, Rect { x: off, y: 0, width: w - off, height: h }, Rect { x: 0, y: 0, width: w - off, height: h }, 1.0)),
+                (off > 0).then(|| (true, Rect { x: 0, y: 0, width: off, height: h }, Rect { x: w - off, y: 0, width: off, height: h }, 1.0)),
+            ]
         }
     }
 }
@@ -421,11 +495,13 @@ pub fn layer_crop(source: &Source, crop: Option<Rect>) -> Option<Option<Rect>> {
     }
 }
 
-/// A scene's layers, each with the capture (slot) it draws from.
-type Drawn = Vec<(Layer, usize)>;
+/// A scene's layers, each with the capture (slot) it draws from: shared, never copied (the compositor reads it every
+/// frame).
+type Drawn = Arc<[(Layer, usize)]>;
 
 /// What is on the air: the scene's layers with the capture each draws from, and the scene coming in (its layers, the
-/// transition, when it began).
+/// transition, when it began). Never changed in place: a switch puts a new one in (an `Arc` swap), so the compositor
+/// holds the one it draws without copying it.
 #[derive(Clone, Default)]
 struct Program {
     current: Drawn,
@@ -467,31 +543,35 @@ pub struct SceneCapture {
     shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>>,
     /// Pictures' textures no scene shows any more, for the compositor to delete (in its context).
     retired: Arc<Mutex<Vec<u32>>>,
-    program: Arc<Mutex<Program>>,
+    program: Arc<Mutex<Arc<Program>>>,
     root: ShareRoot,
     node: String,
     cursor: u32,
     dbus_address: Option<String>,
-    /// The scenes' windows as approved: (id, app).
-    approved_windows: Vec<(u64, String)>,
+    /// The scenes' windows and cameras as approved.
+    approved: Approved,
     canvas: (u32, u32),
     stop: Arc<AtomicBool>,
     compositor: Option<JoinHandle<()>>,
     dmabuf: Arc<AtomicBool>,
     /// Canvases handed to the encoder.
     pub frames: Arc<AtomicU64>,
+    /// The sources lost during it.
+    lost: LostSources,
 }
 
 impl SceneCapture {
     /// Starts the compositor (its context; `make_sink` builds the encoder's side on its thread with it), then a
     /// capture of every layer's source through the compositor at `dbus_address` (with the cursor when `cursor` says
-    /// so), drawn at `fps`.
+    /// so), drawn at `fps`. A source lost on the way goes to `lost`.
+    #[allow(clippy::too_many_arguments)]
     pub fn start<F>(
         scene: Scene,
         dbus_address: Option<String>,
-        approved_windows: Vec<(u64, String)>,
+        approved: Approved,
         cursor: u32,
         fps: u32,
+        lost: LostSources,
         make_sink: F,
     ) -> Result<SceneCapture, String>
     where
@@ -502,7 +582,7 @@ impl SceneCapture {
         let frames = Arc::new(AtomicU64::new(0));
         let shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>> = Arc::default();
         let retired: Arc<Mutex<Vec<u32>>> = Arc::default();
-        let program: Arc<Mutex<Program>> = Arc::default();
+        let program: Arc<Mutex<Arc<Program>>> = Arc::default();
         let (root_tx, root_rx) = mpsc::channel::<Result<(ShareRoot, String), String>>();
         let (w, h) = (scene.width, scene.height);
         let compositor = {
@@ -549,25 +629,26 @@ impl SceneCapture {
             node,
             cursor,
             dbus_address,
-            approved_windows,
+            approved,
             canvas: (w, h),
             stop,
             compositor: Some(compositor),
             dmabuf: Arc::new(AtomicBool::new(false)),
             frames,
+            lost,
         };
         let layers = out.layers_of(&scene)?;
-        lock(&out.program).current = layers;
+        *lock(&out.program) = Arc::new(Program { current: layers, ..Program::default() });
         Ok(out)
     }
 
     /// The scene's layers, each with the capture of its source (a running one when the source is already captured).
-    fn layers_of(&mut self, scene: &Scene) -> Result<Vec<(Layer, usize)>, String> {
-        let mut out = Vec::new();
+    fn layers_of(&mut self, scene: &Scene) -> Result<Drawn, String> {
+        let mut out = Vec::with_capacity(scene.layers.len());
         for l in &scene.layers {
             out.push((l.clone(), self.slot_for(&l.source)?));
         }
-        Ok(out)
+        Ok(out.into())
     }
 
     /// The capture of `source`: the running one, or a new one (its own context, sharing the compositor's textures).
@@ -578,9 +659,40 @@ impl SceneCapture {
             s => s.clone(),
         };
         let key = format!("{captured:?}");
-        if let Some(i) = self.slots.iter().position(|s| s.key == key && s.feed.is_some()) {
+        if let Some(i) = self.slots.iter().enumerate().position(|(i, s)| s.key == key && s.feed.is_some() && !self.slot_lost(i)) {
             return Ok(i);
         }
+        // a source lost during the recording: captured anew, under the same checks as any (the dead capture let go)
+        let lost = self.slots.iter().enumerate().rposition(|(i, s)| s.key == key && self.slot_lost(i));
+        match self.start_slot(captured.clone(), key) {
+            Ok(i) => {
+                if let Some(old) = lost {
+                    if let Some(f) = self.slots[old].feed.take() {
+                        f.stop();
+                    }
+                    self.lost.found(&captured);
+                }
+                Ok(i)
+            }
+            // one that cannot be captured again stays lost (not drawn, still listed): a scene that shows it goes on the
+            // air without it, as the recording went on
+            Err(e) => match lost {
+                Some(old) => {
+                    eprintln!("{} {captured:?}: {e}", tr("A source of the scene was lost, the recording goes on without it:"));
+                    Ok(old)
+                }
+                None => Err(e),
+            },
+        }
+    }
+
+    /// Whether the capture of slot `i` ended on its own.
+    fn slot_lost(&self, i: usize) -> bool {
+        lock(&self.shared).get(i).is_some_and(|sh| lock(sh).lost)
+    }
+
+    /// Starts the capture of `captured` (keyed `key`) in a new slot.
+    fn start_slot(&mut self, captured: Source, key: String) -> Result<usize, String> {
         // a picture: read now, once (the compositor uploads it when it first draws it)
         if let Source::Image { path } = &captured {
             let picture = cast_core::picture::load(path)?;
@@ -592,16 +704,17 @@ impl SceneCapture {
         }
         let sh = Arc::new(Mutex::new(LayerShared::default()));
         let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
+        let (source, lost) = (captured.clone(), self.lost.clone());
         let make_sink = move || {
             let gl = GlContext::new_shared(root, node).map_err(|e| e.0)?;
             let mut modifiers = gl.dmabuf_modifiers(fourcc::XRGB8888);
             modifiers.dedup();
-            Ok((Box::new(LayerSink { gl, shared: sink_shared, dmabuf }) as Box<dyn VideoSink>, modifiers))
+            Ok((Box::new(LayerSink { gl, shared: sink_shared, dmabuf, source, lost }) as Box<dyn VideoSink>, modifiers))
         };
         let (started, stream) = match &captured {
-            // a camera: the one of that name now (gone: refused, never another), linked to that very node
+            // a camera: the very node the person approved (its serial), never another of that name; gone: refused
             Source::Camera { node } => {
-                let camera = cast_capture::cameras::find(node).map_err(|e| e.0)?;
+                let camera = cast_capture::cameras::by_serial(approved_camera(node, &self.approved.cameras)?, node).map_err(|e| e.0)?;
                 (VideoCapture::start_camera(&camera, make_sink), None)
             }
             Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
@@ -609,7 +722,7 @@ impl SceneCapture {
                 let cast = ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
                 // a window is captured only while it is still the window the person approved (its app): an id the
                 // compositor reuses, or a window gone, is refused rather than captured
-                check_window(*id, &self.approved_windows, &cast.sources().map_err(|e| e.0)?.windows)?;
+                check_window(*id, &self.approved.windows, &cast.sources().map_err(|e| e.0)?.windows)?;
                 let stream = cast.record_window(*id, self.cursor).map_err(|e| e.0)?;
                 (VideoCapture::start(stream.node_id, make_sink), Some(stream))
             }
@@ -649,13 +762,15 @@ impl SceneCapture {
         }
         self.prune();
         let layers = self.layers_of(scene)?;
-        let mut p = lock(&self.program);
+        let mut on_air = lock(&self.program);
+        let mut p = Program::clone(&on_air);
         p.generation += 1;
         if transition == Transition::Cut {
             p.current = layers;
         } else {
             p.next = Some((layers, transition, monotonic_ns()));
         }
+        *on_air = Arc::new(p);
         Ok(())
     }
 
@@ -714,6 +829,26 @@ impl Drop for SceneCapture {
     }
 }
 
+/// What the person approved of a recording's or a preview's sources, held to at every capture: its windows by their
+/// app, its cameras by their node's serial (resolved once, when the person was asked).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Approved {
+    /// (id, app).
+    pub windows: Vec<(u64, String)>,
+    /// (node name, serial).
+    pub cameras: Vec<(String, u64)>,
+}
+
+/// The serial of camera `node` as the person approved it: its capture is linked to that node or to nothing (never
+/// looked up by name again).
+pub fn approved_camera(node: &str, approved: &[(String, u64)]) -> Result<u64, String> {
+    approved
+        .iter()
+        .find(|(n, _)| n == node)
+        .map(|(_, serial)| *serial)
+        .ok_or_else(|| trf("The camera {name} was not approved for this recording", &[("name", node.to_string())]))
+}
+
 /// Whether window `id` may be captured: approved (as its app) and still open as that app's.
 pub fn check_window(id: u64, approved: &[(u64, String)], open: &[cast_capture::screencast::Window]) -> Result<(), String> {
     let Some((_, app)) = approved.iter().find(|(i, _)| *i == id) else {
@@ -731,6 +866,10 @@ pub fn check_window(id: u64, approved: &[(u64, String)], open: &[cast_capture::s
 fn take_frame(sh: &Mutex<LayerShared>) -> (Option<Buf>, Option<Fence>, Option<usize>) {
     let mut s = lock(sh);
     let ready = s.ready.take();
+    // a source gone: nothing of it is drawn (never its last picture, frozen)
+    if s.lost {
+        return (None, ready, None);
+    }
     let front = s.front;
     let prev = if front != s.reading { std::mem::replace(&mut s.reading, front) } else { None };
     (s.reading.and_then(|i| s.bufs[i]), ready, prev)
@@ -749,6 +888,35 @@ fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[(usize, Optio
     Ok(())
 }
 
+/// What the compositor keeps from frame to frame so a steady frame allocates nothing: the layers' textures it knows of
+/// (the list only grows, so it is copied only when it grew), and a tick's lists, emptied and filled again.
+struct Scratch {
+    slots: Vec<Arc<Mutex<LayerShared>>>,
+    /// The captures the scenes on the air draw from, each once.
+    used: Vec<usize>,
+    /// Each used capture's frame for this tick.
+    this_tick: Vec<(usize, Option<Buf>)>,
+    /// (capture, texture) let go this tick: each gets a fence once the draws that read it are queued.
+    released: Vec<(usize, usize)>,
+}
+
+impl Scratch {
+    fn new() -> Scratch {
+        // two scenes on the air at most (one coming in), each of at most MAX_LAYERS captures
+        let n = 2 * MAX_LAYERS;
+        Scratch { slots: Vec::with_capacity(4 * n), used: Vec::with_capacity(n), this_tick: Vec::with_capacity(n), released: Vec::with_capacity(n) }
+    }
+
+    /// Catches up with the captures started since the last tick (new ones only come at the end).
+    fn sync_slots(&mut self, shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>) {
+        let all = lock(shared);
+        if all.len() > self.slots.len() {
+            let known = self.slots.len();
+            self.slots.extend(all[known..].iter().cloned());
+        }
+    }
+}
+
 /// The compositor's loop: the encoder's side learns the canvas's format, then gets a canvas every frame until `stop`
 /// (the scene on the air; during a transition, the two scenes mixed).
 #[allow(clippy::too_many_arguments)]
@@ -757,7 +925,7 @@ fn compose(
     h: u32,
     shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>,
     retired: &Mutex<Vec<u32>>,
-    program: &Mutex<Program>,
+    program: &Mutex<Arc<Program>>,
     sink: &mut dyn SceneSink,
     fps: u32,
     stop: &AtomicBool,
@@ -767,6 +935,7 @@ fn compose(
     let step = 1_000_000_000 / u64::from(fps.clamp(1, 240));
     // the canvas handed to the encoder, and the two scenes' own during a transition
     let mut canvases: [Option<u32>; 3] = [None; 3];
+    let mut scratch = Scratch::new();
     let mut next = monotonic_ns();
     while !stop.load(Ordering::Acquire) {
         let now = monotonic_ns();
@@ -780,8 +949,9 @@ fn compose(
         if !sink.wanted(now) {
             continue;
         }
-        let p = lock(program).clone();
-        let slots = lock(shared).clone();
+        // the program on the air, held (not copied) for this tick
+        let p = Arc::clone(&lock(program));
+        scratch.sync_slots(shared);
         let Some(gl) = sink.gl() else {
             sink.failed(tr("The scene has no GPU context"));
             return;
@@ -795,12 +965,14 @@ fn compose(
             *t = *c.get_or_insert_with(|| gl.create_texture(w, h));
         }
         // every capture used now gives its newest frame once (a source in both scenes is read once)
-        let mut used: Vec<usize> = p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i).collect();
+        let Scratch { slots, used, this_tick, released } = &mut scratch;
+        used.clear();
+        used.extend(p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i));
         used.sort_unstable();
         used.dedup();
-        let mut this_tick = Vec::new();
-        let mut released = Vec::new();
-        for i in used {
+        this_tick.clear();
+        released.clear();
+        for &i in used.iter() {
             let Some(sh) = slots.get(i) else { continue };
             // a picture shown for the first time: uploaded now, once (its texture is then its frame for good)
             let picture = lock(sh).picture.take();
@@ -823,29 +995,28 @@ fn compose(
                 gl.wait(f);
             }
             if let Some(pv) = prev {
-                released.push((sh.clone(), pv));
+                released.push((i, pv));
             }
             this_tick.push((i, buf));
         }
         let drawn = match &p.next {
-            None => render(gl, &p.current, &this_tick, tex[0], w, h),
+            None => render(gl, &p.current, this_tick, tex[0], w, h),
             Some((incoming, t, began)) => {
                 let a = transition_progress(*t, now.saturating_sub(*began));
                 if a >= 1.0 {
                     // the transition is over: the new scene is on the air (unless another switch came meanwhile)
                     let mut g = lock(program);
                     if g.generation == p.generation {
-                        g.current = incoming.clone();
-                        g.next = None;
+                        *g = Arc::new(Program { current: incoming.clone(), next: None, generation: p.generation });
                     }
                     drop(g);
-                    render(gl, incoming, &this_tick, tex[0], w, h)
+                    render(gl, incoming, this_tick, tex[0], w, h)
                 } else {
-                    render(gl, &p.current, &this_tick, tex[1], w, h)
-                        .and_then(|_| render(gl, incoming, &this_tick, tex[2], w, h))
+                    render(gl, &p.current, this_tick, tex[1], w, h)
+                        .and_then(|_| render(gl, incoming, this_tick, tex[2], w, h))
                         .and_then(|_| gl.clear(tex[0], w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0))
                         .and_then(|_| {
-                            for (new, part, place, alpha) in transition_draws(*t, a, w, h) {
+                            for (new, part, place, alpha) in transition_draws(*t, a, w, h).into_iter().flatten() {
                                 let src = if new { tex[2] } else { tex[1] };
                                 gl.draw_layer(src, w, h, Some(part), tex[0], w, h, place, alpha, &LayerEffects::NONE).map_err(|e| e.0)?;
                             }
@@ -859,13 +1030,14 @@ fn compose(
             return;
         }
         // what the draws read is free once they ran: each texture let go carries a fence for its capture
-        for (sh, pv) in released {
+        for &(i, pv) in released.iter() {
             let f = gl.fence();
-            let old = lock(&sh).released[pv].replace(f);
+            let old = lock(&slots[i]).released[pv].replace(f);
             if let Some(o) = old {
                 gl.drop_fence(o);
             }
         }
+        drop(p);
         sink.frame(&VideoFrame::Texture(TextureFrame { id: tex[0], width: w, height: h }), now);
         frames.fetch_add(1, Ordering::Relaxed);
     }
@@ -1045,6 +1217,16 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_is_captured_only_as_the_node_approved() {
+        let approved = vec![("kalango-test-cam".to_string(), 721)];
+        assert_eq!(approved_camera("kalango-test-cam", &approved), Ok(721));
+        assert_eq!(
+            approved_camera("v4l2_input.other", &approved),
+            Err(trf("The camera {name} was not approved for this recording", &[("name", "v4l2_input.other".into())]))
+        );
+    }
+
+    #[test]
     fn a_picture_layer_comes_as_the_app_sends_it_and_its_path_is_absolute() {
         let l: Layer = serde_json::from_value(json!({
             "source": {"kind": "image", "path": "/home/me/.cache/kalango-cast/tag.kci"},
@@ -1117,7 +1299,7 @@ mod tests {
         let both = Scene { width: 64, height: 32, layers: vec![picture(&red), picture(&tag)] };
         let out: Arc<Mutex<Vec<u8>>> = Arc::default();
         let o2 = out.clone();
-        let mut capture = match SceneCapture::start(both, None, Vec::new(), 0, 60, move |gl| {
+        let mut capture = match SceneCapture::start(both, None, Approved::default(), 0, 60, LostSources::default(), move |gl| {
             Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
         }) {
             Ok(c) => c,
@@ -1155,6 +1337,87 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// On the GPU (skipped where there is none): a layer whose capture ends on its own stops being drawn while the
+    /// recording goes on, and a switch to a scene that shows its source captures it anew (it leaves the list). A
+    /// picture stands for the capture here (no screen in a test); its loss is the one a capture reports.
+    #[test]
+    fn a_lost_layer_is_not_drawn_and_a_switch_captures_it_anew() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-lost", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, rgba: [u8; 4]| {
+            let p = dir.join(name);
+            std::fs::write(&p, cast_core::picture::encode(4, 4, &rgba.repeat(16))).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            p
+        };
+        let (red, blue) = (write("red.kci", [255, 0, 0, 255]), write("blue.kci", [0, 0, 255, 255]));
+        let picture = |p: &std::path::Path, r: Rect| Layer::plain(Source::Image { path: p.to_path_buf() }, r);
+        let (whole, right) = (Rect { x: 0, y: 0, width: 64, height: 32 }, Rect { x: 32, y: 0, width: 32, height: 32 });
+        let scene = Scene { width: 64, height: 32, layers: vec![picture(&red, whole), picture(&blue, right)] };
+        let out: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let o2 = out.clone();
+        let lost = LostSources::default();
+        let mut capture = match SceneCapture::start(scene.clone(), None, Approved::default(), 0, 60, lost.clone(), move |gl| {
+            Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let px = |buf: &[u8], x: usize| (buf[(16 * 64 + x) * 4], buf[(16 * 64 + x) * 4 + 2]);
+        let canvas = canvas_after(&capture, &out, 0);
+        assert_eq!(px(&canvas, 48), (255, 0), "blue on the right");
+        // the blue one's capture ends on its own: the recording goes on, the red one shows where it was
+        let blue_source = Source::Image { path: blue.clone() };
+        let sh = lock(&capture.shared)[1].clone();
+        lose_layer(&sh, &lost, &blue_source, "the stream was disconnected");
+        let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        assert_eq!(px(&canvas, 48), (0, 255), "nothing of the lost layer");
+        assert_eq!(lost.now().len(), 1);
+        // a switch to a scene that shows it: captured anew, drawn again, no longer lost
+        capture.switch(&scene, Transition::Cut).unwrap();
+        assert_eq!(capture.slots.len(), 3, "a new capture, the dead one let go");
+        assert!(capture.slots[1].feed.is_none());
+        let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        assert_eq!(px(&canvas, 48), (255, 0), "blue again");
+        assert!(lost.now().is_empty(), "captured again: no longer lost");
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lost_source_is_listed_once_told_and_drawn_no_more() {
+        let told: Arc<Mutex<Vec<LostSource>>> = Arc::default();
+        let t2 = told.clone();
+        let lost = LostSources::new(Some(LostNotify(Arc::new(move |l: &LostSource| lock(&t2).push(l.clone())))));
+        let window = Source::Window { id: 7 };
+        let monitor = Source::Monitor { connector: "DP-1".into() };
+        let sh = Mutex::new(LayerShared { bufs: [Some(Buf { tex: 3, width: 4, height: 4 }), None, None], front: Some(0), ..LayerShared::default() });
+        assert!(take_frame(&sh).0.is_some(), "drawn while it lives");
+        lose_layer(&sh, &lost, &window, "the stream was disconnected");
+        assert!(take_frame(&sh).0.is_none(), "never its last picture, frozen");
+        lose_layer(&Mutex::new(LayerShared::default()), &lost, &monitor, "gone");
+        // the same source lost again (captured anew, lost anew): listed once, with the newest reason
+        lose_layer(&Mutex::new(LayerShared::default()), &lost, &window, "closed");
+        assert_eq!(
+            lost.now(),
+            vec![LostSource { source: monitor.clone(), error: "gone".into() }, LostSource { source: window.clone(), error: "closed".into() }]
+        );
+        assert_eq!(lock(&told).len(), 3, "each loss told at once");
+        lost.found(&window);
+        assert_eq!(lost.now(), vec![LostSource { source: monitor, error: "gone".into() }]);
+        // what the status and the event say of it
+        assert_eq!(
+            serde_json::to_value(&lock(&told)[0]).unwrap(),
+            json!({"source": {"kind": "window", "id": 7}, "error": "the stream was disconnected"})
+        );
+        assert_eq!(format!("{:?}", LostNotify(Arc::new(|_: &LostSource| {}))), "LostNotify", "no part of a request's fingerprint");
+    }
+
     #[test]
     fn transitions_ease_and_draw_where_they_should() {
         let fade = Transition::Fade { ms: 400 };
@@ -1165,17 +1428,20 @@ mod tests {
         assert_eq!(transition_progress(fade, 900_000_000), 1.0);
         let whole = Rect { x: 0, y: 0, width: 1280, height: 720 };
         // a fade: the old scene, then the new one over it at the progress
-        assert_eq!(transition_draws(fade, 0.25, 1280, 720), vec![(false, whole, whole, 1.0), (true, whole, whole, 0.25)]);
+        assert_eq!(transition_draws(fade, 0.25, 1280, 720), [Some((false, whole, whole, 1.0)), Some((true, whole, whole, 0.25))]);
         // a slide at a quarter: the old one's right three quarters on the left, the new one's left quarter on the right
         let d = transition_draws(Transition::Slide { ms: 300 }, 0.25, 1280, 720);
         assert_eq!(
             d,
-            vec![
-                (false, Rect { x: 320, y: 0, width: 960, height: 720 }, Rect { x: 0, y: 0, width: 960, height: 720 }, 1.0),
-                (true, Rect { x: 0, y: 0, width: 320, height: 720 }, Rect { x: 960, y: 0, width: 320, height: 720 }, 1.0),
+            [
+                Some((false, Rect { x: 320, y: 0, width: 960, height: 720 }, Rect { x: 0, y: 0, width: 960, height: 720 }, 1.0)),
+                Some((true, Rect { x: 0, y: 0, width: 320, height: 720 }, Rect { x: 960, y: 0, width: 320, height: 720 }, 1.0)),
             ]
         );
-        assert_eq!(transition_draws(Transition::Slide { ms: 300 }, 1.0, 1280, 720).len(), 1, "at the end, only the new one");
+        let end = transition_draws(Transition::Slide { ms: 300 }, 1.0, 1280, 720);
+        assert_eq!(end.iter().flatten().count(), 1, "at the end, only the new one");
+        assert!(end[1].is_some_and(|(new, ..)| new));
+        assert_eq!(transition_draws(Transition::Cut, 0.0, 1280, 720), [Some((true, whole, whole, 1.0)), None]);
         assert!(Transition::Fade { ms: MAX_TRANSITION_MS + 1 }.check().is_err());
         assert!(Transition::Slide { ms: 320 }.check().is_ok());
         // as the app sends them

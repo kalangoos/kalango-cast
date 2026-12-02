@@ -90,7 +90,7 @@ impl VideoCapture {
         Self::start_on(Target { node_id, serial: None, camera: false }, make_sink)
     }
 
-    /// Starts capturing a camera (found by [`crate::cameras::find`]), as [`VideoCapture::start`] does a screen; its
+    /// Starts capturing a camera (the node of [`crate::cameras::by_serial`]), as [`VideoCapture::start`] does a screen; its
     /// frames come as BGRx or BGRA (a YUY2 camera's turned into BGRx).
     pub fn start_camera<F>(camera: &crate::cameras::CameraNode, make_sink: F) -> Result<VideoCapture, CaptureError>
     where
@@ -303,12 +303,13 @@ where
                 return;
             }
             // the node went away, or the link could not be made (no format in common, no such node): the capture is
-            // over, said once
+            // over, said once (the session manager's error comes first, then the disconnection: only the first is told)
             let why = match new {
                 pw::stream::StreamState::Error(e) => e,
                 pw::stream::StreamState::Unconnected => tr("the stream was disconnected").to_string(),
                 _ => return,
             };
+            stopping_seen.set(true);
             st.sink.call(&*quit_c, |sink| sink.failed(&why));
             quit_c();
         })

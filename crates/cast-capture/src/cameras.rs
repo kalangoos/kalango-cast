@@ -1,10 +1,27 @@
-//! Cameras: the video sources PipeWire offers (`media.class` "Video/Source": the cameras PipeWire, libcamera or V4L2
-//! expose, and programs' virtual cameras), found in PipeWire's registry.
+//! Cameras: the video sources PipeWire offers (`media.class` "Video/Source") that are cameras, found in PipeWire's
+//! registry: a device's, or a program's that says it is one (`media.role` "Camera": a virtual camera). Any other video
+//! source (a screencast, a portal's stream of another program) is no camera: it is never listed nor captured as one.
 //!
-//! **Looking never opens a camera.** A node with a device behind it is only read from the registry (asking a V4L2 node
-//! for its formats or its controls opens the device). Only a program's own stream (a node with no device behind it) is
-//! asked for the size it offers, which the PipeWire server answers from its own copy of what that program said. A
-//! camera's size is 0 × 0 when it cannot be known without opening it.
+//! A node is a device's only on what its program cannot forge, all set by the PipeWire server: the node and the V4L2
+//! or libcamera video device it names (`device.id`) were made by the same client (`client.id`), and that client is
+//! the session manager: its process (`pipewire.sec.pid`) runs the `wireplumber` or `pipewire-media-session` binary,
+//! it is not sandboxed (`pipewire.access` "unrestricted") and, when several such clients exist (WirePlumber has more
+//! than one), it is the one that also made the other devices (the sound cards). A program that names a real device in
+//! its own node, or exports a video device of its own and a node on it, is a program's camera, and the person is told
+//! so.
+//!
+//! What this cannot tell apart: a program of the same user that starts the session manager's own binary with a script
+//! of its own (and no other session manager runs, or it also takes the sound cards) is trusted like the real one. The
+//! label is the person's information, never a permission: every camera, a device's or a program's, is asked about.
+//!
+//! **A camera is one node, by its serial.** Several nodes may share a `node.name`: the one the person approves is
+//! resolved once, when they are asked (refused when the name is not one camera's), and its capture is linked to that
+//! node's serial (never reused) or to nothing; it is never looked up by name again.
+//!
+//! **Looking never opens a camera.** A node that names a device or a device's path is only read from the registry
+//! (asking a V4L2 node for its formats or its controls opens the device), whatever it is labelled. Only a stream that
+//! names no device is asked for the size it offers, which the PipeWire server answers from its own copy of what that
+//! program said. A camera's size is 0 × 0 when it cannot be known without opening it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -37,6 +54,11 @@ pub struct Camera {
     /// The size it gives, when known without opening it (0 × 0 otherwise).
     pub width: u32,
     pub height: u32,
+    /// A program's camera (a virtual one), not a device's: the person is told so.
+    pub program: bool,
+    /// Its node's serial (never reused): what an approval holds the capture to.
+    #[serde(skip)]
+    pub serial: u64,
 }
 
 /// A camera's node as it is now, for its capture.
@@ -48,15 +70,21 @@ pub struct CameraNode {
     pub name: String,
 }
 
-/// One video source of the registry.
+/// One video source of the registry, as its properties say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Found {
     id: u32,
     serial: Option<u64>,
     node: String,
     name: String,
-    /// A device is behind it (a camera of the system): never asked anything.
-    device: bool,
+    /// The device it says is behind it (checked against the registry's video devices).
+    device_id: Option<u32>,
+    /// It names a device or a device's path: never asked anything (it may be a real device's).
+    names_device: bool,
+    /// The client that made it, as the PipeWire server says (no program can set it).
+    client_id: Option<u32>,
+    /// It says it is a camera.
+    camera_role: bool,
 }
 
 /// A registry node as a video source, from its properties (`get`); None when it is not one.
@@ -69,10 +97,109 @@ fn found_from<'a>(id: u32, get: impl Fn(&str) -> Option<&'a str>) -> Option<Foun
     Some(Found {
         id,
         serial: get("object.serial").and_then(|s| s.parse().ok()),
-        device: get("device.id").is_some() || get("object.path").is_some(),
+        device_id: get("device.id").and_then(|d| d.parse().ok()),
+        names_device: get("device.id").is_some() || get("object.path").is_some(),
+        client_id: get("client.id").and_then(|c| c.parse().ok()),
+        camera_role: get("media.role") == Some("Camera"),
         node,
         name,
     })
+}
+
+/// A video device of the registry: its id and the client that made it (the session manager).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoDevice {
+    id: u32,
+    client_id: u32,
+}
+
+/// What a video source is: a device's camera (the video device it names, one of `devices`, was made by the same client
+/// as the node: the server's `client.id`, which no program sets), a program's camera (it says it is one), or no camera
+/// at all (a screencast, another program's stream): None.
+fn origin(f: &Found, devices: &[VideoDevice]) -> Option<Origin> {
+    let made_with_its_device = match (f.device_id, f.client_id) {
+        (Some(d), Some(c)) => devices.iter().any(|v| v.id == d && v.client_id == c),
+        _ => false,
+    };
+    if made_with_its_device {
+        Some(Origin::Device)
+    } else if f.camera_role {
+        Some(Origin::Program)
+    } else {
+        None
+    }
+}
+
+/// Where a camera comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Device,
+    Program,
+}
+
+/// A device of the registry: the client that made it, and whether it is a camera's (a V4L2 or libcamera video device).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeviceInfo {
+    id: u32,
+    client_id: Option<u32>,
+    camera: bool,
+}
+
+fn device_info<'a>(id: u32, get: impl Fn(&str) -> Option<&'a str>) -> DeviceInfo {
+    let camera_api = matches!(get("device.api"), Some("v4l2" | "libcamera"))
+        || get("object.path").is_some_and(|p| p.starts_with("v4l2:") || p.starts_with("libcamera:"));
+    DeviceInfo { id, client_id: get("client.id").and_then(|c| c.parse().ok()), camera: get("media.class") == Some("Video/Device") && camera_api }
+}
+
+/// A client of the registry, from what the PipeWire server says of it (no program sets these).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClientInfo {
+    id: u32,
+    pid: Option<u32>,
+    unrestricted: bool,
+}
+
+fn client_info<'a>(id: u32, get: impl Fn(&str) -> Option<&'a str>) -> ClientInfo {
+    ClientInfo { id, pid: get("pipewire.sec.pid").and_then(|p| p.parse().ok()), unrestricted: get("pipewire.access") == Some("unrestricted") }
+}
+
+/// The session managers' binaries.
+const SESSION_MANAGERS: [&str; 2] = ["wireplumber", "pipewire-media-session"];
+
+/// The binary process `pid` runs (`/proc/<pid>/exe`), by name.
+fn exe_name(pid: u32) -> Option<String> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(exe.file_name()?.to_string_lossy().into_owned())
+}
+
+/// The client trusted as the session manager (see the module's notes), if one can be told: of the unsandboxed clients
+/// whose process runs a session manager's binary (`exe_of`), the only one, or else the only one that made a device
+/// that is no camera's (the sound cards). None when it cannot be told: then no camera is a device's.
+fn session_manager(clients: &[ClientInfo], devices: &[DeviceInfo], exe_of: impl Fn(u32) -> Option<String>) -> Option<u32> {
+    let managers: Vec<u32> = clients
+        .iter()
+        .filter(|c| c.unrestricted && c.pid.and_then(&exe_of).is_some_and(|e| SESSION_MANAGERS.contains(&e.as_str())))
+        .map(|c| c.id)
+        .collect();
+    if let [one] = managers.as_slice() {
+        return Some(*one);
+    }
+    let with_other_devices: Vec<u32> = managers.into_iter().filter(|m| devices.iter().any(|d| d.client_id == Some(*m) && !d.camera)).collect();
+    match with_other_devices.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// The cameras' video devices the session manager made (`trusted`).
+fn video_devices(devices: &[DeviceInfo], trusted: Option<u32>) -> Vec<VideoDevice> {
+    devices
+        .iter()
+        .filter_map(|d| match (d.camera, d.client_id) {
+            (true, Some(c)) if Some(c) == trusted => Some(VideoDevice { id: d.id, client_id: c }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The size a format (an `EnumFormat` or a `Format` param) says: fixed, or the default of a choice.
@@ -112,8 +239,8 @@ fn wait_for(mainloop: &pw::main_loop::MainLoopRc, done: &Answered, seq: AsyncSeq
 /// Sizes by node id.
 type Sizes = HashMap<u32, (u32, u32)>;
 
-/// The video sources of the registry, with the size of those that are programs' streams when `sizes` (by node id).
-fn look(sizes: bool) -> Result<(Vec<Found>, Sizes), CaptureError> {
+/// The cameras of the registry, with the size of those that are programs' streams when `sizes` (by node id).
+fn look(sizes: bool) -> Result<(Vec<(Found, Origin)>, Sizes), CaptureError> {
     pw::init();
     let deadline = Instant::now() + LOOK_TIMEOUT;
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
@@ -121,18 +248,23 @@ fn look(sizes: bool) -> Result<(Vec<Found>, Sizes), CaptureError> {
     let core = context.connect_rc(None)?;
     let registry = core.get_registry_rc()?;
     let found: Rc<RefCell<Vec<Found>>> = Rc::default();
+    let devices: Rc<RefCell<Vec<DeviceInfo>>> = Rc::default();
+    let clients: Rc<RefCell<Vec<ClientInfo>>> = Rc::default();
     let done: Rc<Answered> = Rc::default();
     let _globals = {
-        let found = found.clone();
+        let (found, devices, clients) = (found.clone(), devices.clone(), clients.clone());
         registry
             .add_listener_local()
             .global(move |g| {
-                if g.type_ != ObjectType::Node {
-                    return;
-                }
                 let Some(props) = g.props else { return };
-                if let Some(f) = found_from(g.id, |k| props.get(k)) {
-                    found.borrow_mut().push(f);
+                if g.type_ == ObjectType::Device {
+                    devices.borrow_mut().push(device_info(g.id, |k| props.get(k)));
+                } else if g.type_ == ObjectType::Client {
+                    clients.borrow_mut().push(client_info(g.id, |k| props.get(k)));
+                } else if g.type_ == ObjectType::Node {
+                    if let Some(f) = found_from(g.id, |k| props.get(k)) {
+                        found.borrow_mut().push(f);
+                    }
                 }
             })
             .register()
@@ -150,12 +282,16 @@ fn look(sizes: bool) -> Result<(Vec<Found>, Sizes), CaptureError> {
     // every global is announced before the core answers this
     let seq = core.sync(0)?;
     wait_for(&mainloop, &done, seq, deadline)?;
-    let found = found.borrow().clone();
+    // only cameras: a device's (the session manager's), or a program's that says it is one
+    let all_devices = devices.borrow().clone();
+    let devices = video_devices(&all_devices, session_manager(&clients.borrow(), &all_devices, exe_name));
+    let found: Vec<(Found, Origin)> = found.borrow().iter().filter_map(|f| origin(f, &devices).map(|o| (f.clone(), o))).collect();
     let sizes_by_id: Rc<RefCell<Sizes>> = Rc::default();
     if sizes {
         // only programs' streams: the server answers from what the program said (no device is behind it)
         let mut asked = Vec::new();
-        for f in found.iter().filter(|f| !f.device) {
+        // (never one that names a device, whatever it is labelled: asking a real device's node opens the device)
+        for (f, _) in found.iter().filter(|(f, o)| *o == Origin::Program && !f.names_device) {
             let global = pw::registry::GlobalObject::<&spa::utils::dict::DictRef> {
                 id: f.id,
                 permissions: pw::permissions::PermissionFlags::R,
@@ -187,14 +323,19 @@ fn look(sizes: bool) -> Result<(Vec<Found>, Sizes), CaptureError> {
     Ok((found, sizes))
 }
 
-/// The cameras PipeWire offers now (see the module's notes: none is opened).
+/// A camera as it is listed (none without a serial: it could not be held to its node).
+fn camera(f: Found, origin: Origin, (width, height): (u32, u32)) -> Option<Camera> {
+    Some(Camera { serial: f.serial?, node: f.node, name: f.name, width, height, program: origin == Origin::Program })
+}
+
+/// The cameras PipeWire offers now, one per name, for people to choose from (see the module's notes: none is opened).
 pub fn list() -> Result<Vec<Camera>, CaptureError> {
     let (found, sizes) = look(true)?;
     let mut out: Vec<Camera> = found
         .into_iter()
-        .map(|f| {
-            let (width, height) = sizes.get(&f.id).copied().unwrap_or((0, 0));
-            Camera { node: f.node, name: f.name, width, height }
+        .filter_map(|(f, o)| {
+            let size = sizes.get(&f.id).copied().unwrap_or((0, 0));
+            camera(f, o, size)
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.node.cmp(&b.node)));
@@ -202,13 +343,35 @@ pub fn list() -> Result<Vec<Camera>, CaptureError> {
     Ok(out)
 }
 
-/// The camera whose `node.name` is `node`, as it is now (read from the registry only), or why there is none.
-pub fn find(node: &str) -> Result<CameraNode, CaptureError> {
+/// Every camera PipeWire offers now, each node apart (several may share a name), for an approval to resolve one.
+pub fn all() -> Result<Vec<Camera>, CaptureError> {
+    let (found, _) = look(false)?;
+    Ok(found.into_iter().filter_map(|(f, o)| camera(f, o, (0, 0))).collect())
+}
+
+/// The one camera called `node` among `cameras` (what the person is asked about, and what is captured), or why none
+/// is taken: none of that name, or several (which one would be recorded could not be told). `shown`: the name as the
+/// person reads it.
+pub fn the_one<'c>(cameras: &'c [Camera], node: &str, shown: &str) -> Result<&'c Camera, CaptureError> {
+    let mut named = cameras.iter().filter(|c| c.node == node);
+    match (named.next(), named.next()) {
+        (Some(c), None) => Ok(c),
+        (None, _) => Err(CaptureError(trf("The camera {name} is not connected", &[("name", shown.to_string())]))),
+        (Some(_), Some(_)) => Err(CaptureError(trf(
+            "Several cameras are called {name}: none is taken (which one would be recorded could not be told)",
+            &[("name", shown.to_string())],
+        ))),
+    }
+}
+
+/// The camera node of serial `serial` (resolved when the person approved camera `node`), still a camera now, or why
+/// not: gone, it is never another of the same name.
+pub fn by_serial(serial: u64, node: &str) -> Result<CameraNode, CaptureError> {
     let (found, _) = look(false)?;
     found
         .into_iter()
-        .find(|f| f.node == node)
-        .and_then(|f| Some(CameraNode { id: f.id, serial: f.serial?, name: f.name }))
+        .find(|(f, _)| f.serial == Some(serial))
+        .map(|(f, _)| CameraNode { id: f.id, serial, name: f.name })
         .ok_or_else(|| CaptureError(trf("The camera {name} is not connected", &[("name", node.to_string())])))
 }
 
@@ -224,11 +387,16 @@ mod tests {
     }
 
     #[test]
-    fn only_video_sources_are_cameras_and_devices_are_told_apart() {
-        // a camera of the system, as WirePlumber's V4L2 monitor makes it
+    fn only_cameras_are_cameras_and_devices_are_told_apart() {
+        // a camera of the system, as WirePlumber's V4L2 monitor makes it (its device 43 is a video device, both made by
+        // client 35, the session manager)
+        let device = [("object.serial", "43"), ("client.id", "35"), ("device.api", "v4l2"), ("media.class", "Video/Device")];
+        let devices = video_devices(&[device_info(43, props(&device))], Some(35));
+        assert_eq!(devices, vec![VideoDevice { id: 43, client_id: 35 }]);
         let v4l2 = [
             ("object.serial", "53"),
             ("object.path", "v4l2:/dev/video0"),
+            ("client.id", "35"),
             ("device.id", "43"),
             ("node.description", "EMEET SmartCam S600 (V4L2)"),
             ("node.name", "v4l2_input.pci-0000_30_00.4-usb-0_2.3.1_1.0"),
@@ -238,12 +406,56 @@ mod tests {
         ];
         let f = found_from(53, props(&v4l2)).unwrap();
         assert_eq!(f.name, "EMEET SmartCam S600 (V4L2)");
-        assert_eq!((f.serial, f.device), (Some(53), true), "never asked anything");
-        // a program's stream (a test camera, a virtual camera): no device behind it
-        let program =
-            [("object.serial", "721"), ("node.name", "kalango-test-cam"), ("node.description", "Câmera de teste"), ("media.class", "Video/Source")];
+        assert_eq!(f.serial, Some(53));
+        assert_eq!(origin(&f, &devices), Some(Origin::Device), "never asked anything");
+        // no other device is a camera's: a sound card, a video device of another kind, one without a client
+        let none = |id, p: &[(&str, &str)]| video_devices(&[device_info(id, props(p))], Some(35)).is_empty();
+        assert!(none(48, &[("client.id", "35"), ("device.api", "alsa"), ("media.class", "Audio/Device")]));
+        assert!(none(49, &[("client.id", "35"), ("device.api", "other"), ("media.class", "Video/Device")]));
+        assert!(none(50, &[("device.api", "v4l2"), ("media.class", "Video/Device")]));
+        let libcamera = [("client.id", "35"), ("object.path", "libcamera:/base/soc/i2c0/imx219"), ("media.class", "Video/Device")];
+        assert!(!none(51, &libcamera));
+        // a program that copies the real device's id (and its path, its name, its role) into its own node: the server
+        // says another client made it, so it is a program's camera, and the person is told so
+        let forged = [
+            ("object.serial", "900"),
+            ("object.path", "v4l2:/dev/video0"),
+            ("client.id", "120"),
+            ("device.id", "43"),
+            ("node.description", "EMEET SmartCam S600 (V4L2)"),
+            ("node.name", "v4l2_input.forged"),
+            ("media.class", "Video/Source"),
+            ("media.role", "Camera"),
+        ];
+        assert_eq!(origin(&found_from(90, props(&forged)).unwrap(), &devices), Some(Origin::Program));
+        let no_client =
+            [("object.serial", "901"), ("device.id", "43"), ("node.name", "x"), ("media.class", "Video/Source"), ("media.role", "Camera")];
+        assert_eq!(origin(&found_from(91, props(&no_client)).unwrap(), &devices), Some(Origin::Program));
+        let copies = [("object.serial", "902"), ("client.id", "120"), ("node.name", "y"), ("device.id", "43"), ("media.class", "Video/Source")];
+        assert_eq!(origin(&found_from(92, props(&copies)).unwrap(), &devices), None, "not made with the device, and no camera by role");
+        // a program's camera (a test camera, a virtual camera): it says it is one, no device behind it
+        let program = [
+            ("object.serial", "721"),
+            ("node.name", "kalango-test-cam"),
+            ("node.description", "Câmera de teste"),
+            ("media.class", "Video/Source"),
+            ("media.role", "Camera"),
+        ];
         let f = found_from(92, props(&program)).unwrap();
-        assert_eq!((f.node.as_str(), f.name.as_str(), f.device), ("kalango-test-cam", "Câmera de teste", false));
+        assert_eq!((f.node.as_str(), f.name.as_str()), ("kalango-test-cam", "Câmera de teste"));
+        assert_eq!(origin(&f, &devices), Some(Origin::Program));
+        // another program's video stream (a screencast, a portal's): no camera, whatever device it names that is no
+        // video device of the registry
+        let screencast = [("object.serial", "800"), ("node.name", "gnome-shell-screencast"), ("media.class", "Video/Source")];
+        assert_eq!(origin(&found_from(80, props(&screencast)).unwrap(), &devices), None);
+        let claims = [
+            ("object.serial", "801"),
+            ("node.name", "fake"),
+            ("device.id", "99"),
+            ("object.path", "v4l2:/dev/video9"),
+            ("media.class", "Video/Source"),
+        ];
+        assert_eq!(origin(&found_from(81, props(&claims)).unwrap(), &devices), None, "device 99 is no video device");
         // the name falls back to the nick, then to the node's name
         assert_eq!(found_from(1, props(&[("node.name", "cam"), ("node.nick", "Nick"), ("media.class", "Video/Source")])).unwrap().name, "Nick");
         assert_eq!(found_from(1, props(&[("node.name", "cam"), ("node.description", " "), ("media.class", "Video/Source")])).unwrap().name, "cam");
@@ -252,6 +464,82 @@ mod tests {
         assert_eq!(found_from(1, props(&[("node.name", "screen"), ("media.class", "Stream/Output/Video")])), None);
         assert_eq!(found_from(1, props(&[("node.name", ""), ("media.class", "Video/Source")])), None);
         assert_eq!(found_from(1, props(&[("media.class", "Video/Source")])), None);
+        // a camera without a serial could not be held to its node: not listed
+        let f = found_from(5, props(&[("node.name", "cam"), ("media.class", "Video/Source"), ("media.role", "Camera")])).unwrap();
+        assert_eq!(camera(f, Origin::Program, (0, 0)), None);
+    }
+
+    #[test]
+    fn only_the_session_managers_devices_are_devices() {
+        let client = |id, pid: &'static str, access: &'static str| client_info(id, props(&[("pipewire.sec.pid", pid), ("pipewire.access", access)]));
+        // pids: 5887 runs WirePlumber, 9999 a program (gst-launch-1.0), 7777 a WirePlumber a program started itself
+        let exe = |pid: u32| match pid {
+            5887 | 7777 => Some("wireplumber".to_string()),
+            9999 => Some("gst-launch-1.0".to_string()),
+            _ => None,
+        };
+        let clients = vec![client(34, "5887", "unrestricted"), client(35, "5887", "unrestricted"), client(120, "9999", "unrestricted")];
+        let dev = |id, c: &'static str, class: &'static str, api: &'static str| {
+            device_info(id, props(&[("client.id", c), ("media.class", class), ("device.api", api)]))
+        };
+        let devices = vec![dev(43, "35", "Video/Device", "v4l2"), dev(48, "35", "Audio/Device", "alsa"), dev(900, "120", "Video/Device", "v4l2")];
+        // WirePlumber has two clients: the session manager is the one that made the sound card too
+        assert_eq!(session_manager(&clients, &devices, exe), Some(35));
+        let trusted = video_devices(&devices, Some(35));
+        assert_eq!(trusted, vec![VideoDevice { id: 43, client_id: 35 }]);
+        let real = [
+            ("object.serial", "53"),
+            ("client.id", "35"),
+            ("device.id", "43"),
+            ("object.path", "v4l2:/dev/video0"),
+            ("node.name", "v4l2_input.real"),
+            ("media.class", "Video/Source"),
+            ("media.role", "Camera"),
+        ];
+        assert_eq!(origin(&found_from(53, props(&real)).unwrap(), &trusted), Some(Origin::Device));
+        // a program exports a video device of its own (V4L2, a device path) and a node on it, both its client's: a
+        // program's camera, never asked anything (it names a device)
+        let fake = [
+            ("object.serial", "901"),
+            ("client.id", "120"),
+            ("device.id", "900"),
+            ("object.path", "v4l2:/dev/video0"),
+            ("node.name", "v4l2_input.fake"),
+            ("media.class", "Video/Source"),
+            ("media.role", "Camera"),
+        ];
+        let fake = found_from(901, props(&fake)).unwrap();
+        assert_eq!(origin(&fake, &trusted), Some(Origin::Program));
+        assert!(fake.names_device, "never asked its formats");
+        // a program that runs the session manager's binary itself, with a video device of its own: it made no sound
+        // card, so it is not the session manager
+        let mut more = clients.clone();
+        more.push(client(130, "7777", "unrestricted"));
+        let mut devs = devices.clone();
+        devs.push(dev(950, "130", "Video/Device", "v4l2"));
+        assert_eq!(session_manager(&more, &devs, exe), Some(35));
+        assert_eq!(video_devices(&devs, Some(35)), vec![VideoDevice { id: 43, client_id: 35 }]);
+        // when it cannot be told (two with sound cards, a sandboxed one, no binary known): nobody is, no camera is a
+        // device's (each is labelled a program's)
+        devs.push(dev(951, "130", "Audio/Device", "alsa"));
+        assert_eq!(session_manager(&more, &devs, exe), None);
+        assert_eq!(session_manager(&[client(35, "5887", "flatpak")], &devices, exe), None);
+        assert_eq!(session_manager(&clients, &devices, |_| None), None);
+        // one session manager's client alone is it
+        assert_eq!(session_manager(&[client(35, "5887", "unrestricted"), client(120, "9999", "unrestricted")], &[], exe), Some(35));
+    }
+
+    #[test]
+    fn a_camera_is_one_node_or_none() {
+        let cam = |node: &str, serial: u64| Camera { node: node.into(), name: node.into(), width: 0, height: 0, program: true, serial };
+        let cams = [cam("a", 1), cam("b", 2), cam("b", 3)];
+        assert_eq!(the_one(&cams, "a", "a").unwrap().serial, 1);
+        assert_eq!(the_one(&cams, "c", "c").unwrap_err().0, trf("The camera {name} is not connected", &[("name", "c".into())]));
+        // two nodes of one name: which one would be recorded could not be told, so neither is taken
+        assert_eq!(
+            the_one(&cams, "b", "b").unwrap_err().0,
+            trf("Several cameras are called {name}: none is taken (which one would be recorded could not be told)", &[("name", "b".into())])
+        );
     }
 
     fn size_pod(value: Value) -> Vec<u8> {

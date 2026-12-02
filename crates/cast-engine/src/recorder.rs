@@ -91,9 +91,15 @@ pub struct RecordOptions {
     /// The scenes this recording may switch to (`scene.switch`): their sources are approved with it.
     #[serde(default)]
     pub collection: Vec<crate::scene::Scene>,
-    /// The windows of the scenes as approved: (id, app). A window is captured only while it is still that app's.
+    /// The windows as approved: (id, app). A window is captured only while it is still that app's.
     #[serde(skip)]
     pub approved_windows: Vec<(u64, String)>,
+    /// The cameras as approved: (node name, serial). A camera is captured only as that very node.
+    #[serde(skip)]
+    pub approved_cameras: Vec<(String, u64)>,
+    /// Who is told at once that a scene's source was lost (the recording goes on); never from a request.
+    #[serde(skip)]
+    pub on_lost: Option<crate::scene::LostNotify>,
 }
 
 /// The longest replay buffer, seconds.
@@ -135,6 +141,8 @@ impl RecordOptions {
             scene: None,
             collection: Vec::new(),
             approved_windows: Vec::new(),
+            approved_cameras: Vec::new(),
+            on_lost: None,
         }
     }
 
@@ -443,7 +451,8 @@ type Opened = Result<(EncoderInfo, u32, u32), String>;
 /// What gives the video its frames: one source's capture, or a scene's compositor over several.
 pub enum VideoInput {
     Single(VideoCapture),
-    Scene(crate::scene::SceneCapture),
+    /// (Boxed: it is much larger than a single capture.)
+    Scene(Box<crate::scene::SceneCapture>),
 }
 
 impl VideoInput {
@@ -514,6 +523,8 @@ pub struct Recorder {
     replacement: Option<PathBuf>,
     live: Mutex<Option<crate::live::Live>>,
     live_sound: LiveSound,
+    /// A scene recording's sources lost on the way (none for one source: its loss ends the recording).
+    lost: crate::scene::LostSources,
 }
 
 /// The live picture: the frame scaled down (on the GPU when the frame is there, on the CPU otherwise) into the shared
@@ -523,8 +534,9 @@ struct PreviewTap {
     /// The scaled texture (and its size) in the GL context of this thread.
     tex: Option<(u32, u32, u32)>,
     out: Vec<u8>,
-    last_ns: u64,
-    /// The least time between two pictures (none when what feeds it already paces them).
+    /// When the next picture is due.
+    next_ns: u64,
+    /// The time between two pictures, on average (none when what feeds it already paces them).
     every_ns: u64,
     /// The GPU path failed once: the CPU one from then on (or none for DMA-BUF frames).
     gpu_off: bool,
@@ -532,12 +544,14 @@ struct PreviewTap {
 
 /// At most 20 pictures a second.
 const PREVIEW_EVERY_NS: u64 = 50_000_000;
+/// How early for its slot a frame may come and still be shown (frames arrive with some jitter).
+const PREVIEW_EARLY_NS: u64 = 5_000_000;
 /// The pace a scene preview's compositor draws at (the live picture's own).
 const PREVIEW_FPS: u32 = 20;
 
 impl PreviewTap {
     fn new(shared: Arc<cast_core::preview::Shared>) -> PreviewTap {
-        PreviewTap { shared, tex: None, out: Vec::new(), last_ns: 0, every_ns: PREVIEW_EVERY_NS, gpu_off: false }
+        PreviewTap { shared, tex: None, out: Vec::new(), next_ns: 0, every_ns: PREVIEW_EVERY_NS, gpu_off: false }
     }
 
     /// For frames that already come at the live picture's pace (a scene preview's compositor draws [`PREVIEW_FPS`]).
@@ -545,11 +559,22 @@ impl PreviewTap {
         PreviewTap { every_ns: 0, ..PreviewTap::new(shared) }
     }
 
+    /// Whether a frame arriving at `now_ns` is shown (then the next one is due [`PREVIEW_EVERY_NS`] after its slot).
+    /// Paced by slots, not by the gap since the last picture: a 30 fps source gives 20 pictures a second (two frames
+    /// of three), not 15 (one of two); a frame a little early for its slot still takes it, and a late one never brings
+    /// a burst (the next slot is at least half a step away).
+    fn due(&mut self, now_ns: u64) -> bool {
+        if now_ns + PREVIEW_EARLY_NS < self.next_ns {
+            return false;
+        }
+        self.next_ns = (self.next_ns + self.every_ns).max(now_ns + self.every_ns / 2);
+        true
+    }
+
     fn frame(&mut self, frame: &VideoFrame, now_ns: u64, crop: Option<Rect>, gl: Option<&mut GlContext>) {
-        if !self.shared.wanted(now_ns) || now_ns.saturating_sub(self.last_ns) < self.every_ns {
+        if !self.shared.wanted(now_ns) || !self.due(now_ns) {
             return;
         }
-        self.last_ns = now_ns;
         let (fw, fh) = frame.size();
         let (cw, ch) = crop.and_then(|c| c.clipped(fw, fh)).map_or((fw, fh), |c| (c.width, c.height));
         let (w, h) = cast_core::preview::fit(cw, ch);
@@ -654,8 +679,15 @@ impl VideoSink for PreviewOnly {
 }
 
 impl Preview {
-    /// Starts showing `source` (with the cursor or not) in `shared`, through the compositor at `dbus_address`.
-    pub fn start(source: &Source, cursor: bool, dbus_address: Option<&str>, shared: Arc<cast_core::preview::Shared>) -> Result<Preview, String> {
+    /// Starts showing `source` (with the cursor or not) in `shared`, through the compositor at `dbus_address` (a camera:
+    /// the very node `approved` holds).
+    pub fn start(
+        source: &Source,
+        cursor: bool,
+        dbus_address: Option<&str>,
+        approved: &crate::scene::Approved,
+        shared: Arc<cast_core::preview::Shared>,
+    ) -> Result<Preview, String> {
         let crop = source.crop();
         let make_sink = move || {
             // the GPU context lives on this (the capture) thread; without one, only shared memory frames are shown
@@ -667,9 +699,10 @@ impl Preview {
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         let stream = match source {
             Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
-            // a camera: the one of that name now, linked to that very node (no compositor in it)
+            // a camera: the very node the person approved (its serial; no compositor in it)
             Source::Camera { node } => {
-                let camera = cast_capture::cameras::find(node).map_err(|e| e.0)?;
+                let serial = crate::scene::approved_camera(node, &approved.cameras)?;
+                let camera = cast_capture::cameras::by_serial(serial, node).map_err(|e| e.0)?;
                 let v = VideoCapture::start_camera(&camera, make_sink).map_err(|e| e.0)?;
                 return Ok(Preview { video: Mutex::new(Some(VideoInput::Single(v))), stream: Mutex::new(None) });
             }
@@ -694,15 +727,21 @@ impl Preview {
         scene: &crate::scene::Scene,
         cursor: bool,
         dbus_address: Option<&str>,
-        approved_windows: Vec<(u64, String)>,
+        approved: crate::scene::Approved,
         shared: Arc<cast_core::preview::Shared>,
     ) -> Result<Preview, String> {
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
-        let capture =
-            crate::scene::SceneCapture::start(scene.clone(), dbus_address.map(str::to_string), approved_windows, cursor, PREVIEW_FPS, move |gl| {
-                Ok(Box::new(ScenePreview { gl, tap: PreviewTap::paced(shared) }) as Box<dyn crate::scene::SceneSink>)
-            })?;
-        Ok(Preview { video: Mutex::new(Some(VideoInput::Scene(capture))), stream: Mutex::new(None) })
+        let capture = crate::scene::SceneCapture::start(
+            scene.clone(),
+            dbus_address.map(str::to_string),
+            approved,
+            cursor,
+            PREVIEW_FPS,
+            // nobody is told: a preview's lost source is only logged
+            crate::scene::LostSources::default(),
+            move |gl| Ok(Box::new(ScenePreview { gl, tap: PreviewTap::paced(shared) }) as Box<dyn crate::scene::SceneSink>),
+        )?;
+        Ok(Preview { video: Mutex::new(Some(VideoInput::Scene(Box::new(capture)))), stream: Mutex::new(None) })
     }
 
     /// Shows `scene` instead of the scene showing, at once, from the captures already running (a source it no longer
@@ -1564,7 +1603,13 @@ impl Recorder {
                 Some(ScreenCast::connect(options.dbus_address.as_deref()).and_then(|c| c.record_monitor(connector, cursor)).map_err(|e| e.0)?)
             }
             (None, Source::Window { id }) => {
-                Some(ScreenCast::connect(options.dbus_address.as_deref()).and_then(|c| c.record_window(*id, cursor)).map_err(|e| e.0)?)
+                let cast = ScreenCast::connect(options.dbus_address.as_deref()).map_err(|e| e.0)?;
+                // the window the person approved (its app) or nothing: an id the compositor gave another app's window
+                // since the approval is refused rather than recorded
+                if !options.approved_windows.is_empty() {
+                    crate::scene::check_window(*id, &options.approved_windows, &cast.sources().map_err(|e| e.0)?.windows)?;
+                }
+                Some(cast.record_window(*id, cursor).map_err(|e| e.0)?)
             }
         };
 
@@ -1670,15 +1715,17 @@ impl Recorder {
             pauses: vpauses,
             after_pause: false,
         };
+        let lost = crate::scene::LostSources::new(options.on_lost.clone());
         let video = match options.scene.clone() {
-            Some(scene) => VideoInput::Scene(crate::scene::SceneCapture::start(
+            Some(scene) => VideoInput::Scene(Box::new(crate::scene::SceneCapture::start(
                 scene,
                 options.dbus_address.clone(),
-                options.approved_windows.clone(),
+                crate::scene::Approved { windows: options.approved_windows.clone(), cameras: options.approved_cameras.clone() },
                 cursor,
                 fps,
+                lost.clone(),
                 move |gl| Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>),
-            )?),
+            )?)),
             None => {
                 let make_sink = move || {
                     // the GPU context lives on this (the capture) thread; without one, only shared memory frames
@@ -1692,8 +1739,11 @@ impl Recorder {
                 };
                 let started = match (stream.as_ref(), &options.source) {
                     (Some(stream), _) => VideoCapture::start(stream.node_id, make_sink),
-                    // a camera: the one of that name now (gone: refused, never another), linked to that very node
-                    (None, Source::Camera { node }) => cast_capture::cameras::find(node).and_then(|c| VideoCapture::start_camera(&c, make_sink)),
+                    // a camera: the very node the person approved (its serial), never another of that name
+                    (None, Source::Camera { node }) => {
+                        let serial = crate::scene::approved_camera(node, &options.approved_cameras)?;
+                        cast_capture::cameras::by_serial(serial, node).and_then(|c| VideoCapture::start_camera(&c, make_sink))
+                    }
                     (None, _) => return Err(tr("Nothing to record").into()),
                 };
                 VideoInput::Single(started.map_err(|e| e.0)?)
@@ -1765,6 +1815,7 @@ impl Recorder {
             replacement,
             live: Mutex::new(None),
             live_sound,
+            lost,
         })
     }
 
@@ -1933,6 +1984,7 @@ impl Recorder {
             iso_files: self.options.iso_paths(&self.iso_names).iter().map(|p| p.display().to_string()).collect(),
             iso_error: lock(&self.counters.iso_error).clone(),
             warning: lock(&self.counters.replace_warning).clone(),
+            lost_sources: self.lost.now(),
             replay_held_s: c.replay_ms.load(Ordering::Relaxed) as f64 / 1000.0,
         }
     }
@@ -2059,6 +2111,34 @@ mod tests {
 
     /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
     /// status has the error, and the daemon is told (it sends recording_failed).
+    /// The live picture of a single source comes at 20 pictures a second when the source sends more (two frames of
+    /// three at 30 fps: the old gap rule took one of two, 15), every frame when it sends fewer, with jitter, and never
+    /// in a burst; a paced feed (a scene preview's compositor) is shown whole.
+    #[test]
+    fn the_live_picture_is_paced_by_slots() {
+        let shared = Arc::new(cast_core::preview::Shared::create().unwrap());
+        for (fps, want) in [(10u64, 10.0), (25, 20.0), (30, 20.0), (60, 20.0), (144, 20.0)] {
+            let mut tap = PreviewTap::new(shared.clone());
+            let (mut shown, mut last, mut least) = (0u32, None::<u64>, u64::MAX);
+            for i in 0..fps * 10 {
+                // ±2 ms of jitter on every frame
+                let now = 1_000_000_000 + i * 1_000_000_000 / fps + (i % 3) * 2_000_000 - 2_000_000;
+                if tap.due(now) {
+                    shown += 1;
+                    if let Some(l) = last {
+                        least = least.min(now - l);
+                    }
+                    last = Some(now);
+                }
+            }
+            let per_s = f64::from(shown) / 10.0;
+            assert!((per_s - want).abs() <= 1.0, "{fps} fps: {per_s} pictures a second, want {want}");
+            assert!(least >= 20_000_000 || fps <= 20, "{fps} fps: no burst ({} ms)", least / 1_000_000);
+        }
+        let mut paced = PreviewTap::paced(shared);
+        assert!((0..100u64).all(|i| paced.due(1_000_000_000 + i * 50_000_000)), "every canvas of a paced feed");
+    }
+
     #[test]
     fn a_failing_video_sink_ends_the_recording_visibly() {
         let told = Arc::new(Mutex::new(Vec::new()));
