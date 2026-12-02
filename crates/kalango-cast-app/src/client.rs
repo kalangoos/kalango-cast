@@ -18,8 +18,9 @@ use crate::model::{ConsentRequest, Msg};
 pub enum CallError {
     /// The socket could not be reached or did not answer in time (the service is not there).
     Transport(String),
-    /// The service answered with a JSON-RPC error.
-    Rpc { code: i64, message: String, request_id: Option<String> },
+    /// The service answered with a JSON-RPC error (a request held for the person names itself and says how long it
+    /// stays valid).
+    Rpc { code: i64, message: String, request_id: Option<String>, expires_in: Option<Duration> },
 }
 
 impl CallError {
@@ -139,6 +140,7 @@ pub fn parse_reply(line: &str) -> Result<Value, CallError> {
             code: err["code"].as_i64().unwrap_or(-32000),
             message: err["message"].as_str().unwrap_or("error").to_string(),
             request_id: err["data"]["request_id"].as_str().map(str::to_string),
+            expires_in: err["data"]["ttl_s"].as_u64().map(Duration::from_secs),
         });
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
@@ -302,7 +304,16 @@ mod tests {
         assert_eq!(parse_reply(r#"{"jsonrpc":"2.0","id":1,"result":{"a":1}}"#).unwrap()["a"], 1);
         assert_eq!(
             parse_reply(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"consent_required","data":{"request_id":"abc123"}}}"#),
-            Err(CallError::Rpc { code: -32001, message: "consent_required".into(), request_id: Some("abc123".into()) })
+            Err(CallError::Rpc { code: -32001, message: "consent_required".into(), request_id: Some("abc123".into()), expires_in: None })
+        );
+        assert_eq!(
+            parse_reply(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"consent_required","data":{"request_id":"r","ttl_s":97}}}"#),
+            Err(CallError::Rpc {
+                code: -32001,
+                message: "consent_required".into(),
+                request_id: Some("r".into()),
+                expires_in: Some(Duration::from_secs(97))
+            })
         );
         assert!(matches!(parse_reply("not json"), Err(CallError::Transport(_))));
     }

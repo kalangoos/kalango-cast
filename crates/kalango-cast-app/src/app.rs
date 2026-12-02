@@ -418,12 +418,17 @@ impl App {
     fn run(self: &Rc<Self>, effect: Effect) {
         let (tx, socket) = (self.tx.clone(), self.socket.clone());
         match effect {
-            Effect::StartRecording => {
+            Effect::StartRecording | Effect::AskAgain(_) => {
                 let Some(cfg) = self.st.borrow().last_config.clone() else { return };
+                let mut params = cfg.to_params();
+                // asking again for our held request names it (sent on the socket only): it never makes a new request
+                if let Effect::AskAgain(id) = &effect {
+                    params["request_id"] = json!(id);
+                }
                 let _ = std::thread::Builder::new().name("cast-start".into()).spawn(move || {
-                    let msg = match client::call(&socket, "record.start", cfg.to_params(), Duration::from_secs(40)) {
+                    let msg = match client::call(&socket, "record.start", params, Duration::from_secs(40)) {
                         Ok(status) => Msg::Started { at: Instant::now(), status },
-                        Err(CallError::Rpc { code, message, request_id }) => Msg::StartFailed { code, message, request_id },
+                        Err(CallError::Rpc { code, message, request_id, expires_in }) => Msg::StartFailed { code, message, request_id, expires_in },
                         Err(CallError::Transport(m)) => {
                             let _ = tx.send_blocking(Msg::DaemonUnavailable(m.clone()));
                             return;
@@ -531,7 +536,7 @@ impl App {
             Err(why) => {
                 // shown as the error banner, like any failed start
                 let _ = self.model.borrow_mut().update(Msg::StartClicked);
-                self.dispatch(Msg::StartFailed { code: -32000, message: why, request_id: None });
+                self.dispatch(Msg::StartFailed { code: -32000, message: why, request_id: None, expires_in: None });
             }
         }
     }

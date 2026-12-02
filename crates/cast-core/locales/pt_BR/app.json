@@ -432,6 +432,7 @@
   "These are the screens and windows the compositor offers. Pick one in the Studio and press Record.": "Estas são as telas e janelas que o compositor oferece. Escolha uma no Estúdio e aperte Gravar.",
   "This machine does not hold 720p60 with room": "Esta máquina não aguenta 720p60 com folga",
   "This machine holds {what}": "Esta máquina aguenta {what}",
+  "This recording service was not started by Kalango Cast, so it asks on its own terminal: allow it there with kalango-cast approve CODE. Nothing is recorded until you allow it.": "Este serviço de gravação não foi iniciado pelo Kalango Cast, então ele pergunta no próprio terminal: permita lá com kalango-cast approve CÓDIGO. Nada é gravado até você permitir.",
   "This session": "Esta sessão",
   "Title and category per destination": "Título e categoria por destino",
   "Title, lower third, counter": "Título, rodapé, contador",

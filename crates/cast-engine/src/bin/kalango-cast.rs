@@ -232,9 +232,17 @@ const LONGEST_WAIT: Duration = Duration::from_secs(130);
 fn wait_for_approval(socket: &std::path::Path, mut params: serde_json::Value, mut reply: serde_json::Value) -> serde_json::Value {
     let held = |r: &serde_json::Value| r["error"]["code"] == cast_engine::rpc::CONSENT_REQUIRED;
     let Some(id) = reply["error"]["data"]["request_id"].as_str().filter(|_| held(&reply)).map(str::to_string) else { return reply };
-    eprintln!("{}", tr("Waiting for the person's approval (in Kalango Cast, or with kalango-cast approve CODE on the terminal of kalango-castd)…"));
+    // as long as the daemon says the request lives
+    let left = reply["error"]["data"]["ttl_s"].as_u64().map(Duration::from_secs).map_or(LONGEST_WAIT, |t| t.min(LONGEST_WAIT));
+    eprintln!(
+        "{}",
+        trf(
+            "Waiting up to {n} s for the person's approval (in Kalango Cast, or with kalango-cast approve CODE on the terminal of kalango-castd)…",
+            &[("n", left.as_secs().to_string())]
+        )
+    );
     params["request_id"] = serde_json::json!(id);
-    let end = std::time::Instant::now() + LONGEST_WAIT;
+    let end = std::time::Instant::now() + left + ASK_AGAIN;
     while held(&reply) && std::time::Instant::now() < end {
         std::thread::sleep(ASK_AGAIN);
         match cast_engine::rpc::request(socket, "record.start", params.clone()) {

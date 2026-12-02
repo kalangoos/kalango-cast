@@ -100,7 +100,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     isso: não há tentativa sem segredo nem a pausa de 700 ms antes de tentar de novo).
   - **Sem segredo, não há tratador.** Um daemon que **não** foi iniciado por uma janela que lhe deu o segredo
     (systemd, ou à mão) não aceita tratador nenhum: o consentimento fica no terminal (ou no diário), com
-    `kalango-cast approve CÓDIGO`, como antes. (Um desenho com socketpair para um daemon iniciado pelo systemd fica
+    `kalango-cast approve CÓDIGO`, como antes. A janela, com um daemon assim, diz que a aprovação está no terminal
+    do serviço, espera o pedido dela pelo tempo que o daemon diz (`ttl_s` no erro `consent_required`, 120 s num
+    pedido novo; não mais "expirou" depois de 5 s) e pede de novo a cada 2 s, com o `request_id` pelo socket,
+    começando a gravar quando a pessoa aprova lá. (Um desenho com socketpair para um daemon iniciado pelo systemd fica
     para depois.)
   - **O executável de quem conecta não é credencial** (conectar e depois dar `exec`, ou compartilhar o descritor,
     não se resolve conferindo o pid) e **não é olhado**; não há modo de desenvolvimento que enfraqueça nada.

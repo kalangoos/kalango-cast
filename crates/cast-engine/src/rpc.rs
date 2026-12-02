@@ -61,8 +61,8 @@ const MAX_WRONG_CODES: u32 = 5;
 /// milliseconds of the daemon answering).
 const HANDLER_WAIT: Duration = Duration::from_secs(5);
 
-/// Separates the message from the request id inside a `consent_required` error until `handle_from` moves the id into
-/// the error's `data`.
+/// Separates the message, the request id and its seconds left inside a `consent_required` error until `handle_from`
+/// moves them into the error's `data`.
 const ID_MARK: char = '\u{0}';
 
 /// The error code of `record.start` when the person has not approved.
@@ -1064,8 +1064,12 @@ impl Daemon {
         Some(match result {
             Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}),
             Err((CONSENT_REQUIRED, msg)) if msg.contains(ID_MARK) => {
-                let (message, request_id) = msg.split_once(ID_MARK).unwrap_or((&msg, ""));
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": CONSENT_REQUIRED, "message": message, "data": {"request_id": request_id}}})
+                let mut parts = msg.splitn(3, ID_MARK);
+                let (message, request_id) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                let ttl_s: u64 = parts.next().and_then(|t| t.parse().ok()).unwrap_or_default();
+                // the request's id, and how long it stays valid (what a client that waits for the person waits at most)
+                let data = json!({"request_id": request_id, "ttl_s": ttl_s});
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": CONSENT_REQUIRED, "message": message, "data": data}})
             }
             Err((code, msg)) => error(&id, code, msg),
         })
@@ -1149,8 +1153,9 @@ impl Daemon {
                     events.push(Event::ConsentRequested { what: what.clone(), token, request_id: id });
                 }
             }
-            // the id travels in the error's data (see `handle_from`)
+            // the id, and the seconds the request has left, travel in the error's data (see `handle_from`)
             let id = slot.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+            let ttl_s = slot.as_ref().map_or(0, |p| self.limits.ttl.saturating_sub(p.created.elapsed()).as_secs());
             drop(slot);
             let mut asked = true;
             for e in events {
@@ -1168,7 +1173,7 @@ impl Daemon {
                 }
                 return Err(no_handler());
             }
-            return Err((CONSENT_REQUIRED, format!("consent_required{ID_MARK}{id}")));
+            return Err((CONSENT_REQUIRED, format!("consent_required{ID_MARK}{id}{ID_MARK}{ttl_s}")));
         }
     }
 
@@ -2997,6 +3002,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The error says how long the held request has left (the same clock as its code): a client that waits for the
+    /// person waits that long, never less.
+    #[test]
+    fn the_error_says_how_long_the_request_has_left() {
+        let dir = scratch("ttl-left");
+        let (d, _log) = daemon(Consent::Ask);
+        let d = d.with_limits(Limits { ttl: Duration::from_secs(3), ..Limits::default() });
+        let params = start_params(&dir.join("a.mp4"));
+        assert_eq!(start(&d, &params)["error"]["data"]["ttl_s"], 2);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(start(&d, &params)["error"]["data"]["ttl_s"], 1, "the same request, a second later");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A client asking again while it waits names its request (`request_id`, kept in its memory): such a request never
     /// makes a new one, which would replace whatever another program asked meanwhile, and a stale or wrong id is told so.
     #[test]
@@ -3440,6 +3459,8 @@ mod tests {
         let id = r["error"]["data"]["request_id"].as_str().unwrap();
         assert_eq!(id.len(), 16);
         assert_eq!(ev["request_id"], id);
+        // how long it stays valid, as the code does (the same clock): a client waiting for the person waits that long
+        assert!((119..=120).contains(&r["error"]["data"]["ttl_s"].as_u64().unwrap()), "{r}");
         assert!(!r.to_string().contains(ev["token"].as_str().unwrap()), "the id is not the code");
         // asking again for the same thing: same id, no new event
         let again = start(&d, &start_params(&dir.join("a.mp4")));

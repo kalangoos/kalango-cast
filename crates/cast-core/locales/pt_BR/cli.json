@@ -9,7 +9,7 @@
   "Recording {w}×{h} with {encoder} ({device}{zc}) to {path}": "Gravando {w}×{h} com {encoder} ({device}{zc}) em {path}",
   "The held recording request was replaced by a different one; its code no longer works": "O pedido de gravação em espera foi trocado por outro; o código dele não vale mais",
   "Verified and installed": "Conferido e instalado",
-  "Waiting for the person's approval (in Kalango Cast, or with kalango-cast approve CODE on the terminal of kalango-castd)…": "Esperando a aprovação da pessoa (no Kalango Cast, ou com kalango-cast approve CÓDIGO no terminal do kalango-castd)…",
+  "Waiting up to {n} s for the person's approval (in Kalango Cast, or with kalango-cast approve CODE on the terminal of kalango-castd)…": "Esperando até {n} s pela aprovação da pessoa (no Kalango Cast, ou com kalango-cast approve CÓDIGO no terminal do kalango-castd)…",
   "XDG_RUNTIME_DIR is not set: pass --socket": "XDG_RUNTIME_DIR não está definido: use --socket",
   "fragments": "fragmentos",
   "listening on": "escutando em",
