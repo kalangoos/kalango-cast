@@ -1014,14 +1014,25 @@ fn process_piece(
     piece: &[f32],
     heard: Hearing,
     kept: Option<Kept>,
-    transcribe: impl FnMut(&[f32]) -> Result<(Option<String>, Duration), String>,
+    mut transcribe: impl FnMut(&[f32]) -> Result<(Option<String>, Duration), String>,
     write_vtt_on: bool,
 ) -> Option<Heard> {
     if !heard.is_speech() {
         return None;
     }
-    Some(match caption_of(piece, heard, transcribe) {
+    let mut first: Option<Option<String>> = None;
+    let r = caption_of(piece, heard, |p| {
+        let r = transcribe(p);
+        if first.is_none() {
+            first = Some(r.as_ref().ok().and_then(|(t, _)| t.clone()));
+        }
+        r
+    });
+    Some(match r {
         Ok((text, took, _)) => {
+            // the language its first answer is in (when clear): another than the one picked means the model
+            // transcribed what was spoken instead of writing in the language picked
+            let answered_in = first.flatten().as_deref().and_then(language_of);
             let mut unsaved = None;
             if let (Some(t), Some(k), true) = (&text, &kept, write_vtt_on) {
                 // the person is told when the captions are not being kept (another program's .vtt there, a folder that
@@ -1033,9 +1044,9 @@ fn process_piece(
                     ));
                 }
             }
-            Heard { kept, text, took, error: None, unsaved }
+            Heard { kept, text, took, error: None, unsaved, answered_in, switching: false }
         }
-        Err(e) => Heard { kept: None, text: None, took: Duration::ZERO, error: Some(e), unsaved: None },
+        Err(e) => Heard { kept: None, text: None, took: Duration::ZERO, error: Some(e), unsaved: None, answered_in: None, switching: false },
     })
 }
 
@@ -1048,6 +1059,49 @@ struct Heard {
     error: Option<String>,
     /// Why its caption could not be written to the recording's `.vtt`.
     unsaved: Option<String>,
+    /// The language its first answer is in, when clear ([`language_of`]).
+    answered_in: Option<&'static str>,
+    /// The answers keep coming in another language than the one picked ([`Switching`]): it is likely not the one
+    /// spoken.
+    switching: bool,
+}
+
+/// The language a text is in, from its most common words (pt, en, es; None: not clear).
+fn language_of(text: &str) -> Option<&'static str> {
+    const WORDS: [(&str, &[&str]); 3] = [
+        ("pt", &["não", "você", "é", "eu", "um", "uma", "isso", "os", "do", "da", "no", "na", "com", "para", "mas", "está", "ele", "ela", "também"]),
+        ("en", &["the", "and", "is", "you", "to", "of", "i", "it", "that", "this", "we", "what", "are", "was", "have", "for", "not", "with", "be"]),
+        ("es", &["el", "los", "las", "es", "y", "yo", "pero", "del", "qué", "usted", "muy", "está", "también", "una", "por", "con", "para"]),
+    ];
+    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let mut hits: Vec<(usize, &str)> = WORDS.iter().map(|(l, list)| (words.iter().filter(|w| list.contains(&w.as_str())).count(), *l)).collect();
+    hits.sort_unstable_by_key(|h| std::cmp::Reverse(h.0));
+    (hits[0].0 >= 2 && hits[0].0 > hits[1].0).then_some(hits[0].1)
+}
+
+/// Whether the answers keep coming in another language than the one picked: 3 of the last 6 answers whose language
+/// is clear. (Measured on the critics' corpora: in the language spoken, 0 to 2 answers in about 140 are in another
+/// one; with the other language picked, 30% to 50%: the model writes what was spoken instead of translating.)
+#[derive(Default)]
+struct Switching {
+    recent: std::collections::VecDeque<bool>,
+}
+
+impl Switching {
+    const WINDOW: usize = 6;
+    const ENOUGH: usize = 3;
+
+    /// A piece's [`Heard::answered_in`] with `picked` the language picked; whether the answers keep coming in
+    /// another one.
+    fn see(&mut self, answered_in: Option<&str>, picked: &str) -> bool {
+        if let Some(f) = answered_in.map(|a| a != picked) {
+            self.recent.push_back(f);
+            if self.recent.len() > Self::WINDOW {
+                self.recent.pop_front();
+            }
+        }
+        self.recent.iter().filter(|f| **f).count() >= Self::ENOUGH
+    }
 }
 
 /// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on), shows and writes.
@@ -1112,7 +1166,11 @@ pub fn page() -> gtk::Box {
     let right = vbox(10);
     right.set_size_request(320, -1);
     right.set_hexpand(false);
-    right.append(&label(tr("Language"), &["t13", "semibold"]));
+    right.append(&label(tr("Spoken language"), &["t13", "semibold"]));
+    right.append(&crate::ui::widgets::wrapping(
+        tr("The language people speak: the captions are written in it. Another one makes the model translate, and many captions are dropped."),
+        &["t11", "muted"],
+    ));
     let seg = hbox(2);
     seg.add_css_class("approve-seg");
     seg.set_halign(gtk::Align::Start);
@@ -1201,7 +1259,7 @@ pub fn page() -> gtk::Box {
             let (heard_tx, heard_rx) = async_channel::unbounded::<Heard>();
             let (lang, write_vtt_on) = (language.borrow().clone(), vtt_check.is_active());
             std::thread::spawn(move || {
-                let mut rest = Rest::default();
+                let (mut rest, mut switching) = (Rest::default(), Switching::default());
                 while let Ok((piece, start_ns)) = piece_rx.recv_blocking() {
                     // the part inside the recording (all of it when there is none), and only what is heard in it
                     let (part, kept) = to_hear(&piece, start_ns, recording_now());
@@ -1212,7 +1270,8 @@ pub fn page() -> gtk::Box {
                     }
                     let heard = process_piece(part, hearing, kept, |p| transcribe(&bin, p, &lang), write_vtt_on);
                     let _ = back_tx.try_send(piece);
-                    let Some(heard) = heard else { continue };
+                    let Some(mut heard) = heard else { continue };
+                    heard.switching = switching.see(heard.answered_in, &lang);
                     rest.heard(&heard);
                     if heard_tx.send_blocking(heard).is_err() {
                         return;
@@ -1232,6 +1291,9 @@ pub fn page() -> gtk::Box {
                     }
                     match &h.unsaved {
                         Some(why) => note.set_label(&cast_core::text::escape_unsafe(why)),
+                        None if h.switching => note.set_label(tr(
+                            "The voice model keeps switching between languages: check that the spoken language below is the one people speak (in another one, many captions are dropped).",
+                        )),
                         None => note.set_label(tr("Listening: each 4 s of speech becomes a caption.")),
                     }
                     delay.set_label(&delay_text(h.took));
@@ -1401,6 +1463,27 @@ mod tests {
         let right: Vec<f32> = speech().as_chunks::<2>().0.iter().flat_map(|c| [0.0, c[1]]).collect();
         let h = gate.hear(&right);
         assert!(h.is_speech() && h.is_sure(), "{h:?}");
+    }
+
+    /// Answers in another language than the one picked are seen; three of the last six whose language is clear make
+    /// the warning.
+    #[test]
+    fn answers_that_keep_switching_languages_are_told() {
+        assert_eq!(language_of("Para morrer assim, é uma vergonha, você não acha?"), Some("pt"));
+        assert_eq!(language_of("To die this way, such a shame, and it is not fair."), Some("en"));
+        assert_eq!(language_of("Okay."), None);
+        let mut s = Switching::default();
+        assert!(!s.see(Some("en"), "pt") && !s.see(None, "pt") && !s.see(Some("pt"), "pt") && !s.see(Some("en"), "pt"));
+        assert!(s.see(Some("en"), "pt"), "3 of the last 6");
+        for _ in 0..4 {
+            s.see(Some("pt"), "pt");
+        }
+        assert!(!s.see(Some("pt"), "pt"), "the old ones went out of the window");
+        // the piece's first answer, through process_piece
+        let mut answers = ["Para morrer assim, é uma vergonha, você não acha?", "To die this way, such a shame, and it is not fair."].into_iter();
+        let unclear = Hearing { boosted: true, ..SURE };
+        let h = process_piece(&speech(), unclear, None, |_| Ok((answers.next().map(str::to_string), Duration::ZERO)), false).unwrap();
+        assert_eq!((h.text, h.answered_in), (None, Some("pt")));
     }
 
     /// A failure is never an empty message: the last line that says something, or that it said nothing.
@@ -1793,7 +1876,7 @@ mod tests {
     /// in between leave it as it was (the next unsure piece is still skipped).
     #[test]
     fn silence_never_counts_against_the_rest() {
-        let heard = Heard { kept: None, text: None, took: Duration::ZERO, error: None, unsaved: None };
+        let heard = Heard { kept: None, text: None, took: Duration::ZERO, error: None, unsaved: None, answered_in: None, switching: false };
         let mut rest = Rest::default();
         for _ in 0..6 {
             rest.heard(&heard);
@@ -1809,7 +1892,15 @@ mod tests {
     /// ends the rest.
     #[test]
     fn wasted_pieces_make_the_worker_rest() {
-        let heard = |text: Option<&str>| Heard { kept: None, text: text.map(str::to_string), took: Duration::ZERO, error: None, unsaved: None };
+        let heard = |text: Option<&str>| Heard {
+            kept: None,
+            text: text.map(str::to_string),
+            took: Duration::ZERO,
+            error: None,
+            unsaved: None,
+            answered_in: None,
+            switching: false,
+        };
         let run = |answers: &[Option<&str>]| -> String {
             let mut rest = Rest::default();
             let mut seen = String::new();

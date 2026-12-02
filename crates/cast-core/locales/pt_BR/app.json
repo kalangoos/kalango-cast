@@ -192,7 +192,6 @@
   "Keeps the last 2 min in memory (not on disk). F9 or Save replay saves them as a clip next to the recording, without stopping it.": "Guarda os últimos 2 min na memória (não no disco). F9 ou Salvar replay salva como clipe ao lado da gravação, sem parar.",
   "Keyboard shortcuts, the phone and the control by code are not in the engine yet.": "Atalhos de teclado, o celular e o controle por código ainda não estão no motor.",
   "Kick, Instagram and others: copy the server address from the platform's dashboard.": "Kick, Instagram e outros: copie o endereço do servidor no painel da plataforma.",
-  "Language": "Idioma",
   "Last resort": "Último recurso",
   "Latency to the file": "Latência até o arquivo",
   "Layers (top to bottom)": "Camadas (de cima para baixo)",
@@ -608,5 +607,8 @@
   "The voice model is still starting: the next pieces wait for it": "O modelo de voz ainda está iniciando: os próximos pedaços esperam por ele",
   "The local model could not be started: {why}": "O modelo local não pôde ser iniciado: {why}",
   "The Director's local model failed this time; it is asked again with the next lines.": "O modelo local do Diretor falhou desta vez; ele é chamado de novo com as próximas falas.",
-  "The voice model (kalango-agente) failed without saying why: the next pieces try again": "O modelo de voz (kalango-agente) falhou sem dizer por quê: os próximos pedaços tentam de novo"
+  "The voice model (kalango-agente) failed without saying why: the next pieces try again": "O modelo de voz (kalango-agente) falhou sem dizer por quê: os próximos pedaços tentam de novo",
+  "Spoken language": "Idioma falado",
+  "The language people speak: the captions are written in it. Another one makes the model translate, and many captions are dropped.": "O idioma em que se fala: as legendas são escritas nele. Outro faz o modelo traduzir, e muitas legendas caem.",
+  "The voice model keeps switching between languages: check that the spoken language below is the one people speak (in another one, many captions are dropped).": "O modelo de voz fica trocando de idioma: confira se o idioma falado abaixo é o que as pessoas falam (em outro, muitas legendas caem)."
 }

@@ -341,6 +341,17 @@ Invenções: as mesmas 11 (nenhuma a mais); nas 2 034 segundas respostas da roda
 O limiar de 0,75 agora está preso por um teste com pares que o modelo deu: com 0,3 (o mutante do crítico, que passava
 nos testes e levava as invenções de 9 para 34) ou com 0,97, o teste cai.
 
+### Rodada 14: o idioma escolhido tem de ser o falado
+
+Com o idioma escolhido diferente do falado, o modelo ora traduz, ora transcreve, e as duas respostas não se acham uma
+na outra: no corpus do 14º crítico as legendas caem 29% (135 → 98). A página agora chama a escolha de "Idioma falado",
+com uma linha que diz que as legendas são escritas nele e que outro faz o modelo traduzir e derruba muitas. E avisa:
+quando 3 das últimas 6 respostas cujo idioma é claro (pelas palavras mais comuns de português, inglês e espanhol) vêm
+em outro que o escolhido, a nota diz que o modelo fica trocando de idioma e pede para conferir o idioma falado.
+Medido nas respostas dos críticos: com o idioma falado escolhido, 0 de 100 (r14), 0 de 139 (r13) e 2 de 139 (r12)
+respostas vêm em outro; com o outro escolhido, 44 de 94, 58 de 117 e 47 de 154. (As duas respostas de um pedaço em
+idiomas diferentes, o primeiro sinal tentado, eram só 7 de 150 no idioma errado: fraco demais.)
+
 ### Limites conhecidos do detector (medidos na rodada 11)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
