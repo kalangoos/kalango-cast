@@ -190,6 +190,39 @@ sussurro LPC 5 de 11 passam e dão 4 (pt) / 5 (en); "Próximo." numa sala grande
 palavras e o detector sem certeza, não vira legenda (abrir isso traria de volta o "Obrigado." dos sons). A fala abaixo
 de −55 dBFS não foi medida de novo nesta rodada.
 
+### Rodada 11: fala abafada e frases repetidas
+
+O ganho da rodada 10 fazia o detector ouvir também fala abafada (uma TV na outra sala, alguém atrás de uma porta: o
+corpus do 11º crítico, quatro falas por um passa-baixa de 500 Hz ou 1 kHz, sala de 0,5/0,8 s, a −46/−52/−56 dBFS), e o
+modelo escrevia frases que ninguém disse ("O nosso foco é a justiça, a verdade e a paz."). Agora:
+
+- uma resposta de um pedaço levantado pelo ganho cujo som perdeu o que distingue a fala não é legenda: nos 40% mais
+  altos dos passos de 32 ms, a energia de 1,5 a 4 kHz (as consoantes) mais de 35 dB abaixo da de 100 Hz a 1 kHz
+  (`clarity_db`). Medido: fala limpa, baixa, de sala, ao telefone, cantada, de −23 dB para cima (3 de 233 pedaços do
+  h9, vozes abaixadas de tom, abaixo de −35); a mesma fala pelo passa-baixa, de −45 a −99 dB;
+- uma resposta que repete uma frase ("It is the truth. It is the truth. It is the truth.": duas ou mais palavras três
+  vezes, ou a mesma frase de três ou mais duas vezes e a maior parte da resposta) não é legenda.
+
+Medido com o modelo real (pt/en), antes (rodada 10) → agora:
+
+| Conjunto | Antes | Agora |
+|---|---|---|
+| abafada (48: TV/porta) | 25 passam o portão, 37 legendas (quase todas inventadas) | 25 passam, **0 legendas** |
+| abafada, outros (15) | 2 | 0 |
+| fala baixa inteligível do r11 (71) | 33 / 34 | 33 / 34 |
+| fala de sala do r11 (27) | 21 (pt) | 21 / 18 |
+| fala baixa limpa do r10 (54) | 54 / 54 | 54 / 54 |
+| r10 extremos (69) | 33 / 34 | 33 / 34 |
+| não fala nova do r11 (241) e do r10 (36) | 0 / 0 | 0 / 0 |
+| r9 não fala (239) | 0 / 0 | 0 / 0 |
+| r9 fala (227) | 224 / 175 | 223 / 175 |
+| r9 canto (11) | 10 / 9 | 9 / 8 (a letra repete) |
+| h9 (183 / 233) | 0 / 2 falsas; 212 / 212 | 0 / 2 falsas; 212 / 212 |
+
+O preço: fala abafada que ainda se entende (as de passa-baixa de 1 kHz, numa sala pequena, a −46 dBFS) também não vira
+mais legenda; o modelo, com ela, acertava só pedaços ("A memória de uma placa antiga guarda…" virava "O modelo de uma
+plataforma…"). Uma frase cantada que se repete pode cair pela regra de repetição.
+
 ## 4. Custo
 
 Medido em release, numa linha (o tract roda o detector na linha do trabalhador das legendas): 36 pedaços de 4 s em

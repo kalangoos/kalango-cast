@@ -113,6 +113,11 @@ pub struct Hearing {
     /// Milliseconds of a voice at all: from the first 32 ms step at [`VOICE_THRESHOLD`] or over to the last (in a big
     /// room, or quiet, the steps in between dip under it while the person goes on speaking).
     pub voice_ms: u32,
+    /// The piece was quiet and brought up for the detector ([`level_gain_db`]): what it heard may be speech nobody can
+    /// make out (a TV in another room, someone behind a door), and the voice model writes text nobody said out of it.
+    pub boosted: bool,
+    /// Its sound has lost what makes speech out ([`MUFFLED_DB`]: through a wall, behind a door, a TV in another room).
+    pub muffled: bool,
 }
 
 impl Hearing {
@@ -178,7 +183,7 @@ impl Gate {
         if self.vad.probabilities(&self.mono, &mut self.probabilities).is_err() {
             return Hearing::default();
         }
-        Hearing::of(&self.probabilities)
+        Hearing { boosted: gain_db > 0.0, muffled: gain_db > 0.0 && clarity_db(&self.mono) < MUFFLED_DB, ..Hearing::of(&self.probabilities) }
     }
 }
 
@@ -199,6 +204,63 @@ fn level_gain_db(mono: &[f32]) -> f32 {
     (-20.0 - loudest).clamp(0.0, 30.0).min((-50.0 - floor).max(0.0))
 }
 
+/// Below this, a piece's sound has lost what makes speech out: in its loudest 32 ms steps, the energy between 1.5 and
+/// 4 kHz (the consonants) under that of 100 Hz–1 kHz by more than 35 dB. Speech, clear or quiet, in a room, over a
+/// phone, singing, measured −23 dB or more (3 of 233 pieces of h9, voices pitched down, under −35); the same speech
+/// through a 500 Hz or 1 kHz low-pass (a wall, a door), −45 to −99 dB.
+const MUFFLED_DB: f32 = -35.0;
+
+/// The power spectrum (bins 0 to 256) of 512 samples, Hann-windowed (an iterative radix-2 FFT).
+fn power_512(frame: &[f32; 512], out: &mut [f32; 257]) {
+    let mut re = [0f32; 512];
+    let mut im = [0f32; 512];
+    for (i, &x) in frame.iter().enumerate() {
+        let j = (i as u32).reverse_bits() >> 23;
+        re[j as usize] = x * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / 512.0).cos());
+    }
+    let mut len = 2;
+    while len <= 512 {
+        let w = -std::f32::consts::TAU / len as f32;
+        for start in (0..512).step_by(len) {
+            for k in 0..len / 2 {
+                let (s, c) = (w * k as f32).sin_cos();
+                let (a, b) = (start + k, start + k + len / 2);
+                let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                (re[b], im[b]) = (re[a] - tr, im[a] - ti);
+                (re[a], im[a]) = (re[a] + tr, im[a] + ti);
+            }
+        }
+        len *= 2;
+    }
+    for (k, o) in out.iter_mut().enumerate() {
+        *o = re[k] * re[k] + im[k] * im[k];
+    }
+}
+
+/// How clear a piece (16 kHz mono) is: in its loudest 40% of 32 ms steps, the energy at 1.5–4 kHz over that at
+/// 100 Hz–1 kHz, in dB.
+fn clarity_db(mono: &[f32]) -> f32 {
+    let frames = mono.as_chunks::<512>().0;
+    let mut energy: Vec<f32> = frames.iter().map(|f| f.iter().map(|x| x * x).sum()).collect();
+    if energy.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = energy.clone();
+    sorted.sort_by(f32::total_cmp);
+    let cut = sorted[sorted.len() * 6 / 10];
+    let (mut high, mut low, mut spectrum) = (0f64, 0f64, [0f32; 257]);
+    for (f, e) in frames.iter().zip(energy.iter_mut()) {
+        if *e < cut {
+            continue;
+        }
+        power_512(f, &mut spectrum);
+        // 31,25 Hz a bin: 1500–4000 Hz is 48..128, 100–1000 Hz is 4..32
+        high += spectrum[48..128].iter().map(|&p| f64::from(p)).sum::<f64>();
+        low += spectrum[4..32].iter().map(|&p| f64::from(p)).sum::<f64>();
+    }
+    (10.0 * ((high + 1e-30) / (low + 1e-30) + 1e-12).log10()) as f32
+}
+
 /// Steps from the first at [`VOICE_THRESHOLD`] or over to the last (0: none).
 fn voice_span(probabilities: &[f32]) -> u32 {
     let first = probabilities.iter().position(|p| *p >= VOICE_THRESHOLD);
@@ -213,6 +275,8 @@ impl Hearing {
             speech_ms: cast_vad::speech_ms(probabilities, SPEECH_THRESHOLD, SPEECH_MIN_MS),
             sure_ms: cast_vad::speech_ms(probabilities, SURE_THRESHOLD, SURE_MIN_MS),
             voice_ms: voice_span(probabilities) * cast_vad::FRAME_MS,
+            boosted: false,
+            muffled: false,
         }
     }
 }
@@ -225,6 +289,21 @@ fn code_like(w: &str) -> bool {
         && !w.chars().any(char::is_lowercase)
 }
 
+/// Whether `words` say a phrase over and over ("It is the truth. It is the truth. It is the truth."): two or more words
+/// that come three times, or the same phrase of three or more words twice and making most of the answer.
+fn repeats_a_phrase(words: &[String]) -> bool {
+    let times = |n: usize, at: usize| (0..=words.len() - n).filter(|&i| words[i..i + n] == words[at..at + n]).count();
+    for n in 2..=words.len() / 2 {
+        for at in 0..=words.len() - n {
+            let k = times(n, at);
+            if k >= 3 || (n >= 3 && k >= 2 && n * k * 10 >= words.len() * 6) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether the voice model's text cannot be what was said in a piece the detector `heard`: judged on its form and on
 /// how sure the detector was. Made up: nothing but codes and symbols ("RKA4JL –"); a short answer (one or two words)
 /// where the detector was not sure anyone spoke; one word over and over ("O, o, o, o.", "Uh, uh, uh, uh, ah"); a
@@ -234,6 +313,14 @@ fn code_like(w: &str) -> bool {
 pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !code_like(w)).map(str::to_lowercase).collect();
     if words.is_empty() || (words.len() <= 2 && !heard.is_sure()) {
+        return true;
+    }
+    // a quiet piece brought up for the detector whose sound has lost what makes speech out (through a wall, behind a
+    // door): the model writes its own sentences out of it
+    if heard.boosted && heard.muffled {
+        return true;
+    }
+    if repeats_a_phrase(&words) {
         return true;
     }
     // one word, or one word making up most of four or more
@@ -1134,8 +1221,8 @@ mod tests {
     }
 
     /// A piece the detector was sure of, and one it was not sure of.
-    const SURE: Hearing = Hearing { speech_ms: 2000, sure_ms: 2000, voice_ms: 2200 };
-    const UNSURE: Hearing = Hearing { speech_ms: 400, sure_ms: 0, voice_ms: 1200 };
+    const SURE: Hearing = Hearing { speech_ms: 2000, sure_ms: 2000, voice_ms: 2200, boosted: false, muffled: false };
+    const UNSURE: Hearing = Hearing { speech_ms: 400, sure_ms: 0, voice_ms: 1200, boosted: false, muffled: false };
 
     /// Real speech: 3,1 s of someone reading (Common Voice, CC0; crates/cast-vad/testdata), as the capture gives it
     /// (48 kHz stereo), in a 4 s piece.
@@ -1219,11 +1306,15 @@ mod tests {
     fn the_detectors_probabilities_make_the_hearing() {
         let steps = |p: f32, n: usize| vec![p; n];
         let h = Hearing::of(&steps(0.6, 10));
-        assert_eq!(h, Hearing { speech_ms: 320, sure_ms: 0, voice_ms: 320 });
+        assert_eq!(h, Hearing { speech_ms: 320, sure_ms: 0, voice_ms: 320, boosted: false, muffled: false });
         assert!(h.is_speech() && !h.is_sure());
         assert!(!Hearing::of(&steps(0.6, 7)).is_speech(), "224 ms: too short");
-        assert_eq!(Hearing::of(&steps(0.45, 20)), Hearing { speech_ms: 0, sure_ms: 0, voice_ms: 640 }, "under 0,5: a voice, not speech");
-        assert_eq!(Hearing::of(&steps(0.96, 8)), Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256 });
+        assert_eq!(
+            Hearing::of(&steps(0.45, 20)),
+            Hearing { speech_ms: 0, sure_ms: 0, voice_ms: 640, boosted: false, muffled: false },
+            "under 0,5: a voice, not speech"
+        );
+        assert_eq!(Hearing::of(&steps(0.96, 8)), Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256, boosted: false, muffled: false });
         assert!(Hearing::of(&steps(0.96, 8)).is_sure());
         assert_eq!(Hearing::of(&steps(0.94, 20)).sure_ms, 0, "under 0,95: not sure");
         assert_eq!(Hearing::of(&steps(0.29, 20)).voice_ms, 0);
@@ -1249,6 +1340,35 @@ mod tests {
         let right: Vec<f32> = speech().as_chunks::<2>().0.iter().flat_map(|c| [0.0, c[1]]).collect();
         let h = gate.hear(&right);
         assert!(h.is_speech() && h.is_sure(), "{h:?}");
+    }
+
+    /// Speech through a wall or a door (low-passed) is muffled; the same speech clear, quiet or over a phone is not.
+    #[test]
+    fn speech_through_a_wall_is_muffled() {
+        let mono: Vec<f32> = speech().as_chunks::<{ 3 * CHANNELS }>().0.iter().map(|f| f[0]).collect();
+        assert!(clarity_db(&mono) > MUFFLED_DB + 10.0, "clear: {}", clarity_db(&mono));
+        // a low-pass at 700 Hz, eighth order (four second-order sections)
+        let w = std::f32::consts::TAU * 700.0 / 16_000.0;
+        let alpha = w.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        let (b0, b1, a1, a2) = ((1.0 - w.cos()) / 2.0 / a0, (1.0 - w.cos()) / a0, -2.0 * w.cos() / a0, (1.0 - alpha) / a0);
+        let mut wall = mono.clone();
+        for _ in 0..4 {
+            let (mut x1, mut x2, mut y1, mut y2) = (0f32, 0f32, 0f32, 0f32);
+            for v in wall.iter_mut() {
+                let y = b0 * *v + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2;
+                (x2, x1, y2, y1) = (x1, *v, y1, y);
+                *v = y;
+            }
+        }
+        assert!(clarity_db(&wall) < MUFFLED_DB, "through a wall: {}", clarity_db(&wall));
+        // quiet and through a wall, as the gate takes it: brought up, and muffled
+        let quiet_wall: Vec<f32> = wall.iter().flat_map(|x| [x * 0.01; 3 * CHANNELS]).collect();
+        let h = Gate::new().unwrap().hear(&quiet_wall);
+        assert!(h.boosted && h.muffled, "{h:?}");
+        let quiet: Vec<f32> = speech().iter().map(|x| x * 0.01).collect();
+        let h = Gate::new().unwrap().hear(&quiet);
+        assert!(h.boosted && !h.muffled && h.is_speech(), "quiet but clear: {h:?}");
     }
 
     /// The gain before the detector: a quiet piece is brought to -20 dBFS (at most +30 dB), never past -50 dBFS for
@@ -1403,17 +1523,17 @@ mod tests {
         }
         assert!(!looks_made_up("(Risos) mas eu falei sério", SURE));
         // the words must fit the voice heard: 1 and 6 a second of it
-        let words = |n: usize| ["um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez"].repeat(5)[..n].join(" ");
-        let all = Hearing { speech_ms: 4000, sure_ms: 4000, voice_ms: 4000 };
+        let words = |n: usize| (0..n).map(|i| format!("palavra{i}")).collect::<Vec<_>>().join(" ");
+        let all = Hearing { speech_ms: 4000, sure_ms: 4000, voice_ms: 4000, boosted: false, muffled: false };
         assert!(!looks_made_up(&words(25), all) && looks_made_up(&words(26), all), "25 words in 4 s of voice at most");
         assert!(!looks_made_up(&words(8), UNSURE) && looks_made_up(&words(9), UNSURE), "8 in 1,2 s");
-        let jingle = Hearing { speech_ms: 512, sure_ms: 0, voice_ms: 512 };
+        let jingle = Hearing { speech_ms: 512, sure_ms: 0, voice_ms: 512, boosted: false, muffled: false };
         assert!(looks_made_up("So, what do you think?", jingle), "a sentence out of half a second of a game's jingle");
         // codes and symbols are no words: nothing else, made up; in a sentence, the sentence stays
         assert!(looks_made_up("RKA4JL –", SURE) && looks_made_up("–", SURE));
         assert!(!looks_made_up("o arquivo RKA4JL está pronto", SURE) && !looks_made_up("MP3 e H264", SURE), "{}", "short codes");
         // what the model writes out of a sound: only after a second of sure speech (a charger's chime gave 0,8 s)
-        let chime = Hearing { speech_ms: 1056, sure_ms: 800, voice_ms: 1056 };
+        let chime = Hearing { speech_ms: 1056, sure_ms: 800, voice_ms: 1056, boosted: false, muffled: false };
         for t in ["Obrigado.", "Thank you.", "Legendas pela comunidade Amara.org"] {
             assert!(looks_made_up(t, chime), "{t}");
             assert!(!looks_made_up(t, SURE), "said clearly: {t}");
@@ -1424,6 +1544,17 @@ mod tests {
             assert!(looks_made_up(t, SURE), "{t}");
         }
         assert!(!looks_made_up("So, uh, vamos lá", SURE) && !looks_made_up("Então tá", SURE) && !looks_made_up("Ok.", SURE));
+        // a quiet piece brought up for the detector whose sound cannot be made out: nothing it gives is a caption
+        let muffled = Hearing { speech_ms: 2272, sure_ms: 3000, voice_ms: 3328, boosted: true, muffled: true };
+        assert!(looks_made_up("O nosso foco é a justiça, a verdade e a paz.", muffled));
+        assert!(!looks_made_up("O nosso foco é a justiça, a verdade e a paz.", Hearing { muffled: false, ..muffled }), "clear");
+        // a phrase said over and over
+        for t in ["It is the truth. It is the truth. It is the truth.", "eu acho que sim eu acho que sim", "de novo e de novo e de novo"] {
+            assert!(looks_made_up(t, SURE), "{t}");
+        }
+        for t in ["não é isso, não é aquilo, é outra coisa", "a casa da avó e a casa do avô ficam perto", "um, dois, três, um, dois"] {
+            assert!(!looks_made_up(t, SURE), "{t}");
+        }
         // the model's answer for the piece goes through it: a short one from a piece the detector was not sure of is
         // shown nowhere
         let h = process_piece(&speech(), UNSURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
