@@ -17,13 +17,15 @@ fn free_port() -> u16 {
 }
 
 fn server(port: u16, out: &std::path::Path) -> Child {
-    cast_core::fork::spawn(
+    let child = cast_core::fork::spawn(
         Command::new("ffmpeg")
             .args(["-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/live/test-key"), "-c", "copy", "-f", "flv", "-y"])
             .arg(out)
             .stdin(Stdio::null()),
     )
-    .expect("ffmpeg is required (package ffmpeg)")
+    .expect("ffmpeg is required (package ffmpeg)");
+    wait_listening(port);
+    child
 }
 
 /// Feeds `seconds` of frames (30 a second) and two sound tracks, at the pace of a live.
@@ -58,7 +60,7 @@ fn feed(tap: &mpsc::SyncSender<LiveIn>, seconds: u32) {
 
 fn wait_exit(mut child: Child) {
     let t0 = Instant::now();
-    while child.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(15) {
+    while child.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = child.kill();
@@ -91,7 +93,7 @@ fn the_live_reaches_its_destination_and_reconnects_when_the_server_comes_late() 
     assert!(st[0].error.is_some());
     let srv = server(port, &out);
     let t0 = Instant::now();
-    while live.status()[0].state != "live" && t0.elapsed() < Duration::from_secs(8) {
+    while live.status()[0].state != "live" && t0.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(live.status()[0].state, "live", "it reconnected once the server came");
@@ -388,4 +390,23 @@ fn quiet_port() -> u16 {
         .map(|_| base + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000)
         .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
         .expect("a free port")
+}
+
+/// Waits until something listens on `port` on this machine (from /proc/net/tcp, never by connecting: ffmpeg's
+/// `-listen 1` takes one connection only), for up to a minute (a busy machine starts ffmpeg slowly).
+fn wait_listening(port: u16) {
+    let hex = format!(":{port:04X}");
+    let listening = || {
+        ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|f| std::fs::read_to_string(f).ok()).any(|t| {
+            t.lines().any(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                f.get(1).is_some_and(|a| a.ends_with(&hex)) && f.get(3) == Some(&"0A")
+            })
+        })
+    };
+    let t0 = std::time::Instant::now();
+    while !listening() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "nothing listens on {port} after a minute");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

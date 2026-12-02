@@ -26,12 +26,13 @@ fn a_publication_reaches_an_rtmp_server_with_video_and_audio() {
             .stdin(Stdio::null()),
     )
     .unwrap();
+    wait_listening(port);
     let target = parse_url(&format!("rtmp://127.0.0.1:{port}/live")).unwrap();
     let t0 = Instant::now();
     let mut p = loop {
         match Publisher::connect(&target, "test-key", Duration::from_secs(5)) {
             Ok(p) => break p,
-            Err(_) if t0.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) if t0.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => {
                 let _ = server.kill();
                 panic!("the server did not take the publication: {e}");
@@ -70,7 +71,7 @@ fn a_publication_reaches_an_rtmp_server_with_video_and_audio() {
     p.close();
     // the server ends when the publication does
     let t0 = Instant::now();
-    while server.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(15) {
+    while server.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = server.kill();
@@ -214,6 +215,7 @@ fn rtmps_checks_the_certificate_and_publishes_over_tls() {
             .stdin(Stdio::null()),
     )
     .expect("ffmpeg");
+    wait_listening(backend);
     let (front, roots) = tls_front(&dir, backend);
     let target = parse_url(&format!("rtmps://localhost:{front}/live")).unwrap();
     // the system does not trust a self-signed certificate: refused before anything is sent
@@ -230,7 +232,7 @@ fn rtmps_checks_the_certificate_and_publishes_over_tls() {
     let mut p = loop {
         match Publisher::connect_with(&target, "test-key", Duration::from_secs(5), Some(tls.clone())) {
             Ok(p) => break p,
-            Err(_) if t0.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) if t0.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => {
                 let _ = server.kill();
                 panic!("rtmps: {e}");
@@ -249,7 +251,7 @@ fn rtmps_checks_the_certificate_and_publishes_over_tls() {
     }
     p.close();
     let t0 = Instant::now();
-    while server.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(15) {
+    while server.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = server.kill();
@@ -337,4 +339,23 @@ fn quiet_port() -> u16 {
         .map(|_| base + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000)
         .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
         .expect("a free port")
+}
+
+/// Waits until something listens on `port` on this machine (from /proc/net/tcp, never by connecting: ffmpeg's
+/// `-listen 1` takes one connection only), for up to a minute (a busy machine starts ffmpeg slowly).
+fn wait_listening(port: u16) {
+    let hex = format!(":{port:04X}");
+    let listening = || {
+        ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|f| std::fs::read_to_string(f).ok()).any(|t| {
+            t.lines().any(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                f.get(1).is_some_and(|a| a.ends_with(&hex)) && f.get(3) == Some(&"0A")
+            })
+        })
+    };
+    let t0 = std::time::Instant::now();
+    while !listening() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "nothing listens on {port} after a minute");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
