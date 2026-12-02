@@ -159,10 +159,11 @@ pub fn zeroize(buf: &mut [u8]) {
 }
 
 /// The daemon's half of the secret handshake on the socketpair end `fd` the parent left us (`--secret-fd N`): says
-/// "ready" with one byte, then reads the secret the parent sends (up to 256 bytes, until it closes its writing side),
-/// zeroizes its buffers and closes the descriptor. The caller must already have set `PR_SET_DUMPABLE` to 0: the
-/// parent sends the secret only after reading the ready byte, so nothing secret exists before that point.
-pub fn receive_secret(fd: i32, timeout: Duration) -> std::io::Result<String> {
+/// "ready" with one byte, then reads the secret the parent sends (up to 256 bytes, until it closes its writing side)
+/// and zeroizes its buffers. The caller must already have set `PR_SET_DUMPABLE` to 0: the parent sends the secret only
+/// after reading the ready byte, so nothing secret exists before that point. The socket is given back: the app keeps
+/// its end open for as long as it lives, so this end tells when it is gone (see [`wait_until_owner_gone`]).
+pub fn receive_secret(fd: i32, timeout: Duration) -> std::io::Result<(String, UnixStream)> {
     use std::os::fd::FromRawFd;
     // SAFETY: the parent passed this descriptor to us for this one purpose and nothing else in the process uses it;
     // the UnixStream takes ownership and closes it when dropped.
@@ -192,7 +193,28 @@ pub fn receive_secret(fd: i32, timeout: Duration) -> std::io::Result<String> {
         Ok(text)
     });
     zeroize(&mut buf);
-    secret
+    secret.map(|s| (s, sock))
+}
+
+/// Blocks until the app at the other end of the secret's socket pair is gone: every copy of its end closed (it exited,
+/// crashed or was killed; its end is close-on-exec, so no child of it keeps it). Its shutting the end for writing after
+/// the secret does not count: only a peer that closed both ways makes the socket hang up.
+pub fn wait_until_owner_gone(owner: &UnixStream) {
+    let mut p = libc::pollfd { fd: owner.as_raw_fd(), events: 0, revents: 0 };
+    loop {
+        // SAFETY: one pollfd, for a descriptor `owner` keeps open while this runs.
+        let r = unsafe { libc::poll(&mut p, 1, -1) };
+        if r > 0 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return;
+        }
+        if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+        if r > 0 {
+            // (nothing else is asked for; never a busy loop)
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 /// The byte the daemon sends when it is ready to receive the secret.
@@ -3418,7 +3440,20 @@ mod tests {
         assert_eq!(b[0], READY);
         app_end.write_all(SECRET.as_bytes()).unwrap();
         app_end.shutdown(std::net::Shutdown::Write).unwrap();
-        assert_eq!(t.join().unwrap().unwrap(), SECRET);
+        let (secret, owner) = t.join().unwrap().unwrap();
+        assert_eq!(secret, SECRET);
+        // the app keeps its end while it lives: shut for writing is not gone; closed is
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            wait_until_owner_gone(&owner);
+            let _ = tx.send(Instant::now());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the app is still there");
+        let gone = Instant::now();
+        drop(app_end);
+        let seen = rx.recv_timeout(Duration::from_secs(5)).expect("the app's going is seen");
+        assert!(seen.duration_since(gone) < Duration::from_millis(500), "at once: {:?}", seen.duration_since(gone));
+        watcher.join().unwrap();
     }
 
     #[test]

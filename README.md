@@ -165,7 +165,12 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   codificador. Nada é simulado.
 - **Serviço**: se o `kalango-castd` não responde no socket da pessoa, a janela o inicia como processo filho (sem
   shell, o socket é o do `$XDG_RUNTIME_DIR`, a saída vai para `castd.log` na mesma pasta) e o encerra ao sair, só se
-  ela mesma o iniciou. Fechar a janela durante uma gravação a termina antes.
+  ela mesma o iniciou. Fechar a janela durante uma gravação a termina antes. **O daemon que a janela iniciou é dela**:
+  a janela mantém aberta a sua ponta do socketpair do segredo enquanto vive, e se ela some sem fechar (trava, é morta
+  com SIGKILL) o daemon vê a ponta fechar e para sozinho, como num SIGTERM: tira o socket do lugar (só o seu), recusa
+  inícios novos, termina e guarda a gravação em andamento e sai; a próxima janela inicia o seu próprio daemon. Sem
+  isso, o daemon órfão recusaria todo pedido (sem tratador) e uma janela nova não poderia se registrar (sem o
+  segredo). Não é `PR_SET_PDEATHSIG`: esse segue a thread que criou o daemon, que na janela acaba logo depois.
 - **Movimento**: molas simples implementadas no aplicativo (`motion.rs`, sem depender de outro repositório); o relógio
   de quadros só roda enquanto algo se mexe.
 - **Textos**: `tr()` do `cast-core` com o catálogo pt_BR (`locales/pt_BR/app.json`); as outras 7 línguas do KalangoOS

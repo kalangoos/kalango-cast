@@ -24,8 +24,9 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// A daemon on `dir`'s socket, its terminal sent to `dir/castd.log`; with `secret`, handed over on descriptor 3 the
-/// way the app does it (the daemon says ready, then the secret is written).
-fn castd(dir: &Path, secret: Option<&str>) -> Child {
+/// way the app does it (the daemon says ready, then the secret is written), and the app's end of the pair, which the
+/// daemon's owner keeps open while it lives (the daemon stops when it closes).
+fn castd(dir: &Path, secret: Option<&str>) -> (Child, Option<UnixStream>) {
     let log = std::fs::File::create(dir.join("castd.log")).unwrap();
     let mut cmd = Command::new(CASTD);
     cmd.arg("--socket")
@@ -36,7 +37,7 @@ fn castd(dir: &Path, secret: Option<&str>) -> Child {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
-    let Some(secret) = secret else { return cmd.spawn().unwrap() };
+    let Some(secret) = secret else { return (cmd.spawn().unwrap(), None) };
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     let (mut ours, theirs) = UnixStream::pair().unwrap();
@@ -55,7 +56,7 @@ fn castd(dir: &Path, secret: Option<&str>) -> Child {
     assert_eq!(ready[0], b'R');
     ours.write_all(secret.as_bytes()).unwrap();
     ours.shutdown(std::net::Shutdown::Write).unwrap();
-    child
+    (child, Some(ours))
 }
 
 fn socket(dir: &Path) -> PathBuf {
@@ -160,7 +161,7 @@ fn a_daemon_the_app_started_never_writes_a_code_to_its_log() {
             (None, reads)
         })
     };
-    let daemon = castd(&dir, Some(SECRET));
+    let (daemon, _owner) = castd(&dir, Some(SECRET));
     wait_for_socket(&dir);
     let asker = {
         let dir = dir.clone();
@@ -238,7 +239,7 @@ fn our_command_lines() -> Vec<(u32, String)> {
 #[test]
 fn the_terminal_flow_never_puts_the_request_id_on_a_command_line() {
     let dir = scratch("cli");
-    let daemon = castd(&dir, None);
+    let (daemon, _) = castd(&dir, None);
     wait_for_socket(&dir);
     let params = record_params(&dir, "a.mp4").to_string();
     let mut cli = Command::new(CLI)
@@ -295,5 +296,52 @@ fn the_terminal_flow_never_puts_the_request_id_on_a_command_line() {
     assert!(went_on < Duration::from_secs(3), "asked again about every second: {went_on:?}");
     eprintln!("{scans} scans of every command line found no id; the program went on {went_on:?} after the approval");
     stop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A daemon the app started is owned by it: when the app is gone (here its end of the pair closes, as when it crashes or
+/// is killed), the daemon stops by itself within a bounded time, takes its socket with it, refuses nothing silently on
+/// the way, and the next app starts its own daemon on the same path at once.
+#[test]
+fn a_daemon_whose_app_is_gone_stops_and_the_next_app_starts_its_own() {
+    const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dir = scratch("owner");
+    let (mut daemon, owner) = castd(&dir, Some(SECRET));
+    wait_for_socket(&dir);
+    // while the app lives, the daemon stays (its end shut for writing after the secret is not "gone")
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(daemon.try_wait().unwrap().is_none(), "the app is there: the daemon stays");
+    assert_eq!(call(&dir, "record.status", json!({}))["result"]["recording"], false);
+    // the app is gone
+    let t = Instant::now();
+    drop(owner);
+    let end = t + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = daemon.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < end, "the daemon did not stop after its app was gone");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let stopped = t.elapsed();
+    assert!(status.success(), "a clean stop: {status:?}");
+    assert!(!socket(&dir).exists(), "its socket went with it");
+    let log = std::fs::read_to_string(dir.join("castd.log")).unwrap();
+    assert!(log.lines().count() >= 3, "{log}");
+    // the next app starts its own daemon on the same path, which works as usual
+    let (next, next_owner) = castd(&dir, Some(SECRET));
+    wait_for_socket(&dir);
+    let mut app = Handler::register(&dir, SECRET);
+    let asker = {
+        let dir = dir.clone();
+        std::thread::spawn(move || call(&dir, "record.start", record_params(&dir, "after.mp4")))
+    };
+    let ev = app.request();
+    assert_eq!(asker.join().unwrap()["error"]["data"]["request_id"], ev["request_id"], "the new daemon asks its app");
+    eprintln!("the daemon stopped {stopped:?} after its app was gone");
+    assert!(stopped < Duration::from_secs(2), "{stopped:?}");
+    drop(app);
+    drop(next_owner);
+    stop(next);
     let _ = std::fs::remove_dir_all(&dir);
 }

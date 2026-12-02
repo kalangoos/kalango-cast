@@ -2,6 +2,7 @@
 //! child process (no shell: the program and its arguments are passed as they are, the socket is the user-owned one
 //! in `$XDG_RUNTIME_DIR`), and stop it when the app exits, but only if the app started it.
 
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -65,11 +66,12 @@ const READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// before the daemon is protected), then closes its writing side. If the byte does not come within `ready_timeout`
 /// (a stand-in or a daemon that is not ours), no secret is ever created or sent and the result is `None`: the
 /// consent then stays on the daemon's terminal. The secret is in neither the environment, the arguments, nor any file;
-/// the parent keeps it in memory only.
-pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io::Result<(Child, Option<String>)> {
+/// the parent keeps it in memory only. With the secret comes the parent's end of the pair, which the app keeps open for
+/// as long as it lives (close-on-exec, so no other child of it holds it): the daemon stops when it closes, which is how
+/// a daemon whose app crashed or was killed goes away instead of holding every request with nobody to ask.
+pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io::Result<(Child, Option<(String, UnixStream)>)> {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     let (mut parent, child_end) = UnixStream::pair()?;
     // keep the child's end clear of descriptor 3 so the dup2 below always clears close-on-exec
@@ -106,7 +108,7 @@ pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io:
     let secret = new_secret()?;
     parent.write_all(secret.as_bytes())?;
     parent.shutdown(std::net::Shutdown::Write)?;
-    Ok((child, Some(secret)))
+    Ok((child, Some((secret, parent))))
 }
 
 /// The service as the app sees it; dropping it stops the daemon if the app started it.
@@ -115,6 +117,8 @@ pub struct Service {
     /// The consent-handler secret of the daemon we spawned, if it said it was ready (memory only; never logged or
     /// written). None: no handler, consent stays on the daemon's terminal.
     secret: Option<String>,
+    /// Our end of the secret's socket pair, open while the app lives: the daemon we started stops when it closes.
+    owner: Option<UnixStream>,
 }
 
 impl Service {
@@ -141,7 +145,7 @@ impl Service {
     /// Uses the daemon on `socket` if there is one, otherwise starts `binary` on it and waits until it answers.
     pub fn ensure_running(socket: &Path, binary: Option<&Path>) -> Result<Service, String> {
         if is_running(socket) {
-            return Ok(Service { child: None, secret: None });
+            return Ok(Service { child: None, secret: None, owner: None });
         }
         let binary = binary.ok_or_else(|| tr("kalango-castd was not found: install it next to this app or set KALANGO_CASTD").to_string())?;
         let mut cmd = Command::new(binary);
@@ -151,11 +155,12 @@ impl Service {
             Some(f) => cmd.stderr(Stdio::from(f)),
             None => cmd.stderr(Stdio::null()),
         };
-        let (mut child, secret) = spawn_with_secret(&mut cmd, READY_TIMEOUT).map_err(|e| format!("{}: {e}", binary.display()))?;
+        let (mut child, handshake) = spawn_with_secret(&mut cmd, READY_TIMEOUT).map_err(|e| format!("{}: {e}", binary.display()))?;
+        let (secret, owner) = handshake.map_or((None, None), |(s, o)| (Some(s), Some(o)));
         let end = Instant::now() + START_TIMEOUT;
         loop {
             if is_running(socket) {
-                return Ok(Service { child: Some(child), secret });
+                return Ok(Service { child: Some(child), secret, owner });
             }
             if let Ok(Some(status)) = child.try_wait() {
                 let how = match (status.code(), status.signal()) {
@@ -209,6 +214,8 @@ impl Service {
         let Some(mut child) = self.child.take() else { return };
         // SAFETY: kill(2) with the pid of our own live child and a plain signal number.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        // (letting go of our end of the pair says the same: the daemon stops when its app is gone)
+        drop(self.owner.take());
         let end = Instant::now() + STOP_TIMEOUT;
         while Instant::now() < end {
             if matches!(child.try_wait(), Ok(Some(_))) {
@@ -324,8 +331,8 @@ mod tests {
     #[test]
     fn the_secret_is_sent_only_after_ready_and_is_nowhere_else() {
         let dir = scratch("handshake");
-        let (child, secret) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
-        let secret = secret.expect("the daemon said ready");
+        let (child, handshake) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
+        let (secret, owner) = handshake.expect("the daemon said ready");
         assert_eq!(secret.len(), 64);
         // nothing had been written to the daemon's end before it said ready
         assert_eq!(wait_for(&dir.join("seen.early")), "0");
@@ -344,10 +351,10 @@ mod tests {
         assert!(String::from_utf8_lossy(&cmdline).contains("--secret-fd"));
         // the app keeps the secret with this very daemon's pid (the only process it goes to), never its own
         let pid = child.id();
-        let svc = Service { child: Some(child), secret: Some(secret.clone()) };
+        let svc = Service { child: Some(child), secret: Some(secret.clone()), owner: Some(owner) };
         assert_eq!(svc.credential(), Some((secret.clone(), pid)));
         assert_ne!(pid, std::process::id());
-        assert!(Service { child: None, secret: Some(secret.clone()) }.credential().is_none(), "no daemon of ours: no secret");
+        assert!(Service { child: None, secret: Some(secret.clone()), owner: None }.credential().is_none(), "no daemon of ours: no secret");
         let mut svc = svc;
         let mut child = svc.child.take().expect("the stand-in");
         let (mut c2, s2) = spawn_with_secret(Command::new("/bin/sleep").arg("30"), Duration::from_millis(100)).unwrap();

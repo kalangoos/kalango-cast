@@ -14,6 +14,7 @@
   "fragments": "fragmentos",
   "listening on": "escutando em",
   "stopping": "parando",
+  "the app that started kalango-castd is gone: stopping": "o aplicativo que iniciou o kalango-castd se foi: parando",
   "unknown option": "opção desconhecida",
   "usage: kalango-cast record|sources|caps|inspect|openh264|rpc …  (see the source's header or the README)": "uso: kalango-cast record|sources|caps|inspect|openh264|rpc …  (veja o cabeçalho do código ou o README)",
   "zero-copy": "zero-cópia",
