@@ -140,7 +140,12 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   são a janela (o aplicativo que iniciou o daemon, conhecido desde o começo pela ponta do socketpair do segredo) usam
   juntos no máximo 12, por mais processos que abram (um `fork` não dobra nada), e cada um (pid) no máximo 8; a janela
   usa as que sobram, até 16. Cada pedido tem de chegar **inteiro** em até 30 s do anterior (ou da conexão): quem manda um
-  byte de vez em quando sem terminar a linha é fechado do mesmo jeito (a conexão registrada da janela não tem prazo).
+  byte de vez em quando sem terminar a linha é fechado do mesmo jeito (a conexão registrada da janela não tem prazo), e
+  quem manda pedidos sem ler as respostas também: uma resposta que não sai em 5 s derruba a conexão. **Uma pasta que não
+  responde não trava ninguém**: o serviço pergunta ao sistema de arquivos se o arquivo pedido existe numa thread à parte,
+  fora de toda trava, por no máximo 2 s; se a pasta (de rede, FUSE) não responde, o pedido é recusado ("A pasta de … não
+  responde"), e os pedidos dos outros seguem na hora. Os programas que não são a janela têm no máximo 4 dessas perguntas
+  esperando ao mesmo tempo.
 - **A janela só fala com o serviço que ela encontrou ou iniciou.** Quem está do outro lado de cada conexão é
   conferido (`SO_PEERCRED` e o início do processo em `/proc`) contra o processo do serviço: o filho que ela iniciou (que
   ela não colhe enquanto vive, então o pid dele nunca é de outro), ou o daemon que respondeu quando ela abriu. Um

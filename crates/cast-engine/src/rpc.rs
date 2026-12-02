@@ -69,6 +69,13 @@ const IDLE: Duration = Duration::from_secs(30);
 const PER_PEER: usize = 8;
 /// How long a question from a program stays before another program's may replace it (the person reads it first).
 const READ_TIME: Duration = Duration::from_secs(10);
+/// How long the service waits for the file system to say whether a requested file exists.
+const FS_WAIT: Duration = Duration::from_secs(2);
+/// File-system checks of programs other than the window that may wait at once (one stuck on a folder that never
+/// answers keeps its place until it does).
+const MAX_FS_CHECKS: usize = 4;
+/// How long a reply may wait for a peer that does not read.
+const WRITE_WAIT: Duration = Duration::from_secs(5);
 
 /// Separates the message, the request id and its seconds left inside a `consent_required` error until `handle_from`
 /// moves them into the error's `data`.
@@ -361,6 +368,10 @@ pub struct Limits {
     pub per_peer: usize,
     /// How long another program's question stays before a new one from another program may replace it.
     pub read_time: Duration,
+    /// How long the file system may take to say whether a requested file exists (a folder that hangs is refused).
+    pub fs_wait: Duration,
+    /// How long a reply may wait for a peer that does not read before the connection is dropped.
+    pub write_wait: Duration,
 }
 
 impl Default for Limits {
@@ -374,6 +385,8 @@ impl Default for Limits {
             idle: IDLE,
             per_peer: PER_PEER,
             read_time: READ_TIME,
+            fs_wait: FS_WAIT,
+            write_wait: WRITE_WAIT,
         }
     }
 }
@@ -729,6 +742,10 @@ pub struct Daemon {
     sources: Option<SourceList>,
     /// Where the list of sound devices comes from (PipeWire by default; tests plug a fixed list in).
     devices: Option<DeviceList>,
+    /// Whether a file exists (the file system by default; tests plug a slow one in).
+    file_exists: Option<FileExists>,
+    /// File-system checks of programs other than the window waiting now.
+    fs_checks: Arc<AtomicU64>,
     pending: Mutex<Option<Pending>>,
     pub dbus_address: Option<String>,
     pub consent: Consent,
@@ -769,6 +786,51 @@ impl Daemon {
     pub fn with_sources(mut self, sources: SourceList) -> Self {
         self.sources = Some(sources);
         self
+    }
+
+    /// Replaces how the file system is asked whether a file exists (tests).
+    pub fn with_file_exists(mut self, f: FileExists) -> Self {
+        self.file_exists = Some(f);
+        self
+    }
+
+    /// Whether `path` exists, asked on a thread of its own and waited for at most `fs_wait`: a folder that never answers
+    /// (a network or FUSE mount that hangs) costs this request a refusal, never the daemon (no lock is held, other
+    /// requests go on). Programs other than the window have at most `MAX_FS_CHECKS` checks waiting at once.
+    fn exists_within(&self, path: &Path, window: bool) -> Result<bool, RpcError> {
+        let stuck = || {
+            (
+                -32000,
+                trf(
+                    "The folder of {path} does not answer (a network or FUSE folder that hangs?): nobody was asked",
+                    &[("path", quote_short(&path.display().to_string()))],
+                ),
+            )
+        };
+        let counted = !window;
+        if counted && self.fs_checks.fetch_add(1, Ordering::AcqRel) >= MAX_FS_CHECKS as u64 {
+            self.fs_checks.fetch_sub(1, Ordering::AcqRel);
+            return Err(stuck());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p, check, checks) = (path.to_path_buf(), self.file_exists.clone(), self.fs_checks.clone());
+        let spawned = std::thread::Builder::new().name("cast-fs-check".into()).spawn(move || {
+            let r = match check {
+                Some(f) => f(&p),
+                None => std::fs::symlink_metadata(&p).is_ok(),
+            };
+            if counted {
+                checks.fetch_sub(1, Ordering::AcqRel);
+            }
+            let _ = tx.send(r);
+        });
+        if spawned.is_err() {
+            if counted {
+                self.fs_checks.fetch_sub(1, Ordering::AcqRel);
+            }
+            return Err(stuck());
+        }
+        rx.recv_timeout(self.limits.fs_wait).map_err(|_| stuck())
     }
 
     /// Replaces where the sound devices come from (tests).
@@ -1201,13 +1263,16 @@ fn audio_text(c: &Option<AudioChoice>) -> String {
     }
 }
 
+/// Whether something is at a path, no link followed (the file system by default; tests plug a slow one in).
+pub type FileExists = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// Where the sound devices come from (PipeWire by default; tests plug a fixed list in).
 pub type DeviceList = Arc<dyn Fn() -> Result<Vec<cast_capture::AudioDevice>, String> + Send + Sync>;
 
 /// What the person is asked to approve, in words, built from the parsed request (what is shown is what runs).
 #[cfg(test)]
 fn describe(o: &RecordOptions) -> String {
-    describe_with(o, None)
+    describe_with(o, None, std::fs::symlink_metadata(&o.path).is_ok())
 }
 
 /// [`describe`], naming the window (its app and title, as the compositor says) when they are known.
@@ -1240,8 +1305,8 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>) -> Facts {
     }
 }
 
-fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
-    let exists = std::fs::symlink_metadata(&o.path).is_ok();
+/// `exists`: whether something is at the path now (the service asks the file system off its locks, with a deadline).
+fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool) -> String {
     let mode = match (o.overwrite, exists) {
         (true, true) => tr("REPLACES an existing recording"),
         (true, false) => tr("new file (overwrite allowed, nothing there now)"),
@@ -1572,12 +1637,14 @@ impl Daemon {
                 o.dbus_address = self.dbus_address.clone();
                 let requester = requester_of(ctx);
                 let shown_id = params.get("request_id").and_then(Value::as_str);
-                // two starts never decide at once: what the gate saw is what the consent step finds
-                let asking = lock(&self.asking);
                 // a flood, a made-up request_id, a request that may not replace the held one: refused here, cheaply,
-                // before the compositor is asked anything
+                // before the compositor is asked anything (two starts never decide at once; the lock is held only
+                // while deciding, never while the compositor, PipeWire or the file system are asked)
                 let fp = fingerprint(&o);
-                let held = self.prompt_gate(&fp, requester, shown_id)?;
+                let held = {
+                    let _asking = lock(&self.asking);
+                    self.prompt_gate(&fp, requester, shown_id)?
+                };
                 let (what, facts) = match held {
                     // the request held for this program, asked again: it was described when it was asked (the compositor
                     // is not asked again)
@@ -1598,7 +1665,9 @@ impl Daemon {
                             _ => None,
                         };
                         let shown = window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
-                        (describe_with(&o, shown), facts_of(&o, shown))
+                        // whether it would replace a recording: asked of the file system with a deadline
+                        let exists = self.exists_within(&o.path, self.is_window(requester))?;
+                        (describe_with(&o, shown, exists), facts_of(&o, shown))
                     }
                 };
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
@@ -1634,8 +1703,11 @@ impl Daemon {
                     }
                     let _ = rec.stop();
                 }
-                let used = self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id)?;
-                drop(asking);
+                // the consent step decides again, with the lock (what the gate saw may have changed meanwhile)
+                let used = {
+                    let _asking = lock(&self.asking);
+                    self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id)?
+                };
                 // the devices it names, as they are now: one gone since the person allowed it is never replaced by the
                 // default device (the start fails, and the approval stays for a retry)
                 if let Err(e) = self.resolve_devices(&mut o) {
@@ -1870,6 +1942,9 @@ impl Daemon {
     }
 
     fn client(&self, conn: UnixStream, peer: Option<Peer>) {
+        // a peer that sends and never reads: a reply that cannot be written in `write_wait` drops the connection
+        // (the socket's own deadline, shared by both its descriptors; the window's handler connection sets a shorter one)
+        let _ = conn.set_write_timeout(Some(self.limits.write_wait));
         let Ok(clone) = conn.try_clone() else { return };
         let out: SharedOut = Arc::new(Mutex::new(clone));
         // who is at the other end (`peer_process`, when it connected): the process (pid and start) a person's approval is for
@@ -2556,7 +2631,7 @@ mod tests {
     #[test]
     fn the_description_names_the_window_and_quotes_names_without_debug() {
         let o = opts(json!({"source": {"kind": "window", "id": 3}}));
-        let t = describe_with(&o, Some(("org.mozilla.firefox", "Bank \"login\"\u{202e}")));
+        let t = describe_with(&o, Some(("org.mozilla.firefox", "Bank \"login\"\u{202e}")), false);
         assert!(t.contains("org.mozilla.firefox") && t.contains("Bank \\\"login\\\"\\u{202e}"), "{t}");
         assert!(!t.contains('\u{202e}'));
         let mut o = opts(json!({}));
@@ -2729,7 +2804,7 @@ mod tests {
         // and whatever got past (a title from the compositor) is cut to a few lines of bounded length
         let mut o = opts(json!({"source": {"kind": "window", "id": 3}}));
         o.mic = Some(AudioChoice::Named(huge.clone()));
-        let text = describe_with(&o, Some((&huge, &huge)));
+        let text = describe_with(&o, Some((&huge, &huge)), false);
         assert!(text.len() < 4096, "{} bytes", text.len());
         let mode = text.lines().next().unwrap();
         assert!(mode.starts_with(&format!("{}: ", tr("Mode"))));
@@ -2866,7 +2941,7 @@ mod tests {
         o.iso_audio = true;
         o.replay_s = 120;
         let long = "\\".repeat(10_000);
-        let text = describe_with(&o, Some((&long, &long)));
+        let text = describe_with(&o, Some((&long, &long)), false);
         assert!(text.chars().count() < 12_000, "{} characters", text.chars().count());
         let labels: Vec<_> = text.lines().map(|l| l.split(": ").next().unwrap_or_default().to_string()).collect();
         let at = |label: &str| labels.iter().position(|l| l == label).unwrap_or_else(|| panic!("{label} missing: {labels:?}"));
@@ -3404,6 +3479,102 @@ mod tests {
             assert_eq!(read_reply(&talker)["result"]["recording"], false);
             std::thread::sleep(Duration::from_millis(150));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder that never answers (a FUSE or network mount that hangs) stalls nobody: the file check runs off every
+    /// lock with a deadline, so its request is refused in `fs_wait` ("does not answer"), and another program's request
+    /// meanwhile is answered at once. Programs other than the window have at most `MAX_FS_CHECKS` checks stuck at once;
+    /// past that they are refused without waiting, while the window's own still goes.
+    #[test]
+    fn a_folder_that_never_answers_stalls_nobody() {
+        let dir = scratch("hang");
+        let fs: FileExists = Arc::new(|p: &Path| {
+            if p.to_string_lossy().contains("/hang/") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            false
+        });
+        let (d, log) = daemon(Consent::Ask);
+        let fs_wait = Duration::from_millis(300);
+        let d = Arc::new(d.with_file_exists(fs).with_limits(Limits {
+            fs_wait,
+            prompt_gap: Duration::ZERO,
+            read_time: Duration::ZERO,
+            ..Limits::default()
+        }));
+        // A asks for a file in the folder that hangs
+        let d2 = d.clone();
+        let a_params = start_params(&dir.join("hang").join("a.mp4"));
+        let a = std::thread::spawn(move || {
+            let t = Instant::now();
+            let (who, _w) = conn(1, my_uid());
+            (call_from(&d2, &who, "record.start", a_params), t.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        // B, meanwhile: answered at once
+        let t = Instant::now();
+        let (b, _b) = conn(2, my_uid());
+        let r = call_from(&d, &b, "record.start", start_params(&dir.join("b.mp4")));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        assert!(t.elapsed() < Duration::from_millis(200), "B waited {:?}", t.elapsed());
+        let (r, took) = a.join().unwrap();
+        assert!(r["error"]["message"].as_str().unwrap().contains(&quote_short(&dir.join("hang").join("a.mp4").display().to_string())), "{r}");
+        assert!(took >= fs_wait && took < fs_wait * 4, "A was refused after {took:?}");
+        assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 1, "only B's question");
+        // stuck checks are bounded: with MAX_FS_CHECKS stuck (A's included), the next program is refused at once
+        let mut stuck = Vec::new();
+        for i in 0..MAX_FS_CHECKS - 1 {
+            let d2 = d.clone();
+            stuck.push(std::thread::spawn(move || {
+                let (who, _w) = conn(10 + i as u64, my_uid());
+                call_from(&d2, &who, "record.start", start_params(&scratch("hang-more").join("hang").join(format!("{i}.mp4"))))
+            }));
+        }
+        std::thread::sleep(fs_wait * 2);
+        let t = Instant::now();
+        let (c, _c) = conn(20, my_uid());
+        let r = call_from(&d, &c, "record.start", start_params(&dir.join("c.mp4")));
+        assert_eq!(r["error"]["code"], -32000, "{r}");
+        assert!(t.elapsed() < Duration::from_millis(100), "refused without waiting: {:?}", t.elapsed());
+        for h in stuck {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer that sends requests and never reads the replies does not hold a daemon thread for ever: a reply that cannot
+    /// be written within `write_wait` drops the connection, and its place is given back.
+    #[test]
+    fn a_peer_that_never_reads_is_dropped() {
+        let dir = scratch("no-read");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let big: SourceList = Arc::new(|| {
+            let windows = (0..2000).map(|id| cast_capture::Window { id, title: "x".repeat(200), app_id: "y".repeat(50) }).collect();
+            Ok(cast_capture::Sources { monitors: vec![], windows })
+        });
+        let (d, _) = daemon(Consent::Allow);
+        let write_wait = Duration::from_millis(300);
+        let d = Arc::new(d.with_sources(big).with_limits(Limits { write_wait, ..Limits::default() }));
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let mut quiet = UnixStream::connect(&sock).unwrap();
+        quiet.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        for _ in 0..40 {
+            if writeln!(quiet, "{}", json!({"jsonrpc":"2.0","id":1,"method":"sources.list"})).is_err() {
+                break;
+            }
+        }
+        let t = Instant::now();
+        loop {
+            if lock(&d.places).others == 0 {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "the connection was never dropped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(quiet);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

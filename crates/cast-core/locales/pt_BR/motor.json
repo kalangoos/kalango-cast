@@ -40,6 +40,7 @@
   "The consent handler could not be authenticated": "Não foi possível autenticar quem trata o consentimento",
   "The encoder gave no parameter sets": "O codificador não entregou os conjuntos de parâmetros",
   "The file already exists": "O arquivo já existe",
+  "The folder of {path} does not answer (a network or FUSE folder that hangs?): nobody was asked": "A pasta de {path} não responde (uma pasta de rede ou FUSE travada?): ninguém foi perguntado",
   "The folder {path} does not exist": "A pasta {path} não existe",
   "The last recording is still being stopped: try again in a moment": "A última gravação ainda está sendo parada: tente de novo em instantes",
   "The markers could not be saved": "Os marcadores não puderam ser salvos",
