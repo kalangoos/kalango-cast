@@ -43,6 +43,24 @@ Medido com `cargo test -p cast-engine replay_memory -- --ignored --nocapture` (o
 Por isso o buffer vem ligado só no perfil Gamer (o de clipes); nos outros a pessoa liga em Desempenho › Energia e
 leveza. O anel é alocado uma vez no começo da gravação; não há alocação por quadro (cada amostra é copiada para ele).
 
+### Desfoque do fundo (cenas)
+
+Medido em 2026-12-02 (RTX 3090, Ryzen 7 5700G, `--release`, máquina ocupada por outros builds), cena 1920×1080:
+
+- **GPU** (`cargo test --release -p cast-encode layer_cost -- --ignored --nocapture`, máscara de pessoa 256×144):
+  1 camada 1080p desfocada 0,062 ms por quadro; 8 camadas 1080p 0,146–0,164 ms sem efeito → 0,427–0,433 ms com o
+  desfoque (força 0,6) e 0,464–0,467 ms com a força máxima. O desfoque roda na parte mostrada reduzida a ≤ 300
+  linhas (1080p → 480×270): o custo não cresce com o tamanho da fonte.
+- **CPU da thread do compositor** (`cargo test --release -p cast-engine --test scene_frame blur_frame_cost -- --ignored
+  --nocapture`: uma câmera de teste 1080p a 30 qps, gst `videotestsrc` como nó do PipeWire, compositor a 120 qps, 1200
+  quadros, duas rodadas): 1 camada 85 → 123–133 µs por quadro (p50); 8 camadas da mesma câmera 161–162 → 378–394 µs
+  (p50). **0 alocações por quadro** com o desfoque ligado (teste `a_blurred_cameras_steady_frame_allocates_nothing`).
+- **Segmentação** (thread própria por fonte desfocada): 4,1–4,4 ms por máscara, 29,3–29,6 máscaras/s com uma fonte de
+  30 qps (o teto é 30/s; com várias fontes desfocadas elas dividem 60/s, nunca menos de 15/s cada). A thread não aloca
+  nada seu por máscara; o tract aloca os tensores intermediários da rede a cada execução (MODELO-SEGMENTACAO.md).
+- **Gravação de verdade** (`kalango-castd` de release, câmera de teste com uma foto de pessoa, 1280×720 a 30 qps): CPU do
+  processo 6,9 % sem desfoque → 21,6 % com ele (a segmentação a ~24 máscaras/s, 4,3–5,4 ms cada), 30 qps, 0 perdidos.
+
 ## 2. Como medir
 
 Faça os testes pelo diretório de alvo persistente (`CARGO_TARGET_DIR`) e em `debug`; use `--release` só para

@@ -391,6 +391,7 @@ dependencies = [
  "cast-core",
  "cast-encode",
  "cast-mux",
+ "cast-segment",
  "libc",
  "libloading 0.9.1",
  "rustls",

@@ -1985,6 +1985,10 @@ impl Recorder {
             iso_error: lock(&self.counters.iso_error).clone(),
             warning: lock(&self.counters.replace_warning).clone(),
             lost_sources: self.lost.now(),
+            background_blur: match lock(&self.capture.video).as_ref() {
+                Some(VideoInput::Scene(s)) => s.blur_status(),
+                _ => Vec::new(),
+            },
             replay_held_s: c.replay_ms.load(Ordering::Relaxed) as f64 / 1000.0,
         }
     }

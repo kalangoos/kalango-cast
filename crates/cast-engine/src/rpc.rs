@@ -5134,6 +5134,11 @@ mod tests {
                 invalid("scene.layers[1].chroma_key.color[1]", "a whole number from 0 to 255 is expected"),
             ),
             (scene(layer(json!({"trim": {"left": -3}}))), invalid("scene.layers[1].trim.left", whole)),
+            (
+                scene(layer(json!({"background_blur": {"strength": "a"}}))),
+                invalid("scene.layers[1].background_blur.strength", "a number is expected"),
+            ),
+            (scene(layer(json!({"background_blur": {"on": 1}}))), invalid("scene.layers[1].background_blur.on", "true or false is expected")),
             (json!({"width": "big", "height": 720, "layers": []}), invalid("scene.width", whole)),
             // inside a tagged object (a source, a mask): the one value serde names
             (scene(layer(json!({"source": {"kind": "window", "id": -1}}))), invalid("scene.layers[1].source.id", whole)),

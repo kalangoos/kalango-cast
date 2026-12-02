@@ -5,7 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-rust-version.workspace = true
+# the background blur's segmentation (cast-segment: tract 0.23) needs Rust 1.91
+rust-version = "1.91"
 publish.workspace = true
 
 [[bin]]
@@ -24,6 +25,7 @@ cast-capture.workspace = true
 cast-core.workspace = true
 cast-encode.workspace = true
 cast-mux.workspace = true
+cast-segment.workspace = true
 libc.workspace = true
 libloading.workspace = true
 serde.workspace = true

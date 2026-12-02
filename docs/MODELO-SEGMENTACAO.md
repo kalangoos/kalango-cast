@@ -244,7 +244,8 @@ modelo no formato NNEF do próprio tract e carregar só com `tract-nnef` (sem `t
 
 ## 6. O que não foi feito (e por quê)
 
-- **Suavização no tempo** (máscara média entre quadros) e o desfoque em si: ficam para o filtro que usa este crate.
+- **Suavização no tempo** (máscara média entre quadros) e o desfoque em si: ficam no motor (`cast-engine/src/blur.rs`:
+  uma thread por fonte desfocada, média móvel exponencial de 60 ms; o desfoque é da GPU, em `cast-encode/src/gl.rs`).
 - **Zero alocação dentro do tract**: não há como com o tract; a nossa parte não aloca (medido).
 - **Fotos no repositório**: não; são de pessoas reais. O teste com fotos é opt-in e esta página diz como refazê-lo.
 - **`cargo deny`**: rodado aqui (0.22.2): `licenses ok`, `bans ok`, `sources ok`, `advisories ok`.

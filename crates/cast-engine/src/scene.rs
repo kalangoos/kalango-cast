@@ -5,6 +5,11 @@
 //! masked, chroma keyed, colour adjusted, with an opacity; bottom to top, one draw each) and hands the canvas to the
 //! encoder as a frame. No frame goes through the CPU.
 //!
+//! A layer whose background is blurred keeps the person in it sharp: its source gets a segmentation worker
+//! ([`crate::blur`]) fed by its capture thread with a small frame read back from the GPU now and then (only that small
+//! frame reaches the CPU); the compositor uploads the newest person mask as a small texture when it changed and blurs
+//! around it (a few passes at a fraction of the layer's size, before its draw).
+//!
 //! A source lost during a recording (a window closed, a camera unplugged, its PipeWire node gone) does not end it: one
 //! closed window must not end a live show. Its layer is no longer drawn (what is under it shows, never a frozen
 //! picture), it is logged, listed in [`LostSources`] (the recording's status) and told at once (the daemon's event).
@@ -15,7 +20,7 @@
 //! compositor uploads it once as a texture of its own, drawn with its transparency over the layers under it (frames of
 //! the screen are opaque).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -27,6 +32,8 @@ use cast_core::{fourcc, tr, trf, Rect, Source, TextureFrame, VideoFrame};
 use cast_encode::gl::{LayerEffects, LayerMask};
 use cast_encode::{Fence, GlContext, ShareRoot};
 use serde::{Deserialize, Serialize};
+
+use crate::blur::{Segmentation, SegmentationStats, Worker, SAMPLE_H, SAMPLE_W};
 
 /// At most this many layers in a scene (each is a capture of its own).
 pub const MAX_LAYERS: usize = 8;
@@ -63,6 +70,9 @@ pub struct Layer {
     pub chroma_key: Option<ChromaKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<ColorAdjust>,
+    /// The background blurred around the person (a camera's, a window's or a screen's layer; never a picture's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_blur: Option<BackgroundBlur>,
 }
 
 fn opaque() -> f32 {
@@ -127,6 +137,25 @@ fn key_tolerance() -> f32 {
     0.3
 }
 
+/// The background of a layer blurred, the person in it kept sharp (found by a model that runs on this computer).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundBlur {
+    /// Off: drawn as it is (and nothing is segmented).
+    #[serde(default = "yes")]
+    pub on: bool,
+    /// How strong, 0 (none) to 1 (the strongest: a gaussian of 3 % of the layer's height).
+    #[serde(default = "blur_strength")]
+    pub strength: f32,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn blur_strength() -> f32 {
+    0.6
+}
+
 /// A colour adjustment, each -100 to 100 (0: none).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -140,7 +169,12 @@ pub struct ColorAdjust {
 impl Layer {
     /// A layer of `source` at `place`, as it is (no crop, opaque, no effect).
     pub fn plain(source: Source, place: Rect) -> Layer {
-        Layer { source, place, crop: None, opacity: 1.0, trim: None, rotation: 0.0, mask: None, chroma_key: None, color: None }
+        Layer { source, place, crop: None, opacity: 1.0, trim: None, rotation: 0.0, mask: None, chroma_key: None, color: None, background_blur: None }
+    }
+
+    /// How strong its background blur is, when it is blurred at all (on, and stronger than nothing).
+    pub fn blur_strength(&self) -> Option<f32> {
+        self.background_blur.filter(|b| b.on && b.strength > 0.0).map(|b| b.strength)
     }
 
     /// The effects as the compositor draws them.
@@ -159,6 +193,7 @@ impl Layer {
             temperature: self.color.map_or(0.0, |c| c.temperature),
             contrast: self.color.map_or(0.0, |c| c.contrast),
             picture_alpha: matches!(self.source, Source::Image { .. }),
+            background_blur: self.blur_strength(),
         }
     }
 
@@ -186,6 +221,14 @@ impl Layer {
         if self.color.is_some_and(|c| !(-100.0..=100.0).contains(&c.temperature) || !(-100.0..=100.0).contains(&c.contrast)) {
             return Err(tr("A layer's temperature and contrast go from -100 to 100").into());
         }
+        if let Some(b) = self.background_blur {
+            if !(0.0..=1.0).contains(&b.strength) {
+                return Err(tr("A layer's background blur strength goes from 0 to 1").into());
+            }
+            if b.on && matches!(self.source, Source::Image { .. }) {
+                return Err(tr("The background blur is for a camera's, a window's or a screen's layer, not a picture's").into());
+            }
+        }
         if let Some(t) = self.trim {
             // against what is known of the picture now (the crop, an area's size); the frame decides the rest when drawn
             let (w, h) = layer_crop(&self.source, self.crop)
@@ -211,7 +254,11 @@ pub struct Scene {
 impl Scene {
     /// Refuses a scene the compositor cannot draw (sizes, counts, opacities), with a reason for people.
     pub fn check(&self) -> Result<(), String> {
-        if !(16..=7680).contains(&self.width) || !(16..=4320).contains(&self.height) || self.width % 2 != 0 || self.height % 2 != 0 {
+        if !(16..=7680).contains(&self.width)
+            || !(16..=4320).contains(&self.height)
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
             return Err(tr("The scene's size must be even, from 16 × 16 to 7680 × 4320").into());
         }
         if self.layers.is_empty() || self.layers.len() > MAX_LAYERS {
@@ -275,6 +322,8 @@ struct LayerShared {
     retired: bool,
     /// Its capture ended on its own (the source went away): nothing of it is drawn any more.
     lost: bool,
+    /// A layer on the air blurs its background: the person segmentation its capture feeds (none otherwise).
+    seg: Option<Arc<Segmentation>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -347,6 +396,36 @@ struct LayerSink {
     lost: LostSources,
 }
 
+/// How long the capture thread waits for the GPU's read back of a frame for the segmentation, at most (most often
+/// done well within it; else taken at the next frame).
+const SAMPLE_WAIT_NS: u64 = 1_000_000;
+
+impl LayerSink {
+    /// Feeds the segmentation of this source, when a layer blurs it: a read back under way, once the GPU wrote it, goes
+    /// to the worker; when the worker is ready for another frame, `buf` (the frame just copied) is shrunk to the model's
+    /// size and read back, without waiting for the GPU (only a little, in case it is done at once).
+    fn sample(&mut self, seg: Option<&Segmentation>, buf: Buf) {
+        if self.gl.shrink_pending() {
+            match seg {
+                Some(s) => s.offer(|px| self.gl.shrink_take(0, Some(px)).unwrap_or(false)),
+                // nobody blurs it any more: let go
+                None => {
+                    let _ = self.gl.shrink_take(0, None);
+                }
+            }
+        }
+        let Some(seg) = seg else { return };
+        if !seg.wants_frame() || self.gl.shrink_pending() {
+            return;
+        }
+        if let Err(e) = self.gl.shrink_start(buf.tex, buf.width, buf.height, SAMPLE_W, SAMPLE_H) {
+            eprintln!("{}: {e}", tr("scene layer"));
+            return;
+        }
+        seg.offer(|px| self.gl.shrink_take(SAMPLE_WAIT_NS, Some(px)).unwrap_or(false));
+    }
+}
+
 /// A layer's capture ended on its own: nothing more of it is drawn, and it is logged, listed and told.
 fn lose_layer(shared: &Mutex<LayerShared>, lost: &LostSources, source: &Source, why: &str) {
     lock(shared).lost = true;
@@ -372,7 +451,7 @@ impl VideoSink for LayerSink {
             }
         };
         // a texture neither ready nor being drawn (one of the three always is)
-        let (idx, wait, old) = {
+        let (idx, wait, old, seg) = {
             let mut s = lock(&self.shared);
             let Some(idx) = (0..3).find(|i| Some(*i) != s.front && Some(*i) != s.reading) else { return };
             let wait = s.released[idx].take();
@@ -380,7 +459,7 @@ impl VideoSink for LayerSink {
             if s.bufs[idx].is_none() || old.is_some() {
                 s.bufs[idx] = None;
             }
-            (idx, wait, old)
+            (idx, wait, old, s.seg.clone())
         };
         if let Some(f) = wait {
             self.gl.wait(f);
@@ -409,6 +488,7 @@ impl VideoSink for LayerSink {
         if let Some(f) = stale {
             self.gl.drop_fence(f);
         }
+        self.sample(seg.as_deref(), buf);
     }
 
     /// The capture is over (its node went away, the link could not be made, a callback panicked): the recording goes
@@ -532,7 +612,18 @@ impl Feed {
 /// One source's capture, shared by every scene that shows it (None once it stopped).
 struct Slot {
     key: String,
+    /// The source as it is captured (an area's monitor).
+    source: Source,
     feed: Option<Feed>,
+}
+
+/// How the background blur of one source goes (`record.status`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BlurStatus {
+    /// The source as it is captured.
+    pub source: Source,
+    #[serde(flatten)]
+    pub stats: SegmentationStats,
 }
 
 /// A scene's capture: a capture per source and the compositor that draws the scene on the air (and, while it comes
@@ -558,6 +649,12 @@ pub struct SceneCapture {
     pub frames: Arc<AtomicU64>,
     /// The sources lost during it.
     lost: LostSources,
+    /// The sources a layer on the air blurs, by slot, each with its segmentation worker; and the workers no layer
+    /// needs any more, told to stop (waited for when the capture stops).
+    blurring: Vec<(usize, Worker)>,
+    retiring: Vec<Worker>,
+    /// How many workers run (they share a pace).
+    blur_running: Arc<AtomicUsize>,
 }
 
 impl SceneCapture {
@@ -636,19 +733,78 @@ impl SceneCapture {
             dmabuf: Arc::new(AtomicBool::new(false)),
             frames,
             lost,
+            blurring: Vec::new(),
+            retiring: Vec::new(),
+            blur_running: Arc::default(),
         };
         let layers = out.layers_of(&scene)?;
         *lock(&out.program) = Arc::new(Program { current: layers, ..Program::default() });
         Ok(out)
     }
 
-    /// The scene's layers, each with the capture of its source (a running one when the source is already captured).
+    /// The scene's layers, each with the capture of its source (a running one when the source is already captured);
+    /// a source whose background a layer blurs gets its segmentation.
     fn layers_of(&mut self, scene: &Scene) -> Result<Drawn, String> {
         let mut out = Vec::with_capacity(scene.layers.len());
         for l in &scene.layers {
             out.push((l.clone(), self.slot_for(&l.source)?));
         }
+        for (l, slot) in &out {
+            if l.blur_strength().is_some() {
+                self.segment(*slot);
+            }
+        }
         Ok(out.into())
+    }
+
+    /// Starts the segmentation of slot `i`'s source (once; a picture has none).
+    fn segment(&mut self, i: usize) {
+        if self.blurring.iter().any(|(s, _)| *s == i) || !matches!(self.slots.get(i).and_then(|s| s.feed.as_ref()), Some(Feed::Capture(..))) {
+            return;
+        }
+        let Some(sh) = lock(&self.shared).get(i).cloned() else { return };
+        match Worker::start(self.blur_running.clone()) {
+            Ok(w) => {
+                lock(&sh).seg = Some(w.seg.clone());
+                self.blurring.push((i, w));
+            }
+            // drawn blurred whole: the background is never shown sharp because the person cannot be found
+            Err(e) => eprintln!("{}: {e}", tr("The background blur cannot find the person")),
+        }
+    }
+
+    /// Stops the segmentations no layer on the air needs any more (their capture stops feeding them at once; the
+    /// workers end on their own and are waited for when the capture stops).
+    fn prune_blur(&mut self) {
+        let wanted: Vec<usize> = {
+            let p = lock(&self.program);
+            p.current
+                .iter()
+                .chain(p.next.iter().flat_map(|(n, _, _)| n.iter()))
+                .filter(|(l, _)| l.blur_strength().is_some())
+                .map(|(_, i)| *i)
+                .collect()
+        };
+        let shared = lock(&self.shared).clone();
+        let mut k = 0;
+        while k < self.blurring.len() {
+            let i = self.blurring[k].0;
+            if wanted.contains(&i) {
+                k += 1;
+                continue;
+            }
+            let (_, w) = self.blurring.swap_remove(k);
+            if let Some(sh) = shared.get(i) {
+                lock(sh).seg = None;
+            }
+            w.stop();
+            self.retiring.push(w);
+        }
+    }
+
+    /// How the background blur of each source a layer on the air blurs goes.
+    pub fn blur_status(&self) -> Vec<BlurStatus> {
+        self.blurring.iter().filter_map(|(i, w)| self.slots.get(*i).map(|s| BlurStatus { source: s.source.clone(), stats: w.seg.stats() })).collect()
     }
 
     /// The capture of `source`: the running one, or a new one (its own context, sharing the compositor's textures).
@@ -699,7 +855,7 @@ impl SceneCapture {
             let sh = Arc::new(Mutex::new(LayerShared { picture: Some(picture), ..LayerShared::default() }));
             let mut shared = lock(&self.shared);
             shared.push(sh);
-            self.slots.push(Slot { key, feed: Some(Feed::Picture) });
+            self.slots.push(Slot { key, source: captured.clone(), feed: Some(Feed::Picture) });
             return Ok(self.slots.len() - 1);
         }
         let sh = Arc::new(Mutex::new(LayerShared::default()));
@@ -737,7 +893,7 @@ impl SceneCapture {
                 // the compositor's list and ours keep the same indexes
                 let mut shared = lock(&self.shared);
                 shared.push(sh);
-                self.slots.push(Slot { key, feed: Some(Feed::Capture(v, stream)) });
+                self.slots.push(Slot { key, source: captured, feed: Some(Feed::Capture(v, stream)) });
                 Ok(self.slots.len() - 1)
             }
             Err(e) => {
@@ -762,21 +918,25 @@ impl SceneCapture {
         }
         self.prune();
         let layers = self.layers_of(scene)?;
-        let mut on_air = lock(&self.program);
-        let mut p = Program::clone(&on_air);
-        p.generation += 1;
-        if transition == Transition::Cut {
-            p.current = layers;
-        } else {
-            p.next = Some((layers, transition, monotonic_ns()));
+        {
+            let mut on_air = lock(&self.program);
+            let mut p = Program::clone(&on_air);
+            p.generation += 1;
+            if transition == Transition::Cut {
+                p.current = layers;
+            } else {
+                p.next = Some((layers, transition, monotonic_ns()));
+            }
+            *on_air = Arc::new(p);
         }
-        *on_air = Arc::new(p);
+        self.prune_blur();
         Ok(())
     }
 
     /// Stops the captures no scene on the air draws from (their textures stay: the compositor may have read them) and
     /// lets go of the pictures none shows (the compositor deletes their textures before its next canvas).
     pub(crate) fn prune(&mut self) {
+        self.prune_blur();
         let used: Vec<usize> = {
             let p = lock(&self.program);
             p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i).collect()
@@ -809,12 +969,21 @@ impl SceneCapture {
         self.dmabuf.load(Ordering::Relaxed)
     }
 
-    /// Stops the captures (their contexts go first: they share the compositor's), then the compositor. Safe to repeat.
+    /// Stops the captures (their contexts go first: they share the compositor's), then the segmentations and the
+    /// compositor. Safe to repeat.
     pub fn stop(&mut self) {
         for s in &mut self.slots {
             if let Some(f) = s.feed.take() {
                 f.stop();
             }
+        }
+        // every worker told first, then each waited for (each ends after the mask it is making)
+        let workers: Vec<Worker> = self.blurring.drain(..).map(|(_, w)| w).chain(self.retiring.drain(..)).collect();
+        for w in &workers {
+            w.stop();
+        }
+        for w in workers {
+            w.join();
         }
         self.stop.store(true, Ordering::Release);
         if let Some(c) = self.compositor.take() {
@@ -875,17 +1044,51 @@ fn take_frame(sh: &Mutex<LayerShared>) -> (Option<Buf>, Option<Fence>, Option<us
     (s.reading.and_then(|i| s.bufs[i]), ready, prev)
 }
 
+/// One capture's part of a tick: its slot, its frame (None: nothing to draw), its person mask's texture (when a layer
+/// blurs its background).
+type TickFrame = (usize, Option<Buf>, Option<u32>);
+
 /// Draws `layers` onto `target` (cleared first) from the frames of this tick.
-fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[(usize, Option<Buf>)], target: u32, w: u32, h: u32) -> Result<(), String> {
+fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[TickFrame], target: u32, w: u32, h: u32) -> Result<(), String> {
     gl.clear(target, w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
     for (layer, slot) in layers {
-        let Some(Some(b)) = frames.iter().find(|(i, _)| i == slot).map(|(_, b)| *b) else { continue };
+        let Some((Some(b), person)) = frames.iter().find(|(i, _, _)| i == slot).map(|(_, b, m)| (*b, *m)) else { continue };
         let Some(crop) = layer_crop(&layer.source, layer.crop) else { continue };
-        if let Err(e) = gl.draw_layer(b.tex, b.width, b.height, crop, target, w, h, layer.place, layer.opacity, &layer.effects()) {
+        if let Err(e) = gl.draw_layer_with_person(b.tex, b.width, b.height, crop, target, w, h, layer.place, layer.opacity, &layer.effects(), person)
+        {
             eprintln!("{}: {e}", tr("scene"));
         }
     }
     Ok(())
+}
+
+/// A capture's person mask as the compositor holds it: its texture and the mask it holds.
+struct MaskTexture {
+    slot: usize,
+    tex: u32,
+    generation: u64,
+}
+
+/// The texture of slot `slot`'s person mask, with the newest mask in it (made the first time, all background until
+/// the first mask; uploaded only when the mask changed).
+fn person_texture(gl: &GlContext, masks: &mut Vec<MaskTexture>, slot: usize, seg: &Segmentation) -> Option<u32> {
+    let k = match masks.iter().position(|m| m.slot == slot) {
+        Some(k) => k,
+        None => {
+            masks.push(MaskTexture { slot, tex: gl.create_mask_texture(SAMPLE_W, SAMPLE_H), generation: u64::MAX });
+            masks.len() - 1
+        }
+    };
+    let m = &mut masks[k];
+    let mask = seg.mask();
+    if mask.generation != m.generation {
+        if let Err(e) = gl.upload_mask(m.tex, SAMPLE_W, SAMPLE_H, &mask.pixels) {
+            eprintln!("{}: {e}", tr("scene"));
+            return None;
+        }
+        m.generation = mask.generation;
+    }
+    Some(m.tex)
 }
 
 /// What the compositor keeps from frame to frame so a steady frame allocates nothing: the layers' textures it knows of
@@ -894,17 +1097,25 @@ struct Scratch {
     slots: Vec<Arc<Mutex<LayerShared>>>,
     /// The captures the scenes on the air draw from, each once.
     used: Vec<usize>,
-    /// Each used capture's frame for this tick.
-    this_tick: Vec<(usize, Option<Buf>)>,
+    /// Each used capture's frame for this tick (and its person mask's texture).
+    this_tick: Vec<TickFrame>,
     /// (capture, texture) let go this tick: each gets a fence once the draws that read it are queued.
     released: Vec<(usize, usize)>,
+    /// The person masks' textures, one per capture a layer blurs (only grows during a recording).
+    masks: Vec<MaskTexture>,
 }
 
 impl Scratch {
     fn new() -> Scratch {
         // two scenes on the air at most (one coming in), each of at most MAX_LAYERS captures
         let n = 2 * MAX_LAYERS;
-        Scratch { slots: Vec::with_capacity(4 * n), used: Vec::with_capacity(n), this_tick: Vec::with_capacity(n), released: Vec::with_capacity(n) }
+        Scratch {
+            slots: Vec::with_capacity(4 * n),
+            used: Vec::with_capacity(n),
+            this_tick: Vec::with_capacity(n),
+            released: Vec::with_capacity(n),
+            masks: Vec::with_capacity(4 * n),
+        }
     }
 
     /// Catches up with the captures started since the last tick (new ones only come at the end).
@@ -965,7 +1176,7 @@ fn compose(
             *t = *c.get_or_insert_with(|| gl.create_texture(w, h));
         }
         // every capture used now gives its newest frame once (a source in both scenes is read once)
-        let Scratch { slots, used, this_tick, released } = &mut scratch;
+        let Scratch { slots, used, this_tick, released, masks } = &mut scratch;
         used.clear();
         used.extend(p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i));
         used.sort_unstable();
@@ -997,7 +1208,10 @@ fn compose(
             if let Some(pv) = prev {
                 released.push((i, pv));
             }
-            this_tick.push((i, buf));
+            // a source a layer blurs: its newest person mask (held by an Arc for this tick, not copied)
+            let seg = lock(sh).seg.clone();
+            let person = seg.and_then(|s| person_texture(gl, masks, i, &s));
+            this_tick.push((i, buf, person));
         }
         let drawn = match &p.next {
             None => render(gl, &p.current, this_tick, tex[0], w, h),
@@ -1040,6 +1254,11 @@ fn compose(
         drop(p);
         sink.frame(&VideoFrame::Texture(TextureFrame { id: tex[0], width: w, height: h }), now);
         frames.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(gl) = sink.gl() {
+        for m in scratch.masks.drain(..) {
+            gl.delete_texture(m.tex);
+        }
     }
 }
 
@@ -1137,6 +1356,63 @@ mod tests {
         // a key colour is three bytes
         assert!(serde_json::from_value::<ChromaKey>(json!({"color": [0, 300, 0], "tolerance": 0.3})).is_err());
         assert!(serde_json::from_value::<ChromaKey>(json!({"color": [0, 255], "tolerance": 0.3})).is_err());
+    }
+
+    #[test]
+    fn a_background_blur_comes_in_the_apps_json_and_reaches_the_compositor() {
+        let camera = json!({"kind": "camera", "node": "cam"});
+        let place = json!({"x": 0, "y": 0, "width": 640, "height": 360});
+        let read =
+            |blur: serde_json::Value| serde_json::from_value::<Layer>(json!({"source": camera, "place": place, "background_blur": blur})).unwrap();
+        // as the app sends it (only when on): its strength
+        let l = read(json!({"strength": 0.45}));
+        assert_eq!(l.background_blur, Some(BackgroundBlur { on: true, strength: 0.45 }));
+        assert_eq!(l.effects().background_blur, Some(0.45));
+        // as written whole; left out: on, at its default strength
+        assert_eq!(read(json!({"on": true, "strength": 1})).effects().background_blur, Some(1.0));
+        assert_eq!(read(json!({})).background_blur, Some(BackgroundBlur { on: true, strength: 0.6 }));
+        // off, or of no strength: drawn as it is, nothing segmented
+        assert_eq!(read(json!({"on": false, "strength": 0.8})).effects().background_blur, None);
+        assert_eq!(read(json!({"strength": 0})).blur_strength(), None);
+        assert_eq!(read(serde_json::Value::Null).background_blur, None);
+        // without it, the JSON of before: none, and nothing written for it
+        let plain = Layer::plain(Source::Camera { node: "cam".into() }, Rect { x: 0, y: 0, width: 640, height: 360 });
+        assert_eq!(plain.effects().background_blur, None);
+        assert!(serde_json::to_value(&plain).unwrap().get("background_blur").is_none());
+        // and it goes back out as it came in
+        let again: Layer = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
+        assert_eq!(again, l);
+        assert!(serde_json::from_value::<BackgroundBlur>(json!({"on": "yes"})).is_err());
+    }
+
+    #[test]
+    fn a_background_blur_is_for_a_video_layer_and_of_a_strength_from_0_to_1() {
+        let blur = |strength: f32| Some(BackgroundBlur { on: true, strength });
+        let at = |source: Source, b: Option<BackgroundBlur>| Scene {
+            width: 1280,
+            height: 720,
+            layers: vec![Layer { background_blur: b, ..Layer::plain(source, Rect { x: 0, y: 0, width: 640, height: 360 }) }],
+        };
+        let camera = Source::Camera { node: "cam".into() };
+        let picture = Source::Image { path: "/tmp/p.kci".into() };
+        for source in [
+            camera.clone(),
+            Source::Window { id: 7 },
+            Source::Monitor { connector: "DP-1".into() },
+            Source::Area { connector: "DP-1".into(), x: 0, y: 0, width: 400, height: 300 },
+        ] {
+            for s in [0.0, 0.6, 1.0] {
+                assert_eq!(at(source.clone(), blur(s)).check(), Ok(()), "{source:?} {s}");
+            }
+        }
+        let strength = tr("A layer's background blur strength goes from 0 to 1");
+        for s in [1.01, -0.1, f32::NAN, f32::INFINITY] {
+            assert_eq!(at(camera.clone(), blur(s)).check(), Err(strength.to_string()), "{s}");
+        }
+        // a picture has no person to find: refused while on (a blur left off on it is no harm)
+        let not_picture = tr("The background blur is for a camera's, a window's or a screen's layer, not a picture's");
+        assert_eq!(at(picture.clone(), blur(0.5)).check(), Err(not_picture.to_string()));
+        assert_eq!(at(picture, Some(BackgroundBlur { on: false, strength: 0.5 })).check(), Ok(()));
     }
 
     #[test]

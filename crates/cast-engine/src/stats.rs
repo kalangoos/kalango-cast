@@ -132,6 +132,9 @@ pub struct Status {
     /// A scene recording's sources whose capture ended (a window closed, a camera unplugged) and that were not captured
     /// again: the recording goes on without them (their layers are not drawn). Empty otherwise.
     pub lost_sources: Vec<crate::scene::LostSource>,
+    /// A scene recording's sources whose background a layer on the air blurs, and how their person masks go (how many,
+    /// how long one takes, how many a second). Empty otherwise.
+    pub background_blur: Vec<crate::scene::BlurStatus>,
 }
 
 /// This process's CPU time (user + system), ns.

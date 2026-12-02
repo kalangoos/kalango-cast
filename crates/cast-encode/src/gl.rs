@@ -3,7 +3,9 @@
 //! uploading a shared-memory frame, scaling/cropping one texture into another on the GPU, and, for scenes, contexts
 //! that share textures with another one (each source's capture thread has its own), fences that hand a texture from
 //! one thread to another, and drawing a layer onto a canvas in one draw (placed, cropped and trimmed, turned, masked,
-//! chroma keyed, colour adjusted, with an opacity).
+//! chroma keyed, colour adjusted, with an opacity), its background blurred around the person first when asked (a few
+//! passes at a fraction of its size, into textures made once). For the person mask, a frame is shrunk on the GPU and
+//! read back without waiting for it (a pixel buffer and a fence).
 //!
 //! libEGL is opened at run time (dlopen) so the engine starts on machines without a GPU; every GL function comes from
 //! `eglGetProcAddress`. All calls happen on the thread that made the context current (the capture thread).
@@ -87,6 +89,15 @@ const GL_ONE: GLenum = 1;
 const GL_TEXTURE0: GLenum = 0x84C0;
 const GL_SYNC_GPU_COMMANDS_COMPLETE: GLenum = 0x9117;
 const GL_TIMEOUT_IGNORED: u64 = u64::MAX;
+const GL_R8: GLenum = 0x8229;
+const GL_RED: GLenum = 0x1903;
+const GL_RGBA16F: GLenum = 0x881A;
+const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
+const GL_STREAM_READ: GLenum = 0x88E1;
+const GL_MAP_READ_BIT: u32 = 0x0001;
+const GL_SYNC_FLUSH_COMMANDS_BIT: u32 = 0x0001;
+const GL_ALREADY_SIGNALED: GLenum = 0x911A;
+const GL_CONDITION_SATISFIED: GLenum = 0x911C;
 
 /// Loads a function pointer type from a library by name; None if missing.
 macro_rules! sym {
@@ -169,6 +180,14 @@ struct Gl {
     FenceSync: unsafe extern "C" fn(GLenum, u32) -> GLsync,
     WaitSync: unsafe extern "C" fn(GLsync, u32, u64),
     DeleteSync: unsafe extern "C" fn(GLsync),
+    // the person mask's read back (GL 4.5 core)
+    ClientWaitSync: unsafe extern "C" fn(GLsync, u32, u64) -> GLenum,
+    GenBuffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
+    DeleteBuffers: unsafe extern "C" fn(GLsizei, *const GLuint),
+    BindBuffer: unsafe extern "C" fn(GLenum, GLuint),
+    BufferData: unsafe extern "C" fn(GLenum, isize, *const c_void, GLenum),
+    MapBufferRange: unsafe extern "C" fn(GLenum, isize, isize, u32) -> *mut c_void,
+    UnmapBuffer: unsafe extern "C" fn(GLenum) -> u8,
 }
 
 /// The handles another thread needs to make a context that shares this one's textures (EGL handles are not tied to a
@@ -194,8 +213,8 @@ pub struct Fence(GLsync);
 unsafe impl Send for Fence {}
 
 /// The program that draws a layer: a quad placed on the canvas (and turned around its centre), sampling a rectangle of
-/// a texture, with an opacity, a mask, a chroma key and a colour adjustment. The uniforms' locations are looked up
-/// once, when it is made.
+/// a texture, with an opacity, a mask, a chroma key, a colour adjustment and its blurred background mixed in where the
+/// person is not. The uniforms' locations are looked up once, when it is made.
 #[derive(Clone, Copy)]
 struct LayerProgram {
     program: GLuint,
@@ -211,6 +230,54 @@ struct LayerProgram {
     key: GLint,
     grade: GLint,
     picture: GLint,
+    blurred: GLint,
+    person: GLint,
+    blur: GLint,
+}
+
+/// The background blur's passes: the part of a frame a layer shows shrunk and weighted by how much each pixel is
+/// background (`prep`), then a gaussian along one direction (`pass`, run twice). Both draw a quad over their target.
+#[derive(Clone, Copy)]
+struct BlurPrograms {
+    vao: GLuint,
+    prep: GLuint,
+    prep_tex: GLint,
+    prep_person: GLint,
+    prep_src: GLint,
+    prep_texel: GLint,
+    prep_taps: GLint,
+    prep_has_person: GLint,
+    pass: GLuint,
+    pass_tex: GLint,
+    pass_dir: GLint,
+    pass_sigma: GLint,
+    pass_radius: GLint,
+}
+
+/// Two textures of one size the blur passes go back and forth between, each with a framebuffer of its own (made once
+/// per size, checked once, then reused: a pass only binds it).
+#[derive(Clone, Copy, Debug)]
+struct BlurTarget {
+    width: u32,
+    height: u32,
+    a: GLuint,
+    b: GLuint,
+    fa: GLuint,
+    fb: GLuint,
+}
+
+/// At most this many sizes of blur targets are kept (one per blurred layer of a scene, whose sizes rarely change); a
+/// new size past it takes the oldest one's place.
+const BLUR_TARGETS: usize = 8;
+
+/// A frame shrunk on the GPU (halvings, each a box filter), read back into a pixel buffer without waiting: the
+/// textures of each step (the last of the target size), the buffer, and the fence of a read back under way.
+struct Shrink {
+    from: (u32, u32),
+    to: (u32, u32),
+    levels: Vec<(GLuint, u32, u32)>,
+    pbo: GLuint,
+    pending: Option<GLsync>,
 }
 
 /// The shape a layer is cut to; sizes in canvas pixels.
@@ -245,6 +312,9 @@ pub struct LayerEffects {
     /// what it leaves transparent shows what is under it. False for frames of the screen, whose fourth byte is padding:
     /// they are opaque.
     pub picture_alpha: bool,
+    /// The background blurred around the person, this strong (0…1: none to the strongest); see
+    /// [`GlContext::draw_layer_with_person`] for the person mask.
+    pub background_blur: Option<f32>,
 }
 
 impl LayerEffects {
@@ -256,6 +326,7 @@ impl LayerEffects {
         temperature: 0.0,
         contrast: 0.0,
         picture_alpha: false,
+        background_blur: None,
     };
 }
 
@@ -294,15 +365,23 @@ void main() {
 // picture: 1 when the texture's alpha is the picture's (premultiplied: its colour is divided back before the effects,
 // and its alpha joins the layer's), 0 for frames (opaque, whatever their padding byte holds). A keyed colour within the tolerance of the key goes transparent, wholly kept 0.08 past it (a soft edge); up to 0.1
 // past it, it loses its colour toward grey (the key's spill on edges and hair).
+// blur: 1 when the background is blurred, its second value 1 when there is a person mask (none yet: all of it is
+// background). `blurred` covers the part shown (`src`), weighted by how much each pixel is background (its alpha): its
+// colour divided by that is the background alone, so the person's colours do not bleed round them. `person` covers the
+// whole frame (0 background, 1 person), scaled up smoothly and given a soft edge.
 const LAYER_FS: &str = "#version 450 core
 uniform sampler2D tex;
+uniform sampler2D blurred;
+uniform sampler2D person;
 uniform float alpha;
 uniform vec4 dst;
+uniform vec4 src;
 uniform vec4 mask;
 uniform vec2 mask_dir;
 uniform vec4 key;
 uniform vec3 grade;
 uniform float picture;
+uniform vec2 blur;
 in vec2 uv;
 in vec2 lp;
 out vec4 color;
@@ -316,6 +395,11 @@ void main() {
     if (picture > 0.5) {
         c = t.a > 0.0 ? t.rgb / t.a : vec3(0.0);
         a *= t.a;
+    }
+    if (blur.x > 0.5) {
+        vec4 b = texture(blurred, (uv - src.xy) / (src.zw - src.xy));
+        float p = blur.y > 0.5 ? smoothstep(PERSON_LO, PERSON_HI, texture(person, uv).r) : 0.0;
+        c = mix(b.a > 0.004 ? b.rgb / b.a : c, c, p);
     }
     if (key.w > 0.5) {
         vec2 chroma = vec2(dot(c, vec3(-0.1146, -0.3854, 0.5)), dot(c, vec3(0.5, -0.4542, -0.0458)));
@@ -348,6 +432,108 @@ void main() {
     color = vec4(c, a);
 }
 \0";
+
+// A quad over the whole target (the blur passes); `uv` 0…1 across it, row 0 the target's row 0 (nothing is flipped).
+const QUAD_VS: &str = "#version 450 core
+out vec2 uv;
+void main() {
+    vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+\0";
+
+// The part of a frame a layer shows (`src`), shrunk: each pixel the mean of `taps` × `taps` bilinear samples (each of
+// 2 × 2 texels: a box of the pixel's footprint), never reaching past the part shown (an area of a screen shows nothing
+// of what is around it). Each sample is weighted by how much it is background (1 - person; 1 without a mask), and the
+// result premultiplied: the colour times the weight, the weight in alpha.
+const BLUR_PREP_FS: &str = "#version 450 core
+uniform sampler2D tex;
+uniform sampler2D person;
+uniform vec4 src;
+uniform vec2 texel;
+uniform int taps;
+uniform float has_person;
+in vec2 uv;
+out vec4 color;
+void main() {
+    vec2 f = mix(src.xy, src.zw, uv);
+    vec2 lo = src.xy + 0.5 * texel;
+    vec2 hi = src.zw - 0.5 * texel;
+    vec3 sum = vec3(0.0);
+    float weight = 0.0;
+    for (int j = 0; j < taps; j++) {
+        for (int i = 0; i < taps; i++) {
+            vec2 at = clamp(f + vec2(float(2 * i + 1 - taps), float(2 * j + 1 - taps)) * texel, lo, hi);
+            float w = has_person > 0.5 ? 1.0 - smoothstep(PERSON_LO, PERSON_HI, texture(person, at).r) : 1.0;
+            sum += texture(tex, at).rgb * w;
+            weight += w;
+        }
+    }
+    float n = float(taps * taps);
+    color = vec4(sum / n, weight / n);
+}
+\0";
+
+// One direction of a gaussian of `sigma` pixels of this texture, `radius` pixels each side, two pixels per sample (a
+// bilinear sample between them, placed by their weights).
+const BLUR_PASS_FS: &str = "#version 450 core
+uniform sampler2D tex;
+uniform vec2 dir;
+uniform float sigma;
+uniform int radius;
+in vec2 uv;
+out vec4 color;
+void main() {
+    float k = -0.5 / (sigma * sigma);
+    vec4 sum = texture(tex, uv);
+    float weight = 1.0;
+    for (int i = 1; i <= radius; i += 2) {
+        float w0 = exp(k * float(i * i));
+        float w1 = exp(k * float((i + 1) * (i + 1)));
+        float w = w0 + w1;
+        float o = (float(i) * w0 + float(i + 1) * w1) / w;
+        sum += (texture(tex, uv + dir * o) + texture(tex, uv - dir * o)) * w;
+        weight += 2.0 * w;
+    }
+    color = sum / weight;
+}
+\0";
+
+/// Where the person mask's soft edge lies (0…1 of the model's certainty): below it background, above it person.
+const PERSON_EDGE: (f32, f32) = (0.3, 0.7);
+
+/// How strong the strongest blur is: its gaussian's sigma, as a share of the height of the part a layer shows (1080
+/// rows: 32 px).
+pub const BLUR_SIGMA_OF_HEIGHT: f32 = 0.03;
+
+/// The blur runs at the part shown halved until at most this many rows (1080 → 270, 2160 → 270, 720 → 180): the same
+/// cost whatever its size, and a wide gaussian with few samples.
+const BLUR_ROWS: u32 = 300;
+
+/// The widest gaussian, pixels each side at the reduced size.
+const BLUR_RADIUS_MAX: i32 = 48;
+
+/// The size the blur of a `w` × `h` part runs at: (width, height, how many times smaller).
+pub fn blur_size(w: u32, h: u32) -> (u32, u32, u32) {
+    let mut d = 2;
+    while h / d > BLUR_ROWS && d < 16 {
+        d *= 2;
+    }
+    (w.div_ceil(d).max(1), h.div_ceil(d).max(1), d)
+}
+
+/// The gaussian of a blur this `strength` (0…1) over a part `h` rows tall shrunk `d` times: (sigma, radius), in pixels
+/// of the reduced size.
+pub fn blur_gaussian(strength: f32, h: u32, d: u32) -> (f32, i32) {
+    let sigma = (strength.clamp(0.0, 1.0) * BLUR_SIGMA_OF_HEIGHT * h as f32 / d as f32).max(0.5);
+    (sigma, ((sigma * 2.5).ceil() as i32).clamp(1, BLUR_RADIUS_MAX))
+}
+
+/// A shader's source with the person mask's edge put in.
+fn with_person_edge(src: &str) -> String {
+    src.replace("PERSON_LO", &format!("{:.3}", PERSON_EDGE.0)).replace("PERSON_HI", &format!("{:.3}", PERSON_EDGE.1))
+}
 
 /// What of a `src_w` × `src_h` frame a layer shows, as texture coordinates (u0, v0, u1, v1): its `crop` (clipped to
 /// the frame; the whole frame when none or when nothing of it is on the frame), then `trim` pixels cut from each side
@@ -454,6 +640,11 @@ pub struct GlContext {
     draw_fbo: GLuint,
     /// The layer program, made on first use.
     layer: Option<LayerProgram>,
+    /// The background blur's programs and targets, made on first use.
+    blur: Option<BlurPrograms>,
+    blur_targets: Vec<BlurTarget>,
+    /// The person mask's shrink and read back, made on first use.
+    shrink: Option<Shrink>,
     /// This context counts as one of the display's users (see [`start_display`]); a shared one leaves it to its root.
     owns_display: bool,
 }
@@ -583,6 +774,13 @@ impl Gl {
             FenceSync: f!("glFenceSync"),
             WaitSync: f!("glWaitSync"),
             DeleteSync: f!("glDeleteSync"),
+            ClientWaitSync: f!("glClientWaitSync"),
+            GenBuffers: f!("glGenBuffers"),
+            DeleteBuffers: f!("glDeleteBuffers"),
+            BindBuffer: f!("glBindBuffer"),
+            BufferData: f!("glBufferData"),
+            MapBufferRange: f!("glMapBufferRange"),
+            UnmapBuffer: f!("glUnmapBuffer"),
         })
     }
 }
@@ -696,6 +894,9 @@ impl GlContext {
             read_fbo,
             draw_fbo,
             layer: None,
+            blur: None,
+            blur_targets: Vec::with_capacity(BLUR_TARGETS),
+            shrink: None,
             owns_display: true,
         };
         g.prime_readback();
@@ -756,6 +957,9 @@ impl GlContext {
             read_fbo,
             draw_fbo,
             layer: None,
+            blur: None,
+            blur_targets: Vec::with_capacity(BLUR_TARGETS),
+            shrink: None,
             owns_display: false,
         };
         g.prime_readback();
@@ -806,67 +1010,270 @@ impl GlContext {
         }
     }
 
-    fn layer_program(&mut self) -> Result<&LayerProgram, GlError> {
-        if self.layer.is_none() {
-            let gl = &self.gl;
-            // SAFETY: the context is current; the sources are NUL-terminated; every object made here is checked or
-            // deleted on failure.
-            let made = unsafe {
-                let compile = |kind: GLenum, src: &str| -> Result<GLuint, GlError> {
-                    let sh = (gl.CreateShader)(kind);
-                    let p = src.as_ptr().cast::<c_char>();
-                    (gl.ShaderSource)(sh, 1, &p, ptr::null());
-                    (gl.CompileShader)(sh);
-                    let mut ok = 0;
-                    (gl.GetShaderiv)(sh, GL_COMPILE_STATUS, &mut ok);
-                    if ok == 0 {
-                        (gl.DeleteShader)(sh);
-                        return Err(err("the layer shader did not compile"));
-                    }
-                    Ok(sh)
-                };
-                let vs = compile(GL_VERTEX_SHADER, LAYER_VS)?;
-                let fs = match compile(GL_FRAGMENT_SHADER, LAYER_FS) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        (gl.DeleteShader)(vs);
-                        return Err(e);
-                    }
-                };
-                let program = (gl.CreateProgram)();
-                (gl.AttachShader)(program, vs);
-                (gl.AttachShader)(program, fs);
-                (gl.LinkProgram)(program);
-                (gl.DeleteShader)(vs);
-                (gl.DeleteShader)(fs);
+    /// A program of the vertex and fragment sources `vs` and `fs` (NUL-terminated), or why not (`what` names it).
+    fn program(&self, vs: &str, fs: &str, what: &str) -> Result<GLuint, GlError> {
+        let gl = &self.gl;
+        // SAFETY: the context is current; the sources are NUL-terminated; every object made here is checked or deleted
+        // on failure.
+        unsafe {
+            let compile = |kind: GLenum, src: &str| -> Result<GLuint, GlError> {
+                let sh = (gl.CreateShader)(kind);
+                let p = src.as_ptr().cast::<c_char>();
+                (gl.ShaderSource)(sh, 1, &p, ptr::null());
+                (gl.CompileShader)(sh);
                 let mut ok = 0;
-                (gl.GetProgramiv)(program, GL_LINK_STATUS, &mut ok);
+                (gl.GetShaderiv)(sh, GL_COMPILE_STATUS, &mut ok);
                 if ok == 0 {
-                    (gl.DeleteProgram)(program);
-                    return Err(err("the layer program did not link"));
+                    (gl.DeleteShader)(sh);
+                    return Err(err(format!("the {what} shader did not compile")));
                 }
-                let mut vao = 0;
-                (gl.GenVertexArrays)(1, &mut vao);
-                let loc = |n: &str| (gl.GetUniformLocation)(program, n.as_ptr().cast());
-                LayerProgram {
-                    program,
-                    vao,
-                    dst: loc("dst\0"),
-                    canvas: loc("canvas\0"),
-                    rot: loc("rot\0"),
-                    src: loc("src\0"),
-                    alpha: loc("alpha\0"),
-                    tex: loc("tex\0"),
-                    mask: loc("mask\0"),
-                    mask_dir: loc("mask_dir\0"),
-                    key: loc("key\0"),
-                    grade: loc("grade\0"),
-                    picture: loc("picture\0"),
+                Ok(sh)
+            };
+            let v = compile(GL_VERTEX_SHADER, vs)?;
+            let f = match compile(GL_FRAGMENT_SHADER, fs) {
+                Ok(f) => f,
+                Err(e) => {
+                    (gl.DeleteShader)(v);
+                    return Err(e);
                 }
             };
-            self.layer = Some(made);
+            let program = (gl.CreateProgram)();
+            (gl.AttachShader)(program, v);
+            (gl.AttachShader)(program, f);
+            (gl.LinkProgram)(program);
+            (gl.DeleteShader)(v);
+            (gl.DeleteShader)(f);
+            let mut ok = 0;
+            (gl.GetProgramiv)(program, GL_LINK_STATUS, &mut ok);
+            if ok == 0 {
+                (gl.DeleteProgram)(program);
+                return Err(err(format!("the {what} program did not link")));
+            }
+            Ok(program)
+        }
+    }
+
+    /// Where uniform `name` (NUL-terminated) of `program` is.
+    fn uniform(&self, program: GLuint, name: &str) -> GLint {
+        // SAFETY: the context is current; the name is NUL-terminated.
+        unsafe { (self.gl.GetUniformLocation)(program, name.as_ptr().cast()) }
+    }
+
+    fn layer_program(&mut self) -> Result<&LayerProgram, GlError> {
+        if self.layer.is_none() {
+            let program = self.program(LAYER_VS, &with_person_edge(LAYER_FS), "layer")?;
+            let mut vao = 0;
+            // SAFETY: the context is current; one name is written.
+            unsafe { (self.gl.GenVertexArrays)(1, &mut vao) };
+            let loc = |n: &str| self.uniform(program, n);
+            self.layer = Some(LayerProgram {
+                program,
+                vao,
+                dst: loc("dst\0"),
+                canvas: loc("canvas\0"),
+                rot: loc("rot\0"),
+                src: loc("src\0"),
+                alpha: loc("alpha\0"),
+                tex: loc("tex\0"),
+                mask: loc("mask\0"),
+                mask_dir: loc("mask_dir\0"),
+                key: loc("key\0"),
+                grade: loc("grade\0"),
+                picture: loc("picture\0"),
+                blurred: loc("blurred\0"),
+                person: loc("person\0"),
+                blur: loc("blur\0"),
+            });
         }
         self.layer.as_ref().ok_or_else(|| err("no layer program"))
+    }
+
+    fn blur_programs(&mut self) -> Result<BlurPrograms, GlError> {
+        if let Some(b) = self.blur {
+            return Ok(b);
+        }
+        let prep = self.program(QUAD_VS, &with_person_edge(BLUR_PREP_FS), "blur")?;
+        let pass = match self.program(QUAD_VS, BLUR_PASS_FS, "blur") {
+            Ok(p) => p,
+            Err(e) => {
+                // SAFETY: the context is current; the program is ours and used nowhere.
+                unsafe { (self.gl.DeleteProgram)(prep) };
+                return Err(e);
+            }
+        };
+        let mut vao = 0;
+        // SAFETY: the context is current; one name is written.
+        unsafe { (self.gl.GenVertexArrays)(1, &mut vao) };
+        let b = BlurPrograms {
+            vao,
+            prep,
+            prep_tex: self.uniform(prep, "tex\0"),
+            prep_person: self.uniform(prep, "person\0"),
+            prep_src: self.uniform(prep, "src\0"),
+            prep_texel: self.uniform(prep, "texel\0"),
+            prep_taps: self.uniform(prep, "taps\0"),
+            prep_has_person: self.uniform(prep, "has_person\0"),
+            pass,
+            pass_tex: self.uniform(pass, "tex\0"),
+            pass_dir: self.uniform(pass, "dir\0"),
+            pass_sigma: self.uniform(pass, "sigma\0"),
+            pass_radius: self.uniform(pass, "radius\0"),
+        };
+        self.blur = Some(b);
+        Ok(b)
+    }
+
+    /// The blur targets of this size (made the first time; past [`BLUR_TARGETS`] sizes, the oldest goes).
+    fn blur_target(&mut self, width: u32, height: u32) -> Result<BlurTarget, GlError> {
+        if let Some(t) = self.blur_targets.iter().find(|t| t.width == width && t.height == height) {
+            return Ok(*t);
+        }
+        if self.blur_targets.len() >= BLUR_TARGETS {
+            let old = self.blur_targets.remove(0);
+            self.free_blur_target(old);
+        }
+        let (a, b) = (self.half_float_texture(width, height), self.half_float_texture(width, height));
+        let (mut fa, mut fb) = (0, 0);
+        // SAFETY: the context is current; each call writes one name; the framebuffers and textures are ours.
+        let complete = unsafe {
+            let gl = &self.gl;
+            (gl.GenFramebuffers)(1, &mut fa);
+            (gl.GenFramebuffers)(1, &mut fb);
+            let mut all = true;
+            for (f, t) in [(fa, a), (fb, b)] {
+                (gl.BindFramebuffer)(GL_FRAMEBUFFER, f);
+                (gl.FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+                all &= (gl.CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            }
+            (gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
+            all
+        };
+        let t = BlurTarget { width, height, a, b, fa, fb };
+        if !complete {
+            self.free_blur_target(t);
+            return Err(err("incomplete framebuffer"));
+        }
+        self.blur_targets.push(t);
+        Ok(t)
+    }
+
+    fn free_blur_target(&self, t: BlurTarget) {
+        self.delete_texture(t.a);
+        self.delete_texture(t.b);
+        // SAFETY: the context is current; the framebuffers are ours, deleted once.
+        unsafe {
+            (self.gl.DeleteFramebuffers)(1, &t.fa);
+            (self.gl.DeleteFramebuffers)(1, &t.fb);
+        }
+    }
+
+    /// A new RGBA texture of 16-bit floats (the blur's: its colours are premultiplied by small weights at the person's
+    /// edge, where 8 bits would band).
+    fn half_float_texture(&self, width: u32, height: u32) -> GLuint {
+        let mut tex = 0;
+        // SAFETY: the context is current; one name is written and the texture is ours.
+        unsafe {
+            (self.gl.GenTextures)(1, &mut tex);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, tex);
+            (self.gl.TexStorage2D)(GL_TEXTURE_2D, 1, GL_RGBA16F, width as GLsizei, height as GLsizei);
+            self.edges_and_filter(GL_LINEAR);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, 0);
+        }
+        tex
+    }
+
+    /// The bound texture is sampled with `filter` and its edges are its own (not the far edge's, wrapped round).
+    ///
+    /// # Safety
+    /// The context is current and a texture is bound to `GL_TEXTURE_2D`.
+    unsafe fn edges_and_filter(&self, filter: GLint) {
+        // SAFETY: as the caller guarantees.
+        unsafe {
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+    }
+
+    /// Makes `tex` (`w` × `h`) the target of the next draws.
+    fn target(&self, tex: GLuint, w: u32, h: u32) -> Result<(), GlError> {
+        // SAFETY: the context is current; the texture and framebuffer are ours.
+        unsafe {
+            let gl = &self.gl;
+            (gl.BindFramebuffer)(GL_FRAMEBUFFER, self.draw_fbo);
+            (gl.FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            if (gl.CheckFramebufferStatus)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                (gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
+                return Err(err("incomplete framebuffer"));
+            }
+            (gl.Viewport)(0, 0, w as GLsizei, h as GLsizei);
+        }
+        Ok(())
+    }
+
+    /// The part `s` (texture coordinates) of `src` (`src_w` × `src_h`) with its background blurred `strength` (0…1),
+    /// at a fraction of its size, weighted by how much each pixel is background (`person`: the whole frame's mask;
+    /// none: all of it is): the texture holding it (one of the reused targets, good until the next blur).
+    fn blur_background(
+        &mut self,
+        src: GLuint,
+        src_w: u32,
+        src_h: u32,
+        s: [f32; 4],
+        person: Option<GLuint>,
+        strength: f32,
+    ) -> Result<GLuint, GlError> {
+        let b = self.blur_programs()?;
+        let (rw, rh) = (((s[2] - s[0]) * src_w as f32).round().max(1.0) as u32, ((s[3] - s[1]) * src_h as f32).round().max(1.0) as u32);
+        let (tw, th, d) = blur_size(rw, rh);
+        let (sigma, radius) = blur_gaussian(strength, rh, d);
+        let t = self.blur_target(tw, th)?;
+        // SAFETY: the context is current; the programs, textures, framebuffers and vertex array are ours.
+        unsafe {
+            let gl = &self.gl;
+            (gl.BindFramebuffer)(GL_FRAMEBUFFER, t.fa);
+            (gl.Viewport)(0, 0, tw as GLsizei, th as GLsizei);
+            (gl.BindVertexArray)(b.vao);
+            (gl.UseProgram)(b.prep);
+            (gl.Uniform1i)(b.prep_tex, 0);
+            (gl.Uniform1i)(b.prep_person, 2);
+            (gl.Uniform4f)(b.prep_src, s[0], s[1], s[2], s[3]);
+            (gl.Uniform2f)(b.prep_texel, 1.0 / src_w.max(1) as f32, 1.0 / src_h.max(1) as f32);
+            (gl.Uniform1i)(b.prep_taps, (d / 2).max(1) as GLint);
+            (gl.Uniform1f)(b.prep_has_person, if person.is_some() { 1.0 } else { 0.0 });
+            (gl.ActiveTexture)(GL_TEXTURE0 + 2);
+            (gl.BindTexture)(GL_TEXTURE_2D, person.unwrap_or(0));
+            (gl.ActiveTexture)(GL_TEXTURE0);
+            (gl.BindTexture)(GL_TEXTURE_2D, src);
+            (gl.DrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (gl.UseProgram)(b.pass);
+            (gl.Uniform1i)(b.pass_tex, 0);
+            (gl.Uniform1f)(b.pass_sigma, sigma);
+            (gl.Uniform1i)(b.pass_radius, radius);
+        }
+        // across, into b; then down, back into a
+        for (from, to, dir) in [(t.a, t.fb, [1.0 / tw as f32, 0.0]), (t.b, t.fa, [0.0, 1.0 / th as f32])] {
+            // SAFETY: as above.
+            unsafe {
+                (self.gl.BindFramebuffer)(GL_FRAMEBUFFER, to);
+                (self.gl.Uniform2f)(b.pass_dir, dir[0], dir[1]);
+                (self.gl.BindTexture)(GL_TEXTURE_2D, from);
+                (self.gl.DrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
+            }
+        }
+        // SAFETY: as above.
+        unsafe {
+            let gl = &self.gl;
+            (gl.BindTexture)(GL_TEXTURE_2D, 0);
+            (gl.ActiveTexture)(GL_TEXTURE0 + 2);
+            (gl.BindTexture)(GL_TEXTURE_2D, 0);
+            (gl.ActiveTexture)(GL_TEXTURE0);
+            (gl.UseProgram)(0);
+            (gl.BindVertexArray)(0);
+            (gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
+        }
+        Ok(t.a)
     }
 
     /// Fills `dst` (a `dst_w` × `dst_h` texture) with one colour (the canvas's background).
@@ -890,7 +1297,8 @@ impl GlContext {
 
     /// Draws `src` (a `src_w` × `src_h` texture), or its `crop` rectangle, into the `place` rectangle of `dst` (a
     /// `dst_w` × `dst_h` canvas), stretched to it, with `opacity` (0…1) and `effects` over what is there. One draw; a
-    /// trim that leaves nothing of this frame draws nothing.
+    /// trim that leaves nothing of this frame draws nothing. A background blur here has no person mask: the whole
+    /// layer is blurred ([`GlContext::draw_layer_with_person`] takes one).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_layer(
         &mut self,
@@ -905,23 +1313,43 @@ impl GlContext {
         opacity: f32,
         effects: &LayerEffects,
     ) -> Result<(), GlError> {
+        self.draw_layer_with_person(src, src_w, src_h, crop, dst, dst_w, dst_h, place, opacity, effects, None)
+    }
+
+    /// [`GlContext::draw_layer`], with `person` the frame's person mask for the background blur: a one-channel texture
+    /// over the whole frame (any size, scaled up smoothly; see [`GlContext::create_mask_texture`]), 0 background, 1 the
+    /// person. Where it is the person, the layer stays sharp; elsewhere it shows the blur of the background alone. The
+    /// blur is a few passes before the draw, at a fraction of the part shown.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_layer_with_person(
+        &mut self,
+        src: GLuint,
+        src_w: u32,
+        src_h: u32,
+        crop: Option<Rect>,
+        dst: GLuint,
+        dst_w: u32,
+        dst_h: u32,
+        place: Rect,
+        opacity: f32,
+        effects: &LayerEffects,
+        person: Option<GLuint>,
+    ) -> Result<(), GlError> {
         let Some(s) = layer_src(src_w, src_h, crop, effects.trim) else { return Ok(()) };
         let d = [place.x as f32, place.y as f32, (place.x + place.width) as f32, (place.y + place.height) as f32];
         let (cos, sin) = turn(effects.rotation_deg);
         let (mask, dir) = mask_uniforms(effects.mask, effects.rotation_deg);
         let key = key_uniform(effects.chroma_key);
         let grade = grade_uniform(effects.temperature, effects.contrast);
+        let blurred = match effects.background_blur.filter(|b| *b > 0.0) {
+            Some(strength) => Some(self.blur_background(src, src_w, src_h, s, person, strength)?),
+            None => None,
+        };
         let p = *self.layer_program()?;
+        self.target(dst, dst_w, dst_h)?;
         // SAFETY: the context is current; the textures, framebuffer, program and vertex array are ours.
         unsafe {
             let gl = &self.gl;
-            (gl.BindFramebuffer)(GL_FRAMEBUFFER, self.draw_fbo);
-            (gl.FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
-            if (gl.CheckFramebufferStatus)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
-                (gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-                return Err(err("incomplete framebuffer"));
-            }
-            (gl.Viewport)(0, 0, dst_w as GLsizei, dst_h as GLsizei);
             (gl.UseProgram)(p.program);
             (gl.Uniform4f)(p.dst, d[0], d[1], d[2], d[3]);
             (gl.Uniform2f)(p.canvas, dst_w as f32, dst_h as f32);
@@ -933,7 +1361,16 @@ impl GlContext {
             (gl.Uniform4f)(p.key, key[0], key[1], key[2], key[3]);
             (gl.Uniform3f)(p.grade, grade[0], grade[1], grade[2]);
             (gl.Uniform1f)(p.picture, if effects.picture_alpha { 1.0 } else { 0.0 });
+            (gl.Uniform2f)(p.blur, if blurred.is_some() { 1.0 } else { 0.0 }, if person.is_some() { 1.0 } else { 0.0 });
             (gl.Uniform1i)(p.tex, 0);
+            (gl.Uniform1i)(p.blurred, 1);
+            (gl.Uniform1i)(p.person, 2);
+            if let Some(b) = blurred {
+                (gl.ActiveTexture)(GL_TEXTURE0 + 1);
+                (gl.BindTexture)(GL_TEXTURE_2D, b);
+                (gl.ActiveTexture)(GL_TEXTURE0 + 2);
+                (gl.BindTexture)(GL_TEXTURE_2D, person.unwrap_or(0));
+            }
             (gl.ActiveTexture)(GL_TEXTURE0);
             (gl.BindTexture)(GL_TEXTURE_2D, src);
             (gl.Enable)(GL_BLEND);
@@ -943,6 +1380,13 @@ impl GlContext {
             (gl.BindVertexArray)(0);
             (gl.Disable)(GL_BLEND);
             (gl.BindTexture)(GL_TEXTURE_2D, 0);
+            if blurred.is_some() {
+                for unit in [1, 2] {
+                    (gl.ActiveTexture)(GL_TEXTURE0 + unit);
+                    (gl.BindTexture)(GL_TEXTURE_2D, 0);
+                }
+                (gl.ActiveTexture)(GL_TEXTURE0);
+            }
             (gl.UseProgram)(0);
             (gl.BindFramebuffer)(GL_FRAMEBUFFER, 0);
             let e = (gl.GetError)();
@@ -1013,6 +1457,201 @@ impl GlContext {
     pub fn delete_texture(&self, tex: GLuint) {
         // SAFETY: the context is current; tex is one of ours.
         unsafe { (self.gl.DeleteTextures)(1, &tex) };
+    }
+
+    /// A new one-channel texture of this size (a person mask, all background until [`GlContext::upload_mask`]),
+    /// scaled up smoothly when drawn, its edges its own.
+    pub fn create_mask_texture(&self, width: u32, height: u32) -> GLuint {
+        let mut tex = 0;
+        // SAFETY: the context is current; one name is written and the texture is ours.
+        unsafe {
+            (self.gl.GenTextures)(1, &mut tex);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, tex);
+            (self.gl.TexStorage2D)(GL_TEXTURE_2D, 1, GL_R8, width as GLsizei, height as GLsizei);
+            self.edges_and_filter(GL_LINEAR);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, 0);
+        }
+        tex
+    }
+
+    /// Writes a `width` × `height` mask (one byte a pixel, rows top to bottom, no padding) into a mask texture of that
+    /// size. The driver copies it before this returns.
+    pub fn upload_mask(&self, tex: GLuint, width: u32, height: u32, mask: &[u8]) -> Result<(), GlError> {
+        if mask.len() != width as usize * height as usize {
+            return Err(err("a mask's bytes do not match its size"));
+        }
+        // SAFETY: the context is current; mask holds width × height bytes (checked above), read as tight rows.
+        let e = unsafe {
+            (self.gl.BindTexture)(GL_TEXTURE_2D, tex);
+            (self.gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
+            (self.gl.PixelStorei)(GL_UNPACK_ROW_LENGTH, 0);
+            (self.gl.TexSubImage2D)(GL_TEXTURE_2D, 0, 0, 0, width as GLsizei, height as GLsizei, GL_RED, GL_UNSIGNED_BYTE, mask.as_ptr().cast());
+            (self.gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 4);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, 0);
+            (self.gl.GetError)()
+        };
+        if e != 0 {
+            return Err(err(format!("GL error {e:#x}")));
+        }
+        Ok(())
+    }
+
+    /// Starts shrinking `src` (`src_w` × `src_h`) to `to_w` × `to_h` (halvings, each a box filter, then the last step
+    /// to the size; stretched, not letterboxed) and reading it back, without waiting for the GPU: [`GlContext::shrink_take`]
+    /// gets the pixels. One at a time (refused while one is under way). The textures and the buffer are made for a
+    /// size once, then reused.
+    pub fn shrink_start(&mut self, src: GLuint, src_w: u32, src_h: u32, to_w: u32, to_h: u32) -> Result<(), GlError> {
+        if src_w == 0 || src_h == 0 || to_w == 0 || to_h == 0 {
+            return Err(err("an empty picture cannot be shrunk"));
+        }
+        if self.shrink.as_ref().is_some_and(|s| s.pending.is_some()) {
+            return Err(err("a read back is under way"));
+        }
+        if self.shrink.as_ref().is_none_or(|s| s.from != (src_w, src_h) || s.to != (to_w, to_h)) {
+            self.free_shrink();
+            let mut levels = Vec::new();
+            let (mut w, mut h) = (src_w, src_h);
+            while (w, h) != (to_w, to_h) {
+                (w, h) = (if w > 2 * to_w { w / 2 } else { to_w }, if h > 2 * to_h { h / 2 } else { to_h });
+                levels.push((self.create_texture(w, h), w, h));
+            }
+            if levels.is_empty() {
+                // already the size: copied once, so the frame's own texture is free again at once
+                levels.push((self.create_texture(to_w, to_h), to_w, to_h));
+            }
+            let mut pbo = 0;
+            // SAFETY: the context is current; one name is written and the buffer, sized for the read back, is ours.
+            unsafe {
+                (self.gl.GenBuffers)(1, &mut pbo);
+                (self.gl.BindBuffer)(GL_PIXEL_PACK_BUFFER, pbo);
+                (self.gl.BufferData)(GL_PIXEL_PACK_BUFFER, (to_w as usize * to_h as usize * 4) as isize, ptr::null(), GL_STREAM_READ);
+                (self.gl.BindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
+            }
+            self.shrink = Some(Shrink { from: (src_w, src_h), to: (to_w, to_h), levels, pbo, pending: None });
+        }
+        let Some(sh) = self.shrink.as_ref() else { return Err(err("no shrink")) };
+        let (mut from, mut fw, mut fh) = (src, src_w, src_h);
+        for &(t, w, h) in &sh.levels {
+            self.stretch(from, fw, fh, t, w, h)?;
+            (from, fw, fh) = (t, w, h);
+        }
+        let pbo = sh.pbo;
+        // SAFETY: the context is current; the texture, framebuffer and buffer are ours; ReadPixels writes into the
+        // buffer (offset 0, which holds to_w × to_h × 4 bytes), not into memory of ours.
+        let fence = unsafe {
+            let gl = &self.gl;
+            (gl.BindFramebuffer)(GL_READ_FRAMEBUFFER, self.read_fbo);
+            (gl.FramebufferTexture2D)(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, from, 0);
+            (gl.BindBuffer)(GL_PIXEL_PACK_BUFFER, pbo);
+            (gl.PixelStorei)(GL_PACK_ALIGNMENT, 4);
+            (gl.PixelStorei)(GL_PACK_ROW_LENGTH, 0);
+            (gl.ReadPixels)(0, 0, to_w as GLsizei, to_h as GLsizei, GL_RGBA, GL_UNSIGNED_BYTE, ptr::null_mut());
+            (gl.BindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
+            (gl.BindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+            let f = (gl.FenceSync)(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            (gl.Flush)();
+            let e = (gl.GetError)();
+            if e != 0 {
+                (gl.DeleteSync)(f);
+                return Err(err(format!("GL error {e:#x}")));
+            }
+            f
+        };
+        if let Some(sh) = self.shrink.as_mut() {
+            sh.pending = Some(fence);
+        }
+        Ok(())
+    }
+
+    /// Whether a read back of [`GlContext::shrink_start`] is under way.
+    pub fn shrink_pending(&self) -> bool {
+        self.shrink.as_ref().is_some_and(|s| s.pending.is_some())
+    }
+
+    /// The pixels of the read back under way, once the GPU wrote them (waiting at most `wait_ns`): RGBA rows, top to
+    /// bottom, `to_w × 4` bytes each, copied into `out` (None: let go). True when done (copied, or let go).
+    pub fn shrink_take(&mut self, wait_ns: u64, out: Option<&mut [u8]>) -> Result<bool, GlError> {
+        let Some(sh) = self.shrink.as_mut() else { return Ok(false) };
+        let Some(fence) = sh.pending else { return Ok(false) };
+        let len = sh.to.0 as usize * sh.to.1 as usize * 4;
+        if out.as_ref().is_some_and(|o| o.len() != len) {
+            return Err(err("the read back's room does not match its size"));
+        }
+        let flags = if wait_ns > 0 { GL_SYNC_FLUSH_COMMANDS_BIT } else { 0 };
+        // SAFETY: the context is current; the fence is ours and live.
+        let r = unsafe { (self.gl.ClientWaitSync)(fence, flags, wait_ns) };
+        if r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED {
+            return Ok(false);
+        }
+        sh.pending = None;
+        let pbo = sh.pbo;
+        // SAFETY: the context is current; the fence is deleted once (taken out above); the buffer is ours and holds
+        // `len` bytes, mapped for reading only while copied, then unmapped.
+        unsafe {
+            (self.gl.DeleteSync)(fence);
+            if let Some(out) = out {
+                (self.gl.BindBuffer)(GL_PIXEL_PACK_BUFFER, pbo);
+                let p = (self.gl.MapBufferRange)(GL_PIXEL_PACK_BUFFER, 0, len as isize, GL_MAP_READ_BIT);
+                if !p.is_null() {
+                    out.copy_from_slice(std::slice::from_raw_parts(p.cast::<u8>(), len));
+                    (self.gl.UnmapBuffer)(GL_PIXEL_PACK_BUFFER);
+                }
+                (self.gl.BindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
+                if p.is_null() {
+                    return Err(err("the read back could not be mapped"));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Lets go of the shrink's textures, buffer and fence.
+    fn free_shrink(&mut self) {
+        let Some(sh) = self.shrink.take() else { return };
+        for (t, _, _) in &sh.levels {
+            self.delete_texture(*t);
+        }
+        // SAFETY: the context is current; the buffer and the fence are ours, deleted once.
+        unsafe {
+            (self.gl.DeleteBuffers)(1, &sh.pbo);
+            if let Some(f) = sh.pending {
+                (self.gl.DeleteSync)(f);
+            }
+        }
+    }
+
+    /// Copies `src` (`src_w` × `src_h`) stretched over the whole of `dst` (`dst_w` × `dst_h`), filtered.
+    fn stretch(&self, src: GLuint, src_w: u32, src_h: u32, dst: GLuint, dst_w: u32, dst_h: u32) -> Result<(), GlError> {
+        // SAFETY: the context is current; textures and framebuffers are ours.
+        unsafe {
+            let gl = &self.gl;
+            (gl.BindFramebuffer)(GL_READ_FRAMEBUFFER, self.read_fbo);
+            (gl.FramebufferTexture2D)(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+            (gl.BindFramebuffer)(GL_DRAW_FRAMEBUFFER, self.draw_fbo);
+            (gl.FramebufferTexture2D)(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+            let complete = (gl.CheckFramebufferStatus)(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+                && (gl.CheckFramebufferStatus)(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            if complete {
+                (gl.BlitFramebuffer)(
+                    0,
+                    0,
+                    src_w as GLint,
+                    src_h as GLint,
+                    0,
+                    0,
+                    dst_w as GLint,
+                    dst_h as GLint,
+                    GL_COLOR_BUFFER_BIT,
+                    GL_LINEAR as GLenum,
+                );
+            }
+            (gl.BindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+            (gl.BindFramebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+            if !complete {
+                return Err(err("incomplete framebuffer"));
+            }
+        }
+        Ok(())
     }
 
     /// The texture of a DMA-BUF frame (imported on first sight, then reused while the buffer cycles back).
@@ -1237,6 +1876,18 @@ impl Drop for GlContext {
                 (self.gl.DeleteVertexArrays)(1, &l.vao);
             }
         }
+        if let Some(b) = self.blur.take() {
+            // SAFETY: the context is current; the programs and vertex array are ours.
+            unsafe {
+                (self.gl.DeleteProgram)(b.prep);
+                (self.gl.DeleteProgram)(b.pass);
+                (self.gl.DeleteVertexArrays)(1, &b.vao);
+            }
+        }
+        for t in std::mem::take(&mut self.blur_targets) {
+            self.free_blur_target(t);
+        }
+        self.free_shrink();
         // SAFETY: the handles are ours and current on this thread; nothing uses them after this. A shared context
         // leaves the display to its root (ending it would end the root's context too).
         unsafe {
@@ -1514,6 +2165,142 @@ mod tests {
     }
 
     #[test]
+    fn the_blur_runs_small_whatever_the_size_and_grows_with_its_strength() {
+        // halved until at most 300 rows: the same work for 720p, 1080p and 4K
+        assert_eq!(blur_size(1920, 1080), (480, 270, 4));
+        assert_eq!(blur_size(3840, 2160), (480, 270, 8));
+        assert_eq!(blur_size(1280, 720), (320, 180, 4));
+        assert_eq!(blur_size(640, 480), (320, 240, 2));
+        assert_eq!(blur_size(1, 1), (1, 1, 2), "never empty");
+        let (soft, r_soft) = blur_gaussian(0.2, 1080, 4);
+        let (strong, r_strong) = blur_gaussian(1.0, 1080, 4);
+        assert!(strong > 4.0 * soft && r_strong > r_soft, "{soft} {strong}");
+        assert!((strong * 4.0 - 0.03 * 1080.0).abs() < 0.01, "the strongest: 3 % of the height");
+        assert_eq!(blur_gaussian(1.0, 100_000, 2).1, BLUR_RADIUS_MAX, "the widest is bounded");
+        assert!(blur_gaussian(0.0, 1080, 4).0 > 0.0, "a sigma is never 0 (the shader divides by it)");
+    }
+
+    /// The variance of the grey levels of a region of a BGRA read back (how much detail it holds).
+    fn variance(buf: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> f64 {
+        let mut v = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (b, g, r) = px(buf, w, x, y);
+                v.push((f64::from(b) + f64::from(g) + f64::from(r)) / 3.0);
+            }
+        }
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64
+    }
+
+    /// On the GPU: with a person mask (its left half), the left of the layer stays as it was (sharp) and the right
+    /// loses its detail (a fine checkerboard becomes its mean grey), and the person's colour does not bleed into the
+    /// blurred background next to it (no halo). Without a mask the whole layer is blurred; without the effect nothing.
+    #[test]
+    fn the_background_blurs_around_the_person_and_the_person_stays_sharp() {
+        let Some(mut g) = gpu() else { return };
+        let (w, h) = (1024u32, 512u32);
+        // left half: the "person", red with a fine checker of its own; right half: a black and white checker
+        let mut pic = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let on = (x / 2 + y / 2) % 2 == 0;
+                pic.extend_from_slice(match (x < w / 2, on) {
+                    (true, true) => &[0u8, 0, 255, 255],
+                    (true, false) => &[0, 0, 160, 255],
+                    (false, true) => &[255, 255, 255, 255],
+                    (false, false) => &[0, 0, 0, 255],
+                });
+            }
+        }
+        let src = picture(&mut g, w, h, &pic);
+        // the mask is smaller than the frame (16 px a mask pixel), as the model's is
+        let mask: Vec<u8> = (0..64 * 32).map(|i| if i % 64 < 32 { 255 } else { 0 }).collect();
+        let person = g.create_mask_texture(64, 32);
+        g.upload_mask(person, 64, 32, &mask).unwrap();
+        assert!(g.upload_mask(person, 64, 32, &mask[1..]).is_err(), "a mask of the wrong size is refused");
+        let canvas = g.create_texture(w, h);
+        let mut out = Vec::new();
+        let mut draw = |g: &mut GlContext, fx: &LayerEffects, person: Option<GLuint>| {
+            g.clear(canvas, w, h, [0.0, 1.0, 0.0, 1.0]).unwrap();
+            g.draw_layer_with_person(src, w, h, None, canvas, w, h, rect(0, 0, w, h), 1.0, fx, person).unwrap();
+            g.read_bgra(canvas, w, h, &mut out);
+            out.clone()
+        };
+        let sharp = draw(&mut g, &LayerEffects::NONE, None);
+        let fx = LayerEffects { background_blur: Some(1.0), ..LayerEffects::NONE };
+        let blurred = draw(&mut g, &fx, Some(person));
+        let person_region = |b: &[u8]| variance(b, w, 16, 16, 480, 496);
+        let background_region = |b: &[u8]| variance(b, w, 544, 16, 1008, 496);
+        let (person_sharp, person_blur) = (person_region(&sharp), person_region(&blurred));
+        let (bg_sharp, bg_blur) = (background_region(&sharp), background_region(&blurred));
+        assert!(person_blur > 0.95 * person_sharp, "the person keeps its detail: {person_sharp} → {person_blur}");
+        assert!(bg_blur < 0.02 * bg_sharp, "the background loses its detail: {bg_sharp} → {bg_blur}");
+        let (b, gr, r) = px(&blurred, w, 800, 256);
+        assert!((100..=155).contains(&b) && b.abs_diff(gr) <= 6 && b.abs_diff(r) <= 6, "the checker's mean grey: ({b}, {gr}, {r})");
+        // 16 px right of the person's edge (about one sigma of the blur) the background is still grey, not reddened by
+        // the person next to it
+        let (b, _, r) = px(&blurred, w, 528, 256);
+        assert!(r <= b + 8, "no red halo beside the person: ({b}, {r})");
+        // no mask: all of it is background
+        let all = draw(&mut g, &fx, None);
+        assert!(person_region(&all) < 0.05 * person_sharp, "without a mask the person is blurred too");
+        // a weaker blur keeps more of the background's detail than the strongest
+        let weak = draw(&mut g, &LayerEffects { background_blur: Some(0.1), ..LayerEffects::NONE }, Some(person));
+        assert!(background_region(&weak) > bg_blur, "strength matters");
+        // a strength of 0 is no blur at all
+        assert_eq!(draw(&mut g, &LayerEffects { background_blur: Some(0.0), ..LayerEffects::NONE }, Some(person)), sharp);
+        for t in [src, person, canvas] {
+            g.delete_texture(t);
+        }
+    }
+
+    /// On the GPU: a frame shrunk and read back without waiting gives its picture at the small size, and the next one
+    /// can start only once it is taken.
+    #[test]
+    fn a_frame_shrinks_and_reads_back_without_waiting() {
+        let Some(mut g) = gpu() else { return };
+        // four quadrants: red, green on top; blue, white below (BGRA)
+        let mut pic = Vec::new();
+        for y in 0..72 {
+            for x in 0..128 {
+                pic.extend_from_slice(match (x < 64, y < 36) {
+                    (true, true) => &[0u8, 0, 255, 255],
+                    (false, true) => &[0, 255, 0, 255],
+                    (true, false) => &[255, 0, 0, 255],
+                    (false, false) => &[255, 255, 255, 255],
+                });
+            }
+        }
+        let src = picture(&mut g, 128, 72, &pic);
+        assert!(!g.shrink_pending());
+        g.shrink_start(src, 128, 72, 16, 9).unwrap();
+        assert!(g.shrink_pending());
+        assert!(g.shrink_start(src, 128, 72, 16, 9).is_err(), "one at a time");
+        let mut out = vec![0u8; 16 * 9 * 4];
+        let t = std::time::Instant::now();
+        while !g.shrink_take(1_000_000, Some(&mut out)).unwrap() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "the GPU never finished");
+        }
+        assert!(!g.shrink_pending());
+        // RGBA, rows top to bottom
+        let at = |x: usize, y: usize| [out[(y * 16 + x) * 4], out[(y * 16 + x) * 4 + 1], out[(y * 16 + x) * 4 + 2]];
+        assert_eq!(at(2, 1), [255, 0, 0], "red at the top-left");
+        assert_eq!(at(13, 1), [0, 255, 0], "green at the top-right");
+        assert_eq!(at(2, 7), [0, 0, 255], "blue at the bottom-left");
+        assert_eq!(at(13, 7), [255, 255, 255], "white at the bottom-right");
+        // a room of the wrong size is refused; one let go needs none
+        g.shrink_start(src, 128, 72, 16, 9).unwrap();
+        assert!(g.shrink_take(0, Some(&mut out[4..])).is_err());
+        let t = std::time::Instant::now();
+        while !g.shrink_take(1_000_000, None).unwrap() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        }
+        assert!(!g.shrink_pending());
+        g.delete_texture(src);
+    }
+
+    #[test]
     fn colour_adjustments_move_the_pixel_the_right_way() {
         let Some(mut g) = gpu() else { return };
         let grey = solid(8, 8, [128, 128, 128, 255]);
@@ -1659,20 +2446,32 @@ mod tests {
             temperature: -4.0,
             contrast: 6.0,
             picture_alpha: false,
+            background_blur: None,
         };
         let picture = LayerEffects { picture_alpha: true, ..LayerEffects::NONE };
-        for (what, fx) in [
-            ("plain", LayerEffects::NONE),
-            ("every effect", all),
-            ("a picture", picture),
-            ("plain", LayerEffects::NONE),
-            ("every effect", all),
-            ("a picture", picture),
+        let blur = LayerEffects { background_blur: Some(0.6), ..LayerEffects::NONE };
+        let strongest = LayerEffects { background_blur: Some(1.0), ..LayerEffects::NONE };
+        let person = g.create_mask_texture(256, 144);
+        let half: Vec<u8> = (0..256 * 144).map(|i| if i % 256 < 128 { 255 } else { 0 }).collect();
+        g.upload_mask(person, 256, 144, &half).unwrap();
+        for (what, fx, layers) in [
+            ("plain", LayerEffects::NONE, 8),
+            ("every effect", all, 8),
+            ("a picture", picture, 8),
+            ("background blur 0.6, 1 layer", blur, 1),
+            ("background blur 0.6", blur, 8),
+            ("background blur 1.0", strongest, 8),
+            ("plain", LayerEffects::NONE, 8),
+            ("every effect", all, 8),
+            ("a picture", picture, 8),
+            ("background blur 0.6, 1 layer", blur, 1),
+            ("background blur 0.6", blur, 8),
+            ("background blur 1.0", strongest, 8),
         ] {
             let frame = |g: &mut GlContext| {
                 g.clear(canvas, w, h, [0.0, 0.0, 0.0, 1.0]).unwrap();
-                for _ in 0..8 {
-                    g.draw_layer(src, w, h, None, canvas, w, h, whole, 0.9, &fx).unwrap();
+                for _ in 0..layers {
+                    g.draw_layer_with_person(src, w, h, None, canvas, w, h, whole, 0.9, &fx, Some(person)).unwrap();
                 }
             };
             for _ in 0..30 {
@@ -1685,8 +2484,9 @@ mod tests {
                 frame(&mut g);
             }
             g.finish();
-            eprintln!("8 layers, 1080p, {what}: {:.3} ms per frame", t.elapsed().as_secs_f64() * 1e3 / f64::from(n));
+            eprintln!("{layers} layer(s), 1080p, {what}: {:.3} ms per frame", t.elapsed().as_secs_f64() * 1e3 / f64::from(n));
         }
+        g.delete_texture(person);
     }
 
     /// On the GPU, by hand (`cargo test --release -p cast-encode readback_cost -- --ignored --nocapture`): reading a
