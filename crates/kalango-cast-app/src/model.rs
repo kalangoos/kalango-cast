@@ -465,6 +465,8 @@ pub struct Model {
     pub started_at: Option<Instant>,
     /// A one-line result of the last action (saved file, denied, expired...), shown until the next start.
     pub notice: Option<String>,
+    /// Said when the recording starts (the scenes left out of it, and why), with the sound's error if any.
+    pub start_note: Option<String>,
     /// The preview before a recording.
     pub preview: PreviewPhase,
     /// What the preview shows changed while it was being asked for: asked again once it answers.
@@ -516,6 +518,7 @@ impl Default for Model {
             stats: Stats::default(),
             started_at: None,
             notice: None,
+            start_note: None,
             preview: PreviewPhase::Off,
             preview_again: false,
             own_preview_request: None,
@@ -844,7 +847,8 @@ impl Model {
                     self.relink_said = None;
                     self.stats = Stats::from_json(&status);
                     // the sound was asked for and could not start: say so while the video records
-                    self.notice = status["audio_error"].as_str().map(str::to_string);
+                    let notes: Vec<String> = status["audio_error"].as_str().map(str::to_string).into_iter().chain(self.start_note.take()).collect();
+                    self.notice = (!notes.is_empty()).then(|| notes.join(". "));
                 }
             }
             Msg::StartFailed { code, message, request_id } => {
@@ -1675,6 +1679,13 @@ mod tests {
         m.update(Msg::StartClicked);
         m.update(Msg::Started { at: Instant::now(), status: json!({"audio_error": null}) });
         assert!(m.notice.is_none());
+        // the scenes left out of the recording are said when it starts, after the sound's error, once
+        let mut m = ready();
+        m.start_note = Some("Fora desta gravação: Azul".into());
+        m.update(Msg::StartClicked);
+        m.update(Msg::Started { at: Instant::now(), status: json!({"audio_error": "sem som"}) });
+        assert_eq!(m.notice.as_deref(), Some("sem som. Fora desta gravação: Azul"));
+        assert!(m.start_note.is_none(), "said once");
     }
 
     #[test]

@@ -1082,12 +1082,14 @@ pub fn caption_places() -> (Place, FormatPlaces) {
     (band(CANVAS, 160, 180), places)
 }
 
-/// The scene part of `record.start` for collection `c` (the scene on the air and every scene it may switch to; a
-/// scene whose sources are not on offer is left out) and, for each scene of the collection, its index in what is
-/// sent (None: left out). Nothing (None) when the collection records as a single source.
-/// What `record.start` takes for a scene recording, and each scene's index in it.
-pub type SceneStart = (Value, Vec<Option<usize>>);
+/// What `record.start` takes for a scene recording, and for each scene of the collection its index in it, or why it
+/// was left out (a source not on offer when the recording started: the person approves the sources at the start, so
+/// such a scene cannot go on the air in this recording).
+pub type SceneStart = (Value, Vec<Result<usize, String>>);
 
+/// The scene part of `record.start` for collection `c` (the scene on the air and every scene it may switch to; a
+/// scene whose sources are not on offer is left out, with its reason). Nothing (None) when the collection records as
+/// a single source.
 pub fn start_params(c: &Collection, list: &SourceList) -> Result<Option<SceneStart>, String> {
     if c.is_single_source() {
         return Ok(None);
@@ -1100,13 +1102,34 @@ pub fn start_params(c: &Collection, list: &SourceList) -> Result<Option<SceneSta
     for s in &c.scenes {
         match resolve(s, list, &formats, Purpose::Record) {
             Ok(v) => {
-                index.push(Some(sent.len()));
+                index.push(Ok(sent.len()));
                 sent.push(v);
             }
-            Err(_) => index.push(None),
+            Err(why) => index.push(Err(why)),
         }
     }
     Ok(Some((json!({"scene": first, "collection": sent, "formats": c.format_names()}), index)))
+}
+
+/// Why scene `s` would be left out of a recording started now (a layer the engine would refuse, a source not on
+/// offer, nothing in it), or None: cheap enough for the Studio's column every second (no picture read, no caption
+/// drawn). The same reasons [`resolve`] gives.
+pub fn left_out_now(s: &SceneDef, list: &SourceList) -> Option<String> {
+    let mut any = false;
+    for (_, l) in s.layers.iter().enumerate().filter(|(i, _)| s.shows(*i)) {
+        if let Some(why) = layer_problem(l) {
+            return Some(trf(
+                "Scene \"{scene}\", layer \"{layer}\": {why}",
+                &[("scene", s.name.clone()), ("layer", l.title()), ("why", tr(why).to_string())],
+            ));
+        }
+        any = true;
+        let external = !matches!(l.source, SceneSource::Captions { .. } | SceneSource::Picture { .. } | SceneSource::NameTag { .. });
+        if external && resolve_source(&l.source, list).is_none() {
+            return Some(trf("\"{source}\" of the scene \"{name}\" is not on offer now", &[("source", l.title()), ("name", s.name.clone())]));
+        }
+    }
+    (!any).then(|| trf("The scene \"{name}\" has nothing in it", &[("name", s.name.clone())]))
 }
 
 /// Where a layer goes for the design's quick placements.
@@ -1451,7 +1474,7 @@ mod tests {
         assert_eq!(v["scene"]["width"], 1920);
         assert_eq!(v["scene"]["layers"][1]["source"], json!({"kind": "window", "id": 9}), "the window with that title");
         assert_eq!(v["scene"]["layers"][1]["place"], json!({"x": 1408, "y": 778, "width": 480, "height": 270}));
-        assert_eq!(index, vec![Some(0)]);
+        assert_eq!(index, vec![Ok(0)]);
     }
 
     #[test]
@@ -1468,7 +1491,10 @@ mod tests {
         // a window whose title changed: the app's first window
         assert_eq!(v["scene"]["layers"][0]["source"], json!({"kind": "window", "id": 7}));
         // the monitor that is not plugged in is left out of what can be switched to
-        assert_eq!(index, vec![Some(0), Some(1), None]);
+        assert_eq!(index[..2], [Ok(0), Ok(1)]);
+        assert!(index[2].as_ref().unwrap_err().contains("HDMI-1"), "left out, and why: {index:?}");
+        // the Studio says so before recording, with the same reason
+        assert_eq!(c.scenes.iter().map(|s| left_out_now(s, &list())).collect::<Vec<_>>(), [None, None, index[2].clone().err()]);
         assert_eq!(v["collection"].as_array().unwrap().len(), 2);
         // and the scene on the air cannot be one that is not there
         c.selected = 2;

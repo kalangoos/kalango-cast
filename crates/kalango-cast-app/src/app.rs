@@ -154,13 +154,13 @@ struct UiState {
     /// The transition choice's texts are being rewritten (its selection then is not the person's).
     filling_transitions: bool,
     /// While recording scenes: the scene on the air, the one picked to go next, a switch sent and not answered, and
-    /// each scene's index in what the recording was started with (None: its sources were not there).
+    /// each scene's index in what the recording was started with (or why it was left out: its sources were not there).
     on_air: Option<usize>,
     next_scene: Option<usize>,
     pending_switch: Option<usize>,
     /// The preview was refused while a picture of its scene was being read: asked for again once it is ready.
     preview_after_picture: bool,
-    scene_index: Vec<Option<usize>>,
+    scene_index: Vec<Result<usize, String>>,
 }
 
 struct App {
@@ -965,6 +965,14 @@ impl App {
             st.pending_switch = None;
             st.scene_index = index;
         }
+        // the scenes left out are said with the recording's start (the Studio's column said it before)
+        let left_out: Vec<String> = self.st.borrow().scene_index.iter().filter_map(|r| r.as_ref().err().cloned()).collect();
+        self.model.borrow_mut().start_note = (!left_out.is_empty()).then(|| {
+            let mut t = tr("Left out of this recording (a source was not there when it started)").to_string();
+            t.push_str(": ");
+            t.push_str(&left_out.join(" · "));
+            t
+        });
         Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset, scene })
     }
 
@@ -1154,15 +1162,28 @@ impl App {
         let profile = self.model.borrow().profile;
         let recording = self.model.borrow().is_recording();
         let scenes_on = recording && !self.st.borrow().scene_index.is_empty();
-        let (names, layers_of, selected, transition, ms) = self.with_collection(|c| {
+        let sources = self.model.borrow().sources.clone();
+        let (names, layers_of, selected, transition, ms, left_out_now) = self.with_collection(|c| {
             (
                 c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
                 c.scenes.iter().map(|s| s.drawn_layers()).collect::<Vec<_>>(),
                 c.selected.min(c.scenes.len().saturating_sub(1)),
                 c.transition,
                 c.transition_ms,
+                // before recording: the scenes a recording started now would leave out, and why
+                c.scenes.iter().map(|s| crate::scenes::left_out_now(s, &sources)).collect::<Vec<_>>(),
             )
         });
+        // why a scene is not in what is recorded: while recording scenes, why it was left out at the start; before,
+        // why it would be (a plain screen recording has no scenes to switch to)
+        let left_out: Vec<Option<String>> = if scenes_on {
+            let st = self.st.borrow();
+            (0..names.len()).map(|i| st.scene_index.get(i).and_then(|r| r.as_ref().err().cloned())).collect()
+        } else if recording || self.with_collection(|c| c.is_single_source()) {
+            vec![None; names.len()]
+        } else {
+            left_out_now
+        };
         let (on_air, next) = {
             let st = self.st.borrow();
             (st.on_air, st.next_scene)
@@ -1186,8 +1207,15 @@ impl App {
             t.set_max_width_chars(1);
             t.set_hexpand(true);
             texts.append(&t);
+            let why_out = left_out.get(i).cloned().flatten();
             let sub = if scenes_on && on_air == Some(i) {
                 label(tr("On air"), &["scene-air"])
+            } else if let Some(why) = &why_out {
+                let l = label(if scenes_on { tr("Not in this recording") } else { tr("Left out if recorded now") }, &["t11", "scene-out"]);
+                l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                l.set_max_width_chars(1);
+                l.set_tooltip_text(Some(why));
+                l
             } else if i < 9 {
                 label(&trf("Shortcut Alt+{n}", &[("n", (i + 1).to_string())]), &["t11", "muted"])
             } else {
@@ -1196,6 +1224,7 @@ impl App {
             texts.append(&sub);
             row.append(&texts);
             let b = gtk::ToggleButton::builder().child(&row).css_classes(["scene"]).build();
+            b.set_tooltip_text(why_out.as_deref());
             if let Some(f) = &first {
                 b.set_group(Some(f));
             } else {
@@ -1248,8 +1277,14 @@ impl App {
             let editable = self.model.borrow().can_configure();
             self.w.scene_editor.set_context(profile, &sources, editable);
         }
-        let can_switch = scenes_on && next.is_some() && next != on_air && self.st.borrow().pending_switch.is_none();
+        // a scene left out at the start cannot go on the air: the switch stays off and says why
+        let next_out = next.filter(|_| scenes_on).and_then(|n| left_out.get(n).cloned().flatten());
+        let can_switch = scenes_on && next.is_some() && next != on_air && self.st.borrow().pending_switch.is_none() && next_out.is_none();
         self.w.swap_btn.set_sensitive(can_switch);
+        self.w.swap_btn.set_tooltip_text(Some(match &next_out {
+            Some(why) => why.as_str(),
+            None => tr("While recording, puts the scene picked on the left on the air"),
+        }));
         if can_switch {
             self.w.swap_btn.add_css_class("swap");
         } else {
@@ -1267,6 +1302,7 @@ impl App {
         self.w.formats_btn.set_sensitive(self.model.borrow().can_configure());
         let vertical = formats[cast_core::Format::Vertical.index()];
         let preview_title = match next.and_then(|n| names.get(n)) {
+            Some(n) if scenes_on && next_out.is_some() => trf("Next scene · {name} · not in this recording", &[("name", n.clone())]),
             Some(n) if scenes_on => trf("Next scene · {name}", &[("name", n.clone())]),
             _ if vertical => tr("Vertical 9:16 · Shorts in parallel").to_string(),
             _ => tr("Next scene").to_string(),
@@ -1338,7 +1374,7 @@ impl App {
     fn switch_to_next(self: &Rc<Self>) {
         let (next, index) = {
             let st = self.st.borrow();
-            (st.next_scene, st.next_scene.and_then(|n| st.scene_index.get(n).copied().flatten()))
+            (st.next_scene, st.next_scene.and_then(|n| st.scene_index.get(n).and_then(|r| r.as_ref().ok().copied())))
         };
         let Some(n) = next else { return };
         let Some(idx) = index else {
