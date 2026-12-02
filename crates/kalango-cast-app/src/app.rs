@@ -130,8 +130,9 @@ struct UiState {
     rendered_sources: Option<SourceList>,
     last_config: Option<StartConfig>,
     dialog: Option<gtk::Window>,
-    /// The request the open dialog shows (a different one means a new dialog).
-    dialog_request: Option<String>,
+    /// The request the open dialog shows, and whether as our own (a different one, or the same one known to be
+    /// ours only now, means a new dialog: its words say who asks).
+    dialog_request: Option<(String, bool)>,
     dialog_countdown: Option<gtk::Label>,
     dialog_buttons: Vec<gtk::Button>,
     /// A row selection made by the code (a list rebuild) must not count as the person's choice.
@@ -1552,8 +1553,9 @@ impl App {
     fn render_dialog(self: &Rc<Self>) {
         let want = self.model.borrow().consent_dialog().map(|(r, own)| (r.request_id.clone(), r.what.clone(), own));
         let showing = self.st.borrow().dialog_request.clone();
-        // the dialog shows exactly one request: when it changes (answered, replaced, expired) the dialog does too
-        if showing.is_some() && showing != want.as_ref().map(|w| w.0.clone()) {
+        // the dialog shows exactly one request, as whose it is: when either changes (answered, replaced, expired) the
+        // dialog does too
+        if showing.is_some() && showing != want.as_ref().map(|w| (w.0.clone(), w.2)) {
             if let Some(d) = self.st.borrow_mut().dialog.take() {
                 d.destroy();
             }
@@ -1565,7 +1567,7 @@ impl App {
         }
         if let Some((id, what, own)) = want {
             if self.st.borrow().dialog_request.is_none() {
-                self.st.borrow_mut().dialog_request = Some(id);
+                self.st.borrow_mut().dialog_request = Some((id, own));
                 self.open_dialog(&what, own);
             }
         }

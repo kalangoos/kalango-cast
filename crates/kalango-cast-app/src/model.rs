@@ -403,6 +403,10 @@ pub struct Model {
     pub preview_again: bool,
     /// The id the daemon gave our own `preview.start` when it held it for consent.
     pub own_preview_request: Option<String>,
+    /// The requests that came while our own `preview.start` was on its way: one of them may be ours, and only its
+    /// reply says which. They are not shown until it comes, so ours is never shown as another program's (and another
+    /// program's is still shown as such once the reply says it is not ours).
+    pub held: Vec<String>,
     /// When we started waiting for an answer to the preview's request.
     pub preview_since: Option<Instant>,
 }
@@ -436,6 +440,7 @@ impl Default for Model {
             preview: PreviewPhase::Off,
             preview_again: false,
             own_preview_request: None,
+            held: Vec::new(),
             preview_since: None,
         }
     }
@@ -488,7 +493,9 @@ impl Model {
             // our own preview's request is ours too
             self.own_preview_request.as_deref().filter(|_| self.preview == PreviewPhase::AwaitingConsent)
         });
-        own.and_then(|id| self.requests.iter().find(|r| r.request_id == id)).map(|r| (r, true)).or_else(|| self.requests.first().map(|r| (r, false)))
+        own.and_then(|id| self.requests.iter().find(|r| r.request_id == id))
+            .map(|r| (r, true))
+            .or_else(|| self.requests.iter().find(|r| !self.held.contains(&r.request_id)).map(|r| (r, false)))
     }
 
     fn drop_request(&mut self, id: &str) {
@@ -504,6 +511,7 @@ impl Model {
         self.preview = PreviewPhase::Off;
         self.preview_again = false;
         self.own_preview_request = None;
+        self.held.clear();
         self.preview_since = None;
     }
 
@@ -594,6 +602,8 @@ impl Model {
                 }
             }
             Msg::PreviewStarted { recording } => {
+                // the reply: what came meanwhile and is not ours (it needed no approval) is another program's
+                self.held.clear();
                 if self.preview == PreviewPhase::Asking {
                     if recording {
                         self.preview_off();
@@ -605,6 +615,8 @@ impl Model {
                 }
             }
             Msg::PreviewFailed { code, message, request_id } => {
+                // the reply: ours is the one it names, if any; what else came meanwhile is another program's
+                self.held.clear();
                 if self.preview == PreviewPhase::Asking {
                     if code == CONSENT_REQUIRED {
                         self.preview = PreviewPhase::AwaitingConsent;
@@ -651,6 +663,10 @@ impl Model {
                 // a recording is running: the daemon refuses a second one before it asks anyone
                 if !matches!(self.phase, Phase::Recording | Phase::Stopping) {
                     self.drop_request(&req.request_id);
+                    // our preview is being asked for: this may be its request (its reply says)
+                    if self.preview == PreviewPhase::Asking && !self.held.contains(&req.request_id) {
+                        self.held.push(req.request_id.clone());
+                    }
                     self.requests.push(req);
                 }
             }
@@ -925,6 +941,45 @@ mod tests {
         assert_eq!(m.preview, PreviewPhase::Off);
         assert!(m.update(Msg::PreviewClicked).is_empty(), "not while recording");
         assert!(m.update(Msg::PreviewSourceChanged).is_empty());
+    }
+
+    #[test]
+    fn the_apps_own_preview_is_never_shown_as_another_programs_request() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        // the daemon pushes the request before it answers preview.start: held, not shown as another program's
+        m.update(Msg::PreviewClicked);
+        m.update(Msg::ConsentRequested(req("prev", "t0k", t0)));
+        assert!(m.consent_dialog().is_none(), "not known yet whose it is: not shown");
+        m.update(preview_held("prev"));
+        let (r, own) = m.consent_dialog().unwrap();
+        assert_eq!((r.request_id.as_str(), own), ("prev", true), "the reply says it is ours");
+        m.update(Msg::Deny);
+        // another program asks while our preview is on its way (it needs no approval): shown as another program's
+        // once our reply comes
+        m.update(Msg::PreviewClicked);
+        m.update(Msg::ConsentRequested(req("agent", "a9", t0)));
+        assert!(m.consent_dialog().is_none());
+        m.update(Msg::PreviewStarted { recording: false });
+        let (r, own) = m.consent_dialog().unwrap();
+        assert_eq!((r.request_id.as_str(), own), ("agent", false));
+        // another program's request shown before we ask stays shown (as another program's) while we ask
+        assert_eq!(m.update(Msg::PreviewSourceChanged), vec![Effect::StartPreview]);
+        let (r, own) = m.consent_dialog().unwrap();
+        assert_eq!((r.request_id.as_str(), own), ("agent", false));
+        // both: ours held then named by the reply; the other one still another program's
+        m.update(Msg::ConsentRequested(req("prev2", "p2", t0)));
+        m.update(preview_held("prev2"));
+        let (r, own) = m.consent_dialog().unwrap();
+        assert_eq!((r.request_id.as_str(), own), ("prev2", true), "ours first");
+        assert_eq!(m.update(Msg::Deny), vec![Effect::Deny("p2".into())]);
+        let (r, own) = m.consent_dialog().unwrap();
+        assert_eq!((r.request_id.as_str(), own), ("agent", false), "then the other program's, as such");
+        // the reply came first and the request after it: ours
+        m.update(Msg::PreviewClicked);
+        m.update(preview_held("prev3"));
+        m.update(Msg::ConsentRequested(req("prev3", "p3", t0)));
+        assert_eq!(m.consent_dialog().map(|(r, own)| (r.request_id.clone(), own)), Some(("prev3".into(), true)));
     }
 
     #[test]
