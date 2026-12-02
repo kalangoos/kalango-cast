@@ -2448,6 +2448,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file the system will not let grow (the size limit of the process: EFBIG, as a full disk gives ENOSPC) fails the
+    /// recording at once: the failure is told with the system's reason (the terminal and the service stop on it), and
+    /// what was written stays. Run in a child process of its own (the limit is the whole process's).
+    #[test]
+    fn a_file_that_cannot_grow_fails_the_recording_at_once() {
+        if let Some(dir) = std::env::var_os("KALANGO_CAST_EFBIG_CHILD") {
+            return file_that_cannot_grow(std::path::Path::new(&dir));
+        }
+        let dir = scratch("efbig");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recorder::tests::a_file_that_cannot_grow_fails_the_recording_at_once", "--nocapture", "--test-threads=1"])
+            .env("KALANGO_CAST_EFBIG_CHILD", &dir)
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("TOLD: File too large (os error 27)"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The child's side: a 40 KiB limit, SIGXFSZ ignored (the write fails with EFBIG instead of the process dying), then
+    /// frames until the writer fails.
+    fn file_that_cannot_grow(dir: &std::path::Path) {
+        const LIMIT: u64 = 40 * 1024;
+        // SAFETY: SIGXFSZ ignored and a file size limit for this process, which runs this test only
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let lim = libc::rlimit { rlim_cur: LIMIT, rlim_max: LIMIT };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+        }
+        let path = dir.join("a.mp4");
+        let file = cast_mux::open_output(&path, false).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(1024);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let told = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (counters, error) = (Arc::new(Counters::default()), Arc::new(Mutex::new(None)));
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let mux = {
+            let (counters, error, told) = (counters.clone(), error.clone(), told.clone());
+            std::thread::spawn(move || {
+                mux_thread(open, vec![], rx, rv, ra, counters, error, Arc::new(move |e| told.lock().unwrap().push(e)), MuxExtras::default())
+            })
+        };
+        tx.send(MuxMsg::Start(track())).unwrap();
+        // 2 KiB frames, a keyframe (a fragment) every 2 s: the first fragment alone passes the limit
+        for i in 0..600u64 {
+            let frame = MuxMsg::Video {
+                data: vec![if i % 60 == 0 { 0x65 } else { 0x41 }; 2048],
+                pts_ns: i * 33_333_333,
+                key: i % 60 == 0,
+                arrived_ns: monotonic_ns(),
+            };
+            if !told.lock().unwrap().is_empty() || tx.try_send(frame).is_err() {
+                break;
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while told.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1, "told once: {told:?}");
+        assert!(counters.failed.load(Ordering::Acquire), "the capture threads see it");
+        assert_eq!(lock(&error).as_deref(), Some(told[0].as_str()), "and the status says it");
+        let _ = tx.send(MuxMsg::Finish);
+        assert!(mux.join().unwrap().is_err(), "the writer's end is the failure");
+        assert!(std::fs::metadata(&path).unwrap().len() <= LIMIT, "what was written stays");
+        println!("TOLD: {}", told[0]);
+    }
+
     /// Not published: neither the sound (a still screen) nor the end puts a replacement in the old one's place; ended
     /// anyway, it is kept beside it under a name that says it never started.
     #[test]
