@@ -604,5 +604,6 @@
   "The speech detection could not start: {why}": "A detecção de fala não pôde começar: {why}",
   "The Director is off: pick Only watches, Proposes or Acts within limits to turn it on.": "O Diretor está desligado: escolha Só observa, Propõe ou Age com limites para ligá-lo.",
   "Looking at the local model (kalango-agente)…": "Olhando o modelo local (kalango-agente)…",
-  "No LFM3 model found in the models folders; the local model (kalango-agente) uses the ones it finds.": "Nenhum modelo LFM3 nas pastas de modelos; o modelo local (kalango-agente) usa os que ele encontrar."
+  "No LFM3 model found in the models folders; the local model (kalango-agente) uses the ones it finds.": "Nenhum modelo LFM3 nas pastas de modelos; o modelo local (kalango-agente) usa os que ele encontrar.",
+  "The voice model is still starting: the next pieces wait for it": "O modelo de voz ainda está iniciando: os próximos pedaços esperam por ele"
 }

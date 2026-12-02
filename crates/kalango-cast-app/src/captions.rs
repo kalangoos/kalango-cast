@@ -366,6 +366,9 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
 /// [`transcribe_in`] with the model's pace in `pace`.
 fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &std::sync::Mutex<Pace>) -> Result<(Option<String>, Duration), String> {
     use std::os::unix::fs::DirBuilderExt;
+    if pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).holding() {
+        return Err(tr("The voice model is still starting: the next pieces wait for it").to_string());
+    }
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
     // one file per piece (a worker that ended late never removes the next one's)
     static PIECE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -398,7 +401,15 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
         Ok((true, _, _)) => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answered(t0.elapsed()),
         // it failed (its server crashed, or could not start): it may be starting again, so the next piece waits as a
         // cold one does (a model cut for running on is still loaded: that stays warm)
-        Ok((false, _, _)) => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed(),
+        Ok((false, _, err)) => {
+            let mut pace = pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pace.failed();
+            // it gave up while starting the model: that server may still be loading; starting another now would load a
+            // second one (and leave the first behind, unreaped), so the next pieces wait
+            if says_starting(err) {
+                pace.hold(COLD_HOLD);
+            }
+        }
         // cut at its deadline: the computer may have got busy (a game started), so the next piece may take longer
         Err(_) if t0.elapsed() >= within => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cut(),
         Err(_) => {}
@@ -435,14 +446,20 @@ struct Pace {
     recent: std::collections::VecDeque<Duration>,
     /// Answers cut at their deadline since the last answer.
     cuts: u32,
+    /// No piece goes to the model before this (a start that failed may still be loading).
+    hold_until: Option<Instant>,
 }
+
+/// How long after a start of the model that failed no other is tried (kalango-agente gives up on a start after about
+/// 2 minutes; a slow disk or GPU can take longer, and its server goes on loading).
+const COLD_HOLD: Duration = Duration::from_secs(180);
 
 /// How many of the last answers set the pace.
 const PACE_WINDOW: usize = 8;
 
 impl Pace {
     const fn new() -> Self {
-        Pace { warm: false, recent: std::collections::VecDeque::new(), cuts: 0 }
+        Pace { warm: false, recent: std::collections::VecDeque::new(), cuts: 0, hold_until: None }
     }
 
     /// How long the next piece may take.
@@ -459,6 +476,16 @@ impl Pace {
         self.warm = false;
         self.recent.clear();
         self.cuts = 0;
+    }
+
+    /// No piece goes to the model for `d`.
+    fn hold(&mut self, d: Duration) {
+        self.hold_until = Some(Instant::now() + d);
+    }
+
+    /// Whether pieces wait now.
+    fn holding(&self) -> bool {
+        self.hold_until.is_some_and(|t| Instant::now() < t)
     }
 
     /// An answer was cut at its deadline.
@@ -1542,13 +1569,46 @@ mod tests {
         std::fs::write(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
         let pieces = dir.join("pieces");
-        let pace = std::sync::Mutex::new(Pace { warm: true, recent: [Duration::from_millis(300)].into(), cuts: 0 });
+        let pace = std::sync::Mutex::new(Pace { warm: true, recent: [Duration::from_millis(300)].into(), cuts: 0, hold_until: None });
         assert!(transcribe_with(&pieces, Path::new("/nonexistent/model"), &speech(), "pt", &pace).is_err());
         assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "could not start: not slow");
         let t0 = Instant::now();
         assert!(transcribe_with(&pieces, &slow, &speech(), "pt", &pace).is_err());
         assert!(t0.elapsed() < RUNAWAY_WITHIN + Duration::from_secs(2), "cut at 6 s: {:?}", t0.elapsed());
         assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN * 2, "the next piece may take 12 s");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// kalango-agente gave up while starting the model (its server may still be loading): no other start is tried for
+    /// a while, so a second server is never started next to the first; a failure that did not start one holds nothing.
+    #[test]
+    fn a_failed_start_of_the_model_is_waited_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-cold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let gave_up = dir.join("desistiu");
+        std::fs::write(&gave_up, format!("#!/bin/sh\necho x >> '{}'\necho '· iniciando o modelo de voz' >&2\nexit 1\n", log.display())).unwrap();
+        std::fs::set_permissions(&gave_up, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pieces = dir.join("pieces");
+        let pace = std::sync::Mutex::new(Pace::new());
+        let runs = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+        assert!(transcribe_with(&pieces, &gave_up, &speech(), "pt", &pace).is_err());
+        assert_eq!(runs(), 1);
+        for _ in 0..5 {
+            let e = transcribe_with(&pieces, &gave_up, &speech(), "pt", &pace).unwrap_err();
+            assert!(e.contains(tr("The voice model is still starting: the next pieces wait for it")), "{e}");
+        }
+        assert_eq!(runs(), 1, "no second start while the first may load");
+        assert!(pace.lock().unwrap().hold_until.unwrap() > Instant::now() + COLD_HOLD - Duration::from_secs(5));
+        pace.lock().unwrap().hold_until = Some(Instant::now());
+        assert!(transcribe_with(&pieces, &gave_up, &speech(), "pt", &pace).is_err());
+        assert_eq!(runs(), 2, "tried again after the wait");
+        // a plain failure (no start under way) holds nothing
+        let p2 = std::sync::Mutex::new(Pace::new());
+        assert!(transcribe_with(&pieces, Path::new("/bin/false"), &speech(), "pt", &p2).is_err());
+        assert!(!p2.lock().unwrap().holding());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
