@@ -736,8 +736,12 @@ impl App {
             line.set_visible(on.is_some());
             sw.set_visible(on.is_none());
             if let Some(on) = on {
-                line.set_label(if on { tr("In this recording: ON") } else { tr("In this recording: off") });
-                if on {
+                line.set_label(match (on, m.paused()) {
+                    (true, true) => tr("In this recording: ON · paused, nothing is captured now"),
+                    (true, false) => tr("In this recording: ON"),
+                    (false, _) => tr("In this recording: off"),
+                });
+                if on && !m.paused() {
                     line.add_css_class("capture-on");
                 } else {
                     line.remove_css_class("capture-on");
@@ -747,10 +751,11 @@ impl App {
         w.audio_now.set_visible(m.capture_now.is_some());
         if let Some((desktop, mic)) = m.capture_now {
             let word = |on: bool| String::from(if on { tr("ON") } else { tr("off") });
-            w.audio_now.set_label(&trf(
+            let text = trf(
                 "In the recording in progress, the microphone is {mic} and the computer sound is {desktop}",
                 &[("mic", word(mic)), ("desktop", word(desktop))],
-            ));
+            );
+            w.audio_now.set_label(&if m.paused() { format!("{text} · {}", tr("paused: nothing is captured now")) } else { text });
         }
         w.timer_label.set_visible(recording);
         w.timer_label.set_label(&format_timer(m.elapsed_seconds(now)));

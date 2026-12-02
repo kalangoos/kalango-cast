@@ -536,6 +536,11 @@ impl Model {
         }
     }
 
+    /// Our recording is paused (nothing is captured now).
+    pub fn paused(&self) -> bool {
+        self.phase == Phase::Recording && self.stats.paused
+    }
+
     /// The Stop button can be pressed: our recording, or one the service says runs (the person may always stop it).
     pub fn can_stop(&self) -> bool {
         self.phase == Phase::Recording || (self.service_recording.is_some() && !matches!(self.phase, Phase::Stopping | Phase::Starting))
@@ -617,6 +622,10 @@ impl Model {
                 tr("This recording service was not started by Kalango Cast, so it asks on its own terminal: allow it there with kalango-cast approve CODE. Nothing is recorded until you allow it.").to_string(),
             ),
             (_, _, Phase::AwaitingConsent) => (tr("Waiting for your permission"), tr("Nothing is recorded until you allow it.").to_string()),
+            (_, _, Phase::Recording) if self.stats.paused => (
+                tr("Paused"),
+                tr("The recording is paused: nothing is captured or written until you resume it.").to_string(),
+            ),
             (_, _, Phase::Recording | Phase::Stopping) => {
                 let size = if self.stats.width > 0 { format!("{}×{}", self.stats.width, self.stats.height) } else { String::from("…") };
                 (
@@ -1200,6 +1209,19 @@ mod tests {
         assert!(!m.consent_dialog().unwrap().1, "not waiting: another program's");
         m.phase = Phase::AwaitingConsent;
         assert!(m.consent_dialog().unwrap().1, "waiting: ours");
+    }
+
+    /// A paused recording is said to be paused: the preview, and (in the window) the Mixer.
+    #[test]
+    fn a_paused_recording_is_said_paused() {
+        let mut m = ready();
+        m.phase = Phase::Recording;
+        assert!(!m.paused());
+        assert_eq!(m.preview().title, tr("Recording"));
+        m.stats.paused = true;
+        assert!(m.paused());
+        assert_eq!(m.preview().title, tr("Paused"));
+        assert_eq!(m.indicator().0, tr("PAUSED"));
     }
 
     /// The app's own service killed mid-recording: nothing says REC any more (header, Studio, Mixer), Stop has nothing

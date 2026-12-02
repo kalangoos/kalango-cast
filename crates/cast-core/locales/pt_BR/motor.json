@@ -121,5 +121,6 @@
   "{why}: nothing playable was recorded; its unfinished data was kept in {path}": "{why}: nada tocável foi gravado; os dados inacabados ficaram em {path}",
   "{why}: what was recorded is in {path}, unfinished; finish it with: kalango-cast recover -- {quoted} (the app also does, when the file is in its recordings folder)": "{why}: o que foi gravado está em {path}, inacabado; termine com: kalango-cast recover -- {quoted} (o app também termina, quando o arquivo está na pasta de gravações dele)",
   "{why}: what was recorded was kept in {path}": "{why}: o que foi gravado ficou em {path}",
-  "{why}: what was recorded was kept in {path}; unfinished data (nothing playable) in {rest}": "{why}: o que foi gravado ficou em {path}; dados inacabados (nada tocável) em {rest}"
+  "{why}: what was recorded was kept in {path}; unfinished data (nothing playable) in {rest}": "{why}: o que foi gravado ficou em {path}; dados inacabados (nada tocável) em {rest}",
+  "This recording was started by another program: only it, or Kalango Cast, may pause, resume, mark, save a replay of or stop it": "Esta gravação foi iniciada por outro programa: só ele, ou o Kalango Cast, pode pausar, retomar, marcar, salvar um replay ou parar"
 }

@@ -784,6 +784,17 @@ struct Core {
     last_failed: Mutex<Option<(u64, String)>>,
     /// Calls being handled or answered right now (the daemon's end waits for their answers to go out).
     answering: std::sync::atomic::AtomicUsize,
+    /// Who started the recording that runs: the only program, with the window, that may pause, resume, mark, save a
+    /// replay of or stop it.
+    started_by: Mutex<Option<StartedBy>>,
+}
+
+/// The program that started a recording: its process (pid and start), its executable, and whether it was the window.
+#[derive(Clone, Debug, Default)]
+struct StartedBy {
+    requester: Option<(u32, u64)>,
+    exe: Option<Exe>,
+    window: bool,
 }
 
 impl Default for Core {
@@ -798,6 +809,7 @@ impl Default for Core {
             shutting_down: AtomicBool::new(false),
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
+            started_by: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -1115,6 +1127,33 @@ impl Daemon {
         lock(&self.core.handler).is_some()
     }
 
+    /// Whether the caller may pause, resume, mark, save a replay of or stop the recording that runs: the window (the
+    /// person), the program that started it (the same process, or, for a recording a program other than the window
+    /// started, the same executable: a terminal's `kalango-cast rpc record.stop` after its `record.start`), or anything
+    /// in a daemon that does not ask (consent "allow") and in-process calls. Any other program is refused: it would
+    /// change what the person approved (a mark in their file, a replay saved in their folder, a pause).
+    fn may_control(&self, ctx: Option<&ConnCtx>, exe: Option<&Exe>) -> Result<(), RpcError> {
+        if ctx.is_none() || self.consent == Consent::Allow {
+            return Ok(());
+        }
+        let requester = requester_of(ctx);
+        if self.is_window(requester) {
+            return Ok(());
+        }
+        let ok = match lock(&self.core.started_by).as_ref() {
+            None => true,
+            Some(by) => (by.requester.is_some() && by.requester == requester) || (!by.window && by.exe.is_some() && by.exe.as_ref() == exe),
+        };
+        if ok {
+            return Ok(());
+        }
+        Err((
+            NOT_YOURS,
+            tr("This recording was started by another program: only it, or Kalango Cast, may pause, resume, mark, save a replay of or stop it")
+                .to_string(),
+        ))
+    }
+
     /// Whether `requester` is the window: the app that started this daemon, or the registered handler's own process.
     fn is_window(&self, requester: Option<(u32, u64)>) -> bool {
         requester.is_some() && (self.owner == requester || lock(&self.core.handler).as_ref().is_some_and(|h| h.who == requester))
@@ -1374,6 +1413,10 @@ enum Verdict {
 
 /// The error code of a program the person asked not to be asked again by.
 pub const BLOCKED: i64 = -32008;
+
+/// The error code of a pause, resume, mark, replay or stop of a recording by a program that did not start it (nor is the
+/// window).
+pub const NOT_YOURS: i64 = -32009;
 
 fn too_many() -> RpcError {
     (TOO_MANY, tr("Too many recording requests: try again in a moment").to_string())
@@ -2227,6 +2270,7 @@ impl Daemon {
                         rec.published();
                         *slot = Slot::Running { id, rec, notified: false };
                         drop(slot);
+                        *lock(&self.core.started_by) = Some(StartedBy { requester, exe: exe.clone(), window: from_window });
                         // a new recording: the last one's failure is no longer what the status says
                         *lock(&self.core.last_failed) = None;
                         self.emit(Event::RecordingStarted { path });
@@ -2250,6 +2294,7 @@ impl Daemon {
                 out
             }
             "record.mark" => {
+                self.may_control(ctx, exe.as_ref())?;
                 let label = match params.get("label") {
                     None | Some(Value::Null) => tr("Marker").to_string(),
                     Some(Value::String(l)) if !l.trim().is_empty() => {
@@ -2268,6 +2313,7 @@ impl Daemon {
                 }
             }
             "record.replay" => {
+                self.may_control(ctx, exe.as_ref())?;
                 // the copy is taken under the lock; the clip is written after it (status and stop keep answering)
                 let (config, samples, path) = {
                     let slot = lock(&self.core.slot);
@@ -2281,6 +2327,7 @@ impl Daemon {
                 Ok(json!({"path": path.display().to_string(), "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
             }
             "record.pause" | "record.resume" => {
+                self.may_control(ctx, exe.as_ref())?;
                 // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
                 // the registered handler (the app the person uses) may take it, never another program of the user
                 if method == "record.resume" {
@@ -2311,6 +2358,7 @@ impl Daemon {
                 }
             }
             "record.stop" => {
+                self.may_control(ctx, exe.as_ref())?;
                 let (id, rec, notified) = {
                     let mut slot = lock(&self.core.slot);
                     match std::mem::take(&mut *slot) {
@@ -4355,6 +4403,68 @@ mod tests {
         assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
         let r = d.handle_from(Some(&other), &json!({"jsonrpc": "2.0", "id": 1, "method": "record.start", "params": params}).to_string()).unwrap();
         assert_ne!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the program that started a recording, or the window, may pause, resume, mark, save a replay of or stop it:
+    /// any other program of the person is refused (round 20: a python3 with no approval put a mark in the app's file,
+    /// saved a replay in the person's folder and paused it). A recording another program started is that program's
+    /// (and the window's); a later process of the same executable may control it (a terminal's stop after its start).
+    #[test]
+    fn only_who_started_a_recording_or_the_window_controls_it() {
+        let dir = scratch("owner-controls");
+        let marks = Arc::new(Mutex::new(Vec::new()));
+        let paused = Arc::new(AtomicBool::new(false));
+        let (m2, p2) = (marks.clone(), paused.clone());
+        let (d, _log) = spawned_daemon();
+        let d = d.with_starter(Arc::new(move |o, _| {
+            Ok(Box::new(Fake { path: o.path.display().to_string(), marks: m2.clone(), paused: p2.clone(), ..Fake::default() }) as Box<dyn Running>)
+        }));
+        let me = my_uid();
+        let (ui, mut ui_in) = conn(1, me);
+        let (intruder, _i) = conn(2, me);
+        let mut code = || loop {
+            let ev = next_event(&mut ui_in);
+            if ev["type"] == "consent_requested" {
+                return ev["token"].as_str().unwrap().to_string();
+            }
+        };
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        // the window's own recording (asked, and allowed by the person)
+        let params = start_params(&dir.join("a.mp4"));
+        assert_eq!(call_from(&d, &ui, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = code();
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        assert!(call_from(&d, &ui, "record.start", params.clone())["result"].is_object());
+        for (method, p) in [
+            ("record.mark", json!({"label": "intruso"})),
+            ("record.replay", json!({})),
+            ("record.pause", json!({})),
+            ("record.resume", json!({})),
+            ("record.stop", json!({})),
+        ] {
+            let r = call_from(&d, &intruder, method, p);
+            assert_eq!(r["error"]["code"], NOT_YOURS, "{method}: {r}");
+        }
+        assert!(marks.lock().unwrap().is_empty(), "no mark written");
+        assert!(!paused.load(Ordering::SeqCst), "not paused");
+        assert_eq!(call_from(&d, &intruder, "record.status", json!({}))["result"]["recording"], true, "still recording");
+        // the window may
+        assert!(call_from(&d, &ui, "record.mark", json!({"label": "meu"}))["result"].is_object());
+        assert_eq!(call_from(&d, &ui, "record.pause", json!({}))["result"]["paused"], true);
+        assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false);
+        assert!(call_from(&d, &ui, "record.stop", json!({}))["result"].is_object());
+        // another program's recording: it, and the window, control it; a third program does not
+        let (other, _o) = conn(3, me);
+        let params = start_params(&dir.join("b.mp4"));
+        assert_eq!(call_from(&d, &other, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = code();
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        assert!(call_from(&d, &other, "record.start", params)["result"].is_object());
+        assert_eq!(call_from(&d, &intruder, "record.pause", json!({}))["error"]["code"], NOT_YOURS);
+        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true);
+        assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false, "the window may");
+        assert!(call_from(&d, &other, "record.stop", json!({}))["result"].is_object());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -576,5 +576,9 @@
   "The recording service stopped answering ({why}): the recording stopped with it. What was recorded up to its last saved piece is in {path}; the Recording page finishes it.": "O serviço de gravação parou de responder ({why}): a gravação parou com ele. O que foi gravado até o último pedaço salvo está em {path}; a página Gravação o termina.",
   "kalango-castd ended": "o kalango-castd terminou",
   "kalango-castd exited with code {code}": "o kalango-castd saiu com o código {code}",
-  "kalango-castd was ended by signal {signal}": "o kalango-castd foi encerrado pelo sinal {signal}"
+  "kalango-castd was ended by signal {signal}": "o kalango-castd foi encerrado pelo sinal {signal}",
+  "Paused": "Em pausa",
+  "The recording is paused: nothing is captured or written until you resume it.": "A gravação está em pausa: nada é captado nem escrito até você retomar.",
+  "In this recording: ON · paused, nothing is captured now": "Nesta gravação: LIGADO · em pausa, nada é captado agora",
+  "paused: nothing is captured now": "em pausa: nada é captado agora"
 }
