@@ -76,6 +76,10 @@ const FS_WAIT: Duration = Duration::from_secs(2);
 const MAX_FS_CHECKS: usize = 4;
 /// How long a reply may wait for a peer that does not read.
 const WRITE_WAIT: Duration = Duration::from_secs(5);
+/// How long a program waits to ask again after the person's first no (doubled with each further no).
+const DENY_BACKOFF: Duration = Duration::from_secs(10);
+/// The longest wait after a no.
+const DENY_MAX: Duration = Duration::from_secs(600);
 
 /// Separates the message, the request id and its seconds left inside a `consent_required` error until `handle_from`
 /// moves them into the error's `data`.
@@ -420,6 +424,8 @@ pub struct Limits {
     pub fs_wait: Duration,
     /// How long a reply may wait for a peer that does not read before the connection is dropped.
     pub write_wait: Duration,
+    /// How long a program waits to ask again after the person said no (doubling with each no, up to `DENY_MAX`).
+    pub deny_backoff: Duration,
 }
 
 impl Default for Limits {
@@ -435,6 +441,7 @@ impl Default for Limits {
             read_time: READ_TIME,
             fs_wait: FS_WAIT,
             write_wait: WRITE_WAIT,
+            deny_backoff: DENY_BACKOFF,
         }
     }
 }
@@ -763,6 +770,36 @@ impl Places {
     }
 }
 
+/// A program as the person knows it from the dialog: its executable (the file), or its process when that is hidden.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ProgramKey {
+    Exe(u64, u64),
+    Process(Option<(u32, u64)>),
+}
+
+impl ProgramKey {
+    fn of(exe: Option<&Exe>, requester: Option<(u32, u64)>) -> Self {
+        match exe {
+            Some(e) => ProgramKey::Exe(e.dev, e.ino),
+            None => ProgramKey::Process(requester),
+        }
+    }
+}
+
+/// The person's no's to one program.
+#[derive(Clone, Copy, Debug)]
+struct Refusal {
+    denials: u32,
+    until: Instant,
+    /// "Deny and do not ask again": not asked again while this service runs.
+    blocked: bool,
+}
+
+/// How long a program waits after its `n`th no in a row: `base`, doubled each time, at most [`DENY_MAX`].
+fn deny_wait(base: Duration, n: u32) -> Duration {
+    base.saturating_mul(1u32 << n.saturating_sub(1).min(16)).min(DENY_MAX)
+}
+
 /// Places kept for the window: programs other than it never take the last ones, however many processes they are.
 pub const WINDOW_PLACES: usize = 4;
 
@@ -808,6 +845,9 @@ pub struct Daemon {
     handler_secret: Option<String>,
     /// When each program (other than the window) may put its next question to the person.
     next_question: Mutex<std::collections::HashMap<Option<(u32, u64)>, Instant>>,
+    /// What the person said to each program (by its executable, as the dialog names it): how many times no, until
+    /// when it waits, and whether they asked not to be asked again by it while this service runs.
+    refusals: Mutex<std::collections::HashMap<ProgramKey, Refusal>>,
     /// Held through a start's consent step (the check, the compositor, the holding): two starts never decide at once.
     asking: Mutex<()>,
     /// The places taken (connections).
@@ -985,7 +1025,13 @@ impl Daemon {
     /// question from a program (not the window) that asked one less than `prompt_gap` ago (each program its own turn;
     /// one let through takes it). Called with `asking` held, as the rest of the start's consent step.
     /// The request held for this program, when that is what this is: its description and facts.
-    fn prompt_gate(&self, fingerprint: &str, requester: Option<(u32, u64)>, shown_id: Option<&str>) -> Result<Option<(String, Facts)>, RpcError> {
+    fn prompt_gate(
+        &self,
+        fingerprint: &str,
+        requester: Option<(u32, u64)>,
+        shown_id: Option<&str>,
+        exe: Option<&Exe>,
+    ) -> Result<Option<(String, Facts)>, RpcError> {
         if self.consent == Consent::Allow {
             return Ok(None);
         }
@@ -998,8 +1044,18 @@ impl Daemon {
                 Verdict::New => {}
             }
         }
-        let mut turns = lock(&self.next_question);
         let now = Instant::now();
+        // the person said no to this program: it waits (longer after each no), or is not asked again at all
+        if let Some(r) = lock(&self.refusals).get(&ProgramKey::of(exe, requester)) {
+            if r.blocked {
+                return Err((BLOCKED, tr("The person asked not to be asked again by this program while the recording service runs").to_string()));
+            }
+            if r.until > now {
+                let n = r.until.saturating_duration_since(now).as_secs() + 1;
+                return Err((TOO_MANY, trf("The person said no to this program: it may ask again in {n} s", &[("n", n.to_string())])));
+            }
+        }
+        let mut turns = lock(&self.next_question);
         turns.retain(|_, next| *next > now);
         if turns.contains_key(&requester) {
             return Err(too_many());
@@ -1160,6 +1216,9 @@ enum Verdict {
     New,
     Refused(RpcError),
 }
+
+/// The error code of a program the person asked not to be asked again by.
+pub const BLOCKED: i64 = -32008;
 
 fn too_many() -> RpcError {
     (TOO_MANY, tr("Too many recording requests: try again in a moment").to_string())
@@ -1695,6 +1754,10 @@ impl Daemon {
             return Err(invalid());
         }
         p.approved = true;
+        // a yes ends the no's in a row (never a "do not ask again")
+        let key = ProgramKey::of(p.exe.as_ref(), p.requester);
+        drop(slot);
+        lock(&self.refusals).retain(|k, r| *k != key || r.blocked);
         Ok(json!({"approved": true}))
     }
 
@@ -1722,15 +1785,33 @@ impl Daemon {
         Ok(json!({"cancelled": true}))
     }
 
-    /// The person said no: the held request is dropped (a new `record.start` asks again, with a new code).
+    /// The person said no: the held request is dropped (a new `record.start` asks again, with a new code). The program
+    /// that asked (by its executable) waits before it may ask again, longer after each no in a row; with `"again":
+    /// false` ("deny and do not ask again") it is not asked again while this service runs. The window's own requests
+    /// are the person's: never held back.
     fn deny(&self, params: &Value) -> Result<Value, RpcError> {
         let token = params.get("token").and_then(|t| t.as_str()).ok_or((-32602, "token".to_string()))?;
+        let block = match params.get("again") {
+            None => false,
+            Some(Value::Bool(again)) => !again,
+            Some(_) => return Err((-32602, format!("again: {}", tr("expected true or false")))),
+        };
         let mut slot = lock(&self.pending);
         match slot.as_ref() {
             // only the code of the request held now: a stale one (of a request this one replaced) denies nothing
             Some(p) if ct_eq(p.token.as_bytes(), token.as_bytes()) && p.created.elapsed() <= self.limits.ttl => {
+                let (key, window) = (ProgramKey::of(p.exe.as_ref(), p.requester), self.is_window(p.requester));
                 *slot = None;
-                Ok(json!({"denied": true}))
+                drop(slot);
+                if !window {
+                    let now = Instant::now();
+                    let mut refusals = lock(&self.refusals);
+                    let r = refusals.entry(key).or_insert(Refusal { denials: 0, until: now, blocked: false });
+                    r.denials = r.denials.saturating_add(1);
+                    r.until = now + deny_wait(self.limits.deny_backoff, r.denials);
+                    r.blocked |= block;
+                }
+                Ok(json!({"denied": true, "asked_again": !block}))
             }
             _ => Err((-32002, tr("Invalid or expired approval code").to_string())),
         }
@@ -1793,7 +1874,7 @@ impl Daemon {
                 let fp = fingerprint(&o);
                 let held = {
                     let _asking = lock(&self.asking);
-                    self.prompt_gate(&fp, requester, shown_id)?
+                    self.prompt_gate(&fp, requester, shown_id, exe.as_ref())?
                 };
                 let (what, facts) = match held {
                     // the request held for this program, asked again: it was described when it was asked (the compositor
@@ -2253,7 +2334,7 @@ mod tests {
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_consent(consent)
-            .with_limits(Limits { prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() })
+            .with_limits(Limits { prompt_gap: Duration::ZERO, read_time: Duration::ZERO, deny_backoff: Duration::ZERO, ..Limits::default() })
             .with_devices(lab_devices(Arc::default()))
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
@@ -2627,12 +2708,12 @@ mod tests {
     /// An approved request whose start fails with `error` after `delay`; returns the daemon and its params.
     fn approved_start(ttl: Duration, delay: Duration, error: StartError, name: &str) -> (Daemon, Value) {
         let (d, log) = daemon(Consent::Ask);
-        let d = d.with_limits(Limits { ttl, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() }).with_starter(Arc::new(
-            move |_, _| {
+        let d = d
+            .with_limits(Limits { ttl, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, deny_backoff: Duration::ZERO, ..Limits::default() })
+            .with_starter(Arc::new(move |_, _| {
                 std::thread::sleep(delay);
                 Err(error.clone())
-            },
-        ));
+            }));
         let params = start_params(&scratch(name).join("a.mp4"));
         assert_eq!(start(&d, &params)["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
@@ -3302,7 +3383,13 @@ mod tests {
     fn an_expired_code_cannot_approve_and_an_expired_approval_is_not_used() {
         let dir = scratch("ttl");
         let params = start_params(&dir.join("a.mp4"));
-        let limits = Limits { ttl: Duration::from_millis(150), prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() };
+        let limits = Limits {
+            ttl: Duration::from_millis(150),
+            prompt_gap: Duration::ZERO,
+            read_time: Duration::ZERO,
+            deny_backoff: Duration::ZERO,
+            ..Limits::default()
+        };
         // the code expires before it is used
         let (d, log) = daemon(Consent::Ask);
         let d = d.with_limits(limits);
@@ -3489,7 +3576,14 @@ mod tests {
         let listener = bind(&sock).unwrap();
         let idle = Duration::from_millis(300);
         let (d, _log) = spawned_daemon();
-        let d = Arc::new(d.with_limits(Limits { idle, per_peer: 3, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() }));
+        let d = Arc::new(d.with_limits(Limits {
+            idle,
+            per_peer: 3,
+            prompt_gap: Duration::ZERO,
+            read_time: Duration::ZERO,
+            deny_backoff: Duration::ZERO,
+            ..Limits::default()
+        }));
         let d2 = d.clone();
         std::thread::spawn(move || d2.serve(listener));
         let mut ui = UnixStream::connect(&sock).unwrap();
@@ -3610,7 +3704,13 @@ mod tests {
         let listener = bind(&sock).unwrap();
         let idle = Duration::from_millis(400);
         let (d, _) = daemon(Consent::Ask);
-        let d = Arc::new(d.with_limits(Limits { idle, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() }));
+        let d = Arc::new(d.with_limits(Limits {
+            idle,
+            prompt_gap: Duration::ZERO,
+            read_time: Duration::ZERO,
+            deny_backoff: Duration::ZERO,
+            ..Limits::default()
+        }));
         std::thread::spawn(move || d.serve(listener));
         // a byte every 100 ms, never a newline
         let mut drip = UnixStream::connect(&sock).unwrap();
@@ -3974,7 +4074,13 @@ mod tests {
         let (d, log) = spawned_daemon();
         let gap = Duration::from_millis(600);
         // (no reading time: what keeps the window's question below is that it is the window's)
-        let d = d.with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, prompt_gap: gap, read_time: Duration::ZERO, ..Limits::default() });
+        let d = d.with_limits(Limits {
+            handler_wait: TEST_HANDLER_WAIT,
+            prompt_gap: gap,
+            read_time: Duration::ZERO,
+            deny_backoff: Duration::ZERO,
+            ..Limits::default()
+        });
         let (ui, mut ui_in) = conn(1, my_uid());
         assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
         let (flooder, _f) = conn(2, my_uid());
@@ -4296,6 +4402,67 @@ mod tests {
         assert_eq!(call_from(&d, &asker, "record.start", q1.clone())["error"]["code"], TOO_MANY, "not before the person read the withdrawn one");
         std::thread::sleep(read_time);
         assert_eq!(call_from(&d, &asker, "record.start", q1)["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After the person's no, the program that asked waits before it may ask again, twice as long after each no in a
+    /// row (a program that asks again right after each "Deny" no longer gets a question every 2 s); "deny and do not ask
+    /// again" (`"again": false`) leaves it unasked while the service runs. Another program, and the window, are not held
+    /// back; a yes ends the row.
+    #[test]
+    fn a_no_makes_the_program_wait_and_do_not_ask_again_is_kept() {
+        let dir = scratch("backoff");
+        let base = Duration::from_millis(300);
+        let (d, log) = daemon(Consent::Ask);
+        // the window: the app that started the service (conn 3's process); the person answers on the terminal here
+        let window = Peer { pid: 10_003, uid: my_uid(), start: Some(1), exe: None };
+        let d = d
+            .with_limits(Limits { prompt_gap: Duration::ZERO, read_time: Duration::ZERO, deny_backoff: base, ..Limits::default() })
+            .with_owner(Some(window));
+        let (nagger, _n) = conn(1, my_uid());
+        let (other, _o) = conn(2, my_uid());
+        let (ui, _u) = conn(3, my_uid());
+        let token = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().iter().rev().find(|e| matches!(e, Event::ConsentRequested { .. })) {
+            Some(Event::ConsentRequested { token, .. }) => token.clone(),
+            _ => panic!("no question"),
+        };
+        let ask = |who: &ConnCtx, name: &str| call_from(&d, who, "record.start", start_params(&dir.join(name)));
+        assert_eq!(ask(&nagger, "a.mp4")["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log), "again": "no"}))["error"]["code"], -32602);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log)}))["result"]["denied"], true);
+        // at once: told to wait; another program is not held back
+        let r = ask(&nagger, "a.mp4");
+        assert_eq!(r["error"]["code"], TOO_MANY, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(" s"), "{r}");
+        assert_eq!(ask(&other, "o.mp4")["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log)}))["result"]["denied"], true);
+        // after the wait it may ask; a second no doubles it
+        std::thread::sleep(base + Duration::from_millis(50));
+        assert_eq!(ask(&nagger, "a.mp4")["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log)}))["result"]["denied"], true);
+        std::thread::sleep(base + Duration::from_millis(50));
+        assert_eq!(ask(&nagger, "a.mp4")["error"]["code"], TOO_MANY, "twice as long after the second no");
+        std::thread::sleep(base);
+        assert_eq!(ask(&nagger, "a.mp4")["error"]["code"], CONSENT_REQUIRED);
+        // a yes ends the row: the next no waits the first wait again
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token(&log)}))["result"]["approved"], true);
+        *lock(&d.pending) = None;
+        assert_eq!(ask(&nagger, "b.mp4")["error"]["code"], CONSENT_REQUIRED);
+        call_from(&d, &ui, "consent.deny", json!({"token": token(&log)}));
+        std::thread::sleep(base + Duration::from_millis(50));
+        // "deny and do not ask again": never again while the service runs, whatever the wait
+        assert_eq!(ask(&nagger, "c.mp4")["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log), "again": false}))["result"]["asked_again"], false);
+        std::thread::sleep(deny_wait(base, 4) + Duration::from_millis(50));
+        let r = ask(&nagger, "c.mp4");
+        assert_eq!(r["error"]["code"], BLOCKED, "{r}");
+        // the window's own request is the person's: never held back
+        let mut mine = start_params(&dir.join("mine.mp4"));
+        mine["mic"] = json!(false);
+        assert_eq!(call_from(&d, &ui, "record.start", mine)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(deny_wait(Duration::from_secs(10), 1), Duration::from_secs(10));
+        assert_eq!(deny_wait(Duration::from_secs(10), 3), Duration::from_secs(40));
+        assert_eq!(deny_wait(Duration::from_secs(10), 40), DENY_MAX);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4650,7 +4817,13 @@ mod tests {
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_handler_secret(SECRET.into())
-            .with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() })
+            .with_limits(Limits {
+                handler_wait: TEST_HANDLER_WAIT,
+                prompt_gap: Duration::ZERO,
+                read_time: Duration::ZERO,
+                deny_backoff: Duration::ZERO,
+                ..Limits::default()
+            })
             .with_devices(lab_devices(Arc::default()))
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)

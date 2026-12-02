@@ -317,9 +317,13 @@ pub struct EventLink {
 
 impl EventLink {
     fn send(&self, id: u64, method: &str, token: &str) -> Result<(), String> {
+        self.send_params(id, method, json!({"token": token}))
+    }
+
+    fn send_params(&self, id: u64, method: &str, params: Value) -> Result<(), String> {
         let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
         let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
-        send_line(s, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"token": token}})).map_err(|e| e.to_string())
+        send_line(s, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).map_err(|e| e.to_string())
     }
 
     pub fn approve(&self, token: &str) -> Result<(), String> {
@@ -328,6 +332,11 @@ impl EventLink {
 
     pub fn deny(&self, token: &str) -> Result<(), String> {
         self.send(DENY_ID, "consent.deny", token)
+    }
+
+    /// Denies, and asks the service not to put that program's questions to the person again while it runs.
+    pub fn deny_and_block(&self, token: &str) -> Result<(), String> {
+        self.send_params(DENY_ID, "consent.deny", json!({"token": token, "again": false}))
     }
 
     /// Stops the recording, on this connection (checked to be the service when it was made: a program that took the

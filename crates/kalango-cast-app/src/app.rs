@@ -116,6 +116,8 @@ struct UiState {
     dialog_countdown: Option<gtk::Label>,
     /// The open dialog's "Deny" and "Allow".
     dialog_buttons: Option<(gtk::Button, gtk::Button)>,
+    /// Its "Deny and do not ask again" (another program's request only).
+    dialog_deny_block: Option<gtk::Button>,
     /// A row selection made by the code (a list rebuild) must not count as the person's choice.
     rebuilding: bool,
 }
@@ -248,6 +250,7 @@ fn build(application: &gtk::Application) {
             dialog_request: None,
             dialog_countdown: None,
             dialog_buttons: None,
+            dialog_deny_block: None,
             rebuilding: false,
         }),
         anim: RefCell::new(Anim {
@@ -485,6 +488,9 @@ impl App {
             }
             Effect::Deny(token) => {
                 let _ = self.link.deny(&token);
+            }
+            Effect::DenyAndBlock(token) => {
+                let _ = self.link.deny_and_block(&token);
             }
             Effect::StopRecording => {
                 // on the registered connection, checked to be the service when it was made (a program that took the
@@ -922,6 +928,7 @@ impl App {
             st.dialog_request = None;
             st.dialog_countdown = None;
             st.dialog_buttons = None;
+            st.dialog_deny_block = None;
             self.anim.borrow_mut().dialog_opacity.snap(0.0);
             // shown again later, the request is a new showing ("Allow" waits its second again)
             self.model.borrow_mut().dialog_hidden();
@@ -939,7 +946,7 @@ impl App {
     fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, facts: Option<&RequestFacts>, own: bool) {
         // a new showing (its arming starts now); marked new when it comes where another was just taken away
         let new = self.model.borrow_mut().dialog_shown(request_id, Instant::now());
-        let DialogParts { window: dialog, deny, allow, countdown, .. } = build_dialog(what, facts, own, new);
+        let DialogParts { window: dialog, deny, allow, countdown, deny_block, .. } = build_dialog(what, facts, own, new);
         dialog.set_transient_for(Some(&self.w.window));
         // what the buttons may do comes from the model ("Allow" off for its first second, the default only for our own
         // start), applied now, when the second is over, and on every tick; the answers name the request on the screen
@@ -947,6 +954,10 @@ impl App {
         let shown = request_id.to_string();
         let (app, id) = (self.clone(), shown.clone());
         deny.connect_clicked(move |_| app.dispatch(Msg::Deny(id.clone())));
+        if let Some(b) = &deny_block {
+            let (app, id) = (self.clone(), shown.clone());
+            b.connect_clicked(move |_| app.dispatch(Msg::DenyAndBlock(id.clone())));
+        }
         let (app, id) = (self.clone(), shown.clone());
         allow.connect_clicked(move |_| app.dispatch(Msg::Allow { request_id: id.clone(), at: Instant::now() }));
         // Esc and closing the window mean no
@@ -980,6 +991,7 @@ impl App {
             st.dialog = Some(dialog);
             st.dialog_countdown = Some(countdown);
             st.dialog_buttons = Some((deny, allow));
+            st.dialog_deny_block = deny_block;
         }
         self.apply_dialog_keys(Instant::now());
         {
@@ -999,6 +1011,9 @@ impl App {
         let st = self.st.borrow();
         if let (Some(keys), Some(dialog), Some((deny, allow))) = (keys, st.dialog.as_ref(), st.dialog_buttons.as_ref()) {
             apply_keys(dialog, deny, allow, keys);
+            if let Some(b) = &st.dialog_deny_block {
+                b.set_sensitive(keys.deny);
+            }
         }
     }
 
@@ -1112,6 +1127,8 @@ struct DialogParts {
     /// The "new request" mark, when the dialog has one.
     #[cfg_attr(not(test), allow(dead_code))]
     new_mark: Option<gtk::Label>,
+    /// "Deny and do not ask again": for another program's request only.
+    deny_block: Option<gtk::Button>,
 }
 
 /// The consent dialog for a request: who asks; what is captured (the microphone, the computer's sound, the source and the
@@ -1318,8 +1335,19 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
     buttons.append(&deny);
     buttons.append(&allow);
     root.append(&buttons);
+    // another program that asks again and again: the person can say no for the rest of the service's run
+    let deny_block = (!own).then(|| {
+        let b = gtk::Button::builder().label(tr("Deny and do not ask again")).css_classes(["add-cancel", "approve-block"]).build();
+        b.set_tooltip_text(Some(tr("This program is not asked again while the recording service runs.")));
+        let row = hbox(0);
+        row.add_css_class("approve-block-row");
+        row.append(&spacer());
+        row.append(&b);
+        root.append(&row);
+        b
+    });
     dialog.set_child(Some(&root));
-    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll, new_mark }
+    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll, new_mark, deny_block }
 }
 
 /// Puts the consent dialog's buttons as `keys` says: what can be pressed ("Allow" off for its first second), and the
@@ -1445,6 +1473,8 @@ mod tests {
         assert!(parts.details.vadjustment().upper() > parts.details.vadjustment().page_size(), "the description itself scrolls");
         in_view(parts.allow.upcast_ref(), "Allow");
         in_view(parts.deny.upcast_ref(), "Deny");
+        in_view(parts.deny_block.as_ref().expect("another program's request").upcast_ref(), "Deny and do not ask again");
+        assert!(build_dialog("x", None, true, false).deny_block.is_none(), "our own start: plain Deny only");
         parts.window.destroy();
     }
 

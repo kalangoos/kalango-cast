@@ -351,6 +351,9 @@ pub enum Msg {
     },
     /// "Deny" (or Esc, or closing the dialog) on the request whose id this is (the one the dialog showed).
     Deny(String),
+    /// "Deny and do not ask again" on another program's request whose id this is: that program is not asked again
+    /// while the service runs.
+    DenyAndBlock(String),
     Approved,
     ApproveFailed(String),
     Tick(Instant),
@@ -392,6 +395,8 @@ pub enum Effect {
     AskAgain(String),
     Approve(String),
     Deny(String),
+    /// Deny, and the program that asked is not asked again while the service runs.
+    DenyAndBlock(String),
     StopRecording,
 }
 
@@ -779,6 +784,18 @@ impl Model {
                     }
                     self.notice = Some(tr("You did not allow the recording: nothing was recorded.").to_string());
                     return vec![Effect::Deny(req.token)];
+                }
+            }
+            Msg::DenyAndBlock(request_id) => {
+                // only another program's request on the screen (our own start is the person's: plain "Deny")
+                if let Some((req, false)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id) {
+                    let req = req.clone();
+                    self.drop_request(&req.request_id);
+                    self.withdrawn_at = None;
+                    self.notice = Some(
+                        tr("You did not allow the recording, and that program will not ask again while the recording service runs.").to_string(),
+                    );
+                    return vec![Effect::DenyAndBlock(req.token)];
                 }
             }
             Msg::Tick(now) => {
@@ -1393,6 +1410,26 @@ mod tests {
         assert_eq!(m.capture_now, Some((true, false)));
         m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into() });
         assert_eq!(m.capture_now, None);
+    }
+
+    /// "Deny and do not ask again" is for another program's request on the screen only (our own start is the person's:
+    /// plain "Deny"), and goes to the service as such.
+    #[test]
+    fn deny_and_do_not_ask_again_is_for_another_programs_request() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("theirs", "tt", t0)));
+        assert!(m.update(Msg::DenyAndBlock("other".into())).is_empty(), "not the one on the screen");
+        assert_eq!(m.update(Msg::DenyAndBlock("theirs".into())), vec![Effect::DenyAndBlock("tt".into())]);
+        assert!(m.consent_dialog().is_none());
+        // our own start: never blocked (only plain "Deny")
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("mine")));
+        m.update(Msg::ConsentRequested(req("mine", "tm", t0)));
+        assert!(m.consent_dialog().is_some_and(|(_, own)| own));
+        assert!(m.update(Msg::DenyAndBlock("mine".into())).is_empty());
+        assert_eq!(m.update(Msg::Deny("mine".into())), vec![Effect::Deny("tm".into())]);
     }
 
     /// A request that comes where another was taken away before the person answered (withdrawn, replaced, expired) is a

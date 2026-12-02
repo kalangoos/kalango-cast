@@ -142,7 +142,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   é um diálogo novo; o que chega onde outro foi retirado, trocado ou expirou há menos de 30 s vem marcado **"PEDIDO
   NOVO"** no alto, e o seu Permitir só arma depois de 3 s (o comum é 1 s). As linhas fixas do diálogo dizem o
   **destino inteiro** (pasta e arquivo, cortado no meio quando longo) e, quando pedidos, os arquivos ISO de som e o
-  buffer de replay; o mesmo nome de arquivo em outra pasta nunca parece o mesmo pedido.
+  buffer de replay; o mesmo nome de arquivo em outra pasta nunca parece o mesmo pedido. **Depois de um "Negar"** o
+  programa que pediu (pelo executável, como o diálogo o nomeia) espera para perguntar de novo: 10 s, o dobro a cada
+  "não" seguido, até 10 min (quem pergunta antes ouve -32005 com os segundos que faltam); um "Permitir" zera a conta. No
+  pedido de outro programa há também **"Negar e não perguntar de novo"**: esse programa não é perguntado de novo
+  enquanto o serviço roda (-32008). O pedido da própria janela nunca espera.
   O pedido da própria janela (a pessoa apertou Gravar) não espera vez nenhuma, troca a pergunta de outro programa e não é
   trocado por ninguém. Um `request_id` inventado (ou de um pedido que já não está retido) é recusado na hora, antes do
   compositor, e nunca vira pergunta nova; pedir de novo o pedido retido não consulta o compositor de novo. A janela junta as mensagens que chegam e desenha uma vez por lote, e guarda
