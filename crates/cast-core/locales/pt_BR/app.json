@@ -601,5 +601,7 @@
   "The captions are not being saved in {file}: {why}": "As legendas não estão sendo salvas em {file}: {why}",
   "This kalango-agente does not answer the Director: it needs the `diretor` command, which comes with KalangoOS's Kalango Cast integration.": "Este kalango-agente não atende o Diretor: falta o comando `diretor`, que vem com a integração do Kalango Cast no KalangoOS.",
   "The session's runtime folder (XDG_RUNTIME_DIR) is not set": "A pasta de execução da sessão (XDG_RUNTIME_DIR) não está definida",
-  "The speech detection could not start: {why}": "A detecção de fala não pôde começar: {why}"
+  "The speech detection could not start: {why}": "A detecção de fala não pôde começar: {why}",
+  "The Director is off: pick Only watches, Proposes or Acts within limits to turn it on.": "O Diretor está desligado: escolha Só observa, Propõe ou Age com limites para ligá-lo.",
+  "Looking at the local model (kalango-agente)…": "Olhando o modelo local (kalango-agente)…"
 }

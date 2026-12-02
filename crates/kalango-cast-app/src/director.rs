@@ -2,6 +2,10 @@
 //! asks the local model (`kalango-agente diretor`, LFM3 on this computer) whether a new subject started; each one
 //! becomes a chapter proposal at the moment it started. It marks chapters alone only in "Acts within limits" with
 //! "Mark chapters" allowed, and what it did can be undone. A short summary of what happened is kept too.
+//!
+//! It is off (Manual) until the person picks another level, and it never runs a kalango-agente that has not shown it
+//! has the `diretor` command: one without it takes an unknown word as a request to the system's general agent (with
+//! its tools), so the command is looked for in the program's file, never by running it ([`answers_director`]).
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -89,6 +93,68 @@ fn ask(bin: &Path, input: &Value) -> Result<Value, String> {
     let dir =
         crate::client::runtime_dir().ok_or_else(|| tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set").to_string())?.join("kalango-cast");
     ask_in(&dir, bin, input)
+}
+
+/// What shows that a kalango-agente has the `diretor` command, in its own file: the mark KalangoOS is asked to put in
+/// the program, or the question its Director asks the model (KalangoOS's Kalango Cast integration, `cast-integracao`
+/// c4268ab, has no mark). A wrapper script can carry the mark in a comment.
+const DIRECTOR_MARKS: [&[u8]; 2] = [b"kalango-agente:comando:diretor", b"Does B start a NEW main subject"];
+/// The most of the file read (a kalango-agente is tens of MB).
+const PROBE_MAX: u64 = 512 << 20;
+
+/// Whether the kalango-agente at `bin` has the `diretor` command, from its file alone: it is never run to find out (an
+/// unknown command would be a request to the general agent). Not shown (no mark, not readable): it has not.
+pub fn answers_director(bin: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(f) = std::fs::File::open(bin) else { return false };
+    let mut data = Vec::new();
+    if f.take(PROBE_MAX).read_to_end(&mut data).is_err() {
+        return false;
+    }
+    DIRECTOR_MARKS.iter().any(|m| contains(&data, m))
+}
+
+/// Whether `needle` is in `hay`.
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else { return true };
+    let mut at = 0;
+    while let Some(i) = hay[at..].iter().position(|&b| b == first) {
+        let start = at + i;
+        if hay.get(start + 1..start + needle.len()).is_some_and(|h| h == rest) {
+            return true;
+        }
+        at = start + 1;
+    }
+    false
+}
+
+/// What was found about each program this session.
+static FOUND: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// [`answers_director`] once per program for the session (what it found is kept: a kalango-agente without the
+/// command is never looked at, nor run, again).
+fn director_support(bin: &Path) -> bool {
+    if let Some(&(_, yes)) = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(p, _)| p == bin) {
+        return yes;
+    }
+    let yes = answers_director(bin);
+    let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    found.retain(|(p, _)| p != bin);
+    found.push((bin.to_path_buf(), yes));
+    yes
+}
+
+/// What is known about `bin` this session (None: not looked at yet).
+fn director_known(bin: &Path) -> Option<bool> {
+    FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(p, _)| p == bin).map(|&(_, yes)| yes)
+}
+
+/// The program turned out not to answer the Director after all (its answer was not the command's): never asked again
+/// this session.
+fn forget_director(bin: &Path) {
+    let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    found.retain(|(p, _)| p != bin);
+    found.push((bin.to_path_buf(), false));
 }
 
 /// What the page says when the system's kalango-agente does not answer the Director: the `diretor` command comes with
@@ -222,6 +288,46 @@ impl State {
     }
 }
 
+/// What the page says while the Director is off.
+fn off_note() -> &'static str {
+    tr("The Director is off: pick Only watches, Proposes or Acts within limits to turn it on.")
+}
+
+/// The person picked `level`: Manual turns the Director off; any other turns it on only when the system's
+/// kalango-agente has shown it answers the Director (looked for once, off the GTK thread); otherwise it stays off and
+/// the page says why.
+fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label) {
+    if level == Autonomy::Manual {
+        select(Autonomy::Manual);
+        note.set_label(off_note());
+        return;
+    }
+    let Some(bin) = crate::captions::transcriber() else {
+        select(Autonomy::Manual);
+        note.set_label(tr("The local model (kalango-agente) is not installed here: the Director needs it."));
+        return;
+    };
+    let decided = {
+        let (select, note) = (select.clone(), note.clone());
+        move |yes: bool| {
+            if yes {
+                select(level);
+                note.set_label("");
+            } else {
+                select(Autonomy::Manual);
+                note.set_label(no_director());
+            }
+        }
+    };
+    match director_known(&bin) {
+        Some(yes) => decided(yes),
+        None => {
+            note.set_label(tr("Looking at the local model (kalango-agente)…"));
+            off_thread(move || director_support(&bin), decided);
+        }
+    }
+}
+
 /// Empties a list of rows (shows its "none" line again).
 fn clear(list: &gtk::Box, none: &impl IsA<gtk::Widget>) {
     while let Some(c) = list.first_child() {
@@ -244,7 +350,8 @@ fn for_recording(mut params: Value, recording: &Option<(PathBuf, Option<u64>)>) 
 }
 
 pub fn page() -> gtk::Box {
-    let autonomy = Rc::new(Cell::new(Autonomy::Proposes));
+    // off until the person turns it on
+    let autonomy = Rc::new(Cell::new(Autonomy::Manual));
     let seg = hbox(2);
     seg.add_css_class("approve-seg");
     let mut opts: Vec<gtk::Button> = Vec::new();
@@ -255,28 +362,23 @@ pub fn page() -> gtk::Box {
         (Autonomy::Acts, tr("Acts within limits")),
     ] {
         let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
-        if a == Autonomy::Proposes {
+        if a == Autonomy::Manual {
             b.add_css_class("on");
         }
         b.set_widget_name(&format!("{}", a as u8));
         seg.append(&b);
         opts.push(b);
     }
-    for b in &opts {
+    // the level shown and used
+    let select: Rc<dyn Fn(Autonomy)> = {
         let (all, autonomy) = (opts.clone(), autonomy.clone());
-        b.connect_clicked(move |me| {
+        Rc::new(move |level: Autonomy| {
             for x in &all {
-                x.remove_css_class("on");
+                x.set_css_classes(if x.widget_name() == format!("{}", level as u8) { &["approve-opt", "on"][..] } else { &["approve-opt"][..] });
             }
-            me.add_css_class("on");
-            autonomy.set(match me.widget_name().as_str() {
-                "0" => Autonomy::Manual,
-                "1" => Autonomy::Watches,
-                "3" => Autonomy::Acts,
-                _ => Autonomy::Proposes,
-            });
-        });
-    }
+            autonomy.set(level);
+        })
+    };
     let root = page_root(header(
         tr("AI Director"),
         tr("Watches and proposes. It acts alone only where you allow, and everything can be undone."),
@@ -287,8 +389,20 @@ pub fn page() -> gtk::Box {
     body.set_vexpand(true);
     let left = vbox(12);
     left.set_hexpand(true);
-    let note = wrap("", &["t11", "muted"]);
+    let note = wrap(off_note(), &["t11", "muted"]);
     left.append(&note);
+    for b in &opts {
+        let (select, note) = (select.clone(), note.clone());
+        b.connect_clicked(move |me| {
+            let level = match me.widget_name().as_str() {
+                "1" => Autonomy::Watches,
+                "2" => Autonomy::Proposes,
+                "3" => Autonomy::Acts,
+                _ => Autonomy::Manual,
+            };
+            turn_to(level, &select, &note);
+        });
+    }
     left.append(&caps(tr("Proposals now")));
     let proposals = vbox(6);
     let no_proposal = empty_panel(tr("Nothing proposed"), tr("With the captions on and a recording running, each new subject the Director hears becomes a chapter proposal here, at the moment it started."));
@@ -455,7 +569,7 @@ pub fn page() -> gtk::Box {
     };
     {
         let (state, autonomy, allow_marks, note, summary) = (state.clone(), autonomy.clone(), allow_marks.clone(), note.clone(), summary.clone());
-        let (proposal_row, done_row, add_history) = (proposal_row.clone(), done_row.clone(), add_history.clone());
+        let (proposal_row, done_row, add_history, select) = (proposal_row.clone(), done_row.clone(), add_history.clone(), select.clone());
         let again = Rc::new(again);
         let f: Rc<dyn Fn()> = Rc::new(move || {
             let level = autonomy.get();
@@ -466,6 +580,9 @@ pub fn page() -> gtk::Box {
                 note.set_label(tr("The local model (kalango-agente) is not installed here: the Director needs it."));
                 return;
             };
+            if director_known(&bin) != Some(true) {
+                return;
+            }
             let mut st = state.borrow_mut();
             if st.busy {
                 return;
@@ -478,7 +595,8 @@ pub fn page() -> gtk::Box {
                 let input = json!({"falas": st.lines.iter().map(|(at, t)| json!({"at_s": at, "texto": t})).collect::<Vec<_>>()});
                 let session = st.session;
                 drop(st);
-                let (state, summary, again, note) = (state.clone(), summary.clone(), again.clone(), note.clone());
+                let (state, summary, again, note, select) = (state.clone(), summary.clone(), again.clone(), note.clone(), select.clone());
+                let b2 = bin.clone();
                 off_thread(
                     move || ask(&bin, &input),
                     move |r| {
@@ -488,7 +606,11 @@ pub fn page() -> gtk::Box {
                             return;
                         }
                         if r.as_ref().is_err_and(|e| e == no_director()) {
+                            // it is not the command after all: never asked again
+                            forget_director(&b2);
+                            select(Autonomy::Manual);
                             note.set_label(no_director());
+                            return;
                         }
                         if let Some(s) = r.ok().and_then(|v| v["resumo"].as_str().map(str::to_string)).filter(|s| !s.is_empty()) {
                             summary.set_label(&s);
@@ -507,7 +629,8 @@ pub fn page() -> gtk::Box {
             let (session, recording) = (st.session, st.target());
             drop(st);
             let (state, allow_marks, note, autonomy, again) = (state.clone(), allow_marks.clone(), note.clone(), autonomy.clone(), again.clone());
-            let (proposal_row, done_row, add_history) = (proposal_row.clone(), done_row.clone(), add_history.clone());
+            let (proposal_row, done_row, add_history, select) = (proposal_row.clone(), done_row.clone(), add_history.clone(), select.clone());
+            let b2 = bin.clone();
             off_thread(
                 move || ask(&bin, &json!({"antes": before, "agora": now})),
                 move |r| {
@@ -519,6 +642,9 @@ pub fn page() -> gtk::Box {
                     let v = match r {
                         Ok(v) => v,
                         Err(e) if e == no_director() => {
+                            // it is not the command after all: never asked again
+                            forget_director(&b2);
+                            select(Autonomy::Manual);
                             note.set_label(&e);
                             return;
                         }
@@ -560,8 +686,12 @@ pub fn page() -> gtk::Box {
     // what the captions hear during a recording
     {
         let (state, pump, proposals, no_proposal) = (state.clone(), pump.clone(), proposals.clone(), no_proposal.clone());
-        let (done, no_done) = (done.clone(), no_done.clone());
+        let (done, no_done, autonomy) = (done.clone(), no_done.clone(), autonomy.clone());
         crate::captions::on_line(move |id, recording, at, text| {
+            // off: what is said is not even kept
+            if autonomy.get() == Autonomy::Manual {
+                return;
+            }
             {
                 let mut st = state.borrow_mut();
                 // a new recording starts a new session (the line says which one it was heard in); a late line of one
@@ -586,11 +716,12 @@ pub fn page() -> gtk::Box {
     // the captions' state, as it changes
     {
         let (state, proposals, no_proposal) = (state.clone(), proposals.clone(), no_proposal.clone());
-        let (done, no_done) = (done.clone(), no_done.clone());
+        let (done, no_done, autonomy) = (done.clone(), no_done.clone(), autonomy.clone());
         let reading = Rc::new(Cell::new(false));
         glib::timeout_add_seconds_local(2, move || {
-            // only while the captions listen or proposals wait (otherwise there is nothing to keep up to date)
-            if !crate::captions::listening() && proposals.first_child().is_none() {
+            // only while it is on and the captions listen or proposals wait (otherwise there is nothing to keep up to
+            // date)
+            if autonomy.get() == Autonomy::Manual || (!crate::captions::listening() && proposals.first_child().is_none()) {
                 return glib::ControlFlow::Continue;
             }
             if reading.replace(true) {
@@ -670,6 +801,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stand-in kalango-agente like KalangoOS's published one: every call is logged, and a word it does not know is a
+    /// request to the general agent (it says so). `marked`: its file carries the mark of the `diretor` command.
+    fn logging_agente(dir: &Path, name: &str, marked: bool) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (bin, log) = (dir.join(name), dir.join(format!("{name}.log")));
+        let mark = if marked { "# kalango-agente:comando:diretor\n" } else { "" };
+        let answer = if marked { r#"[ "$1" = diretor ] && { cat > /dev/null; echo '{"gerado": true, "novo": false}'; exit 0; }"# } else { "" };
+        std::fs::write(&bin, format!("#!/bin/sh\n{mark}echo \"$*\" >> '{}'\n{answer}\necho 'general agent: request \"'\"$*\"'\"'\n", log.display()))
+            .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (bin, log)
+    }
+
+    /// Whether a kalango-agente has the `diretor` command is read from its file, never found by running it (one without
+    /// the command would take the word as a request to the system's general agent, with its tools).
+    #[test]
+    fn a_kalango_agente_is_never_run_to_find_the_director() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plain, plain_log) = logging_agente(&dir, "publicado", false);
+        let (marked, marked_log) = logging_agente(&dir, "integracao", true);
+        assert!(!answers_director(&plain), "no mark: it has not");
+        assert!(answers_director(&marked), "the mark");
+        assert!(!answers_director(Path::new("/bin/true")), "a program without it");
+        assert!(!answers_director(&dir.join("nada")), "none there");
+        assert!(!plain_log.exists() && !marked_log.exists(), "neither was run");
+        // the question the integration's Director asks the model, in its program, is a mark too
+        let integration = dir.join("integracao-c4268ab");
+        std::fs::write(&integration, b"\x7fELF...Someone is recording a video. Does B start a NEW main subject, different from A's?...").unwrap();
+        assert!(answers_director(&integration));
+        assert!(contains(b"abcabd", b"abd") && !contains(b"abcab", b"abd") && contains(b"x", b""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real programs: KalangoOS's published kalango-agente (0.1.2: no `diretor`) is not taken as having it; the
+    /// one of the Kalango Cast integration (cast-integracao c4268ab) is.
+    #[test]
+    #[ignore = "needs both programs: KALANGO_AGENTE_PUBLICADO and KALANGO_AGENTE_INTEGRACAO"]
+    fn the_real_kalango_agentes_are_told_apart() {
+        let path = |v: &str| PathBuf::from(std::env::var_os(v).expect(v));
+        let t0 = Instant::now();
+        assert!(!answers_director(&path("KALANGO_AGENTE_PUBLICADO")));
+        assert!(answers_director(&path("KALANGO_AGENTE_INTEGRACAO")));
+        eprintln!("both read in {:?}", t0.elapsed());
+    }
+
+    /// What was found is kept for the session: a program without the command is not looked at again (even if its file
+    /// changes), and one that answered something else than the command is not asked again.
+    #[test]
+    fn what_was_found_about_the_director_is_kept() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plain, _) = logging_agente(&dir, "publicado", false);
+        assert_eq!(director_known(&plain), None);
+        assert!(!director_support(&plain));
+        assert_eq!(director_known(&plain), Some(false));
+        std::fs::write(&plain, "#!/bin/sh\n# kalango-agente:comando:diretor\n").unwrap();
+        assert!(!director_support(&plain), "kept for the session");
+        let (marked, _) = logging_agente(&dir, "integracao", true);
+        assert!(director_support(&marked));
+        forget_director(&marked);
+        assert_eq!(director_known(&marked), Some(false), "it answered something else: never asked again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The page with a kalango-agente like KalangoOS's published one (no `diretor`; an unknown word goes to the general
+    /// agent): built at start it is off and keeps nothing; captions come during a recording; the person turns it on
+    /// ("Proposes"): it stays off and says why; more captions come. That kalango-agente is never called. With one that
+    /// has the command, turning it on asks it.
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the page is built)"]
+    fn the_director_never_calls_a_kalango_agente_without_it() {
+        gtk::init().expect("a display");
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = glib::MainContext::default();
+        let spin = |secs: f64| {
+            let t0 = Instant::now();
+            while t0.elapsed().as_secs_f64() < secs {
+                ctx.iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let say = |from: usize, n: usize| {
+            for i in from..from + n {
+                crate::captions::tell("1-1", Path::new("/v/aula.mp4"), i as f64 * 4.0, &format!("frase número {i} sobre a horta"));
+            }
+        };
+        let page_text = |page: &gtk::Box| {
+            let mut all = Vec::new();
+            texts(page.upcast_ref(), &mut all);
+            all.join(" | ")
+        };
+        let (plain, log) = logging_agente(&dir, "publicado", false);
+        // SAFETY: this test runs alone (ignored, by name) and sets the variable before anything reads it
+        unsafe { std::env::set_var("KALANGO_AGENTE", &plain) };
+        let page = super::page();
+        assert!(page_text(&page).contains(off_note()), "off at start");
+        say(0, 12);
+        spin(3.0);
+        assert!(!log.exists(), "off: never called");
+        press(&page, tr("Proposes"));
+        spin(2.0);
+        assert!(page_text(&page).contains(no_director()), "it says why: {}", page_text(&page));
+        say(12, 12);
+        spin(3.0);
+        press(&page, tr("Acts within limits"));
+        say(24, 12);
+        spin(3.0);
+        assert!(!log.exists(), "turned on twice: still never called ({:?})", std::fs::read_to_string(&log));
+        // one with the command: turning it on asks it
+        let (marked, marked_log) = logging_agente(&dir, "integracao", true);
+        // SAFETY: as above
+        unsafe { std::env::set_var("KALANGO_AGENTE", &marked) };
+        let page = super::page();
+        press(&page, tr("Proposes"));
+        spin(2.0);
+        say(40, 12);
+        spin(5.0);
+        let calls = std::fs::read_to_string(&marked_log).unwrap_or_default();
+        assert!(calls.lines().any(|l| l == "diretor"), "asked: {calls:?}");
+        assert!(calls.lines().all(|l| l == "diretor"), "only the command: {calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn each_line_is_judged_once_with_the_next_and_the_minute_before() {
         let l = lines(&[0.0, 4.0]);
@@ -684,6 +943,24 @@ mod tests {
         assert_eq!(before.first().unwrap()["at_s"], 8.0, "the minute before");
         assert_eq!(before.last().unwrap()["at_s"], 64.0);
         assert!(next_window(&l, 108.0).is_none(), "the last lines wait for two after them");
+    }
+
+    /// Clicks the page's button `label`.
+    fn press(page: &gtk::Box, label: &str) {
+        fn find(w: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+            if let Some(b) = w.downcast_ref::<gtk::Button>().filter(|b| b.label().as_deref() == Some(label)) {
+                return Some(b.clone());
+            }
+            let mut c = w.first_child();
+            while let Some(x) = c {
+                if let Some(b) = find(&x, label) {
+                    return Some(b);
+                }
+                c = x.next_sibling();
+            }
+            None
+        }
+        find(page.upcast_ref(), label).expect(label).emit_clicked();
     }
 
     fn texts(w: &gtk::Widget, out: &mut Vec<String>) {
@@ -703,7 +980,9 @@ mod tests {
     #[ignore = "needs a display and the real local model: DISPLAY, KALANGO_AGENTE and KALANGO_LLAMA_SERVER"]
     fn the_page_proposes_a_chapter_where_the_subject_changes() {
         gtk::init().expect("a display");
-        let page = page();
+        let page = super::page();
+        // (off until turned on)
+        press(&page, tr("Proposes"));
         let falas = [
             "Oi pessoal, bem-vindos a mais um vídeo",
             "hoje eu vou mostrar como montar uma horta",

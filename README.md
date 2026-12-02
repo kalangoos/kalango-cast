@@ -178,10 +178,15 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   memória da GPU) é do `kalango-agente`, não da janela: continua rodando depois que a janela fecha. O `kalango-agente`
   encerra os servidores de voz e visão ociosos há mais de 10 min a cada vez que roda (`encerrar_ociosos`, no
   KalangoOS); se nada mais o chamar, o servidor fica até a sessão acabar.
-- **Diretor IA** (página Diretor): lê as legendas da gravação e pergunta ao modelo local se começou um assunto novo;
-  propõe o capítulo, ou o marca sozinho se a pessoa deixou (`record.mark`), e desfaz pela própria gravação
-  (`record.unmark`). Precisa do comando `kalango-agente diretor`, que vem com a integração do Kalango Cast no KalangoOS
-  (ramo `cast-integracao`); com um `kalango-agente` sem ele a página diz isso em vez de errar calada.
+- **Diretor IA** (página Diretor): desligado (Manual) até a pessoa escolher Só observa, Propõe ou Age com
+  limites; então lê as legendas da gravação e pergunta ao modelo local se começou um assunto novo; propõe o capítulo,
+  ou o marca sozinho se a pessoa deixou (`record.mark`), e desfaz pela própria gravação (`record.unmark`). Desligado,
+  não guarda nada do que se diz. Precisa do comando `kalango-agente diretor`, que vem com a integração do Kalango Cast
+  no KalangoOS (ramo `cast-integracao`). O Kalango Cast nunca roda um `kalango-agente` com um comando que ele talvez
+  não tenha: o publicado (0.1.2) toma uma palavra que não conhece como um pedido ao agente geral do sistema, com as
+  ferramentas dele. Por isso, ao ligar o Diretor, procura no próprio arquivo do programa (sem rodá-lo, uma vez por
+  sessão) a marca `kalango-agente:comando:diretor` ou a pergunta do Diretor da integração; sem elas o Diretor não liga
+  e a página diz por quê. Um script que embrulha o `kalango-agente` pode trazer a marca num comentário.
 - **Testado**: testes de unidade e de integração com o serviço de verdade num socket (inclusive pelo caminho real da
   janela: registro, `live.start` pela conexão registrada, perguntas pelo `call()`); os testes `#[ignore]` das legendas
   usam o modelo de voz real (`KALANGO_AGENTE=… KALANGO_CAST_FALA=… KALANGO_CAST_RUNAWAY=… KALANGO_CAST_CORPUS=… cargo
