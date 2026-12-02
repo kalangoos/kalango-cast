@@ -792,5 +792,6 @@
   "Left out of this recording (a source was not there when it started)": "Fora desta gravação (uma fonte não estava lá quando ela começou)",
   "Not in this recording": "Fora desta gravação",
   "Left out if recorded now": "Fica fora da gravação",
-  "Next scene · {name} · not in this recording": "Próxima cena · {name} · fora desta gravação"
+  "Next scene · {name} · not in this recording": "Próxima cena · {name} · fora desta gravação",
+  "Lost · the recording goes on without it": "Perdida · a gravação segue sem ela"
 }

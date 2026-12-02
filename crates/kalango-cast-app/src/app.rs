@@ -142,6 +142,8 @@ pub(crate) struct Widgets {
 struct UiState {
     selected: Option<SourceKey>,
     rendered_sources: Option<SourceList>,
+    /// The rows' keys the recording had lost when the list was last drawn (a row says it is lost).
+    rendered_lost: Vec<String>,
     last_config: Option<StartConfig>,
     dialog: Option<gtk::Window>,
     /// The request the open dialog shows, and whether as our own (a different one, or the same one known to be
@@ -317,6 +319,7 @@ fn build(application: &gtk::Application) {
         st: RefCell::new(UiState {
             selected: None,
             rendered_sources: None,
+            rendered_lost: Vec::new(),
             last_config: None,
             dialog: None,
             dialog_request: None,
@@ -1527,7 +1530,10 @@ impl App {
     fn render_sources(self: &Rc<Self>) {
         let m = self.model.borrow();
         let w = &self.w;
-        let changed = self.st.borrow().rendered_sources.as_ref() != Some(&m.sources);
+        // the rows of the sources the recording lost (an area's loss is its monitor's): said lost, never as offered,
+        // as the banner says
+        let lost: Vec<String> = if m.is_recording() { m.lost.iter().filter_map(|(v, _)| source_row_key(v)).collect() } else { Vec::new() };
+        let changed = self.st.borrow().rendered_sources.as_ref() != Some(&m.sources) || self.st.borrow().rendered_lost != lost;
         if changed {
             self.st.borrow_mut().rebuilding = true;
             while let Some(row) = w.first_sources.row_at_index(0) {
@@ -1543,14 +1549,18 @@ impl App {
                     "Whole screen · {w}×{h} · {hz} Hz",
                     &[("w", mon.width.to_string()), ("h", mon.height.to_string()), ("hz", format!("{:.0}", mon.refresh_hz))],
                 );
-                add_source_row(&w.sources_list, &format!("m:{}", mon.connector), &title, &sub);
-                add_source_row(&w.first_sources, &format!("m:{}", mon.connector), &title, &sub);
+                let key = format!("m:{}", mon.connector);
+                let gone = lost.contains(&key);
+                add_source_row(&w.sources_list, &key, &title, &sub, gone);
+                add_source_row(&w.first_sources, &key, &title, &sub, gone);
                 keys.push(SourceKey::Monitor(mon.connector.clone()));
             }
             for win in &m.sources.windows {
                 let (title, sub) = crate::model::window_row(win);
-                add_source_row(&w.sources_list, &format!("w:{}", win.id), &title, &sub);
-                add_source_row(&w.first_sources, &format!("w:{}", win.id), &title, &sub);
+                let key = format!("w:{}", win.id);
+                let gone = lost.contains(&key);
+                add_source_row(&w.sources_list, &key, &title, &sub, gone);
+                add_source_row(&w.first_sources, &key, &title, &sub, gone);
                 keys.push(SourceKey::Window(win.id));
             }
             let keep = self.st.borrow().selected.clone().filter(|k| keys.contains(k));
@@ -1566,6 +1576,7 @@ impl App {
             let mut st = self.st.borrow_mut();
             st.rebuilding = false;
             st.rendered_sources = Some(m.sources.clone());
+            st.rendered_lost = lost;
         }
         let empty = match (&m.capture, m.sources.is_empty()) {
             (CaptureState::Available, true) => tr("No screens or windows are offered by the compositor.").to_string(),
@@ -2064,7 +2075,17 @@ pub(crate) fn tilde(path: &std::path::Path) -> String {
 /// A source row as the design draws it: the drag mark, a 24 px tile with the kind (whole screen or window), the title
 /// (12 px Medium) and what it is (11 px). The design's eye and lock are left out: the engine has no per-source
 /// visibility or lock.
-fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str) {
+/// The key of a Fontes row for a source as the engine names it (`m:` a monitor, `w:` a window; None: not listed there).
+fn source_row_key(v: &serde_json::Value) -> Option<String> {
+    match v["kind"].as_str()? {
+        "monitor" | "area" => v["connector"].as_str().map(|c| format!("m:{c}")),
+        "window" => v["id"].as_u64().map(|id| format!("w:{id}")),
+        _ => None,
+    }
+}
+
+/// A row of the Fontes list; one the recording `lost` says so (warning colour, dimmed tile) instead of its size.
+fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str, lost: bool) {
     use crate::ui::widgets::{icon, line_height};
     let kind = if key.starts_with("m:") { "display" } else { "window" };
     let row_box = hbox(8);
@@ -2084,7 +2105,12 @@ fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str) {
     t.set_max_width_chars(1);
     t.set_hexpand(true);
     line_height(&t, 15);
-    let d = label(sub, &["t11", "muted"]);
+    let d = if lost {
+        tile.add_css_class("lost");
+        label(tr("Lost · the recording goes on without it"), &["t11", "scene-out"])
+    } else {
+        label(sub, &["t11", "muted"])
+    };
     d.set_ellipsize(gtk::pango::EllipsizeMode::End);
     d.set_max_width_chars(1);
     line_height(&d, 13);
@@ -2094,6 +2120,12 @@ fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str) {
     let row = gtk::ListBoxRow::builder().child(&row_box).build();
     row.set_widget_name(key);
     row.set_tooltip_text(Some(title));
+    if lost {
+        row.set_tooltip_text(Some(&format!(
+            "{title}\n{}",
+            tr("It comes back into the recording by itself as soon as it is there again (Relink tries now)")
+        )));
+    }
     list.append(&row);
 }
 
@@ -2231,5 +2263,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(check_folder(&dir).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The critic's case: a monitor lost during the recording was still listed in Fontes as offered while the banner
+    /// said it was lost. A lost source (as the engine names it) finds its row; an area's loss is its monitor's.
+    #[test]
+    fn a_lost_source_finds_its_row_in_fontes() {
+        use serde_json::json;
+        assert_eq!(source_row_key(&json!({"kind": "monitor", "connector": "CENA-B"})).as_deref(), Some("m:CENA-B"));
+        assert_eq!(source_row_key(&json!({"kind": "area", "connector": "DP-1", "x": 0})).as_deref(), Some("m:DP-1"));
+        assert_eq!(source_row_key(&json!({"kind": "window", "id": 42})).as_deref(), Some("w:42"));
+        assert_eq!(source_row_key(&json!({"kind": "camera", "node": "cam"})), None, "cameras are not listed in Fontes");
+        assert_eq!(source_row_key(&json!({"kind": "monitor"})), None);
     }
 }

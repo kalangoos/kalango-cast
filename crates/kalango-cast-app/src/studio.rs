@@ -1486,6 +1486,7 @@ button.studio-btn.swap:not(:disabled) { background: @k_accent; color: @k_accent_
 .scenes dropdown > button { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; box-shadow: none; }
 .scene-air { font-size: 10px; font-weight: 700; color: @k_coral; }
 .scene-out { color: @k_gold; }
+.source-tile.lost { opacity: 0.45; }
 .ed-layers dropdown > button, .dir-side dropdown > button { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; box-shadow: none; }
 .studio-chip { min-height: 22px; padding: 0 8px; border-radius: 4px; background: @k_control; }
 button.studio-btn.square32 { min-width: 32px; min-height: 32px; padding: 0; background: transparent; border: none; }
