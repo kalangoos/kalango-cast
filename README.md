@@ -270,7 +270,14 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   codificador. Nada é simulado.
 - **Serviço que some**: se o processo do serviço que a janela iniciou acaba (morto, travou), a janela vê isso na hora
   (meio segundo), deixa de dizer que algo grava, diz que a gravação parou com o serviço e onde está o arquivo (a
-  página Gravação o termina) e inicia o serviço de novo: em 1 s e, enquanto falhar, com espera dobrando até 30 s.
+  página Gravação o termina) e inicia o serviço de novo: em 1 s e, enquanto falhar (ou cair logo de novo), com espera
+  dobrando até 30 s; volta a 1 s só depois de 30 s de serviço de pé. Um serviço que a janela não iniciou e que some é
+  procurado de novo do mesmo jeito: outro que responda no socket é conferido e usado; sem nenhum, a janela inicia o
+  seu.
+- **Serviço que não responde** (congelado, travado em disco ou memória): não é gravação parada. O REC fica, marcado
+  "o serviço não responde…", o Parar fica, o status é perguntado de novo a cada 1, 2, 4 e 8 s, e tudo volta quando ele
+  responde. Depois de 20 s, num serviço que a janela iniciou, o aviso oferece "Parar o serviço" (SIGTERM e SIGCONT:
+  ele termina a gravação; SIGKILL se em 5 s ainda estiver lá).
 - **Serviço**: se o `kalango-castd` não responde no socket da pessoa, a janela o inicia como processo filho (sem
   shell, o socket é o do `$XDG_RUNTIME_DIR`, a saída vai para `castd.log` na mesma pasta) e o encerra ao sair, só se
   ela mesma o iniciou. Ele roda num grupo de processos próprio: o terminal de onde a janela foi aberta fechando (SIGHUP
