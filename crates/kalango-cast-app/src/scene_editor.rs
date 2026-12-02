@@ -313,11 +313,42 @@ pub fn grouped(v: i64) -> String {
     }
 }
 
-/// The number in a field's text ("1.484 px", "−12°", "24").
+/// The number in a field's text, as the design writes it and as people type it: "1.484 px" (dots group thousands),
+/// "−12°", "24", "1,5" (a decimal comma; a dot not followed by groups of three digits is a decimal point too: "1.5"),
+/// with its unit or without. None when it is anything else ("1e3", "1,5,2", "12a"): nothing typed is ever dropped to
+/// make a number of it (the field then keeps its value and says why).
 fn parse_number(t: &str) -> Option<f64> {
-    let neg = t.trim_start().starts_with(['-', '−']);
-    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
-    let v: f64 = digits.parse().ok()?;
+    let mut s = t.trim();
+    for unit in ["px", "°", "%"] {
+        if let Some(r) = s.strip_suffix(unit) {
+            s = r.trim_end();
+            break;
+        }
+    }
+    let (neg, body) = match s.chars().next() {
+        Some(c @ ('-' | '−' | '+')) => (c != '+', s[c.len_utf8()..].trim_start()),
+        _ => (false, s),
+    };
+    // the decimals: after a comma, or after the one dot that does not group thousands
+    let (int, frac) = match body.split_once(',') {
+        Some((i, f)) => (i, Some(f)),
+        None => match body.split_once('.') {
+            Some((i, f)) if !f.split('.').all(|g| g.len() == 3) && !f.contains('.') => (i, Some(f)),
+            _ => (body, None),
+        },
+    };
+    let groups: Vec<&str> = int.split('.').collect();
+    let digits = |g: &str| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit());
+    if !groups.iter().all(|g| digits(g)) || (groups.len() > 1 && (groups[0].len() > 3 || groups[1..].iter().any(|g| g.len() != 3))) {
+        return None;
+    }
+    let mut v: f64 = groups.concat().parse().ok()?;
+    if let Some(f) = frac {
+        if !digits(f) {
+            return None;
+        }
+        v += format!("0.{f}").parse::<f64>().ok()?;
+    }
     Some(if neg { -v } else { v })
 }
 
@@ -1832,12 +1863,30 @@ impl NumField {
         }
     }
 
+    /// What the person typed is no number: the field keeps its value, and says so (a red edge and why, for a moment).
+    fn refuse(&self, typed: &str) {
+        let why = trf(
+            "“{typed}” is not a number: the field keeps {value}",
+            &[("typed", typed.trim().to_string()), ("value", self.text(self.state.get().value))],
+        );
+        self.entry.add_css_class("refused");
+        self.entry.set_tooltip_text(Some(&why));
+        let e = self.entry.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(2500), move || {
+            e.remove_css_class("refused");
+            e.set_tooltip_text(None);
+        });
+    }
+
     /// `f` gets each value the person keeps (in range).
     fn connect(&self, f: impl Fn(f64) + 'static) {
         let keep: OnKeep = {
             let me = self.clone();
             Rc::new(move |typed: Option<f64>| {
                 let mut s = me.state.get();
+                if typed.is_none() && s.dirty && !me.entry.text().trim().is_empty() {
+                    me.refuse(&me.entry.text());
+                }
                 let kept = s.keep(typed, me.min, me.max);
                 me.state.set(s);
                 if let Some(v) = kept {
@@ -3058,6 +3107,7 @@ button.ed-undo { min-height: 32px; padding: 0 10px; }
 menubutton.ed-scene-menu > button, menubutton.ed-add > button { padding: 2px; min-height: 0; min-width: 0; }
 menubutton.ed-add-filter > button { min-height: 28px; padding: 0 10px; }
 .dir-side entry.ed-field { min-height: 28px; padding: 0 10px; background: @k_field; border: 1px solid @k_border; border-radius: 4px; box-shadow: none; }
+.dir-side entry.ed-field.refused { border-color: @k_coral; }
 menubutton.ed-add-filter > button { background: transparent; border: none; box-shadow: none; }
 .ed-filter { padding: 0 12px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
 .ed-spec { padding: 14px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
@@ -3285,6 +3335,18 @@ mod tests {
         assert_eq!(parse_number("1.484 px"), Some(1484.0));
         assert_eq!(parse_number("−12°"), Some(-12.0));
         assert_eq!(parse_number("px"), None);
+        // what people type: the decimal comma (pt-BR), a decimal point, grouped thousands with decimals, a sign
+        assert_eq!(parse_number("1,5"), Some(1.5), "the comma is the decimal point, never dropped (it gave 15)");
+        assert_eq!(parse_number("1.5"), Some(1.5));
+        assert_eq!(parse_number("12.345.678"), Some(12_345_678.0));
+        assert_eq!(parse_number("1.484,25 px"), Some(1484.25));
+        assert_eq!(parse_number(" -3 px"), Some(-3.0));
+        assert_eq!(parse_number("+7°"), Some(7.0));
+        assert_eq!(parse_number("75 %"), Some(75.0));
+        // anything else is no number: nothing typed is dropped to make one ("1e3" gave 13)
+        for bad in ["1e3", "1,5,2", "12a", "1.484.5", "1..5", ",5", "1,", "--2", "1 2", "", "°", "0x10", "١٢"] {
+            assert_eq!(parse_number(bad), None, "{bad:?}");
+        }
         assert_eq!(signed(6.0), "+6");
         assert_eq!(signed(-4.0), "−4");
         assert_eq!(arrow(90.0), "↓");

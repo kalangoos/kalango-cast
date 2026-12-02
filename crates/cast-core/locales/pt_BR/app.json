@@ -780,6 +780,7 @@
   "{w} × {h}": "{w} × {h}",
   "{w} × {h} · snapped": "{w} × {h} · encaixado",
   "{w}×{h} · {dropped} dropped · {kbps} kbit/s": "{w}×{h} · {dropped} perdidos · {kbps} kbit/s",
+  "“{typed}” is not a number: the field keeps {value}": "“{typed}” não é um número: o campo fica com {value}",
   "…the captions appear here, over the picture.": "…as legendas aparecem aqui, sobre a imagem.",
   "← → choose · Enter continues": "← → escolhem · Enter continua",
   "The live ended with the recording.": "A transmissão acabou junto com a gravação.",
