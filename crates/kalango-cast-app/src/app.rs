@@ -1175,12 +1175,15 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool) -> DialogPa
             ];
             for (row, (key, value)) in rows.into_iter().enumerate() {
                 let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();
+                // a long program path is cut in the middle: its pid and where it lives (the start) and its name (the
+                // end) stay; the whole is in the description below
+                let cut = if row == 0 { gtk::pango::EllipsizeMode::Middle } else { gtk::pango::EllipsizeMode::End };
                 let v = gtk::Label::builder()
                     .label(value.as_str())
                     .use_markup(false)
                     .selectable(false)
                     .single_line_mode(true)
-                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .ellipsize(cut)
                     .max_width_chars(1)
                     .hexpand(true)
                     .xalign(0.0)
@@ -1351,7 +1354,7 @@ mod tests {
     fn the_facts_stay_in_view() {
         let long = |n: usize| format!("\"{}\"", "\\\\".repeat(n));
         let facts = RequestFacts {
-            program: format!("{} (pid 4194304)", long(200)),
+            program: format!("pid 4194304 · {}", long(200)),
             source: format!("janela 7 ({}: {})", long(200), long(200)),
             desktop_audio: long(200),
             mic: long(200),
@@ -1398,6 +1401,8 @@ mod tests {
             assert!(b.height() < 40.0, "the {name} takes one line: {b:?}");
             assert!(value.layout().is_ellipsized(), "the long {name} is cut to fit");
         }
+        // the program is cut in the middle (its pid, its folder's start and its name stay)
+        assert_eq!(parts.facts[0].ellipsize(), gtk::pango::EllipsizeMode::Middle);
         // and they come before the description, which is the one that scrolls
         let details = in_view(parts.details.upcast_ref(), "the description box");
         let last = parts.facts.last().unwrap().compute_bounds(&parts.window).unwrap();

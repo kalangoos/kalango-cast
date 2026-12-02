@@ -167,8 +167,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   janela só vale para uma janela **aberta** (que o compositor lista): uma janela que ainda não existe (os ids vêm em
   ordem, então um programa poderia pedir a próxima que a pessoa abrir) é recusada (-32602) antes de perguntar a alguém,
   e a pessoa sempre vê o app e o título da janela pedida. No diálogo, **quem pede e o que é capturado ficam sempre à
-  vista**: o programa (o executável que o kernel diz, `/proc/<pid>/exe`, e o pid; nunca um nome que o programa
-  escolheu; "Kalango Cast" para a janela), o microfone, o som do computador, a fonte e o arquivo vêm em linhas próprias
+  vista**: o programa (o pid e o executável que o kernel diz, `/proc/<pid>/exe`; nunca um nome que o programa
+  escolheu; "Kalango Cast" para a janela; cortado no meio quando longo, e inteiro na primeira linha do texto do
+  serviço), o microfone, o som do computador, a fonte e o arquivo vêm em linhas próprias
   no alto (o serviço os manda à parte, em
   `facts`), cada uma numa linha só, cortada com "…" quando longa, fora da caixa que rola; o texto inteiro do serviço
   fica abaixo, numa caixa com barra de rolagem sempre visível (até 12 000 caracteres, a pasta por último e inteira).

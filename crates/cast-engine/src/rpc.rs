@@ -1052,18 +1052,19 @@ fn requester_of(ctx: Option<&ConnCtx>) -> Option<(u32, u64)> {
     }
 }
 
-/// Who `requester` is, for the person: the executable the kernel says it runs (`/proc/<pid>/exe`, quoted; never its
-/// `comm` or arguments, which it sets itself) and its pid, kept only if the process is still that one after the read
+/// Who `requester` is, for the person: its pid first, then the executable the kernel says it runs (`/proc/<pid>/exe`,
+/// quoted, from its start, which only the folders it can write to can be; never its `comm` or arguments, which it sets
+/// itself), kept only if the process is still that one after the read
 /// (same start); the window, "Kalango Cast"; a process that cannot be told, "an unknown program".
 fn program_of(requester: Option<(u32, u64)>, window: bool) -> String {
     let Some((pid, start)) = requester.filter(|(pid, _)| *pid > 0) else { return tr("an unknown program").to_string() };
     if window {
-        return trf("Kalango Cast (pid {pid})", &[("pid", pid.to_string())]);
+        return trf("pid {pid} · Kalango Cast", &[("pid", pid.to_string())]);
     }
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().filter(|_| process_start(pid) == Some(start));
     match exe {
-        Some(exe) => trf("{exe} (pid {pid})", &[("exe", quote_short(&exe.to_string_lossy())), ("pid", pid.to_string())]),
-        None => trf("an unknown program (pid {pid})", &[("pid", pid.to_string())]),
+        Some(exe) => trf("pid {pid} · {exe}", &[("exe", quote_short(&exe.to_string_lossy())), ("pid", pid.to_string())]),
+        None => trf("pid {pid} · an unknown program", &[("pid", pid.to_string())]),
     }
 }
 
@@ -1323,6 +1324,11 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>) -> Facts {
         mic: audio_text(&o.mic),
         file: quote(&o.path.file_name().unwrap_or_default().to_string_lossy()),
     }
+}
+
+/// What the person reads in full: who asks, then [`describe_with`].
+fn describe_request(program: &str, o: &RecordOptions, window: Option<(&str, &str)>, exists: bool) -> String {
+    format!("{}: {program}\n{}", tr("Program"), describe_with(o, window, exists))
 }
 
 /// `exists`: whether something is at the path now (the service asks the file system off its locks, with a deadline).
@@ -1694,7 +1700,7 @@ impl Daemon {
                         let exists = self.exists_within(&o.path, self.is_window(requester))?;
                         let mut facts = facts_of(&o, shown);
                         facts.program = program_of(requester, self.is_window(requester));
-                        (describe_with(&o, shown, exists), facts)
+                        (describe_request(&facts.program, &o, shown, exists), facts)
                     }
                 };
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
@@ -2968,7 +2974,9 @@ mod tests {
         o.iso_audio = true;
         o.replay_s = 120;
         let long = "\\".repeat(10_000);
-        let text = describe_with(&o, Some((&long, &long)), false);
+        // and the longest program path (PATH_MAX, all needing escape) and pid
+        let program = trf("pid {pid} · {exe}", &[("exe", quote_short(&"\\".repeat(4095))), ("pid", u32::MAX.to_string())]);
+        let text = describe_request(&program, &o, Some((&long, &long)), false);
         assert!(text.chars().count() < 12_000, "{} characters", text.chars().count());
         let labels: Vec<_> = text.lines().map(|l| l.split(": ").next().unwrap_or_default().to_string()).collect();
         let at = |label: &str| labels.iter().position(|l| l == label).unwrap_or_else(|| panic!("{label} missing: {labels:?}"));
@@ -4000,16 +4008,23 @@ mod tests {
         };
         let me = std::process::id();
         let exe = std::fs::read_link("/proc/self/exe").unwrap();
-        assert_eq!(program(&log), trf("{exe} (pid {pid})", &[("exe", quote_short(&exe.to_string_lossy())), ("pid", me.to_string())]));
+        assert_eq!(program(&log), trf("pid {pid} · {exe}", &[("exe", quote_short(&exe.to_string_lossy())), ("pid", me.to_string())]));
+        // and it is the first line of what the person reads in full
+        match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, facts, .. }) => {
+                assert_eq!(what.lines().next().unwrap(), format!("{}: {}", tr("Program"), facts.program))
+            }
+            other => panic!("{other:?}"),
+        }
         // a process that cannot be told (no such pid now)
         let (ghost, _g) = conn(1, my_uid());
         call_from(&d, &ghost, "record.start", start_params(&dir.join("b.mp4")));
-        assert_eq!(program(&log), trf("an unknown program (pid {pid})", &[("pid", "10001".into())]));
+        assert_eq!(program(&log), trf("pid {pid} · an unknown program", &[("pid", "10001".into())]));
         assert_eq!(program_of(None, false), tr("an unknown program"));
-        assert_eq!(program_of(Some((42, 1)), true), trf("Kalango Cast (pid {pid})", &[("pid", "42".into())]));
+        assert_eq!(program_of(Some((42, 1)), true), trf("pid {pid} · Kalango Cast", &[("pid", "42".into())]));
         // a pid given to another process since (another start) is not told as the one that asked
         let start = process_start(me).unwrap();
-        assert_eq!(program_of(Some((me, start + 1)), false), trf("an unknown program (pid {pid})", &[("pid", me.to_string())]));
+        assert_eq!(program_of(Some((me, start + 1)), false), trf("pid {pid} · an unknown program", &[("pid", me.to_string())]));
         // request_id: text or nothing
         for bad in [json!(7), json!(null), json!(["x"]), json!({"id": "x"}), json!(true)] {
             let mut p = start_params(&dir.join("c.mp4"));
