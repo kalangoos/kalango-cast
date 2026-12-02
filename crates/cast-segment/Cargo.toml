@@ -1,0 +1,28 @@
+[package]
+name = "cast-segment"
+description = "Kalango Cast: segmentação de pessoa (máscara para o desfoque de fundo), modelo embutido, inferência na CPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# tract 0.23 needs Rust 1.91 (the rest of the workspace still builds with 1.85)
+rust-version = "1.91"
+publish.workspace = true
+# the conversion tools (Python, dev-time only) are not part of the crate
+exclude = ["tools/"]
+
+[features]
+# `Segmenter::with_threads`: the network's matrix products on a thread pool. Off by default: for this small model two
+# threads were not faster than one (docs/MODELO-SEGMENTACAO.md) and the pool's code adds about 5 MB to the binary.
+threads = ["dep:rayon", "tract-linalg/multithread-mm"]
+
+[dependencies]
+rayon = { workspace = true, optional = true }
+tract-linalg.workspace = true
+tract-onnx.workspace = true
+
+[dev-dependencies]
+allocation-counter.workspace = true
+
+[lints]
+workspace = true
