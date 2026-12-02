@@ -727,6 +727,8 @@ pub struct Daemon {
     starter: Option<Starter>,
     /// Where the list of sources comes from (the compositor by default; tests plug a fixed list in).
     sources: Option<SourceList>,
+    /// Where the list of sound devices comes from (PipeWire by default; tests plug a fixed list in).
+    devices: Option<DeviceList>,
     pending: Mutex<Option<Pending>>,
     pub dbus_address: Option<String>,
     pub consent: Consent,
@@ -766,6 +768,12 @@ impl Daemon {
     /// Replaces where the sources come from (tests).
     pub fn with_sources(mut self, sources: SourceList) -> Self {
         self.sources = Some(sources);
+        self
+    }
+
+    /// Replaces where the sound devices come from (tests).
+    pub fn with_devices(mut self, devices: DeviceList) -> Self {
+        self.devices = Some(devices);
         self
     }
 
@@ -1038,7 +1046,8 @@ fn audio_choice(v: Option<&Value>) -> Option<AudioChoice> {
         None => Some(AudioChoice::Default),
         Some(Value::Bool(true)) => Some(AudioChoice::Default),
         Some(Value::Bool(false)) | Some(Value::Null) => Some(AudioChoice::Off),
-        Some(Value::String(s)) => Some(AudioChoice::Named(s.clone())),
+        // a device by name, never an empty one (PipeWire would take the default device for it)
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(AudioChoice::Named(s.clone())),
         _ => None,
     }
 }
@@ -1182,13 +1191,18 @@ fn quote_short(s: &str) -> String {
     format!("{}…\" {}", &q[..q.len() - 1], trf("({n} characters in all)", &[("n", total.to_string())]))
 }
 
+/// A sound's line: whether it is captured is a fixed word of ours ("off", or "ON —" and which device), never a name the
+/// requester spelled (a device named "off" reads `ON — device "off"`).
 fn audio_text(c: &Option<AudioChoice>) -> String {
     match c {
         None | Some(AudioChoice::Off) => tr("off").into(),
-        Some(AudioChoice::Default) => tr("default device").into(),
-        Some(AudioChoice::Named(n)) => quote_short(n),
+        Some(AudioChoice::Default) => tr("ON — the default device").into(),
+        Some(AudioChoice::Named(n)) => trf("ON — device {name}", &[("name", quote_short(n))]),
     }
 }
+
+/// Where the sound devices come from (PipeWire by default; tests plug a fixed list in).
+pub type DeviceList = Arc<dyn Fn() -> Result<Vec<cast_capture::AudioDevice>, String> + Send + Sync>;
 
 /// What the person is asked to approve, in words, built from the parsed request (what is shown is what runs).
 #[cfg(test)]
@@ -1409,6 +1423,37 @@ impl Daemon {
         }
     }
 
+    /// Pins the sounds named by device to the devices PipeWire has now (their `object.serial`): a name that is not a
+    /// sink (the computer's sound) or a source (a microphone) right now is refused, so the person is never asked about a
+    /// device that does not exist, and the capture never falls back to the default one for it.
+    fn resolve_devices(&self, o: &mut RecordOptions) -> Result<(), RpcError> {
+        let named = |c: &Option<AudioChoice>| match c {
+            Some(AudioChoice::Named(n)) => Some(n.clone()),
+            _ => None,
+        };
+        let (desktop, mic) = (named(&o.desktop_audio), named(&o.mic));
+        if desktop.is_none() && mic.is_none() {
+            return Ok(());
+        }
+        let devices = match &self.devices {
+            Some(list) => list(),
+            None => cast_capture::audio_devices().map_err(|e| e.0),
+        }
+        .map_err(|e| (-32000, format!("{}: {e}", tr("The sound devices could not be listed"))))?;
+        let find = |name: &str, sink: bool| devices.iter().find(|d| d.sink == sink && d.name == name).map(|d| d.serial.clone());
+        if let Some(n) = desktop {
+            o.desktop_serial = Some(find(&n, true).ok_or_else(|| {
+                (-32602, trf("There is no sound output {name} to record: only a device that exists can be asked for", &[("name", quote_short(&n))]))
+            })?);
+        }
+        if let Some(n) = mic {
+            o.mic_serial = Some(find(&n, false).ok_or_else(|| {
+                (-32602, trf("There is no microphone {name} to record: only a device that exists can be asked for", &[("name", quote_short(&n))]))
+            })?);
+        }
+        Ok(())
+    }
+
     /// The app and title of window `id`, as the compositor says; `None` when it does not list it (or cannot be asked).
     fn window_info(&self, id: u64) -> Option<(String, String)> {
         let sources = match &self.sources {
@@ -1538,6 +1583,9 @@ impl Daemon {
                     // is not asked again)
                     Some(held) => held,
                     None => {
+                        // a sound device by name: only one that exists now (never a name PipeWire would take the default
+                        // device for)
+                        self.resolve_devices(&mut o)?;
                         // only a window that is open now: never "window N" for one that does not exist yet (ids are
                         // handed out in order, so a program could otherwise ask for the next window the person opens)
                         let window = match &o.source {
@@ -1588,6 +1636,12 @@ impl Daemon {
                 }
                 let used = self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id)?;
                 drop(asking);
+                // the devices it names, as they are now: one gone since the person allowed it is never replaced by the
+                // default device (the start fails, and the approval stays for a retry)
+                if let Err(e) = self.resolve_devices(&mut o) {
+                    self.restore_approval(fp, what, facts, used);
+                    return Err(e);
+                }
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
                     let mut slot = lock(&self.core.slot);
@@ -1972,8 +2026,25 @@ mod tests {
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_consent(consent)
             .with_limits(Limits { prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() })
+            .with_devices(lab_devices(Arc::default()))
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
+    }
+
+    /// The sound devices of these tests (never the machine's PipeWire): a sink "lab-sink" (serial 41), a source "lab-mic"
+    /// (serial 42), and a source a program named "desligado" (serial 43); `gone` takes names out.
+    fn lab_devices(gone: Arc<Mutex<Vec<String>>>) -> DeviceList {
+        Arc::new(move || {
+            let d = |name: &str, serial: &str, sink: bool| cast_capture::AudioDevice {
+                name: name.into(),
+                description: name.into(),
+                serial: serial.into(),
+                sink,
+            };
+            let all = vec![d("lab-sink", "41", true), d("lab-mic", "42", false), d("desligado", "43", false)];
+            let gone = gone.lock().unwrap();
+            Ok(all.into_iter().filter(|x| !gone.contains(&x.name)).collect())
+        })
     }
 
     fn token_of(log: &Mutex<Vec<Event>>) -> String {
@@ -2891,7 +2962,7 @@ mod tests {
             "8000".to_string(),
             "HEVC".to_string(),
             line("Microphone", tr("off").into()),
-            line("Desktop sound", tr("default device").into()),
+            line("Desktop sound", tr("ON — the default device").into()),
             line("Folder", "\"/home/me/Videos\"".into()),
             line("File", "\"a.mp4\"".into()),
         ] {
@@ -3650,6 +3721,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A sound named by device: never an empty name; only a device that exists now (of the right kind), else refused
+    /// before anyone is asked; its line says ON and which device as fixed words of ours (a device a program named
+    /// "desligado" reads `ON — device "desligado"`); and the start takes that very device (its serial), never another,
+    /// also when it went away after the person allowed it (refused, the approval kept).
+    #[test]
+    fn a_named_sound_device_is_resolved_or_refused_and_its_state_is_a_fixed_word() {
+        let dir = scratch("named-sound");
+        let gone = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let (d, log) = daemon(Consent::Ask);
+        let st = started.clone();
+        let d = d.with_devices(lab_devices(gone.clone())).with_starter(Arc::new(move |o, _| {
+            st.lock().unwrap().push((o.desktop_serial.clone(), o.mic_serial.clone()));
+            Err(StartError::environment("no encoder"))
+        }));
+        let ask = |desktop: Value, mic: Value, name: &str| json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": dir.join(name), "desktop_audio": desktop, "mic": mic});
+        // empty names, refused at the door
+        for empty in ["", "   "] {
+            let r = start(&d, &ask(json!(false), json!(empty), "e.mp4"));
+            assert_eq!((r["error"]["code"].as_i64(), r["error"]["message"].as_str()), (Some(-32602), Some("mic")), "mic {empty:?}: {r}");
+            let r = start(&d, &ask(json!(empty), json!(false), "e.mp4"));
+            assert_eq!((r["error"]["code"].as_i64(), r["error"]["message"].as_str()), (Some(-32602), Some("desktop_audio")), "desktop {empty:?}: {r}");
+        }
+        // names that are no device, look-alikes of "off" included: refused before anyone is asked
+        for name in ["Desligado", "desligado ", "off", "nao-existe", "desliga\u{200b}do", "lab-sink"] {
+            let r = start(&d, &ask(json!(false), json!(name), "n.mp4"));
+            assert_eq!(r["error"]["code"], -32602, "mic {name:?}: {r}");
+        }
+        assert_eq!(start(&d, &ask(json!("lab-mic"), json!(false), "n.mp4"))["error"]["code"], -32602, "a source is not the computer's sound");
+        assert!(log.lock().unwrap().is_empty(), "nobody was asked: {:?}", log.lock().unwrap());
+        assert!(lock(&d.pending).is_none());
+        // a device a program named "desligado" exists: the line says it is ON, the name in quotes
+        assert_eq!(start(&d, &ask(json!(false), json!("desligado"), "d.mp4"))["error"]["code"], CONSENT_REQUIRED);
+        let (what, facts) = match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, facts, .. }) => (what.clone(), facts.clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(facts.mic, trf("ON — device {name}", &[("name", "\"desligado\"".into())]));
+        assert_eq!(facts.desktop_audio, tr("off"));
+        assert!(what.contains(&facts.mic) && what.contains(&format!("{}: {}", tr("Desktop sound"), tr("off"))), "{what}");
+        assert!(facts.mic.starts_with(tr("ON — device {name}").split('{').next().unwrap()), "the state is our word, first");
+        // the defaults read ON too, with no name
+        assert_eq!(audio_text(&Some(AudioChoice::Default)), tr("ON — the default device"));
+        // the start takes the devices by serial: the person allows "lab-mic" with "lab-sink"
+        let both = ask(json!("lab-sink"), json!("lab-mic"), "b.mp4");
+        assert_eq!(start(&d, &both)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
+        // the microphone goes away after the yes: the start is refused (never the default device), the approval kept
+        gone.lock().unwrap().push("lab-mic".into());
+        let r = start(&d, &both);
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(started.lock().unwrap().is_empty(), "nothing started without the device");
+        gone.lock().unwrap().clear();
+        assert_eq!(message(&start(&d, &both)), "no encoder", "the approval was kept for when it is back");
+        assert_eq!(started.lock().unwrap().last(), Some(&(Some("41".to_string()), Some("42".to_string()))), "by serial");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A request that names a `request_id` is that request or nothing: a made-up id (or one of a request that is gone) is
     /// refused at once, before the compositor is asked, and is never a new question; asking again for the held request
     /// does not ask the compositor again either (it was described when it was asked).
@@ -4041,6 +4170,7 @@ mod tests {
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_handler_secret(SECRET.into())
             .with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() })
+            .with_devices(lab_devices(Arc::default()))
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
     }
@@ -4201,7 +4331,7 @@ mod tests {
         // what is captured, apart, for the window to keep in view (the same words as the description)
         assert_eq!(
             ev["facts"],
-            json!({"source": trf("monitor {name}", &[("name", "\"DP-1\"".into())]), "desktop_audio": tr("default device"), "mic": tr("default device"), "file": "\"a.mp4\""})
+            json!({"source": trf("monitor {name}", &[("name", "\"DP-1\"".into())]), "desktop_audio": tr("ON — the default device"), "mic": tr("ON — the default device"), "file": "\"a.mp4\""})
         );
         let what = ev["what"].as_str().unwrap();
         for key in ["source", "desktop_audio", "mic", "file"] {

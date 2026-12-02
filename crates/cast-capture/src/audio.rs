@@ -24,10 +24,90 @@ pub const CHANNELS: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioTarget {
-    /// What a sink plays (None: the default output).
+    /// What a sink plays (None: the default output; Some: that sink, by its `object.serial` or node name, never another).
     Desktop { sink: Option<String> },
-    /// A source (None: the default input).
+    /// A source (None: the default input; Some: that source, by its `object.serial` or node name, never another).
     Mic { source: Option<String> },
+}
+
+/// A sound device PipeWire offers to record from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    /// Its node name (what a request names).
+    pub name: String,
+    /// What it calls itself (`node.description`).
+    pub description: String,
+    /// Its `object.serial`: this very node (a node made later with the same name has another).
+    pub serial: String,
+    /// A sink (what it plays is the computer's sound) or a source (a microphone).
+    pub sink: bool,
+}
+
+/// The sound devices PipeWire offers now: its sinks and sources (`media.class` `Audio/Sink` or `Audio/Source`, also
+/// `/Virtual`). Asked on a thread of its own, within 5 s.
+pub fn audio_devices() -> Result<Vec<AudioDevice>, CaptureError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("cast-audio-list".into())
+        .spawn(move || {
+            let r = std::panic::catch_unwind(list_devices).unwrap_or_else(|p| Err(CaptureError(crate::guard::panic_text(&*p))));
+            let _ = tx.send(r);
+        })
+        .map_err(|e| CaptureError(e.to_string()))?;
+    rx.recv_timeout(START_WAIT)
+        .unwrap_or_else(|_| Err(CaptureError(cast_core::trf("PipeWire did not answer in {s} s", &[("s", START_WAIT.as_secs().to_string())]))))
+}
+
+fn list_devices() -> Result<Vec<AudioDevice>, CaptureError> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_rc(None)?;
+    let registry = core.get_registry_rc()?;
+    let found = Rc::new(RefCell::new(Vec::new()));
+    let done = Rc::new(std::cell::Cell::new(false));
+    let pending = core.sync(0)?;
+    let _core_listener = {
+        let (ml, done) = (mainloop.clone(), done.clone());
+        core.add_listener_local()
+            .done(move |id, seq| {
+                if id == pw::core::PW_ID_CORE && seq == pending {
+                    done.set(true);
+                    ml.quit();
+                }
+            })
+            .register()
+    };
+    let _registry_listener = {
+        let found = found.clone();
+        registry
+            .add_listener_local()
+            .global(move |g| {
+                if g.type_ != pw::types::ObjectType::Node {
+                    return;
+                }
+                let Some(props) = g.props else { return };
+                let class = props.get("media.class").unwrap_or_default();
+                let sink = match class {
+                    "Audio/Sink" | "Audio/Sink/Virtual" | "Audio/Duplex" => true,
+                    "Audio/Source" | "Audio/Source/Virtual" => false,
+                    _ => return,
+                };
+                let (Some(name), Some(serial)) = (props.get("node.name"), props.get("object.serial")) else { return };
+                found.borrow_mut().push(AudioDevice {
+                    name: name.to_string(),
+                    description: props.get("node.description").unwrap_or(name).to_string(),
+                    serial: serial.to_string(),
+                    sink,
+                });
+            })
+            .register()
+    };
+    while !done.get() {
+        mainloop.run();
+    }
+    let devices = found.borrow().clone();
+    Ok(devices)
 }
 
 /// Receives the sound of every stream, on the audio thread.
@@ -140,6 +220,15 @@ fn format_pod() -> Vec<u8> {
     PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(obj)).map(|(c, _)| c.into_inner()).unwrap_or_default()
 }
 
+/// The stream properties that name its device: that device and no other. When it is gone (or never was), the stream
+/// stays unlinked, never moved to the default device (which would record a microphone the person did not allow).
+fn target_props(target: Option<&str>) -> Vec<(&'static str, String)> {
+    match target {
+        None => Vec::new(),
+        Some(t) => vec![("target.object", t.to_string()), ("node.dont-reconnect", "true".into()), ("node.dont-fallback", "true".into())],
+    }
+}
+
 fn run(
     targets: Vec<AudioTarget>,
     sink: Box<dyn AudioSink>,
@@ -174,8 +263,8 @@ fn run(
         if capture_sink {
             props.insert("stream.capture.sink", "true");
         }
-        if let Some(t) = target_name {
-            props.insert("target.object", t);
+        for (k, v) in target_props(target_name.as_deref()) {
+            props.insert(k, v);
         }
         let stream = pw::stream::StreamBox::new(&core, name, props)?;
         let listener = stream
@@ -293,6 +382,17 @@ mod tests {
 
     /// A PipeWire that never answers: the start is an error after the wait, never a freeze (the window that started it
     /// stays alive).
+    /// A named device is that device only: the session manager is told not to move the stream to another one (the
+    /// default) when it is missing; the defaults name none.
+    #[test]
+    fn a_named_device_never_falls_back_to_another() {
+        assert!(target_props(None).is_empty());
+        let p = target_props(Some("42"));
+        assert!(p.contains(&("target.object", "42".to_string())));
+        assert!(p.contains(&("node.dont-reconnect", "true".to_string())));
+        assert!(p.contains(&("node.dont-fallback", "true".to_string())));
+    }
+
     #[test]
     fn a_start_waits_for_pipewire_five_seconds() {
         assert_eq!(START_WAIT, std::time::Duration::from_secs(5), "long enough for a busy PipeWire, short enough for a window");

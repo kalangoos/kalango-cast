@@ -82,6 +82,12 @@ pub struct RecordOptions {
     /// Each sound also in a file of its own next to the recording (`<name> · ISO <sound>.mp4`).
     #[serde(default)]
     pub iso_audio: bool,
+    /// The named sink's and source's `object.serial`, which the service resolves before it asks and again before it
+    /// starts (never from a request): the capture takes that very device, and never falls back to the default one.
+    #[serde(skip)]
+    pub desktop_serial: Option<String>,
+    #[serde(skip)]
+    pub mic_serial: Option<String>,
 }
 
 /// The longest replay buffer, seconds.
@@ -119,6 +125,8 @@ impl RecordOptions {
             overwrite: false,
             replay_s: 0,
             iso_audio: false,
+            desktop_serial: None,
+            mic_serial: None,
         }
     }
 
@@ -141,15 +149,17 @@ impl RecordOptions {
 
     fn audio_targets(&self) -> Vec<(AudioTarget, &'static str)> {
         let mut t = Vec::new();
-        let named = |c: &AudioChoice| match c {
-            AudioChoice::Named(n) => Some(n.clone()),
+        // a named device by its serial when the service resolved it (that very node), else by its name; either way that
+        // device only (the capture never falls back to the default one)
+        let named = |c: &AudioChoice, serial: &Option<String>| match c {
+            AudioChoice::Named(n) => Some(serial.clone().unwrap_or_else(|| n.clone())),
             _ => None,
         };
         if let Some(c) = self.desktop_audio.as_ref().filter(|c| **c != AudioChoice::Off) {
-            t.push((AudioTarget::Desktop { sink: named(c) }, n_("Desktop")));
+            t.push((AudioTarget::Desktop { sink: named(c, &self.desktop_serial) }, n_("Desktop")));
         }
         if let Some(c) = self.mic.as_ref().filter(|c| **c != AudioChoice::Off) {
-            t.push((AudioTarget::Mic { source: named(c) }, n_("Microphone")));
+            t.push((AudioTarget::Mic { source: named(c, &self.mic_serial) }, n_("Microphone")));
         }
         t
     }
@@ -1500,6 +1510,22 @@ mod tests {
 
     /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
     /// status has the error, and the daemon is told (it sends recording_failed).
+    /// A named device is taken by the serial the service resolved (that very node), else by its name; the defaults
+    /// name none.
+    #[test]
+    fn a_named_device_is_taken_by_its_serial() {
+        let mut o = RecordOptions::new(Source::Monitor { connector: "DP-1".into() }, PathBuf::from("/x/a.mp4"));
+        assert_eq!(
+            o.audio_targets().iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
+            vec![AudioTarget::Desktop { sink: None }, AudioTarget::Mic { source: None }]
+        );
+        o.mic = Some(AudioChoice::Named("lab-mic".into()));
+        o.desktop_audio = Some(AudioChoice::Off);
+        assert_eq!(o.audio_targets()[0].0, AudioTarget::Mic { source: Some("lab-mic".into()) });
+        o.mic_serial = Some("42".into());
+        assert_eq!(o.audio_targets()[0].0, AudioTarget::Mic { source: Some("42".into()) });
+    }
+
     #[test]
     fn a_failing_video_sink_ends_the_recording_visibly() {
         let told = Arc::new(Mutex::new(Vec::new()));

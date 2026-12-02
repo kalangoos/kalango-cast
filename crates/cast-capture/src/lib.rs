@@ -10,7 +10,7 @@ pub mod guard;
 pub mod screencast;
 pub mod video;
 
-pub use audio::{AudioCapture, AudioSink, AudioTarget};
+pub use audio::{audio_devices, AudioCapture, AudioDevice, AudioSink, AudioTarget};
 pub use screencast::{Monitor, ScreenCast, Sources, Stream, Window};
 pub use video::{StreamFormat, VideoCapture, VideoSink};
 

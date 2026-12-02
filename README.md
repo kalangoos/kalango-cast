@@ -162,7 +162,14 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   microfone, o som do computador, a fonte e o arquivo vêm em linhas próprias no alto (o serviço os manda à parte, em
   `facts`), cada uma numa linha só, cortada com "…" quando longa, fora da caixa que rola; o texto inteiro do serviço
   fica abaixo, numa caixa com barra de rolagem sempre visível (até 12 000 caracteres, a pasta por último e inteira).
-  Um serviço que não diga esses fatos à parte faz o diálogo avisar para ler tudo antes de permitir.
+  Um serviço que não diga esses fatos à parte faz o diálogo avisar para ler tudo antes de permitir. **Se um som é
+  capturado é uma palavra fixa do serviço**, nunca algo que o pedido soletre: "desligado", ou "LIGADO — o dispositivo
+  padrão", ou "LIGADO — dispositivo "X"" (um dispositivo que um programa chame de "desligado" aparece como `LIGADO —
+  dispositivo "desligado"`). Um som pedido por nome só vale para um dispositivo que existe agora (uma saída para o som
+  do computador, uma entrada para o microfone): nome vazio, parecido ou inexistente é recusado (-32602) antes de alguém
+  ser perguntado. A captura fixa o dispositivo pelo `object.serial` (resolvido de novo na hora de começar) com
+  `node.dont-reconnect`/`node.dont-fallback`: se ele some, o som fica sem ligação, **nunca cai no dispositivo padrão**
+  (testado num PipeWire próprio, com um WirePlumber próprio e só dispositivos de laboratório).
 - **Panic na captura**: os callbacks do PipeWire (vídeo e som) rodam dentro de funções C; um panic ali abortaria o
   processo inteiro. Cada callback passa por `catch_unwind` (`cast_capture::guard`): o panic vira falha da gravação
   (`recording_failed` na hora, captura parada, o arquivo fica como a última fração completa) e o serviço continua de pé;
