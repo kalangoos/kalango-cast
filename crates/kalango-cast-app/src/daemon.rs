@@ -15,15 +15,21 @@ use crate::client;
 /// The environment variable that points at the daemon's program (for development and tests).
 pub const CASTD_ENV: &str = "KALANGO_CASTD";
 
-/// How long to wait for a daemon we just started to answer.
-const START_TIMEOUT: Duration = Duration::from_secs(8);
+/// The longest to wait for a daemon we just started to answer: the wait ends as soon as it answers (or exits); this only
+/// bounds one that never does (a busy machine can take seconds to start it).
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a daemon gets to finish its recording after SIGTERM before it is killed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// Whether a daemon answers on `socket`.
+/// Whether a daemon answers on `socket`: `record.status`, which only reads its state (not `capabilities`, which probes
+/// the GPU's encoders: seconds on a busy machine, and a GPU start that holds every new process back meanwhile). An
+/// answer ends the wait at once; the bound is for a daemon that is there but stuck.
 pub fn is_running(socket: &Path) -> bool {
-    client::call(socket, "capabilities", json!({}), Duration::from_secs(2)).is_ok()
+    client::call(socket, "record.status", json!({}), IS_RUNNING_WITHIN).is_ok()
 }
+
+/// The longest [`is_running`] waits for an answer.
+const IS_RUNNING_WITHIN: Duration = Duration::from_secs(10);
 
 /// Looks for the daemon's program: `$KALANGO_CASTD`, then next to this program, then the directories of `$PATH`.
 pub fn find_binary() -> Option<PathBuf> {
@@ -54,8 +60,9 @@ fn new_secret() -> std::io::Result<String> {
 /// The byte the daemon sends on the socketpair when it is undumpable and ready for the secret (`cast_engine::rpc::READY`).
 const READY: u8 = b'R';
 
-/// How long the app waits for the daemon's ready byte before it gives up on the secret.
-const READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest the app waits for the daemon's ready byte before it gives up on the secret (the wait ends when the byte
+/// comes or the daemon closes its end).
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Starts `cmd` and hands it a secret over a **socketpair** the parent keeps: the child finds its end on descriptor 3
 /// (`--secret-fd 3` is added to its arguments). The handshake: the child makes itself undumpable first and writes one
@@ -289,7 +296,7 @@ mod tests {
     #[test]
     fn the_secret_is_sent_only_after_ready_and_is_nowhere_else() {
         let dir = scratch("handshake");
-        let (mut child, secret) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
+        let (mut child, secret) = spawn_with_secret(&mut stand_in(&dir, true), READY_TIMEOUT).unwrap();
         let secret = secret.expect("the daemon said ready");
         assert_eq!(secret.len(), 64);
         // nothing had been written to the daemon's end before it said ready
