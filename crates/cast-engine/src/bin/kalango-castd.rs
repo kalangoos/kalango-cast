@@ -206,7 +206,13 @@ mod tests {
     /// The approval code in the command the terminal suggests is one inert shell word (quoted, after `--`).
     #[test]
     fn the_approve_command_quotes_its_code() {
-        let line = event_line(&Event::ConsentRequested { request_id: "r".into(), what: "monitor".into(), token: "12'34 $(touch x)".into() });
+        let line = event_line(&Event::ConsentRequested {
+            request_id: "r".into(),
+            what: "monitor".into(),
+            facts: Default::default(),
+            token: "12'34 $(touch x)".into(),
+            ttl: std::time::Duration::from_secs(120),
+        });
         assert!(line.contains("kalango-cast approve -- '12'\\''34 $(touch x)'"), "{line}");
     }
 
