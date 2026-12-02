@@ -1116,47 +1116,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The program rewritten in place over and over while the Director asks (a marked and an unmarked version, the same
-    /// size): what runs is always a copy of bytes that had the mark, never the unmarked version.
+    /// The bytes that run are the bytes that were checked: a program rewritten in place after it was looked at (to a
+    /// version without the command, the same size) runs as it was looked at from the copy already made, and the next
+    /// question looks again (its file changed) and runs nothing. (A read during a rewrite can see half of each version;
+    /// what matters is that what runs is the copy that was checked, never the file on disk.)
     #[test]
-    fn a_program_rewritten_while_it_is_asked_never_runs_unchecked() {
+    fn the_bytes_that_run_are_the_bytes_that_were_checked() {
         use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
         let dir = std::env::temp_dir().join(format!("kalango-cast-director-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (bin, log) = (dir.join("agente"), dir.join("log"));
         let version = |mark: &str, who: &str| {
-            // (who it is and the mark on one line: a version is all of it or none of it)
             format!("#!/bin/sh\nW={who} # {mark}\necho $W >> '{}'\ncat > /dev/null\necho '{{\"novo\": false}}'\n", log.display()).into_bytes()
         };
         let (marked, unmarked) = (version("kalango-agente:comando:diretor", "A"), version("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "B"));
         assert_eq!(marked.len(), unmarked.len());
         std::fs::write(&bin, &marked).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = {
-            let (bin, stop, marked, unmarked) = (bin.clone(), stop.clone(), marked.clone(), unmarked.clone());
-            std::thread::spawn(move || {
-                let f = std::fs::OpenOptions::new().write(true).open(&bin).unwrap();
-                let mut flip = false;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    f.write_all_at(if flip { &marked } else { &unmarked }, 0).unwrap();
-                    flip = !flip;
-                }
-            })
-        };
         let questions = dir.join("perguntas");
         let q = json!({"antes": [{"at_s": 0.0, "texto": "a"}], "agora": [{"at_s": 4.0, "texto": "b"}]});
-        for _ in 0..300 {
-            let _ = ask_at(&questions, &bin, &q);
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        writer.join().unwrap();
-        let ran = std::fs::read_to_string(&log).unwrap_or_default();
-        let (a, b) = (ran.lines().filter(|l| *l == "A").count(), ran.lines().filter(|l| *l == "B").count());
-        eprintln!("ran the marked version {a} times, the unmarked {b}");
-        assert_eq!(b, 0, "the unmarked version never ran");
-        assert!(a > 0, "the marked one did");
+        let checked = director_program(&bin).expect("it has the command");
+        // rewritten in place, after the look
+        std::fs::OpenOptions::new().write(true).open(&bin).unwrap().write_all_at(&unmarked, 0).unwrap();
+        assert_eq!(ask_in(&questions, &bin, &checked, &q), Ok(json!({"novo": false})));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "A\n", "the copy that was checked ran");
+        assert_eq!(ask_at(&questions, &bin, &q), Err(no_director().to_string()), "the file changed: looked at again");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "A\n", "the unmarked version never ran");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
