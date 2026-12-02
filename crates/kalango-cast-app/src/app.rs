@@ -215,7 +215,8 @@ fn build(application: &gtk::Application) {
         application.quit();
         return;
     };
-    let secret = Arc::new(Mutex::new(None));
+    // the event connection waits until the service is known, then registers at once with its secret
+    let secret = client::Credential::default();
     let link = client::spawn_events(socket.clone(), tx.clone(), secret.clone());
     let w = crate::studio::build_widgets(application);
     let app = Rc::new(App {
@@ -390,25 +391,9 @@ impl App {
         self.dispatch_quiet_connecting();
         let (tx, slot, socket, secret) = (self.tx.clone(), self.service.clone(), self.socket.clone(), self.secret.clone());
         let _ = std::thread::Builder::new().name("cast-service".into()).spawn(move || {
-            match Service::ensure_running(&socket, daemon::find_binary().as_deref()) {
-                Ok(svc) => {
-                    eprintln!(
-                        "kalango-cast-app: {}",
-                        if svc.started_by_app() { "started kalango-castd (stopped when the app exits)" } else { "using the running kalango-castd" }
-                    );
-                    // the handler secret is kept in memory only, ready before the first registration attempt
-                    if let Ok(mut s) = secret.lock() {
-                        *s = svc.credential();
-                    }
-                    if let Ok(mut s) = slot.lock() {
-                        *s = Some(svc);
-                    }
-                    let _ = tx.send_blocking(Msg::DaemonReady);
-                }
-                Err(e) => {
-                    let _ = tx.send_blocking(Msg::DaemonUnavailable(e));
-                }
-            }
+            // the event connection (already waiting) registers the moment this knows the daemon
+            let msg = Service::bring_up(&socket, daemon::find_binary().as_deref(), &secret, &slot);
+            let _ = tx.send_blocking(msg);
         });
     }
 

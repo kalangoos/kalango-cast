@@ -5,6 +5,7 @@
   "Downloading OpenH264 from Cisco (openh264.org); Cisco licenses the H.264 patents for its binary.": "Baixando o OpenH264 da Cisco (openh264.org); a Cisco licencia as patentes do H.264 para o binário dela.",
   "No monitor to record": "Nenhum monitor para gravar",
   "PATH": "CAMINHO",
+  "Recording requests are asked in Kalango Cast only: no approval code is printed here": "Os pedidos de gravação são perguntados só no Kalango Cast: nenhum código de aprovação aparece aqui",
   "Recording {w}×{h} with {encoder} ({device}{zc}) to {path}": "Gravando {w}×{h} com {encoder} ({device}{zc}) em {path}",
   "The held recording request was replaced by a different one; its code no longer works": "O pedido de gravação em espera foi trocado por outro; o código dele não vale mais",
   "Verified and installed": "Conferido e instalado",

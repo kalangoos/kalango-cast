@@ -31,7 +31,7 @@ O código compila e passa no `clippy -D warnings` e nos testes de unidade. Pouco
 | VA-API (AMD, Intel), OpenH264 | só a detecção do VA-API existe; o OpenH264 não foi rodado (o download conferido tem teste `#[ignore]`, `KALANGO_CAST_OPENH264_NET=1`) |
 
 | **Janela `kalango-cast-app`** (GTK4) | **abre e funciona numa sessão niri aninhada do KalangoOS** (capturas em [`docs/capturas/`](docs/capturas/)); **sem captura**: o niri aninhado em que foi aberta não oferece o ScreenCast (`org.gnome.Mutter.DisplayConfig` ausente no barramento dele), então a janela mostrou, de verdade, "A captura não está disponível nesta sessão" e o botão Gravar ficou desligado. **Nenhuma gravação foi feita pela janela**, nem com o niri com o patch de `tests/niri/` |
-| Consentimento pela janela | testado com o código do serviço de verdade (testes de unidade e de integração: o código chega só à janela autenticada, um cliente falso que se registra antes não recebe nada e não aprova, segredo errado, o segredo não está no `cmdline`/`environ` do filho, pedido de outro programa rotulado como tal, pedido trocado vira `consent_superseded`, negar derruba o pedido; o aperto de mão por socketpair (segredo só depois do "pronto"; um daemon que nunca diz "pronto" não recebe segredo e a janela cai no terminal) foi testado com um substituto em bash e com o `kalango-castd` de verdade na sessão aninhada); na sessão aninhada o diálogo apareceu para um pedido feito por `kalango-cast rpc record.start`, mas **ninguém clicou Permitir/Negar nessa sessão** (sem ferramenta de clique) |
+| Consentimento pela janela | testado com o código do serviço de verdade (testes de unidade e de integração: o código chega só à janela autenticada, um cliente falso que se registra antes não recebe nada e não aprova, segredo errado, o segredo não está no `cmdline`/`environ` do filho, pedido de outro programa rotulado como tal, pedido trocado vira `consent_superseded`, negar derruba o pedido; com o `kalango-castd` de verdade, um pedido feito no instante em que o daemon responde espera a janela se registrar e chega só a ela, e um leitor do `castd.log` em laço nunca acha um código; o aperto de mão por socketpair (segredo só depois do "pronto"; um daemon que nunca diz "pronto" não recebe segredo e a janela cai no terminal) foi testado com um substituto em bash e com o `kalango-castd` de verdade na sessão aninhada); na sessão aninhada o diálogo apareceu para um pedido feito por `kalango-cast rpc record.start`, mas **ninguém clicou Permitir/Negar nessa sessão** (sem ferramenta de clique) |
 
 Testes que dependem de máquina, rede ou compositor são `#[ignore]` e dizem a variável de ambiente que os liga:
 `KALANGO_CAST_GPU` (NVENC), `KALANGO_CAST_OPENH264_NET` (download), `KALANGO_CAST_NIRI` (sessão completa) e `KALANGO_CASTD` (a janela iniciando o `kalango-castd` de verdade como processo filho).
@@ -88,6 +88,13 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     criado nem enviado e a janela segue sem tratador (consentimento no terminal). O registro precisa apresentar o
     segredo (comparação em tempo constante); ausente ou errado: -32003. Nada (código, descrição, silêncio do terminal)
     é entregue antes disso.
+  - **Um daemon iniciado pela janela nunca escreve um código.** A janela manda o terminal do daemon para
+    `castd.log`, que qualquer programa da pessoa pode ler; por isso, num daemon com segredo, o código e a descrição vão
+    **só** para a janela registrada, nunca ao terminal/log. Um pedido novo que chega antes de a janela se registrar
+    (ela ainda está iniciando, ou a conexão dela caiu) **espera por ela** (até 5 s) e, se ela não vem, é recusado (erro
+    -32004), sem código em lugar nenhum; enquanto não há janela registrada, ninguém aprova nem nega. A janela se
+    registra assim que sabe qual daemon iniciou, numa tentativa só e já com o segredo (a conexão de eventos espera por
+    isso: não há tentativa sem segredo nem a pausa de 700 ms antes de tentar de novo).
   - **Sem segredo, não há tratador.** Um daemon que **não** foi iniciado por uma janela que lhe deu o segredo
     (systemd, ou à mão) não aceita tratador nenhum: o consentimento fica no terminal (ou no diário), com
     `kalango-cast approve CÓDIGO`, como antes. (Um desenho com socketpair para um daemon iniciado pelo systemd fica

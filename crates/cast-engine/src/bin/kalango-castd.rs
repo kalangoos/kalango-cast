@@ -4,6 +4,7 @@
 //!
 //! `--secret-fd N`: the app that spawned us keeps the other end of the socketpair N. We make ourselves undumpable first,
 //! say "ready" on it, and only then does the app send a random secret; a consent handler must present it to register.
+//! With it, approval codes never reach this terminal (the app sends it to a log file): they go to the handler only.
 //! Without `--secret-fd` there is no consent handler at all: consent stays on this terminal (or the journal).
 
 use std::io::Write;
@@ -94,11 +95,14 @@ fn main() {
             std::process::exit(1);
         }
     };
-    // The trusted channel: what the person sees on this terminal. The approval code is shown here and nowhere else.
+    // The trusted channel: what the person sees on this terminal. Without a secret the approval code is shown here and
+    // nowhere else; with one (the app started us and sends this terminal to a log file) it is never shown here: the
+    // daemon hands consent events to the app only
     let hook = Box::new(|e: &Event| print_event(&mut std::io::stderr(), e));
     let mut daemon = Daemon::with_bus(bus).with_consent(rpc::load_consent()).with_hook(hook);
     if let Some(s) = secret {
         daemon = daemon.with_handler_secret(s);
+        say!("kalango-castd: {}", tr("Recording requests are asked in Kalango Cast only: no approval code is printed here"));
     }
     let daemon = Arc::new(daemon);
     let d = daemon.clone();

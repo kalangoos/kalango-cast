@@ -23,8 +23,13 @@
 //! it (it hands it over on a socketpair after the daemon says it is ready, see [`receive_secret`]), and `register`
 //! must present it (`params.secret`, constant-time compare). A daemon that was not given a secret (started by systemd
 //! or by hand) has **no handler at all**: consent stays on the terminal/journal path. The peer's executable is not a
-//! credential and is not looked at. Nothing is handed over, and the terminal notice is not silenced, before
-//! authentication succeeds.
+//! credential and is not looked at. Nothing is handed over before authentication succeeds.
+//!
+//! **A daemon with a secret never prints an approval code.** The app that started it sends its terminal to a log file
+//! (`castd.log`), which any program of the person can read, so on such a daemon consent goes through the handler only:
+//! a new request that comes while no handler is registered (the app is still starting, or its connection dropped)
+//! waits for one up to [`Limits::handler_wait`] and is then refused (error [`NO_HANDLER`]), a request the handler
+//! could not take is dropped, and while no handler is registered nobody may approve or deny.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -49,6 +54,9 @@ pub const MAX_CONNECTIONS: usize = 16;
 const CONSENT_TTL: Duration = Duration::from_secs(120);
 /// Wrong approval codes after which the request is cancelled.
 const MAX_WRONG_CODES: u32 = 5;
+/// How long a new request waits for the consent handler to register on a daemon that has one (the app registers within
+/// milliseconds of the daemon answering).
+const HANDLER_WAIT: Duration = Duration::from_secs(5);
 
 /// Separates the message from the request id inside a `consent_required` error until `handle_from` moves the id into
 /// the error's `data`.
@@ -246,11 +254,13 @@ pub struct Limits {
     pub connections: usize,
     /// How long an approval request, and an approval, stay valid.
     pub ttl: Duration,
+    /// How long a new request waits for the consent handler to register, on a daemon that has a handler secret.
+    pub handler_wait: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { line: MAX_LINE, connections: MAX_CONNECTIONS, ttl: CONSENT_TTL }
+        Limits { line: MAX_LINE, connections: MAX_CONNECTIONS, ttl: CONSENT_TTL, handler_wait: HANDLER_WAIT }
     }
 }
 
@@ -422,6 +432,10 @@ impl Drop for BackToIdle<'_> {
 struct Core {
     slot: Mutex<Slot>,
     handler: Mutex<Option<HandlerSlot>>,
+    /// Signalled when a handler registers (a request waiting for one goes on).
+    handler_set: std::sync::Condvar,
+    /// The daemon has a handler secret (the app started it): consent events go to the handler only, never to the hook.
+    handler_only: AtomicBool,
     hook: Option<Hook>,
     ttl: Duration,
     next_id: AtomicU64,
@@ -438,6 +452,8 @@ impl Default for Core {
         Core {
             slot: Mutex::new(Slot::Idle),
             handler: Mutex::new(None),
+            handler_set: std::sync::Condvar::new(),
+            handler_only: AtomicBool::new(false),
             hook: None,
             ttl: CONSENT_TTL,
             next_id: AtomicU64::new(0),
@@ -449,16 +465,20 @@ impl Default for Core {
 }
 
 impl Core {
-    /// Tells the trusted channels: the registered UI first (every event), the hook (the terminal) for everything
-    /// except an approval code a UI took.
-    fn emit(&self, e: Event) {
+    /// Tells the trusted channels: the registered UI first (every event), then the hook (the terminal) with everything
+    /// except a consent event the UI took. On a daemon with a handler secret, consent events never reach the hook at
+    /// all: the app that started it sends its terminal to a log file other programs of the person can read. Returns
+    /// whether the UI got the event.
+    fn emit(&self, e: Event) -> bool {
         let delivered = self.push_to_handler(&e);
-        if delivered && matches!(e, Event::ConsentRequested { .. } | Event::ConsentSuperseded { .. }) {
-            return;
+        let consent = matches!(e, Event::ConsentRequested { .. } | Event::ConsentSuperseded { .. });
+        if consent && (delivered || self.handler_only.load(Ordering::Acquire)) {
+            return delivered;
         }
         if let Some(h) = &self.hook {
             h(&e);
         }
+        delivered
     }
 
     /// Sends an event to the consent handler; a handler that cannot take it is dropped (the terminal takes over).
@@ -567,7 +587,9 @@ impl Daemon {
     }
 
     /// The secret a consent handler must present to register (the app that spawned this daemon holds the other copy).
+    /// From then on consent goes through the handler only (see the module's notes).
     pub fn with_handler_secret(mut self, secret: String) -> Self {
+        self.core.handler_only.store(true, Ordering::Release);
         self.handler_secret = Some(secret);
         self
     }
@@ -580,12 +602,26 @@ impl Daemon {
         self
     }
 
-    fn emit(&self, e: Event) {
-        self.core.emit(e);
+    fn emit(&self, e: Event) -> bool {
+        self.core.emit(e)
     }
 
     fn push_to_handler(&self, e: &Event) -> bool {
         self.core.push_to_handler(e)
+    }
+
+    fn has_handler(&self) -> bool {
+        lock(&self.core.handler).is_some()
+    }
+
+    /// Waits up to `wait` for a consent handler to register; whether one is registered.
+    fn wait_for_handler(&self, wait: Duration) -> bool {
+        let slot = lock(&self.core.handler);
+        let slot = match self.core.handler_set.wait_timeout_while(slot, wait, |s| s.is_none()) {
+            Ok((s, _)) => s,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+        slot.is_some()
     }
 
     /// Whether `ctx` may resume a paused recording (capture again). Where the person approves recordings (`Ask`), only
@@ -603,12 +639,13 @@ impl Daemon {
         }
     }
 
-    /// Whether `ctx` may approve or deny: with a handler registered, only its connection; otherwise anyone who
-    /// holds the code (the terminal flow).
+    /// Whether `ctx` may approve or deny: with a handler registered, only its connection. Without one: on a daemon that
+    /// has no handler at all (no secret), anyone who holds the code (the terminal flow); on one that has a secret,
+    /// nobody (its codes go to the handler only).
     fn may_decide(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
         let slot = lock(&self.core.handler);
         match (slot.as_ref(), ctx) {
-            (None, _) => Ok(()),
+            (None, _) if self.handler_secret.is_none() => Ok(()),
             (Some(h), Some(c)) if h.conn == c.id => Ok(()),
             _ => Err((NOT_HANDLER, tr("Only the registered consent handler may decide").to_string())),
         }
@@ -644,7 +681,9 @@ impl Daemon {
             let _ = lock(&ctx.out).set_write_timeout(Some(PUSH_TIMEOUT));
             *slot = Some(HandlerSlot { conn: ctx.id, out: ctx.out.clone() });
         }
-        // a request that was held before the UI registered is handed over now (the terminal's notice stands too)
+        // a request waiting for a handler goes on now
+        self.core.handler_set.notify_all();
+        // a request that was held when the handler's connection dropped is handed over again
         let waiting = Some(lock(&self.pending)).and_then(|p| {
             p.as_ref().filter(|p| !p.approved && p.created.elapsed() <= self.limits.ttl).map(|p| Event::ConsentRequested {
                 what: p.what.clone(),
@@ -685,6 +724,14 @@ fn process_start(pid: u32) -> Option<u64> {
 
 /// The error code of a consent decision or registration by a connection that may not make it.
 pub const NOT_HANDLER: i64 = -32003;
+
+/// The error code of `record.start` on a daemon whose consent handler (the app that started it) is not there to ask the
+/// person: the request is refused, and its code was never shown anywhere.
+pub const NO_HANDLER: i64 = -32004;
+
+fn no_handler() -> RpcError {
+    (NO_HANDLER, tr("Kalango Cast, which asks the person, is not connected to the recording service: nothing will be recorded").to_string())
+}
 
 fn event_json(e: &Event, ttl: Duration) -> Value {
     match e {
@@ -984,59 +1031,86 @@ impl Daemon {
         if self.consent == Consent::Allow {
             return Ok(None);
         }
-        let mut slot = lock(&self.pending);
-        // events go out after the lock is released: the hook is somebody else's code (a terminal that may not take it)
-        let mut events = Vec::new();
-        if let Some(p) = slot.as_ref() {
-            if p.created.elapsed() > self.limits.ttl {
-                *slot = None;
-            }
-        }
-        // the request is the one held when it comes from who asked, or shows the id only who asked was given
-        // (an unknown process, pid 0 from another namespace or none, is never "the same" as another unknown one)
-        let theirs =
-            |p: &Pending| (p.requester.is_some() && p.requester == requester) || shown_id.is_some_and(|i| ct_eq(i.as_bytes(), p.id.as_bytes()));
-        match slot.as_ref() {
-            Some(p) if p.approved && p.fingerprint == fingerprint && theirs(p) => {
-                let used = Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester };
-                *slot = None;
-                return Ok(Some(used));
-            }
-            // the same request from another program: the person's answer is not for it (it gets no code and no id,
-            // and the held one stays)
-            Some(p) if p.fingerprint == fingerprint && !theirs(p) => {
-                return Err((CONSENT_REQUIRED, tr("This request waits for the person's answer and is the one of the program that asked it (from another process, send it with its request_id)").to_string()));
-            }
-            // asked already, still waiting: no new code, no new notice
-            Some(p) if !p.approved && p.fingerprint == fingerprint => {}
-            _ => {
-                // a different request replaces the held one: never silently, the handler is told which one died
-                if let Some(old) = slot.as_ref().filter(|p| !p.approved) {
-                    events.push(Event::ConsentSuperseded { request_id: old.id.clone() });
+        // a daemon the app started asks through the app only: a new request waits for it, never for the terminal
+        let handler_only = self.handler_secret.is_some();
+        let mut waited = false;
+        loop {
+            let mut slot = lock(&self.pending);
+            // events go out after the lock is released: the hook is somebody else's code (a terminal that may not take it)
+            let mut events = Vec::new();
+            if let Some(p) = slot.as_ref() {
+                if p.created.elapsed() > self.limits.ttl {
+                    *slot = None;
                 }
-                let token = new_token()?;
-                let id = new_token()?[..16].to_string();
-                *slot = Some(Pending {
-                    token: token.clone(),
-                    id: id.clone(),
-                    what: what.clone(),
-                    fingerprint,
-                    requester,
-                    created: Instant::now(),
-                    approved: false,
-                    wrong: 0,
-                    restored: false,
-                });
-                events.push(Event::ConsentRequested { what, token, request_id: id });
             }
+            // the request is the one held when it comes from who asked, or shows the id only who asked was given
+            // (an unknown process, pid 0 from another namespace or none, is never "the same" as another unknown one)
+            let theirs =
+                |p: &Pending| (p.requester.is_some() && p.requester == requester) || shown_id.is_some_and(|i| ct_eq(i.as_bytes(), p.id.as_bytes()));
+            match slot.as_ref() {
+                Some(p) if p.approved && p.fingerprint == fingerprint && theirs(p) => {
+                    let used = Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester };
+                    *slot = None;
+                    return Ok(Some(used));
+                }
+                // the same request from another program: the person's answer is not for it (it gets no code and no id,
+                // and the held one stays)
+                Some(p) if p.fingerprint == fingerprint && !theirs(p) => {
+                    return Err((CONSENT_REQUIRED, tr("This request waits for the person's answer and is the one of the program that asked it (from another process, send it with its request_id)").to_string()));
+                }
+                // asked already, still waiting: no new code, no new notice
+                Some(p) if !p.approved && p.fingerprint == fingerprint => {}
+                // a new request, on a daemon whose handler is not registered (yet): it waits for one, once
+                _ if handler_only && !self.has_handler() => {
+                    drop(slot);
+                    if waited || !self.wait_for_handler(self.limits.handler_wait) {
+                        return Err(no_handler());
+                    }
+                    waited = true;
+                    continue;
+                }
+                _ => {
+                    // a different request replaces the held one: never silently, the handler is told which one died
+                    if let Some(old) = slot.as_ref().filter(|p| !p.approved) {
+                        events.push(Event::ConsentSuperseded { request_id: old.id.clone() });
+                    }
+                    let token = new_token()?;
+                    let id = new_token()?[..16].to_string();
+                    *slot = Some(Pending {
+                        token: token.clone(),
+                        id: id.clone(),
+                        what: what.clone(),
+                        fingerprint: fingerprint.clone(),
+                        requester,
+                        created: Instant::now(),
+                        approved: false,
+                        wrong: 0,
+                        restored: false,
+                    });
+                    events.push(Event::ConsentRequested { what: what.clone(), token, request_id: id });
+                }
+            }
+            // the id travels in the error's data (see `handle_from`)
+            let id = slot.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+            drop(slot);
+            let mut asked = true;
+            for e in events {
+                let request = matches!(e, Event::ConsentRequested { .. });
+                let delivered = self.emit(e);
+                if request {
+                    asked = delivered;
+                }
+            }
+            if handler_only && !asked {
+                // the handler could not take it (its connection died): the request is dropped, its code shown nowhere
+                let mut slot = lock(&self.pending);
+                if slot.as_ref().is_some_and(|p| p.id == id) {
+                    *slot = None;
+                }
+                return Err(no_handler());
+            }
+            return Err((CONSENT_REQUIRED, format!("consent_required{ID_MARK}{id}")));
         }
-        // the id travels in the error's data (see `handle_from`)
-        let id = slot.as_ref().map(|p| p.id.clone()).unwrap_or_default();
-        drop(slot);
-        for e in events {
-            self.emit(e);
-        }
-        Err((CONSENT_REQUIRED, format!("consent_required{ID_MARK}{id}")))
     }
 
     /// The app and title of window `id`, as the compositor says (None when it cannot be asked: the person is then
@@ -1522,13 +1596,13 @@ mod tests {
     }
 
     /// A daemon whose bus does not exist (a start that passes every check fails on the bus, which is not the
-    /// consent error) and a log of the events its trusted channel receives.
+    /// consent error) and a log of the events its trusted channel (the terminal) receives. It has no handler secret:
+    /// consent goes through the terminal, as with a daemon started by hand (see [`spawned_daemon`] for the app's).
     fn daemon(consent: Consent) -> (Daemon, Arc<Mutex<Vec<Event>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_consent(consent)
-            .with_handler_secret(SECRET.into())
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
     }
@@ -2701,7 +2775,7 @@ mod tests {
     #[test]
     fn a_registered_handler_gets_the_code_and_the_terminal_stays_quiet() {
         let dir = scratch("handler");
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = spawned_daemon();
         let me = my_uid();
         let (ui, mut ui_in) = conn(1, me);
         let (other, _other_in) = conn(2, me);
@@ -2731,7 +2805,7 @@ mod tests {
     #[test]
     fn denying_drops_the_request_and_the_next_start_asks_again() {
         let dir = scratch("deny");
-        let (d, _log) = daemon(Consent::Ask);
+        let (d, _log) = spawned_daemon();
         let (ui, mut ui_in) = conn(1, my_uid());
         call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
         let params = start_params(&dir.join("a.mp4"));
@@ -2747,7 +2821,7 @@ mod tests {
 
     #[test]
     fn only_the_daemons_own_user_can_register_and_only_one_handler_at_a_time() {
-        let (d, _log) = daemon(Consent::Ask);
+        let (d, _log) = spawned_daemon();
         let me = my_uid();
         let (stranger, _s) = conn(1, me.wrapping_add(1));
         assert_eq!(call_from(&d, &stranger, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"], NOT_HANDLER);
@@ -2873,44 +2947,96 @@ mod tests {
         assert!(process_start(u32::MAX).is_none());
     }
 
+    /// A daemon started by hand (no secret) has no handler: the code goes to its terminal, and whoever holds it decides.
     #[test]
-    fn without_a_handler_or_after_it_leaves_the_terminal_gets_the_code() {
+    fn without_a_secret_the_terminal_gets_the_code() {
         let dir = scratch("fallback");
         let (d, log) = daemon(Consent::Ask);
         let params = start_params(&dir.join("a.mp4"));
         assert_eq!(start(&d, &params)["error"]["code"], CONSENT_REQUIRED);
         let t1 = token_of(&log);
-        assert_eq!(approve(&d, &t1)["result"]["approved"], true, "terminal flow unchanged: whoever holds the code");
-        // a handler that registers and then goes away (its connection closes): back to the terminal
-        let (ui, ui_in) = conn(1, my_uid());
-        call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
-        d.connection_closed(1);
-        drop(ui_in);
+        let (anyone, _in) = conn(1, my_uid());
+        assert_eq!(call_from(&d, &anyone, "consent.approve", json!({"token": t1}))["result"]["approved"], true, "whoever holds the code");
+        // nobody can become its handler, so the terminal keeps the codes
+        assert_eq!(call_from(&d, &anyone, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"], NOT_HANDLER);
         let b = start_params(&dir.join("b.mp4"));
         assert_eq!(start(&d, &b)["error"]["code"], CONSENT_REQUIRED);
-        assert_eq!(log.lock().unwrap().len(), 2);
         assert_ne!(token_of(&log), t1);
-        // a handler whose connection is dead without being closed is dropped on the first push
-        let (ui2, ui2_in) = conn(2, my_uid());
-        call_from(&d, &ui2, "consent.handler.register", json!({"secret": SECRET}));
-        drop(ui2_in);
-        let c = start_params(&dir.join("c.mp4"));
-        assert_eq!(start(&d, &c)["error"]["code"], CONSENT_REQUIRED);
-        assert_eq!(log.lock().unwrap().len(), 4, "the dead handler did not swallow the code (the replaced request b is announced too)");
-        assert!(matches!(log.lock().unwrap().last(), Some(Event::ConsentRequested { .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A daemon the app started never prints a code: with no handler registered (the app not there yet, or gone), a new
+    /// request waits for one and is then refused, nobody may decide, and a handler that died takes no code with it to
+    /// the terminal.
     #[test]
-    fn a_request_held_before_the_ui_registered_is_handed_over() {
-        let dir = scratch("late");
-        let (d, log) = daemon(Consent::Ask);
-        assert_eq!(start(&d, &start_params(&dir.join("a.mp4")))["error"]["code"], CONSENT_REQUIRED);
-        let token = token_of(&log);
+    fn with_a_secret_the_code_never_reaches_the_terminal() {
+        let dir = scratch("no-terminal");
+        let (d, log) = spawned_daemon();
+        let (anyone, _in) = conn(9, my_uid());
+        let params = start_params(&dir.join("a.mp4"));
+        // nobody registered: the request waits for the handler, then is refused (not held, not printed)
+        let t0 = Instant::now();
+        let r = call_from(&d, &anyone, "record.start", params.clone());
+        assert_eq!(r["error"]["code"], NO_HANDLER, "{r}");
+        assert!(t0.elapsed() >= TEST_HANDLER_WAIT, "it waited for a handler: {:?}", t0.elapsed());
+        assert!(t0.elapsed() < TEST_HANDLER_WAIT * 10, "the wait is bounded: {:?}", t0.elapsed());
+        assert!(lock(&d.pending).is_none(), "nothing is held");
+        assert!(log.lock().unwrap().is_empty(), "nothing reached the terminal: {:?}", log.lock().unwrap());
+        // with no handler, nobody decides, not even with a code (there is none to have)
+        assert_eq!(call_from(&d, &anyone, "consent.approve", json!({"token": "0".repeat(32)}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call_from(&d, &anyone, "consent.deny", json!({"token": "0".repeat(32)}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(approve(&d, "x")["error"]["code"], NOT_HANDLER, "nor from inside without a connection");
+        // a handler that registers and leaves (its connection closes): the next request waits and is refused again
         let (ui, mut ui_in) = conn(1, my_uid());
-        call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        assert_eq!(call_from(&d, &anyone, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let held = next_event(&mut ui_in);
+        // its connection closes while the request is held: no decision is possible, and the code stays off the terminal
+        d.connection_closed(1);
+        drop(ui_in);
+        let token = held["token"].as_str().unwrap().to_string();
+        assert_eq!(call_from(&d, &anyone, "consent.approve", json!({"token": token}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call_from(&d, &anyone, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED, "still held, still not approved");
+        let b = start_params(&dir.join("b.mp4"));
+        assert_eq!(call_from(&d, &anyone, "record.start", b.clone())["error"]["code"], NO_HANDLER);
+        // a handler whose connection is dead without being closed is dropped on the first push, and the request with it
+        let (ui2, ui2_in) = conn(2, my_uid());
+        assert_eq!(reg(&d, &ui2, Some(SECRET))["result"]["registered"], true);
+        drop(ui2_in);
+        let c = start_params(&dir.join("c.mp4"));
+        assert_eq!(call_from(&d, &anyone, "record.start", c)["error"]["code"], NO_HANDLER);
+        assert!(lock(&d.pending).as_ref().is_none_or(|p| p.what.contains("\"a.mp4\"")), "the request nobody got is not held");
+        assert!(!printed(&log, &token), "the held code never reached the terminal");
+        assert!(!log.lock().unwrap().iter().any(|e| matches!(e, Event::ConsentRequested { .. })), "{:?}", log.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request that comes before the app registers (the daemon answers before the app has its secret) waits for it
+    /// and reaches it; a request held when the handler's connection dropped is handed over when it registers again.
+    #[test]
+    fn a_request_that_comes_before_the_handler_waits_for_it() {
+        let dir = scratch("late");
+        let (d, log) = spawned_daemon();
+        let d = Arc::new(d.with_limits(Limits { handler_wait: Duration::from_secs(5), ..Limits::default() }));
+        let (asker, _a) = conn(7, my_uid());
+        let params = start_params(&dir.join("a.mp4"));
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || call_from(&d2, &asker, "record.start", params));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(lock(&d.pending).is_none(), "nothing is held (nor printed) before a handler is there");
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
         let ev = next_event(&mut ui_in);
-        assert_eq!(ev["token"], token.as_str());
+        assert_eq!(ev["type"], "consent_requested");
+        let r = t.join().unwrap();
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        assert_eq!(r["error"]["data"]["request_id"], ev["request_id"]);
+        assert!(log.lock().unwrap().is_empty(), "the terminal heard nothing: {:?}", log.lock().unwrap());
+        // the handler's connection drops and it registers again: the held request is handed over again
+        d.connection_closed(1);
+        let (ui2, mut ui2_in) = conn(2, my_uid());
+        assert_eq!(reg(&d, &ui2, Some(SECRET))["result"]["registered"], true);
+        assert_eq!(next_event(&mut ui2_in)["token"], ev["token"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2919,7 +3045,7 @@ mod tests {
         let dir = scratch("handler-sock");
         let sock = dir.join("kalango").join("cast.sock");
         let listener = bind(&sock).unwrap();
-        let d = Arc::new(daemon(Consent::Ask).0);
+        let d = Arc::new(spawned_daemon().0);
         let d2 = d.clone();
         std::thread::spawn(move || d2.serve(listener));
         let mut ui = UnixStream::connect(&sock).unwrap();
@@ -2951,14 +3077,24 @@ mod tests {
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-    /// A daemon the app spawned: it holds a secret, and no development mode.
+    /// How long a request waits for a handler in these tests.
+    const TEST_HANDLER_WAIT: Duration = Duration::from_millis(300);
+
+    /// A daemon the app spawned: it holds a secret (consent goes through the handler only), and a log of what reaches
+    /// its terminal (the app's log file).
     fn spawned_daemon() -> (Daemon, Arc<Mutex<Vec<Event>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_handler_secret(SECRET.into())
+            .with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, ..Limits::default() })
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
+    }
+
+    /// Whether anything that reached the terminal holds `token` (an approval code).
+    fn printed(log: &Mutex<Vec<Event>>, token: &str) -> bool {
+        log.lock().unwrap().iter().any(|e| format!("{e:?}").contains(token))
     }
 
     fn reg(d: &Daemon, c: &ConnCtx, secret: Option<&str>) -> Value {
@@ -2978,19 +3114,17 @@ mod tests {
         assert_eq!(reg(&d, &rogue, Some(""))["error"]["code"], NOT_HANDLER);
         assert_eq!(reg(&d, &rogue, Some("0123456789abcdef0123456789abcdeX"))["error"]["code"], NOT_HANDLER, "one wrong byte");
         assert_eq!(call_from(&d, &rogue, "capabilities", json!({}))["result"]["consent_handler"], false);
-        // a request is held: the code goes to the terminal (not silenced), never to the rogue
+        // a request comes: with no handler it is refused after the wait, its code shown to nobody (not the rogue, not
+        // the terminal)
         let params = start_params(&dir.join("a.mp4"));
-        assert_eq!(start(&d, &params)["error"]["code"], CONSENT_REQUIRED);
-        let token = token_of(&log);
+        assert_eq!(start(&d, &params)["error"]["code"], NO_HANDLER);
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
         rogue.out.lock().unwrap().set_nonblocking(true).unwrap();
         rogue_in.get_ref().set_nonblocking(true).unwrap();
         let mut line = String::new();
         assert!(rogue_in.read_line(&mut line).is_err() || line.is_empty(), "nothing was pushed to the rogue: {line:?}");
-        // the rogue cannot approve or deny with the code it somehow got; the terminal flow still works
-        assert!(
-            call_from(&d, &rogue, "consent.approve", json!({"token": token}))["result"]["approved"] == true,
-            "no handler: the code is the credential, as on the terminal"
-        );
+        // and the rogue cannot decide anything
+        assert_eq!(call_from(&d, &rogue, "consent.approve", json!({"token": "0".repeat(32)}))["error"]["code"], NOT_HANDLER);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3084,22 +3218,9 @@ mod tests {
     }
 
     #[test]
-    fn a_handler_that_dies_falls_back_to_the_terminal_even_with_a_secret() {
-        let dir = scratch("secret-death");
-        let (d, log) = spawned_daemon();
-        let (app, app_in) = conn(1, my_uid());
-        assert_eq!(reg(&d, &app, Some(SECRET))["result"]["registered"], true);
-        d.connection_closed(1);
-        drop(app_in);
-        assert_eq!(start(&d, &start_params(&dir.join("a.mp4")))["error"]["code"], CONSENT_REQUIRED);
-        assert_eq!(log.lock().unwrap().len(), 1, "the terminal has the code again");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn the_error_and_the_pushed_request_carry_the_same_id_so_a_ui_can_tell_whose_it_is() {
         let dir = scratch("request-id");
-        let (d, _log) = daemon(Consent::Ask);
+        let (d, _log) = spawned_daemon();
         let (ui, mut ui_in) = conn(1, my_uid());
         call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
         let r = start(&d, &start_params(&dir.join("a.mp4")));
@@ -3122,7 +3243,7 @@ mod tests {
     #[test]
     fn replacing_a_held_request_is_announced_not_silent() {
         let dir = scratch("superseded");
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = spawned_daemon();
         let (ui, mut ui_in) = conn(1, my_uid());
         call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
         start(&d, &start_params(&dir.join("a.mp4")));

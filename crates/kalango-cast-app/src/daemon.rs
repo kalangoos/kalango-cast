@@ -11,6 +11,7 @@ use cast_core::{tr, trf};
 use serde_json::json;
 
 use crate::client;
+use crate::model::Msg;
 
 /// The environment variable that points at the daemon's program (for development and tests).
 pub const CASTD_ENV: &str = "KALANGO_CASTD";
@@ -20,9 +21,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a daemon gets to finish its recording after SIGTERM before it is killed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// Whether a daemon answers on `socket`.
+/// Whether a daemon answers on `socket` (`record.status`: it answers at once, where `capabilities` first probes the
+/// encoders, which takes a good part of a second the app would wait before it registers as the consent handler).
 pub fn is_running(socket: &Path) -> bool {
-    client::call(socket, "capabilities", json!({}), Duration::from_secs(2)).is_ok()
+    client::call(socket, "record.status", json!({}), Duration::from_secs(2)).is_ok()
 }
 
 /// Looks for the daemon's program: `$KALANGO_CASTD`, then next to this program, then the directories of `$PATH`.
@@ -172,6 +174,32 @@ impl Service {
                 return Err(tr("kalango-castd did not answer in time").to_string());
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Starts (or finds) the daemon on `socket`, then makes it known to the event connection at once, with the secret
+    /// when the app started it: the app registers as the consent handler right after the daemon answers (a daemon the
+    /// app started holds every recording request until then, and never prints their codes). Blocking: run it off the
+    /// main loop. The service goes to `slot`; the message is what the window is told.
+    pub fn bring_up(socket: &Path, binary: Option<&Path>, cred: &client::Credential, slot: &std::sync::Mutex<Option<Service>>) -> Msg {
+        match Service::ensure_running(socket, binary) {
+            Ok(svc) => {
+                eprintln!(
+                    "kalango-cast-app: {}",
+                    if svc.started_by_app() { "started kalango-castd (stopped when the app exits)" } else { "using the running kalango-castd" }
+                );
+                // the handler secret is kept in memory only, and the event connection goes with it now
+                cred.set(svc.credential());
+                if let Ok(mut s) = slot.lock() {
+                    *s = Some(svc);
+                }
+                Msg::DaemonReady
+            }
+            Err(e) => {
+                // no daemon of ours: the event connection still tries (one may be started later), with no secret
+                cred.set(None);
+                Msg::DaemonUnavailable(e)
+            }
         }
     }
 
@@ -375,6 +403,107 @@ mod tests {
         assert!(std::fs::read(format!("/proc/{pid}/environ")).is_err(), "environ is closed to other processes");
         s.stop();
         assert!(!is_running(&sock), "stopped with the app");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run of exactly 32 hex digits in `text` (an approval code).
+    fn code_in(text: &str) -> Option<String> {
+        text.split(|c: char| !c.is_ascii_hexdigit()).find(|w| w.len() == 32).map(str::to_string)
+    }
+
+    /// The race a blind critic found, with the real daemon and the app's own start-up code (`spawn_events` first, then
+    /// `bring_up`, as the window does): another program asks to record the moment the daemon answers, before the app has
+    /// registered, while a third reads the daemon's log (`castd.log`, which any program of the person can read) as fast as
+    /// it can. No code ever reaches the log, the app registers at its first attempt, and the request reaches the app's
+    /// dialog (another program's). The request is denied, so nothing ever reaches the compositor. Needs a built
+    /// `kalango-castd`: `KALANGO_CASTD=target/debug/kalango-castd cargo test -p kalango-cast-app -- --ignored`.
+    #[test]
+    #[ignore = "needs KALANGO_CASTD (a built kalango-castd)"]
+    fn a_request_racing_the_apps_start_reaches_its_dialog_and_no_code_reaches_the_log() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let bin = find_binary().expect("set KALANGO_CASTD");
+        let dir = scratch("race");
+        let sock = dir.join("kalango").join("cast.sock");
+        let log = log_path(&sock);
+        let stop = Arc::new(AtomicBool::new(false));
+        // the reader of the log
+        let reader = {
+            let (log, stop) = (log.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    if let Some(code) = std::fs::read_to_string(&log).ok().as_deref().and_then(code_in) {
+                        return (Some(code), reads);
+                    }
+                    reads += 1;
+                }
+                (None, reads)
+            })
+        };
+        // the program that asks the moment the socket answers
+        let asker = {
+            let (sock, path) = (sock.clone(), dir.join("asked.mp4"));
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Ok(mut s) = UnixStream::connect(&sock) {
+                        let params = json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": path, "desktop_audio": false, "mic": false});
+                        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.start", "params": params})).unwrap();
+                        let asked = Instant::now();
+                        let mut line = String::new();
+                        BufReader::new(s).read_line(&mut line).unwrap();
+                        return (serde_json::from_str::<serde_json::Value>(&line).unwrap(), asked.elapsed());
+                    }
+                    assert!(Instant::now() < end, "the daemon never answered");
+                    std::thread::yield_now();
+                }
+            })
+        };
+        // the app: the event connection first (it waits), then the service
+        let (tx, rx) = async_channel::unbounded();
+        let cred = client::Credential::default();
+        let link = client::spawn_events(sock.clone(), tx, cred.clone());
+        let slot = std::sync::Mutex::new(None);
+        let t0 = Instant::now();
+        let ready = Service::bring_up(&sock, Some(&bin), &cred, &slot);
+        let up = t0.elapsed();
+        assert!(matches!(ready, Msg::DaemonReady), "{ready:?}");
+        assert!(slot.lock().unwrap().as_ref().is_some_and(Service::started_by_app));
+        let mut model = crate::model::Model::default();
+        model.update(ready);
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut registered = None;
+        while model.consent_dialog().is_none() {
+            match rx.try_recv() {
+                Ok(Msg::HandlerUnavailable(why)) => panic!("a registration was refused or lost: {why}"),
+                Ok(Msg::HandlerRegistered) => registered = Some(t0.elapsed()),
+                Ok(m) => {
+                    model.update(m);
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(Instant::now() < end, "the request never reached the app");
+        }
+        let (reply, waited) = asker.join().unwrap();
+        assert_eq!(reply["error"]["code"], -32001, "held for the person: {reply}");
+        let (request, own) = model.consent_dialog().map(|(r, own)| (r.clone(), own)).unwrap();
+        assert!(!own, "shown as another program's request");
+        assert_eq!(reply["error"]["data"]["request_id"].as_str(), Some(request.request_id.as_str()));
+        // the code the app holds is the one a program would need: it never reached the log
+        stop.store(true, Ordering::Release);
+        let (leaked, reads) = reader.join().unwrap();
+        assert_eq!(leaked, None, "a code reached the log");
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!text.contains(&request.token), "{text}");
+        assert!(code_in(&text).is_none(), "{text}");
+        // a program holding the code still cannot decide: only the app's connection
+        let other = client::call(&sock, "consent.approve", json!({"token": request.token}), Duration::from_secs(5));
+        assert!(matches!(other, Err(client::CallError::Rpc { code: -32003, .. })), "{other:?}");
+        link.deny(&request.token).unwrap();
+        eprintln!("daemon up after {up:?}; registered at {registered:?}; the asker waited {waited:?}; the log was read {reads} times");
+        slot.lock().unwrap().take().unwrap().stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

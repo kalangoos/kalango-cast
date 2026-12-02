@@ -1,0 +1,211 @@
+//! The consent flow end to end with the real programs: `kalango-castd` (as the app starts it, with a secret handed over
+//! on descriptor 3 and its terminal sent to a log file, or as a person starts it on a terminal) and `kalango-cast`.
+//! Every daemon here talks to a D-Bus address nobody owns, so no request can ever reach a compositor, and reads its
+//! settings from a folder of the test's own.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+const CASTD: &str = env!("CARGO_BIN_EXE_kalango-castd");
+
+/// A folder of the test's own under cargo's target folder (never the person's home).
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("c-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    dir
+}
+
+/// A daemon on `dir`'s socket, its terminal sent to `dir/castd.log`; with `secret`, handed over on descriptor 3 the
+/// way the app does it (the daemon says ready, then the secret is written).
+fn castd(dir: &Path, secret: Option<&str>) -> Child {
+    let log = std::fs::File::create(dir.join("castd.log")).unwrap();
+    let mut cmd = Command::new(CASTD);
+    cmd.arg("--socket")
+        .arg(dir.join("kalango").join("cast.sock"))
+        .arg("--bus")
+        .arg(format!("unix:path={}", dir.join("no-bus").display()))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log);
+    let Some(secret) = secret else { return cmd.spawn().unwrap() };
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    let fd = theirs.as_raw_fd();
+    cmd.arg("--secret-fd").arg("3");
+    // SAFETY: runs between fork and exec and only calls dup2 (async-signal-safe); the new descriptor 3 has no
+    // close-on-exec, and `fd` stays open in the parent until the child is spawned.
+    unsafe {
+        cmd.pre_exec(move || if libc::dup2(fd, 3) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let child = cmd.spawn().unwrap();
+    drop(theirs);
+    ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut ready = [0u8; 1];
+    ours.read_exact(&mut ready).unwrap();
+    assert_eq!(ready[0], b'R');
+    ours.write_all(secret.as_bytes()).unwrap();
+    ours.shutdown(std::net::Shutdown::Write).unwrap();
+    child
+}
+
+fn socket(dir: &Path) -> PathBuf {
+    dir.join("kalango").join("cast.sock")
+}
+
+/// One request on its own connection.
+fn call(dir: &Path, method: &str, params: Value) -> Value {
+    let mut s = UnixStream::connect(socket(dir)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).unwrap();
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+}
+
+fn wait_for_socket(dir: &Path) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(socket(dir)).is_err() {
+        assert!(Instant::now() < end, "the daemon never answered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A run of exactly 32 hex digits (an approval code).
+fn code_in(text: &str) -> Option<String> {
+    text.split(|c: char| !c.is_ascii_hexdigit()).find(|w| w.len() == 32).map(str::to_string)
+}
+
+fn record_params(dir: &Path, name: &str) -> Value {
+    json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": dir.join(name), "desktop_audio": false, "mic": false})
+}
+
+fn stop(mut child: Child) {
+    // SAFETY: kill(2) with our own child's pid and a plain signal number.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = (child.kill(), child.wait());
+}
+
+/// The app's handler connection: registers with the secret, then reads what the daemon pushes.
+struct Handler {
+    out: UnixStream,
+    lines: BufReader<UnixStream>,
+}
+
+impl Handler {
+    fn register(dir: &Path, secret: &str) -> Handler {
+        let mut out = UnixStream::connect(socket(dir)).unwrap();
+        out.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let lines = BufReader::new(out.try_clone().unwrap());
+        writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "consent.handler.register", "params": {"secret": secret}})).unwrap();
+        Handler { out, lines }
+    }
+
+    fn next(&mut self) -> Value {
+        let mut line = String::new();
+        self.lines.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    }
+
+    /// The next consent request pushed (skipping the replies).
+    fn request(&mut self) -> Value {
+        loop {
+            let v = self.next();
+            if v["method"] == "event" && v["params"]["type"] == "consent_requested" {
+                return v["params"].clone();
+            }
+        }
+    }
+
+    fn send(&mut self, method: &str, params: Value) {
+        writeln!(self.out, "{}", json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params})).unwrap();
+    }
+}
+
+/// The race a blind critic found: the app starts the daemon, a program asks to record the moment the daemon answers
+/// (before the app has registered) and another reads the daemon's log as fast as it can. The daemon holds the request
+/// until the app registers (here 400 ms late), hands it to the app only, and never writes a code to its log; with no
+/// app at all, a request is refused after the bound, its code still shown nowhere.
+#[test]
+fn a_daemon_the_app_started_never_writes_a_code_to_its_log() {
+    const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dir = scratch("log");
+    let stop_reading = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (log, stop_reading) = (dir.join("castd.log"), stop_reading.clone());
+        std::thread::spawn(move || {
+            let mut reads = 0u64;
+            while !stop_reading.load(Ordering::Acquire) {
+                if let Some(code) = std::fs::read_to_string(&log).ok().as_deref().and_then(code_in) {
+                    return (Some(code), reads);
+                }
+                reads += 1;
+            }
+            (None, reads)
+        })
+    };
+    let daemon = castd(&dir, Some(SECRET));
+    wait_for_socket(&dir);
+    let asker = {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            (call(&dir, "record.start", record_params(&dir, "a.mp4")), t.elapsed())
+        })
+    };
+    // the app is slow to register
+    std::thread::sleep(Duration::from_millis(400));
+    let mut app = Handler::register(&dir, SECRET);
+    let ev = app.request();
+    let (reply, waited) = asker.join().unwrap();
+    assert_eq!(reply["error"]["code"], -32001, "held for the person: {reply}");
+    assert_eq!(reply["error"]["data"]["request_id"], ev["request_id"], "the request the app shows is the one that waited");
+    assert!(waited >= Duration::from_millis(300), "it waited for the app: {waited:?}");
+    let token = ev["token"].as_str().unwrap().to_string();
+    // a program holding the code still cannot decide
+    assert_eq!(call(&dir, "consent.approve", json!({"token": token}))["error"]["code"], -32003);
+    app.send("consent.deny", json!({"token": token}));
+    loop {
+        let v = app.next();
+        if v["id"] == 7 {
+            assert_eq!(v["result"]["denied"], true, "{v}");
+            break;
+        }
+    }
+    // the app goes away: a new request waits for it, is refused, and its code is shown nowhere
+    drop(app);
+    let end = Instant::now() + Duration::from_secs(5);
+    while call(&dir, "capabilities", json!({}))["result"]["consent_handler"] == true {
+        assert!(Instant::now() < end, "the daemon never saw the app go");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let t = Instant::now();
+    let r = call(&dir, "record.start", record_params(&dir, "b.mp4"));
+    assert_eq!(r["error"]["code"], -32004, "{r}");
+    assert!(t.elapsed() >= Duration::from_secs(4), "it waited for the app: {:?}", t.elapsed());
+    stop_reading.store(true, Ordering::Release);
+    let (leaked, reads) = reader.join().unwrap();
+    assert_eq!(leaked, None, "a code reached the log");
+    assert!(reads > 0);
+    stop(daemon);
+    let text = std::fs::read_to_string(dir.join("castd.log")).unwrap();
+    assert!(!text.contains(&token) && code_in(&text).is_none(), "{text}");
+    assert!(text.contains("kalango-castd"), "the log is written (the daemon's other lines are there): {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
