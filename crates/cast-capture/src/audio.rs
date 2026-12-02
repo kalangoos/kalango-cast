@@ -43,8 +43,19 @@ pub struct AudioDevice {
     pub sink: bool,
 }
 
-/// The sound devices PipeWire offers now: its sinks and sources (`media.class` `Audio/Sink` or `Audio/Source`, also
-/// `/Virtual`). Asked on a thread of its own, within 5 s.
+/// Whether a node of `media.class` `class` is a sink (`Some(true)`: what it plays is the computer's sound), a source
+/// (`Some(false)`: a microphone), or neither. A duplex node (a headset or an interface that also captures) is neither:
+/// named as the computer's sound it would record a microphone, and the person would read "computer sound".
+pub fn device_kind(class: &str) -> Option<bool> {
+    match class {
+        "Audio/Sink" | "Audio/Sink/Virtual" => Some(true),
+        "Audio/Source" | "Audio/Source/Virtual" => Some(false),
+        _ => None,
+    }
+}
+
+/// The sound devices PipeWire offers now: its sinks and sources (see [`device_kind`]; duplex nodes are left out). Asked
+/// on a thread of its own, within 5 s.
 pub fn audio_devices() -> Result<Vec<AudioDevice>, CaptureError> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -87,12 +98,7 @@ fn list_devices() -> Result<Vec<AudioDevice>, CaptureError> {
                     return;
                 }
                 let Some(props) = g.props else { return };
-                let class = props.get("media.class").unwrap_or_default();
-                let sink = match class {
-                    "Audio/Sink" | "Audio/Sink/Virtual" | "Audio/Duplex" => true,
-                    "Audio/Source" | "Audio/Source/Virtual" => false,
-                    _ => return,
-                };
+                let Some(sink) = device_kind(props.get("media.class").unwrap_or_default()) else { return };
                 let (Some(name), Some(serial)) = (props.get("node.name"), props.get("object.serial")) else { return };
                 found.borrow_mut().push(AudioDevice {
                     name: name.to_string(),
@@ -382,6 +388,19 @@ mod tests {
 
     /// A PipeWire that never answers: the start is an error after the wait, never a freeze (the window that started it
     /// stays alive).
+    /// A duplex node is neither the computer's sound nor a microphone: it is never offered (its capture side would be
+    /// recorded under "computer sound").
+    #[test]
+    fn a_duplex_node_is_neither_a_sink_nor_a_source() {
+        assert_eq!(device_kind("Audio/Sink"), Some(true));
+        assert_eq!(device_kind("Audio/Sink/Virtual"), Some(true));
+        assert_eq!(device_kind("Audio/Source"), Some(false));
+        assert_eq!(device_kind("Audio/Source/Virtual"), Some(false));
+        assert_eq!(device_kind("Audio/Duplex"), None);
+        assert_eq!(device_kind("Video/Source"), None);
+        assert_eq!(device_kind(""), None);
+    }
+
     /// A named device is that device only: the session manager is told not to move the stream to another one (the
     /// default) when it is missing; the defaults name none.
     #[test]
