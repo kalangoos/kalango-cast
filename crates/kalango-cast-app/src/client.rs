@@ -292,6 +292,7 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
                     file: p["facts"]["file"].as_str().unwrap_or_default().to_string(),
                     iso_audio: p["facts"]["iso_audio"].as_str().unwrap_or_default().to_string(),
                     replay: p["facts"]["replay"].as_str().unwrap_or_default().to_string(),
+                    window: p["facts"]["window"].as_bool().unwrap_or(false),
                 }),
                 token: p["token"].as_str()?.to_string(),
                 received: now,

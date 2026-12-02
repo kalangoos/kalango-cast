@@ -201,6 +201,62 @@ impl ForcedStop {
     }
 }
 
+/// The window's decisions about its service, in one place (tested here; the window only acts on them): when to start it
+/// (and whether a service found running may be used: only at the very first start), when to start it again (never
+/// while its own still exists or one is being stopped by force), and the stop by force of a frozen one.
+#[derive(Default)]
+pub struct Lifecycle {
+    started_once: bool,
+    pub restarts: Restarts,
+    forced: Option<ForcedStop>,
+}
+
+impl Lifecycle {
+    /// A start (or a look for the service) now: whether a service found running may be used. Only the first time: after
+    /// that, whatever answers at the socket is never adopted (the window starts its own).
+    pub fn starting(&mut self) -> bool {
+        !std::mem::replace(&mut self.started_once, true)
+    }
+
+    /// Whether the service is to be started again at `now` (the due time is taken then): never while the window's own
+    /// service still exists (`own_alive`, even frozen) or one is being stopped by force.
+    pub fn restart_due(&mut self, now: Instant, own_alive: bool) -> bool {
+        if own_alive || self.forced.is_some() {
+            return false;
+        }
+        self.restarts.due(now)
+    }
+
+    /// Stops `svc` by force (see [`ForcedStop`]); one at a time. Gives the service back when it is not the window's to
+    /// stop, or one is being stopped already.
+    pub fn force_stop(&mut self, svc: Service, now: Instant, grace: Duration) -> Result<(), Service> {
+        if self.forced.is_some() {
+            return Err(svc);
+        }
+        self.forced = Some(ForcedStop::start(svc, now, grace)?);
+        Ok(())
+    }
+
+    /// Whether a service is being stopped by force.
+    pub fn forcing(&self) -> bool {
+        self.forced.is_some()
+    }
+
+    /// At `now`: how the service being stopped by force ended, once it did (then it is over, and another is started
+    /// after the restart wait).
+    pub fn poll_forced(&mut self, now: Instant) -> Option<String> {
+        let why = self.forced.as_mut()?.poll(now)?;
+        self.forced = None;
+        self.restarts.gone(now);
+        Some(why)
+    }
+
+    /// The service being stopped by force, for the window's close (it finishes stopping it, bounded).
+    pub fn take_forced(&mut self) -> Option<ForcedStop> {
+        self.forced.take()
+    }
+}
+
 /// The service as the app sees it; dropping it stops the daemon if the app started it.
 pub struct Service {
     child: Option<Child>,
@@ -331,8 +387,12 @@ impl Service {
     /// kill if it does not leave in time.
     pub fn stop(&mut self) {
         let Some(mut child) = self.child.take() else { return };
-        // SAFETY: kill(2) with the pid of our own live child and a plain signal number.
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        // SAFETY: kill(2) with the pid of our own live child and plain signal numbers. SIGCONT too: a service that was
+        // stopped (frozen, SIGSTOP) takes no other signal, and would never finish its file
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            libc::kill(child.id() as libc::pid_t, libc::SIGCONT);
+        }
         // (letting go of our end of the pair says the same: the daemon stops when its app is gone)
         drop(self.owner.take());
         let end = Instant::now() + STOP_TIMEOUT;
@@ -777,6 +837,41 @@ mod tests {
         let theirs = Service { child: None, secret: None, owner: None, daemon: Some((1, 1)) };
         assert!(ForcedStop::start(theirs, t, Duration::ZERO).is_err());
         next.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window's decisions: a running service is used only at the first start (never again: round 22's hostile
+    /// program); no start again while a stop by force is under way, nor while the window's own service exists, and the
+    /// due start is kept for when it may; the forced stop's end starts the restart wait.
+    #[test]
+    fn the_windows_service_decisions() {
+        let dir = scratch("lifecycle");
+        let mut l = Lifecycle::default();
+        assert!(l.starting(), "the first start may use a running service");
+        assert!(!l.starting() && !l.starting(), "never again");
+        let t = Instant::now();
+        l.restarts.gone(t);
+        assert!(!l.restart_due(t + Restarts::MOST, true), "the window's own still exists");
+        let stubborn = own(&dir, "trap '' TERM; while :; do sleep 0.05; done");
+        assert!(l.force_stop(stubborn, t, Duration::from_millis(200)).is_ok());
+        assert!(l.forcing());
+        let second = own(&dir, "sleep 30");
+        let second = l.force_stop(second, t, Duration::ZERO).expect_err("one at a time");
+        assert!(!l.restart_due(t + Restarts::MOST, false), "never during a stop by force");
+        let end = Instant::now() + Duration::from_secs(10);
+        let why = loop {
+            if let Some(w) = l.poll_forced(Instant::now()) {
+                break w;
+            }
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(why.contains(&libc::SIGKILL.to_string()), "{why}");
+        assert!(!l.forcing());
+        let now = Instant::now();
+        assert!(!l.restart_due(now, false), "the restart wait starts at its end");
+        assert!(l.restart_due(now + Restarts::MOST, false));
+        drop(second);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

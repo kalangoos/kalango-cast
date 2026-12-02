@@ -137,11 +137,13 @@ struct App {
     socket: PathBuf,
     service: Arc<Mutex<Option<Service>>>,
     /// Starting the app's own service again after it went away (with backoff).
-    restarts: RefCell<daemon::Restarts>,
+    lifecycle: RefCell<daemon::Lifecycle>,
     /// The app's own service being stopped by force (taken out of `service`): no other is started meanwhile.
-    forced: RefCell<Option<daemon::ForcedStop>>,
     /// The window looked for its service once already (a running one is adopted only the first time).
-    started_once: Cell<bool>,
+    /// Closing: the recording and the service are being finished off the GTK thread.
+    closing: Cell<bool>,
+    /// That is done: the window may really close.
+    closed: Cell<bool>,
     secret: client::Credential,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
@@ -298,9 +300,9 @@ fn build(application: &gtk::Application) {
         link,
         socket,
         service: Arc::new(Mutex::new(None)),
-        restarts: RefCell::new(daemon::Restarts::default()),
-        forced: RefCell::new(None),
-        started_once: Cell::new(false),
+        lifecycle: RefCell::new(daemon::Lifecycle::default()),
+        closing: Cell::new(false),
+        closed: Cell::new(false),
         dialog_enter: Rc::new(Cell::new(false)),
         secret,
         sources_busy: Arc::new(AtomicBool::new(false)),
@@ -420,11 +422,15 @@ impl App {
             app.refresh_sources_if_idle();
             glib::ControlFlow::Continue
         });
-        // closing: finish a running recording first, stop a daemon we started
+        // closing: the window goes at once; a running recording is finished and the service the window started is
+        // stopped off the GTK thread, and the app ends once that is done (bounded)
         let app = self.clone();
         self.w.window.connect_close_request(move |_| {
+            if app.closed.get() {
+                return glib::Propagation::Proceed;
+            }
             app.shutdown();
-            glib::Propagation::Proceed
+            glib::Propagation::Stop
         });
         // a signal (the script stopping us, the terminal it runs in closing: SIGHUP) does the same; one that whoever started
         // us ignores (nohup's SIGHUP, the SIGINT of a job a script put in the background) stays ignored
@@ -435,7 +441,6 @@ impl App {
             let app = self.clone();
             glib::unix_signal_add_local(sig, move || {
                 app.shutdown();
-                app.w.window.close();
                 glib::ControlFlow::Break
             });
         }
@@ -443,14 +448,36 @@ impl App {
         self.apply_profile_switches();
     }
 
-    fn shutdown(&self) {
-        if self.model.borrow().is_recording() {
-            // blocking on purpose: the file must be finished before the window is gone
-            let _ = client::call(&self.socket, "record.stop", json!({}), Duration::from_secs(15));
+    /// Closing: the window is hidden at once (never a frozen window); off the GTK thread, a running recording is
+    /// finished (the service the window started finishes it as it stops: SIGTERM and SIGCONT, so even a frozen one
+    /// does; one it did not start is asked with `record.stop`), the service is stopped, and then the window really
+    /// closes (the app ends). Every wait there is bounded.
+    fn shutdown(self: &Rc<Self>) {
+        if self.closing.replace(true) {
+            return;
         }
-        if let Some(mut s) = self.service.lock().ok().and_then(|mut s| s.take()) {
-            s.stop();
-        }
+        self.w.window.set_visible(false);
+        let recording = self.model.borrow().is_recording() || self.model.borrow().service_recording.is_some();
+        let svc = self.service.lock().ok().and_then(|mut s| s.take());
+        let forced = self.lifecycle.borrow_mut().take_forced();
+        let socket = self.socket.clone();
+        let (tx, rx) = async_channel::bounded::<()>(1);
+        let _ = std::thread::Builder::new().name("cast-close".into()).spawn(move || {
+            let ours = svc.as_ref().is_some_and(Service::started_by_app);
+            if recording && !ours {
+                let _ = client::call(&socket, "record.stop", json!({}), Duration::from_secs(15));
+            }
+            // (dropping a service stops it if the window started it: SIGTERM and SIGCONT, a bounded wait, then a kill)
+            drop(forced);
+            drop(svc);
+            let _ = tx.send_blocking(());
+        });
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let _ = rx.recv().await;
+            app.closed.set(true);
+            app.w.window.close();
+        });
     }
 
     fn apply_profile_switches(&self) {
@@ -464,7 +491,7 @@ impl App {
     fn start_service(self: &Rc<Self>) {
         self.dispatch_quiet_connecting();
         // a service found running is used only at the window's very first start; after that, only its own
-        let adopt = !self.started_once.replace(true);
+        let adopt = self.lifecycle.borrow_mut().starting();
         let (tx, slot, socket, secret) = (self.tx.clone(), self.service.clone(), self.socket.clone(), self.secret.clone());
         let _ = std::thread::Builder::new().name("cast-service".into()).spawn(move || {
             // the event connection (already waiting) registers the moment this knows the daemon
@@ -489,7 +516,7 @@ impl App {
             daemon_ready |= matches!(msg, Msg::DaemonReady);
             match &msg {
                 Msg::DaemonReady => {
-                    if self.restarts.borrow_mut().ready(Instant::now()) {
+                    if self.lifecycle.borrow_mut().restarts.ready(Instant::now()) {
                         // the service is back: what the one that went away left unfinished is finished (once no one can
                         // be writing it any more)
                         glib::timeout_add_local_once(crate::recovery::QUIET_FOR + Duration::from_secs(1), crate::recovery::rescan);
@@ -499,7 +526,7 @@ impl App {
                 }
                 // not there (a service the app did not start died too, or none was ever found): looked for again, and the
                 // app's own started if none answers, with a growing wait
-                Msg::DaemonUnavailable(_) => self.restarts.borrow_mut().failed(Instant::now()),
+                Msg::DaemonUnavailable(_) => self.lifecycle.borrow_mut().restarts.failed(Instant::now()),
                 _ => {}
             }
             profile_changed |= matches!(msg, Msg::SelectProfile(_));
@@ -566,15 +593,22 @@ impl App {
             Effect::DenyAndBlock(token) => {
                 let _ = self.link.deny_and_block(&token);
             }
+            Effect::Cancel(id) => {
+                // (the request was this window's process's: the service lets only it withdraw it)
+                let _ = std::thread::Builder::new().name("cast-cancel".into()).spawn(move || {
+                    let _ = client::call(&socket, "consent.cancel", json!({"request_id": id}), Duration::from_secs(5));
+                });
+            }
             Effect::KillService => {
                 // that very service is taken out of the slot and stopped (asked, then killed through its own Child if
                 // it does not go); its end is seen on the tick (ServiceExited: said, and only then another started)
-                if self.forced.borrow().is_some() {
+                if self.lifecycle.borrow().forcing() {
                     return;
                 }
                 let Some(svc) = self.service.lock().ok().and_then(|mut s| s.take()) else { return };
-                match daemon::ForcedStop::start(svc, Instant::now(), daemon::ForcedStop::GRACE) {
-                    Ok(f) => *self.forced.borrow_mut() = Some(f),
+                let stopping = self.lifecycle.borrow_mut().force_stop(svc, Instant::now(), daemon::ForcedStop::GRACE);
+                match stopping {
+                    Ok(()) => {}
                     // not the window's to stop: left as it was
                     Err(svc) => {
                         if let Ok(mut s) = self.service.lock() {
@@ -650,19 +684,16 @@ impl App {
             why
         });
         // the one being stopped by force: its own end, and only then another is started
-        let forced_end = self.forced.borrow_mut().as_mut().and_then(|f| f.poll(now));
-        let gone = gone.or_else(|| {
-            forced_end.inspect(|_| {
-                self.forced.borrow_mut().take();
-            })
-        });
-        if let Some(why) = gone {
-            self.restarts.borrow_mut().gone(now);
+        if gone.is_some() {
+            self.lifecycle.borrow_mut().restarts.gone(now);
+        }
+        let forced_end = self.lifecycle.borrow_mut().poll_forced(now);
+        if let Some(why) = gone.or(forced_end) {
             self.dispatch(Msg::ServiceExited(why));
         }
         // (never a second service while the app's own is still there, even frozen: it is waited for, or stopped)
-        let own_alive = self.forced.borrow().is_some() || self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::started_by_app));
-        if self.restarts.borrow_mut().due(now) && !own_alive {
+        let own_alive = self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::started_by_app));
+        if self.lifecycle.borrow_mut().restart_due(now, own_alive) {
             self.start_service();
         }
         let (shown, awaiting) = {
@@ -1765,6 +1796,7 @@ mod tests {
             file: format!("\"/{}/{}.mp4\"", "\\\\".repeat(2000), "\\\\".repeat(251)),
             iso_audio: "um por som, ao lado do arquivo (substituindo os de mesmo nome)".into(),
             replay: format!("os últimos 600 s na memória (não no disco), salvos como clipe só quando pedirem {}", long(100)),
+            window: false,
         };
         let what = format!(
             "Modo: arquivo novo\nArquivo: {}\nFonte: {}\nSom do computador: {}\nMicrofone: {}\nVídeo: H.264, 60 qps\nPasta: {}",

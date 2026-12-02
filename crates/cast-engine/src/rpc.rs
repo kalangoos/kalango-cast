@@ -489,6 +489,9 @@ pub struct Facts {
     pub iso_audio: String,
     /// The last seconds kept in memory, when asked (empty otherwise).
     pub replay: String,
+    /// The request came from the window itself (the app that started this daemon, or the registered handler's own
+    /// process): the server's word, from the identity of the connection, for the window to tell its own request.
+    pub window: bool,
 }
 
 /// A callback for [`Event`]s. `kalango-castd` prints them on its terminal; a shell can show an indicator.
@@ -1456,6 +1459,7 @@ fn event_json(e: &Event) -> Value {
                 "file": facts.file,
                 "iso_audio": facts.iso_audio,
                 "replay": facts.replay,
+                "window": facts.window,
             });
             json!({"type": "consent_requested", "request_id": request_id, "what": what, "facts": facts, "token": token, "ttl_s": ttl.as_secs()})
         }
@@ -1730,6 +1734,7 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>) -> Facts {
         file: quote(&o.path.to_string_lossy()),
         iso_audio,
         replay,
+        window: false,
     }
 }
 
@@ -2193,6 +2198,7 @@ impl Daemon {
                         // checked against the process that connected only with its pidfd; said so otherwise
                         let verified = ctx.is_some_and(|c| c.pidfd.is_some());
                         facts.program = program_of(requester, from_window, exe.as_ref(), verified);
+                        facts.window = from_window;
                         (describe_request(&facts.program, &o, shown, exists), facts)
                     }
                 };
@@ -5942,6 +5948,8 @@ mod tests {
                 "file": quote(&dir.join("a.mp4").to_string_lossy()),
                 "iso_audio": "",
                 "replay": "",
+                // (a request without a connection is not the window's)
+                "window": false,
             })
         );
         let what = ev["what"].as_str().unwrap();
@@ -5957,6 +5965,16 @@ mod tests {
         // a different request has a different id
         let other = start(&d, &start_params(&dir.join("b.mp4")));
         assert_ne!(other["error"]["data"]["request_id"], id);
+        // the window's own request is said to be its own
+        let r = call_from(&d, &ui, "record.start", start_params(&dir.join("c.mp4")));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        let ev2 = loop {
+            let e = next_event(&mut ui_in);
+            if e["type"] == "consent_requested" && e["facts"]["file"].as_str().is_some_and(|f| f.contains("c.mp4")) {
+                break e;
+            }
+        };
+        assert_eq!(ev2["facts"]["window"], true, "{ev2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

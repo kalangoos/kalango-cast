@@ -600,5 +600,7 @@
   "Nothing was recorded in it (it stopped before its first piece): removed": "Nada foi gravado nele (parou antes do primeiro pedaço): removido",
   "Empty: nothing was recorded in it (left there; kalango-cast recover removes it)": "Vazio: nada foi gravado nele (ficou lá; o kalango-cast recover o remove)",
   "Removed": "Removido",
-  "Empty": "Vazio"
+  "Empty": "Vazio",
+  "PAUSED · the service is not answering…": "PAUSADO · o serviço não responde…",
+  "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed).": "O serviço de gravação que não respondia foi parado. O que ele gravou está em {path} (a página Gravação o termina, se preciso)."
 }

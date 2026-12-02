@@ -95,6 +95,8 @@ pub struct RequestFacts {
     pub iso_audio: String,
     /// The last seconds kept in memory, when asked (empty otherwise).
     pub replay: String,
+    /// The service says the request came from this window (by the connection's identity): never "another program".
+    pub window: bool,
 }
 
 /// Whether the service is there.
@@ -314,6 +316,8 @@ pub struct Preview {
 
 /// Everything that can happen to the model.
 #[derive(Clone, Debug)]
+// (a request with its facts is the large one: a handful a minute at most, moved once into the model)
+#[allow(clippy::large_enum_variant)]
 pub enum Msg {
     DaemonReady,
     DaemonUnavailable(String),
@@ -412,6 +416,8 @@ pub enum Effect {
     /// Deny, and the program that asked is not asked again while the service runs.
     DenyAndBlock(String),
     StopRecording,
+    /// Withdraws a request of this window's that it no longer waits for (`consent.cancel`).
+    Cancel(String),
     /// Stops the app's own service by force (it stopped answering for long): SIGTERM, then SIGKILL.
     KillService,
 }
@@ -482,6 +488,9 @@ pub struct Model {
     pub status_asked: Option<Instant>,
     /// The notice says the service is gone or being looked for (it goes when a service answers again).
     pub service_notice: bool,
+    /// The file the service stopped by force was recording (said again, without "being started again", once a new
+    /// service answers).
+    pub stopped_file: Option<String>,
     /// What the recording in progress captures, as its status says: (the computer's sound, the microphone).
     pub capture_now: Option<(bool, bool)>,
 }
@@ -517,6 +526,7 @@ impl Default for Model {
             stopping_service: false,
             status_asked: None,
             service_notice: false,
+            stopped_file: None,
             capture_now: None,
         }
     }
@@ -563,7 +573,11 @@ impl Model {
     pub fn indicator(&self) -> (&'static str, bool) {
         let recording = matches!(self.phase, Phase::Recording | Phase::Stopping) || self.service_recording.is_some();
         if self.silent.is_some() && recording {
-            return (tr("REC · the service is not answering…"), true);
+            return if self.paused() {
+                (tr("PAUSED · the service is not answering…"), true)
+            } else {
+                (tr("REC · the service is not answering…"), true)
+            };
         }
         match &self.phase {
             Phase::Recording if self.stats.paused => (tr("PAUSED"), true),
@@ -631,7 +645,11 @@ impl Model {
             return None;
         }
         let own = self.own_request.as_deref().filter(|_| self.phase == Phase::AwaitingConsent);
-        own.and_then(|id| self.requests.iter().find(|r| r.request_id == id)).map(|r| (r, true)).or_else(|| self.requests.first().map(|r| (r, false)))
+        // ours: the id our start was given, and (when the service says who asked) the service says it was this window
+        let ours = |r: &ConsentRequest| r.facts.as_ref().is_none_or(|f| f.window);
+        own.and_then(|id| self.requests.iter().find(|r| r.request_id == id && ours(r)))
+            .map(|r| (r, true))
+            .or_else(|| self.requests.first().map(|r| (r, false)))
     }
 
     fn drop_request(&mut self, id: &str) {
@@ -766,6 +784,15 @@ impl Model {
                 if std::mem::take(&mut self.service_notice) {
                     self.notice = None;
                 }
+                // the stop by force is over: what it left is still said, the restart no more
+                if let Some(path) = self.stopped_file.take() {
+                    self.notice = Some(trf(
+                        "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed).",
+                        &[("path", path)],
+                    ));
+                } else if self.notice.as_deref() == Some(tr("The recording service that did not answer was stopped. It is being started again.")) {
+                    self.notice = None;
+                }
             }
             Msg::DaemonUnavailable(why) | Msg::ServiceExited(why) if self.stopping_service => {
                 // the service the person asked to stop is gone: that is what was asked (said until its process is seen
@@ -790,8 +817,9 @@ impl Model {
                     Some(path) => {
                         self.notice = Some(trf(
                             "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed). It is being started again.",
-                            &[("path", path)],
-                        ))
+                            &[("path", path.clone())],
+                        ));
+                        self.stopped_file = Some(path);
                     }
                     None if self.notice.as_deref().is_none_or(|n| !n.contains('/')) => {
                         self.notice = Some(tr("The recording service that did not answer was stopped. It is being started again.").to_string())
@@ -901,6 +929,18 @@ impl Model {
                 }
             }
             Msg::ConsentRequested(req) => {
+                // the service says this window asked, but the window no longer waits for that request (it gave up: the
+                // service answered too late, a frozen service let go): withdrawn, never shown (as another program's or
+                // at all)
+                let from_window = req.facts.as_ref().is_some_and(|f| f.window);
+                let waited = match self.phase {
+                    Phase::Starting => true,
+                    Phase::AwaitingConsent => self.own_request.as_deref().is_none_or(|id| id == req.request_id),
+                    _ => false,
+                };
+                if from_window && !waited {
+                    return vec![Effect::Cancel(req.request_id)];
+                }
                 // a recording is running: the daemon refuses a second one before it asks anyone
                 if !matches!(self.phase, Phase::Recording | Phase::Stopping) {
                     self.drop_request(&req.request_id);
@@ -1414,12 +1454,62 @@ mod tests {
         assert!(!k.stopping_service);
         let n = k.notice.clone().unwrap_or_default();
         assert!(n.contains("/v/aula.mp4") && !n.contains("signal 9") && !matches!(k.phase, Phase::Error(_)), "{n}");
+        // a new service answers: the file is still said, the restart no more
+        k.update(Msg::DaemonReady);
+        assert_eq!(
+            k.notice.as_deref(),
+            Some(
+                trf(
+                    "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed).",
+                    &[("path", "/v/aula.mp4".into())]
+                )
+                .as_str()
+            )
+        );
+        // paused and silent: said paused
+        let mut p = m.clone();
+        p.phase = Phase::Recording;
+        p.stats.paused = true;
+        p.silent = Some((Instant::now(), "x".into()));
+        assert_eq!(p.indicator(), (tr("PAUSED · the service is not answering…"), true));
         m.stopping_service = false;
         // it answers again: as before
         m.update(Msg::Status(json!({"recording": true, "path": "/v/aula.mp4"})));
         assert!(m.silent.is_none() && m.status_wait().is_zero());
         assert_ne!(m.indicator().0, tr("REC · the service is not answering…"));
         assert!(m.indicator().1);
+    }
+
+    /// The service says which request is the window's own (round 23: a request of the window answered after it gave up
+    /// was shown as "another program's"): one it no longer waits for is withdrawn, never shown; one it waits for is its
+    /// own; one the service says is not the window's is never shown as its own, whatever its id.
+    #[test]
+    fn the_services_word_tells_the_windows_own_request() {
+        let t0 = Instant::now();
+        let windows = |id: &str, window: bool| {
+            let mut r = req(id, "t", t0);
+            r.facts = Some(RequestFacts { program: "pid 1 · Kalango Cast".into(), window, ..RequestFacts::default() });
+            r
+        };
+        // given up (a start that failed after 40 s without an answer): the late request is withdrawn
+        let mut m = ready();
+        m.phase = Phase::Error("o serviço não respondeu".into());
+        assert_eq!(m.update(Msg::ConsentRequested(windows("late", true))), vec![Effect::Cancel("late".into())]);
+        assert!(m.requests.is_empty() && m.consent_dialog().is_none(), "never shown");
+        // waiting for another one of its own: that late one is withdrawn too
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("mine")));
+        assert_eq!(m.update(Msg::ConsentRequested(windows("old", true))), vec![Effect::Cancel("old".into())]);
+        // the one it waits for: its own
+        assert!(m.update(Msg::ConsentRequested(windows("mine", true))).is_empty());
+        assert!(m.consent_dialog().is_some_and(|(r, own)| r.request_id == "mine" && own));
+        // the same id, but the service says another program asked: not its own
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("x")));
+        m.update(Msg::ConsentRequested(windows("x", false)));
+        assert!(m.consent_dialog().is_some_and(|(_, own)| !own));
     }
 
     /// The status is the truth over a pushed event: a "recording_started" that the status asked afterwards does not
