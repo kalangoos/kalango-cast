@@ -269,6 +269,20 @@ mod tests {
         dir
     }
 
+    /// Starts the service from a stand-in this test has just written, as the app does; again while the file is "busy":
+    /// a child another test thread starts at that moment holds a copy of the descriptor that wrote it until that child's
+    /// exec, and the kernel does not run a file open for writing (ETXTBSY). Only a test runs a program it just wrote.
+    fn ensure_running_written(sock: &Path, bin: &Path) -> Result<Service, String> {
+        let busy = std::io::Error::from_raw_os_error(libc::ETXTBSY).to_string();
+        let end = Instant::now() + Duration::from_secs(2);
+        loop {
+            match Service::ensure_running(sock, Some(bin)) {
+                Err(e) if e.contains(&busy) && Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+                r => return r,
+            }
+        }
+    }
+
     #[test]
     fn a_daemon_that_is_already_running_is_used_and_never_stopped() {
         let dir = scratch("running");
@@ -395,7 +409,7 @@ mod tests {
             })
         };
         let t = Instant::now();
-        let r = Service::ensure_running(&sock, Some(&child));
+        let r = ensure_running_written(&sock, &child);
         impostor.join().unwrap();
         let e = r.err().expect("another process at the socket is never the service");
         assert_eq!(e, client::impostor().message());
@@ -446,7 +460,7 @@ mod tests {
         std::fs::write(&bin, format!("#!/bin/bash\nread -r _ _ _ _ pgid _ < /proc/$$/stat; echo \"$pgid $$\" > {}\nexit 1\n", seen.display()))
             .unwrap();
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        assert!(Service::ensure_running(&sock, Some(&bin)).is_err());
+        assert!(ensure_running_written(&sock, &bin).is_err());
         let text = std::fs::read_to_string(&seen).unwrap();
         let (pgid, pid) = text.trim().split_once(' ').unwrap();
         assert_eq!(pgid, pid, "the leader of its own group: {text}");
