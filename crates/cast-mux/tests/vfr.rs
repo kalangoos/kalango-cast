@@ -163,3 +163,71 @@ fn still_screen_video_only() {
 fn still_screen_with_sound() {
     judge("stillmic", Shape::Still, true, 40, 120, 1..3);
 }
+
+/// What the recovery says plays is what ffmpeg reads, for every shape (round 27: a still screen with sound was said
+/// 24.19 s where ffprobe read 28.22). Needs ffprobe.
+#[test]
+#[ignore]
+fn said_duration_is_what_ffprobe_reads() {
+    let mut off = Vec::new();
+    let mut n = 0;
+    for (name, shape, mic) in
+        [("ff-still", Shape::Still, false), ("ff-stillmic", Shape::Still, true), ("ff-desk", Shape::Desktop, true), ("ff-cfr", Shape::Cfr(30), true)]
+    {
+        for (c, p) in run(name, shape, mic, 40, 60, 7, 6) {
+            let Ok(r) = cast_mux::recover::finish_interrupted(&p, &p.with_extension("keep")) else { continue };
+            let out = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-show_entries", "format=duration:stream=start_time,duration", "-of", "compact"])
+                .arg(&p)
+                .output()
+                .expect("ffprobe");
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            let read: f64 = text.rsplit("duration=").next().and_then(|d| d.trim().parse().ok()).unwrap_or(f64::NAN);
+            n += 1;
+            if read.is_nan() || (r.duration_s - read).abs() > 0.05 {
+                off.push(format!("{name} crash {c}: said {} ffprobe {text}", r.duration_s));
+            }
+        }
+    }
+    assert!(n > 10 && off.is_empty(), "{n} compared: {off:#?}");
+}
+
+/// A still screen whose first frame comes 4 s in: its picture is on screen from the start (the track starts at 0), so
+/// a player's length is the recording's (round 27: players added the 4 s, 28.22 s read for 24.19 s recorded).
+#[test]
+fn the_first_frame_is_on_screen_from_the_start() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vfr").join("late-first-frame.mp4");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let config = Config {
+        video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
+        audio: vec![AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }],
+        fragment_ns: 2_000_000_000,
+        sync: false,
+    };
+    let mut w = Writer::create(&path, &config, false).unwrap();
+    let mut sample = Vec::new();
+    let mut audio_at = 0u64;
+    for (k, pts) in [4_000_000_000u64, 8_000_000_000, 12_000_000_000, 16_000_000_000].into_iter().enumerate() {
+        while audio_at < pts {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe, 1], audio_at, 960).unwrap();
+            audio_at += 20_000_000;
+        }
+        let mut au = vec![0, 0, 0, 1, 0x65];
+        au.extend([k as u8 + 1; 40]);
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, pts, true).unwrap();
+    }
+    w.finish().unwrap();
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    let video = i.video().unwrap();
+    assert_eq!(video.first_ticks, Some(0), "{i:?}");
+    // (the last frame keeps the length the ones before had: 4 s)
+    assert!((i.duration_s() - 20.0).abs() < 0.1, "{}", i.duration_s());
+    if let Ok(out) =
+        std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(&path).output()
+    {
+        let read: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(f64::NAN);
+        assert!((read - i.duration_s()).abs() < 0.05, "ffprobe {read} s, the file {} s", i.duration_s());
+    }
+}

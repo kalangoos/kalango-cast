@@ -440,7 +440,10 @@ impl Writer {
             self.flush()?;
         }
         let t = &mut self.tracks[vi];
-        t.held = Some((ticks.max(t.end_ticks), keyframe));
+        // the first picture is on screen from the recording's start (a still screen sends its first frame late: its
+        // track would start seconds in, and players would add that to its length: round 27)
+        let first = t.count == 0 && t.base_ticks.is_none();
+        t.held = Some((if first { 0 } else { ticks.max(t.end_ticks) }, keyframe));
         t.held_data.clear();
         t.held_data.extend_from_slice(data);
         Ok(())
