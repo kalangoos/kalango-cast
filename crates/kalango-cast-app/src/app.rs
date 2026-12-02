@@ -171,6 +171,10 @@ struct App {
     secret: Arc<Mutex<Option<String>>>,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
+    /// A `preview.status` is under way (the editor's background blur's time).
+    blur_busy: Arc<AtomicBool>,
+    /// The seconds counted (things asked every other second).
+    tick: Cell<u64>,
     /// The preview asked for again once the scene's changes rest (see [`App::preview_follows_soon`]).
     preview_timer: RefCell<Option<glib::SourceId>>,
 }
@@ -334,6 +338,8 @@ fn build(application: &gtk::Application) {
         secret,
         sources_busy: Arc::new(AtomicBool::new(false)),
         status_busy: Arc::new(AtomicBool::new(false)),
+        blur_busy: Arc::new(AtomicBool::new(false)),
+        tick: Cell::new(0),
         preview_timer: RefCell::new(None),
     });
     app.wire();
@@ -390,6 +396,32 @@ impl App {
         });
         let editor = self.w.scene_editor.clone();
         crate::caption_layer::on_state(move || editor.refresh());
+    }
+
+    /// The background blur's time per mask in the scene editor's preview (it shows it on the filter's card), asked
+    /// every other second while the editor shows the preview with a blur in it.
+    fn poll_preview_blur(self: &Rc<Self>) {
+        let showing = self.model.borrow().preview == crate::model::PreviewPhase::On;
+        if !showing || !self.w.scene_editor.is_watching() || !self.w.scene_editor.blurs() || self.blur_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(secret) = self.secret.lock().ok().and_then(|s| s.clone()) else {
+            self.blur_busy.store(false, Ordering::Release);
+            return;
+        };
+        let (socket, busy) = (self.socket.clone(), self.blur_busy.clone());
+        let (tx, rx) = async_channel::bounded::<serde_json::Value>(1);
+        let _ = std::thread::Builder::new().name("cast-preview-status".into()).spawn(move || {
+            let v = client::call(&socket, "preview.status", json!({"secret": secret}), Duration::from_secs(3)).unwrap_or_default();
+            let _ = tx.send_blocking(v);
+        });
+        let editor = self.w.scene_editor.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(v) = rx.recv().await {
+                editor.set_blur_times(&v["background_blur"]);
+            }
+            busy.store(false, Ordering::Release);
+        });
     }
 
     fn wire(self: &Rc<Self>) {
@@ -639,6 +671,10 @@ impl App {
             Msg::PreviewClicked | Msg::PreviewStarted { .. } => self.w.scene_editor.set_problem(None),
             _ => {}
         }
+        // the background blur's time per mask, as the recording says it (the editor's filter card shows it)
+        if let Msg::Status(v) = &msg {
+            self.w.scene_editor.set_blur_times(&v["background_blur"]);
+        }
         let daemon_ready = matches!(msg, Msg::DaemonReady);
         let profile_changed = matches!(msg, Msg::SelectProfile(_));
         let effects = self.model.borrow_mut().update(msg);
@@ -787,6 +823,10 @@ impl App {
             }
         }
         self.update_countdown(now);
+        if !recording && self.tick.get() % 2 == 0 {
+            self.poll_preview_blur();
+        }
+        self.tick.set(self.tick.get().wrapping_add(1));
     }
 
     /// An obs-websocket request the studio answers.

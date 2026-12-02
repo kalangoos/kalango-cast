@@ -436,6 +436,8 @@ pub struct Editor {
     /// besides `layer` (Ctrl+click: what "Group" groups).
     group: Cell<Option<u32>>,
     more: RefCell<Vec<usize>>,
+    /// The background blur's time per mask of each source blurred now, as the engine says it (its source, ms).
+    blur_ms: RefCell<Vec<(serde_json::Value, f64)>>,
     /// Called after each change (the app redraws the Studio's scenes).
     changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Set while the widgets are filled from the state (their signals are not the person's).
@@ -635,6 +637,45 @@ impl Editor {
         self.layer.set(picked.last().copied());
         *self.more.borrow_mut() = picked[..picked.len().saturating_sub(1)].to_vec();
         self.refresh();
+    }
+
+    /// Whether a layer of the scene shown blurs its background (the app asks the preview how long a mask takes).
+    pub fn blurs(&self) -> bool {
+        self.layers().iter().any(|l| l.background_blur.is_some_and(|b| b.on))
+    }
+
+    /// The background blur's time per mask of each source blurred now (`background_blur` of `record.status` or
+    /// `preview.status`): the filter's card says it.
+    pub fn set_blur_times(self: &Rc<Self>, v: &serde_json::Value) {
+        let now: Vec<(serde_json::Value, f64)> = v
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|b| b["masks"].as_u64().unwrap_or(0) > 0)
+                    .filter_map(|b| Some((b["source"].clone(), b["mask_ms"].as_f64().filter(|m| m.is_finite() && *m > 0.0)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let changed = {
+            let mut held = self.blur_ms.borrow_mut();
+            let round = |v: &[(serde_json::Value, f64)]| v.iter().map(|(s, m)| (s.clone(), m.round() as i64)).collect::<Vec<_>>();
+            let changed = round(&held) != round(&now);
+            *held = now;
+            changed
+        };
+        if changed && !self.filling.get() {
+            let l = self.layer.get().and_then(|i| self.layers().get(i).cloned());
+            self.fill_filters(l.as_ref(), self.editable.get());
+        }
+    }
+
+    /// The background blur's time per mask of `l`'s source, when the engine said it.
+    fn blur_ms_of(&self, l: &SceneLayer) -> Option<f64> {
+        if !l.source.is_video() {
+            return None;
+        }
+        let source = crate::scenes::resolve_source(&l.source, &self.sources.borrow())?;
+        self.blur_ms.borrow().iter().find(|(s, _)| *s == source).map(|(_, ms)| *ms)
     }
 
     /// Changes the collection with `f` (true: it changed), kept as an undo step, saved, shown.
@@ -1423,7 +1464,12 @@ impl Editor {
             // a camera's, a screen's or a window's layer: a picture has no person to find
             match l.background_blur {
                 Some(b) => {
-                    let sub = trf("Local model · strength {n} %", &[("n", ((b.strength * 100.0).round() as i32).to_string())]);
+                    // the design's "Modelo local · 18 ms": the real time of a mask while it runs (the preview's or the
+                    // recording's), its strength until then
+                    let sub = match self.blur_ms_of(l).filter(|_| b.on) {
+                        Some(ms) => trf("Local model · {ms} ms", &[("ms", (ms.round() as i64).to_string())]),
+                        None => trf("Local model · strength {n} %", &[("n", ((b.strength * 100.0).round() as i32).to_string())]),
+                    };
                     w.filters.append(&self.filter_card(tr("Background blur"), &sub, b.on, Filter::Blur));
                 }
                 None if l.source.is_video() => menu.append(Some(tr("Background blur")), Some("ed.add-filter::blur")),
@@ -2157,6 +2203,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         format: Cell::new(Format::Landscape),
         group: Cell::new(None),
         more: RefCell::new(Vec::new()),
+        blur_ms: RefCell::new(Vec::new()),
         changed: RefCell::new(None),
         filling: Cell::new(false),
         refresh_pending: Cell::new(false),
