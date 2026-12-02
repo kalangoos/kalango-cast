@@ -131,24 +131,62 @@ fn pidfd_alive(fd: &std::os::fd::OwnedFd) -> bool {
 }
 
 /// The process at the other end of a connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub pid: u32,
     pub uid: u32,
     /// When it started (clock ticks since boot), when known for sure: with its pid, who it is.
     pub start: Option<u64>,
+    /// The executable it ran when the service accepted the connection (`None`: it does not let it be seen).
+    pub exe: Option<Exe>,
 }
 
-/// Who is at the other end of `stream`: its uid and pid (`SO_PEERCRED`, as when it connected) and when that process
-/// started (`/proc/<pid>/stat`). /proc names a pid, not a process: had the peer ended and its pid gone to another
-/// process, the start read would be the other's. With a pidfd of the very process that connected (`SO_PEERPIDFD`), the
-/// start is kept only if that process is still alive after the read (then the pid was still its own, and /proc spoke
-/// of it); without one (a kernel before 6.5), it is taken as read.
+/// The executable a process runs, as the kernel says: its path (`/proc/<pid>/exe`) and which file it is (device and
+/// inode, so another file put at the same path later is another executable).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exe {
+    pub path: String,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// What process `pid` runs now. `None` when it cannot be told: no such process, or one that hides it (a process that set
+/// `PR_SET_DUMPABLE` to 0, or another user's), or one that ran another executable while it was read. A pid names a
+/// process only with its start: callers check it around this read.
+pub fn exe_of(pid: u32) -> Option<Exe> {
+    let link = format!("/proc/{pid}/exe");
+    let before = std::fs::metadata(&link).ok()?;
+    let path = std::fs::read_link(&link).ok()?;
+    let after = std::fs::metadata(&link).ok()?;
+    ((before.dev(), before.ino()) == (after.dev(), after.ino())).then(|| Exe {
+        path: path.to_string_lossy().into_owned(),
+        dev: after.dev(),
+        ino: after.ino(),
+    })
+}
+
+/// What the process `(pid, start)` runs now: `None` also when the pid is no longer that process.
+fn exe_now(pid: u32, start: u64) -> Option<Exe> {
+    if process_start(pid) != Some(start) {
+        return None;
+    }
+    let exe = exe_of(pid);
+    (process_start(pid) == Some(start)).then_some(exe).flatten()
+}
+
+/// Who is at the other end of `stream`: its uid and pid (`SO_PEERCRED`, as when it connected), when that process
+/// started (`/proc/<pid>/stat`), and the executable it runs now, read at once when the service accepts the connection
+/// (before it can be told anything; a process that runs another one later is caught: see `record.start`). /proc names
+/// a pid, not a process: had the peer ended and its pid gone to another process, what was read would be the other's.
+/// With a pidfd of the very process that connected (`SO_PEERPIDFD`), what was read is kept only if that process is
+/// still alive after the read (then the pid was still its own, and /proc spoke of it); without one (a kernel before
+/// 6.5), it is taken as read.
 pub fn peer_process(stream: &UnixStream) -> Option<Peer> {
     let (pid, uid) = peer_cred(stream)?;
     let pidfd = peer_pidfd(stream);
-    let start = process_start(pid);
-    Some(Peer { pid, uid, start: still_theirs(start, pidfd.as_ref().map(pidfd_alive)) })
+    let exe = exe_of(pid);
+    let start = still_theirs(process_start(pid), pidfd.as_ref().map(pidfd_alive));
+    Some(Peer { pid, uid, exe: start.and(exe), start })
 }
 
 /// The start read from /proc, kept unless the process that connected was gone after the read (`alive_after`: `None`
@@ -413,6 +451,8 @@ struct Pending {
     /// Who asked (its process, by pid and start): the approval is for it, or for whoever shows the request's id (which
     /// only it was given).
     requester: Option<(u32, u64)>,
+    /// The executable it ran when it asked: the approval is used only by a process that runs that very file.
+    exe: Option<Exe>,
     created: Instant,
     approved: bool,
     wrong: u32,
@@ -429,6 +469,7 @@ struct Approval {
     /// The request's id and who asked: a restored approval stays theirs.
     id: String,
     requester: Option<(u32, u64)>,
+    exe: Option<Exe>,
 }
 
 /// The write side of a connection, shared between its own thread (replies) and the daemon (pushed events).
@@ -443,6 +484,8 @@ pub struct ConnCtx {
     /// When that process started (`/proc/<pid>/stat`, checked against a pidfd: see [`peer_process`]): with the pid,
     /// who it is (a pid given again to another process later is another one).
     start: Option<u64>,
+    /// The executable it ran when the connection was accepted (see [`peer_process`]).
+    exe: Option<Exe>,
     out: SharedOut,
 }
 
@@ -866,6 +909,7 @@ impl Daemon {
     /// The app that started this daemon (its end of the secret's socket pair, `SO_PEERCRED`): the window, also before
     /// it registers (places are kept for it, and its requests are the person's).
     pub fn with_owner(mut self, owner: Option<Peer>) -> Self {
+        let owner = owner.as_ref();
         self.owner = owner.and_then(|p| p.start.map(|s| (p.pid, s)));
         self
     }
@@ -1068,20 +1112,26 @@ fn requester_of(ctx: Option<&ConnCtx>) -> Option<(u32, u64)> {
     }
 }
 
-/// Who `requester` is, for the person: its pid first, then the executable the kernel says it runs (`/proc/<pid>/exe`,
-/// quoted, from its start, which only the folders it can write to can be; never its `comm` or arguments, which it sets
-/// itself), kept only if the process is still that one after the read
-/// (same start); the window, "Kalango Cast"; a process that cannot be told, "an unknown program".
-fn program_of(requester: Option<(u32, u64)>, window: bool) -> String {
-    let Some((pid, start)) = requester.filter(|(pid, _)| *pid > 0) else { return tr("an unknown program").to_string() };
+/// Who `requester` is, for the person: its pid, then the executable the kernel said it ran when the service accepted
+/// its connection (`exe`, quoted; never its `comm` or arguments, which it sets itself). `record.start` refuses a process
+/// that runs another executable by the time it asks, so this is also what runs when the person reads it. What it does
+/// not prove: a process may run another executable between connecting and the service accepting (a few microseconds;
+/// it then shows that one), and any program of the same person may start the program shown. The window, "Kalango Cast";
+/// a process that hides its executable (`PR_SET_DUMPABLE`), said plainly.
+fn program_of(requester: Option<(u32, u64)>, window: bool, exe: Option<&Exe>) -> String {
+    let Some((pid, _)) = requester.filter(|(pid, _)| *pid > 0) else { return tr("an unknown program").to_string() };
     if window {
         return trf("pid {pid} · Kalango Cast", &[("pid", pid.to_string())]);
     }
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().filter(|_| process_start(pid) == Some(start));
     match exe {
-        Some(exe) => trf("pid {pid} · {exe}", &[("exe", quote_short(&exe.to_string_lossy())), ("pid", pid.to_string())]),
-        None => trf("pid {pid} · an unknown program", &[("pid", pid.to_string())]),
+        Some(exe) => trf("pid {pid} · {exe}", &[("exe", quote_short(&exe.path)), ("pid", pid.to_string())]),
+        None => trf("pid {pid} · a program that does not let its executable be seen", &[("pid", pid.to_string())]),
     }
+}
+
+/// A process that runs another executable than the one it connected with (or asked with).
+fn program_changed() -> RpcError {
+    (-32000, tr("The program changed (it now runs another executable) after it connected or asked: nobody was asked, nothing is allowed").to_string())
 }
 
 /// When process `pid` started (clock ticks since boot, `/proc/<pid>/stat`'s 22nd field).
@@ -1458,6 +1508,7 @@ impl Daemon {
         facts: Facts,
         requester: Option<(u32, u64)>,
         shown_id: Option<&str>,
+        exe: Option<&Exe>,
     ) -> Result<Option<Approval>, RpcError> {
         if self.consent == Consent::Allow {
             return Ok(None);
@@ -1479,7 +1530,14 @@ impl Daemon {
                 // the request held for this program: approved, it is used (once); still waiting, no new code, no notice
                 Verdict::Held => {
                     if let Some(p) = slot.as_ref().filter(|p| p.approved) {
-                        let used = Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester };
+                        // used only by a process that runs the very executable that asked (one that ran another file
+                        // since, or another program that got the id, gets nothing: the approval is dropped)
+                        if p.exe.as_ref() != exe {
+                            *slot = None;
+                            return Err(program_changed());
+                        }
+                        let used =
+                            Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester, exe: p.exe.clone() };
                         *slot = None;
                         return Ok(Some(used));
                     }
@@ -1509,6 +1567,7 @@ impl Daemon {
                         facts: facts.clone(),
                         fingerprint: fingerprint.clone(),
                         requester,
+                        exe: exe.cloned(),
                         created: Instant::now(),
                         approved: false,
                         wrong: 0,
@@ -1609,6 +1668,7 @@ impl Daemon {
                     facts,
                     fingerprint,
                     requester: used.requester,
+                    exe: used.exe,
                     created: used.created,
                     approved: true,
                     wrong: 0,
@@ -1714,6 +1774,13 @@ impl Daemon {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
                 let requester = requester_of(ctx);
+                let from_window = self.is_window(requester);
+                // what the asking process runs now: the executable it connected with, or it is refused (a process that
+                // ran another file after connecting would be shown as that file while another one holds the socket)
+                let exe = ctx.and_then(|c| c.pid.zip(c.start)).and_then(|(pid, start)| exe_now(pid, start));
+                if !from_window && ctx.is_some_and(|c| c.exe != exe) {
+                    return Err(program_changed());
+                }
                 // a request_id is text or nothing at all (anything else is refused, never taken for "none")
                 let shown_id = match params.get("request_id") {
                     None => None,
@@ -1751,7 +1818,7 @@ impl Daemon {
                         // whether it would replace a recording: asked of the file system with a deadline
                         let exists = self.exists_within(&o.path, self.is_window(requester))?;
                         let mut facts = facts_of(&o, shown);
-                        facts.program = program_of(requester, self.is_window(requester));
+                        facts.program = program_of(requester, from_window, exe.as_ref());
                         (describe_request(&facts.program, &o, shown, exists), facts)
                     }
                 };
@@ -1791,7 +1858,7 @@ impl Daemon {
                 // the consent step decides again, with the lock (what the gate saw may have changed meanwhile)
                 let used = {
                     let _asking = lock(&self.asking);
-                    self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id)?
+                    self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id, exe.as_ref())?
                 };
                 // the devices it names, as they are now: one gone since the person allowed it is never replaced by the
                 // default device (the start fails, and the approval stays for a retry)
@@ -1997,8 +2064,8 @@ impl Daemon {
                 continue;
             }
             let peer = peer_process(&conn);
-            let pid = peer.map_or(0, |p| p.pid);
-            let window = self.is_window(peer.and_then(|p| p.start.map(|s| (p.pid, s))));
+            let pid = peer.as_ref().map_or(0, |p| p.pid);
+            let window = self.is_window(peer.as_ref().and_then(|p| p.start.map(|s| (p.pid, s))));
             let refused = {
                 let mut places = lock(&self.places);
                 // places are kept for the window only where there is one (a daemon the app started)
@@ -2035,9 +2102,10 @@ impl Daemon {
         // who is at the other end (`peer_process`, when it connected): the process (pid and start) a person's approval is for
         let ctx = ConnCtx {
             id: self.next_conn.fetch_add(1, Ordering::Relaxed),
-            uid: peer.map(|p| p.uid),
-            pid: peer.map(|p| p.pid),
-            start: peer.and_then(|p| p.start),
+            uid: peer.as_ref().map(|p| p.uid),
+            pid: peer.as_ref().map(|p| p.pid),
+            start: peer.as_ref().and_then(|p| p.start),
+            exe: peer.and_then(|p| p.exe),
             out: out.clone(),
         };
         // a panic while serving ends this connection only, and it stops being the handler
@@ -3669,7 +3737,7 @@ mod tests {
     fn conn(id: u64, uid: u32) -> (ConnCtx, BufReader<UnixStream>) {
         let (a, b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        (ConnCtx { id, uid: Some(uid), pid: Some(10_000 + id as u32), start: Some(1), out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
+        (ConnCtx { id, uid: Some(uid), pid: Some(10_000 + id as u32), start: Some(1), exe: None, out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
     }
 
     fn call_from(d: &Daemon, c: &ConnCtx, method: &str, params: Value) -> Value {
@@ -3935,7 +4003,7 @@ mod tests {
         // asking again for the held one is not a new question
         assert_eq!(call_from(&d, &flooder, "record.start", start_params(&dir.join("f0.mp4")))["error"]["code"], CONSENT_REQUIRED);
         // the window asks: at once, whatever the flood did
-        let window = ConnCtx { id: 9, uid: Some(my_uid()), pid: ui.pid, start: ui.start, out: conn(9, my_uid()).0.out };
+        let window = ConnCtx { id: 9, uid: Some(my_uid()), pid: ui.pid, start: ui.start, exe: None, out: conn(9, my_uid()).0.out };
         let mine = call_from(&d, &window, "record.start", start_params(&dir.join("mine.mp4")));
         assert_eq!(mine["error"]["code"], CONSENT_REQUIRED, "{mine}");
         assert_eq!(next_event(&mut ui_in)["type"], "consent_superseded");
@@ -4042,6 +4110,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The executable is read when the connection is accepted and checked again when the process asks and when an
+    /// approval is used: a process that ran another file since (the critic's: connect, fork, the parent exec()s
+    /// /usr/bin/sleep while the child keeps the socket) is refused and nobody is asked; an approval is used only by a
+    /// process running the very executable that asked (dropped otherwise).
+    #[test]
+    fn a_program_that_runs_another_executable_after_connecting_is_refused() {
+        let dir = scratch("exec-spoof");
+        let (d, log) = daemon(Consent::Ask);
+        let me = std::process::id();
+        let start = process_start(me).unwrap();
+        let mine = exe_of(me).unwrap();
+        let (base, _b) = conn(1, my_uid());
+        let accepted = |exe: Option<Exe>| ConnCtx { pid: Some(me), start: Some(start), exe, ..conn(1, my_uid()).0 };
+        // it connected as python3 and runs this test binary now
+        let python = Exe { path: "/usr/bin/python3".into(), dev: mine.dev, ino: mine.ino.wrapping_add(1) };
+        let r = call_from(&d, &accepted(Some(python)), "record.start", start_params(&dir.join("a.mp4")));
+        assert_eq!(r["error"]["message"], program_changed().1, "{r}");
+        // it hid its executable when connecting and shows one now: refused too
+        let r = call_from(&d, &accepted(None), "record.start", start_params(&dir.join("a.mp4")));
+        assert_eq!(r["error"]["message"], program_changed().1, "{r}");
+        assert!(log.lock().unwrap().is_empty(), "nobody was asked");
+        // the same executable: asked, shown by the path read when it connected
+        let honest = accepted(Some(mine.clone()));
+        let r = call_from(&d, &honest, "record.start", start_params(&dir.join("a.mp4")));
+        let id = r["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert!(matches!(log.lock().unwrap().last(), Some(Event::ConsentRequested { facts, .. }) if facts.program.contains(&mine.path)));
+        // approved; used by a process that runs another file than the one that asked: refused, the approval dropped
+        lock(&d.pending).as_mut().unwrap().approved = true;
+        lock(&d.pending).as_mut().unwrap().exe = Some(Exe { ino: mine.ino.wrapping_add(1), ..mine.clone() });
+        let mut again = start_params(&dir.join("a.mp4"));
+        again["request_id"] = json!(id);
+        assert_eq!(call_from(&d, &honest, "record.start", again)["error"]["message"], program_changed().1);
+        assert!(lock(&d.pending).is_none(), "the approval is gone");
+        drop(base);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The dialog says who asks, from what the kernel says of the process at the other end: its executable
     /// (`/proc/<pid>/exe`, never a name it set) and pid; the window is "Kalango Cast"; a process that cannot be told is
     /// "an unknown program". A `request_id` that is not text is refused, never taken for none.
@@ -4069,15 +4174,16 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // a process that cannot be told (no such pid now)
+        // a process whose executable cannot be seen (no such pid now, as one that hides it): said plainly
         let (ghost, _g) = conn(1, my_uid());
         call_from(&d, &ghost, "record.start", start_params(&dir.join("b.mp4")));
-        assert_eq!(program(&log), trf("pid {pid} · an unknown program", &[("pid", "10001".into())]));
-        assert_eq!(program_of(None, false), tr("an unknown program"));
-        assert_eq!(program_of(Some((42, 1)), true), trf("pid {pid} · Kalango Cast", &[("pid", "42".into())]));
-        // a pid given to another process since (another start) is not told as the one that asked
+        assert_eq!(program(&log), trf("pid {pid} · a program that does not let its executable be seen", &[("pid", "10001".into())]));
+        assert_eq!(program_of(None, false, None), tr("an unknown program"));
+        assert_eq!(program_of(Some((42, 1)), true, None), trf("pid {pid} · Kalango Cast", &[("pid", "42".into())]));
+        // a pid given to another process since (another start) is not read as the one that asked
         let start = process_start(me).unwrap();
-        assert_eq!(program_of(Some((me, start + 1)), false), trf("pid {pid} · an unknown program", &[("pid", me.to_string())]));
+        assert_eq!(exe_now(me, start + 1), None);
+        assert_eq!(exe_now(me, start), exe_of(me));
         // request_id: text or nothing
         for bad in [json!(7), json!(null), json!(["x"]), json!({"id": "x"}), json!(true)] {
             let mut p = start_params(&dir.join("c.mp4"));
@@ -4142,7 +4248,7 @@ mod tests {
         let d = d.with_limits(Limits { prompt_gap: Duration::from_millis(100), read_time, ..Limits::default() });
         let (asker, _a) = conn(1, my_uid());
         // the same program on another connection (same process)
-        let again = ConnCtx { id: 99, uid: asker.uid, pid: asker.pid, start: asker.start, out: asker.out.clone() };
+        let again = ConnCtx { id: 99, uid: asker.uid, pid: asker.pid, start: asker.start, exe: None, out: asker.out.clone() };
         let q1 = start_params(&dir.join("Cast.mp4"));
         let mut q2 = start_params(&dir.join("Sync-Publico").join("Cast.mp4"));
         q2["mic"] = json!(true);
@@ -4375,7 +4481,8 @@ mod tests {
     fn the_peer_is_known_by_pid_uid_and_start_and_a_gone_one_has_no_start() {
         let (a, _b) = UnixStream::pair().unwrap();
         let me = std::process::id();
-        assert_eq!(peer_process(&a), Some(Peer { pid: me, uid: my_uid(), start: process_start(me) }));
+        assert_eq!(peer_process(&a), Some(Peer { pid: me, uid: my_uid(), start: process_start(me), exe: exe_of(me) }));
+        assert!(exe_of(me).is_some_and(|e| e.path == std::fs::read_link("/proc/self/exe").unwrap().to_string_lossy()));
         if let Some(fd) = peer_pidfd(&a) {
             assert!(pidfd_alive(&fd), "this process is alive");
         }

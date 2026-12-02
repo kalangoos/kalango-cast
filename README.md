@@ -106,7 +106,8 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     começando a gravar quando a pessoa aprova lá. (Um desenho com socketpair para um daemon iniciado pelo systemd fica
     para depois.)
   - **O executável de quem conecta não é credencial** (conectar e depois dar `exec`, ou compartilhar o descritor,
-    não se resolve conferindo o pid) e **não é olhado**; não há modo de desenvolvimento que enfraqueça nada.
+    não se resolve conferindo o pid): serve só para dizer à pessoa quem pede (veja o diálogo abaixo); não há modo de
+    desenvolvimento que enfraqueça nada.
   - **Risco que resta:** um processo da mesma pessoa que consiga **ptrace/injetar código na janela depois de ela
     ter o segredo, ou ler a memória dela** (`ptrace_scope` frouxo, mesmo usuário, ou root) ainda vence: passa a ser a
     janela. `PR_SET_DUMPABLE=0` fecha o `/proc/<pid>/environ` e a memória a outros processos comuns, mas não a quem
@@ -173,9 +174,12 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   janela só vale para uma janela **aberta** (que o compositor lista): uma janela que ainda não existe (os ids vêm em
   ordem, então um programa poderia pedir a próxima que a pessoa abrir) é recusada (-32602) antes de perguntar a alguém,
   e a pessoa sempre vê o app e o título da janela pedida. No diálogo, **quem pede e o que é capturado ficam sempre à
-  vista**: o programa (o pid e o executável que o kernel diz, `/proc/<pid>/exe`; nunca um nome que o programa
-  escolheu; "Kalango Cast" para a janela; cortado no meio quando longo, e inteiro na primeira linha do texto do
-  serviço), o microfone, o som do computador, a fonte e o arquivo vêm em linhas próprias
+  vista**: o programa (o pid e o executável que o kernel diz, `/proc/<pid>/exe`, **lido quando o serviço aceita a
+  conexão** e conferido de novo, pelo arquivo — dispositivo e inode —, quando o processo pergunta e quando usa a
+  aprovação: quem deu `exec` em outro arquivo depois de conectar ouve "o programa mudou" e ninguém é perguntado, e a
+  aprovação só serve a um processo que roda o mesmo executável; nunca um nome que o programa escolheu; "Kalango Cast"
+  para a janela; quem esconde o executável (`PR_SET_DUMPABLE`) aparece como "um programa que não deixa ver o seu
+  executável"; cortado no meio quando longo, e inteiro na primeira linha do texto do serviço), o microfone, o som do computador, a fonte e o arquivo vêm em linhas próprias
   no alto (o serviço os manda à parte, em
   `facts`), cada uma numa linha só, cortada com "…" quando longa, fora da caixa que rola; o texto inteiro do serviço
   fica abaixo, numa caixa com barra de rolagem sempre visível (até 12 000 caracteres, a pasta por último e inteira).
@@ -205,7 +209,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   termina em `.mp4`, sem `..`; `overwrite` só troca uma gravação nossa anterior (arquivo comum seu, com um só nome,
   vazio ou começando com `ftyp`) — nunca `.bashrc` nem o destino de um link.
 - **O que NÃO está feito**: nada impede um programa **hostil da mesma pessoa** que leia o terminal ou a memória do
-  daemon (ou edite o `cast.toml` para `allow`); não há diálogo do compositor por janela, nem registro de auditoria,
+  daemon (ou edite o `cast.toml` para `allow`); a linha "Programa" não é prova: um processo pode dar `exec` entre
+  conectar e o serviço aceitar a conexão (microssegundos; aparece então o executável novo), e qualquer programa da
+  pessoa pode iniciar o programa mostrado; não há diálogo do compositor por janela, nem registro de auditoria,
   nem aviso de que o microfone está aberto fora do daemon; as pastas
   *acima* da pasta de saída podem ser links; o conteúdo gravado não é cifrado.
 
