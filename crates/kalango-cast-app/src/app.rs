@@ -1034,12 +1034,7 @@ impl App {
         keys.set_valign(gtk::Align::Center);
         buttons.append(&keys);
         buttons.append(&spacer());
-        let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
-        let allow_inner = hbox(6);
-        allow_inner.append(&icon("check", 14, &["accent-on"]));
-        allow_inner.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
-        // off for a moment after it shows (armed below): what lands on it at once was meant for what was there before
-        let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).sensitive(false).build();
+        let (deny, allow) = approval_buttons();
         buttons.append(&deny);
         buttons.append(&allow);
         root.append(&buttons);
@@ -1089,18 +1084,7 @@ impl App {
             }
         });
         dialog.add_controller(key);
-        // armed after a moment; then, for our own request, the keyboard is on "Allow now" (Enter allows, as said)
-        {
-            let allow_w = allow.downgrade();
-            glib::timeout_add_local_once(ARMING, move || {
-                if let Some(allow) = allow_w.upgrade() {
-                    allow.set_sensitive(true);
-                    if own {
-                        allow.grab_focus();
-                    }
-                }
-            });
-        }
+        arm(&allow, own);
         let app = self.clone();
         dialog.connect_close_request(move |_| {
             app.dispatch(Msg::Deny);
@@ -1192,6 +1176,32 @@ pub(crate) fn tilde(path: &std::path::Path) -> String {
 /// How long the approval's "Allow now" stays off after the dialog shows (or shows another request in its place): a click
 /// or a key already on its way never approves what has just appeared.
 const ARMING: Duration = Duration::from_secs(1);
+
+/// The approval's two buttons: "Deny", and "Allow now" off until [`arm`] turns it on (what lands on it the moment it
+/// shows was meant for what was there before).
+fn approval_buttons() -> (gtk::Button, gtk::Button) {
+    use crate::ui::widgets::icon;
+    let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
+    let allow_inner = hbox(6);
+    allow_inner.append(&icon("check", 14, &["accent-on"]));
+    allow_inner.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
+    let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).sensitive(false).build();
+    (deny, allow)
+}
+
+/// "Allow now" turns on [`ARMING`] after now; then, for our own request, the keyboard is on it (Enter allows, as the keys
+/// line says).
+fn arm(allow: &gtk::Button, own: bool) {
+    let allow_w = allow.downgrade();
+    glib::timeout_add_local_once(ARMING, move || {
+        if let Some(allow) = allow_w.upgrade() {
+            allow.set_sensitive(true);
+            if own {
+                allow.grab_focus();
+            }
+        }
+    });
+}
 
 /// Where the keyboard is in the approval dialog.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1306,6 +1316,66 @@ mod tests {
             assert!(seen);
         }
         assert!(!ignored(libc::SIGWINCH), "a signal at its default is not");
+    }
+
+    /// The real buttons of the approval: "Allow now" is built off, stays off for the arming moment, then turns on (the
+    /// main loop running, as in the app). GTK needs a display: the test starts a private X server (Xvfb, never the
+    /// person's display) and builds the buttons in a child process on it; without Xvfb it says so and is skipped.
+    #[test]
+    fn allow_now_is_off_until_armed() {
+        if std::env::var_os("KALANGO_CAST_GTK_CHILD").is_some() {
+            return arming_on_a_display();
+        }
+        let Ok(mut xvfb) = std::process::Command::new("Xvfb")
+            .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "640x480x24"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            eprintln!("no Xvfb here: the approval's buttons are not built (skipped)");
+            return;
+        };
+        // Xvfb says its display number once it is ready
+        let mut number = String::new();
+        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(xvfb.stdout.take().unwrap()), &mut number);
+        let scratch = std::env::temp_dir().join(format!("kalango-cast-app-{}-gtk", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::allow_now_is_off_until_armed", "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env("KALANGO_CAST_GTK_CHILD", "1")
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &scratch)
+            .env("XDG_CACHE_HOME", &scratch)
+            .env("DISPLAY", format!(":{}", number.trim()))
+            .env("GDK_BACKEND", "x11")
+            .env("GSK_RENDERER", "cairo")
+            .env("GTK_A11Y", "none")
+            .env("LANG", "C.UTF-8")
+            .output()
+            .unwrap();
+        let _ = (xvfb.kill(), xvfb.wait());
+        let _ = std::fs::remove_dir_all(&scratch);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("ARMED AFTER"), "{text}");
+    }
+
+    /// The child's side: the buttons built on the private display.
+    fn arming_on_a_display() {
+        gtk::init().expect("the private display");
+        let (deny, allow) = approval_buttons();
+        assert!(deny.is_sensitive(), "Deny works at once");
+        assert!(!allow.is_sensitive(), "Allow now is off when it shows");
+        let shown = Instant::now();
+        arm(&allow, false);
+        let ctx = glib::MainContext::default();
+        while !allow.is_sensitive() && shown.elapsed() < ARMING * 4 {
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(allow.is_sensitive(), "armed");
+        assert!(shown.elapsed() >= ARMING, "not before the arming moment: {:?}", shown.elapsed());
+        println!("ARMED AFTER {:?}", shown.elapsed());
     }
 
     #[test]
