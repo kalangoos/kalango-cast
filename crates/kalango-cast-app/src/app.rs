@@ -65,6 +65,8 @@ pub(crate) struct Widgets {
     pub(crate) banner_label: gtk::Label,
     pub(crate) banner_dismiss: gtk::Button,
     pub(crate) banner_relink: gtk::Button,
+    pub(crate) banner_icon: gtk::DrawingArea,
+    pub(crate) banner_done_icon: gtk::DrawingArea,
     pub(crate) profile_btns: Vec<(Profile, gtk::ToggleButton)>,
     /// The collection's scenes (rebuilt from `scenes`), its "+", and the collection's and transition's choices.
     pub(crate) scene_list: gtk::Box,
@@ -1443,9 +1445,23 @@ impl App {
         } else {
             w.banner_box.remove_css_class("error");
         }
+        // something that went well (saved, a source back) is a check, never the warning sign
+        let done = !error && m.lost_text().is_none() && m.notice_is_done();
+        if done {
+            w.banner_box.add_css_class("done");
+        } else {
+            w.banner_box.remove_css_class("done");
+        }
+        w.banner_icon.set_visible(!done);
+        w.banner_done_icon.set_visible(done);
         w.banner_dismiss.set_visible(error);
         w.banner_relink.set_visible(!error && m.lost_text().is_some() && m.can_relink());
         w.banner.set_reveal_child(text.is_some());
+        // a banner takes its height from the first row (the markers and the Program, never the second row): the
+        // markers' hint keeps to one line meanwhile (its whole text in its tooltip)
+        let tight = text.is_some();
+        w.markers_hint.set_wrap(!tight);
+        w.markers_hint.set_ellipsize(if tight { gtk::pango::EllipsizeMode::End } else { gtk::pango::EllipsizeMode::None });
     }
 
     fn render_sources(self: &Rc<Self>) {

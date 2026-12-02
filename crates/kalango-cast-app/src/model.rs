@@ -485,6 +485,9 @@ pub struct Model {
     pub lost_why: Vec<(Value, String)>,
     /// What the last "Relink" found (said under the lost sources until the list changes).
     pub relink_said: Option<String>,
+    /// The notice when it says something went well ("Saved…", a source back): shown as done, not as a warning (any
+    /// other notice put in its place is not this text any more).
+    pub done_text: Option<String>,
 }
 
 /// The preview before a recording: `Off → Asking → AwaitingConsent → Asking → On`; a recording ends it (it shows
@@ -521,6 +524,7 @@ impl Default for Model {
             lost: Vec::new(),
             lost_why: Vec::new(),
             relink_said: None,
+            done_text: None,
         }
     }
 }
@@ -625,6 +629,17 @@ impl Model {
         }
         text.push('.');
         Some(text)
+    }
+
+    /// Whether the notice shown says something went well (a check, not a warning).
+    pub fn notice_is_done(&self) -> bool {
+        self.notice.is_some() && self.notice == self.done_text
+    }
+
+    /// Says `text`, something that went well.
+    fn done(&mut self, text: String) {
+        self.done_text = Some(text.clone());
+        self.notice = Some(text);
     }
 
     /// Whether a lost source may come back by itself or by "Relink" (one that needs a new approval does not).
@@ -894,7 +909,7 @@ impl Model {
                         return vec![Effect::StartRecording];
                     }
                     // the other program's request is approved; it starts it, not us
-                    self.notice = Some(tr("Allowed: the program that asked can start recording now.").to_string());
+                    self.done(tr("Allowed: the program that asked can start recording now.").to_string());
                 }
             }
             Msg::ApproveFailed(why) => {
@@ -974,10 +989,10 @@ impl Model {
                     self.started_at = None;
                     // a problem the engine had at the end (the new recording could not take the old one's place) is what
                     // is said, never a plain "Saved" of a file that is still the old recording
-                    self.notice = Some(match problem {
-                        Some(p) => cast_core::text::escape_unsafe(&p),
-                        None => trf("Saved {path} ({time})", &[("path", path), ("time", format_timer(duration_s as u64))]),
-                    });
+                    match problem {
+                        Some(p) => self.notice = Some(cast_core::text::escape_unsafe(&p)),
+                        None => self.done(trf("Saved {path} ({time})", &[("path", path), ("time", format_timer(duration_s as u64))])),
+                    }
                 }
             }
             Msg::StopFailed(why) => {
@@ -1006,7 +1021,7 @@ impl Model {
                             let back: Vec<String> =
                                 self.lost.iter().filter(|(s, _)| !list.iter().any(|l| l["source"] == *s)).map(|(_, n)| n.clone()).collect();
                             if !back.is_empty() {
-                                self.notice = Some(back_text(&back));
+                                self.done(back_text(&back));
                                 self.relink_said = None;
                             }
                             self.lost.retain(|(s, _)| list.iter().any(|l| l["source"] == *s));

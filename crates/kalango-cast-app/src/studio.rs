@@ -346,6 +346,7 @@ pub struct Responsive {
     row1: gtk::Box,
     left_col: gtk::Box,
     program_col: gtk::Box,
+    program_box: gtk::Box,
     markers: gtk::Box,
     row2: gtk::Box,
     row2_tabs: gtk::Box,
@@ -358,6 +359,12 @@ pub struct Responsive {
     tab: std::cell::Cell<usize>,
     level: std::cell::Cell<i32>,
 }
+
+/// The least height of the markers panel and of the Program: what the design gives them (153 px, 439 px) is what the
+/// first row stretches them to at its size; a banner (one line: 70 px, two: 85 px) takes its height from them, never
+/// from the second row, which would be cut at the window's bottom.
+const MARKERS_MIN_H: i32 = 56;
+const PROGRAM_MIN_H: i32 = 300;
 
 /// The breakpoint level of a window width.
 pub fn level_of(width: i32) -> i32 {
@@ -396,7 +403,10 @@ impl Responsive {
         }
         self.left_col.set_hexpand(stacked);
         self.markers.set_hexpand(stacked);
-        self.markers.set_size_request(if stacked { -1 } else { 600 }, 153);
+        // side by side, the row takes a banner's height from the markers and the Program; stacked (the narrow window
+        // scrolls), each keeps the design's height
+        self.markers.set_size_request(if stacked { -1 } else { 600 }, if stacked { 153 } else { MARKERS_MIN_H });
+        self.program_box.set_size_request(-1, if stacked { 439 } else { PROGRAM_MIN_H });
         let [sources, mixer, health] = &self.panels;
         let (sw, hw) = if level == 0 { (360, 320) } else { (300, 280) };
         let tabs = level >= 4;
@@ -682,6 +692,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let banner_icon = icon("alert", 16, &["banner-icon"]);
     banner_icon.set_valign(gtk::Align::Start);
     banner_box.append(&banner_icon);
+    // something that went well ("Saved in…", a source back): a check, not the warning sign
+    let banner_done_icon = icon("check", 16, &["banner-icon"]);
+    banner_done_icon.set_valign(gtk::Align::Start);
+    banner_done_icon.set_visible(false);
+    banner_box.append(&banner_done_icon);
     banner_box.append(&banner_label);
     banner_box.append(&banner_relink);
     banner_box.append(&banner_dismiss);
@@ -833,7 +848,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     preview_col.append(&preview_box);
     // markers (600 × 153)
     let (markers, markers_head, markers_body) = panel(tr("Markers"), None);
-    markers.set_size_request(600, 153);
+    // the design's 153 px at its size; at least MARKERS_MIN_H, so a banner over the Studio takes its height from this
+    // row (the markers and the Program) instead of pushing the second row off the window
+    markers.set_size_request(600, MARKERS_MIN_H);
     markers.set_margin_top(16);
     markers.set_hexpand(false);
     // a taller window gives the markers the height the Program takes (their bottoms stay level, no empty band)
@@ -845,7 +862,18 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     ml.set_wrap(true);
     ml.set_valign(gtk::Align::Center);
     ml.set_vexpand(true);
-    markers_body.append(&ml);
+    ml.set_tooltip_text(Some(&ml.text()));
+    // in a window of its own that does not ask for its width: a shorter panel (a banner over the Studio) never widens
+    // the column to fit the hint on one line
+    let hint_box = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::External)
+        .propagate_natural_height(true)
+        .vexpand(true)
+        .child(&ml)
+        .build();
+    ml.bind_property("visible", &hint_box, "visible").sync_create().build();
+    markers_body.append(&hint_box);
     let markers_list = vbox(4);
     let markers_scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&markers_list).build();
     markers_scroll.set_visible(false);
@@ -910,7 +938,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // a taller window grows the Program (the picture); at the design's size there is nothing left over to give it
     program_box.set_vexpand(true);
     program_box.set_hexpand(true);
-    program_box.set_size_request(-1, 439);
+    // (the design's 439 px at its size, as tall as the preview and the markers beside it; less with a banner)
+    program_box.set_size_request(-1, PROGRAM_MIN_H);
     // the live picture of what is recorded, or (none yet) what the Program is
     let program_stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(150).build();
     program_stack.set_vexpand(true);
@@ -1178,6 +1207,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         row1: row1.clone(),
         left_col: left_col.clone(),
         program_col: program_col.clone(),
+        program_box: program_box.clone(),
         markers: markers.clone(),
         row2: row2.clone(),
         row2_tabs,
@@ -1372,6 +1402,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         banner_label,
         banner_dismiss,
         banner_relink,
+        banner_icon,
+        banner_done_icon,
         profile_btns,
         scene_list,
         add_scene: add_scene.clone(),
@@ -1503,8 +1535,10 @@ button.approve-opt.on { background: @k_raised; color: @k_text; }
 .scrim { background: alpha(@k_scrim, 0.62); }
 .banner { margin: 12px 16px 0 16px; padding: 12px 14px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_gold; }
 .banner.error { border-color: @k_coral; }
+.banner.done { border-color: @k_teal; }
 .banner .banner-icon { color: @k_gold; }
 .banner.error .banner-icon { color: @k_coral; }
+.banner.done .banner-icon { color: @k_teal; }
 button.banner-ok { min-height: 24px; padding: 0 12px; border-radius: 4px; background: transparent; border: none; box-shadow: none; color: @k_text2; font-size: 11px; font-weight: 500; }
 button.banner-ok:hover { background: @k_control; }
 list.sources { background: transparent; }
