@@ -176,6 +176,10 @@ fn run(
         }
         if let Some(t) = target_name {
             props.insert("target.object", t);
+            // a device named that is not there (or goes away) is never replaced by the default one: the session
+            // manager would otherwise link the stream to the default input, the person's real microphone
+            props.insert("node.dont-reconnect", "true");
+            props.insert("node.dont-fallback", "true");
         }
         let stream = pw::stream::StreamBox::new(&core, name, props)?;
         let listener = stream

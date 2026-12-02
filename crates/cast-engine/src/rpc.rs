@@ -355,6 +355,11 @@ pub trait Running: Send {
     fn switch_scene(&self, _index: usize, _transition: crate::scene::Transition) -> Result<(), String> {
         Err(tr("This recording has no scenes").into())
     }
+    /// The picture at `path` a layer on the air shows changed (see [`crate::scene::SceneCapture::refresh_picture`]):
+    /// how many pictures show it anew.
+    fn refresh_picture(&self, _path: &std::path::Path) -> Result<usize, String> {
+        Ok(0)
+    }
 }
 
 impl Running for Recorder {
@@ -363,6 +368,9 @@ impl Running for Recorder {
     }
     fn switch_scene(&self, index: usize, transition: crate::scene::Transition) -> Result<(), String> {
         Recorder::switch_scene(self, index, transition)
+    }
+    fn refresh_picture(&self, path: &std::path::Path) -> Result<usize, String> {
+        Recorder::refresh_picture(self, path)
     }
     fn halt_handle(&self) -> Box<dyn FnOnce() + Send> {
         let capture = self.capture();
@@ -419,6 +427,16 @@ pub trait Previewing: Send {
     fn show(&self, _scene: &Scene) -> Result<(), String> {
         Err(tr("This preview shows no scene").into())
     }
+
+    /// The picture at `path` a layer of the scene shown shows changed: how many pictures show it anew.
+    fn refresh_picture(&self, _path: &std::path::Path) -> Result<usize, String> {
+        Ok(0)
+    }
+
+    /// How the background blur of each source the scene shown blurs goes.
+    fn blur_status(&self) -> Vec<crate::scene::BlurStatus> {
+        Vec::new()
+    }
 }
 
 impl Previewing for crate::recorder::Preview {
@@ -428,6 +446,14 @@ impl Previewing for crate::recorder::Preview {
 
     fn show(&self, scene: &Scene) -> Result<(), String> {
         crate::recorder::Preview::show(self, scene)
+    }
+
+    fn refresh_picture(&self, path: &std::path::Path) -> Result<usize, String> {
+        crate::recorder::Preview::refresh_picture(self, path)
+    }
+
+    fn blur_status(&self) -> Vec<crate::scene::BlurStatus> {
+        crate::recorder::Preview::blur_status(self)
     }
 }
 
@@ -841,6 +867,8 @@ impl Core {
 /// The daemon's state: at most one recording.
 /// Destinations of one live, at most.
 const MAX_DESTINATIONS: usize = 8;
+/// Pictures one `scene.picture` refreshes, at most (the captions: one per format, for the recording and the preview).
+const MAX_REFRESHED_PICTURES: usize = 16;
 
 #[derive(Default)]
 pub struct Daemon {
@@ -1715,6 +1743,34 @@ impl Daemon {
     /// Shows a source in the person's app before a recording: only for that app (it holds the daemon's secret; the
     /// picture goes to the region only it receives), after the person approves it, one at a time. A recording feeds
     /// the region itself, so nothing starts while one is under way.
+    /// `scene.picture {paths}`: pictures a layer on the air shows (the recording's scene, the preview's) changed — the
+    /// app drew its live captions again into the same files — and are shown anew from the next canvas. Why it asks no
+    /// one: a picture captures nothing (it is the app's own file, read under the rules of any picture: an absolute path,
+    /// a regular file of the person's, not a link, writable by them alone, exactly as long as its header says); only a
+    /// picture a layer already shows can change, so nothing new is captured and no layer is added; and only the app that
+    /// spawned this daemon (it holds the secret) may ask, as for a preview. How many pictures changed.
+    fn refresh_pictures(&self, params: &Value) -> Result<Value, RpcError> {
+        let app = |e: String| (-32000, e);
+        self.authenticate(params)?;
+        let paths: Vec<PathBuf> = param("paths", params.get("paths").unwrap_or(&Value::Null))?;
+        if paths.is_empty() || paths.len() > MAX_REFRESHED_PICTURES {
+            return Err((-32602, trf("From 1 to {n} pictures at a time", &[("n", MAX_REFRESHED_PICTURES.to_string())])));
+        }
+        if paths.iter().any(|p| !p.is_absolute()) {
+            return Err((-32602, tr("A picture's path must be absolute").into()));
+        }
+        let mut updated = 0;
+        for p in &paths {
+            if let Slot::Running { rec, .. } = &*lock(&self.core.slot) {
+                updated += rec.refresh_picture(p).map_err(app)?;
+            }
+            if let Some(run) = lock(&self.core.previewing).as_ref() {
+                updated += run.run.refresh_picture(p).map_err(app)?;
+            }
+        }
+        Ok(json!({"updated": updated}))
+    }
+
     fn preview_start(&self, params: &Value) -> Result<Value, RpcError> {
         let app = |e: String| (-32000, e);
         self.authenticate(params)?;
@@ -2082,6 +2138,14 @@ impl Daemon {
                 self.core.stop_preview();
                 Ok(json!({"previewing": false}))
             }
+            "preview.status" => {
+                // what the preview shows is the person's: only their app (it holds the secret) asks
+                self.authenticate(params)?;
+                let running = lock(&self.core.previewing);
+                let blur = running.as_ref().map(|p| p.run.blur_status()).unwrap_or_default();
+                Ok(json!({"previewing": running.is_some(), "background_blur": blur}))
+            }
+            "scene.picture" => self.refresh_pictures(params),
             "record.start" => {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
@@ -2730,6 +2794,8 @@ mod tests {
         unmarks: Arc<Mutex<Vec<(f64, String)>>>,
         /// The scenes switched to, and how.
         switches: Arc<Mutex<Vec<(usize, crate::scene::Transition)>>>,
+        /// The pictures shown anew.
+        pictures: Arc<Mutex<Vec<PathBuf>>>,
     }
 
     impl Running for Fake {
@@ -2739,6 +2805,10 @@ mod tests {
             }
             self.switches.lock().unwrap().push((index, transition));
             Ok(())
+        }
+        fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
+            self.pictures.lock().unwrap().push(path.to_path_buf());
+            Ok(1)
         }
         fn status(&self) -> Status {
             Status { recording: true, path: self.path.clone(), error: self.error.lock().unwrap().clone(), ..Status::default() }
@@ -3074,6 +3144,74 @@ mod tests {
         let r = call(&d, "preview.start", json!({"scene": scene, "secret": SECRET}));
         assert_eq!(r["result"]["recording"], true, "{r}");
         assert_eq!(shown.lock().unwrap().len(), 1);
+    }
+
+    /// A preview that is not real: the pictures it showed anew, and a background blur it says it runs.
+    struct PicturePreview {
+        refreshed: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl Previewing for PicturePreview {
+        fn stop(&self) {}
+
+        fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
+            self.refreshed.lock().unwrap().push(path.to_path_buf());
+            Ok(1)
+        }
+
+        fn blur_status(&self) -> Vec<crate::scene::BlurStatus> {
+            let stats = crate::blur::SegmentationStats { masks: 40, mask_ms: 18.4, last_mask_ms: 17.0, masks_per_s: 10.0 };
+            vec![crate::scene::BlurStatus { source: Source::Monitor { connector: "DP-1".into() }, stats }]
+        }
+    }
+
+    /// The app's captions drawn again: only the app (its secret) has a picture shown anew, in the recording and the
+    /// preview that show it, asking nobody; a request of no picture, too many, or a relative path is refused. The
+    /// preview's background blur is told to the app alone.
+    #[test]
+    fn a_picture_shown_is_shown_anew_for_the_app_only() {
+        let dir = scratch("captions");
+        let caption = dir.join("legenda.kci");
+        std::fs::write(&caption, cast_core::picture::encode(1, 1, &[0, 0, 0, 0])).unwrap();
+        std::fs::set_permissions(&caption, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let refreshed = Arc::new(Mutex::new(Vec::new()));
+        let r2 = refreshed.clone();
+        let (d, log) = daemon(Consent::Ask);
+        let d = d
+            .with_sources(offered())
+            .with_previewer(Arc::new(move |_, _, _, _| Ok(Box::new(PicturePreview { refreshed: r2.clone() }) as Box<dyn Previewing>)));
+        let paths = json!([caption]);
+        for who in [json!({"paths": paths}), json!({"paths": paths, "secret": "x"})] {
+            assert_eq!(call(&d, "scene.picture", who)["error"]["code"], NOT_HANDLER);
+        }
+        assert_eq!(call(&d, "preview.status", json!({}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call(&d, "scene.picture", json!({"paths": paths, "secret": SECRET}))["result"]["updated"], 0, "nothing shows it yet");
+        let many: Vec<String> = (0..17).map(|i| format!("/p/{i}.kci")).collect();
+        for bad in [json!([]), json!(["legenda.kci"]), json!("x"), json!(many)] {
+            let r = call(&d, "scene.picture", json!({"paths": bad, "secret": SECRET}));
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+        }
+        // a scene of pictures alone is previewed without asking anybody; the caption shown anew there
+        let scene = json!({"width": 1280, "height": 720, "layers": [{"source": {"kind": "image", "path": caption}, "place": {"x": 0, "y": 600, "width": 1280, "height": 120}}]});
+        assert_eq!(call(&d, "preview.start", json!({"scene": scene, "secret": SECRET}))["result"]["previewing"], true);
+        assert_eq!(consent_asks(&log), 0);
+        assert_eq!(call(&d, "scene.picture", json!({"paths": paths, "secret": SECRET}))["result"]["updated"], 1);
+        assert_eq!(*refreshed.lock().unwrap(), vec![caption.clone()]);
+        let st = call(&d, "preview.status", json!({"secret": SECRET}));
+        assert_eq!(st["result"]["previewing"], true);
+        assert_eq!(st["result"]["background_blur"][0]["mask_ms"], 18.4, "{st}");
+        assert_eq!(st["result"]["background_blur"][0]["source"]["connector"], "DP-1");
+        // a recording running shows it too
+        let rec = Fake::default();
+        let pictures = rec.pictures.clone();
+        *lock(&d.core.slot) = Slot::Running { id: 1, rec: Box::new(rec), notified: false };
+        assert_eq!(call(&d, "scene.picture", json!({"paths": paths, "secret": SECRET}))["result"]["updated"], 2);
+        assert_eq!(*pictures.lock().unwrap(), vec![caption.clone()]);
+        assert_eq!(consent_asks(&log), 0, "nobody was asked");
+        call(&d, "preview.stop", json!({"secret": SECRET}));
+        let st = call(&d, "preview.status", json!({"secret": SECRET}));
+        assert_eq!((st["result"]["previewing"].clone(), st["result"]["background_blur"].clone()), (json!(false), json!([])));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

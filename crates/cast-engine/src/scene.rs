@@ -18,7 +18,13 @@
 //!
 //! A picture (a background, a name tag) is no capture: its file is read once when the layer first appears, and the
 //! compositor uploads it once as a texture of its own, drawn with its transparency over the layers under it (frames of
-//! the screen are opaque).
+//! the screen are opaque). The app may change what a picture shows while the scene is on the air (the live captions it
+//! draws): [`SceneCapture::refresh_picture`] reads the file at the same path again, under the same rules, and the
+//! compositor writes the new pixels into the picture's texture before its next canvas (the same texture when the size
+//! is the same: nothing is allocated). A picture captures nothing, so this asks nobody.
+//!
+//! A layer may be drawn in some formats only (`formats`): the app's captions, wrapped to each format's own place, are a
+//! picture per format.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
@@ -78,6 +84,10 @@ pub struct Layer {
     /// ([`cast_core::formats::fitted_place`]).
     #[serde(default, skip_serializing_if = "FormatPlaces::is_empty")]
     pub places: FormatPlaces,
+    /// The formats it is drawn in (every one when empty): a picture made for one format's place (the captions, wrapped
+    /// to its width) is not drawn stretched in another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<Format>,
 }
 
 fn opaque() -> f32 {
@@ -186,12 +196,18 @@ impl Layer {
             color: None,
             background_blur: None,
             places: FormatPlaces::default(),
+            formats: Vec::new(),
         }
     }
 
     /// Where it goes in format `f` of a scene whose canvas is `main`: its place there, or the fitted one.
     pub fn place_in(&self, f: Format, main: (u32, u32)) -> Rect {
         cast_core::formats::place_in(self.place, &self.places, main, f)
+    }
+
+    /// Whether it is drawn in format `f`.
+    pub fn shows_in(&self, f: Format) -> bool {
+        self.formats.is_empty() || self.formats.contains(&f)
     }
 
     /// How strong its background blur is, when it is blurred at all (on, and stronger than nothing).
@@ -283,7 +299,8 @@ impl Scene {
         {
             return Err(tr("The scene's size must be even, from 16 × 16 to 7680 × 4320").into());
         }
-        if self.layers.is_empty() || self.layers.len() > MAX_LAYERS {
+        // at most MAX_LAYERS drawn in each format (a layer drawn in one format only counts there)
+        if self.layers.is_empty() || Format::ALL.iter().any(|f| self.layers.iter().filter(|l| l.shows_in(*f)).count() > MAX_LAYERS) {
             return Err(trf("A scene has from 1 to {n} layers", &[("n", MAX_LAYERS.to_string())]));
         }
         for l in &self.layers {
@@ -886,6 +903,36 @@ impl SceneCapture {
         self.blurring.iter().filter_map(|(i, w)| self.slots.get(*i).map(|s| BlurStatus { source: s.source.clone(), stats: w.seg.stats() })).collect()
     }
 
+    /// The picture at `path`, which a layer on the air shows, changed (the app drew the captions again): its file is
+    /// read again, under the rules of any picture ([`cast_core::picture::load`]), and the compositor shows the new
+    /// pixels from its next canvas. Only a picture already shown can change: nothing new is captured, no layer is
+    /// added. How many pictures changed (0: none shows it).
+    pub fn refresh_picture(&self, path: &std::path::Path) -> Result<usize, String> {
+        let shown: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.feed, Some(Feed::Picture)) && matches!(&s.source, Source::Image { path: p } if p == path))
+            .map(|(i, _)| i)
+            .collect();
+        if shown.is_empty() {
+            return Ok(0);
+        }
+        let mut picture = Some(cast_core::picture::load(path)?);
+        let shared = lock(&self.shared).clone();
+        let (mut n, last) = (0, shown.len() - 1);
+        for (k, i) in shown.into_iter().enumerate() {
+            let Some(sh) = shared.get(i) else { continue };
+            let mut l = lock(sh);
+            if !l.retired {
+                // (one picture shows it, nearly always: its pixels are moved there, not copied)
+                l.picture = if k == last { picture.take() } else { picture.clone() };
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// The capture of `source`: the running one, or a new one (its own context, sharing the compositor's textures).
     fn slot_for(&mut self, source: &Source) -> Result<usize, String> {
         // an area is captured as its whole monitor: one capture serves the monitor and its areas
@@ -1133,6 +1180,9 @@ fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[TickFrame], t
     let (w, h) = (out.width, out.height);
     gl.clear(target, w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
     for (layer, slot) in layers {
+        if !layer.shows_in(out.format) {
+            continue;
+        }
         let Some((Some(b), person)) = frames.iter().find(|(i, _, _)| i == slot).map(|(_, b, m)| (*b, *m)) else { continue };
         let Some(crop) = layer_crop(&layer.source, layer.crop) else { continue };
         let place = layer.place_in(out.format, main);
@@ -1220,8 +1270,8 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Scratch {
-        // two scenes on the air at most (one coming in), each of at most MAX_LAYERS captures
-        let n = 2 * MAX_LAYERS;
+        // two scenes on the air at most (one coming in), each of at most MAX_LAYERS captures in each format
+        let n = 2 * MAX_LAYERS * Format::ALL.len();
         Scratch {
             slots: Vec::with_capacity(4 * n),
             used: Vec::with_capacity(n),
@@ -1304,20 +1354,34 @@ fn compose(
         released.clear();
         for &i in used.iter() {
             let Some(sh) = slots.get(i) else { continue };
-            // a picture shown for the first time: uploaded now, once (its texture is then its frame for good)
-            let picture = lock(sh).picture.take();
+            // a picture shown for the first time: uploaded now, once (its texture is then its frame for good); a picture
+            // that changed (refreshed by the app) is written into the same texture when its size is the same
+            let (picture, held) = {
+                let mut l = lock(sh);
+                (l.picture.take(), l.bufs[0])
+            };
             if let Some(pic) = picture {
-                match gl.picture_texture(pic.width, pic.height, &pic.rgba) {
-                    Ok(t) => {
-                        let mut l = lock(sh);
-                        if l.retired {
-                            gl.delete_texture(t);
-                        } else {
-                            l.bufs[0] = Some(Buf { tex: t, width: pic.width, height: pic.height });
-                            l.front = Some(0);
+                match held {
+                    Some(b) if b.width == pic.width && b.height == pic.height => {
+                        if let Err(e) = gl.upload_picture(b.tex, pic.width, pic.height, &pic.rgba) {
+                            eprintln!("{}: {e}", tr("scene"));
                         }
                     }
-                    Err(e) => eprintln!("{}: {e}", tr("scene")),
+                    _ => match gl.picture_texture(pic.width, pic.height, &pic.rgba) {
+                        Ok(t) => {
+                            let mut l = lock(sh);
+                            if l.retired {
+                                gl.delete_texture(t);
+                            } else {
+                                // (a texture the draws queued before still read is deleted by GL once they ran)
+                                if let Some(old) = l.bufs[0].replace(Buf { tex: t, width: pic.width, height: pic.height }) {
+                                    gl.delete_texture(old.tex);
+                                }
+                                l.front = Some(0);
+                            }
+                        }
+                        Err(e) => eprintln!("{}: {e}", tr("scene")),
+                    },
                 }
             }
             let (buf, ready, prev) = take_frame(sh);
@@ -1875,6 +1939,119 @@ mod tests {
         assert_eq!(capture.slots.len(), 2, "each picture read once, whatever the formats");
         capture.stop();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// At most [`MAX_LAYERS`] drawn in each format: a layer drawn in one format only (the captions' picture of that
+    /// format) counts there alone.
+    #[test]
+    fn a_layer_of_some_formats_counts_in_those_only() {
+        let all = |n: usize| (0..n).map(|i| layer(i as u32, 0, 10, 10)).collect::<Vec<_>>();
+        let only = |f: Format| Layer { formats: vec![f], ..layer(0, 0, 10, 10) };
+        let scene = |layers| Scene { width: 1280, height: 720, layers };
+        let mut seven_and_captions = all(7);
+        seven_and_captions.extend(Format::ALL.map(only));
+        assert_eq!(scene(seven_and_captions.clone()).check(), Ok(()), "8 in each format, 10 in all");
+        seven_and_captions.push(only(Format::Vertical));
+        assert!(scene(seven_and_captions).check().is_err(), "9 in 9:16");
+        assert!(scene(all(9)).check().is_err());
+        assert!(scene(Vec::new()).check().is_err());
+        // as the app sends it, and back
+        let v: Layer = serde_json::from_value(serde_json::json!({
+            "source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 10, "height": 10}, "formats": ["9:16"]
+        }))
+        .unwrap();
+        assert!(v.shows_in(Format::Vertical) && !v.shows_in(Format::Landscape) && !v.shows_in(Format::Square));
+        assert!(layer(0, 0, 1, 1).shows_in(Format::Square), "no formats: every one");
+        assert!(serde_json::to_value(layer(0, 0, 1, 1)).unwrap().get("formats").is_none(), "the JSON of before");
+    }
+
+    /// On the GPU (skipped where there is none): a picture of one format is drawn in that format alone; a picture shown
+    /// changes in place when the app draws it again (the same texture when the size is the same, a new one otherwise),
+    /// only a picture shown can change, and a bad file is refused with its reason, the picture shown staying.
+    #[test]
+    fn a_picture_shown_changes_in_place_and_shows_in_its_formats_only() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-refresh", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, w: u32, rgba: [u8; 4]| {
+            let p = dir.join(name);
+            let tmp = dir.join("tmp.kci");
+            std::fs::write(&tmp, cast_core::picture::encode(w, 4, &rgba.repeat(w as usize * 4))).unwrap();
+            std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            std::fs::rename(&tmp, &p).unwrap();
+            p
+        };
+        let (wide_pic, tall_pic) = (write("wide.kci", 4, [255, 0, 0, 255]), write("tall.kci", 4, [0, 0, 255, 255]));
+        let whole = Rect { x: 0, y: 0, width: 64, height: 32 };
+        let wide = Layer { formats: vec![Format::Landscape], ..Layer::plain(Source::Image { path: wide_pic.clone() }, whole) };
+        let tall = Layer {
+            formats: vec![Format::Vertical],
+            places: FormatPlaces { vertical: Some(Rect { x: 0, y: 0, width: 1080, height: 1920 }), square: None },
+            ..Layer::plain(Source::Image { path: tall_pic.clone() }, whole)
+        };
+        let out: Arc<Mutex<Vec<Canvas>>> = Arc::default();
+        let ticks = Arc::new(AtomicU64::new(0));
+        let (o2, t2) = (out.clone(), ticks.clone());
+        let formats = Format::Landscape.bit() | Format::Vertical.bit() | Format::Square.bit();
+        let scene = Scene { width: 64, height: 32, layers: vec![wide, tall] };
+        let mut capture = match SceneCapture::start_formats(scene, formats, None, Approved::default(), 0, 30, LostSources::default(), move |gl| {
+            Ok(Box::new(ReadBackAll { gl, out: o2, ticks: t2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let after = |since: u64| {
+            let t = std::time::Instant::now();
+            while ticks.load(Ordering::Relaxed) < since + 2 && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            lock(&out).clone()
+        };
+        // (blue, green, red) at a point of a canvas
+        let px = |c: &Canvas, x: u32, y: u32| {
+            let i = ((y * c.0 + x) * 4) as usize;
+            (c.2[i], c.2[i + 1], c.2[i + 2])
+        };
+        let c = after(0);
+        assert_eq!(px(&c[0], 32, 16), (0, 0, 255), "16:9: its own picture");
+        assert_eq!(px(&c[1], 540, 960), (255, 0, 0), "9:16: its own picture, the 16:9 one not drawn there");
+        assert_eq!(px(&c[2], 540, 540), (0, 0, 0), "1:1: neither");
+        let tex = || lock(&lock(&capture.shared)[0]).bufs[0].map(|b| b.tex);
+        let first = tex();
+        // the app draws it again (green, the same size): the next canvas shows it, from the same texture
+        write("wide.kci", 4, [0, 255, 0, 255]);
+        assert_eq!(capture.refresh_picture(&wide_pic), Ok(1));
+        let c = after(ticks.load(Ordering::Relaxed));
+        assert_eq!(px(&c[0], 32, 16), (0, 255, 0), "16:9: the new pixels");
+        assert_eq!(px(&c[1], 540, 960), (255, 0, 0), "9:16: unchanged");
+        assert_eq!(tex(), first, "written into the same texture");
+        // another size: a texture of that size
+        write("wide.kci", 8, [255, 255, 0, 255]);
+        assert_eq!(capture.refresh_picture(&wide_pic), Ok(1));
+        let c = after(ticks.load(Ordering::Relaxed));
+        assert_eq!(px(&c[0], 32, 16), (0, 255, 255), "16:9: yellow");
+        assert_eq!(lock(&lock(&capture.shared)[0]).bufs[0].map(|b| b.width), Some(8));
+        // a picture no layer shows: nothing changes; a bad file: refused, the picture shown stays
+        assert_eq!(capture.refresh_picture(&dir.join("other.kci")), Ok(0));
+        std::fs::write(&wide_pic, b"KCI1").unwrap();
+        assert!(capture.refresh_picture(&wide_pic).is_err());
+        let c = after(ticks.load(Ordering::Relaxed));
+        assert_eq!(px(&c[0], 32, 16), (0, 255, 255), "the picture shown stays");
+        // a picture let go (no scene shows it any more) does not change either
+        let wide_again = write("wide.kci", 4, [0, 255, 0, 255]);
+        capture.switch(&Scene { width: 64, height: 32, layers: vec![layer_of(&tall_pic)] }, Transition::Cut).unwrap();
+        capture.prune();
+        assert_eq!(capture.refresh_picture(&wide_again), Ok(0));
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn layer_of(p: &std::path::Path) -> Layer {
+        Layer::plain(Source::Image { path: p.to_path_buf() }, Rect { x: 0, y: 0, width: 64, height: 32 })
     }
 
     /// On the GPU (skipped where there is none): a layer whose capture ends on its own stops being drawn while the

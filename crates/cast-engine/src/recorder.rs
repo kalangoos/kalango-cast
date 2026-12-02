@@ -1,7 +1,7 @@
 //! One recording: screencast → encoder → MP4, with the sound, on one clock.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -847,6 +847,22 @@ impl Preview {
         capture.switch(scene, crate::scene::Transition::Cut)?;
         capture.prune();
         Ok(())
+    }
+
+    /// The picture at `path` a layer of the scene shown shows changed: shown anew (0: none shows it).
+    pub fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
+        match lock(&self.video).as_ref() {
+            Some(VideoInput::Scene(capture)) => capture.refresh_picture(path),
+            _ => Ok(0),
+        }
+    }
+
+    /// How the background blur of each source a layer of the scene shown blurs goes (empty: none).
+    pub fn blur_status(&self) -> Vec<crate::scene::BlurStatus> {
+        match lock(&self.video).as_ref() {
+            Some(VideoInput::Scene(capture)) => capture.blur_status(),
+            _ => Vec::new(),
+        }
     }
 
     /// Stops showing (the capture and the compositor's session). Safe to repeat.
@@ -2378,6 +2394,15 @@ impl Recorder {
         match lock(&self.capture.video).as_mut() {
             Some(VideoInput::Scene(s)) => s.switch(scene, transition),
             _ => Err(tr("This recording has no scenes").into()),
+        }
+    }
+
+    /// The picture at `path` a layer on the air shows changed: shown anew (see
+    /// [`crate::scene::SceneCapture::refresh_picture`]). 0 when this recording shows no such picture.
+    pub fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
+        match lock(&self.capture.video).as_ref() {
+            Some(VideoInput::Scene(s)) => s.refresh_picture(path),
+            _ => Ok(0),
         }
     }
 

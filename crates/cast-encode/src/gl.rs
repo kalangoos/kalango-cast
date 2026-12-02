@@ -1526,6 +1526,28 @@ impl GlContext {
         Ok(tex)
     }
 
+    /// Writes a new `width` × `height` picture (as [`GlContext::picture_texture`] takes it) into a picture texture of
+    /// that size: a picture that changed reuses its texture. The driver copies it before this returns.
+    pub fn upload_picture(&self, tex: GLuint, width: u32, height: u32, rgba: &[u8]) -> Result<(), GlError> {
+        if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+            return Err(err("a picture's pixels do not match its size"));
+        }
+        // SAFETY: the context is current; rgba holds width × height × 4 bytes (checked above), read as tight rows into a
+        // texture of that size (the caller's).
+        let e = unsafe {
+            (self.gl.BindTexture)(GL_TEXTURE_2D, tex);
+            (self.gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 4);
+            (self.gl.PixelStorei)(GL_UNPACK_ROW_LENGTH, 0);
+            (self.gl.TexSubImage2D)(GL_TEXTURE_2D, 0, 0, 0, width as GLsizei, height as GLsizei, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr().cast());
+            (self.gl.BindTexture)(GL_TEXTURE_2D, 0);
+            (self.gl.GetError)()
+        };
+        if e != 0 {
+            return Err(err(format!("GL error {e:#x}")));
+        }
+        Ok(())
+    }
+
     pub fn delete_texture(&self, tex: GLuint) {
         // SAFETY: the context is current; tex is one of ours.
         unsafe { (self.gl.DeleteTextures)(1, &tex) };
