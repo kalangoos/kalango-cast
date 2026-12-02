@@ -405,26 +405,79 @@ fn divider_h() -> gtk::Box {
     d
 }
 
-/// The widgets of the window, in the places of the design.
 /// The Studio's breakpoints (the design's "Janela estreita · como a tela cede"): ≥ 1600 px the design's layout; below
 /// 1600 the second row's side panels narrow; below 1280 the scenes column becomes a strip above the rows; below 1100 the
-/// first row stacks (program first); below 1024 the second row becomes tabs. Nothing disappears, nothing scrolls
-/// sideways; recording stays on top.
+/// preview becomes a tab beside the program ("Programa | Prévia"), the transitions a row under them, and the session bar
+/// keeps only what records (no service badge, no studio mode); below 1024 the second row and the Director become tabs
+/// (Mixer open). Nothing disappears, nothing scrolls sideways; recording stays on top.
 pub struct Responsive {
     sidebar: gtk::ScrolledWindow,
     scene_strip: gtk::Box,
     row1: gtk::Box,
     left_col: gtk::Box,
+    top_left: gtk::Box,
+    preview_col: gtk::Box,
     program_col: gtk::Box,
+    /// The headers of the preview and the program ("PRÉVIA", "NO AR"): replaced by the tabs below 1100 px.
+    heads: [gtk::Box; 2],
+    /// "Programa | Prévia" and the ON AIR badge (below 1100 px); `view_seg` holds the two tabs.
+    view_tabs: gtk::Box,
+    view_seg: gtk::Box,
+    transitions: gtk::Box,
+    /// Pushes "Switch" to the end of the transitions' row (below 1100 px).
+    transitions_gap: gtk::Box,
     markers: gtk::Box,
+    /// Where the markers go below 1100 px: after the second row (the design puts the tabs right under the transitions).
+    center: gtk::Box,
     row2: gtk::Box,
     row2_tabs: gtk::Box,
-    panels: [gtk::Box; 3],
-    /// The session bar's "Studio mode" (an off placeholder): it leaves narrow windows, as in the design.
+    /// Sources, mixer, output health, and the Director's panel (a tab below 1024 px, the strip at the right above).
+    panels: [gtk::Box; 4],
+    director_strip: gtk::Box,
+    /// The session bar's "Studio mode" (an off placeholder) and service badge: they leave narrow windows, as in the design.
     studio_mode: gtk::Box,
-    /// The open tab of the second row below 1024 px.
+    service_chip: gtk::Label,
+    /// The session bar: record, broadcast, pause and mark sit in its middle, and at its end in a narrow window (as the
+    /// design), where the service badge and the studio mode leave.
+    session: gtk::CenterBox,
+    session_actions: gtk::Box,
+    session_end: gtk::Box,
+    /// The open tab of the second row below 1024 px (0 Mixer, 1 Sources, 2 Health, 3 Director: the design's order).
     tab: std::cell::Cell<usize>,
+    /// The open view below 1100 px (0 Program, 1 Preview).
+    view: std::cell::Cell<usize>,
     level: std::cell::Cell<i32>,
+}
+
+/// What the Studio shows at a breakpoint level ([`level_of`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    scenes_column: bool,
+    scene_strip: bool,
+    /// "Programa | Prévia" tabs (one view at a time), the transitions as a row under it.
+    view_tabs: bool,
+    /// The service badge and the studio mode in the session bar.
+    bar_extras: bool,
+    /// The second row and the Director as tabs (and no Director strip).
+    panel_tabs: bool,
+}
+
+fn layout(level: i32) -> Layout {
+    Layout { scenes_column: level <= 1, scene_strip: level >= 2, view_tabs: level >= 3, bar_extras: level <= 2, panel_tabs: level >= 4 }
+}
+
+/// The second row's tabs in the design's order, and the panel each opens (an index into `Responsive::panels`).
+const PANEL_TABS: [usize; 4] = [1, 0, 2, 3];
+
+/// Moves `w` to the end of `to` (from whatever box holds it).
+fn move_to(w: &gtk::Box, to: &gtk::Box) {
+    if w.parent().as_ref() == Some(to.upcast_ref()) {
+        return;
+    }
+    if let Some(from) = w.parent().and_downcast::<gtk::Box>() {
+        from.remove(w);
+    }
+    to.append(w);
 }
 
 /// The breakpoint level of a window width.
@@ -449,9 +502,44 @@ impl Responsive {
             return;
         }
         self.level.set(level);
-        self.sidebar.set_visible(level <= 1);
-        self.studio_mode.set_visible(level <= 2);
-        self.scene_strip.set_visible(level >= 2);
+        let l = layout(level);
+        self.sidebar.set_visible(l.scenes_column);
+        self.studio_mode.set_visible(l.bar_extras);
+        self.service_chip.set_visible(l.bar_extras);
+        if l.bar_extras {
+            self.session.set_end_widget(Some(&self.session_end));
+            self.session.set_center_widget(Some(&self.session_actions));
+        } else {
+            self.session.set_center_widget(None::<&gtk::Widget>);
+            self.session.set_end_widget(Some(&self.session_actions));
+        }
+        self.scene_strip.set_visible(l.scene_strip);
+        // one view at a time under "Programa | Prévia"; the transitions a row under it, the markers after the panels
+        self.view_tabs.set_visible(l.view_tabs);
+        for h in &self.heads {
+            h.set_visible(!l.view_tabs);
+        }
+        self.program_col.set_visible(!l.view_tabs || self.view.get() == 0);
+        self.preview_col.set_visible(!l.view_tabs || self.view.get() == 1);
+        let row = if l.view_tabs { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical };
+        self.transitions.set_orientation(row);
+        self.transitions.set_margin_top(if l.view_tabs { 0 } else { 25 });
+        self.transitions_gap.set_visible(l.view_tabs);
+        self.top_left.set_orientation(if l.view_tabs { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
+        self.top_left.set_hexpand(l.view_tabs);
+        self.preview_col.set_hexpand(l.view_tabs);
+        if l.view_tabs {
+            move_to(&self.markers, &self.center);
+        } else {
+            move_to(&self.markers, &self.left_col);
+        }
+        for (i, b) in self.view_seg.observe_children().into_iter().flatten().filter_map(|o| o.downcast::<gtk::Widget>().ok()).enumerate() {
+            if i == self.view.get() {
+                b.add_css_class("on");
+            } else {
+                b.remove_css_class("on");
+            }
+        }
         let stacked = level >= 3;
         self.row1.set_orientation(if stacked { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
         if stacked {
@@ -462,17 +550,21 @@ impl Responsive {
         self.left_col.set_hexpand(stacked);
         self.markers.set_hexpand(stacked);
         self.markers.set_size_request(if stacked { -1 } else { 600 }, 153);
-        let [sources, mixer, health] = &self.panels;
+        let [sources, mixer, health, director] = &self.panels;
         let (sw, hw) = if level == 0 { (360, 320) } else { (300, 280) };
-        let tabs = level >= 4;
+        let tabs = l.panel_tabs;
         self.row2_tabs.set_visible(tabs);
+        self.director_strip.set_visible(!tabs);
+        let open = PANEL_TABS[self.tab.get()];
         for (i, p) in self.panels.iter().enumerate() {
-            p.set_visible(!tabs || i == self.tab.get());
+            // the Director's panel is a tab only; above 1024 px the Director is the strip at the right
+            p.set_visible(if tabs { i == open } else { i != 3 });
             p.set_hexpand(tabs || std::ptr::eq(p, mixer));
         }
         sources.set_size_request(if tabs { -1 } else { sw }, 339);
         health.set_size_request(if tabs { -1 } else { hw }, 339);
         mixer.set_size_request(if tabs { -1 } else { 240 }, 339);
+        director.set_size_request(-1, 339);
         for (i, b) in self.row2_tabs.observe_children().into_iter().flatten().filter_map(|o| o.downcast::<gtk::Widget>().ok()).enumerate() {
             if i == self.tab.get() {
                 b.add_css_class("on");
@@ -786,6 +878,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
     // ---- first row: preview (480 × 270) + transitions (104) + program (780 × 439)
     let preview_col = vbox(7);
+    preview_col.set_hexpand(false);
     let ph = hbox(12);
     ph.set_size_request(-1, 18);
     ph.append(&label(tr("PREVIEW"), &["caps", "accent-text"]));
@@ -841,6 +934,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         b.set_size_request(104, 30);
         transitions.append(&b);
     }
+    let transitions_gap = hbox(0);
+    transitions_gap.set_hexpand(true);
+    transitions_gap.set_visible(false);
+    transitions.append(&transitions_gap);
     let swap = not_yet_button(tr("Switch"), None, Section::SceneEditor.missing());
     swap.add_css_class("swap");
     swap.set_size_request(104, 36);
@@ -874,6 +971,23 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     row1.set_valign(gtk::Align::Start);
     row1.append(&left_col);
     row1.append(&program_col);
+    // below 1100 px: "Programa | Prévia · Próxima cena" (one view at a time) and the ON AIR badge, as the design
+    let view_tabs = hbox(2);
+    view_tabs.set_visible(false);
+    let view_seg = hbox(2);
+    view_seg.add_css_class("approve-seg");
+    let preview_tab = format!("{} · {}", tr("Preview"), tr("Next scene"));
+    let mut view_btns = Vec::new();
+    for t in [tr("Program"), preview_tab.as_str()] {
+        let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
+        view_seg.append(&b);
+        view_btns.push(b);
+    }
+    view_tabs.append(&view_seg);
+    let view_gap = hbox(0);
+    view_gap.set_hexpand(true);
+    view_tabs.append(&view_gap);
+    view_tabs.append(&label(tr("ON AIR"), &["on-air"]));
 
     // ---- second row: sources (360) + mixer (696) + output health (320)
     let (sources_panel, sources_head, sources_body) = panel(tr("Sources"), Some(tr("What the compositor offers")));
@@ -987,19 +1101,27 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     row2.append(&mixer);
     row2.append(&health);
 
-    // below 1024 px the second row becomes tabs (the design's narrow window)
+    // the Director as a tab of the narrow window (above 1024 px it is the strip at the right)
+    let (director_panel, _, director_body) = panel(tr("AI Director"), None);
+    let dn = label(Section::Director.missing(), &["t12", "muted"]);
+    dn.set_wrap(true);
+    director_body.append(&dn);
+    director_panel.set_visible(false);
+    row2.append(&director_panel);
+    // below 1024 px the second row and the Director become tabs (the design's narrow window: Mixer open)
     let row2_tabs = hbox(2);
     row2_tabs.add_css_class("approve-seg");
     row2_tabs.set_halign(gtk::Align::Start);
     row2_tabs.set_visible(false);
     let mut tab_btns = Vec::new();
-    for t in [tr("Sources"), tr("Mixer"), tr("Output health")] {
+    for t in [tr("Mixer"), tr("Sources"), tr("Health"), tr("AI Director")] {
         let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
         row2_tabs.append(&b);
         tab_btns.push(b);
     }
     let center = vbox(16);
     center.add_css_class("studio-center");
+    center.append(&view_tabs);
     center.append(&row1);
     center.append(&row2_tabs);
     center.append(&row2);
@@ -1050,13 +1172,27 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         scene_strip,
         row1: row1.clone(),
         left_col: left_col.clone(),
+        top_left: top_left.clone(),
+        preview_col: preview_col.clone(),
         program_col: program_col.clone(),
+        heads: [ph.clone(), pgh.clone()],
+        view_tabs: view_tabs.clone(),
+        view_seg,
+        transitions: transitions.clone(),
+        transitions_gap,
         markers: markers.clone(),
+        center: center.clone(),
         row2: row2.clone(),
         row2_tabs,
-        panels: [sources_panel.clone(), mixer.clone(), health.clone()],
+        panels: [sources_panel.clone(), mixer.clone(), health.clone(), director_panel],
+        director_strip: director.clone(),
         studio_mode: studio_mode.clone(),
+        service_chip: service_chip.clone(),
+        session: session_center.clone(),
+        session_actions: actions.clone(),
+        session_end: session_end.clone(),
         tab: std::cell::Cell::new(0),
+        view: std::cell::Cell::new(0),
         level: std::cell::Cell::new(-1),
     });
     {
@@ -1067,8 +1203,16 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         let r = responsive.clone();
         b.connect_clicked(move |_| {
             r.tab.set(i);
-            r.level.set(-1);
-            r.apply(4);
+            let level = r.level.replace(-1);
+            r.apply(level);
+        });
+    }
+    for (i, b) in view_btns.iter().enumerate() {
+        let r = responsive.clone();
+        b.connect_clicked(move |_| {
+            r.view.set(i);
+            let level = r.level.replace(-1);
+            r.apply(level);
         });
     }
     let studio_body = hbox(0);
@@ -1334,6 +1478,23 @@ mod tests {
             let built = matches!(s, Section::Studio | Section::Recording);
             assert_eq!(s.missing().is_empty(), built, "{s:?}");
         }
+    }
+
+    /// The narrow window as the design draws it (960 px): scenes as a strip, "Programa | Prévia" tabs with the
+    /// transitions under them, Mixer/Fontes/Saúde/Diretor IA tabs, no service badge in the bar; the wide one keeps the
+    /// design's columns.
+    #[test]
+    fn the_narrow_window_follows_the_design() {
+        let narrow = layout(level_of(960));
+        assert_eq!(narrow, Layout { scenes_column: false, scene_strip: true, view_tabs: true, bar_extras: false, panel_tabs: true });
+        let wide = layout(level_of(1792));
+        assert_eq!(wide, Layout { scenes_column: true, scene_strip: false, view_tabs: false, bar_extras: true, panel_tabs: false });
+        let mid = layout(level_of(1050));
+        assert!(mid.view_tabs && !mid.panel_tabs && !mid.bar_extras, "{mid:?}");
+        assert_eq!(PANEL_TABS[0], 1, "the Mixer (the most used) is the first tab and the one open");
+        let mut all = PANEL_TABS;
+        all.sort();
+        assert_eq!(all, [0, 1, 2, 3], "every panel has a tab");
     }
 
     /// The toolbar's menu: each entry named, none twice.
