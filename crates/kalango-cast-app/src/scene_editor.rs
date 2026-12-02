@@ -3,8 +3,12 @@
 //! removes it, "+" adds a screen or a window on offer); the stage draws the scene on the 16:9 canvas (a click picks a
 //! layer, dragging moves it with snapping to the edges, the centre, the safe margin and the other layers, the handles
 //! resize it, the keyboard nudges it); the inspector sets the picked layer's place, rotation, crop, mask and filters.
-//! Every change is kept at once and can be undone. A recording uses the scenes as they were when it started; the
-//! 9:16 and 1:1 formats are drawn but not recorded (the engine records 16:9 only), and say so.
+//! Every change is kept at once and can be undone. A recording uses the scenes as they were when it started.
+//!
+//! The formats: the switch in the header picks which one the stage edits (16:9, 9:16 or 1:1, each its own layout of the
+//! same layers: dragging, resizing, snapping, the arrows and the inspector's X/Y/W/H change that format's place only);
+//! the two panels beside it show the other two, live with the scene's preview. A recording makes the formats its
+//! collection asks for (the Studio's Prévia menu), each a file of its own.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -36,13 +40,16 @@ const UNDO_MAX: usize = 50;
 /// The steps of one gesture (a slider dragged, a key held) come at most this far apart.
 const GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(800);
 
-/// A gesture's last step: what, on which layer (profile, scene, layer), when.
-type GestureStep = (Gesture, Profile, usize, Option<usize>, std::time::Instant);
+/// A gesture's last step: what, on which layer (profile, scene, layer) in which format, when.
+type GestureStep = (Gesture, Profile, usize, Option<usize>, Format, std::time::Instant);
 
-/// Whether `step` goes on the gesture whose last step was `last` (the same gesture on the same layer, soon enough).
+/// Whether `step` goes on the gesture whose last step was `last` (the same gesture on the same layer, in the same
+/// format, soon enough).
 fn continues(last: Option<GestureStep>, step: Option<GestureStep>) -> bool {
     match (last, step) {
-        (Some((g0, p0, s0, l0, t0)), Some((g, p, s, l, t))) => (g0, p0, s0, l0) == (g, p, s, l) && t.saturating_duration_since(t0) < GESTURE_GAP,
+        (Some((g0, p0, s0, l0, f0, t0)), Some((g, p, s, l, f, t))) => {
+            (g0, p0, s0, l0, f0) == (g, p, s, l, f) && t.saturating_duration_since(t0) < GESTURE_GAP
+        }
         _ => false,
     }
 }
@@ -106,14 +113,34 @@ impl Handle {
     }
 }
 
-/// A stage point in canvas pixels.
-pub fn stage_to_canvas(x: f64, y: f64) -> (f64, f64) {
-    (x * f64::from(CANVAS.0) / STAGE.0, y * f64::from(CANVAS.1) / STAGE.1)
+/// Where format `f`'s canvas goes in a `width` × `height` box (fitted, centred): (x, y, width, height, box px per
+/// canvas px). A box of the canvas' own shape (within 1 %: the 16:9 stage) is filled whole.
+pub fn fit_box(width: f64, height: f64, f: Format) -> (f64, f64, f64, f64, f64) {
+    let (cw, ch) = (f64::from(canvas_of(f).0), f64::from(canvas_of(f).1));
+    let k = (width / cw).min(height / ch);
+    if ((width / height) / (cw / ch) - 1.0).abs() < 0.01 {
+        return (0.0, 0.0, width, height, k);
+    }
+    let (w, h) = (cw * k, ch * k);
+    ((width - w) / 2.0, (height - h) / 2.0, w, h, k)
 }
 
-/// Whether canvas point (x, y) falls in the layer (turned with it).
-fn hits(l: &SceneLayer, x: f64, y: f64) -> bool {
-    let r = l.place;
+/// Stage px to canvas px of format `f`, each axis (the 16:9 stage is filled whole, its axes a hair apart).
+fn stage_scale(f: Format) -> (f64, f64) {
+    let (_, _, w, h, _) = fit_box(STAGE.0, STAGE.1, f);
+    (f64::from(canvas_of(f).0) / w, f64::from(canvas_of(f).1) / h)
+}
+
+/// A stage point in canvas pixels of format `f` (its canvas fitted in the stage).
+pub fn stage_to_canvas_in(f: Format, x: f64, y: f64) -> (f64, f64) {
+    let (ox, oy, w, h, _) = fit_box(STAGE.0, STAGE.1, f);
+    let (cw, ch) = canvas_of(f);
+    ((x - ox) * f64::from(cw) / w, (y - oy) * f64::from(ch) / h)
+}
+
+/// Whether canvas point (x, y) of format `f` falls in the layer (turned with it).
+fn hits(l: &SceneLayer, f: Format, x: f64, y: f64) -> bool {
+    let r = l.place_in(f);
     let (cx, cy) = (f64::from(r.x) + f64::from(r.width) / 2.0, f64::from(r.y) + f64::from(r.height) / 2.0);
     let a = -f64::from(l.rotation).to_radians();
     let (dx, dy) = (x - cx, y - cy);
@@ -121,10 +148,10 @@ fn hits(l: &SceneLayer, x: f64, y: f64) -> bool {
     u.abs() <= f64::from(r.width) / 2.0 && v.abs() <= f64::from(r.height) / 2.0
 }
 
-/// The lines a layer snaps to: the canvas' edges, its centre and its safe margin, and the other layers' edges and
+/// The lines a layer snaps to: the `canvas`' edges, its centre and its safe margin, and the other layers' edges and
 /// centres. (vertical xs, horizontal ys), canvas px.
-pub fn snap_lines(others: &[Rect]) -> (Vec<f64>, Vec<f64>) {
-    let (w, h) = (f64::from(CANVAS.0), f64::from(CANVAS.1));
+pub fn snap_lines(others: &[Rect], canvas: (u32, u32)) -> (Vec<f64>, Vec<f64>) {
+    let (w, h) = (f64::from(canvas.0), f64::from(canvas.1));
     let mut xs = vec![0.0, MARGIN, w / 2.0, w - MARGIN, w];
     let mut ys = vec![0.0, MARGIN, h / 2.0, h - MARGIN, h];
     for r in others {
@@ -150,8 +177,8 @@ fn nearest(edges: &[f64], lines: &[f64], thr: f64) -> Option<(f64, f64)> {
 }
 
 /// `r` moved by (`dx`, `dy`) canvas px: with `lines`, its edges or its centre caught by a line within `thr` canvas
-/// px (the guides it caught come back); kept with at least a quarter of it on the canvas, never left of or above it.
-pub fn move_rect(r: Rect, dx: f64, dy: f64, lines: Option<&(Vec<f64>, Vec<f64>)>, thr: f64) -> (Rect, Vec<Guide>) {
+/// px (the guides it caught come back); kept with at least a quarter of it on the `canvas`, never left of or above it.
+pub fn move_rect(r: Rect, dx: f64, dy: f64, lines: Option<&(Vec<f64>, Vec<f64>)>, thr: f64, canvas: (u32, u32)) -> (Rect, Vec<Guide>) {
     let (w, h) = (f64::from(r.width), f64::from(r.height));
     let (mut x, mut y) = (f64::from(r.x) + dx, f64::from(r.y) + dy);
     let mut guides = Vec::new();
@@ -165,8 +192,8 @@ pub fn move_rect(r: Rect, dx: f64, dy: f64, lines: Option<&(Vec<f64>, Vec<f64>)>
             guides.push(Guide::H(l));
         }
     }
-    let x = x.clamp(0.0, (f64::from(CANVAS.0) - w * 0.25).max(0.0));
-    let y = y.clamp(0.0, (f64::from(CANVAS.1) - h * 0.25).max(0.0));
+    let x = x.clamp(0.0, (f64::from(canvas.0) - w * 0.25).max(0.0));
+    let y = y.clamp(0.0, (f64::from(canvas.1) - h * 0.25).max(0.0));
     (Rect { x: x.round() as u32, y: y.round() as u32, ..r }, guides)
 }
 
@@ -197,11 +224,11 @@ fn resize_bounds(a0: f64, l0: f64, side: i8, centred: bool, c: f64) -> (f64, f64
 /// `r` resized by dragging `handle` by (`dx`, `dy`) canvas px: a corner keeps the proportion unless `free`, an edge
 /// changes one side; `centred` grows both sides around the centre; the opposite side stays put otherwise. Whatever
 /// the drag, the layer never turns over (a side never passes the one that stays), is never smaller than
-/// [`MIN_SIDE`], and the sides it moves stay on the canvas: what comes back is always a place the engine takes.
-pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centred: bool) -> Rect {
+/// [`MIN_SIDE`], and the sides it moves stay on the `canvas`: what comes back is always a place the engine takes.
+pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centred: bool, canvas: (u32, u32)) -> Rect {
     let (sx, sy) = handle.sides();
     let (x0, y0, w0, h0) = (f64::from(r.x), f64::from(r.y), f64::from(r.width).max(1.0), f64::from(r.height).max(1.0));
-    let (cw, ch) = (f64::from(CANVAS.0), f64::from(CANVAS.1));
+    let (cw, ch) = (f64::from(canvas.0), f64::from(canvas.1));
     let k = if centred { 2.0 } else { 1.0 };
     let w = if sx == 0 { w0 } else { w0 + f64::from(sx) * dx * k };
     let h = if sy == 0 { h0 } else { h0 + f64::from(sy) * dy * k };
@@ -236,6 +263,32 @@ pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centre
     let (x, width) = place(x0, w0, w, sx);
     let (y, height) = place(y0, h0, h, sy);
     Rect { x, y, width, height }
+}
+
+/// A place of format `f`'s canvas as a box on the stage: (x, y, width, height), stage px.
+fn stage_rect(r: Rect, f: Format) -> (f64, f64, f64, f64) {
+    let (ox, oy, _, _, _) = fit_box(STAGE.0, STAGE.1, f);
+    let (sx, sy) = stage_scale(f);
+    (ox + f64::from(r.x) / sx, oy + f64::from(r.y) / sy, f64::from(r.width) / sx, f64::from(r.height) / sy)
+}
+
+/// The format panel `slot` shows while the stage edits `edited`: the first panel 9:16, the second 1:1, and the one of
+/// the edited format shows 16:9 instead (every format is always on screen once).
+pub fn side_format(edited: Format, slot: usize) -> Format {
+    match (slot, edited) {
+        (0, Format::Vertical) | (1, Format::Square) => Format::Landscape,
+        (0, _) => Format::Vertical,
+        _ => Format::Square,
+    }
+}
+
+/// A format's title, as the design writes it over its screen.
+fn format_title(f: Format) -> &'static str {
+    match f {
+        Format::Landscape => tr("16:9 · Program"),
+        Format::Vertical => tr("9:16 · Vertical (Shorts, Reels)"),
+        Format::Square => tr("1:1 · Square (feed)"),
+    }
 }
 
 /// A number as the design writes it ("1.484").
@@ -352,6 +405,8 @@ fn outline(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, mask: Mask,
 type RowsKey = (Vec<(String, bool)>, bool);
 /// What an action of the page runs.
 type OnAction = Box<dyn Fn(Option<&glib::Variant>)>;
+/// What the header's format switch runs (set once the editor exists).
+type OnFormat = Rc<RefCell<Option<Rc<dyn Fn(Format)>>>>;
 /// What a drag on the stage holds: the layer, its place when it began, the handle (None: moving).
 type DragStart = Option<(usize, Rect, Option<Handle>)>;
 
@@ -362,9 +417,10 @@ pub struct Editor {
     profile: Cell<Profile>,
     sources: RefCell<SourceList>,
     editable: Cell<bool>,
-    /// The scene and the layer edited.
+    /// The scene and the layer edited, and the format the stage edits.
     scene: Cell<usize>,
     layer: Cell<Option<usize>>,
+    format: Cell<Format>,
     /// Called after each change (the app redraws the Studio's scenes).
     changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Set while the widgets are filled from the state (their signals are not the person's).
@@ -404,8 +460,14 @@ struct Widgets {
     preview_btn: gtk::Button,
     /// Why the scene's preview could not start (over the stage; hidden when there is nothing to say).
     problem: gtk::Label,
-    vertical: gtk::DrawingArea,
-    square: gtk::DrawingArea,
+    /// The header's formats (16:9, 9:16, 1:1: which one the stage edits), the stage's title and its scale.
+    formats: Vec<gtk::ToggleButton>,
+    stage_title: gtk::Label,
+    zoom: gtk::Label,
+    /// The two panels beside the stage, each showing another format (see [`side_format`]): title, boxes, live picture.
+    side_titles: [gtk::Label; 2],
+    side_areas: [gtk::DrawingArea; 2],
+    side_pictures: [gtk::Picture; 2],
     inspector: gtk::Box,
     name: gtk::Label,
     details: gtk::Label,
@@ -448,7 +510,7 @@ impl Editor {
             return;
         }
         let now = std::time::Instant::now();
-        let step = gesture.map(|g| (g, self.profile.get(), self.scene.get(), self.layer.get(), now));
+        let step = gesture.map(|g| (g, self.profile.get(), self.scene.get(), self.layer.get(), self.format.get(), now));
         if !continues(self.gesture.replace(step), step) {
             self.push_undo(before);
         }
@@ -561,14 +623,40 @@ impl Editor {
         *self.preview_asked.borrow_mut() = Some(Rc::new(f));
     }
 
-    /// The scene's live picture under the stage's boxes (None: none now).
-    pub fn set_picture(&self, tex: Option<&gdk::Texture>) {
-        let live = tex.is_some();
-        self.w.picture.set_paintable(tex);
+    /// The scene's live picture in each format (by [`Format::index`]; None: none now): the stage shows its format's,
+    /// each panel its own, under the boxes.
+    pub fn set_pictures(&self, parts: &[Option<gdk::Texture>; 3]) {
+        let f = self.format.get();
+        let live = parts[f.index()].is_some();
+        self.w.picture.set_paintable(parts[f.index()].as_ref());
+        for (slot, p) in self.w.side_pictures.iter().enumerate() {
+            p.set_paintable(parts[side_format(f, slot).index()].as_ref());
+        }
         if self.live.replace(live) != live {
             self.w.preview_btn.set_visible(!live && self.editable.get() && !self.layers().is_empty());
             self.w.stage.queue_draw();
+            for a in &self.w.side_areas {
+                a.queue_draw();
+            }
         }
+    }
+
+    /// The stage edits format `f` now (the panels show the other two).
+    fn set_format(self: &Rc<Self>, f: Format) {
+        if self.format.replace(f) == f {
+            return;
+        }
+        self.flush_fields();
+        self.guides.borrow_mut().clear();
+        self.force_fields.set(true);
+        // what each picture shows changed: the next frame of the preview fills them again (16:9 fills the stage, the
+        // others stand in its middle in proportion)
+        self.w.picture.set_content_fit(if f == Format::Landscape { gtk::ContentFit::Fill } else { gtk::ContentFit::Contain });
+        self.w.picture.set_paintable(gdk::Paintable::NONE);
+        for p in &self.w.side_pictures {
+            p.set_paintable(gdk::Paintable::NONE);
+        }
+        self.refresh();
     }
 
     /// Why the scene's preview could not start, over the stage (None: nothing to say). The Studio's banner is not on
@@ -612,8 +700,9 @@ impl Editor {
 
     /// The topmost shown layer under a stage point.
     fn layer_at(&self, x: f64, y: f64) -> Option<usize> {
-        let (cx, cy) = stage_to_canvas(x, y);
-        self.layers().iter().enumerate().rev().find(|(_, l)| l.visible && hits(l, cx, cy)).map(|(i, _)| i)
+        let f = self.format.get();
+        let (cx, cy) = stage_to_canvas_in(f, x, y);
+        self.layers().iter().enumerate().rev().find(|(_, l)| l.visible && hits(l, f, cx, cy)).map(|(i, _)| i)
     }
 
     /// The picked layer's handle under a stage point.
@@ -622,8 +711,7 @@ impl Editor {
         if l.rotation != 0.0 || !l.visible {
             return None;
         }
-        let k = STAGE.0 / f64::from(CANVAS.0);
-        let b = (f64::from(l.place.x) * k, f64::from(l.place.y) * k, f64::from(l.place.width) * k, f64::from(l.place.height) * k);
+        let b = stage_rect(l.place_in(self.format.get()), self.format.get());
         Handle::ALL.into_iter().find(|h| {
             let (hx, hy) = h.at(b);
             (x - hx).abs() <= 7.0 && (y - hy).abs() <= 7.0
@@ -643,11 +731,33 @@ impl Editor {
         let editable = self.editable.get();
         let name = scene.as_ref().map(|s| s.name.clone()).unwrap_or_default();
         w.title.set_label(&trf("Scene editor · {name}", &[("name", name)]));
-        w.subtitle.set_label(if editable {
-            tr("What the scene shows and where · it records in 16:9")
+        let recorded: Vec<Format> = self.with(|c| Format::ALL.into_iter().filter(|f| c.records(*f)).collect());
+        w.subtitle.set_label(&if !editable {
+            tr("While recording, the scenes are the ones the recording started with: change them after it.").to_string()
+        } else if recorded.len() > 1 {
+            trf("{n} screens at the same time · the same scene fitted to each format", &[("n", recorded.len().to_string())])
         } else {
-            tr("While recording, the scenes are the ones the recording started with: change them after it.")
+            tr("What the scene shows and where · it records in 16:9").to_string()
         });
+        // the format the stage edits, and what each screen shows (and whether a recording makes it)
+        let f = self.format.get();
+        for (b, g) in w.formats.iter().zip(Format::ALL) {
+            if b.is_active() != (g == f) {
+                b.set_active(g == f);
+            }
+        }
+        let titled = |g: Format| {
+            if recorded.contains(&g) {
+                format_title(g).to_string()
+            } else {
+                trf("{format} · not recorded", &[("format", format_title(g).to_string())])
+            }
+        };
+        w.stage_title.set_label(&titled(f));
+        w.zoom.set_label(&trf("{n} %", &[("n", (fit_box(STAGE.0, STAGE.1, f).4 * 100.0).round().to_string())]));
+        for (slot, t) in w.side_titles.iter().enumerate() {
+            t.set_label(&titled(side_format(f, slot)));
+        }
         // the scene menu: the collection's scenes, renaming and removing this one
         let menu = gtk::gio::Menu::new();
         let list = gtk::gio::Menu::new();
@@ -662,6 +772,12 @@ impl Editor {
                 actions.append(Some(tr("Remove the scene")), Some("ed.remove-scene"));
             }
             menu.append_section(None, &actions);
+            // another format than 16:9: its layout can go back to the 16:9 one (fitted), as before it was laid out
+            if f != Format::Landscape {
+                let copy = gtk::gio::Menu::new();
+                copy.append(Some(&trf("Copy the 16:9 layout to {format}", &[("format", f.name().to_string())])), Some("ed.copy-layout"));
+                menu.append_section(None, &copy);
+            }
         }
         w.scene_menu.set_menu_model(Some(&menu));
         let has_undo = self.undo.borrow().iter().any(|(p, _)| *p == self.profile.get());
@@ -725,10 +841,11 @@ impl Editor {
             Some(l) => {
                 w.name.set_label(&l.title());
                 w.details.set_label(&self.details(&l.source));
-                let p = Placement::ALL.iter().position(|p| p.rect() == l.place).unwrap_or(Placement::ALL.len());
+                let place = l.place_in(f);
+                let p = Placement::ALL.iter().position(|p| p.rect_in(canvas_of(f)) == place).unwrap_or(Placement::ALL.len());
                 w.anchor.set_selected(p as u32);
-                for (f, v) in w.fields.iter().zip([l.place.x, l.place.y, l.place.width, l.place.height]) {
-                    f.set(f64::from(v), force);
+                for (field, v) in w.fields.iter().zip([place.x, place.y, place.width, place.height]) {
+                    field.set(f64::from(v), force);
                 }
                 w.rotation.set(f64::from(l.rotation), force);
                 for (f, v) in w.trim.iter().zip([l.trim.top, l.trim.right, l.trim.bottom, l.trim.left]) {
@@ -756,8 +873,9 @@ impl Editor {
         self.fill_filters(picked.as_ref(), editable);
         w.preview_btn.set_visible(!self.live.get() && editable && !layers.is_empty());
         w.stage.queue_draw();
-        w.vertical.queue_draw();
-        w.square.queue_draw();
+        for a in &w.side_areas {
+            a.queue_draw();
+        }
         self.filling.set(false);
     }
 
@@ -1343,11 +1461,18 @@ fn labelled(text: &str, w: &impl IsA<gtk::Widget>) -> gtk::Box {
 /// The page, and its state for the app.
 pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gtk::Box, Rc<Editor>) {
     // ---- the header: the scene's name (its menu), the formats, snapping, the scale, undo
-    let (formats, fbtns) = crate::ui::widgets::segmented(&[tr("16:9 · 1920×1080"), tr("9:16 · vertical"), tr("1:1 · square")], |_| {});
+    // the format the stage edits (wired once the editor exists)
+    let picked_format: OnFormat = Rc::new(RefCell::new(None));
+    let pf = picked_format.clone();
+    let (formats, fbtns) = crate::ui::widgets::segmented(&[tr("16:9 · 1920×1080"), tr("9:16 · vertical"), tr("1:1 · square")], move |i| {
+        let cb = pf.borrow().clone();
+        if let (Some(cb), Some(f)) = (cb, Format::ALL.get(i)) {
+            cb(*f);
+        }
+    });
     formats.add_css_class("ed-seg");
-    for b in &fbtns[1..] {
-        b.set_sensitive(false);
-        b.set_tooltip_text(Some(tr("Other formats at the same time are not in the engine yet: the recording is 16:9")));
+    for (b, f) in fbtns.iter().zip(Format::ALL) {
+        b.set_tooltip_text(Some(&trf("Lay the scene out in {format} on the stage", &[("format", f.name().to_string())])));
     }
     let snap_box = hbox(6);
     snap_box.add_css_class("ed-tool");
@@ -1357,8 +1482,9 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     snap_box.append(&snap);
     let zoom_chip = hbox(0);
     zoom_chip.add_css_class("ed-chip");
-    zoom_chip.append(&label(&trf("{n} %", &[("n", (STAGE.0 / f64::from(CANVAS.0) * 100.0).round().to_string())]), &["t11", "text2"]));
-    zoom_chip.set_tooltip_text(Some(tr("The stage's scale of the 1920 × 1080 canvas")));
+    let zoom = label(&trf("{n} %", &[("n", (STAGE.0 / f64::from(CANVAS.0) * 100.0).round().to_string())]), &["t11", "text2"]);
+    zoom_chip.append(&zoom);
+    zoom_chip.set_tooltip_text(Some(tr("The stage's scale of the format's canvas")));
     let undo = {
         let r = hbox(6);
         r.append(&icon("undo", 14, &["text2"]));
@@ -1421,9 +1547,10 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     body.set_hexpand(true);
     let top = hbox(24);
     let program = vbox(9);
-    let st = label(tr("16:9 · Program"), &["t12", "medium", "text2"]);
-    line_height(&st, 15);
-    program.append(&st);
+    let stage_title = label(tr("16:9 · Program"), &["t12", "medium", "text2"]);
+    line_height(&stage_title, 15);
+    program.append(&stage_title);
+    // (16:9 fills the stage; 9:16 and 1:1 keep their proportion in its middle: see `set_format`)
     let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Fill).can_shrink(true).build();
     let stage = gtk::DrawingArea::builder().focusable(true).build();
     stage.set_content_width(STAGE.0 as i32);
@@ -1457,32 +1584,31 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     stage_box.add_overlay(&problem);
     program.append(&stage_box);
     top.append(&program);
+    // a panel of another format: its title, its live picture (kept in proportion) and its boxes over it
     let other = |title: &str, w: i32, h: i32| {
         let b = vbox(9);
         let t = label(title, &["t12", "medium", "text2"]);
         line_height(&t, 15);
         b.append(&t);
         let area = gtk::DrawingArea::builder().content_width(w).content_height(h).build();
+        let pic = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).build();
+        let live = crate::studio::unmeasured(&pic);
+        live.set_size_request(w, h);
         let ov = gtk::Overlay::new();
         ov.add_css_class("plan-canvas");
         ov.set_halign(gtk::Align::Start);
         ov.set_valign(gtk::Align::Start);
-        ov.set_child(Some(&area));
-        let veil = wrap(tr("Not recorded yet: the engine records 16:9 only"), &["t11", "ed-veil"]);
-        veil.set_justify(gtk::Justification::Center);
-        veil.set_halign(gtk::Align::Center);
-        veil.set_valign(gtk::Align::Center);
-        veil.set_size_request(w - 32, -1);
-        ov.add_overlay(&veil);
+        ov.set_child(Some(&live));
+        ov.add_overlay(&area);
         b.append(&ov);
-        (b, area)
+        (b, t, area, pic)
     };
-    let (box_916, vertical) = other(tr("9:16 · Vertical (Shorts, Reels)"), VERTICAL.0, VERTICAL.1);
+    let (box_916, title_a, area_a, picture_a) = other(tr("9:16 · Vertical (Shorts, Reels)"), VERTICAL.0, VERTICAL.1);
     top.append(&box_916);
     body.append(&top);
     let bottom = hbox(24);
     bottom.set_margin_top(24);
-    let (box_11, square) = other(tr("1:1 · Square (feed)"), SQUARE, SQUARE);
+    let (box_11, title_b, area_b, picture_b) = other(tr("1:1 · Square (feed)"), SQUARE, SQUARE);
     bottom.append(&box_11);
     let spec = vbox(0);
     spec.add_css_class("ed-spec");
@@ -1497,6 +1623,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         tr("Edges and centres snap within 8 px; coral guides show the safe margin (24 px) and the centre."),
         tr("Dragging: the source follows the pointer 1:1 and snaps when it comes near a guide (Snapping on)."),
         tr("Resizing keeps the proportion; Shift frees it, Alt resizes from the centre."),
+        tr("Each screen keeps its own place: moving in 16:9 does not upset 9:16 (\"Copy the 16:9 layout\" in the menu)."),
         tr("Keyboard: arrows move 1 px, Shift+arrows 10 px; Tab goes through the layers in the list's order."),
     ] {
         let l = wrap(t, &["t12", "text2"]);
@@ -1628,6 +1755,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         editable: Cell::new(true),
         scene: Cell::new(0),
         layer: Cell::new(None),
+        format: Cell::new(Format::Landscape),
         changed: RefCell::new(None),
         filling: Cell::new(false),
         refresh_pending: Cell::new(false),
@@ -1651,8 +1779,12 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
             picture,
             preview_btn,
             problem,
-            vertical,
-            square,
+            formats: fbtns,
+            stage_title,
+            zoom,
+            side_titles: [title_a, title_b],
+            side_areas: [area_a, area_b],
+            side_pictures: [picture_a, picture_b],
             inspector,
             name,
             details,
@@ -1669,6 +1801,15 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     {
         let ed = ed.clone();
         snap.connect_active_notify(move |s| ed.snap.set(s.is_active()));
+    }
+    {
+        let e = Rc::downgrade(&ed);
+        *picked_format.borrow_mut() = Some(Rc::new(move |f| {
+            if let Some(e) = e.upgrade() {
+                e.set_format(f);
+                e.notify();
+            }
+        }));
     }
     {
         let e = ed.clone();
@@ -1816,6 +1957,25 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
     );
     let e = ed.clone();
     action(
+        "copy-layout",
+        None,
+        Box::new(move |_| {
+            // the format's own places go: its layout is the 16:9 one fitted again
+            let (si, format) = (e.scene.get(), e.format.get());
+            e.change(|c| {
+                let Some(s) = c.scenes.get_mut(si) else { return false };
+                let mut changed = false;
+                for l in &mut s.layers {
+                    if let Some(slot) = l.places.slot(format) {
+                        changed |= slot.take().is_some();
+                    }
+                }
+                changed
+            });
+        }),
+    );
+    let e = ed.clone();
+    action(
         "rename-layer",
         None,
         Box::new(move |_| {
@@ -1879,16 +2039,20 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         let e = ed.clone();
         w.undo.connect_clicked(move |_| e.undo());
     }
-    // the inspector's fields
+    // the inspector's fields: the place in the format the stage edits
     for (i, f) in w.fields.iter().enumerate() {
         let e = ed.clone();
         f.connect(move |v| {
             let v = v.max(0.0) as u32;
-            e.edit_layer_in(Some(Gesture::Field(i)), |l| match i {
-                0 => l.place.x = v,
-                1 => l.place.y = v,
-                2 => l.place.width = v,
-                _ => l.place.height = v,
+            let format = e.format.get();
+            e.edit_layer_in(Some(Gesture::Field(i)), |l| {
+                let p = l.place_mut(format);
+                match i {
+                    0 => p.x = v,
+                    1 => p.y = v,
+                    2 => p.width = v,
+                    _ => p.height = v,
+                }
             });
         });
     }
@@ -1903,8 +2067,9 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         let e = ed.clone();
         w.anchor.connect_selected_notify(move |dd| {
             if let Some(p) = Placement::ALL.get(dd.selected() as usize) {
-                let r = p.rect();
-                e.edit_layer(|l| l.place = r);
+                let format = e.format.get();
+                let r = p.rect_in(canvas_of(format));
+                e.edit_layer(|l| *l.place_mut(format) = r);
             }
         });
     }
@@ -1948,16 +2113,25 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             e.edit_layer_in(Some(Gesture::Feather), |l| l.mask = l.mask.with_feather(v));
         });
     }
-    // the other formats: each layer where that format puts it, under a veil
-    for (area, format) in [(&w.vertical, Format::Vertical), (&w.square, Format::Square)] {
+    // the other formats: each layer where that format puts it (outlined over the live picture); a click edits it
+    for (slot, area) in w.side_areas.iter().enumerate() {
         let e = ed.clone();
         area.set_draw_func(move |_, cr, width, height| {
-            let (wd, ht) = (f64::from(width), f64::from(height));
-            draw_boxes(cr, wd, ht, &e.layers(), None, None, true, format);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
-            cr.rectangle(0.0, 0.0, wd, ht);
-            let _ = cr.fill();
+            let format = side_format(e.format.get(), slot);
+            let (ox, oy, bw, bh, _) = fit_box(f64::from(width), f64::from(height), format);
+            cr.save().ok();
+            cr.translate(ox, oy);
+            draw_boxes(cr, bw, bh, &e.layers(), None, None, !e.live.get(), format);
+            cr.restore().ok();
         });
+        let click = gtk::GestureClick::new();
+        let e = ed.clone();
+        click.connect_released(move |_, _, _, _| {
+            e.set_format(side_format(e.format.get(), slot));
+            e.notify();
+        });
+        area.add_controller(click);
+        area.set_tooltip_text(Some(tr("Click to lay this format out on the stage")));
     }
     wire_stage(ed);
     // the keyboard: arrows nudge, Tab goes through the layers, Delete removes, Ctrl+Z undoes, Ctrl+↑/↓ reorders
@@ -1997,7 +2171,11 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
                     gdk::Key::Up => (0.0, -step),
                     _ => (0.0, step),
                 };
-                e.edit_layer_in(Some(Gesture::Nudge), |l| l.place = move_rect(l.place, dx, dy, None, 0.0).0);
+                let format = e.format.get();
+                e.edit_layer_in(Some(Gesture::Nudge), |l| {
+                    let moved = move_rect(l.place_in(format), dx, dy, None, 0.0, canvas_of(format)).0;
+                    *l.place_mut(format) = moved;
+                });
             }
             _ => return glib::Propagation::Proceed,
         }
@@ -2067,35 +2245,50 @@ fn wire_stage(ed: &Rc<Editor>) {
         let layers = e.layers();
         let picked = e.layer.get();
         let text = area.color();
-        draw_boxes(cr, wd, ht, &layers, picked, Some(&text), !e.live.get(), Format::Landscape);
+        // the format's canvas, fitted in the stage (9:16 and 1:1 stand in its middle, the rest dimmed)
+        let format = e.format.get();
+        let (ox, oy, bw, bh, _) = fit_box(wd, ht, format);
+        let (kx, ky) = (bw / f64::from(canvas_of(format).0), bh / f64::from(canvas_of(format).1));
+        if format != Format::Landscape {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+            cr.rectangle(0.0, 0.0, wd, ht);
+            cr.rectangle(ox, oy, bw, bh);
+            cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
+            let _ = cr.fill();
+            cr.set_fill_rule(gtk::cairo::FillRule::Winding);
+        }
+        cr.save().ok();
+        cr.translate(ox, oy);
+        draw_boxes(cr, bw, bh, &layers, picked, Some(&text), !e.live.get(), format);
+        cr.restore().ok();
         if layers.is_empty() {
             cr.set_source_rgba(f64::from(text.red()), f64::from(text.green()), f64::from(text.blue()), 0.6);
             cr.set_font_size(13.0);
             cr.move_to(24.0, ht / 2.0);
             let _ = cr.show_text(tr("This scene is empty: add a screen or a window with + in the layers"));
         }
-        let k = wd / f64::from(CANVAS.0);
         // the guides caught while dragging (coral)
         cr.set_source_rgb(0.937, 0.635, 0.651);
         cr.set_line_width(1.0);
         for g in e.guides.borrow().iter() {
             match *g {
                 Guide::V(x) => {
-                    let x = (x * k).round() - 0.5;
-                    cr.move_to(x, 0.0);
-                    cr.line_to(x, ht);
+                    let x = (ox + x * kx).round() - 0.5;
+                    cr.move_to(x, oy);
+                    cr.line_to(x, oy + bh);
                 }
                 Guide::H(y) => {
-                    let y = (y * k).round() - 0.5;
-                    cr.move_to(0.0, y);
-                    cr.line_to(wd, y);
+                    let y = (oy + y * ky).round() - 0.5;
+                    cr.move_to(ox, y);
+                    cr.line_to(ox + bw, y);
                 }
             }
             let _ = cr.stroke();
         }
         // the picked layer: its handles and its size
         let Some(l) = picked.and_then(|i| layers.get(i)) else { return };
-        let b = (f64::from(l.place.x) * k, f64::from(l.place.y) * k, f64::from(l.place.width) * k, f64::from(l.place.height) * k);
+        let place = l.place_in(format);
+        let b = stage_rect(place, format);
         if !l.visible {
             cr.set_source_rgb(0.647, 0.631, 0.886);
             cr.set_dash(&[4.0, 3.0], 0.0);
@@ -2117,9 +2310,9 @@ fn wire_stage(ed: &Rc<Editor>) {
         }
         let snapped = !e.guides.borrow().is_empty();
         let size = if snapped {
-            trf("{w} × {h} · snapped", &[("w", l.place.width.to_string()), ("h", l.place.height.to_string())])
+            trf("{w} × {h} · snapped", &[("w", place.width.to_string()), ("h", place.height.to_string())])
         } else {
-            trf("{w} × {h}", &[("w", l.place.width.to_string()), ("h", l.place.height.to_string())])
+            trf("{w} × {h}", &[("w", place.width.to_string()), ("h", place.height.to_string())])
         };
         cr.set_font_size(11.0);
         let tw = cr.text_extents(&size).map(|t| t.x_advance()).unwrap_or(80.0);
@@ -2146,8 +2339,8 @@ fn wire_stage(ed: &Rc<Editor>) {
             if e.layer.get() != hit {
                 e.pick(hit);
             }
-            let si = e.scene.get();
-            start.set(hit.and_then(|i| e.with(|c| c.scenes.get(si).and_then(|s| s.layers.get(i)).map(|l| (i, l.place, handle)))));
+            let (si, format) = (e.scene.get(), e.format.get());
+            start.set(hit.and_then(|i| e.with(|c| c.scenes.get(si).and_then(|s| s.layers.get(i)).map(|l| (i, l.place_in(format), handle)))));
             *before.borrow_mut() = Some(e.with(|c| c.clone()));
         });
     }
@@ -2159,24 +2352,27 @@ fn wire_stage(ed: &Rc<Editor>) {
                 return;
             }
             let state = g.current_event_state();
-            let (cx, cy) = stage_to_canvas(dx, dy);
-            let si = e.scene.get();
-            let others: Vec<Rect> = e.layers().iter().enumerate().filter(|(j, l)| *j != i && l.visible).map(|(_, l)| l.place).collect();
+            // the drag in the format's canvas pixels (its scale on the stage)
+            let (si, format) = (e.scene.get(), e.format.get());
+            let canvas = canvas_of(format);
+            let (sx, sy) = stage_scale(format);
+            let (cx, cy) = (dx * sx, dy * sy);
+            let others: Vec<Rect> = e.layers().iter().enumerate().filter(|(j, l)| *j != i && l.visible).map(|(_, l)| l.place_in(format)).collect();
             let (place, guides) = match handle {
                 Some(h) => {
                     let free = state.contains(gdk::ModifierType::SHIFT_MASK);
                     let centred = state.contains(gdk::ModifierType::ALT_MASK);
-                    (resize_rect(r, h, cx, cy, free, centred), Vec::new())
+                    (resize_rect(r, h, cx, cy, free, centred, canvas), Vec::new())
                 }
                 None => {
-                    let lines = snap_lines(&others);
-                    let thr = SNAP_PX * f64::from(CANVAS.0) / STAGE.0;
-                    move_rect(r, cx, cy, e.snap.get().then_some(&lines), thr)
+                    let lines = snap_lines(&others, canvas);
+                    move_rect(r, cx, cy, e.snap.get().then_some(&lines), SNAP_PX * sx, canvas)
                 }
             };
             e.with(|c| {
-                if let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(i)) {
-                    l.place = place;
+                // (a click that does not move it leaves a format it has no place of its own in as it was)
+                if let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(i)).filter(|l| l.place_in(format) != place) {
+                    *l.place_mut(format) = place;
                     crate::scenes::sanitize(l);
                 }
             });
@@ -2190,7 +2386,7 @@ fn wire_stage(ed: &Rc<Editor>) {
             e.guides.borrow_mut().clear();
             let was = before.borrow_mut().take();
             if let (Some((i, r, _)), Some(was)) = (start.take(), was) {
-                let now = e.layers().get(i).map(|l| l.place);
+                let now = e.layers().get(i).map(|l| l.place_in(e.format.get()));
                 if now.is_some_and(|p| p != r) && e.editable.get() {
                     e.push_undo(was);
                     e.keep();
@@ -2223,7 +2419,6 @@ menubutton.ed-add-filter > button { background: transparent; border: none; box-s
 .ed-filter { padding: 0 12px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
 .ed-spec { padding: 14px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
 .ed-layers { padding-right: 7px; }
-.ed-veil { color: #ffffff; }
 .ed-problem { padding: 8px 12px; background: alpha(@k_surface, 0.94); border: 1px solid @k_coral; border-radius: 4px; color: @k_text; }
 "#;
 
@@ -2233,52 +2428,64 @@ mod tests {
 
     #[test]
     fn the_stage_maps_to_the_canvas_and_a_moved_layer_stays_on_it() {
-        assert_eq!(stage_to_canvas(758.0, 426.0), (1920.0, 1080.0));
-        assert_eq!(stage_to_canvas(379.0, 213.0), (960.0, 540.0));
+        assert_eq!(stage_to_canvas_in(Format::Landscape, 758.0, 426.0), (1920.0, 1080.0));
+        assert_eq!(stage_to_canvas_in(Format::Landscape, 379.0, 213.0), (960.0, 540.0));
+        // 9:16 and 1:1 stand in the middle of the stage, their whole height on it
+        let (ox, oy, w, h, k) = fit_box(STAGE.0, STAGE.1, Format::Vertical);
+        assert_eq!((oy, h), (0.0, 426.0));
+        assert!((w - 239.625).abs() < 1e-9 && (ox - (758.0 - 239.625) / 2.0).abs() < 1e-9);
+        let (x, y) = stage_to_canvas_in(Format::Vertical, ox + w, 426.0);
+        assert!((x - 1080.0).abs() < 1e-9 && (y - 1920.0).abs() < 1e-9);
+        assert!((k - 426.0 / 1920.0).abs() < 1e-12);
+        let (ox, _, w, _, _) = fit_box(STAGE.0, STAGE.1, Format::Square);
+        assert_eq!((ox, w), (166.0, 426.0));
+        // a layer moved in 9:16 stays on its canvas, not the 16:9 one
         let r = Rect { x: 100, y: 100, width: 480, height: 270 };
-        assert_eq!(move_rect(r, 50.0, -20.0, None, 0.0).0, Rect { x: 150, y: 80, ..r });
+        assert_eq!(move_rect(r, 5000.0, 5000.0, None, 0.0, crate::scenes::canvas_of(Format::Vertical)).0, Rect { x: 1080 - 120, y: 1853, ..r });
+        let r = Rect { x: 100, y: 100, width: 480, height: 270 };
+        assert_eq!(move_rect(r, 50.0, -20.0, None, 0.0, CANVAS).0, Rect { x: 150, y: 80, ..r });
         // far to the left or up: kept at the edge (no negative place)
-        assert_eq!(move_rect(r, -5000.0, -5000.0, None, 0.0).0, Rect { x: 0, y: 0, ..r });
+        assert_eq!(move_rect(r, -5000.0, -5000.0, None, 0.0, CANVAS).0, Rect { x: 0, y: 0, ..r });
         // far to the right: a quarter of it stays on the canvas
-        assert_eq!(move_rect(r, 5000.0, 5000.0, None, 0.0).0, Rect { x: 1920 - 120, y: (1080.0f64 - 270.0 * 0.25).round() as u32, ..r });
+        assert_eq!(move_rect(r, 5000.0, 5000.0, None, 0.0, CANVAS).0, Rect { x: 1920 - 120, y: (1080.0f64 - 270.0 * 0.25).round() as u32, ..r });
     }
 
     #[test]
     fn a_moved_layer_snaps_to_the_margin_the_centre_and_the_other_layers() {
         let r = Rect { x: 100, y: 100, width: 480, height: 270 };
-        let lines = snap_lines(&[Rect { x: 1000, y: 600, width: 200, height: 100 }]);
+        let lines = snap_lines(&[Rect { x: 1000, y: 600, width: 200, height: 100 }], CANVAS);
         // its right edge 10 px short of the safe margin (1920 − 24): caught there
-        let (m, g) = move_rect(r, 1896.0 - 580.0 - 10.0, 0.0, Some(&lines), 20.0);
+        let (m, g) = move_rect(r, 1896.0 - 580.0 - 10.0, 0.0, Some(&lines), 20.0, CANVAS);
         assert_eq!(m.x + m.width, 1896);
         assert_eq!(g, vec![Guide::V(1896.0)]);
         // its centre near the canvas' centre: caught there, both ways
-        let (m, g) = move_rect(r, 960.0 - 340.0 + 5.0, 540.0 - 235.0 - 6.0, Some(&lines), 20.0);
+        let (m, g) = move_rect(r, 960.0 - 340.0 + 5.0, 540.0 - 235.0 - 6.0, Some(&lines), 20.0, CANVAS);
         assert_eq!((m.x + m.width / 2, m.y + m.height / 2), (960, 540));
         assert_eq!(g, vec![Guide::V(960.0), Guide::H(540.0)]);
         // its top near another layer's bottom (700)
-        let (m, _) = move_rect(r, 0.0, 700.0 - 100.0 + 4.0, Some(&lines), 20.0);
+        let (m, _) = move_rect(r, 0.0, 700.0 - 100.0 + 4.0, Some(&lines), 20.0, CANVAS);
         assert_eq!(m.y, 700);
         // far from everything: no guide; snapping off: none either
-        assert!(move_rect(r, 37.0, 0.0, Some(&lines), 20.0).1.is_empty());
-        assert!(move_rect(r, 1896.0 - 580.0 - 10.0, 0.0, None, 20.0).1.is_empty());
+        assert!(move_rect(r, 37.0, 0.0, Some(&lines), 20.0, CANVAS).1.is_empty());
+        assert!(move_rect(r, 1896.0 - 580.0 - 10.0, 0.0, None, 20.0, CANVAS).1.is_empty());
     }
 
     #[test]
     fn resizing_keeps_the_proportion_frees_it_and_grows_from_the_centre() {
         let r = Rect { x: 100, y: 100, width: 400, height: 200 };
         // bottom-right corner: wider by 100, the proportion kept (2:1)
-        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, false, false), Rect { x: 100, y: 100, width: 500, height: 250 });
+        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, false, false, CANVAS), Rect { x: 100, y: 100, width: 500, height: 250 });
         // with Shift: only what was dragged
-        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, true, false), Rect { x: 100, y: 100, width: 500, height: 200 });
+        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, true, false, CANVAS), Rect { x: 100, y: 100, width: 500, height: 200 });
         // the top-left corner: the bottom-right one stays
-        assert_eq!(resize_rect(r, Handle::TopLeft, -40.0, 0.0, false, false), Rect { x: 60, y: 80, width: 440, height: 220 });
+        assert_eq!(resize_rect(r, Handle::TopLeft, -40.0, 0.0, false, false, CANVAS), Rect { x: 60, y: 80, width: 440, height: 220 });
         // an edge: one side only
-        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, false, false), Rect { x: 100, y: 100, width: 450, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, false, false, CANVAS), Rect { x: 100, y: 100, width: 450, height: 200 });
         // Alt: both sides, around the centre
-        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, false, true), Rect { x: 50, y: 100, width: 500, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, false, true, CANVAS), Rect { x: 50, y: 100, width: 500, height: 200 });
         // never smaller than 16 px, never left of the canvas
-        assert_eq!(resize_rect(r, Handle::Right, -1000.0, 0.0, true, false).width, 16);
-        let l = resize_rect(r, Handle::Left, -500.0, 0.0, true, false);
+        assert_eq!(resize_rect(r, Handle::Right, -1000.0, 0.0, true, false, CANVAS).width, 16);
+        let l = resize_rect(r, Handle::Left, -500.0, 0.0, true, false, CANVAS);
         assert_eq!((l.x, l.x + l.width), (0, 500));
     }
 
@@ -2287,26 +2494,26 @@ mod tests {
         let r = Rect { x: 100, y: 100, width: 400, height: 200 };
         // the left handle dragged far past the right edge: 16 px wide, its right edge where it was (the critic's
         // case made x 2026, a place the engine refuses)
-        assert_eq!(resize_rect(r, Handle::Left, 3000.0, 0.0, true, false), Rect { x: 484, y: 100, width: 16, height: 200 });
-        assert_eq!(resize_rect(r, Handle::Top, 0.0, 3000.0, true, false), Rect { x: 100, y: 284, width: 400, height: 16 });
-        assert_eq!(resize_rect(r, Handle::Right, -3000.0, 0.0, true, false), Rect { x: 100, y: 100, width: 16, height: 200 });
-        assert_eq!(resize_rect(r, Handle::Bottom, 0.0, -3000.0, true, false), Rect { x: 100, y: 100, width: 400, height: 16 });
+        assert_eq!(resize_rect(r, Handle::Left, 3000.0, 0.0, true, false, CANVAS), Rect { x: 484, y: 100, width: 16, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Top, 0.0, 3000.0, true, false, CANVAS), Rect { x: 100, y: 284, width: 400, height: 16 });
+        assert_eq!(resize_rect(r, Handle::Right, -3000.0, 0.0, true, false, CANVAS), Rect { x: 100, y: 100, width: 16, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Bottom, 0.0, -3000.0, true, false, CANVAS), Rect { x: 100, y: 100, width: 400, height: 16 });
         // a corner past the opposite one, the proportion kept: as small as it goes (2:1, 16 px tall)
-        assert_eq!(resize_rect(r, Handle::TopLeft, 3000.0, 3000.0, false, false), Rect { x: 468, y: 284, width: 32, height: 16 });
-        assert_eq!(resize_rect(r, Handle::BottomRight, -3000.0, -3000.0, false, false), Rect { x: 100, y: 100, width: 32, height: 16 });
-        assert_eq!(resize_rect(r, Handle::TopRight, -3000.0, 3000.0, false, false), Rect { x: 100, y: 284, width: 32, height: 16 });
-        assert_eq!(resize_rect(r, Handle::BottomLeft, 3000.0, -3000.0, false, false), Rect { x: 468, y: 100, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::TopLeft, 3000.0, 3000.0, false, false, CANVAS), Rect { x: 468, y: 284, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::BottomRight, -3000.0, -3000.0, false, false, CANVAS), Rect { x: 100, y: 100, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::TopRight, -3000.0, 3000.0, false, false, CANVAS), Rect { x: 100, y: 284, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::BottomLeft, 3000.0, -3000.0, false, false, CANVAS), Rect { x: 468, y: 100, width: 32, height: 16 });
         // far out: stopped at the canvas' edges (the proportion kept: the right edge reaches it first)
-        assert_eq!(resize_rect(r, Handle::BottomRight, 5000.0, 0.0, false, false), Rect { x: 100, y: 100, width: 1820, height: 910 });
-        assert_eq!(resize_rect(r, Handle::TopLeft, -5000.0, -5000.0, true, false), Rect { x: 0, y: 0, width: 500, height: 300 });
-        assert_eq!(resize_rect(r, Handle::Right, 5000.0, 0.0, true, false).width, 1820);
+        assert_eq!(resize_rect(r, Handle::BottomRight, 5000.0, 0.0, false, false, CANVAS), Rect { x: 100, y: 100, width: 1820, height: 910 });
+        assert_eq!(resize_rect(r, Handle::TopLeft, -5000.0, -5000.0, true, false, CANVAS), Rect { x: 0, y: 0, width: 500, height: 300 });
+        assert_eq!(resize_rect(r, Handle::Right, 5000.0, 0.0, true, false, CANVAS).width, 1820);
         // Alt near the left edge: both sides grow as far as the nearer edge lets them
         let near = Rect { x: 10, y: 100, width: 400, height: 200 };
-        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, false, true), Rect { x: 0, y: 100, width: 420, height: 200 });
+        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, false, true, CANVAS), Rect { x: 0, y: 100, width: 420, height: 200 });
         // a layer hanging off the right: a quarter of it stays on the canvas, its right edge never goes farther out
         let off = Rect { x: 1700, y: 100, width: 480, height: 270 };
-        assert_eq!(resize_rect(off, Handle::Left, 200.0, 0.0, true, false), Rect { x: 1833, y: 100, width: 347, height: 270 });
-        assert_eq!(resize_rect(off, Handle::Right, 300.0, 0.0, true, false).width, 480);
+        assert_eq!(resize_rect(off, Handle::Left, 200.0, 0.0, true, false, CANVAS), Rect { x: 1833, y: 100, width: 347, height: 270 });
+        assert_eq!(resize_rect(off, Handle::Right, 300.0, 0.0, true, false, CANVAS).width, 480);
         // every handle, every way, with and without Shift and Alt: always a place the engine takes, the side that
         // stays exactly where it was
         let starts = [r, near, off, Rect { x: 0, y: 0, width: 1920, height: 1080 }, Rect { x: 1900, y: 1060, width: 16, height: 16 }];
@@ -2315,7 +2522,7 @@ mod tests {
                 for (free, centred) in [(false, false), (true, false), (false, true), (true, true)] {
                     for dx in (-5000..=5000).step_by(250) {
                         for dy in [-4000.0, -333.0, 0.0, 47.0, 4000.0] {
-                            let n = resize_rect(s, h, f64::from(dx), dy, free, centred);
+                            let n = resize_rect(s, h, f64::from(dx), dy, free, centred, CANVAS);
                             let what = format!("{s:?} {h:?} {dx} {dy} free {free} centred {centred} -> {n:?}");
                             assert!(n.x < CANVAS.0 && n.y < CANVAS.1, "on the canvas: {what}");
                             assert!(n.width >= 16 && n.height >= 16, "not smaller than 16 px: {what}");
@@ -2343,14 +2550,27 @@ mod tests {
     }
 
     #[test]
+    fn each_format_is_on_screen_once_whichever_the_stage_edits() {
+        for edited in Format::ALL {
+            let mut shown = vec![edited, side_format(edited, 0), side_format(edited, 1)];
+            shown.sort();
+            assert_eq!(shown, Format::ALL, "{edited:?}");
+        }
+        // the panels keep their own shapes: 9:16 in the tall one, 1:1 in the square one, 16:9 in the one it replaced
+        assert_eq!((side_format(Format::Landscape, 0), side_format(Format::Landscape, 1)), (Format::Vertical, Format::Square));
+        assert_eq!((side_format(Format::Vertical, 0), side_format(Format::Vertical, 1)), (Format::Landscape, Format::Square));
+        assert_eq!((side_format(Format::Square, 0), side_format(Format::Square, 1)), (Format::Vertical, Format::Landscape));
+    }
+
+    #[test]
     fn a_turned_layer_is_hit_where_it_is_drawn() {
         let mut l = full(SceneSource::Monitor { connector: "DP-1".into() });
         l.place = Rect { x: 800, y: 440, width: 320, height: 200 };
-        assert!(hits(&l, 960.0, 540.0) && hits(&l, 1110.0, 540.0));
+        assert!(hits(&l, Format::Landscape, 960.0, 540.0) && hits(&l, Format::Landscape, 1110.0, 540.0));
         l.rotation = 90.0;
         // turned a quarter: 200 wide and 320 tall around the same centre
-        assert!(!hits(&l, 1110.0, 540.0));
-        assert!(hits(&l, 960.0, 690.0));
+        assert!(!hits(&l, Format::Landscape, 1110.0, 540.0));
+        assert!(hits(&l, Format::Landscape, 960.0, 690.0));
     }
 
     #[test]
@@ -2379,7 +2599,7 @@ mod tests {
     fn a_slider_dragged_or_a_key_held_is_one_undo_step() {
         let t = std::time::Instant::now();
         let at = |ms: u64| t + std::time::Duration::from_millis(ms);
-        let step = |g: Gesture, layer: usize, ms: u64| Some((g, Profile::Work, 0, Some(layer), at(ms)));
+        let step = |g: Gesture, layer: usize, ms: u64| Some((g, Profile::Work, 0, Some(layer), Format::Landscape, at(ms)));
         // the steps of a slider, each soon after the one before: one gesture
         assert!(continues(step(Gesture::Feather, 1, 0), step(Gesture::Feather, 1, 16)));
         assert!(continues(step(Gesture::Feather, 1, 700), step(Gesture::Feather, 1, 1400)), "however long, while it moves");
@@ -2390,6 +2610,9 @@ mod tests {
         assert!(!continues(step(Gesture::Field(0), 1, 0), step(Gesture::Field(1), 1, 10)));
         assert!(!continues(None, step(Gesture::Nudge, 1, 0)));
         assert!(!continues(step(Gesture::Nudge, 1, 0), None));
+        // the same nudge in another format is another step (each format's place is undone on its own)
+        let other = Some((Gesture::Nudge, Profile::Work, 0, Some(1), Format::Vertical, at(10)));
+        assert!(!continues(step(Gesture::Nudge, 1, 0), other));
     }
 
     #[test]

@@ -94,6 +94,15 @@ pub(crate) struct Widgets {
     pub(crate) preview_btn: gtk::Button,
     pub(crate) preview_stack: gtk::Stack,
     pub(crate) preview_picture: gtk::Picture,
+    /// Over the Prévia's picture when it shows the vertical format.
+    pub(crate) preview_caption: gtk::Label,
+    /// The formats a recording makes (the Prévia's menu): its button, what it says, a check per format.
+    pub(crate) formats_btn: gtk::MenuButton,
+    pub(crate) formats_label: gtk::Label,
+    pub(crate) format_checks: Vec<gtk::CheckButton>,
+    /// Output health: its numbers' grid, and a row per other format's file while recording.
+    pub(crate) stats_grid: gtk::Grid,
+    pub(crate) outputs_box: gtk::Box,
     pub(crate) preview_body: gtk::Label,
     pub(crate) stat_values: Vec<gtk::Label>,
     pub(crate) cpu_bar: gtk::LevelBar,
@@ -655,7 +664,7 @@ impl App {
                 // the air); one screen whole previews it alone, as before scenes
                 let cursor = self.w.cursor_check.is_active();
                 let mut params = match self.preview_scene() {
-                    Ok(Some(scene)) => json!({"scene": scene, "cursor": cursor}),
+                    Ok(Some((scene, formats))) => json!({"scene": scene, "cursor": cursor, "formats": formats}),
                     Ok(None) => json!({"source": serde_json::to_value(key.source()).unwrap_or(serde_json::Value::Null), "cursor": cursor}),
                     Err(message) => {
                         let _ = tx.send_blocking(Msg::PreviewFailed { code: -32000, message, request_id: None });
@@ -973,6 +982,20 @@ impl App {
                 app.render_scenes();
             });
         }
+        // the formats a recording makes (the Prévia's menu): kept with the collection, shown by the editor and the Prévia
+        for (check, f) in self.w.format_checks.iter().zip(cast_core::Format::ALL) {
+            let app = self.clone();
+            check.connect_toggled(move |c| {
+                let on = c.is_active();
+                if !app.model.borrow().can_configure() || app.with_collection(|col| col.records(f) == on) {
+                    return;
+                }
+                app.with_collection(|col| col.set_records(f, on));
+                app.render_scenes();
+                app.w.scene_editor.refresh();
+                app.preview_follows_soon();
+            });
+        }
         let app = self.clone();
         self.w.swap_btn.connect_clicked(move |_| app.switch_to_next());
         // what the editor changes shows in the Studio's column at once
@@ -1008,16 +1031,18 @@ impl App {
         *self.preview_timer.borrow_mut() = Some(id);
     }
 
-    /// The scene a preview shows now (None: the collection is one screen whole, previewed as a source).
-    fn preview_scene(self: &Rc<Self>) -> Result<Option<serde_json::Value>, String> {
+    /// The scene a preview shows now and its formats (None: the collection is one screen whole in 16:9, previewed as a
+    /// source). The editor's preview shows every format (its panels show them live); the Studio's, the ones recorded.
+    fn preview_scene(self: &Rc<Self>) -> Result<Option<(serde_json::Value, Vec<&'static str>)>, String> {
         let sources = self.model.borrow().sources.clone();
         let editor = self.w.scene_editor.is_watching().then(|| self.w.scene_editor.scene_index());
         self.with_collection(|c| {
-            if c.is_single_source() {
+            if c.is_single_source() && editor.is_none() {
                 return Ok(None);
             }
             let scene = editor.and_then(|i| c.scenes.get(i)).or(c.current()).ok_or_else(|| tr("There is no scene to record").to_string())?;
-            crate::scenes::resolve(scene, &sources).map(Some)
+            let formats = if editor.is_some() { cast_core::Format::ALL.iter().map(|f| f.name()).collect() } else { c.format_names() };
+            crate::scenes::resolve(scene, &sources).map(|v| Some((v, formats)))
         })
     }
 
@@ -1134,11 +1159,24 @@ impl App {
         } else {
             self.w.swap_btn.remove_css_class("swap");
         }
+        // the formats: the menu's checks and what its button says; the Prévia shows the vertical one when it is made
+        let formats = self.with_collection(|c| cast_core::Format::ALL.map(|f| c.records(f)));
+        for (check, on) in self.w.format_checks.iter().zip(formats) {
+            if check.is_active() != on {
+                check.set_active(on);
+            }
+        }
+        let names_on: Vec<&str> = cast_core::Format::ALL.iter().zip(formats).filter(|(_, on)| *on).map(|(f, _)| f.name()).collect();
+        self.w.formats_label.set_label(&names_on.join(" + "));
+        self.w.formats_btn.set_sensitive(self.model.borrow().can_configure());
+        let vertical = formats[cast_core::Format::Vertical.index()];
         let preview_title = match next.and_then(|n| names.get(n)) {
             Some(n) if scenes_on => trf("Next scene · {name}", &[("name", n.clone())]),
+            _ if vertical => tr("Vertical 9:16 · Shorts in parallel").to_string(),
             _ => tr("Next scene").to_string(),
         };
         self.w.preview_name.set_label(&preview_title);
+        self.w.preview_caption.set_visible(vertical);
         // the Prévia: the next scene's layout while one is picked to go next, else the live picture (or its empty state)
         let next_layers = next.filter(|n| scenes_on && Some(*n) != on_air).and_then(|n| layers_of.get(n).cloned());
         let showing_next = self.w.preview_stack.visible_child_name().as_deref() == Some("next");
@@ -1431,6 +1469,12 @@ impl App {
         }
         w.stats_hint.set_label(if live { "" } else { tr("The numbers appear while recording.") });
         w.stats_hint.set_visible(!live);
+        // while recording, each other format's file: its own numbers (or why it is not recorded); the numbers' rows draw
+        // closer to make room (before recording, the line under the folder says which formats are made)
+        let rows: Vec<(String, String, bool)> =
+            if live { s.outputs.iter().filter(|o| o.format != "16:9").map(output_row).collect() } else { Vec::new() };
+        w.stats_grid.set_row_spacing(if rows.is_empty() { 12 } else { 6 });
+        fill_output_rows(&w.outputs_box, &rows);
         w.flag_btn.set_sensitive(m.is_recording());
         w.pause_btn.set_sensitive(m.is_recording());
         let paused = m.is_recording() && s.paused;
@@ -1491,7 +1535,15 @@ impl App {
                 .map(|s| s.name.clone())
             })
         };
+        let formats: Vec<&str> = {
+            let profile = self.model.borrow().profile;
+            let scenes = self.w.scenes.borrow();
+            scenes.collections.get(crate::scenes::profile_key(profile)).map(|c| c.format_names()).unwrap_or_default()
+        };
         let name = match (scene, &st.selected) {
+            (Some(scene), _) if formats.len() > 1 => {
+                trf("Records the scene \"{name}\" in {formats}.", &[("name", scene), ("formats", formats.join(" + "))])
+            }
             (Some(scene), _) => trf("Records the scene \"{name}\".", &[("name", scene)]),
             (None, Some(SourceKey::Monitor(c))) => trf("Records the screen {name}.", &[("name", c.clone())]),
             (None, Some(SourceKey::Window(_))) => tr("Records the chosen window.").to_string(),
@@ -1567,7 +1619,7 @@ impl App {
             };
             // the editor's stage shows the preview only (what is recorded is the Studio's)
             if !previewing {
-                app.w.scene_editor.set_picture(None);
+                app.w.scene_editor.set_pictures(&[None, None, None]);
             }
             if !live {
                 if showing {
@@ -1585,12 +1637,14 @@ impl App {
                 // a frame of this run (older ones are another run's)
                 Some(f) if f.seq != last_seq && f.written_ns + 2_000_000_000 >= started_ns => {
                     last_seq = f.seq;
-                    let bytes = glib::Bytes::from(&buf[..]);
-                    let tex = gdk::MemoryTexture::new(f.width as i32, f.height as i32, gdk::MemoryFormat::B8g8r8x8, &bytes, f.stride as usize);
+                    // one picture, or a scene's formats side by side: each cut out of the frame (nothing copied again)
+                    let parts = picture_parts(&buf, &f);
+                    let Some(tex) = parts[0].clone() else { return glib::ControlFlow::Continue };
                     app.w.program_picture.set_paintable(Some(&tex));
-                    app.w.preview_picture.set_paintable(Some(&tex));
+                    // the Prévia shows the vertical one when it is made (the design's "Vertical 9:16 · Shorts em paralelo")
+                    app.w.preview_picture.set_paintable(Some(parts[1].as_ref().unwrap_or(&tex)));
                     if previewing {
-                        app.w.scene_editor.set_picture(Some(tex.upcast_ref()));
+                        app.w.scene_editor.set_pictures(&parts);
                     }
                     if !showing {
                         app.w.program_stack.set_visible_child_name("live");
@@ -1908,6 +1962,75 @@ fn key_scene_source(key: &SourceKey, sources: &SourceList) -> crate::scenes::Sce
 }
 
 /// The page stack under `w` (the rail's pages).
+/// An output's row in Output health: its format, what it says (its size and numbers, or why it is not recorded), and
+/// whether that is a problem.
+fn output_row(o: &crate::model::OutputStat) -> (String, String, bool) {
+    if let Some(e) = &o.error {
+        return (o.format.clone(), e.clone(), true);
+    }
+    let text = trf(
+        "{w}×{h} · {dropped} dropped · {kbps} kbit/s",
+        &[("w", o.width.to_string()), ("h", o.height.to_string()), ("dropped", o.dropped.to_string()), ("kbps", format!("{:.0}", o.bitrate_kbps))],
+    );
+    match &o.warning {
+        Some(w) => (o.format.clone(), format!("{text} · {w}"), false),
+        None => (o.format.clone(), text, false),
+    }
+}
+
+/// Output health's rows of the other formats (rebuilt only when they change).
+fn fill_output_rows(b: &gtk::Box, rows: &[(String, String, bool)]) {
+    let key = format!("{rows:?}");
+    if b.widget_name() == key.as_str() {
+        return;
+    }
+    b.set_widget_name(&key);
+    while let Some(c) = b.first_child() {
+        b.remove(&c);
+    }
+    for (name, text, bad) in rows {
+        let r = hbox(6);
+        r.append(&crate::ui::widgets::icon(if name == "9:16" { "phone" } else { "display" }, 14, &["muted-fg"]));
+        let n = label(name, &["t11", "muted"]);
+        r.append(&n);
+        let v = label(text, &["t11", "medium", "tnum", if *bad { "coral-fg" } else { "text2" }]);
+        v.set_hexpand(true);
+        v.set_halign(gtk::Align::End);
+        v.set_xalign(1.0);
+        v.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        v.set_max_width_chars(1);
+        v.set_tooltip_text(Some(text));
+        r.append(&v);
+        b.append(&r);
+    }
+    b.set_visible(!rows.is_empty());
+}
+
+/// The pictures of a frame of the live picture's region, by format ([`cast_core::Format::index`]): a single picture is
+/// the 16:9 one; a scene's formats side by side ([`cast_core::preview::atlas`]) are each cut out of it, sharing the
+/// frame's bytes (copied once, out of the region).
+pub fn picture_parts(buf: &[u8], f: &cast_core::preview::Frame) -> [Option<gdk::Texture>; 3] {
+    let fmt = gdk::MemoryFormat::B8g8r8x8;
+    let len = (f.stride as usize * f.height as usize).min(buf.len());
+    let bytes = glib::Bytes::from(&buf[..len]);
+    if f.layout == 0 {
+        return [Some(gdk::MemoryTexture::new(f.width as i32, f.height as i32, fmt, &bytes, f.stride as usize).upcast()), None, None];
+    }
+    let (_, _, rects) = cast_core::preview::atlas(f.layout);
+    let mut out = [None, None, None];
+    for (slot, r) in out.iter_mut().zip(rects) {
+        let Some(r) = r.filter(|r| r.x + r.width <= f.width && r.y + r.height <= f.height) else { continue };
+        let start = (r.y * f.stride + r.x * 4) as usize;
+        let end = start + ((r.height - 1) * f.stride + r.width * 4) as usize;
+        if end > len {
+            continue;
+        }
+        let sub = glib::Bytes::from_bytes(&bytes, start..end);
+        *slot = Some(gdk::MemoryTexture::new(r.width as i32, r.height as i32, fmt, &sub, f.stride as usize).upcast());
+    }
+    out
+}
+
 fn find_stack(w: &gtk::Widget) -> Option<gtk::Stack> {
     if let Some(s) = w.downcast_ref::<gtk::Stack>() {
         if s.child_by_name(crate::studio::Section::SceneEditor.key()).is_some() {

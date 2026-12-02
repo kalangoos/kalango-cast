@@ -252,6 +252,10 @@ impl StartConfig {
         if let Some(sc) = &self.scene {
             v["scene"] = sc["scene"].clone();
             v["collection"] = sc["collection"].clone();
+            // the formats recorded at once (16:9, and 9:16 or 1:1 when the collection makes them)
+            if let Some(f) = sc.get("formats") {
+                v["formats"] = f.clone();
+            }
         }
         v
     }
@@ -279,6 +283,45 @@ pub struct Stats {
     pub markers: Vec<(f64, String)>,
     /// Paused: nothing is added to the file until it resumes.
     pub paused: bool,
+    /// Each file written: the main one, then each other format's (9:16, 1:1).
+    pub outputs: Vec<OutputStat>,
+}
+
+/// One file of a recording, as `record.status` tells it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputStat {
+    /// "16:9", "9:16", "1:1".
+    pub format: String,
+    pub path: String,
+    pub width: u64,
+    pub height: u64,
+    pub encoder: String,
+    pub recording: bool,
+    pub frames: u64,
+    pub dropped: u64,
+    pub bitrate_kbps: f64,
+    /// Why it is not, or no longer, recorded; something to say that does not stop it.
+    pub error: Option<String>,
+    pub warning: Option<String>,
+}
+
+impl OutputStat {
+    fn from_json(v: &Value) -> OutputStat {
+        let text = |k: &str| v[k].as_str().map(cast_core::text::escape_unsafe);
+        OutputStat {
+            format: text("format").unwrap_or_default(),
+            path: v["path"].as_str().unwrap_or("").to_string(),
+            width: v["width"].as_u64().unwrap_or(0),
+            height: v["height"].as_u64().unwrap_or(0),
+            encoder: text("encoder").unwrap_or_default(),
+            recording: v["recording"].as_bool().unwrap_or(false),
+            frames: v["frames"].as_u64().unwrap_or(0),
+            dropped: v["dropped"].as_u64().unwrap_or(0),
+            bitrate_kbps: v["bitrate_kbps"].as_f64().unwrap_or(0.0),
+            error: text("error"),
+            warning: text("warning"),
+        }
+    }
 }
 
 impl Stats {
@@ -301,6 +344,7 @@ impl Stats {
                 .map(|a| a.iter().filter_map(|m| Some((m["at_s"].as_f64()?, cast_core::text::escape_unsafe(m["label"].as_str()?)))).collect())
                 .unwrap_or_default(),
             paused: v["paused"].as_bool().unwrap_or(false),
+            outputs: v["outputs"].as_array().map(|a| a.iter().map(OutputStat::from_json).collect()).unwrap_or_default(),
         }
     }
 }

@@ -224,6 +224,16 @@ impl SceneLayer {
     pub fn place_in(&self, f: Format) -> Rect {
         cast_core::formats::place_in(self.place, &self.places, CANVAS, f)
     }
+
+    /// Its place in format `f`, to change: in 9:16 or 1:1 the fitted one becomes its own the first time (moving it
+    /// there never moves it in another format).
+    pub fn place_mut(&mut self, f: Format) -> &mut Rect {
+        let fitted = self.place_in(f);
+        match self.places.slot(f) {
+            Some(slot) => slot.get_or_insert(fitted),
+            None => &mut self.place,
+        }
+    }
 }
 
 /// The canvas of format `f` (16:9 is the scene's).
@@ -310,6 +320,9 @@ pub struct Collection {
     pub transition: TransitionKind,
     #[serde(default = "default_ms")]
     pub transition_ms: u32,
+    /// The formats a recording of it makes besides 16:9 (9:16, 1:1), each to a file of its own, from the same captures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<Format>,
 }
 
 fn default_transition() -> TransitionKind {
@@ -347,7 +360,30 @@ impl Collection {
             selected: 0,
             transition: default_transition(),
             transition_ms: default_ms(),
+            formats: Vec::new(),
         }
+    }
+
+    /// Whether a recording of it makes format `f` (16:9 always).
+    pub fn records(&self, f: Format) -> bool {
+        f == Format::Landscape || self.formats.contains(&f)
+    }
+
+    /// Turns format `f` on or off for its recordings (16:9 stays on), kept in their order.
+    pub fn set_records(&mut self, f: Format, on: bool) {
+        if f == Format::Landscape {
+            return;
+        }
+        self.formats.retain(|g| *g != f && *g != Format::Landscape);
+        if on {
+            self.formats.push(f);
+        }
+        self.formats.sort();
+    }
+
+    /// Every format its recordings make, as `record.start` and `preview.start` take them.
+    pub fn format_names(&self) -> Vec<&'static str> {
+        Format::ALL.into_iter().filter(|f| self.records(*f)).map(Format::name).collect()
     }
 
     /// The scene on the air, kept in range.
@@ -356,8 +392,11 @@ impl Collection {
     }
 
     /// Whether this collection records as a plain single source (one scene, one opaque layer filling the canvas,
-    /// nothing cropped): then the recording keeps the source's own size, as before scenes.
+    /// nothing cropped, no other format): then the recording keeps the source's own size, as before scenes.
     pub fn is_single_source(&self) -> bool {
+        if !self.formats.is_empty() {
+            return false;
+        }
         // (its name is the app's: a renamed screen still records as itself)
         match self.scenes.as_slice() {
             [one] => match one.layers.as_slice() {
@@ -479,6 +518,14 @@ fn lenient(mut v: Value) -> Loaded {
         unsigned(c, &["selected", "transition_ms"], u64::from(u32::MAX));
         if c.get("transition").is_some_and(|t| serde_json::from_value::<TransitionKind>(t.clone()).is_err()) {
             c.as_object_mut().map(|o| o.remove("transition"));
+        }
+        // only the formats there are (a hand-edited name is dropped alone)
+        match c.get_mut("formats") {
+            Some(Value::Array(f)) => f.retain(|v| v.as_str().and_then(Format::parse).is_some_and(|f| f != Format::Landscape)),
+            Some(_) => {
+                c.as_object_mut().map(|o| o.remove("formats"));
+            }
+            None => {}
         }
         let mut scenes = Vec::new();
         for mut s in c.get_mut("scenes").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default() {
@@ -844,7 +891,7 @@ pub fn start_params(c: &Collection, list: &SourceList) -> Result<Option<SceneSta
             Err(_) => index.push(None),
         }
     }
-    Ok(Some((json!({"scene": first, "collection": sent}), index)))
+    Ok(Some((json!({"scene": first, "collection": sent, "formats": c.format_names()}), index)))
 }
 
 /// Where a layer goes for the design's quick placements.
@@ -874,9 +921,14 @@ impl Placement {
         }
     }
 
-    /// The place on the canvas (a corner is a quarter of it, 32 px from the edges).
+    /// The place on the 16:9 canvas (a corner is a quarter of it, 32 px from the edges).
     pub fn rect(self) -> Rect {
-        let (w, h) = CANVAS;
+        self.rect_in(CANVAS)
+    }
+
+    /// The place on a `canvas` (a format's): a corner is a quarter of it, 32 px from the edges.
+    pub fn rect_in(self, canvas: (u32, u32)) -> Rect {
+        let (w, h) = canvas;
         let (cw, ch, m) = (w / 4, h / 4, 32);
         match self {
             Placement::Full => Rect { x: 0, y: 0, width: w, height: h },
@@ -963,13 +1015,17 @@ mod tests {
         // none of its own: the 16:9 canvas fitted, and nothing is sent for them (the engine fits it the same way)
         assert_eq!(l.place_in(Format::Square), Rect { x: 792, y: 674, width: 270, height: 152 });
         assert!(layer_json(&l, json!({"kind": "monitor", "connector": "DP-1"})).get("places").is_none());
-        // its own in 9:16: that one there, the 16:9 and the 1:1 ones as they were
-        l.places.vertical = Some(Rect { x: 792, y: 1500, width: 270, height: 152 });
+        // changed in 9:16: the fitted place becomes its own there, the 16:9 and the 1:1 ones stay as they were
+        l.place_mut(Format::Vertical).y = 1500;
+        assert_eq!(l.places.vertical, Some(Rect { x: 792, y: 1500, width: 270, height: 152 }));
         assert_eq!(l.place_in(Format::Vertical), Rect { x: 792, y: 1500, width: 270, height: 152 });
-        assert_eq!(
-            (l.place_in(Format::Landscape), l.place_in(Format::Square)),
-            (Placement::CornerBottomRight.rect(), Rect { x: 792, y: 674, width: 270, height: 152 })
-        );
+        assert_eq!((l.place, l.places.square), (Placement::CornerBottomRight.rect(), None));
+        assert_eq!(l.place_in(Format::Square), Rect { x: 792, y: 674, width: 270, height: 152 });
+        l.place_mut(Format::Landscape).x = 1400;
+        assert_eq!((l.place.x, l.places.vertical.unwrap().x), (1400, 792), "16:9 moved, 9:16 not");
+        l.place_mut(Format::Landscape).x = 1408;
+        // a quick placement in a format's canvas
+        assert_eq!(Placement::CornerBottomRight.rect_in(canvas_of(Format::Vertical)), Rect { x: 778, y: 1408, width: 270, height: 480 });
         // out of its canvas (a hand-edited file): brought onto it as the 16:9 one is
         l.places.square = Some(Rect { x: 5000, y: 0, width: 400, height: 0 });
         assert_eq!(layer_problem(&l), Some("its place in 1:1 must be on that canvas and not empty"));
@@ -998,6 +1054,45 @@ mod tests {
         let got = load(&path);
         assert_eq!(got.left_out, 0);
         assert_eq!(got.scenes.collections["work"].scenes[0].layers[0].places.vertical, Some(Rect { x: 0, y: 400, width: 1080, height: 608 }));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The formats a collection records are kept with it, sent with the scene, and the engine takes the request; one
+    /// screen whole with another format is recorded as a scene (its picture fitted there).
+    #[test]
+    fn a_collections_formats_are_kept_sent_and_taken_by_the_engine() {
+        let mut c = Collection::starting_with(Some(mon("DP-1")));
+        assert!(c.records(Format::Landscape) && !c.records(Format::Vertical));
+        assert_eq!(start_params(&c, &list()).unwrap(), None, "16:9 alone: the single source as before");
+        c.set_records(Format::Square, true);
+        c.set_records(Format::Vertical, true);
+        c.set_records(Format::Landscape, false);
+        assert_eq!(c.formats, [Format::Vertical, Format::Square]);
+        assert_eq!(c.format_names(), ["16:9", "9:16", "1:1"]);
+        let (v, _) = start_params(&c, &list()).unwrap().expect("one screen in two more formats: a scene");
+        assert_eq!(v["formats"], json!(["16:9", "9:16", "1:1"]));
+        // what record.start gets, as the app sends it, is what the engine takes
+        let cfg = crate::model::StartConfig {
+            source: cast_core::Source::Monitor { connector: "DP-1".into() },
+            path: "/home/me/Vídeos/Cast.mp4".into(),
+            preset: Profile::Work.preset(),
+            scene: Some(v),
+        };
+        let o = cast_engine::rpc::parse_start(&cfg.to_params()).expect("the engine takes the app's request");
+        assert_eq!(o.formats, [Format::Landscape, Format::Vertical, Format::Square]);
+        assert_eq!(o.format_paths().len(), 2);
+        c.set_records(Format::Square, false);
+        assert_eq!(c.formats, [Format::Vertical]);
+        // kept, and a hand-edited format that is not there is dropped alone
+        let path = scratch("cenas-formatos-colecao");
+        let mut s = Scenes::default();
+        s.collections.insert("work".into(), c.clone());
+        save_to(&path, &s).unwrap();
+        assert_eq!(load(&path).scenes, s);
+        let text = std::fs::read_to_string(&path).unwrap().replace("\"9:16\"", "\"9:16\", \"4:5\", \"16:9\"");
+        std::fs::write(&path, text).unwrap();
+        let got = load(&path);
+        assert_eq!((got.left_out, got.scenes.collections["work"].formats.clone()), (0, vec![Format::Vertical]));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

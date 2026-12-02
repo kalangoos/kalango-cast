@@ -737,6 +737,44 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let preview_name = label(tr("Next scene"), &["t12", "medium", "text2"]);
     preview_name.set_valign(gtk::Align::Center);
     ph.append(&preview_name);
+    // the formats a recording makes at once (16:9 always; 9:16 and 1:1 each a file of its own, laid out in the editor)
+    let formats_pop = gtk::Popover::new();
+    let fb = vbox(4);
+    fb.set_margin_top(8);
+    fb.set_margin_bottom(8);
+    fb.set_margin_start(8);
+    fb.set_margin_end(8);
+    fb.append(&label(tr("Formats recorded at the same time"), &["t12", "semibold"]));
+    let format_checks: Vec<gtk::CheckButton> = [tr("16:9 · 1920×1080 (always)"), tr("9:16 · vertical (Shorts, Reels)"), tr("1:1 · square (feed)")]
+        .iter()
+        .map(|t| gtk::CheckButton::with_label(t))
+        .collect();
+    format_checks[0].set_active(true);
+    format_checks[0].set_sensitive(false);
+    for c in &format_checks {
+        fb.append(c);
+    }
+    let fnote = label(tr("Each in a file of its own, from the same sources; lay each out in the scene editor."), &["t11", "muted"]);
+    fnote.set_wrap(true);
+    fnote.set_max_width_chars(34);
+    fb.append(&fnote);
+    formats_pop.set_child(Some(&fb));
+    let formats_btn = gtk::MenuButton::builder().popover(&formats_pop).css_classes(["flat", "formats-btn"]).build();
+    let formats_label = label("16:9", &["t11", "text2"]);
+    {
+        let r = hbox(4);
+        r.append(&icon("display", 12, &["text2"]));
+        r.append(&formats_label);
+        r.append(&icon("chevdown", 12, &["text2"]));
+        formats_btn.set_child(Some(&r));
+    }
+    formats_btn.set_tooltip_text(Some(tr("The formats a recording makes at the same time")));
+    formats_btn.set_hexpand(true);
+    formats_btn.set_halign(gtk::Align::End);
+    formats_btn.set_valign(gtk::Align::Center);
+    // (it never makes the caption's row taller than the design's 18 px)
+    formats_btn.set_size_request(-1, 18);
+    ph.append(&formats_btn);
     preview_col.append(&ph);
     let preview_box = vbox(0);
     preview_box.add_css_class("preview-box");
@@ -771,7 +809,17 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     preview_stack.add_named(&pv, Some("empty"));
     let preview_picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
     preview_picture.add_css_class("program-picture");
-    preview_stack.add_named(&unmeasured(&preview_picture), Some("live"));
+    // the vertical format, when it is made, says what it is (the design's caption at the Prévia's foot)
+    let live_ov = gtk::Overlay::new();
+    live_ov.set_child(Some(&unmeasured(&preview_picture)));
+    let preview_caption = label(tr("The same scene, in its vertical layout"), &["t11", "muted"]);
+    preview_caption.set_halign(gtk::Align::Start);
+    preview_caption.set_valign(gtk::Align::End);
+    preview_caption.set_margin_start(12);
+    preview_caption.set_margin_bottom(10);
+    preview_caption.set_visible(false);
+    live_ov.add_overlay(&preview_caption);
+    preview_stack.add_named(&live_ov, Some("live"));
     // while recording scenes, the one picked to go next: its layout (what it shows and where)
     let next_scene = gtk::DrawingArea::builder().hexpand(true).vexpand(true).build();
     next_scene.add_css_class("next-scene");
@@ -1018,6 +1066,12 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let cpu_bar = gtk::LevelBar::for_interval(0.0, 100.0);
     let gpu_bar = gtk::LevelBar::for_interval(0.0, 100.0);
     health_body.append(&grid);
+    // while recording, each other format's file (9:16, 1:1): its own numbers or why it is not recorded (the rows draw
+    // closer then, so the panel keeps the design's height)
+    let outputs_box = vbox(6);
+    outputs_box.set_margin_top(6);
+    outputs_box.set_visible(false);
+    health_body.append(&outputs_box);
     // the CPU and GPU levels live in their rows' numbers; the bars stay hidden (the design has none)
     cpu_bar.set_visible(false);
     gpu_bar.set_visible(false);
@@ -1335,6 +1389,12 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         preview_btn,
         preview_stack,
         preview_picture,
+        preview_caption,
+        formats_btn,
+        formats_label,
+        stats_grid: grid.clone(),
+        format_checks,
+        outputs_box,
         stat_values,
         cpu_bar,
         gpu_bar,
@@ -1361,6 +1421,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
 /// The rules of the Studio on top of the sibling apps' sheet (`ui::style`): sizes and colours of the design.
 pub const CSS: &str = r#"
+menubutton.formats-btn > button { min-height: 0; min-width: 0; padding: 0 6px; border-radius: 4px; }
 .caps { font-size: 10px; font-weight: 600; color: @k_dim; letter-spacing: 0; }
 .accent-text { color: @k_accent_text; }
 .accent-fg { color: @k_accent_text; }

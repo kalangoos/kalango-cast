@@ -25,7 +25,19 @@ pub struct Recording {
     pub modified: i64,
 }
 
-/// The MP4 files of a folder, newest first (no file is opened: only the folder's entries and their sizes).
+/// Where a file goes among the ones written at the same moment: a recording's own name first, then its other files
+/// (`<name> · 9x16.mp4`, `<name> · 1x1.mp4`, `<name> · ISO …`) right after it.
+fn family(p: &Path) -> (String, bool, String) {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+    match stem.split_once(" · ") {
+        Some((base, _)) => (base.to_string(), true, name.clone()),
+        None => (stem.to_string(), false, name.clone()),
+    }
+}
+
+/// The MP4 files of a folder, newest first, a recording's other formats right after it (no file is opened: only the
+/// folder's entries and their sizes).
 pub fn list(dir: &Path) -> Vec<Recording> {
     let mut out: Vec<Recording> = std::fs::read_dir(dir)
         .into_iter()
@@ -42,7 +54,7 @@ pub fn list(dir: &Path) -> Vec<Recording> {
             Some(Recording { path: p, bytes: md.len(), modified })
         })
         .collect();
-    out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+    out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| family(&a.path).cmp(&family(&b.path))));
     out
 }
 
@@ -552,6 +564,24 @@ mod tests {
         assert_eq!(names.len(), 2, "{names:?}");
         assert!(names.contains(&"a.mp4".to_string()) && names.contains(&"b.MP4".to_string()));
         assert!(l.windows(2).all(|w| w[0].modified >= w[1].modified));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_recordings_other_formats_come_right_after_it() {
+        let d = std::env::temp_dir().join(format!("cast-after-formats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["Cast 1 · 1x1.mp4", "Cast 1 · 9x16.mp4", "Cast 1.mp4"] {
+            std::fs::write(d.join(n), "x").unwrap();
+        }
+        // written in the same second: the recording itself first, then its formats
+        let t = std::time::SystemTime::now();
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            std::fs::File::options().write(true).open(e.path()).unwrap().set_modified(t).unwrap();
+        }
+        let names: Vec<String> = list(&d).iter().map(|r| r.path.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert_eq!(names, ["Cast 1.mp4", "Cast 1 · 1x1.mp4", "Cast 1 · 9x16.mp4"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
