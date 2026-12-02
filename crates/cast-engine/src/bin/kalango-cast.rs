@@ -370,6 +370,11 @@ fn recover_file(path: &Path) -> Result<String, String> {
     let keep = path.parent().unwrap_or(Path::new("/")).join(".recuperação");
     // names as shown: escaped (a newline in a name never splits what is said)
     let shown = |p: &Path| cast_core::text::escape_unsafe(&p.display().to_string());
+    // a recording of ours in which nothing was recorded (only its header: stopped before its first piece) is no file to
+    // finish: it goes, and that is said
+    if cast_mux::recover::remove_empty_leftover(&path).unwrap_or(false) {
+        return Ok(trf("Nothing was recorded in {path} (it stopped before its first piece): removed", &[("path", shown(&path))]));
+    }
     let r = cast_mux::recover::finish_interrupted(&path, &keep).map_err(|e| format!("{}: {e}", shown(&path)))?;
     let mut said = trf("Finished: {path} · {dur} s playable", &[("path", shown(&path)), ("dur", format!("{:.2}", r.duration_s))]);
     if let Some(k) = &r.kept {
@@ -383,8 +388,15 @@ fn recover_file(path: &Path) -> Result<String, String> {
 fn operand(rest: &[String]) -> Option<&String> {
     match rest.first().map(String::as_str) {
         Some("--") => rest.get(1),
+        // an option is never taken for a file or a code (a name starting with "-" goes after "--")
+        Some(o) if o.starts_with('-') => None,
         _ => rest.first(),
     }
+}
+
+/// Whether the command was asked for its help (`--help` or `-h` before any `--`).
+fn wants_help(rest: &[String]) -> bool {
+    rest.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h")
 }
 
 fn usage_line() -> &'static str {
@@ -667,6 +679,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else { usage() };
     let rest = &args[1..];
+    if cmd == "--help" || cmd == "-h" || wants_help(rest) {
+        put!("{}", usage_line());
+        std::process::exit(0);
+    }
     match cmd.as_str() {
         "record" => {
             let code = record(rest, &Engine, &mut Console { out: &mut std::io::stdout(), err: &mut std::io::stderr() });
@@ -1304,6 +1320,20 @@ mod tests {
         assert!(recover_file(&path).is_err(), "a finished one is refused");
         std::fs::write(dir.join("other.mp4"), b"\0\0\0\x08ftyp").unwrap();
         assert!(recover_file(&dir.join("other.mp4")).is_err(), "another program's file is refused");
+        // one of ours with only its header (stopped before its first piece): removed, and said
+        let empty = dir.join("vazio.mp4");
+        drop(cast_mux::Writer::create(&empty, &config, false).unwrap());
+        // (the writer's lock goes with it a moment later in a test process with other children: waited for)
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::fs::File::open(&empty).is_ok_and(|f| cast_mux::being_recorded(&f)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let said = recover_file(&empty).unwrap();
+        assert_eq!(
+            said,
+            trf("Nothing was recorded in {path} (it stopped before its first piece): removed", &[("path", empty.display().to_string())])
+        );
+        assert!(!empty.exists(), "removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1314,6 +1344,10 @@ mod tests {
         assert_eq!(operand(&v(&["--", "-a.mp4"])).map(String::as_str), Some("-a.mp4"));
         assert_eq!(operand(&v(&["a.mp4"])).map(String::as_str), Some("a.mp4"));
         assert_eq!(operand(&v(&["--"])), None);
+        assert_eq!(operand(&v(&["--help"])), None, "an option is no file");
+        assert_eq!(operand(&v(&["-x.mp4"])), None);
+        assert!(wants_help(&v(&["--help"])) && wants_help(&v(&["a.mp4", "-h"])));
+        assert!(!wants_help(&v(&["--", "--help"])), "after -- it is a name");
         assert_eq!(operand(&v(&[])), None);
     }
 

@@ -160,7 +160,12 @@ struct PauseState {
     done: Vec<(u64, u64)>,
     /// The pause under way, since this monotonic instant.
     open: Option<u64>,
+    /// When the recording's process was last seen running (see [`Pauses::running_at`]).
+    seen: Option<u64>,
 }
+
+/// A gap this long (ns) between two [`Pauses::running_at`] means the process did not run.
+pub const NOT_RUNNING_AFTER_NS: u64 = 1_500_000_000;
 
 impl Pauses {
     /// Pauses at `now` (monotonic ns); false if already paused.
@@ -179,6 +184,32 @@ impl Pauses {
         let Some(start) = s.open.take() else { return false };
         s.done.push((start, now.max(start)));
         true
+    }
+
+    /// The recording's process was not running from `from` to `to` (monotonic ns: frozen, stopped, the machine
+    /// asleep): nothing was captured then, so that time is taken off like a pause (the file does not claim it). Nothing
+    /// when a pause is under way (that time is already off) or the interval is empty.
+    pub fn not_running(&self, from: u64, to: u64) {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if s.open.is_some() || to <= from {
+            return;
+        }
+        s.done.push((from, to));
+    }
+
+    /// The recording's process runs at `now` (monotonic ns): said every moment by a watch, and once more at the stop. A
+    /// gap since the last time far longer than the watch's tick (`tick` ns) is time it did not run, taken off
+    /// ([`Pauses::not_running`]) from a tick after the last time seen.
+    pub fn running_at(&self, now: u64, tick: u64) {
+        let last = {
+            let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let last = s.seen;
+            s.seen = Some(now.max(last.unwrap_or(0)));
+            last
+        };
+        if let Some(last) = last.filter(|l| now.saturating_sub(*l) > NOT_RUNNING_AFTER_NS) {
+            self.not_running(last + tick, now);
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -215,6 +246,35 @@ impl Pauses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Time the process did not run is off the media time, as a pause is: what came before keeps its time, what came
+    /// after plays on with no gap, and the end (the media time now) does not count it.
+    #[test]
+    fn time_not_running_is_taken_off() {
+        let c = MediaClock::with_origin(0);
+        let p = Pauses::default();
+        p.not_running(10_000_000_000, 50_000_000_000);
+        assert_eq!(p.media_ns(&c, 9_000_000_000), Some(9_000_000_000));
+        assert_eq!(p.media_ns(&c, 30_000_000_000), None, "nothing in it");
+        assert_eq!(p.media_ns(&c, 51_000_000_000), Some(11_000_000_000));
+        // while the person has it paused, that time is already off: not taken twice
+        let p = Pauses::default();
+        p.pause(5);
+        p.not_running(10, 20);
+        p.resume(30);
+        assert_eq!(p.media_ns(&c, 40), Some(15));
+        p.not_running(50, 50);
+        assert_eq!(p.media_ns(&c, 60), Some(35));
+        // seen running every tick: nothing taken off; a long gap: taken off from a tick after the last time seen
+        let p = Pauses::default();
+        let s = 1_000_000_000;
+        for k in 0..10 {
+            p.running_at(k * s / 5, s / 5);
+        }
+        assert_eq!(p.media_ns(&c, 2 * s), Some(2 * s as i64));
+        p.running_at(42 * s, s / 5);
+        assert_eq!(p.media_ns(&c, 43 * s), Some((43 * s - (42 * s - (9 * s / 5 + s / 5))) as i64));
+    }
 
     #[test]
     fn a_bogus_timestamp_does_not_become_hours_of_silence() {

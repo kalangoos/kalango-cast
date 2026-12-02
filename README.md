@@ -59,7 +59,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Um relógio só**: vídeo e som são marcados no mesmo relógio monotônico; o som corrige deriva e falhas sozinho.
   A sincronia é medida com uma claquete (um clarão e um bipe) — veja `docs/DESEMPENHO.md`.
 - **MP4 fragmentado e seguro contra quedas**: um fragmento a cada ~2 s; se o computador desligar no meio, o arquivo
-  toca até o último fragmento completo.
+  toca até o último fragmento completo. Um arquivo cortado é terminado pela página Gravação (na pasta das gravações)
+  ou por `kalango-cast recover -- ARQUIVO`; um arquivo nosso em que nada foi gravado (só o cabeçalho: parou antes do
+  primeiro pedaço, vídeo ou som ISO) é removido pelos dois, e isso é dito.
 - **Serviço `kalango-castd`**: JSON-RPC num socket Unix privado (`$XDG_RUNTIME_DIR/kalango/cast.sock`, 0600, e só
   aceita processos da mesma pessoa), para o shell, o Kalango Audio e o `kalangod`. **Ser da mesma pessoa não é consentimento**: por padrão
   (`consent = "ask"`), `record.start` responde `consent_required` até que a pessoa aprove, no terminal onde o
@@ -181,7 +183,13 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   esperando ao mesmo tempo.
 - **A janela só fala com o serviço que ela encontrou ou iniciou.** Quem está do outro lado de cada conexão é
   conferido (`SO_PEERCRED` e o início do processo em `/proc`) contra o processo do serviço: o filho que ela iniciou (que
-  ela não colhe enquanto vive, então o pid dele nunca é de outro), ou o daemon que respondeu quando ela abriu. Um
+  ela não colhe enquanto vive, então o pid dele nunca é de outro), ou o daemon que respondeu quando ela abriu.
+  "Conferido" quer dizer só isto: é **o mesmo processo** (pid e início) com que a janela começou a falar. Não prova que
+  é o `kalango-castd` de verdade: um serviço achado já rodando na primeira abertura é aceito como está (sem segredo:
+  ele nunca recebe os códigos de aprovação nem o papel de tratador com segredo). Por isso esse "achado rodando" só vale
+  na **primeira** procura da janela; depois que o serviço dela (ou o que ela usava) some, o que responder no socket
+  **nunca** é adotado: a janela inicia o seu próprio (com o par do segredo) quando o lugar fica livre, e enquanto outro
+  programa ocupa o lugar diz isso e não fala com ele. Um
   programa da mesma pessoa que renomeie o `cast.sock` e escute no lugar dele **não recebe nada** (nenhum pedido é
   escrito, nenhuma resposta dele é lida, a conexão de eventos não se registra com ele): a janela mostra "Outro programa
   está no socket do serviço de gravação…" e nunca rotula como seu um pedido que não veio do serviço. **Sem um serviço
@@ -248,7 +256,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   PipeWire diz, nunca pelo `media.class` que o criador do nó escolhe: o nó e o dispositivo ALSA/Bluetooth que ele
   nomeia foram feitos pelo mesmo cliente, e esse cliente é o gerenciador de sessão (o `/usr/bin/wireplumber` ou
   `pipewire-media-session` do sistema, arquivo de root, processo desta pessoa, um só; outro cliente que faça placas
-  anula a confiança e tudo é avisado); a saída
+  anula a confiança e tudo é avisado). Isso detém um app em sandbox e um programa que finja ser o gerenciador com uma
+  cópia; **não** detém um programa da mesma pessoa que rode o próprio `/usr/bin/wireplumber` do sistema com uma
+  configuração sua (é o binário do sistema, desta pessoa: indistinguível do de verdade); a saída
   padrão não é conferida; não há diálogo do compositor por janela, nem registro de auditoria,
   nem aviso de que o microfone está aberto fora do daemon; as pastas
   *acima* da pasta de saída podem ser links; o conteúdo gravado não é cifrado.
@@ -271,13 +281,15 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Serviço que some**: se o processo do serviço que a janela iniciou acaba (morto, travou), a janela vê isso na hora
   (meio segundo), deixa de dizer que algo grava, diz que a gravação parou com o serviço e onde está o arquivo (a
   página Gravação o termina) e inicia o serviço de novo: em 1 s e, enquanto falhar (ou cair logo de novo), com espera
-  dobrando até 30 s; volta a 1 s só depois de 30 s de serviço de pé. Um serviço que a janela não iniciou e que some é
-  procurado de novo do mesmo jeito: outro que responda no socket é conferido e usado; sem nenhum, a janela inicia o
-  seu.
+  dobrando até 30 s; volta a 1 s só depois de 30 s de serviço de pé. Um serviço que a janela não iniciou e que some
+  também: a janela inicia o seu (nunca adota o que responder no lugar, veja acima). A status do serviço manda sobre os
+  eventos: uma gravação anunciada por evento que o `record.status` pedido depois não confirma sai do indicador.
 - **Serviço que não responde** (congelado, travado em disco ou memória): não é gravação parada. O REC fica, marcado
   "o serviço não responde…", o Parar fica, o status é perguntado de novo a cada 1, 2, 4 e 8 s, e tudo volta quando ele
-  responde. Depois de 20 s, num serviço que a janela iniciou, o aviso oferece "Parar o serviço" (SIGTERM e SIGCONT:
-  ele termina a gravação; SIGKILL se em 5 s ainda estiver lá).
+  responde; o selo do serviço diz "Serviço sem resposta". Depois de 20 s, num serviço que a janela iniciou, o aviso
+  oferece "Parar o serviço": aquele processo sai do lugar do serviço da janela e recebe SIGTERM e SIGCONT (ele termina
+  a gravação) e, se em 5 s ainda estiver lá, SIGKILL pelo próprio `Child` dele (nunca outro processo); só depois que ele
+  saiu a janela inicia outro. O tempo em que o serviço ficou parado não entra na duração do arquivo.
 - **Serviço**: se o `kalango-castd` não responde no socket da pessoa, a janela o inicia como processo filho (sem
   shell, o socket é o do `$XDG_RUNTIME_DIR`, a saída vai para `castd.log` na mesma pasta) e o encerra ao sair, só se
   ela mesma o iniciou. Ele roda num grupo de processos próprio: o terminal de onde a janela foi aberta fechando (SIGHUP

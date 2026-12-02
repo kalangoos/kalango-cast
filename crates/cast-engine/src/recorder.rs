@@ -280,8 +280,27 @@ fn closed_gate() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
+/// How often [`watch_running`] looks.
+const RUN_TICK: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Watches that the recording's process runs ([`Pauses::running_at`] each [`RUN_TICK`]): time it did not run (SIGSTOP,
+/// a freeze, the machine asleep) is taken off the recording's media time, so its duration says what was recorded (a
+/// service frozen 40 s and then stopped was a file claiming 70 s with 38 s of pictures). Ends with the recording.
+fn watch_running(pauses: std::sync::Weak<Pauses>) {
+    if let Some(p) = pauses.upgrade() {
+        p.running_at(monotonic_ns(), RUN_TICK.as_nanos() as u64);
+    }
+    let _ = std::thread::Builder::new().name("cast-running".into()).spawn(move || loop {
+        std::thread::sleep(RUN_TICK);
+        let Some(p) = pauses.upgrade() else { return };
+        p.running_at(monotonic_ns(), RUN_TICK.as_nanos() as u64);
+    });
+}
+
 /// The media time a recording stopped at: now, or the start of the pause it is in (the last picture lasts until then).
 fn stop_time(pauses: &Pauses, clock: &MediaClock) -> u64 {
+    // a freeze just before the stop (SIGSTOP, then SIGTERM) is seen now, before the end is set
+    pauses.running_at(monotonic_ns(), RUN_TICK.as_nanos() as u64);
     pauses.media_now(clock).max(0) as u64
 }
 
@@ -1234,6 +1253,7 @@ impl Recorder {
 
         let clock = MediaClock::starting_now();
         let pauses = Arc::new(Pauses::default());
+        watch_running(Arc::downgrade(&pauses));
         let counters = Arc::new(Counters::default());
         counters.started_ns.store(clock.origin_ns(), Ordering::Relaxed);
         let error = Arc::new(Mutex::new(None));
