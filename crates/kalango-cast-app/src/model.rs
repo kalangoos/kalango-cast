@@ -1157,12 +1157,14 @@ mod tests {
         assert!(m.consent_dialog().unwrap().1, "waiting: ours");
     }
 
-    /// The push that describes our request can come a moment after the reply that names it: the wait is kept for that
-    /// moment (5 s); after it, with our request still absent (expired, answered elsewhere), the wait ends and says so.
+    /// As the consent handler, the push that describes our request can come a moment after the reply that names it: the
+    /// wait is kept for that moment (5 s) and the request is ours when it comes; after it, with our request still absent
+    /// (expired, answered elsewhere), the wait ends and says so.
     #[test]
     fn our_request_is_waited_for_a_moment_after_the_reply() {
         let t0 = Instant::now();
         let mut m = ready();
+        m.update(Msg::HandlerRegistered);
         m.update(Msg::StartClicked);
         m.update(consent_failed(Some("mine")));
         m.update(Msg::Tick(t0));
@@ -1171,6 +1173,7 @@ mod tests {
         m.update(Msg::ConsentRequested(req("mine", "a", t0)));
         assert!(m.consent_dialog().unwrap().1, "and it is ours when it comes");
         let mut m = ready();
+        m.update(Msg::HandlerRegistered);
         m.update(Msg::StartClicked);
         m.update(consent_failed(Some("lost")));
         m.update(Msg::Tick(t0));
