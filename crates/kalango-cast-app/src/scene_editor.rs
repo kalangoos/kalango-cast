@@ -1237,7 +1237,13 @@ impl Editor {
             SceneSource::Picture { file } => trf("Picture · {file}", &[("file", safe(&crate::layer_images::file_name(file)))]),
             SceneSource::NameTag { subtitle, .. } => trf("Name tag · {text}", &[("text", safe(subtitle))]),
             SceneSource::Captions { style, size } if crate::caption_layer::is_on() => {
-                trf("What is said, burned in · {style} · {size} px", &[("style", tr(style.title()).to_string()), ("size", size.to_string())])
+                let line =
+                    trf("What is said, burned in · {style} · {size} px", &[("style", tr(style.title()).to_string()), ("size", size.to_string())]);
+                // how far behind the speech it comes (the voice model on this computer needs a moment)
+                match crate::captions::delay_now() {
+                    Some(s) => format!("{line} · {}", trf("up to {s} s after it is said", &[("s", format!("{s:.1}").replace('.', ","))])),
+                    None => format!("{line} · {}", tr("a few seconds after it is said")),
+                }
             }
             SceneSource::Captions { .. } => tr("Captions off: turn them on on the Captions page").to_string(),
         }

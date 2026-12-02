@@ -347,6 +347,7 @@ impl Pace {
     fn failed(&mut self) {
         self.warm = false;
         self.recent.clear();
+        EARLY_EVERY.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The model answered a piece in `took`.
@@ -358,7 +359,42 @@ impl Pace {
             }
         }
         self.warm = true;
+        EARLY_EVERY.store(self.early_every(), std::sync::atomic::Ordering::Relaxed);
     }
+
+    /// How often to look early at this pace: only once the model showed, a few times over, that it keeps up (never on
+    /// the cold answer alone), as quick as its slowest recent answer.
+    fn early_every(&self) -> usize {
+        if !self.warm || self.recent.len() < EARLY_AFTER {
+            return 0;
+        }
+        early_every_for(self.recent.iter().max().copied().unwrap_or_default())
+    }
+}
+
+/// How often (seconds) the capture takes an early look at what was just said, between two pieces: every second while
+/// the model answers within [`EARLY_EACH_SECOND`], every two within [`EARLY_HALF_WAY`], never when it is slower (the
+/// pieces, which go to the `.vtt`, always come first). 0: none (the model cold, failing or slow).
+static EARLY_EVERY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const EARLY_EACH_SECOND: Duration = Duration::from_millis(450);
+/// How many warm answers the model gives before the first early look (its pace is known by then).
+const EARLY_AFTER: usize = 2;
+const EARLY_HALF_WAY: Duration = Duration::from_millis(1000);
+
+/// [`EARLY_EVERY`] for a model whose slowest recent answer took `slowest`.
+fn early_every_for(slowest: Duration) -> usize {
+    if slowest <= EARLY_EACH_SECOND {
+        1
+    } else if slowest <= EARLY_HALF_WAY {
+        2
+    } else {
+        0
+    }
+}
+
+/// How often the capture takes an early look now (seconds; 0: none).
+pub fn early_every() -> usize {
+    EARLY_EVERY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Runs `cmd` for at most `within` (killed past it), reading at most 64 KiB of each of its outputs as it goes (a model
@@ -442,6 +478,11 @@ struct Rest {
 }
 
 impl Rest {
+    /// Whether pieces are being skipped now (an early look is not taken then either).
+    fn resting(&self) -> bool {
+        self.skip > 0
+    }
+
     /// Whether this piece is skipped.
     fn skips(&mut self) -> bool {
         let skip = self.skip > 0;
@@ -462,20 +503,71 @@ impl Rest {
     }
 }
 
-/// Collects the microphone into pieces of [`PIECE_S`] seconds (on the capture thread: one buffer reused, a full piece is
-/// handed over; if the transcriber is still busy the piece is dropped rather than piling up).
+/// What the capture hands the caption worker, with when its first sample was captured (CLOCK_MONOTONIC ns).
+#[derive(Debug)]
+pub enum Window {
+    /// A piece of [`PIECE_S`] seconds: its caption goes to the `.vtt`, the history, the Director and on screen.
+    Piece(Vec<f32>, Option<u64>),
+    /// An early look at the last [`PIECE_S`] seconds, taken between two pieces ([`early_every`]): its text only puts
+    /// what was just said on screen and in the video sooner (never written down: the piece that holds it is).
+    Early(Vec<f32>),
+}
+
+/// How many windows may wait for the worker: a piece always finds room behind an early look (an early look is only
+/// taken when none waits).
+pub const WINDOWS_WAITING: usize = 2;
+
+/// Collects the microphone into pieces of [`PIECE_S`] seconds, and between two pieces takes early looks at the last
+/// [`PIECE_S`] seconds (on the capture thread: buffers reused, a full piece or a look is handed over; if the worker is
+/// still busy with two windows the piece is dropped rather than piling up, and a look is taken only when none waits).
 pub struct PieceSink {
     pub buf: Vec<f32>,
     /// When the first sample of the piece being filled was captured (CLOCK_MONOTONIC ns; None: not known).
     pub start_ns: Option<u64>,
-    pub tx: async_channel::Sender<(Vec<f32>, Option<u64>)>,
-    /// The pieces the worker is done with, filled again (a piece is 1,5 MB: never allocated anew in steady state).
+    pub tx: async_channel::Sender<Window>,
+    /// The windows the worker is done with, filled again (a piece is 1,5 MB: never allocated anew in steady state).
     pub back: std::sync::mpsc::Receiver<Vec<f32>>,
+    /// The piece before (an early look ends with its last part) and when it began.
+    pub prev: Vec<f32>,
+    pub prev_start_ns: Option<u64>,
+    /// The seconds of this piece an early look was taken at so far.
+    pub looked: usize,
+    /// How often to look early ([`early_every`]'s, as quick as the model is; a test's own).
+    pub every: &'static std::sync::atomic::AtomicUsize,
+}
+
+impl PieceSink {
+    pub fn new(tx: async_channel::Sender<Window>, back: std::sync::mpsc::Receiver<Vec<f32>>) -> PieceSink {
+        let want = RATE * CHANNELS * PIECE_S;
+        PieceSink {
+            buf: Vec::with_capacity(want),
+            start_ns: None,
+            tx,
+            back,
+            prev: Vec::with_capacity(want),
+            prev_start_ns: None,
+            looked: 0,
+            every: &EARLY_EVERY,
+        }
+    }
+
+    /// An early look at the last [`PIECE_S`] seconds, `n` samples into this piece: the end of the piece before and the
+    /// start of this one, in a buffer the worker gave back (none back yet: no look, nothing allocated).
+    fn look(&mut self, n: usize) {
+        let want = RATE * CHANNELS * PIECE_S;
+        let Ok(mut w) = self.back.try_recv() else { return };
+        w.clear();
+        let from_prev = self.prev.len().saturating_sub(want - n.min(want));
+        w.extend_from_slice(&self.prev[from_prev..]);
+        w.extend_from_slice(&self.buf[..n]);
+        let _ = self.tx.try_send(Window::Early(w));
+    }
 }
 
 impl cast_capture::audio::AudioSink for PieceSink {
     fn samples(&mut self, _index: usize, pcm: &[f32], _frames: usize, first_ns: i64) {
         let want = RATE * CHANNELS * PIECE_S;
+        let second = RATE * CHANNELS;
         let known = u64::try_from(first_ns).ok().filter(|n| *n > 0);
         if self.buf.is_empty() {
             self.start_ns = known;
@@ -483,17 +575,36 @@ impl cast_capture::audio::AudioSink for PieceSink {
         let take = (want - self.buf.len()).min(pcm.len());
         self.buf.extend_from_slice(&pcm[..take]);
         if self.buf.len() >= want {
+            // the piece is kept as the one before (the next looks end with it), then handed over
+            self.prev.clear();
+            self.prev.extend_from_slice(&self.buf);
+            self.prev_start_ns = self.start_ns;
+            self.looked = 0;
             let full = std::mem::take(&mut self.buf);
-            self.buf = match self.tx.try_send((full, self.start_ns)) {
+            self.buf = match self.tx.try_send(Window::Piece(full, self.start_ns)) {
                 // the next piece goes into one the worker gave back (a new one only while none came back yet)
                 Ok(()) => self.back.try_recv().unwrap_or_else(|_| Vec::with_capacity(want)),
                 // the worker is still busy: this piece is dropped and its buffer filled again
-                Err(e) => e.into_inner().0,
+                Err(e) => match e.into_inner() {
+                    Window::Piece(b, _) | Window::Early(b) => b,
+                },
             };
             self.buf.clear();
             self.buf.extend_from_slice(&pcm[take..]);
             // what is left starts the next piece, that much later than this buffer's first sample
             self.start_ns = known.filter(|_| !self.buf.is_empty()).map(|n| n + (take / CHANNELS) as u64 * 1_000_000_000 / RATE as u64);
+            return;
+        }
+        // an early look at each mark of this piece (every second or every two, as quick as the model is), when nothing
+        // waits for the worker
+        let every = self.every.load(std::sync::atomic::Ordering::Relaxed);
+        if every > 0 {
+            let seconds = self.buf.len() / second;
+            let mark = seconds - seconds % every;
+            if mark > self.looked && self.tx.is_empty() {
+                self.looked = mark;
+                self.look(mark * second);
+            }
         }
     }
 }
@@ -546,9 +657,28 @@ pub fn place(look: &Look, start_ns: Option<u64>) -> Option<f64> {
     Some((look.media_s - (look.at_ns - start) as f64 / 1e9).max(0.0))
 }
 
+/// How far behind the speech the text shown comes at most, seconds, when the model takes `took`: the time between two
+/// looks at what was said (an early look's, or a piece's) and the model's.
+pub fn caption_delay_s(took: Duration) -> f64 {
+    let step = match early_every() {
+        0 => PIECE_S,
+        n => n,
+    };
+    step as f64 + took.as_secs_f64()
+}
+
 /// "Atraso da legenda": how far behind the speech the text comes.
 pub fn delay_text(took: Duration) -> String {
-    trf("Caption delay {s} s", &[("s", format!("{:.1}", PIECE_S as f64 + took.as_secs_f64()).replace('.', ","))])
+    trf("Caption delay {s} s", &[("s", format!("{:.1}", caption_delay_s(took)).replace('.', ","))])
+}
+
+/// The last time the model took (for the editor's word on the captions layer; None: none yet).
+static LAST_TOOK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// What the editor says of the captions in the video: about how far behind the speech they come now.
+pub fn delay_now() -> Option<f64> {
+    let ms = LAST_TOOK_MS.load(std::sync::atomic::Ordering::Relaxed);
+    (ms != u64::MAX).then(|| caption_delay_s(Duration::from_millis(ms)))
 }
 
 /// Why captions cannot start, for the page.
@@ -629,14 +759,16 @@ fn process_piece(
                     ));
                 }
             }
-            Heard { kept, text, took, error: None, unsaved }
+            Heard { early: false, kept, text, took, error: None, unsaved }
         }
-        Err(e) => Heard { kept: None, text: None, took: Duration::ZERO, error: Some(e), unsaved: None },
+        Err(e) => Heard { early: false, kept: None, text: None, took: Duration::ZERO, error: Some(e), unsaved: None },
     })
 }
 
 /// What the worker tells the page about a piece.
 struct Heard {
+    /// An early look's ([`Window::Early`]): its text only goes on screen (and into the video), never written down.
+    early: bool,
     /// The recording it was said in (its identity and file) and where (seconds), when it is kept there.
     kept: Option<(String, PathBuf, f64)>,
     text: Option<String>,
@@ -995,10 +1127,10 @@ pub fn page() -> gtk::Box {
                 sw.set_active(false);
                 return;
             };
-            let (piece_tx, piece_rx) = async_channel::bounded::<(Vec<f32>, Option<u64>)>(1);
-            // the pieces come back to the capture to be filled again (two circulate)
-            let (back_tx, back) = std::sync::mpsc::sync_channel::<Vec<f32>>(2);
-            let sink = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx: piece_tx, back };
+            let (piece_tx, piece_rx) = async_channel::bounded::<Window>(WINDOWS_WAITING);
+            // the windows come back to the capture to be filled again (a few circulate)
+            let (back_tx, back) = std::sync::mpsc::sync_channel::<Vec<f32>>(WINDOWS_WAITING + 2);
+            let sink = PieceSink::new(piece_tx, back);
             match cast_capture::audio::AudioCapture::start(vec![cast_capture::audio::AudioTarget::Mic { source: captions_source() }], Box::new(sink))
             {
                 Ok(c) => *capture.borrow_mut() = Some(c),
@@ -1008,12 +1140,37 @@ pub fn page() -> gtk::Box {
                     return;
                 }
             }
-            note.set_label(tr("Listening: each 4 s of speech becomes a caption."));
+            note.set_label(tr("Listening: each 4 s of speech becomes a caption (on screen and in the video sooner, as the model keeps up)."));
             let (heard_tx, heard_rx) = async_channel::unbounded::<Heard>();
             let (lang, write_vtt_on) = (language.borrow().clone(), vtt_check.is_active());
             std::thread::spawn(move || {
                 let mut rest = Rest::default();
-                while let Ok((piece, start_ns)) = piece_rx.recv_blocking() {
+                while let Ok(mut window) = piece_rx.recv_blocking() {
+                    // an early look with something behind it (a piece, or a newer look) gives way: a piece never waits
+                    // for a look, and the newest look wins
+                    while matches!(window, Window::Early(_)) {
+                        let Ok(next) = piece_rx.try_recv() else { break };
+                        if let Window::Early(stale) = std::mem::replace(&mut window, next) {
+                            let _ = back_tx.try_send(stale);
+                        }
+                    }
+                    let (piece, start_ns) = match window {
+                        Window::Piece(p, s) => (p, s),
+                        // an early look: what was just said goes on screen sooner (never while resting, nor when the
+                        // model is not quick any more)
+                        Window::Early(look) => {
+                            if !rest.resting() && early_every() > 0 && is_speech_like(&look) {
+                                if let Ok((Some(text), took)) = transcribe(&bin, &look, &lang) {
+                                    let h = Heard { early: true, kept: None, text: Some(text), took, error: None, unsaved: None };
+                                    if heard_tx.send_blocking(h).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            let _ = back_tx.try_send(look);
+                            continue;
+                        }
+                    };
                     if rest.skips() {
                         let _ = back_tx.try_send(piece);
                         continue;
@@ -1041,16 +1198,27 @@ pub fn page() -> gtk::Box {
                     }
                     match &h.unsaved {
                         Some(why) => note.set_label(&cast_core::text::escape_unsafe(why)),
-                        None => note.set_label(tr("Listening: each 4 s of speech becomes a caption.")),
+                        None => note.set_label(tr(
+                            "Listening: each 4 s of speech becomes a caption (on screen and in the video sooner, as the model keeps up).",
+                        )),
                     }
                     // the voice model's time, as the design shows it (0 … 1,25 s; the marker on its place)
                     let ms = h.took.as_millis();
+                    LAST_TOOK_MS.store(ms as u64, std::sync::atomic::Ordering::Relaxed);
                     delay.set_label(&format!("{ms} ms"));
                     delay_big.set_label(&format!("{ms} ms"));
                     delay_big.set_tooltip_text(Some(&delay_text(h.took)));
                     let frac = (h.took.as_secs_f64() / 1.25).clamp(0.0, 1.0);
                     marker.set_margin_start(((f64::from(scale.width()) - 2.0) * frac).round() as i32);
                     marker.set_visible(true);
+                    // an early look only puts what was just said on screen and in the video sooner
+                    if h.early {
+                        if let Some(t) = &h.text {
+                            crate::caption_layer::heard(t);
+                            caption.set_label(t);
+                        }
+                        continue;
+                    }
                     if let (Some(t), Some((id, path, at))) = (&h.text, &h.kept) {
                         tell(id, path, *at, t);
                     }
@@ -1345,6 +1513,21 @@ mod tests {
     /// runs on is cut at the pace's deadline: no piece after it is dropped (at 20 s, three were: 16 s of speech lost
     /// with its own). `answers`: each piece's answer time, None for one that runs on.
     fn dropped_behind(answers: &[Option<f64>]) -> usize {
+        // early looks: never cold nor on one warm answer; then as quick as the slowest recent one
+        let mut quick = Pace::new();
+        assert_eq!(quick.early_every(), 0);
+        quick.answered(Duration::from_secs(20));
+        assert_eq!(quick.early_every(), 0, "the cold answer says nothing of the pace");
+        quick.answered(Duration::from_millis(300));
+        assert_eq!(quick.early_every(), 0, "one warm answer is not enough");
+        quick.answered(Duration::from_millis(400));
+        assert_eq!(quick.early_every(), 1, "quick: a look every second");
+        quick.answered(Duration::from_millis(800));
+        assert_eq!(quick.early_every(), 2, "slower: every two");
+        quick.answered(Duration::from_millis(1500));
+        assert_eq!(quick.early_every(), 0, "slow: pieces only");
+        quick.failed();
+        assert_eq!(quick.early_every(), 0);
         let mut pace = Pace::new();
         pace.answered(Duration::from_secs(30));
         let (mut free_at, mut held, mut dropped) = (0.0f64, None::<usize>, 0);
@@ -1407,7 +1590,8 @@ mod tests {
     /// ends the rest.
     #[test]
     fn wasted_pieces_make_the_worker_rest() {
-        let heard = |text: Option<&str>| Heard { kept: None, text: text.map(str::to_string), took: Duration::ZERO, error: None, unsaved: None };
+        let heard =
+            |text: Option<&str>| Heard { early: false, kept: None, text: text.map(str::to_string), took: Duration::ZERO, error: None, unsaved: None };
         let run = |answers: &[Option<&str>]| -> String {
             let mut rest = Rest::default();
             let mut seen = String::new();
@@ -1911,9 +2095,11 @@ mod tests {
     #[test]
     fn a_piece_is_filled_again_never_allocated() {
         use cast_capture::audio::AudioSink;
-        let (tx, rx) = async_channel::bounded(1);
-        let (back_tx, back) = std::sync::mpsc::sync_channel(2);
-        let mut s = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx, back };
+        static NEVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = async_channel::bounded(WINDOWS_WAITING);
+        let (back_tx, back) = std::sync::mpsc::sync_channel(WINDOWS_WAITING + 2);
+        let mut s = PieceSink::new(tx, back);
+        s.every = &NEVER;
         let chunk = vec![0.1f32; 960 * 2];
         let mut pieces = 0;
         let mut at = 0i64;
@@ -1922,9 +2108,13 @@ mod tests {
             for _ in 0..200 {
                 at += 20_000_000;
                 s.samples(0, &chunk, 960, at);
-                if let Ok((p, _)) = rx.try_recv() {
-                    pieces += 1;
-                    back_tx.try_send(p).unwrap();
+                match rx.try_recv() {
+                    Ok(Window::Piece(p, _)) => {
+                        pieces += 1;
+                        back_tx.try_send(p).unwrap();
+                    }
+                    Ok(Window::Early(p)) => back_tx.try_send(p).unwrap(),
+                    Err(_) => {}
                 }
             }
         };
@@ -1938,11 +2128,84 @@ mod tests {
         assert_eq!(pieces, 12, "every piece handed over");
     }
 
+    /// Between two pieces the capture takes early looks at the last 4 s (every second while the model is quick): each
+    /// ends where the microphone is, so what was just said goes on screen ~1 s later instead of up to 4 s; a piece is
+    /// never held back for a look (a look is taken only when nothing waits), and none of it allocates once windows went
+    /// round. The critic measured the burned caption 4,2–5,1 s behind the speech (one piece behind).
+    #[test]
+    fn early_looks_end_where_the_microphone_is_and_never_hold_a_piece() {
+        use cast_capture::audio::AudioSink;
+        static EVERY_SECOND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let (tx, rx) = async_channel::bounded(WINDOWS_WAITING);
+        let (back_tx, back) = std::sync::mpsc::sync_channel(WINDOWS_WAITING + 2);
+        for _ in 0..WINDOWS_WAITING + 2 {
+            back_tx.try_send(Vec::with_capacity(RATE * CHANNELS * PIECE_S)).unwrap();
+        }
+        let mut s = PieceSink::new(tx, back);
+        s.every = &EVERY_SECOND;
+        // the sample at time t (s) carries t, so a window says what it holds
+        let mut k = 0u64;
+        let mut chunk = vec![0f32; 960 * 2];
+        let mut feed = |s: &mut PieceSink, seconds: u64, out: &mut Vec<(bool, usize, f32, f32)>| {
+            for _ in 0..seconds * 50 {
+                for (i, pair) in chunk.chunks_mut(2).enumerate() {
+                    pair.fill((k * 960 + i as u64) as f32 / RATE as f32);
+                }
+                s.samples(0, &chunk, 960, (10 * S + k * 20_000_000) as i64);
+                k += 1;
+                while let Ok(w) = rx.try_recv() {
+                    let (early, b) = match w {
+                        Window::Piece(b, _) => (false, b),
+                        Window::Early(b) => (true, b),
+                    };
+                    out.push((early, b.len(), b[0], b[b.len() - 1]));
+                    back_tx.try_send(b).unwrap();
+                }
+            }
+        };
+        let mut got = Vec::new();
+        feed(&mut s, 8, &mut got);
+        let sec = RATE * CHANNELS;
+        let ends: Vec<(bool, usize, f32)> = got.iter().map(|(e, n, _, last)| (*e, *n / sec, (last * 10.0).round() / 10.0)).collect();
+        // the first piece: looks at 1, 2 and 3 s (what there is so far), the piece at 4 s; the second: looks at the last
+        // 4 s at 5, 6 and 7 s, the piece at 8 s
+        assert_eq!(
+            ends,
+            vec![(true, 1, 1.0), (true, 2, 2.0), (true, 3, 3.0), (false, 4, 4.0), (true, 4, 5.0), (true, 4, 6.0), (true, 4, 7.0), (false, 4, 8.0)]
+        );
+        // a look of the second piece holds the last 4 s: from 1 s (in the piece before) to 5 s
+        let (_, _, first, _) = got[4];
+        assert!((first - 1.0).abs() < 1e-3, "{first}");
+        // a piece waiting: no look is taken, and the piece is not held for one
+        let mut waiting = Vec::new();
+        let (tx2, rx2) = async_channel::bounded(WINDOWS_WAITING);
+        let mut busy = PieceSink::new(tx2, std::sync::mpsc::sync_channel(1).1);
+        busy.every = &EVERY_SECOND;
+        let chunk = vec![0.1f32; 960 * 2];
+        for k in 0..(8 * 50) {
+            busy.samples(0, &chunk, 960, (S + k * 20_000_000) as i64);
+        }
+        while let Ok(w) = rx2.try_recv() {
+            waiting.push(matches!(w, Window::Piece(..)));
+        }
+        assert_eq!(waiting, vec![true, true], "two pieces, nobody took them: no look in between, none dropped");
+        // and none of it allocates, once windows went round
+        let mut more = Vec::with_capacity(64);
+        feed(&mut s, 8, &mut more);
+        more.clear();
+        let before = crate::counting::allocations();
+        feed(&mut s, 12, &mut more);
+        assert_eq!(crate::counting::allocations() - before, 0, "allocations in 12 s with a look every second");
+        assert_eq!(more.iter().filter(|w| !w.0).count(), 3);
+    }
+
     #[test]
     fn the_sink_hands_over_whole_pieces() {
         use cast_capture::audio::AudioSink;
+        static NEVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (tx, rx) = async_channel::bounded(2);
-        let mut s = PieceSink { buf: Vec::new(), start_ns: None, tx, back: std::sync::mpsc::sync_channel(1).1 };
+        let mut s = PieceSink::new(tx, std::sync::mpsc::sync_channel(1).1);
+        s.every = &NEVER;
         let chunk = vec![0.1f32; 960 * 2];
         // 20 ms buffers, the first captured at 5 s
         let at = |k: u64| (5 * S + k * 20_000_000) as i64;
@@ -1951,7 +2214,7 @@ mod tests {
         }
         assert!(rx.try_recv().is_err(), "under 4 s");
         s.samples(0, &chunk, 960, at(199));
-        let (piece, start) = rx.try_recv().unwrap();
+        let Ok(Window::Piece(piece, start)) = rx.try_recv() else { panic!("a piece") };
         assert_eq!(piece.len(), RATE * CHANNELS * PIECE_S);
         assert_eq!(start, Some(5 * S), "the moment of its first sample");
         // a buffer that crosses into the next piece: that one starts where its part of the buffer does
@@ -1960,11 +2223,12 @@ mod tests {
             s.samples(0, &long, 1440, (9 * S + k * 30_000_000) as i64);
         }
         s.samples(0, &long, 1440, (9 * S + 133 * 30_000_000) as i64);
-        let (_, start) = rx.try_recv().unwrap();
+        let Ok(Window::Piece(_, start)) = rx.try_recv() else { panic!("a piece") };
         assert_eq!(start, Some(9 * S));
         assert_eq!(s.start_ns, Some(9 * S + 4 * S), "the rest of the last buffer begins the next piece");
         // an unknown moment stays unknown (that piece is never placed in a recording)
-        let mut u = PieceSink { buf: Vec::new(), start_ns: Some(1), tx: async_channel::bounded(1).0, back: std::sync::mpsc::sync_channel(1).1 };
+        let mut u = PieceSink::new(async_channel::bounded(1).0, std::sync::mpsc::sync_channel(1).1);
+        u.start_ns = Some(1);
         u.samples(0, &chunk, 960, 0);
         assert_eq!(u.start_ns, None);
     }
