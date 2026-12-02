@@ -12,8 +12,9 @@ design) e os PNGs em `exports/vitrine/34-Kalango_Cast/`. O desenho é a fonte da
 3. **Estados** e **Primeiro uso** (perfil, teste da máquina, primeira cena).
 4. **Adicionar fonte** (+ aprovação do sistema), **Pós-gravação**, **Recuperação após falha**, **Desempenho**,
    **Gravação ISO**.
-5. **Cascas honestas** (estado vazio verdadeiro + o que falta no motor): Áudio (mixer completo), Controle, Diretor IA,
-   Editor de cena e fonte, Integração com o sistema, Legendas ao vivo, Transmissão.
+5. **Cascas honestas** (estado vazio verdadeiro + o que falta no motor): Áudio (mixer completo), Controle, Editor de
+   cena e fonte, Integração com o sistema.
+6. **Com o motor**: Transmissão, Legendas ao vivo e Diretor IA (ramo `controle`; veja o README).
 
 ## Regras
 Identificadores em inglês; textos pt-BR por `tr("English")`; sem sombras; cantos 8/6/4; telas que se ajustam; cores só
@@ -26,13 +27,14 @@ gerado com `figcraft-cli convert`). Janela 1792 × 962 no quadro de 1920 × 1080
 A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda só a montagem dos widgets:
 - Trilho (64 px) e barra de ferramentas (48 px): casca igual à do Mind (`ui/`), busca de 300 px.
 - Barra da sessão (64 px): título; **Gravação** = `record_btn`, `dot`, `state_label`, `timer_label` (real);
-  **Ao vivo** = casca (o motor não transmite); pausa e marcador = casca; Modo estúdio = casca.
+  **Ao vivo** = o selo da Transmissão (real); pausa e marcador = casca; Modo estúdio = casca.
 - Cenas (240 px): o motor não tem cenas: estado vazio honesto; Coleção/Transição: casca.
 - Prévia e Programa: o motor não manda imagem ao app: `preview_title`/`preview_body` com o estado real.
 - Marcadores: casca. Fontes: `sources_list` real (`sources.list`). Mixer: som do sistema e microfone
   = `desktop_switch`/`mic_switch` (reais); níveis: casca. Saúde da saída: `stat_values`, `cpu_bar`, `gpu_bar` (reais).
 - Pasta e arquivo (`folder_label`, `folder_btn`, `file_label`): rodapé da Saúde da saída ("Caminho").
-- Faixa do Diretor IA (borda direita): casca.
+- Faixa do Diretor IA (borda direita): recolhida; o Diretor de verdade está na página Diretor (perguntar em palavras
+  ainda não existe).
 
 ## Andamento
 - [x] Casca (trilho, barra, tokens, widgets, ícones do desenho) — `ui/`, `studio.rs`.
@@ -62,9 +64,12 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
 - [x] Áudio: os dois sons que a gravação pega (microfone e som do computador) com nomes do PipeWire (wpctl),
       medidores de pico reais (pw-record 8 kHz, só com a página aberta e o som ligado), M e a rota Gravação ligados aos
       interruptores do Estúdio, Abrir no Kalango Audio; efeitos/fader/outras rotas no lugar, desligados.
-- [x] Telas sem motor com a ESTRUTURA do desenho e o estado verdadeiro dentro (planned.rs): Diretor IA (modelos LFM3
-      reais de $XDG_DATA_HOME/kalango/modelos com tamanho), Editor de cena (camadas = fonte do Estúdio + cursor real),
-      Legendas, Transmissão; controles que dependem do motor desligados dizendo por quê.
+- [x] Telas sem motor com a ESTRUTURA do desenho e o estado verdadeiro dentro (planned.rs): Editor de cena (camadas =
+      fonte do Estúdio + cursor real); controles que dependem do motor desligados dizendo por quê.
+- [x] Com o motor (ramo `controle`): Transmissão (`broadcast.rs` + `live.rs`: RTMP/RTMPS da gravação, até 8 destinos,
+      estado de cada um, o motivo quando o serviço encerra), Legendas ao vivo (`captions.rs` + `voice.rs`: microfone em
+      pedaços de 4 s, portão de voz, LFM3-Audio, `.vtt` ao lado da gravação) e Diretor IA (`director.rs`: capítulos pelo
+      assunto das legendas com `kalango-agente diretor`, autonomia, desfazer na própria gravação).
 - [ ] Integração com o sistema (ilha, menu, dock, barra lateral): é tela do SHELL do KalangoOS, não do app Cast
       (não há item no trilho) — fica para a frente do shell.
 - [x] Controle: atalhos reais na janela (Ctrl+Shift+R grava/para, Ctrl+Shift+M microfone, Alt+1…3 perfil);

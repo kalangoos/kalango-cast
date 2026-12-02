@@ -13,9 +13,10 @@ O estúdio de gravação e transmissão do [KalangoOS](https://github.com/kalang
 para gastar o mínimo da máquina — a captura, a composição e a codificação ficam na GPU, sem cópias pela CPU.
 
 Este repositório tem o **motor** (fase 1): grava um monitor, uma janela ou uma área da tela, com o som do computador
-e o microfone, num MP4 que sobrevive a quedas; e uma **primeira janela** (`kalango-cast-app`, GTK4) que fala com o
-serviço. A janela é só o começo do estúdio desenhado no Design System do KalangoOS (página "34 · Kalango Cast"): não
-há cenas com várias fontes, mixer, transmissão nem Diretor IA ainda.
+e o microfone, num MP4 que sobrevive a quedas, e **transmite a gravação ao vivo** (RTMP/RTMPS, até 8 destinos); e a
+**janela** (`kalango-cast-app`, GTK4) que fala com o serviço, com a Transmissão, as **Legendas ao vivo** (o modelo de
+voz local, LFM3-Audio) e o **Diretor IA** (capítulos pelo assunto, com o modelo local). A janela é o começo do estúdio
+desenhado no Design System do KalangoOS (página "34 · Kalango Cast"): não há cenas com várias fontes nem mixer ainda.
 
 ## Estado real (leia primeiro)
 
@@ -154,9 +155,33 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Ver agora**: `cargo run -p kalango-cast-app` no desktop do computador, ou `scripts/ver-no-niri.sh` para abrir
   na sessão niri aninhada do KalangoOS que já está rodando (descobre o socket Wayland e o barramento D-Bus dela; não
   reinicia nada). `.desktop` e ícone: `crates/kalango-cast-app/dist/` e `assets/logo-kalango-cast.png`.
-- **O que não faz**: várias fontes e cenas compostas, mixer, transmissão, gravação ISO, atalhos, Diretor IA; não
-  mostra a imagem ao vivo; não escolhe codificador nem codec (H.264 e o melhor disponível); a escolha de fonte
+- **O que não faz**: várias fontes e cenas compostas, mixer, gravação ISO separada; não
+  mostra a imagem ao vivo; não queima a legenda no vídeo nem a manda como faixa da transmissão; não escolhe codificador nem codec (H.264 e o melhor disponível); a escolha de fonte
   só tem monitor inteiro ou janela (a área está no serviço, não na janela).
+
+## Transmissão, legendas e Diretor
+
+- **Transmissão** (página Transmissão, `live.*` no serviço): a gravação vai também para os destinos ligados (YouTube,
+  Twitch e outros por RTMPS, ou um servidor RTMP), sem codificar de novo; acaba com a gravação. Começar a transmitir é
+  decisão da pessoa: sob `consent = "ask"` só a janela registrada pode (`live.start`). A janela pergunta pela
+  transmissão a cada segundo; se ela para de perguntar por 15 s (travou) ou fecha, o serviço encerra a transmissão e
+  diz por quê (`live.status` traz `ended`, o terminal do `kalango-castd` e a janela mostram). A chave nunca vai para
+  registros nem mensagens.
+- **Legendas ao vivo** (página Legendas): só com a chave ligada o microfone é lido; cada 4 s de fala vira uma legenda
+  na tela e, durante uma gravação, uma deixa de `<arquivo>.vtt` ao lado dela (nunca troca um `.vtt` de outro programa;
+  se não puder salvar, a página diz por quê). Antes do modelo, o pedaço passa por um portão de voz no próprio sinal
+  (`voice.rs`): ruído, música e sons de jogo não viram legenda. Precisa do `kalango-agente` do KalangoOS com o modelo
+  de voz (`kalango-agente transcrever`); nada sai do computador.
+- **Diretor IA** (página Diretor): lê as legendas da gravação e pergunta ao modelo local se começou um assunto novo;
+  propõe o capítulo, ou o marca sozinho se a pessoa deixou (`record.mark`), e desfaz pela própria gravação
+  (`record.unmark`). Precisa do comando `kalango-agente diretor`, que vem com a integração do Kalango Cast no KalangoOS
+  (ramo `cast-integracao`); com um `kalango-agente` sem ele a página diz isso em vez de errar calada.
+- **Testado**: testes de unidade e de integração com o serviço de verdade num socket (inclusive pelo caminho real da
+  janela: registro, `live.start` pela conexão registrada, perguntas pelo `call()`); os testes `#[ignore]` das legendas
+  usam o modelo de voz real (`KALANGO_AGENTE=… KALANGO_CAST_FALA=… KALANGO_CAST_RUNAWAY=… KALANGO_CAST_CORPUS=… cargo
+  test -p kalango-cast-app captions -- --ignored`). O 7º crítico fez uma transmissão para um `ffmpeg -listen` local
+  com os binários de verdade num Xvfb (som desligado) e achou a transmissão acabando sozinha aos 15 s — corrigido e
+  coberto pelo teste do caminho real da janela; essa transmissão de ponta a ponta não foi repetida depois.
 
 ## Usar
 
@@ -176,10 +201,16 @@ target/release/kalango-cast rpc record.stop
 ```
 
 Métodos do serviço: `capabilities`, `sources.list`, `record.start` (`source`, `path`, e opcionais `encoder`,
-`codec`, `fps`, `bitrate_kbps`, `desktop_audio`, `mic`, `cursor`, `overwrite`; um campo de tipo errado é recusado), `record.status`
-(durante um início lento responde `starting: true`, e `record.stop` cancela esse início; fora isso: quadros por segundo,
-perdidos, codificador, latência, taxa de bits, CPU, GPU), `record.stop`, e o consentimento: `consent.approve` e
-`consent.deny` (`token`) e `consent.handler.register` (para a janela; veja "Privacidade e consentimento").
+`codec`, `fps`, `bitrate_kbps`, `desktop_audio`, `mic`, `cursor`, `overwrite`, `iso_audio`, `replay_s`; um campo de tipo
+errado é recusado), `record.status` (durante um início lento responde `starting: true`, e `record.stop` cancela esse
+início; fora isso: quadros por segundo, perdidos, codificador, latência, taxa de bits, CPU, GPU, marcadores, `paused`,
+`origin_ns` — o começo desta gravação, um por gravação — e `running_since_ns` — desde quando grava sem pausa),
+`record.stop`, `record.pause` e `record.resume` (retomar só pela janela registrada, sob `ask`), `record.mark` (`label`,
+opcional `at_s`) e `record.unmark` (`at_s`, `label`), os dois com `path` e `origin_ns` opcionais que recusam a marca
+feita para outra gravação, `record.replay` (salva o replay em memória), a transmissão: `live.start` (`destinations`:
+lista de `{name, url, key}`), `live.stop` e `live.status` (`live`: o estado de cada destino; `ended`: por que o
+serviço encerrou a última), e o consentimento: `consent.approve` e `consent.deny` (`token`) e
+`consent.handler.register` (para a janela; veja "Privacidade e consentimento").
 
 ## Peças
 
