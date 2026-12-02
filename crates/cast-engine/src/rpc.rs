@@ -1210,8 +1210,31 @@ fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Rejects a source whose names (a monitor's, a picture's path) hold control or invisible characters, or are too long.
+/// An area of monitor `m` lies wholly on it (as its current mode's pixels: what the area counts in), or a reason. A
+/// monitor whose size the compositor does not tell passes here (the capture then draws nothing of an area off it).
+fn area_on_monitor(source: &Source, m: &cast_capture::screencast::Monitor) -> Result<(), String> {
+    let (Some(a), Ok(w), Ok(h)) = (source.crop(), u32::try_from(m.width), u32::try_from(m.height)) else { return Ok(()) };
+    if w == 0 || h == 0 || a.inside(w, h) {
+        return Ok(());
+    }
+    Err(trf(
+        "The area {w}×{h} at {x},{y} is not on the monitor {name} ({mw}×{mh})",
+        &[
+            ("w", a.width.to_string()),
+            ("h", a.height.to_string()),
+            ("x", a.x.to_string()),
+            ("y", a.y.to_string()),
+            ("name", quote_short(&m.connector)),
+            ("mw", w.to_string()),
+            ("mh", h.to_string()),
+        ],
+    ))
+}
+
+/// Rejects a source whose names (a monitor's, a picture's path) hold control or invisible characters, or are too long,
+/// and an area too small or past any screen ([`Source::check_area`]: never recorded as the whole monitor).
 fn plain_source(source: &Source) -> Result<(), RpcError> {
+    source.check_area().map_err(|e| (-32602, e))?;
     match source {
         Source::Monitor { connector } | Source::Area { connector, .. } => plain("source", connector),
         Source::Image { path } => plain_max("path", &path.to_string_lossy(), MAX_PATH_CHARS),
@@ -1853,8 +1876,11 @@ impl Daemon {
             _ => None,
         };
         // a camera is one node there now (or refused before anybody is asked), named as PipeWire names it
-        let mut seen =
-            if matches!(source, Source::Camera { .. }) { self.sources_now(std::iter::once(&source)).map_err(app)? } else { Seen::default() };
+        let mut seen = if matches!(source, Source::Camera { .. } | Source::Area { .. }) {
+            self.sources_now(std::iter::once(&source)).map_err(app)?
+        } else {
+            Seen::default()
+        };
         if let (Source::Window { id }, Some((a, t))) = (&source, &window) {
             seen.windows.push((*id, (a.clone(), t.clone())));
         }
@@ -1996,9 +2022,10 @@ impl Daemon {
                         Some(n) => n,
                         None => screens.insert(self.screens()?),
                     };
-                    if !now.monitors.iter().any(|m| &m.connector == connector) {
+                    let Some(m) = now.monitors.iter().find(|m| &m.connector == connector) else {
                         return Err(trf("Monitor {name} of the scenes is not connected", &[("name", quote_short(connector))]));
-                    }
+                    };
+                    area_on_monitor(source, m)?;
                 }
             }
         }
@@ -2228,7 +2255,8 @@ impl Daemon {
                 // alone or in a scene, is there now too, and named as PipeWire names it.
                 let found = if o.scene.is_some() {
                     self.sources_now(o.scene.iter().chain(o.collection.iter()).flat_map(|sc| sc.layers.iter().map(|l| &l.source))).map_err(app)?
-                } else if matches!(o.source, Source::Camera { .. }) {
+                } else if matches!(o.source, Source::Camera { .. } | Source::Area { .. }) {
+                    // (an area: on its monitor, as the person approves it)
                     self.sources_now(std::iter::once(&o.source)).map_err(app)?
                 } else {
                     Seen::default()
@@ -3145,6 +3173,65 @@ mod tests {
 
     fn consent_asks(log: &Mutex<Vec<Event>>) -> usize {
         log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count()
+    }
+
+    /// An area too small to show anything, or not on its monitor, is refused with a reason before anybody is asked:
+    /// alone, as a scene's layer, in a scene switched to later, in a preview. It is never recorded or shown as the
+    /// whole monitor (the capture draws nothing of an area off the frame: see the GPU tests of `layer_src`/`blit`).
+    #[test]
+    fn a_tiny_or_off_screen_area_is_refused_before_anything_is_asked() {
+        let area = |x: u32, y: u32, w: u32, h: u32| json!({"kind": "area", "connector": "DP-1", "x": x, "y": y, "width": w, "height": h});
+        let path = "/home/me/Videos/a.mp4";
+        // the request alone: too small (or empty), or past any screen
+        for tiny in [area(0, 0, 1, 1), area(0, 0, 0, 0), area(10, 10, 15, 300), area(u32::MAX, 0, 16, 16)] {
+            for p in [
+                json!({"source": tiny, "path": path}),
+                json!({"scene": scene_of(&[(tiny.clone(), 0)]), "path": path}),
+                json!({"scene": scene_of(&[(area(0, 0, 640, 360), 0)]), "collection": [scene_of(&[(tiny.clone(), 0)])], "path": path}),
+            ] {
+                let e = parse_start(&p).unwrap_err();
+                assert_eq!(e.0, -32602, "{p}: {e:?}");
+            }
+        }
+        let want = trf(
+            "An area of the screen is at least {n}×{n} pixels (this one is {w}×{h})",
+            &[("n", "16".into()), ("w", "1".into()), ("h", "1".into())],
+        );
+        assert_eq!(parse_start(&json!({"source": area(0, 0, 1, 1), "path": path})).unwrap_err().1, want);
+        // with the monitor known (1920 × 1080): an area not wholly on it is refused, nobody asked, nothing shown
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops));
+        for off in [area(5000, 0, 640, 360), area(1900, 0, 640, 360), area(0, 1000, 640, 360)] {
+            let reqs = [
+                ("record.start", json!({"source": off, "path": path, "secret": SECRET})),
+                ("record.start", json!({"scene": scene_of(&[(off.clone(), 0)]), "path": path, "secret": SECRET})),
+                ("preview.start", json!({"source": off, "secret": SECRET})),
+                ("preview.start", json!({"scene": scene_of(&[(off.clone(), 0)]), "secret": SECRET})),
+            ];
+            for (method, p) in reqs {
+                let r = call(&d, method, p.clone());
+                let msg = r["error"]["message"].as_str().unwrap_or_default().to_string();
+                let want = trf(
+                    "The area {w}×{h} at {x},{y} is not on the monitor {name} ({mw}×{mh})",
+                    &[
+                        ("w", off["width"].to_string()),
+                        ("h", off["height"].to_string()),
+                        ("x", off["x"].to_string()),
+                        ("y", off["y"].to_string()),
+                        ("name", quote_short("DP-1")),
+                        ("mw", "1920".into()),
+                        ("mh", "1080".into()),
+                    ],
+                );
+                assert_eq!(msg, want, "{method} {p}: {r}");
+            }
+        }
+        assert_eq!(consent_asks(&log), 0, "nobody was asked");
+        assert!(shown.lock().unwrap().is_empty(), "nothing shown");
+        // an area wholly on the monitor is asked about as before
+        let r = call(&d, "record.start", json!({"source": area(1280, 720, 640, 360), "path": path, "secret": SECRET}));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
     }
 
     #[test]

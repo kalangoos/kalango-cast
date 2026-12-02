@@ -668,8 +668,15 @@ impl PreviewTap {
             return;
         }
         let (fw, fh) = frame.size();
-        let (cw, ch) = crop.and_then(|c| c.clipped(fw, fh)).map_or((fw, fh), |c| (c.width, c.height));
-        let (w, h) = cast_core::preview::fit(cw, ch);
+        // the area approved, on this frame; nothing of it on the frame shows nothing (never the whole monitor)
+        let shown = match crop {
+            Some(c) => match c.clipped(fw, fh) {
+                Some(c) => c,
+                None => return,
+            },
+            None => Rect { x: 0, y: 0, width: fw, height: fh },
+        };
+        let (w, h) = cast_core::preview::fit(shown.width, shown.height);
         if w == 0 {
             return;
         }
@@ -703,7 +710,10 @@ impl PreviewTap {
                 }
             }
             (VideoFrame::Shm(f), _) => {
-                cast_core::preview::scale_bgra(f.data, f.width, f.height, f.stride as usize, w, h, &mut self.out);
+                // only the area's pixels: its first row and column, its size
+                let at = shown.y as usize * f.stride as usize + shown.x as usize * 4;
+                let Some(pixels) = f.data.get(at..) else { return };
+                cast_core::preview::scale_bgra(pixels, shown.width, shown.height, f.stride as usize, w, h, &mut self.out);
                 self.shared.write(w, h, w as usize * 4, &self.out, now_ns);
             }
             _ => {}
@@ -1194,7 +1204,21 @@ impl VideoSink for VideoState {
             return;
         }
         let (mut w, mut h) = (f.width, f.height);
-        if let Some(c) = self.crop.and_then(|c| c.clipped(f.width, f.height)) {
+        if let Some(c) = self.crop {
+            // the area approved must be on the monitor: never the whole monitor instead
+            let Some(c) = c.clipped(f.width, f.height).filter(|c| c.width >= cast_core::MIN_AREA_SIDE && c.height >= cast_core::MIN_AREA_SIDE) else {
+                return self.fail(trf(
+                    "The area {w}×{h} at {x},{y} is not on the monitor ({mw}×{mh}): nothing is recorded",
+                    &[
+                        ("w", c.width.to_string()),
+                        ("h", c.height.to_string()),
+                        ("x", c.x.to_string()),
+                        ("y", c.y.to_string()),
+                        ("mw", f.width.to_string()),
+                        ("mh", f.height.to_string()),
+                    ],
+                ));
+            };
             (w, h) = (c.width, c.height);
         }
         let settings =
@@ -2732,6 +2756,49 @@ mod tests {
     /// The live picture of a single source comes at 20 pictures a second when the source sends more (two frames of
     /// three at 30 fps: the old gap rule took one of two, 15), every frame when it sends fewer, with jitter, and never
     /// in a burst; a paced feed (a scene preview's compositor) is shown whole.
+    /// The live picture of an area shows only the area (a frame in memory too: it was the whole monitor squashed),
+    /// and an area with nothing of it on the frame shows nothing at all (never the whole monitor); the recording of
+    /// such an area fails with a reason instead of encoding the whole monitor.
+    #[test]
+    fn the_live_picture_and_the_recording_of_an_area_show_the_area_or_nothing() {
+        // a 64 × 32 frame: left half red, right half blue (BGRA)
+        let mut px = Vec::new();
+        for _y in 0..32 {
+            for x in 0..64 {
+                px.extend_from_slice(if x < 32 { &[0, 0, 255, 255] } else { &[255, 0, 0, 255] });
+            }
+        }
+        let frame = VideoFrame::Shm(cast_core::ShmFrame { data: &px, width: 64, height: 32, stride: 256, fourcc: fourcc::XRGB8888 });
+        let shared = Arc::new(cast_core::preview::Shared::create().unwrap());
+        shared.want_until(u64::MAX);
+        let mut tap = PreviewTap::new(shared.clone());
+        let mut out = Vec::new();
+        tap.frame(&frame, 1_000_000_000, Some(Rect { x: 32, y: 0, width: 32, height: 32 }), None);
+        let f = shared.read(&mut out).expect("a picture");
+        assert_eq!((f.width, f.height), (32, 32));
+        assert!(out.chunks(4).all(|p| p[..3] == [255, 0, 0]), "only the area (blue), nothing of the rest");
+        // off the frame (or too small to be on it): nothing is written
+        let seq = f.seq;
+        for (k, off) in [Rect { x: 64, y: 0, width: 32, height: 32 }, Rect { x: 0, y: 0, width: 1, height: 1 }].into_iter().enumerate() {
+            tap.frame(&frame, 2_000_000_000 + k as u64 * 1_000_000_000, Some(off), None);
+            assert_eq!(shared.read(&mut out).unwrap().seq, seq, "{off:?}: nothing shown");
+        }
+        // the recording of an area off the monitor: no encoder opens on the whole monitor, the recording fails visibly
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t2 = told.clone();
+        let (mut st, _rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(move |e| t2.lock().unwrap().push(e)));
+        st.encoder = None;
+        st.crop = Some(Rect { x: 5000, y: 0, width: 640, height: 360 });
+        st.format(&StreamFormat { width: 1920, height: 1080, fourcc: fourcc::XRGB8888, modifier: None });
+        assert!(st.encoder.is_none(), "no encoder");
+        let e = st.error.lock().unwrap().clone().expect("an error");
+        let want = trf(
+            "The area {w}×{h} at {x},{y} is not on the monitor ({mw}×{mh}): nothing is recorded",
+            &[("w", "640".into()), ("h", "360".into()), ("x", "5000".into()), ("y", "0".into()), ("mw", "1920".into()), ("mh", "1080".into())],
+        );
+        assert_eq!(e, want);
+    }
+
     #[test]
     fn the_live_picture_is_paced_by_slots() {
         let shared = Arc::new(cast_core::preview::Shared::create().unwrap());

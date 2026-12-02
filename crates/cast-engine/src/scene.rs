@@ -322,6 +322,8 @@ impl Scene {
             if matches!(&l.source, Source::Image { path } if !path.is_absolute()) {
                 return Err(tr("A picture's path must be absolute").into());
             }
+            // an area too small or past any screen: refused, never drawn as its whole monitor
+            l.source.check_area()?;
             l.check_effects()?;
         }
         Ok(())

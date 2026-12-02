@@ -543,11 +543,15 @@ fn with_person_edge(src: &str) -> String {
 }
 
 /// What of a `src_w` × `src_h` frame a layer shows, as texture coordinates (u0, v0, u1, v1): its `crop` (clipped to
-/// the frame; the whole frame when none or when nothing of it is on the frame), then `trim` pixels cut from each side
-/// of that (top, right, bottom, left). None when the trim leaves nothing of this frame. Frames and canvases are
-/// textures whose row 0 is the picture's top, read and written the same way: nothing is flipped.
+/// the frame; the whole frame when none), then `trim` pixels cut from each side of that (top, right, bottom, left).
+/// None when nothing of the crop is on the frame (never the whole frame instead: a crop is what the person approved,
+/// an area of a monitor), or when the trim leaves nothing of this frame. Frames and canvases are textures whose row 0
+/// is the picture's top, read and written the same way: nothing is flipped.
 pub fn layer_src(src_w: u32, src_h: u32, crop: Option<Rect>, trim: [u32; 4]) -> Option<[f32; 4]> {
-    let c = crop.and_then(|c| c.clipped(src_w, src_h)).unwrap_or(Rect { x: 0, y: 0, width: src_w, height: src_h });
+    let c = match crop {
+        Some(c) => c.clipped(src_w, src_h)?,
+        None => Rect { x: 0, y: 0, width: src_w, height: src_h },
+    };
     let [top, right, bottom, left] = trim;
     let w = c.width.saturating_sub(left.saturating_add(right));
     let h = c.height.saturating_sub(top.saturating_add(bottom));
@@ -1859,9 +1863,13 @@ impl GlContext {
 
     /// Copies `src` (a `src_w` × `src_h` texture), or its `crop` rectangle, scaled into `dst` (`dst_w` × `dst_h`), on
     /// the GPU. GL's origin is bottom-left and the frames' is top-left: both are textures read and written the same
-    /// way, so the image is not flipped.
+    /// way, so the image is not flipped. A crop with nothing of it on the frame is an error: nothing is copied (never
+    /// the whole frame instead of the area the person approved).
     pub fn blit(&self, src: GLuint, src_w: u32, src_h: u32, crop: Option<Rect>, dst: GLuint, dst_w: u32, dst_h: u32) -> Result<(), GlError> {
-        let r = crop.and_then(|c| c.clipped(src_w, src_h)).unwrap_or(Rect { x: 0, y: 0, width: src_w, height: src_h });
+        let r = match crop {
+            Some(c) => c.clipped(src_w, src_h).ok_or_else(|| err("the area is not on the frame"))?,
+            None => Rect { x: 0, y: 0, width: src_w, height: src_h },
+        };
         // keep the aspect ratio: letterbox inside the destination (a window that changed size)
         let scale = (dst_w as f64 / r.width as f64).min(dst_h as f64 / r.height as f64);
         let (w, h) = ((r.width as f64 * scale).round() as i32, (r.height as f64 * scale).round() as i32);
@@ -2045,6 +2053,10 @@ mod tests {
         // no crop: the whole source; a crop past the edge is clipped
         assert_eq!(layer_src(200, 100, None, [0; 4]), Some([0.0, 0.0, 1.0, 1.0]));
         assert_eq!(layer_src(200, 100, Some(rect(100, 50, 500, 500)), [0; 4]), Some([0.5, 0.5, 1.0, 1.0]));
+        // a crop with nothing of it on the frame (empty, past the edge) shows nothing, never the whole frame
+        for off in [rect(0, 0, 0, 0), rect(0, 0, 1, 1), rect(5000, 0, 100, 100), rect(0, 100, 50, 50), rect(200, 100, 10, 10)] {
+            assert_eq!(layer_src(200, 100, Some(off), [0; 4]), None, "{off:?}");
+        }
         // a trim cuts each side (top, right, bottom, left) of what the crop shows
         assert_eq!(layer_src(200, 100, None, [10, 20, 30, 40]), Some([0.2, 0.1, 0.9, 0.7]));
         assert_eq!(layer_src(200, 100, Some(rect(100, 0, 100, 100)), [0, 0, 50, 50]), Some([0.75, 0.0, 1.0, 0.5]));
@@ -2105,6 +2117,35 @@ mod tests {
 
     fn solid(w: u32, h: u32, bgra: [u8; 4]) -> Vec<u8> {
         bgra.iter().copied().cycle().take((w * h * 4) as usize).collect()
+    }
+
+    /// On the GPU (skipped where there is none): an area with nothing of it on the frame (empty, past the edge) is
+    /// never copied or drawn as the whole frame: the copy fails and the canvas keeps what it had.
+    #[test]
+    fn an_area_off_the_frame_copies_and_draws_nothing() {
+        let mut g = match GlContext::new(None) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+        };
+        let red = solid(64, 32, [0, 0, 255, 255]);
+        let frame = cast_core::VideoFrame::Shm(cast_core::ShmFrame { data: &red, width: 64, height: 32, stride: 256, fourcc: fourcc::XRGB8888 });
+        let (src, w, h) = g.frame_texture(&frame).unwrap();
+        let dst = g.create_texture(32, 16);
+        let mut out = Vec::new();
+        for off in [rect(0, 0, 1, 1), rect(0, 0, 0, 0), rect(5000, 0, 100, 100), rect(0, 32, 16, 16)] {
+            g.clear(dst, 32, 16, [0.0, 0.0, 1.0, 1.0]).unwrap();
+            assert!(g.blit(src, w, h, Some(off), dst, 32, 16).is_err(), "{off:?}: the copy fails");
+            g.draw_layer(src, w, h, Some(off), dst, 32, 16, rect(0, 0, 32, 16), 1.0, &LayerEffects::NONE).unwrap();
+            g.read_bgra(dst, 32, 16, &mut out);
+            assert!((0..16).all(|y| (0..32).all(|x| px(&out, 32, x, y) == (255, 0, 0))), "{off:?}: nothing of the frame drawn");
+        }
+        // an area on the frame still copies
+        g.blit(src, w, h, Some(rect(0, 0, 32, 16)), dst, 32, 16).unwrap();
+        g.read_bgra(dst, 32, 16, &mut out);
+        assert_eq!(px(&out, 32, 4, 4), (0, 0, 255));
     }
 
     /// On the GPU (skipped where there is none): a layer drawn by another thread's shared context, handed over with
