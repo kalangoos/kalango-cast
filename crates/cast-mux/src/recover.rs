@@ -172,10 +172,11 @@ fn fragments(f: &File) -> io::Result<Option<Plan>> {
             break;
         }
         let Some(fragment) = fragment_at(f, at, size, len, tracks, &ends, seq, last_ok, pending, &mut sample)? else { break };
-        // the fragment whose frames this one's start proves: the latest with video, ending exactly where this starts
-        if let Some((start, _)) = fragment.video {
+        // the latest fragment with video is proven by this one's: [`in_time`] let it start exactly where that one ends,
+        // or later only after a bounded last frame (and that one's frames then add up to where this starts)
+        if fragment.video.is_some() {
             if let Some(before) = kept.iter_mut().rev().find(|k| k.video.is_some()) {
-                before.proven |= before.video.is_some_and(|(_, end)| end == start);
+                before.proven = true;
             }
         }
         at = fragment.end;
@@ -405,7 +406,7 @@ fn finish_steps(f: &File, path: &Path, keep_dir: &Path, plan: &Plan, steps: usiz
         let d = keep_folder(keep_dir)?;
         // the whole tail is kept (its data: holes stay holes), or nothing is written
         let data: u64 = data_runs(f, plan.good, plan.len).iter().map(|(a, b)| b - a).sum();
-        if free_space(&d)? < data.saturating_add(SPARE_BYTES) {
+        if free_space(&d)? < data.saturating_add(SPARE_BYTES.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(io::Error::new(io::ErrorKind::StorageFull, cast_core::tr("no room on the disk to keep the torn end")));
         }
         let name = format!("{}.cauda", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
@@ -786,7 +787,13 @@ fn free_space(dir: &File) -> io::Result<u64> {
 }
 
 /// Room left on the disk after keeping a tail, so the copy never fills it.
-const SPARE_BYTES: u64 = 64 << 20;
+static SPARE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(64 << 20);
+
+/// Sets the room to leave on the disk: for the tests that show a tail the disk cannot hold is never cut.
+#[doc(hidden)]
+pub fn leave_spare_bytes(bytes: u64) {
+    SPARE_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The largest file that can be only a header (the writer's is a few kB).
 const MAX_HEADER: u64 = 64 << 10;

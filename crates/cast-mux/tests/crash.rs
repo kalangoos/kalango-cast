@@ -298,6 +298,8 @@ fn a_whole_unpublished_fragment_is_recovered() {
     record(&path, 9).finish().unwrap();
     let data = std::fs::read(&path).unwrap();
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-unpublished");
+    // (fresh each run: kept tails of earlier runs would fill its names)
+    let _ = std::fs::remove_dir_all(&keep);
     for nth in [0, 2] {
         let p = scratch(&format!("unpublished-{nth}.mp4"));
         std::fs::write(&p, whole_unpublished(&data, nth)).unwrap();
@@ -635,6 +637,8 @@ fn recovery_never_publishes_what_does_not_fit() {
     idr.extend([7u8; 19]);
     let good = |seq: u32| [crafted_index(seq, video, vend, &[(1500, idr.len() as u32, SYNC)]), mdat(&idr)].concat();
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-variants");
+    // (fresh each run: kept tails of earlier runs would fill its names)
+    let _ = std::fs::remove_dir_all(&keep);
     let recover = |name: &str, tail: Vec<u8>| {
         let p = scratch(&format!("variant-{name}.mp4"));
         std::fs::write(&p, [base.clone(), tail].concat()).unwrap();
@@ -714,6 +718,8 @@ fn a_huge_sparse_tail_is_cut_cheaply() {
     // the declared data, a hole
     std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(head.len() as u64 + 0xffff_0000 - 16_000).unwrap();
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-sparse");
+    // (fresh each run: kept tails of earlier runs would fill its names)
+    let _ = std::fs::remove_dir_all(&keep);
     let t = std::time::Instant::now();
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
     assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
@@ -764,6 +770,8 @@ fn a_tail_larger_than_a_fragment_is_kept_whole() {
     }
     drop(f);
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-cap");
+    // (fresh each run: kept tails of earlier runs would fill its names)
+    let _ = std::fs::remove_dir_all(&keep);
     // (in its own thread: a copy that never stops at the cap fails here instead of hanging the suite)
     let (tx, rx) = std::sync::mpsc::channel();
     let (p2, keep2) = (p.clone(), keep.clone());
@@ -806,5 +814,155 @@ fn a_crash_in_the_first_fragment_is_set_aside_not_finished() {
     std::fs::write(&whole, &unpublished).unwrap();
     assert!(!cast_mux::recover::nothing_plays(&std::fs::File::open(&whole).unwrap()).unwrap());
     assert_eq!(cast_mux::recover::set_aside_if_nothing(&whole, &keep, false).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// A video-only recording whose last fragment on disk holds one frame for `hold_s` (a still screen, then the crash):
+/// keyframes at 0, 2 and 4 s, the frame at 4 s lasting until the next comes.
+fn still_then_crash(name: &str, hold_s: u64) -> PathBuf {
+    still_frames(name, &[0, 2, 4, 4 + hold_s])
+}
+
+/// A video-only recording of a frame at each of `at_s` (keyframes), dropped without finishing: each frame is the only
+/// one of its fragment, lasting until the next; the last one's fragment never written.
+fn still_frames(name: &str, at_s: &[u64]) -> PathBuf {
+    let path = scratch(name);
+    let config = Config {
+        video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
+        audio: vec![],
+        fragment_ns: 2_000_000_000,
+        sync: false,
+    };
+    let mut w = Writer::create(&path, &config, true).unwrap();
+    let mut sample = Vec::new();
+    for pts in at_s.iter().copied() {
+        let mut au = vec![0, 0, 0, 1, 0x65];
+        au.extend([7u8; 30]);
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, pts * 1_000_000_000, true).unwrap();
+    }
+    drop(w);
+    released(&path);
+    path
+}
+
+/// The last fragment's frame, which nothing after it proves, counts while a still screen could hold it: up to a minute
+/// (MAX_HELD_NS); one held longer goes to the tail (kept), the fragments before it stay.
+#[test]
+fn a_still_frame_of_up_to_a_minute_ends_what_plays() {
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-held");
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = cast_mux::recover::finish_interrupted(&still_then_crash("held-59.mp4", 59), &keep).unwrap();
+    assert!((r.duration_s - 63.0).abs() < 0.01 && r.cut_bytes == 0, "{r:?}");
+    let r = cast_mux::recover::finish_interrupted(&still_then_crash("held-61.mp4", 61), &keep).unwrap();
+    assert!((r.duration_s - 4.0).abs() < 0.01 && r.cut_bytes > 0, "{r:?}");
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// At most 4 unpublished fragments are published (the writer leaves one; a few are tolerated): of 5, the 5th is cut.
+#[test]
+fn at_most_four_unpublished_fragments_are_published() {
+    let path = scratch("five-pending-base.mp4");
+    record(&path, 15).finish().unwrap();
+    let mut data = std::fs::read(&path).unwrap();
+    let mut moofs = Vec::new();
+    let mut i = 0;
+    while i + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+        match &data[i + 4..i + 8] {
+            b"moof" => moofs.push(i),
+            b"mfra" => {
+                data.truncate(i);
+                break;
+            }
+            _ => {}
+        }
+        i += size;
+    }
+    assert!(moofs.len() >= 7, "{} fragments", moofs.len());
+    let first_pending = moofs.len() - 5;
+    for at in &moofs[first_pending..] {
+        data[at + 4..at + 8].copy_from_slice(b"free");
+    }
+    let p = scratch("five-pending.mp4");
+    std::fs::write(&p, &data).unwrap();
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-five");
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    assert!(r.cut_bytes > 0, "{r:?}");
+    assert_eq!(inspect_file(&p).unwrap().fragments as usize, first_pending + 4);
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// The last fragments that nothing proves all go when unbounded, not only the very last: a sound-only fragment after a
+/// fragment whose last frame lasts 70 s past its sound (forged) leaves neither playing.
+#[test]
+fn every_unproven_last_fragment_goes() {
+    let path = scratch("unproven-base.mp4");
+    drop(record(&path, 6));
+    released(&path);
+    let mut data = std::fs::read(&path).unwrap();
+    let before = inspect(&data);
+    // the last fragment's video run: its last frame forged to 70 s
+    let mut moofs = Vec::new();
+    let mut i = 0;
+    while i + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+        if &data[i + 4..i + 8] == b"moof" {
+            moofs.push((i, size));
+        }
+        i += size;
+    }
+    let (m, size) = *moofs.last().unwrap();
+    let trun = m + data[m..m + size].windows(4).position(|w| w == b"trun").unwrap() - 4;
+    let n = u32::from_be_bytes(data[trun + 12..trun + 16].try_into().unwrap()) as usize;
+    let last = trun + 20 + (n - 1) * 12;
+    data[last..last + 4].copy_from_slice(&(70 * 90_000u32).to_be_bytes());
+    // then a fragment of sound only, going on exactly where the first sound track ended
+    let sound = before.tracks.iter().find(|t| t.handler == "soun").unwrap();
+    let samples: Vec<(u32, u32, u32)> = vec![(960, 1, SYNC); 50];
+    data.extend(crafted_index(moofs.len() as u32 + 1, sound.id, sound.end_ticks, &samples));
+    data.extend(mdat(&[0xfc; 50]));
+    let p = scratch("unproven.mp4");
+    std::fs::write(&p, &data).unwrap();
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-unproven");
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    assert!(r.duration_s < before.duration_s(), "{r:?}: neither plays");
+    assert_eq!(inspect_file(&p).unwrap().fragments as usize, moofs.len() - 1);
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// A still screen's frame of 70 s, proven by the next fragment starting exactly where it ends, plays even though the
+/// last fragment (a frame of 61 s, which nothing proves) goes to the tail: only the unproven ones go (round 27).
+#[test]
+fn a_proven_still_frame_stays_when_the_last_goes() {
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-proven");
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = cast_mux::recover::finish_interrupted(&still_frames("proven-70.mp4", &[0, 2, 4, 74, 135]), &keep).unwrap();
+    assert!((r.duration_s - 74.0).abs() < 0.01 && r.cut_bytes > 0, "{r:?}");
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// A sparse torn tail with data, a hole, then data again: every run of its data is kept, the hole stays a hole.
+#[test]
+fn every_run_of_a_sparse_tail_is_kept() {
+    use std::os::unix::fs::FileExt;
+    let path = scratch("runs-base.mp4");
+    record(&path, 5).finish().unwrap();
+    let (base, _) = cut_after(&std::fs::read(&path).unwrap(), 2);
+    let p = scratch("runs.mp4");
+    std::fs::write(&p, &base).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    let hole: u64 = 16 << 20;
+    f.write_all_at(&[0x11; 4096], base.len() as u64).unwrap();
+    f.write_all_at(&[0x22; 4096], base.len() as u64 + 4096 + hole).unwrap();
+    drop(f);
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-runs");
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    let kept = std::fs::read(r.kept.as_ref().unwrap()).unwrap();
+    assert_eq!(kept.len() as u64, 4096 + hole + 4096);
+    assert!(kept[..4096].iter().all(|b| *b == 0x11) && kept[kept.len() - 4096..].iter().all(|b| *b == 0x22), "both runs of data");
     let _ = std::fs::remove_dir_all(&keep);
 }
