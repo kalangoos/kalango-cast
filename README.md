@@ -174,7 +174,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   embutido no binário e rodado na CPU com o tract: `crates/cast-vad`, detalhes e medidas em `docs/MODELO-VAD.md`)
   decide se alguém falou: ruído, música, sons do sistema e de jogos não vão ao modelo; uma resposta curta só vira
   legenda quando o detector teve certeza da fala. Precisa do `kalango-agente` do KalangoOS com o modelo de voz
-  (`kalango-agente transcrever`); nada sai do computador.
+  (`kalango-agente transcrever`); nada sai do computador. O servidor do modelo de voz (LFM3-Audio, uns 2,5 GB de
+  memória da GPU) é do `kalango-agente`, não da janela: continua rodando depois que a janela fecha. O `kalango-agente`
+  encerra os servidores de voz e visão ociosos há mais de 10 min a cada vez que roda (`encerrar_ociosos`, no
+  KalangoOS); se nada mais o chamar, o servidor fica até a sessão acabar.
 - **Diretor IA** (página Diretor): lê as legendas da gravação e pergunta ao modelo local se começou um assunto novo;
   propõe o capítulo, ou o marca sozinho se a pessoa deixou (`record.mark`), e desfaz pela própria gravação
   (`record.unmark`). Precisa do comando `kalango-agente diretor`, que vem com a integração do Kalango Cast no KalangoOS

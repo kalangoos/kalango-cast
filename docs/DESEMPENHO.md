@@ -43,6 +43,20 @@ Medido com `cargo test -p cast-engine replay_memory -- --ignored --nocapture` (o
 Por isso o buffer vem ligado só no perfil Gamer (o de clipes); nos outros a pessoa liga em Desempenho › Energia e
 leveza. O anel é alocado uma vez no começo da gravação; não há alocação por quadro (cada amostra é copiada para ele).
 
+### Alocações por quadro: o que é zero e o que não é
+
+Contado por um alocador de teste (`counting`, só nos testes), não estimado:
+
+- **Transmissão**: o caminho de cada quadro (hub, AAC, FLV, pedaços RTMP) não aloca em regime: os corpos vêm de um
+  pool e voltam a ele (`the_hub_allocates_nothing_per_frame` e `a_message_is_chunked_into_a_reused_buffer` em `cast-engine`).
+- **Legendas, na captura**: a linha da captura do microfone não aloca por pedaço de 4 s; cada pedaço (1,5 MB) volta
+  do trabalhador e é enchido de novo (`a_piece_is_filled_again_never_allocated`).
+- **Legendas, no trabalhador: aloca, sim.** A frase do commit f771d72 ("as legendas não alocam … nem por pedaço") foi
+  além do que o teste mostra: ele cobre só a captura. Por pedaço, o trabalhador ainda aloca: o detector de fala (o
+  tract cria os tensores de saída de cada passo de 32 ms, 125 por pedaço; os buffers do próprio portão são reusados),
+  o WAV do pedaço e o processo do modelo de voz (`kalango-agente`). É uma vez a cada 4 s, fora da captura e fora da
+  transmissão; o custo medido do detector está em `docs/MODELO-VAD.md`.
+
 ## 2. Como medir
 
 Faça os testes pelo diretório de alvo persistente (`CARGO_TARGET_DIR`) e em `debug`; use `--release` só para
