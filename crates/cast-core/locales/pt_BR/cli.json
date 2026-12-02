@@ -1,4 +1,5 @@
 {
+  "Another recording request is waiting for the person: asking again in a moment…": "Outro pedido de gravação espera a pessoa: pedindo de novo daqui a pouco…",
   "Approved: the program that asked can start the held recording now (a waiting kalango-cast rpc record.start does it by itself)": "Aprovado: o programa que pediu já pode começar a gravação retida (um kalango-cast rpc record.start que espera faz isso sozinho)",
   "DBUS_ADDRESS": "ENDEREÇO_DBUS",
   "Done: {path} · {dur} s · {frames} frames · {dropped} dropped · {mb} MB · {frags} fragments · encode {enc} ms (max {encmax}) · latency {lat} ms (max {latmax}) · CPU {cpu} % · RSS {rss} MB": "Pronto: {path} · {dur} s · {frames} quadros · {dropped} perdidos · {mb} MB · {frags} fragmentos · codificação {enc} ms (máx. {encmax}) · latência {lat} ms (máx. {latmax}) · CPU {cpu} % · RSS {rss} MB",

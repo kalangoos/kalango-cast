@@ -416,3 +416,61 @@ fn a_program_and_its_fork_cannot_take_the_windows_places() {
     stop(daemon);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The person's own `kalango-cast rpc record.start` is not turned away by another program that just asked: each program
+/// has its own turn, and while the other's question is being read (10 s) it asks again by itself, gets its own question
+/// to the person, and goes on once the person allows it.
+#[test]
+fn the_terminal_asks_again_while_another_programs_question_is_read() {
+    let dir = scratch("cli-busy");
+    let (daemon, _) = castd(&dir, None);
+    wait_for_socket(&dir);
+    // another program asks first
+    let other = call(&dir, "record.start", record_params(&dir, "other.mp4"));
+    assert_eq!(other["error"]["code"], -32001, "{other}");
+    let t = Instant::now();
+    let params = record_params(&dir, "mine.mp4").to_string();
+    let mut cli = Command::new(CLI)
+        .args(["rpc", "record.start", &params, "--socket"])
+        .arg(socket(&dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // its own question comes after the other's was there 10 s (the code on the daemon's terminal changes)
+    let first = loop {
+        if let Some(c) = std::fs::read_to_string(dir.join("castd.log")).ok().as_deref().and_then(code_in) {
+            break c;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    let code = loop {
+        let log = std::fs::read_to_string(dir.join("castd.log")).unwrap();
+        let codes: Vec<_> = log.split(|c: char| !c.is_ascii_hexdigit()).filter(|w| w.len() == 32).collect();
+        if codes.len() >= 2 {
+            break codes[1].to_string();
+        }
+        assert!(cli.try_wait().unwrap().is_none(), "the terminal gave up instead of asking again");
+        assert!(Instant::now() < end, "the terminal's question never came");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_ne!(code, first);
+    let asked_after = t.elapsed();
+    assert!(asked_after >= Duration::from_secs(9), "the other program's question was read first: {asked_after:?}");
+    let approved = Command::new(CLI).args(["approve", &code, "--socket"]).arg(socket(&dir)).output().unwrap();
+    assert!(approved.status.success(), "{approved:?}");
+    let end = Instant::now() + Duration::from_secs(10);
+    while cli.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the terminal did not go on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut out = String::new();
+    cli.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    let reply: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(reply["error"]["code"], -32000, "past consent, to the compositor nobody runs: {reply}");
+    eprintln!("the terminal's own question came {asked_after:?} after it started, and it went on after the approval");
+    stop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
+}

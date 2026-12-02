@@ -225,11 +225,25 @@ const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// The longest a held `record.start` is waited for (an approval request lives 120 s; the daemon says when it ended).
 const LONGEST_WAIT: Duration = Duration::from_secs(130);
 
-/// `record.start` held for the person's approval (`reply` is its first answer): this process waits and asks again
+/// `record.start` held for the person's approval (`reply` is its first answer; one refused because another request
+/// waits is asked again first): this process waits and asks again
 /// every [`ASK_AGAIN`] with the request's id, kept in memory and sent on the socket only (never an argument, which
 /// any process could read in `/proc/<pid>/cmdline` and which lands in the shell's history), until the person answers
 /// or the request ends. Returns the last answer.
 fn wait_for_approval(socket: &std::path::Path, mut params: serde_json::Value, mut reply: serde_json::Value) -> serde_json::Value {
+    // another program's request waits for the person (or the service is asked too often): ask again in a moment
+    let later = |r: &serde_json::Value| matches!(r["error"]["code"].as_i64(), Some(cast_engine::rpc::BUSY | cast_engine::rpc::TOO_MANY));
+    if later(&reply) {
+        eprintln!("{}", tr("Another recording request is waiting for the person: asking again in a moment…"));
+        let end = std::time::Instant::now() + LONGEST_WAIT;
+        while later(&reply) && std::time::Instant::now() < end {
+            std::thread::sleep(ASK_AGAIN);
+            match cast_engine::rpc::request(socket, "record.start", params.clone()) {
+                Ok(v) => reply = v,
+                Err(e) => fail(format!("{}: {e}", socket.display())),
+            }
+        }
+    }
     let held = |r: &serde_json::Value| r["error"]["code"] == cast_engine::rpc::CONSENT_REQUIRED;
     let Some(id) = reply["error"]["data"]["request_id"].as_str().filter(|_| held(&reply)).map(str::to_string) else { return reply };
     // as long as the daemon says the request lives

@@ -129,10 +129,13 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   `failed`): uma gravação que o serviço diz estar rodando aparece ("REC · o serviço está gravando") e pode ser parada
   ali, também a de outro programa ou a nossa depois de uma resposta em que não dá para confiar. **Não há indicador do
   sistema (ilha da barra) nem sinal D-Bus ainda.**
-- **Inundação e conexões presas**: um programa que mande `record.start` sem parar (cada um um pedido novo) põe **uma**
-  pergunta à pessoa a cada 2 s, no máximo; os outros pedidos de programas que não são a janela são recusados na hora
-  (-32005), antes de o compositor ser consultado. O pedido da própria janela (a pessoa apertou Gravar) não espera essa
-  vez e não é trocado pelo de outro programa. A janela junta as mensagens que chegam e desenha uma vez por lote, e guarda
+- **Inundação e conexões presas**: cada programa (que não a janela) põe no máximo **uma** pergunta nova à pessoa a cada
+  2 s (a vez é de cada programa: um que peça o tempo todo não tira a vez dos outros; o excesso ouve -32005 na hora, antes
+  de o compositor ser consultado). A pergunta de um programa não é trocada pela de outro antes de a pessoa ter 10 s para
+  lê-la (quem chega ouve -32006, "outro pedido espera a pessoa"; o `kalango-cast rpc record.start` pede de novo sozinho).
+  O pedido da própria janela (a pessoa apertou Gravar) não espera vez nenhuma, troca a pergunta de outro programa e não é
+  trocado por ninguém. Um `request_id` inventado (ou de um pedido que já não está retido) é recusado na hora, antes do
+  compositor, e nunca vira pergunta nova; pedir de novo o pedido retido não consulta o compositor de novo. A janela junta as mensagens que chegam e desenha uma vez por lote, e guarda
   no máximo 4 pedidos (nunca larga o seu). **Lugares guardados para a janela**: das 16 conexões, os programas que não
   são a janela (o aplicativo que iniciou o daemon, conhecido desde o começo pela ponta do socketpair do segredo) usam
   juntos no máximo 12, por mais processos que abram (um `fork` não dobra nada), e cada um (pid) no máximo 8; a janela

@@ -67,6 +67,8 @@ const PROMPT_GAP: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(30);
 /// The most connections one program (by pid) may hold at once (the window's own process excepted).
 const PER_PEER: usize = 8;
+/// How long a question from a program stays before another program's may replace it (the person reads it first).
+const READ_TIME: Duration = Duration::from_secs(10);
 
 /// Separates the message, the request id and its seconds left inside a `consent_required` error until `handle_from`
 /// moves them into the error's `data`.
@@ -357,6 +359,8 @@ pub struct Limits {
     pub idle: Duration,
     /// The most connections one program may hold at once (the window's own process excepted).
     pub per_peer: usize,
+    /// How long another program's question stays before a new one from another program may replace it.
+    pub read_time: Duration,
 }
 
 impl Default for Limits {
@@ -369,6 +373,7 @@ impl Default for Limits {
             prompt_gap: PROMPT_GAP,
             idle: IDLE,
             per_peer: PER_PEER,
+            read_time: READ_TIME,
         }
     }
 }
@@ -729,8 +734,10 @@ pub struct Daemon {
     next_conn: AtomicU64,
     /// The secret the app that spawned us passed over a pipe; a handler must present it.
     handler_secret: Option<String>,
-    /// When the last new question from a program other than the window was put to the person.
-    last_prompt: Mutex<Option<Instant>>,
+    /// When each program (other than the window) last put a new question to the person.
+    last_prompt: Mutex<std::collections::HashMap<Option<(u32, u64)>, Instant>>,
+    /// Held through a start's consent step (the check, the compositor, the holding): two starts never decide at once.
+    asking: Mutex<()>,
     /// The places taken (connections).
     places: Mutex<Places>,
     /// The app that started this daemon (pid and start), from the secret's socket pair: the window, before it registers
@@ -805,24 +812,67 @@ impl Daemon {
         requester.is_some() && (self.owner == requester || lock(&self.core.handler).as_ref().is_some_and(|h| h.who == requester))
     }
 
-    /// Refuses, before anything costly (the compositor is not asked), a request that may put a new question to the
-    /// person too soon after the last one from a program other than the window (see [`Limits::prompt_gap`]); one let
-    /// through takes the turn (checked and taken under one lock). Asking again for the request held for this program,
-    /// or one that names its request, is not a new question.
-    fn prompt_gate(&self, fingerprint: &str, requester: Option<(u32, u64)>, shown_id: Option<&str>) -> Result<(), RpcError> {
-        if self.consent == Consent::Allow || shown_id.is_some() || self.is_window(requester) {
-            return Ok(());
+    /// What becomes of a request given the one held now (an expired one counts as none): the very request held for this
+    /// program (asked again, or approved: `Held`), a new question (`New`), or refused at once, with why. One place decides,
+    /// used before anything costly (the compositor is not asked for a refused request) and again where the request is held.
+    ///
+    /// - A request that names one (`request_id`) is that request or nothing: never a new question, whoever sends it.
+    /// - An approved request is not replaced by another program (the window included): it waits for its program.
+    /// - The window's own question (the person pressed Record) replaces any other; nothing replaces it but its own.
+    /// - Another program's question is not replaced before the person had `read_time` to read it.
+    fn verdict(&self, held: Option<&Pending>, fingerprint: &str, requester: Option<(u32, u64)>, shown_id: Option<&str>) -> Verdict {
+        let held = held.filter(|p| p.created.elapsed() <= self.limits.ttl);
+        // the request is the one held when it comes from who asked, or shows the id only who asked was given (an unknown
+        // process, pid 0 from another namespace or none, is never "the same" as another unknown one)
+        let theirs =
+            |p: &Pending| (p.requester.is_some() && p.requester == requester) || shown_id.is_some_and(|i| ct_eq(i.as_bytes(), p.id.as_bytes()));
+        if held.is_some_and(|p| p.fingerprint == fingerprint && theirs(p)) {
+            return Verdict::Held;
         }
-        let held = lock(&self.pending).as_ref().is_some_and(|p| p.requester.is_some() && p.requester == requester && p.fingerprint == fingerprint);
-        if held {
-            return Ok(());
+        if shown_id.is_some() {
+            return Verdict::Refused((
+                -32000,
+                tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again").to_string(),
+            ));
         }
-        let mut last = lock(&self.last_prompt);
-        if last.is_some_and(|t| t.elapsed() < self.limits.prompt_gap) {
+        let Some(p) = held else { return Verdict::New };
+        if p.approved && !theirs(p) {
+            return Verdict::Refused((BUSY, tr("Another recording request was allowed and is about to start: try again in a moment").to_string()));
+        }
+        if self.is_window(requester) || theirs(p) {
+            return Verdict::New;
+        }
+        if self.is_window(p.requester) || p.created.elapsed() < self.limits.read_time {
+            return Verdict::Refused((BUSY, tr("Another recording request is waiting for the person's answer: try again in a moment").to_string()));
+        }
+        Verdict::New
+    }
+
+    /// Refuses at once, before anything costly (the compositor is not asked), what [`Daemon::verdict`] refuses, and a new
+    /// question from a program (not the window) that asked one less than `prompt_gap` ago (each program its own turn;
+    /// one let through takes it). Called with `asking` held, as the rest of the start's consent step.
+    /// The request held for this program, when that is what this is: its description and facts.
+    fn prompt_gate(&self, fingerprint: &str, requester: Option<(u32, u64)>, shown_id: Option<&str>) -> Result<Option<(String, Facts)>, RpcError> {
+        if self.consent == Consent::Allow {
+            return Ok(None);
+        }
+        {
+            let pending = lock(&self.pending);
+            match self.verdict(pending.as_ref(), fingerprint, requester, shown_id) {
+                Verdict::Refused(e) => return Err(e),
+                Verdict::Held => return Ok(pending.as_ref().map(|p| (p.what.clone(), p.facts.clone()))),
+                Verdict::New if self.is_window(requester) => return Ok(None),
+                Verdict::New => {}
+            }
+        }
+        let mut turns = lock(&self.last_prompt);
+        let now = Instant::now();
+        turns.retain(|_, t| now.saturating_duration_since(*t) < self.limits.prompt_gap);
+        if turns.contains_key(&requester) {
             return Err(too_many());
         }
-        *last = Some(Instant::now());
-        Ok(())
+        turns.insert(requester, now);
+        Ok(None)
     }
 
     /// Waits up to `wait` for a consent handler to register; whether one is registered.
@@ -945,6 +995,16 @@ pub const NO_HANDLER: i64 = -32004;
 
 /// The error code of a request refused because programs ask the person too often (a flood).
 pub const TOO_MANY: i64 = -32005;
+
+/// The error code of a request refused because another one waits (for the person, or approved for its program).
+pub const BUSY: i64 = -32006;
+
+/// What becomes of a request (see [`Daemon::verdict`]).
+enum Verdict {
+    Held,
+    New,
+    Refused(RpcError),
+}
 
 fn too_many() -> RpcError {
     (TOO_MANY, tr("Too many recording requests: try again in a moment").to_string())
@@ -1282,34 +1342,18 @@ impl Daemon {
                     *slot = None;
                 }
             }
-            // the request is the one held when it comes from who asked, or shows the id only who asked was given
-            // (an unknown process, pid 0 from another namespace or none, is never "the same" as another unknown one)
-            let theirs =
-                |p: &Pending| (p.requester.is_some() && p.requester == requester) || shown_id.is_some_and(|i| ct_eq(i.as_bytes(), p.id.as_bytes()));
-            match slot.as_ref() {
-                Some(p) if p.approved && p.fingerprint == fingerprint && theirs(p) => {
-                    let used = Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester };
-                    *slot = None;
-                    return Ok(Some(used));
-                }
-                // asked already, still waiting: no new code, no new notice
-                Some(p) if !p.approved && p.fingerprint == fingerprint && theirs(p) => {}
-                // a request that names one (a client asking again while it waits) never makes a new one: it would
-                // replace whatever another program asked meanwhile
-                _ if shown_id.is_some() => {
-                    return Err((-32000, tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again").to_string()))
-                }
-                // the person said yes to another program's request: it waits for that program to start it (for the
-                // approval's lifetime at most) and nobody else replaces it; the answer says nothing of what it was
-                Some(p) if p.approved && !theirs(p) => {
-                    return Err((-32000, tr("Another recording request was allowed and is about to start: try again in a moment").to_string()));
-                }
-                // the window's own question (the person pressed Record) is not replaced by another program's
-                Some(p) if !p.approved && self.is_window(p.requester) && !self.is_window(requester) => {
-                    return Err((-32000, tr("Another recording request is waiting for the person's answer: try again in a moment").to_string()));
+            match self.verdict(slot.as_ref(), &fingerprint, requester, shown_id) {
+                Verdict::Refused(e) => return Err(e),
+                // the request held for this program: approved, it is used (once); still waiting, no new code, no notice
+                Verdict::Held => {
+                    if let Some(p) = slot.as_ref().filter(|p| p.approved) {
+                        let used = Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester };
+                        *slot = None;
+                        return Ok(Some(used));
+                    }
                 }
                 // a new request, on a daemon whose handler is not registered (yet): it waits for one, once
-                _ if handler_only && !self.has_handler() => {
+                Verdict::New if handler_only && !self.has_handler() => {
                     drop(slot);
                     if waited || !self.wait_for_handler(self.limits.handler_wait) {
                         return Err(no_handler());
@@ -1317,10 +1361,10 @@ impl Daemon {
                     waited = true;
                     continue;
                 }
-                _ => {
+                Verdict::New => {
                     // a new request (also the very same request from another program: who asks is part of it, and the
-                    // answer must not tell that program what is held) replaces the held one, which is one nobody
-                    // approved, or the asker's own; never silently: the handler is told which one died
+                    // answer must not tell that program what is held) replaces the held one, when [`Daemon::verdict`]
+                    // lets it; never silently: the handler is told which one died
                     if let Some(old) = slot.as_ref() {
                         events.push(Event::ConsentSuperseded { request_id: old.id.clone() });
                     }
@@ -1483,18 +1527,32 @@ impl Daemon {
                 o.dbus_address = self.dbus_address.clone();
                 let requester = requester_of(ctx);
                 let shown_id = params.get("request_id").and_then(Value::as_str);
-                // a flood is refused here, cheaply, before the compositor is asked anything
-                self.prompt_gate(&fingerprint(&o), requester, shown_id)?;
-                // only a window that is open now: never "window N" for one that does not exist yet (ids are handed out in
-                // order, so a program could otherwise ask for the next window the person opens)
-                let window = match &o.source {
-                    Source::Window { id } => Some(self.window_info(*id).ok_or_else(|| {
-                        (-32602, trf("There is no window {id} to record: only a window that is open can be asked for", &[("id", id.to_string())]))
-                    })?),
-                    _ => None,
+                // two starts never decide at once: what the gate saw is what the consent step finds
+                let asking = lock(&self.asking);
+                // a flood, a made-up request_id, a request that may not replace the held one: refused here, cheaply,
+                // before the compositor is asked anything
+                let fp = fingerprint(&o);
+                let held = self.prompt_gate(&fp, requester, shown_id)?;
+                let (what, facts) = match held {
+                    // the request held for this program, asked again: it was described when it was asked (the compositor
+                    // is not asked again)
+                    Some(held) => held,
+                    None => {
+                        // only a window that is open now: never "window N" for one that does not exist yet (ids are
+                        // handed out in order, so a program could otherwise ask for the next window the person opens)
+                        let window = match &o.source {
+                            Source::Window { id } => Some(self.window_info(*id).ok_or_else(|| {
+                                (
+                                    -32602,
+                                    trf("There is no window {id} to record: only a window that is open can be asked for", &[("id", id.to_string())]),
+                                )
+                            })?),
+                            _ => None,
+                        };
+                        let shown = window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
+                        (describe_with(&o, shown), facts_of(&o, shown))
+                    }
                 };
-                let shown = window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
-                let (fp, what, facts) = (fingerprint(&o), describe_with(&o, shown), facts_of(&o, shown));
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
                 let failed = {
                     let mut slot = lock(&self.core.slot);
@@ -1529,6 +1587,7 @@ impl Daemon {
                     let _ = rec.stop();
                 }
                 let used = self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id)?;
+                drop(asking);
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
                     let mut slot = lock(&self.core.slot);
@@ -1912,7 +1971,7 @@ mod tests {
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_consent(consent)
-            .with_limits(Limits { prompt_gap: Duration::ZERO, ..Limits::default() })
+            .with_limits(Limits { prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() })
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
     }
@@ -2269,10 +2328,12 @@ mod tests {
     /// An approved request whose start fails with `error` after `delay`; returns the daemon and its params.
     fn approved_start(ttl: Duration, delay: Duration, error: StartError, name: &str) -> (Daemon, Value) {
         let (d, log) = daemon(Consent::Ask);
-        let d = d.with_limits(Limits { ttl, prompt_gap: Duration::ZERO, ..Limits::default() }).with_starter(Arc::new(move |_, _| {
-            std::thread::sleep(delay);
-            Err(error.clone())
-        }));
+        let d = d.with_limits(Limits { ttl, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() }).with_starter(Arc::new(
+            move |_, _| {
+                std::thread::sleep(delay);
+                Err(error.clone())
+            },
+        ));
         let params = start_params(&scratch(name).join("a.mp4"));
         assert_eq!(start(&d, &params)["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
@@ -2940,7 +3001,7 @@ mod tests {
     fn an_expired_code_cannot_approve_and_an_expired_approval_is_not_used() {
         let dir = scratch("ttl");
         let params = start_params(&dir.join("a.mp4"));
-        let limits = Limits { ttl: Duration::from_millis(150), prompt_gap: Duration::ZERO, ..Limits::default() };
+        let limits = Limits { ttl: Duration::from_millis(150), prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() };
         // the code expires before it is used
         let (d, log) = daemon(Consent::Ask);
         let d = d.with_limits(limits);
@@ -3127,7 +3188,7 @@ mod tests {
         let listener = bind(&sock).unwrap();
         let idle = Duration::from_millis(300);
         let (d, _log) = spawned_daemon();
-        let d = Arc::new(d.with_limits(Limits { idle, per_peer: 3, prompt_gap: Duration::ZERO, ..Limits::default() }));
+        let d = Arc::new(d.with_limits(Limits { idle, per_peer: 3, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() }));
         let d2 = d.clone();
         std::thread::spawn(move || d2.serve(listener));
         let mut ui = UnixStream::connect(&sock).unwrap();
@@ -3248,7 +3309,7 @@ mod tests {
         let listener = bind(&sock).unwrap();
         let idle = Duration::from_millis(400);
         let (d, _) = daemon(Consent::Ask);
-        let d = Arc::new(d.with_limits(Limits { idle, prompt_gap: Duration::ZERO, ..Limits::default() }));
+        let d = Arc::new(d.with_limits(Limits { idle, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() }));
         std::thread::spawn(move || d.serve(listener));
         // a byte every 100 ms, never a newline
         let mut drip = UnixStream::connect(&sock).unwrap();
@@ -3515,7 +3576,8 @@ mod tests {
         let dir = scratch("flood");
         let (d, log) = spawned_daemon();
         let gap = Duration::from_millis(600);
-        let d = d.with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, prompt_gap: gap, ..Limits::default() });
+        // (no reading time: what keeps the window's question below is that it is the window's)
+        let d = d.with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, prompt_gap: gap, read_time: Duration::ZERO, ..Limits::default() });
         let (ui, mut ui_in) = conn(1, my_uid());
         assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
         let (flooder, _f) = conn(2, my_uid());
@@ -3585,6 +3647,88 @@ mod tests {
         assert_eq!(codes.iter().filter(|c| **c == CONSENT_REQUIRED).count(), 1);
         assert_eq!(codes.iter().filter(|c| **c == TOO_MANY).count(), 299);
         assert_eq!(asked.load(Ordering::SeqCst), 1, "the compositor was asked once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request that names a `request_id` is that request or nothing: a made-up id (or one of a request that is gone) is
+    /// refused at once, before the compositor is asked, and is never a new question; asking again for the held request
+    /// does not ask the compositor again either (it was described when it was asked).
+    #[test]
+    fn a_made_up_request_id_never_reaches_the_compositor() {
+        let dir = scratch("bogus-id");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a2 = asked.clone();
+        let list: SourceList = Arc::new(move || {
+            a2.fetch_add(1, Ordering::SeqCst);
+            Ok(cast_capture::Sources {
+                monitors: vec![],
+                windows: vec![cast_capture::Window { id: 7, title: "Notes".into(), app_id: "editor".into() }],
+            })
+        });
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(list);
+        let window = |name: &str| json!({"source": {"kind": "window", "id": 7}, "path": dir.join(name)});
+        let (asker, _a) = conn(1, my_uid());
+        let first = call_from(&d, &asker, "record.start", window("a.mp4"));
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let gone = tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again");
+        let (other, _o) = conn(2, my_uid());
+        for i in 0..300 {
+            let mut p = window(&format!("w{i}.mp4"));
+            p["request_id"] = json!(format!("{i:016x}"));
+            let who = if i % 2 == 0 { &asker } else { &other };
+            assert_eq!(call_from(&d, who, "record.start", p)["error"]["message"], gone);
+        }
+        // asking again for the held one, as the program that asked, many times
+        for _ in 0..300 {
+            assert_eq!(call_from(&d, &asker, "record.start", window("a.mp4"))["error"]["data"]["request_id"], id.as_str());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the compositor was asked once, for the one question");
+        assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 1);
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each program has its own turn (one new question per `prompt_gap`), so one that asks all the time takes nobody
+    /// else's; and a program's question is read before another program's replaces it (`read_time`): the newcomer is told
+    /// to try again (-32006), before the compositor is asked.
+    #[test]
+    fn each_program_has_its_own_turn_and_a_question_is_read_before_another_replaces_it() {
+        let dir = scratch("turns");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a2 = asked.clone();
+        let list: SourceList = Arc::new(move || {
+            a2.fetch_add(1, Ordering::SeqCst);
+            Ok(cast_capture::Sources {
+                monitors: vec![],
+                windows: vec![cast_capture::Window { id: 7, title: "Notes".into(), app_id: "editor".into() }],
+            })
+        });
+        let read_time = Duration::from_millis(400);
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(list).with_limits(Limits { prompt_gap: Duration::from_secs(60), read_time, ..Limits::default() });
+        let window = |name: &str| json!({"source": {"kind": "window", "id": 7}, "path": dir.join(name)});
+        let (a, _a) = conn(1, my_uid());
+        let (b, _b) = conn(2, my_uid());
+        let (c, _c) = conn(3, my_uid());
+        let first = call_from(&d, &a, "record.start", window("a.mp4"));
+        let a_id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        // another program at once: A's question is not replaced before it is read; not "too many" (B's turn is its own)
+        let r = call_from(&d, &b, "record.start", window("b.mp4"));
+        assert_eq!(r["error"]["code"], BUSY, "{r}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "refused before the compositor");
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(a_id.clone()));
+        // A asking something else at once: A's own turn is taken
+        assert_eq!(call_from(&d, &a, "record.start", window("a2.mp4"))["error"]["code"], TOO_MANY);
+        // once A's question was there long enough, B's replaces it (announced) and takes B's turn
+        std::thread::sleep(read_time);
+        let r = call_from(&d, &b, "record.start", window("b.mp4"));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        assert!(matches!(&log.lock().unwrap()[1], Event::ConsentSuperseded { request_id } if *request_id == a_id));
+        // and C, at once, waits for B's to be read
+        assert_eq!(call_from(&d, &c, "record.start", window("c.mp4"))["error"]["code"], BUSY);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "only the two questions asked the compositor");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3896,7 +4040,7 @@ mod tests {
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_handler_secret(SECRET.into())
-            .with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, prompt_gap: Duration::ZERO, ..Limits::default() })
+            .with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, ..Limits::default() })
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
     }
