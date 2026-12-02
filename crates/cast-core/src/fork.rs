@@ -25,6 +25,12 @@ pub fn gpu_starting() -> RwLockWriteGuard<'static, ()> {
     LOCK.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Waits until no program is being started by [`spawn`] (each one has reached its exec, so no child still holds a copy
+/// of this process's descriptors) and holds that while the guard lives.
+pub fn no_start_in_flight() -> RwLockWriteGuard<'static, ()> {
+    LOCK.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Starts `cmd` holding [`spawning`]. A program that is busy for a moment ("text file busy": another thread of this
 /// process forked while it still had the file open for writing, and that child has not reached its own exec yet) is
 /// tried again for up to a second; any other error is returned at once.

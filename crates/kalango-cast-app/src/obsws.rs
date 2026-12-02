@@ -304,6 +304,9 @@ impl Server {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.accept.take() {
             let _ = t.join();
+            // a program another thread was starting at that moment had a copy of the listening socket from its fork
+            // until its exec: once no start is in flight, none holds it (the port is really free)
+            drop(cast_core::fork::no_start_in_flight());
         }
     }
 }
