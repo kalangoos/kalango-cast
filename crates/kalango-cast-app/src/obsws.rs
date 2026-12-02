@@ -288,9 +288,17 @@ fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
 pub struct Server {
     stop: Arc<AtomicBool>,
     accept: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    port: u16,
 }
 
 impl Server {
+    /// The port it listens on (the one the system gave, when started on port 0).
+    #[cfg(test)]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Stops listening; the port is free when this returns (a restart on the same port binds again at once).
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -401,6 +409,8 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
     }
     let bind = if s.lan { "0.0.0.0" } else { "127.0.0.1" };
     let listener = TcpListener::bind((bind, s.port))?;
+    #[cfg(test)]
+    let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let (stop2, password, lan) = (stop.clone(), s.password.clone(), s.lan);
@@ -425,7 +435,12 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
             }
         }
     })?;
-    Ok(Server { stop, accept: Some(accept) })
+    Ok(Server {
+        stop,
+        accept: Some(accept),
+        #[cfg(test)]
+        port,
+    })
 }
 
 fn random_text() -> Option<String> {
@@ -555,13 +570,11 @@ mod tests {
     /// request is answered (GetVersion needs neither the studio nor the engine).
     #[test]
     fn a_client_authenticates_and_is_answered() {
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        // the port the system gives (never one freed and bound again: another socket may take it meanwhile)
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
         let server = start(&settings, tx).unwrap();
+        let port = server.port();
         let connect = || loop {
             if let Ok(c) = tungstenite::connect(format!("ws://127.0.0.1:{port}")) {
                 break c.0;
@@ -609,10 +622,13 @@ mod tests {
     #[test]
     fn a_restart_on_the_same_port_works() {
         let (tx, _rx) = async_channel::unbounded();
-        // a free port (another test may take the one just freed before this one binds it: then another)
-        let (settings, first) = (0..10)
-            .find_map(|_| {
-                let port = TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
+        // a fixed port below the system's range for ports it hands out (bind to port 0, a connection's own end): no
+        // other socket of this process or another is given it between a stop and the start again, as one from that
+        // range can be; the first free one of a few
+        let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+        let low: u16 = range.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(32768);
+        let (settings, first) = (low.saturating_sub(4000)..low.saturating_sub(3000))
+            .find_map(|port| {
                 let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
                 start(&settings, tx.clone()).ok().map(|s| (settings, s))
             })
@@ -627,10 +643,10 @@ mod tests {
     /// At most MAX_CLIENTS at once: one more is closed at once (a page or a device cannot pile up threads).
     #[test]
     fn clients_are_limited() {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
-        let _server = start(&settings, tx).unwrap();
+        let server = start(&settings, tx).unwrap();
+        let port = server.port();
         let connect = || tungstenite::connect(format!("ws://127.0.0.1:{port}")).map(|c| c.0);
         let mut held = Vec::new();
         let t0 = std::time::Instant::now();
@@ -649,10 +665,10 @@ mod tests {
     #[test]
     fn slow_clients_do_not_keep_a_place() {
         use std::io::{Read as _, Write as _};
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
-        let _server = start(&settings, tx).unwrap();
+        let server = start(&settings, tx).unwrap();
+        let port = server.port();
         let t0 = std::time::Instant::now();
         let mut ws = loop {
             if let Ok(c) = tungstenite::connect(format!("ws://127.0.0.1:{port}")) {
