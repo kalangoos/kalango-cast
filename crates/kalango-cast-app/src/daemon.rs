@@ -98,10 +98,7 @@ pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io:
             Ok(())
         });
     }
-    let child = {
-        let _starting = cast_core::fork::spawning();
-        cmd.spawn()?
-    };
+    let child = cast_core::fork::spawn(cmd)?;
     drop(high);
     parent.set_read_timeout(Some(ready_timeout))?;
     parent.set_write_timeout(Some(ready_timeout))?;

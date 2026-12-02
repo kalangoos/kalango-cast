@@ -51,10 +51,7 @@ impl cast_capture::audio::AudioSink for MeterSink {
 
 /// The default device's description (`wpctl`), off the GTK thread.
 fn device_name(target: &str) -> Option<String> {
-    let out = {
-        let _starting = cast_core::fork::spawning();
-        Command::new("wpctl").args(["inspect", target]).output().ok()?
-    };
+    let out = cast_core::fork::output(Command::new("wpctl").args(["inspect", target])).ok()?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     text.lines().find_map(|l| l.split_once("node.description = ").map(|(_, v)| v.trim().trim_matches('"').to_string()))
 }
@@ -180,10 +177,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
     open.connect_clicked(|_| {
         // the app runs on its own; this thread waits for it (no zombie)
         std::thread::spawn(|| {
-            let spawned = {
-                let _starting = cast_core::fork::spawning();
-                Command::new("kalango-audio").spawn()
-            };
+            let spawned = cast_core::fork::spawn(&mut Command::new("kalango-audio"));
             if let Ok(mut c) = spawned {
                 let _ = c.wait();
             }

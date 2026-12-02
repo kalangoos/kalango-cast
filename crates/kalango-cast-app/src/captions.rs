@@ -728,11 +728,7 @@ fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Dura
     use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, Ordering};
     // (the input is the caller's to set: none for the voice model, the question for the Director)
-    let spawned = {
-        let _starting = cast_core::fork::spawning();
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-    };
-    let mut child = spawned.map_err(|e| e.to_string())?;
+    let mut child = cast_core::fork::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|e| e.to_string())?;
     let read = |r: Option<Box<dyn std::io::Read + Send>>, status: Option<std::sync::Arc<AtomicBool>>| {
         std::thread::spawn(move || {
             let mut out = Vec::new();
@@ -1750,14 +1746,12 @@ mod tests {
     /// Each piece goes to the model in a file of its own, removed after it.
     #[test]
     fn each_piece_has_a_file_of_its_own() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kalango-cast-pieces-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("log");
         let bin = dir.join("fake-model");
-        std::fs::write(&bin, format!("#!/bin/sh\necho \"$3\" >> {}\n", log.display())).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cast_core::fork::write_program(&bin, format!("#!/bin/sh\necho \"$3\" >> {}\n", log.display())).unwrap();
         let pieces = dir.join("pieces");
         transcribe_in(&pieces, &bin, &speech(), "pt").unwrap();
         transcribe_in(&pieces, &bin, &speech(), "pt").unwrap();
@@ -2027,13 +2021,11 @@ mod tests {
     /// The model given up on at its deadline makes the next deadline longer; one that could not start does not.
     #[test]
     fn a_cut_answer_lengthens_the_next_deadline() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kalango-cast-pace-cut-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let slow = dir.join("slow-model");
-        std::fs::write(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cast_core::fork::write_program(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
         let pieces = dir.join("pieces");
         let pace = std::sync::Mutex::new(Pace { warm: true, recent: [Duration::from_millis(300)].into(), cuts: 0, hold_until: None });
         assert!(transcribe_with(&pieces, Path::new("/nonexistent/model"), &speech(), "pt", &pace).is_err());
@@ -2049,14 +2041,16 @@ mod tests {
     /// a while, so a second server is never started next to the first; a failure that did not start one holds nothing.
     #[test]
     fn a_failed_start_of_the_model_is_waited_for() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kalango-cast-cold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("log");
         let gave_up = dir.join("desistiu");
-        std::fs::write(&gave_up, format!("#!/bin/sh\necho x >> '{}'\necho '· iniciando o modelo de voz' >&2\nexit 1\n", log.display())).unwrap();
-        std::fs::set_permissions(&gave_up, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cast_core::fork::write_program(
+            &gave_up,
+            format!("#!/bin/sh\necho x >> '{}'\necho '· iniciando o modelo de voz' >&2\nexit 1\n", log.display()),
+        )
+        .unwrap();
         let pieces = dir.join("pieces");
         let pace = std::sync::Mutex::new(Pace::new());
         let runs = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();

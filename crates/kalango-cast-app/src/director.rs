@@ -1019,14 +1019,12 @@ mod tests {
     /// command is read.
     #[test]
     fn a_kalango_agente_without_the_director_is_said_plainly() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kalango-cast-director-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stand_in = |name: &str, body: &str| {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\ncat > /dev/null\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            cast_core::fork::write_program(&p, format!("#!/bin/sh\ncat > /dev/null\n{body}\n")).unwrap();
             p
         };
         let q = json!({"antes": [], "agora": [{"at_s": 1.0, "texto": "oi"}]});
@@ -1048,13 +1046,14 @@ mod tests {
     /// A stand-in kalango-agente like KalangoOS's published one: every call is logged, and a word it does not know is a
     /// request to the general agent (it says so). `marked`: its file carries the mark of the `diretor` command.
     fn logging_agente(dir: &Path, name: &str, marked: bool) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let (bin, log) = (dir.join(name), dir.join(format!("{name}.log")));
         let mark = if marked { "# kalango-agente:comando:diretor\n" } else { "" };
         let answer = if marked { r#"[ "$1" = diretor ] && { cat > /dev/null; echo '{"gerado": true, "novo": false}'; exit 0; }"# } else { "" };
-        std::fs::write(&bin, format!("#!/bin/sh\n{mark}echo \"$*\" >> '{}'\n{answer}\necho 'general agent: request \"'\"$*\"'\"'\n", log.display()))
-            .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cast_core::fork::write_program(
+            &bin,
+            format!("#!/bin/sh\n{mark}echo \"$*\" >> '{}'\n{answer}\necho 'general agent: request \"'\"$*\"'\"'\n", log.display()),
+        )
+        .unwrap();
         (bin, log)
     }
 
@@ -1153,7 +1152,7 @@ mod tests {
     /// what matters is that what runs is the copy that was checked, never the file on disk.)
     #[test]
     fn the_bytes_that_run_are_the_bytes_that_were_checked() {
-        use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
+        use std::os::unix::fs::FileExt as _;
         let dir = std::env::temp_dir().join(format!("kalango-cast-director-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1163,8 +1162,7 @@ mod tests {
         };
         let (marked, unmarked) = (version("kalango-agente:comando:diretor", "A"), version("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "B"));
         assert_eq!(marked.len(), unmarked.len());
-        std::fs::write(&bin, &marked).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cast_core::fork::write_program(&bin, &marked).unwrap();
         let questions = dir.join("perguntas");
         let q = json!({"antes": [{"at_s": 0.0, "texto": "a"}], "agora": [{"at_s": 4.0, "texto": "b"}]});
         let checked = director_program(&bin).expect("it has the command");
@@ -1181,24 +1179,20 @@ mod tests {
     /// with the next lines, and the page does not say it has no command.
     #[test]
     fn a_failure_this_time_is_not_a_missing_command() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kalango-cast-director-failed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (bin, log) = (dir.join("agente"), dir.join("log"));
         let count = dir.join("n");
         // the first call is killed; the next ones answer as the command does
-        std::fs::write(
-            &bin,
+        cast_core::fork::write_program(&bin,
             format!(
                 "#!/bin/sh\n# kalango-agente:comando:diretor\necho x >> '{}'\ncat > /dev/null\nif [ ! -e '{}' ]; then touch '{}'; kill -9 $$; fi\necho '{{\"novo\": false}}'\n",
                 log.display(),
                 count.display(),
                 count.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ).unwrap();
         let questions = dir.join("perguntas");
         let q = json!({"antes": [{"at_s": 0.0, "texto": "a"}], "agora": [{"at_s": 4.0, "texto": "b"}]});
         assert_eq!(ask_at(&questions, &bin, &q), Err(director_failed().to_string()));
@@ -1218,7 +1212,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("kalango-agente");
-        std::fs::write(&bin, "#!/bin/sh\n# kalango-agente:comando:diretor\necho oi\n").unwrap();
+        cast_core::fork::write_program(&bin, "#!/bin/sh\n# kalango-agente:comando:diretor\necho oi\n").unwrap();
         let f = director_program(&bin).expect("it has the command");
         let _ = std::fs::remove_dir_all(&dir);
         // SAFETY: fcntl F_GET_SEALS on our own valid descriptor
@@ -1236,7 +1230,6 @@ mod tests {
     /// never two model servers.
     #[test]
     fn the_director_is_asked_one_question_at_a_time() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kalango-cast-director-one-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1249,9 +1242,7 @@ mod tests {
                 b = busy.display(),
                 l = log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ).unwrap();
         let questions = dir.join("q");
         std::fs::create_dir_all(&questions).unwrap();
         let askers: Vec<_> = (0..4)
