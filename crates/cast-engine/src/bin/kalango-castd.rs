@@ -106,7 +106,8 @@ fn main() {
     let hook = Box::new(|e: &Event| print_event(&mut std::io::stderr(), e));
     let mut daemon = Daemon::with_bus(bus).with_consent(rpc::load_consent()).with_hook(hook);
     if let Some(s) = secret {
-        daemon = daemon.with_handler_secret(s);
+        // the app at the other end of the pair is the window, from the start
+        daemon = daemon.with_handler_secret(s).with_owner(owner.as_ref().and_then(rpc::peer_process));
         say!("kalango-castd: {}", tr("Recording requests are asked in Kalango Cast only: no approval code is printed here"));
     }
     let daemon = Arc::new(daemon);

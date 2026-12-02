@@ -39,7 +39,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -659,6 +659,62 @@ impl Core {
     }
 }
 
+/// The places (connections) taken: by the window, by everybody else, and by each other program (pid).
+#[derive(Default)]
+struct Places {
+    window: usize,
+    others: usize,
+    per_pid: std::collections::HashMap<u32, usize>,
+}
+
+impl Places {
+    fn take(&mut self, window: bool, pid: u32) {
+        if window {
+            self.window += 1;
+        } else {
+            self.others += 1;
+            *self.per_pid.entry(pid).or_insert(0) += 1;
+        }
+    }
+
+    fn give_back(&mut self, window: bool, pid: u32) {
+        if window {
+            self.window = self.window.saturating_sub(1);
+            return;
+        }
+        self.others = self.others.saturating_sub(1);
+        if let Some(n) = self.per_pid.get_mut(&pid) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_pid.remove(&pid);
+            }
+        }
+    }
+}
+
+/// Places kept for the window: programs other than it never take the last ones, however many processes they are.
+pub const WINDOW_PLACES: usize = 4;
+
+/// Whether a new connection gets a place, and why not. The window (the app that started the daemon, or its registered
+/// handler) may use every place; where there is a window (`reserve`), all the other programs together (a program that
+/// forks is still one of them) at most `connections - WINDOW_PLACES`; and each of them (by pid) at most `per_peer`.
+fn admit(window: bool, reserve: bool, places: &Places, pid: u32, limits: &Limits) -> Option<&'static str> {
+    if places.window + places.others >= limits.connections {
+        return Some(tr("Too many connections"));
+    }
+    if window {
+        return None;
+    }
+    let others_max = if reserve { limits.connections.saturating_sub(WINDOW_PLACES) } else { limits.connections };
+    if places.others >= others_max {
+        return Some(tr("Too many connections"));
+    }
+    if places.per_pid.get(&pid).copied().unwrap_or(0) >= limits.per_peer {
+        return Some(tr("Too many connections from one program"));
+    }
+    None
+}
+
 /// The daemon's state: at most one recording.
 #[derive(Default)]
 pub struct Daemon {
@@ -670,14 +726,16 @@ pub struct Daemon {
     pub dbus_address: Option<String>,
     pub consent: Consent,
     limits: Limits,
-    active: AtomicUsize,
     next_conn: AtomicU64,
     /// The secret the app that spawned us passed over a pipe; a handler must present it.
     handler_secret: Option<String>,
     /// When the last new question from a program other than the window was put to the person.
     last_prompt: Mutex<Option<Instant>>,
-    /// Open connections per program (pid).
-    peers: Mutex<std::collections::HashMap<u32, usize>>,
+    /// The places taken (connections).
+    places: Mutex<Places>,
+    /// The app that started this daemon (pid and start), from the secret's socket pair: the window, before it registers
+    /// too.
+    owner: Option<(u32, u64)>,
 }
 
 impl Daemon {
@@ -718,6 +776,13 @@ impl Daemon {
         self
     }
 
+    /// The app that started this daemon (its end of the secret's socket pair, `SO_PEERCRED`): the window, also before
+    /// it registers (places are kept for it, and its requests are the person's).
+    pub fn with_owner(mut self, owner: Option<Peer>) -> Self {
+        self.owner = owner.and_then(|p| p.start.map(|s| (p.pid, s)));
+        self
+    }
+
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
@@ -735,9 +800,9 @@ impl Daemon {
         lock(&self.core.handler).is_some()
     }
 
-    /// Whether `requester` is the window: the registered handler's own process.
+    /// Whether `requester` is the window: the app that started this daemon, or the registered handler's own process.
     fn is_window(&self, requester: Option<(u32, u64)>) -> bool {
-        requester.is_some() && lock(&self.core.handler).as_ref().is_some_and(|h| h.who == requester)
+        requester.is_some() && (self.owner == requester || lock(&self.core.handler).as_ref().is_some_and(|h| h.who == requester))
     }
 
     /// Refuses, before anything costly (the compositor is not asked), a request that may put a new question to the
@@ -1661,54 +1726,40 @@ impl Daemon {
                 // another user (or unknown): closed without a word
                 continue;
             }
-            if self.active.fetch_add(1, Ordering::AcqRel) >= self.limits.connections {
-                self.active.fetch_sub(1, Ordering::AcqRel);
-                let _ = writeln!(conn, "{}", error(&Value::Null, -32000, tr("Too many connections")));
-                continue;
-            }
-            // one program does not take every place (the window's own process may hold more: its calls overlap)
-            let pid = peer_cred(&conn).map(|c| c.0).unwrap_or(0);
-            let window = lock(&self.core.handler).as_ref().and_then(|h| h.who).is_some_and(|w| w.0 == pid && pid > 0);
-            {
-                let mut peers = lock(&self.peers);
-                let n = peers.entry(pid).or_insert(0);
-                if *n >= self.limits.per_peer && !window {
-                    drop(peers);
-                    self.active.fetch_sub(1, Ordering::AcqRel);
-                    let _ = writeln!(conn, "{}", error(&Value::Null, -32000, tr("Too many connections from one program")));
-                    continue;
+            let peer = peer_process(&conn);
+            let pid = peer.map_or(0, |p| p.pid);
+            let window = self.is_window(peer.and_then(|p| p.start.map(|s| (p.pid, s))));
+            let refused = {
+                let mut places = lock(&self.places);
+                // places are kept for the window only where there is one (a daemon the app started)
+                let r = admit(window, self.handler_secret.is_some(), &places, pid, &self.limits);
+                if r.is_none() {
+                    places.take(window, pid);
                 }
-                *n += 1;
+                r
+            };
+            if let Some(why) = refused {
+                let mut line = error(&Value::Null, -32000, why).to_string();
+                line.push('\n');
+                let _ = conn.write_all(line.as_bytes());
+                continue;
             }
             let d = self.clone();
             let spawned = std::thread::Builder::new().name("cast-rpc".into()).spawn(move || {
                 // the connection's end is counted whatever happens in it (a panic must not leak the slot)
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.client(conn)));
-                d.connection_left(pid);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.client(conn, peer)));
+                lock(&d.places).give_back(window, pid);
             });
             if spawned.is_err() {
-                self.connection_left(pid);
+                lock(&self.places).give_back(window, pid);
             }
         }
     }
 
-    /// A connection of program `pid` ended: its place is given back.
-    fn connection_left(&self, pid: u32) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
-        let mut peers = lock(&self.peers);
-        if let Some(n) = peers.get_mut(&pid) {
-            *n -= 1;
-            if *n == 0 {
-                peers.remove(&pid);
-            }
-        }
-    }
-
-    fn client(&self, conn: UnixStream) {
+    fn client(&self, conn: UnixStream, peer: Option<Peer>) {
         let Ok(clone) = conn.try_clone() else { return };
         let out: SharedOut = Arc::new(Mutex::new(clone));
-        // who is at the other end: the process (pid and start) a person's approval is for
-        let peer = peer_process(&conn);
+        // who is at the other end (`peer_process`, when it connected): the process (pid and start) a person's approval is for
         let ctx = ConnCtx {
             id: self.next_conn.fetch_add(1, Ordering::Relaxed),
             uid: peer.map(|p| p.uid),
@@ -1721,43 +1772,63 @@ impl Daemon {
         self.connection_closed(ctx.id);
     }
 
-    fn serve_connection(&self, conn: UnixStream, ctx: &ConnCtx) {
-        // a connection that asks nothing for this long is closed (somebody holding places); the window's registered one
-        // waits for the daemon's own messages, so it stays
-        let _ = conn.set_read_timeout(Some(self.limits.idle));
-        let mut reader = BufReader::new(conn);
-        let mut buf = Vec::new();
+    fn serve_connection(&self, mut conn: UnixStream, ctx: &ConnCtx) {
+        // each request must come whole within `idle` of the last one (or of connecting): a connection that sends nothing,
+        // or a byte now and then without ever ending the line, is closed (somebody holding places). The window's
+        // registered connection waits for the daemon's own messages, so it has no such deadline.
+        let mut deadline = Instant::now() + self.limits.idle;
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
         loop {
-            // at most one byte past the limit is read: a longer line is refused without being buffered
-            let room = (self.limits.line as u64 + 1).saturating_sub(buf.len() as u64);
-            match (&mut reader).take(room).read_until(b'\n', &mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    if lock(&self.core.handler).as_ref().is_some_and(|h| h.conn == ctx.id) {
-                        continue;
+            // every whole line that came is served
+            while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                if line.len() - 1 > self.limits.line {
+                    let _ = send_line(&ctx.out, &error(&Value::Null, -32600, tr("Request too long")));
+                    return;
+                }
+                if !self.serve_line(ctx, &line) {
+                    return;
+                }
+                deadline = Instant::now() + self.limits.idle;
+            }
+            // a longer line is refused without being buffered past the limit (one read more at most)
+            if pending.len() > self.limits.line {
+                let _ = send_line(&ctx.out, &error(&Value::Null, -32600, tr("Request too long")));
+                return;
+            }
+            let handler = lock(&self.core.handler).as_ref().is_some_and(|h| h.conn == ctx.id);
+            let wait = if handler { None } else { Some(deadline.saturating_duration_since(Instant::now())) };
+            if wait.is_some_and(|w| w.is_zero()) {
+                return;
+            }
+            let _ = conn.set_read_timeout(wait);
+            match conn.read(&mut chunk) {
+                Ok(0) => {
+                    // a line cut by the end of the stream is served as it is
+                    if !pending.is_empty() && pending.len() <= self.limits.line {
+                        let line = std::mem::take(&mut pending);
+                        self.serve_line(ctx, &line);
                     }
-                    break;
+                    return;
                 }
-                Err(_) => break,
+                Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                // the deadline is checked again above (the registered connection simply waits again)
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+                Err(_) => return,
             }
-            let ends = buf.last() == Some(&b'\n');
-            if buf.len() - usize::from(ends) > self.limits.line {
-                let _ = writeln!(lock(&ctx.out), "{}", error(&Value::Null, -32600, tr("Request too long")));
-                break;
-            }
-            // (a line cut by the end of the stream is served as it is; the next read sees the end)
-            let line = String::from_utf8_lossy(&buf).into_owned();
-            buf.clear();
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(reply) = self.handle_from(Some(ctx), &line) {
-                let ok = send_line(&ctx.out, &reply);
-                if !ok {
-                    break;
-                }
-            }
+        }
+    }
+
+    /// Serves one request line; whether the connection can still be written to.
+    fn serve_line(&self, ctx: &ConnCtx, line: &[u8]) -> bool {
+        let line = String::from_utf8_lossy(line);
+        if line.trim().is_empty() {
+            return true;
+        }
+        match self.handle_from(Some(ctx), &line) {
+            Some(reply) => send_line(&ctx.out, &reply),
+            None => true,
         }
     }
 
@@ -1812,6 +1883,7 @@ pub fn request(socket: &Path, method: &str, params: Value) -> std::io::Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kalango-cast-rpc-{}-{name}", std::process::id()));
@@ -3120,6 +3192,85 @@ mod tests {
         while n < 119 {
             next_event(&mut ui_in);
             n += 1;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Who gets a place: the window may use every one; where there is a window, all the other programs together (a
+    /// program that forks is still one of them) never take the last `WINDOW_PLACES`, and each at most `per_peer`.
+    #[test]
+    fn places_are_kept_for_the_window_and_a_fork_does_not_double_a_program() {
+        let limits = Limits { connections: 16, per_peer: 8, ..Limits::default() };
+        let mut places = Places::default();
+        // a program (pid 100) and its fork (pid 101), eight places each as they can
+        for pid in [100, 101] {
+            for _ in 0..8 {
+                if admit(false, true, &places, pid, &limits).is_none() {
+                    places.take(false, pid);
+                }
+            }
+        }
+        assert_eq!(places.others, 16 - WINDOW_PLACES, "together they stop short of the window's places");
+        assert_eq!(admit(false, true, &places, 102, &limits), Some(tr("Too many connections")), "a third process too");
+        // the window still gets in, up to the last place
+        for _ in 0..WINDOW_PLACES {
+            assert_eq!(admit(true, true, &places, 1, &limits), None);
+            places.take(true, 1);
+        }
+        assert_eq!(admit(true, true, &places, 1, &limits), Some(tr("Too many connections")), "16 in all");
+        // one program alone stops at per_peer
+        let mut places = Places::default();
+        for _ in 0..8 {
+            places.take(false, 7);
+        }
+        assert_eq!(admit(false, true, &places, 7, &limits), Some(tr("Too many connections from one program")));
+        assert_eq!(admit(false, true, &places, 8, &limits), None);
+        // a daemon with no window (started by hand) keeps no places
+        let mut places = Places::default();
+        for pid in 0..14u32 {
+            places.take(false, pid);
+        }
+        assert_eq!(admit(false, false, &places, 99, &limits), None);
+        assert_eq!(admit(false, true, &places, 99, &limits), Some(tr("Too many connections")));
+        // places given back
+        places.give_back(false, 3);
+        assert_eq!(places.others, 13);
+        assert!(!places.per_pid.contains_key(&3));
+    }
+
+    /// Idleness is about whole requests: a connection that sends a byte now and then without ever ending the line is
+    /// closed when `idle` has passed since its last whole request (or since it connected), not kept by each byte; one that
+    /// sends whole requests stays.
+    #[test]
+    fn a_line_that_never_ends_does_not_hold_a_place() {
+        let dir = scratch("drip");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let idle = Duration::from_millis(400);
+        let (d, _) = daemon(Consent::Ask);
+        let d = Arc::new(d.with_limits(Limits { idle, prompt_gap: Duration::ZERO, ..Limits::default() }));
+        std::thread::spawn(move || d.serve(listener));
+        // a byte every 100 ms, never a newline
+        let mut drip = UnixStream::connect(&sock).unwrap();
+        let t = Instant::now();
+        let closed = loop {
+            if drip.write_all(b" ").is_err() {
+                break t.elapsed();
+            }
+            let mut b = [0u8; 1];
+            drip.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            if matches!((&drip).read(&mut b), Ok(0)) {
+                break t.elapsed();
+            }
+            assert!(t.elapsed() < idle * 5, "still open after {:?}", t.elapsed());
+        };
+        assert!(closed >= idle && closed < idle * 3, "closed after {closed:?}");
+        // whole requests every 150 ms: served for longer than `idle`
+        let talker = UnixStream::connect(&sock).unwrap();
+        for _ in 0..8 {
+            writeln!(&talker, "{}", json!({"jsonrpc":"2.0","id":1,"method":"record.status"})).unwrap();
+            assert_eq!(read_reply(&talker)["result"]["recording"], false);
+            std::thread::sleep(Duration::from_millis(150));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

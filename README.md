@@ -133,8 +133,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   pergunta à pessoa a cada 2 s, no máximo; os outros pedidos de programas que não são a janela são recusados na hora
   (-32005), antes de o compositor ser consultado. O pedido da própria janela (a pessoa apertou Gravar) não espera essa
   vez e não é trocado pelo de outro programa. A janela junta as mensagens que chegam e desenha uma vez por lote, e guarda
-  no máximo 4 pedidos (nunca larga o seu). Cada programa (pid) tem no máximo 8 conexões ao mesmo tempo (a janela não
-  conta), e uma conexão que não pede nada por 30 s é fechada (a registrada da janela fica).
+  no máximo 4 pedidos (nunca larga o seu). **Lugares guardados para a janela**: das 16 conexões, os programas que não
+  são a janela (o aplicativo que iniciou o daemon, conhecido desde o começo pela ponta do socketpair do segredo) usam
+  juntos no máximo 12, por mais processos que abram (um `fork` não dobra nada), e cada um (pid) no máximo 8; a janela
+  usa as que sobram, até 16. Cada pedido tem de chegar **inteiro** em até 30 s do anterior (ou da conexão): quem manda um
+  byte de vez em quando sem terminar a linha é fechado do mesmo jeito (a conexão registrada da janela não tem prazo).
 - **A janela só fala com o serviço que ela encontrou ou iniciou.** Quem está do outro lado de cada conexão é
   conferido (`SO_PEERCRED` e o início do processo em `/proc`) contra o processo do serviço: o filho que ela iniciou (que
   ela não colhe enquanto vive, então o pid dele nunca é de outro), ou o daemon que respondeu quando ela abriu. Um

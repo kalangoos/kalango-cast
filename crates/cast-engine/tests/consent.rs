@@ -347,3 +347,72 @@ fn a_daemon_whose_app_is_gone_stops_and_the_next_app_starts_its_own() {
     stop(next);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// (A helper process for the test below, run by it with `KALANGO_CAST_HOLD` set to a socket: it takes as many places as
+/// it can, up to 8, and keeps them; on its own it does nothing.)
+#[test]
+fn hold_places_helper() {
+    let Some(sock) = std::env::var_os("KALANGO_CAST_HOLD") else { return };
+    let mut held = Vec::new();
+    let mut told = 0;
+    for _ in 0..8 {
+        let Ok(s) = UnixStream::connect(&sock) else { break };
+        s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut b = [0u8; 256];
+        match (&s).read(&mut b) {
+            Ok(n) if n > 0 => told += 1,
+            _ => held.push(s),
+        }
+    }
+    println!("HELD {} TOLD {told}", held.len());
+    std::thread::sleep(Duration::from_secs(20));
+}
+
+/// Places are kept for the window: a program and its fork (two processes) that take every place they can still leave the
+/// window (the app that started the daemon, here this test) room to ask and to register.
+#[test]
+fn a_program_and_its_fork_cannot_take_the_windows_places() {
+    const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dir = scratch("places");
+    let (daemon, _owner) = castd(&dir, Some(SECRET));
+    wait_for_socket(&dir);
+    let me = std::env::current_exe().unwrap();
+    let hold = || {
+        Command::new(&me)
+            .args(["--exact", "hold_places_helper", "--nocapture", "--test-threads", "1"])
+            .env("KALANGO_CAST_HOLD", socket(&dir))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut held = 0;
+    let mut told = 0;
+    let mut helpers = Vec::new();
+    for _ in 0..2 {
+        let mut h = hold();
+        let mut out = BufReader::new(h.stdout.take().unwrap());
+        let mut line = String::new();
+        // (libtest writes "test hold_places_helper ... " before it on the same line)
+        while !line.contains("HELD ") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the helper said nothing");
+        }
+        let said = &line[line.find("HELD ").unwrap()..];
+        let n: Vec<usize> = said.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+        held += n[0];
+        told += n[1];
+        helpers.push(h);
+    }
+    assert_eq!(held, 16 - 4, "the two together stop short of the window's places");
+    assert_eq!(told, 4);
+    // the window still asks and registers
+    assert_eq!(call(&dir, "record.status", json!({}))["result"]["recording"], false);
+    let mut app = Handler::register(&dir, SECRET);
+    assert_eq!(app.next()["result"]["registered"], true);
+    for mut h in helpers {
+        let _ = (h.kill(), h.wait());
+    }
+    stop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
+}
