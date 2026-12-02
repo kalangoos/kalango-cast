@@ -2050,6 +2050,64 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What a caption drawn again costs the engine (on the GPU): reading the 1600 × 180 picture again (`scene.picture`'s
+    /// work) and the time until a canvas shows it (the upload into the same texture, before the next canvas).
+    /// `cargo test --release -p cast-engine --lib -- --ignored --nocapture picture_refresh_cost`
+    #[test]
+    #[ignore = "a measure, not a check"]
+    fn picture_refresh_cost() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-cost", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (1600u32, 180u32);
+        let p = dir.join("legenda.kci");
+        let write = |v: u8| {
+            let tmp = dir.join("tmp.kci");
+            std::fs::write(&tmp, cast_core::picture::encode(w, h, &[v, v, v, 255].repeat((w * h) as usize))).unwrap();
+            std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            std::fs::rename(&tmp, &p).unwrap();
+        };
+        write(0);
+        let out: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let o2 = out.clone();
+        let scene = Scene {
+            width: 1920,
+            height: 1080,
+            layers: vec![Layer::plain(Source::Image { path: p.clone() }, Rect { x: 160, y: 836, width: w, height: h })],
+        };
+        let mut capture = match SceneCapture::start(scene, None, Approved::default(), 0, 60, LostSources::default(), move |gl| {
+            Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+        };
+        canvas_after(&capture, &out, 0);
+        let at = |buf: &[u8]| buf.get(((900 * 1920 + 960) * 4) as usize).copied();
+        let (mut read, mut shown) = (Vec::new(), Vec::new());
+        for k in 1..=20u8 {
+            let v = k * 10;
+            write(v);
+            let t = std::time::Instant::now();
+            assert_eq!(capture.refresh_picture(&p), Ok(1));
+            read.push(t.elapsed().as_secs_f64() * 1000.0);
+            while at(&lock(&out)) != Some(v) && t.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            shown.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        read.sort_by(f64::total_cmp);
+        shown.sort_by(f64::total_cmp);
+        eprintln!(
+            "1600 × 180 picture: read again {:.2} ms (median, worst {:.2}); on a canvas {:.1} ms after (median, worst {:.1}; one canvas every 16.7 ms)",
+            read[10], read[19], shown[10], shown[19]
+        );
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn layer_of(p: &std::path::Path) -> Layer {
         Layer::plain(Source::Image { path: p.to_path_buf() }, Rect { x: 0, y: 0, width: 64, height: 32 })
     }

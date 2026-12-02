@@ -2,7 +2,11 @@
 //! (LFM3-Audio through `kalango-agente transcrever`, the same as the system's dictation; nothing leaves the computer).
 //! The text shows on the page as it comes; while Kalango Cast records, each piece is also a cue of `<file>.vtt` next to
 //! the recording, at the recording's media time. The microphone is read only while captions are on; each piece of
-//! sound lives in the person's private runtime folder only until it is transcribed.
+//! sound lives in the person's private runtime folder only until it is transcribed. A scene's captions layer burns
+//! each line into the video ([`crate::caption_layer`]).
+//!
+//! The microphone is the default input, or the PipeWire source named by `KALANGO_CAST_CAPTIONS_SOURCE` (a test's
+//! virtual source): a source named that is not there is never replaced by the default one.
 
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
@@ -17,6 +21,11 @@ pub const PIECE_S: usize = 4;
 /// The capture's rate and channels (cast_capture::audio).
 const RATE: usize = 48_000;
 const CHANNELS: usize = 2;
+
+/// The microphone the captions read: the default input, or the PipeWire source `$KALANGO_CAST_CAPTIONS_SOURCE` names.
+fn captions_source() -> Option<String> {
+    std::env::var("KALANGO_CAST_CAPTIONS_SOURCE").ok().filter(|s| !s.trim().is_empty())
+}
 
 /// The transcriber: `$KALANGO_AGENTE`, the system's, or `kalango-agente` on the PATH.
 pub fn transcriber() -> Option<PathBuf> {
@@ -823,7 +832,11 @@ pub fn page() -> gtk::Box {
         right.append(&r);
         c
     };
-    output(tr("Burn into the video"), tr("Shows for everyone, clips included"), false, false);
+    // burning in is a scene's layer: the scene editor adds it where the captions go, in each format
+    let burn = output(tr("Burn into the video"), tr("A Live captions layer in the scene editor"), false, false);
+    if let Some(row) = burn.parent() {
+        row.set_tooltip_text(Some(tr("Add the Live captions layer in the scene editor: each line is burned into the video where it is placed")));
+    }
     output(tr("Separate track on the live"), tr("CEA-608/708 · the audience turns it on and off"), false, false);
     let vtt_check = output(tr(".vtt file with the recording"), tr("Next to the recording · goes to the editor with it"), true, true);
     // size and place of the captions burned into the video (not in the engine yet)
@@ -875,6 +888,7 @@ pub fn page() -> gtk::Box {
             }
             generation.set(generation.get() + 1);
             ON.with(|o| o.set(sw.is_active()));
+            crate::caption_layer::set_on(sw.is_active());
             if !sw.is_active() {
                 note.set_label(tr("Off: the microphone is not read."));
                 return;
@@ -886,7 +900,8 @@ pub fn page() -> gtk::Box {
             };
             let (piece_tx, piece_rx) = async_channel::bounded::<(Vec<f32>, Option<u64>)>(1);
             let sink = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx: piece_tx };
-            match cast_capture::audio::AudioCapture::start(vec![cast_capture::audio::AudioTarget::Mic { source: None }], Box::new(sink)) {
+            match cast_capture::audio::AudioCapture::start(vec![cast_capture::audio::AudioTarget::Mic { source: captions_source() }], Box::new(sink))
+            {
                 Ok(c) => *capture.borrow_mut() = Some(c),
                 Err(e) => {
                     note.set_label(&trf("The microphone could not be read: {why}", &[("why", cast_core::text::escape_unsafe(&e.0))]));
@@ -931,6 +946,8 @@ pub fn page() -> gtk::Box {
                         tell(id, path, *at, t);
                     }
                     if let Some(t) = h.text {
+                        // burned into the video where a scene has a captions layer
+                        crate::caption_layer::heard(&t);
                         caption.set_label(&t);
                         track_last.set_label(&t);
                         let row = label(&t, &["t12", "text2"]);

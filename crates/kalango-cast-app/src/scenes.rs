@@ -51,6 +51,46 @@ pub enum SceneSource {
         #[serde(default)]
         subtitle: String,
     },
+    /// The live captions (what the Captions page hears), drawn by the app into the layer's place in each format: at
+    /// most two lines at its bottom, `size` px on the canvas, on a dark band or outlined.
+    Captions {
+        #[serde(default)]
+        style: CaptionStyle,
+        #[serde(default = "caption_size")]
+        size: u32,
+    },
+}
+
+/// How the captions are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptionStyle {
+    /// White on the design's dark band.
+    #[default]
+    Band,
+    /// White with a dark outline, nothing behind.
+    Outline,
+}
+
+impl CaptionStyle {
+    pub const ALL: [CaptionStyle; 2] = [CaptionStyle::Band, CaptionStyle::Outline];
+
+    /// The English name (translate with `tr` when shown), as the Captions page names its styles.
+    pub fn title(self) -> &'static str {
+        match self {
+            CaptionStyle::Band => n_("Dark band"),
+            CaptionStyle::Outline => n_("Outline"),
+        }
+    }
+}
+
+/// The captions' text size, canvas px (the design's 16 px on its 836 px stage).
+pub const CAPTION_SIZE: u32 = 36;
+/// The sizes the captions may take, canvas px.
+pub const CAPTION_SIZES: std::ops::RangeInclusive<u32> = 16..=96;
+
+fn caption_size() -> u32 {
+    CAPTION_SIZE
 }
 
 impl SceneSource {
@@ -423,7 +463,12 @@ impl Collection {
 
     /// Every format its recordings make, as `record.start` and `preview.start` take them.
     pub fn format_names(&self) -> Vec<&'static str> {
-        Format::ALL.into_iter().filter(|f| self.records(*f)).map(Format::name).collect()
+        self.formats_made().into_iter().map(Format::name).collect()
+    }
+
+    /// Every format its recordings make (16:9 first).
+    pub fn formats_made(&self) -> Vec<Format> {
+        Format::ALL.into_iter().filter(|f| self.records(*f)).collect()
     }
 
     /// The scene on the air, kept in range.
@@ -721,6 +766,9 @@ pub fn sanitize(l: &mut SceneLayer) {
     if let Some(n) = &mut l.name {
         *n = n.chars().take(60).collect();
     }
+    if let SceneSource::Captions { size, .. } = &mut l.source {
+        *size = (*size).clamp(*CAPTION_SIZES.start(), *CAPTION_SIZES.end());
+    }
 }
 
 /// A place kept on a `canvas`, as moving it keeps it: not empty, at most four canvases big, at least a quarter of it
@@ -842,7 +890,37 @@ pub fn resolve_source(s: &SceneSource, list: &SourceList) -> Option<Value> {
                 None
             }
         },
+        // a picture per format, drawn as the scene is resolved ([`resolve`]): no source of its own
+        SceneSource::Captions { .. } => None,
     }
+}
+
+/// What a scene is resolved for: a recording (its captions show only what is said), or a preview (a sample line
+/// while nobody speaks, so the person sees where they go). Each has its own pictures: a sample is never in a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Purpose {
+    Record,
+    Preview,
+}
+
+/// The captions layer `l` as the engine takes it in `formats`: a picture of the captions drawn for its place in each
+/// format (wrapped to that place's width), each drawn in its format only; one picture, for every format, when only
+/// 16:9 is made.
+fn caption_layers(l: &SceneLayer, style: CaptionStyle, size: u32, formats: &[Format], purpose: Purpose) -> Result<Vec<Value>, String> {
+    let alone = formats.len() <= 1;
+    let formats = if formats.is_empty() { &[Format::Landscape][..] } else { formats };
+    let mut out = Vec::with_capacity(formats.len());
+    for &f in formats {
+        let place = l.place_in(f);
+        let spec = crate::caption_layer::Spec { purpose, format: f, width: place.width, height: place.height, size, style };
+        let path = crate::caption_layer::picture(spec)?;
+        let mut v = layer_json(l, json!({"kind": "image", "path": path}));
+        if !alone {
+            v["formats"] = json!([f.name()]);
+        }
+        out.push(v);
+    }
+    Ok(out)
 }
 
 /// What the engine would refuse in a layer (as it checks a scene), in English (translate with `tr`), None when it
@@ -866,10 +944,11 @@ pub fn layer_problem(l: &SceneLayer) -> Option<&'static str> {
     None
 }
 
-/// A scene as the engine takes it, or why it cannot be recorded now (a source that is not on offer, a layer the
-/// engine would refuse: named, so the person knows which one to fix). A layer hidden, or in a hidden group, is not
-/// sent; a group is not either (each layer goes with its own places).
-pub fn resolve(scene: &SceneDef, list: &SourceList) -> Result<Value, String> {
+/// A scene as the engine takes it, made in `formats` (16:9 and the ones a recording or a preview makes) for `purpose`,
+/// or why it cannot be recorded now (a source that is not on offer, a layer the engine would refuse: named, so the
+/// person knows which one to fix). A layer hidden, or in a hidden group, is not sent; a group is not either (each
+/// layer goes with its own places).
+pub fn resolve(scene: &SceneDef, list: &SourceList, formats: &[Format], purpose: Purpose) -> Result<Value, String> {
     let mut layers = Vec::new();
     for (_, l) in scene.layers.iter().enumerate().filter(|(i, _)| scene.shows(*i)) {
         if let Some(why) = layer_problem(l) {
@@ -877,6 +956,10 @@ pub fn resolve(scene: &SceneDef, list: &SourceList) -> Result<Value, String> {
                 "Scene \"{scene}\", layer \"{layer}\": {why}",
                 &[("scene", scene.name.clone()), ("layer", l.title()), ("why", tr(why).to_string())],
             ));
+        }
+        if let SceneSource::Captions { style, size } = l.source {
+            layers.extend(caption_layers(l, style, size, formats, purpose)?);
+            continue;
         }
         let source = resolve_source(&l.source, list)
             .ok_or_else(|| trf("\"{source}\" of the scene \"{name}\" is not on offer now", &[("source", l.title()), ("name", scene.name.clone())]))?;
@@ -926,8 +1009,17 @@ pub fn source_name(s: &SceneSource) -> String {
         SceneSource::Camera { node, name } => trf("Camera {name}", &[("name", if name.is_empty() { node.clone() } else { name.clone() })]),
         SceneSource::Picture { file } => crate::layer_images::file_name(file),
         SceneSource::NameTag { title, .. } => trf("Name tag · {name}", &[("name", title.clone())]),
+        SceneSource::Captions { .. } => tr("Live captions").to_string(),
         SceneSource::Window { app_id, title } => format!("{app_id} · {title}"),
     }
+}
+
+/// Where a captions layer goes when it is added, in each format: a band across the bottom (two lines of the design's
+/// size), inside the safe margin.
+pub fn caption_places() -> (Rect, FormatPlaces) {
+    let band = |canvas: (u32, u32), side: u32, h: u32| Rect { x: side, y: canvas.1 - 64 - h, width: canvas.0 - 2 * side, height: h };
+    let places = FormatPlaces { vertical: Some(band(canvas_of(Format::Vertical), 60, 260)), square: Some(band(canvas_of(Format::Square), 60, 180)) };
+    (band(CANVAS, 160, 180), places)
 }
 
 /// The scene part of `record.start` for collection `c` (the scene on the air and every scene it may switch to; a
@@ -941,11 +1033,12 @@ pub fn start_params(c: &Collection, list: &SourceList) -> Result<Option<SceneSta
         return Ok(None);
     }
     let on_air = c.current().ok_or_else(|| tr("There is no scene to record").to_string())?;
-    let first = resolve(on_air, list)?;
+    let formats = c.formats_made();
+    let first = resolve(on_air, list, &formats, Purpose::Record)?;
     let mut sent = Vec::new();
     let mut index = Vec::new();
     for s in &c.scenes {
-        match resolve(s, list) {
+        match resolve(s, list, &formats, Purpose::Record) {
             Ok(v) => {
                 index.push(Some(sent.len()));
                 sent.push(v);
@@ -1022,7 +1115,7 @@ mod tests {
         let mut hidden = full(SceneSource::Window { app_id: "org.gnome.TextEditor".into(), title: String::new() });
         hidden.visible = false;
         let scene = SceneDef::new("Câmera + tela", vec![hidden, l]);
-        let v = resolve(&scene, &list()).expect("on offer");
+        let v = resolve(&scene, &list(), &[Format::Landscape], Purpose::Record).expect("on offer");
         let layers = v["layers"].as_array().unwrap();
         assert_eq!(layers.len(), 1, "the hidden window is not sent (nor captured)");
         assert!(layers[0].get("color").is_none(), "a filter turned off is not sent");
@@ -1042,7 +1135,7 @@ mod tests {
         // a camera's blur goes too; a picture's never (the engine refuses one), and loading drops it
         let mut cam = full(SceneSource::Camera { node: "kalango-test-cam".into(), name: "Câmera de teste".into() });
         cam.background_blur = Some(BackgroundBlur { on: true, strength: 1.0 });
-        let v = resolve(&SceneDef::new("c", vec![cam]), &list()).unwrap();
+        let v = resolve(&SceneDef::new("c", vec![cam]), &list(), &[Format::Landscape], Purpose::Record).unwrap();
         let engine: cast_engine::scene::Scene = serde_json::from_value(v.clone()).unwrap();
         engine.check().expect("the engine takes a camera's blur");
         assert_eq!(engine.layers[0].blur_strength(), Some(1.0));
@@ -1057,7 +1150,7 @@ mod tests {
         // only hidden layers: nothing to record
         let mut none = scene.clone();
         none.layers.retain(|l| !l.visible);
-        assert!(resolve(&none, &list()).is_err());
+        assert!(resolve(&none, &list(), &[Format::Landscape], Purpose::Record).is_err());
         // what the person typed out of range is brought back in
         let mut wild = full(SceneSource::Monitor { connector: "DP-1".into() });
         wild.rotation = f32::NAN;
@@ -1095,7 +1188,13 @@ mod tests {
         assert_eq!(l.places.square, Some(Rect { x: 1080 - 100, y: 0, width: 400, height: 1 }));
         assert_eq!(layer_problem(&l), None);
         // the engine reads them as the app sends them, and takes them
-        let v = resolve(&SceneDef::new("Formatos", vec![full(SceneSource::Monitor { connector: "DP-1".into() }), l.clone()]), &list()).unwrap();
+        let v = resolve(
+            &SceneDef::new("Formatos", vec![full(SceneSource::Monitor { connector: "DP-1".into() }), l.clone()]),
+            &list(),
+            &[Format::Landscape],
+            Purpose::Record,
+        )
+        .unwrap();
         assert_eq!(v["layers"][1]["places"]["9:16"], json!({"x": 792, "y": 1500, "width": 270, "height": 152}));
         let engine: cast_engine::scene::Scene = serde_json::from_value(v).expect("the engine reads the app's places");
         engine.check().expect("and takes them");
@@ -1310,6 +1409,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// A captions layer goes to the engine as a picture of the captions per format made, drawn for its place there and
+    /// drawn in that format alone (one picture for all when only 16:9 is made); the engine takes it, even in a scene of
+    /// eight layers; a recording's pictures are not a preview's.
+    #[test]
+    fn the_captions_go_as_a_picture_per_format_drawn_for_its_place_there() {
+        let (place, places) = caption_places();
+        let captions = SceneLayer { place, places, ..full(SceneSource::Captions { style: CaptionStyle::Band, size: CAPTION_SIZE }) };
+        let mut layers = vec![full(mon("DP-1")); MAX_LAYERS - 1];
+        layers.push(captions.clone());
+        let scene = SceneDef::new("Aula", layers);
+        let all = Format::ALL.to_vec();
+        let v = resolve(&scene, &list(), &all, Purpose::Record).unwrap();
+        let sent = v["layers"].as_array().unwrap();
+        assert_eq!(sent.len(), MAX_LAYERS - 1 + 3, "one picture per format");
+        for (k, f) in Format::ALL.into_iter().enumerate() {
+            let l = &sent[MAX_LAYERS - 1 + k];
+            assert_eq!(l["formats"], json!([f.name()]));
+            assert_eq!(l["source"]["kind"], "image");
+            // drawn the size of its place there
+            let path = PathBuf::from(l["source"]["path"].as_str().unwrap());
+            let (w, h) = cast_core::picture::check(&path).unwrap();
+            let p = captions.place_in(f);
+            assert_eq!((w, h), (p.width, p.height), "{f:?}");
+        }
+        let engine: cast_engine::scene::Scene = serde_json::from_value(v.clone()).expect("the engine reads it");
+        engine.check().expect("eight layers in each format: taken");
+        // only 16:9: one picture, drawn in every format
+        let one = resolve(&scene, &list(), &[Format::Landscape], Purpose::Record).unwrap();
+        let last = one["layers"].as_array().unwrap().last().unwrap().clone();
+        assert!(last.get("formats").is_none());
+        // a preview's pictures are others (they show a sample while nobody speaks)
+        let preview = resolve(&scene, &list(), &[Format::Landscape], Purpose::Preview).unwrap();
+        assert_ne!(preview["layers"].as_array().unwrap().last().unwrap()["source"], last["source"]);
+        assert_eq!(source_name(&captions.source), tr("Live captions"));
+        // as kept in the file, and an odd size brought into range
+        let back: SceneLayer = serde_json::from_value(json!({"source": {"kind": "captions"}, "place": place})).unwrap();
+        assert_eq!(back.source, SceneSource::Captions { style: CaptionStyle::Band, size: CAPTION_SIZE });
+        let mut big = SceneLayer { source: SceneSource::Captions { style: CaptionStyle::Outline, size: 900 }, ..back };
+        sanitize(&mut big);
+        assert_eq!(big.source, SceneSource::Captions { style: CaptionStyle::Outline, size: *CAPTION_SIZES.end() });
+    }
+
     /// Groups are kept with their scene (an older file without them still reads, an odd group is left out alone and the
     /// file kept aside), never reach the engine, and a hidden group's layers are not sent nor drawn.
     #[test]
@@ -1328,9 +1469,9 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"groups\"") && text.contains("\"group\": 1"), "{text}");
         let mut scene = got.scenes.collections["work"].scenes[0].clone();
-        let sent = |sc: &SceneDef| resolve(sc, &list()).unwrap()["layers"].as_array().unwrap().len();
+        let sent = |sc: &SceneDef| resolve(sc, &list(), &[Format::Landscape], Purpose::Record).unwrap()["layers"].as_array().unwrap().len();
         assert_eq!(sent(&scene), 3);
-        let v = resolve(&scene, &list()).unwrap();
+        let v = resolve(&scene, &list(), &[Format::Landscape], Purpose::Record).unwrap();
         assert!(v["layers"].as_array().unwrap().iter().all(|l| l.get("group").is_none()), "the engine never hears of groups");
         scene.groups[0].visible = false;
         assert_eq!(sent(&scene), 1, "the hidden group's two layers are not sent");
@@ -1406,7 +1547,7 @@ mod tests {
         let mut bad = SceneLayer { place: Rect { x: 2026, y: 100, width: 480, height: 270 }, ..full(mon("DP-1")) };
         bad.name = Some("Canto".into());
         let scene = SceneDef::new("Câmera + tela", vec![full(mon("DP-1")), bad.clone()]);
-        let why = resolve(&scene, &list()).unwrap_err();
+        let why = resolve(&scene, &list(), &[Format::Landscape], Purpose::Record).unwrap_err();
         assert!(why.contains("Câmera + tela") && why.contains("Canto"), "which scene and which layer: {why}");
         assert_eq!(layer_problem(&bad), Some("its place must be on the canvas and not empty"));
         // kept (a file, an edit): on the canvas, a quarter of it at least, and then the engine takes it
@@ -1421,7 +1562,7 @@ mod tests {
         assert_eq!(layer_problem(&low), Some("its place must be on the canvas and not empty"));
         sanitize(&mut low);
         assert_eq!((low.place.y, low.crop), (1080 - 4, None));
-        let v = resolve(&SceneDef::new("S", vec![bad, low]), &list()).expect("taken");
+        let v = resolve(&SceneDef::new("S", vec![bad, low]), &list(), &[Format::Landscape], Purpose::Record).expect("taken");
         let engine: cast_engine::scene::Scene = serde_json::from_value(v).expect("the engine reads it");
         engine.check().expect("and takes it");
     }

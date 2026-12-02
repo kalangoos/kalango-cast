@@ -137,6 +137,148 @@ pub fn draw_name_tag(title: &str, subtitle: &str) -> Result<Vec<u8>, cairo::Erro
     Ok(straight_rgba(&data, stride, TAG.0, TAG.1))
 }
 
+/// The captions' lines: what `text` takes, wrapped at spaces to lines at most `width` wide as `measure` says (a word
+/// wider than a line cut where it must). When it takes more than `max_lines`, its end is kept (what was said last),
+/// after "…".
+pub fn wrap_tail(text: &str, width: f64, max_lines: usize, measure: impl Fn(&str) -> f64) -> Vec<String> {
+    let max_lines = max_lines.max(1);
+    // the words, a word wider than a line cut into pieces that fit
+    let mut words: Vec<String> = Vec::new();
+    for w in text.split_whitespace() {
+        let mut piece = String::new();
+        for c in w.chars() {
+            piece.push(c);
+            if measure(&piece) > width && piece.chars().count() > 1 {
+                piece.pop();
+                words.push(std::mem::take(&mut piece));
+                piece.push(c);
+            }
+        }
+        if !piece.is_empty() {
+            words.push(piece);
+        }
+    }
+    let join = |ws: &[String]| ws.join(" ");
+    // from the start: all of it, when it fits
+    let mut lines: Vec<String> = Vec::new();
+    let mut start = 0;
+    for i in 1..=words.len() {
+        if i - start > 1 && measure(&join(&words[start..i])) > width {
+            lines.push(join(&words[start..i - 1]));
+            start = i - 1;
+        }
+    }
+    if start < words.len() {
+        lines.push(join(&words[start..]));
+    }
+    if lines.len() <= max_lines {
+        return lines;
+    }
+    // from the end: the last lines full, the first one after "…"
+    let mut back: Vec<String> = Vec::new();
+    let mut end = words.len();
+    while back.len() < max_lines && end > 0 {
+        let mut first = end - 1;
+        while first > 0 {
+            let candidate = join(&words[first - 1..end]);
+            let shown = if back.len() + 1 == max_lines { format!("…{candidate}") } else { candidate };
+            if measure(&shown) > width {
+                break;
+            }
+            first -= 1;
+        }
+        back.push(join(&words[first..end]));
+        end = first;
+    }
+    back.reverse();
+    if end > 0 {
+        if let Some(l) = back.first_mut() {
+            *l = format!("…{l}");
+        }
+    }
+    back
+}
+
+/// The captions' text size (px), lines and band for a `width` × `height` picture at `size` px: at most two lines, as
+/// many as its height holds; a picture too low for one line at that size gets a smaller text.
+pub fn caption_metrics(height: f64, size: f64) -> (f64, usize) {
+    // line height 1.25, the band 0.42 of the size above and under the text
+    let fits = |f: f64| ((height - 0.84 * f) / (1.25 * f)).floor();
+    if fits(size) >= 1.0 {
+        (size, fits(size).min(2.0) as usize)
+    } else {
+        ((height / 2.09).max(4.0), 1)
+    }
+}
+
+/// The captions as the engine shows them in a layer's place: `lines` (already wrapped, none: nothing) at `size` px,
+/// centred at the bottom of a `width` × `height` picture, white (Inter Medium) on the design's dark band (#0b0c10) or
+/// outlined; the rest transparent. RGBA, straight alpha.
+pub fn draw_captions(lines: &[String], width: u32, height: u32, size: f64, style: crate::scenes::CaptionStyle) -> Result<Vec<u8>, cairo::Error> {
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)?;
+    if !lines.is_empty() {
+        let cr = cairo::Context::new(&surface)?;
+        cr.select_font_face("Inter Medium", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(size);
+        let (fw, fh) = (f64::from(width), f64::from(height));
+        let (line_h, pad_v, pad_h) = (1.25 * size, 0.42 * size, 0.8 * size);
+        let widths: Vec<f64> = lines.iter().map(|l| cr.text_extents(l).map(|e| e.x_advance()).unwrap_or(0.0)).collect();
+        let wide = widths.iter().copied().fold(0.0, f64::max);
+        let block_h = lines.len() as f64 * line_h + 2.0 * pad_v;
+        let top = (fh - block_h).max(0.0);
+        let band_w = (wide + 2.0 * pad_h).min(fw);
+        if style == crate::scenes::CaptionStyle::Band {
+            cr.rectangle(((fw - band_w) / 2.0).round(), top.round(), band_w.round(), (fh - top).round());
+            cr.set_source_rgb(0.043, 0.047, 0.063);
+            cr.fill()?;
+        }
+        // each line centred, its baseline where the font's ascent puts it in its line
+        let ascent = cr.font_extents().map(|e| e.ascent()).unwrap_or(size * 0.9);
+        let descent = cr.font_extents().map(|e| e.descent()).unwrap_or(size * 0.25);
+        let lead = (line_h - ascent - descent) / 2.0;
+        for (k, (l, w)) in lines.iter().zip(&widths).enumerate() {
+            let x = ((fw - w) / 2.0).max(0.0);
+            let y = top + pad_v + k as f64 * line_h + lead + ascent;
+            cr.move_to(x, y);
+            if style == crate::scenes::CaptionStyle::Outline {
+                cr.text_path(l);
+                cr.set_source_rgb(0.043, 0.047, 0.063);
+                cr.set_line_width(0.16 * size);
+                cr.set_line_join(cairo::LineJoin::Round);
+                cr.stroke_preserve()?;
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.fill()?;
+            } else {
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.show_text(l)?;
+            }
+        }
+    }
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.data().map_err(|_| cairo::Error::SurfaceFinished)?;
+    Ok(straight_rgba(&data, stride, width, height))
+}
+
+/// The captions `text` (None: nothing) drawn for a `width` × `height` picture at `size` px in `style` and written where
+/// the engine reads it, `path` (privately, put in place whole).
+pub fn write_captions(path: &Path, text: Option<&str>, width: u32, height: u32, size: f64, style: crate::scenes::CaptionStyle) -> Result<(), String> {
+    let (font, max_lines) = caption_metrics(f64::from(height), size);
+    let lines = match text {
+        Some(t) => {
+            let measure =
+                cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).and_then(|s| cairo::Context::new(&s)).map_err(|e| e.to_string())?;
+            measure.select_font_face("Inter Medium", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+            measure.set_font_size(font);
+            let room = f64::from(width) - 1.6 * font;
+            wrap_tail(t, room.max(font), max_lines, |s| measure.text_extents(s).map(|e| e.x_advance()).unwrap_or(0.0))
+        }
+        None => Vec::new(),
+    };
+    let rgba = draw_captions(&lines, width, height, font, style).map_err(|e| e.to_string())?;
+    write_kci(path, width, height, &rgba).map_err(|e| e.to_string())
+}
+
 /// Cairo's pixels (premultiplied, native-endian ARGB) as RGBA with straight alpha.
 pub fn straight_rgba(data: &[u8], stride: usize, width: u32, height: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(width as usize * height as usize * 4);
@@ -182,6 +324,45 @@ mod tests {
         let rgba = straight_rgba(&p.to_ne_bytes(), 4, 1, 1);
         assert_eq!(rgba, vec![255, 0, 0, 128]);
         assert_eq!(straight_rgba(&0u32.to_ne_bytes(), 4, 1, 1), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn captions_wrap_to_two_lines_and_keep_what_was_said_last() {
+        // a character is 1 wide here
+        let m = |s: &str| s.chars().count() as f64;
+        assert_eq!(wrap_tail("e o borrow checker", 40.0, 2, m), ["e o borrow checker"]);
+        assert_eq!(wrap_tail("e o borrow checker garante isso", 20.0, 2, m), ["e o borrow checker", "garante isso"]);
+        // more than two lines: the end, after "…", every line within the width
+        let long = "então o compilador sabe quanto tempo cada referência vive e o borrow checker garante isso";
+        let lines = wrap_tail(long, 30.0, 2, m);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with('…') && lines[1].ends_with("garante isso"), "{lines:?}");
+        assert!(lines.iter().all(|l| m(l) <= 30.0), "{lines:?}");
+        // a word wider than a line is cut where it must
+        assert_eq!(wrap_tail("abcdefghij", 4.0, 3, m), ["abcd", "efgh", "ij"]);
+        assert!(wrap_tail("   ", 10.0, 2, m).is_empty());
+        // two lines when the place holds them; one, smaller, in a low one
+        assert_eq!(caption_metrics(180.0, 36.0), (36.0, 2));
+        assert_eq!(caption_metrics(80.0, 36.0), (36.0, 1));
+        let (f, n) = caption_metrics(40.0, 36.0);
+        assert!(n == 1 && f < 20.0, "{f}");
+    }
+
+    #[test]
+    fn captions_are_white_on_the_dark_band_at_the_bottom_and_clear_elsewhere() {
+        let (w, h) = (800u32, 180u32);
+        let lines = vec!["e o borrow checker".to_string()];
+        let rgba = draw_captions(&lines, w, h, 36.0, crate::scenes::CaptionStyle::Band).unwrap();
+        let at = |x: u32, y: u32| &rgba[((y * w + x) * 4) as usize..((y * w + x) * 4 + 4) as usize];
+        assert_eq!(at(400, 10)[3], 0, "over the band: clear (the video shows)");
+        assert_eq!(at(400, 175), [11, 12, 16, 255], "the band, #0b0c10, opaque");
+        assert_eq!(at(5, 175)[3], 0, "the band is as wide as the text, centred");
+        let white = (0..w).any(|x| (130..170).any(|y| at(x, y)[..3] == [255, 255, 255]));
+        assert!(white, "the text is white");
+        // nothing to say: all clear; outlined: no band
+        assert!(draw_captions(&[], w, h, 36.0, crate::scenes::CaptionStyle::Band).unwrap().chunks(4).all(|p| p[3] == 0));
+        let outlined = draw_captions(&lines, w, h, 36.0, crate::scenes::CaptionStyle::Outline).unwrap();
+        assert_eq!(outlined[((175 * w + 400) * 4 + 3) as usize], 0, "no band under an outline");
     }
 
     #[test]

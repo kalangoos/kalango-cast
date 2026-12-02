@@ -21,8 +21,8 @@ use crate::groups::Row;
 use crate::model::{Profile, SourceList};
 use crate::planned::{caps, page_root, wrap};
 use crate::scenes::{
-    canvas_of, full, BackgroundBlur, ChromaKey, Collection, ColorFix, Mask, Placement, SceneDef, SceneLayer, SceneSource, Scenes, BLUR_STRENGTH,
-    CANVAS, MAX_LAYERS,
+    canvas_of, full, BackgroundBlur, CaptionStyle, ChromaKey, Collection, ColorFix, Mask, Placement, SceneDef, SceneLayer, SceneSource, Scenes,
+    BLUR_STRENGTH, CANVAS, MAX_LAYERS,
 };
 use crate::ui::widgets::{hbox, icon, label, line_height, vbox};
 use cast_core::Format;
@@ -70,6 +70,7 @@ enum Gesture {
     Temperature,
     Contrast,
     BlurStrength,
+    CaptionSize,
 }
 
 /// A guide the layer snapped to, canvas px: a vertical line at x or a horizontal one at y.
@@ -559,6 +560,50 @@ impl Editor {
         });
     }
 
+    /// The captions layer's style: the dark band or an outline, and the text's size.
+    fn caption_style(self: &Rc<Self>, style: CaptionStyle, size: u32) -> gtk::Popover {
+        let pop = gtk::Popover::new();
+        let b = vbox(8);
+        b.set_margin_top(8);
+        b.set_margin_bottom(8);
+        b.set_margin_start(8);
+        b.set_margin_end(8);
+        b.set_size_request(240, -1);
+        let names: Vec<&str> = CaptionStyle::ALL.iter().map(|s| tr(s.title())).collect();
+        let me = self.clone();
+        let (seg, btns) = crate::ui::widgets::segmented(&names, move |i| {
+            let Some(&st) = CaptionStyle::ALL.get(i) else { return };
+            me.edit_layer(|l| {
+                if let SceneSource::Captions { style, .. } = &mut l.source {
+                    *style = st;
+                }
+            });
+        });
+        if let Some(k) = CaptionStyle::ALL.iter().position(|s| *s == style) {
+            btns[k].set_active(true);
+        }
+        b.append(&seg);
+        b.append(&label(tr("Text size (px on the canvas)"), &["t11", "muted"]));
+        let range = crate::scenes::CAPTION_SIZES;
+        let sc = gtk::Scale::with_range(gtk::Orientation::Horizontal, f64::from(*range.start()), f64::from(*range.end()), 1.0);
+        sc.set_value(f64::from(size));
+        sc.set_draw_value(true);
+        let me = self.clone();
+        sc.connect_value_changed(move |sc| {
+            let v = sc.value().round() as u32;
+            me.edit_layer_in(Some(Gesture::CaptionSize), |l| {
+                if let SceneSource::Captions { size, .. } = &mut l.source {
+                    *size = v;
+                }
+            });
+        });
+        b.append(&sc);
+        let note = wrap(tr("At most two lines, at the bottom of the layer's place in each format; what was said last stays."), &["t11", "muted"]);
+        b.append(&note);
+        pop.set_child(Some(&b));
+        pop
+    }
+
     /// The layers picked: the one the inspector shows and the others Ctrl+click added (none when a group is picked).
     fn picked(&self) -> Vec<usize> {
         let mut v: Vec<usize> = self.layer.get().into_iter().chain(self.more.borrow().iter().copied()).collect();
@@ -963,6 +1008,10 @@ impl Editor {
         let others = gtk::gio::Menu::new();
         others.append(Some(tr("Picture…")), Some("ed.add-picture"));
         others.append(Some(tr("Name tag…")), Some("ed.add-tag"));
+        // one captions layer a scene (the captions are one)
+        if !layers.iter().any(|l| matches!(l.source, SceneSource::Captions { .. })) {
+            others.append(Some(tr("Live captions")), Some("ed.add-captions"));
+        }
         let all = gtk::gio::Menu::new();
         all.append_section(None, &menu);
         all.append_section(None, &cams);
@@ -980,6 +1029,7 @@ impl Editor {
         // another layer (or scene, or profile) than the fields showed: every field shows it, whatever was typed
         let target = Some((self.profile.get(), si, (self.layer.get(), self.group.get())));
         let force = self.shown.replace(target) != target || self.force_fields.replace(false);
+        w.details.set_tooltip_text(None);
         match &picked {
             Some(l) => {
                 w.name.set_label(&l.title());
@@ -989,6 +1039,10 @@ impl Editor {
                 } else {
                     self.details(&l.source)
                 });
+                // (the line is short: the whole of why a captions layer shows nothing is its tooltip)
+                if matches!(l.source, SceneSource::Captions { .. }) && !crate::caption_layer::is_on() {
+                    w.details.set_tooltip_text(Some(tr("The captions are off: nothing shows. Turn them on on the Captions page.")));
+                }
                 let place = l.place_in(f);
                 let p = Placement::ALL.iter().position(|p| p.rect_in(canvas_of(f)) == place).unwrap_or(Placement::ALL.len());
                 w.anchor.set_selected(p as u32);
@@ -1043,7 +1097,7 @@ impl Editor {
         self.filling.set(false);
     }
 
-    /// What the inspector says of a source (a screen: its size and rate).
+    /// What the inspector says of a source (a screen: its size and rate; the captions: why they show nothing).
     fn details(&self, s: &SceneSource) -> String {
         match s {
             SceneSource::Monitor { connector } => match self.sources.borrow().monitors.iter().find(|m| &m.connector == connector) {
@@ -1065,6 +1119,10 @@ impl Editor {
             },
             SceneSource::Picture { file } => trf("Picture · {file}", &[("file", safe(&crate::layer_images::file_name(file)))]),
             SceneSource::NameTag { subtitle, .. } => trf("Name tag · {text}", &[("text", safe(subtitle))]),
+            SceneSource::Captions { style, size } if crate::caption_layer::is_on() => {
+                trf("What is said, burned in · {style} · {size} px", &[("style", tr(style.title()).to_string()), ("size", size.to_string())])
+            }
+            SceneSource::Captions { .. } => tr("Captions off: turn them on on the Captions page").to_string(),
         }
     }
 
@@ -1091,6 +1149,9 @@ impl Editor {
         t.set_hexpand(true);
         t.set_margin_start(8);
         row.append(&t);
+        if matches!(l.source, SceneSource::Captions { .. }) && !crate::caption_layer::is_on() {
+            row.set_tooltip_text(Some(tr("The captions are off: nothing shows. Turn them on on the Captions page.")));
+        }
         let eye = gtk::Button::builder().child(&icon(if l.visible { "eye" } else { "eyeoff" }, 14, &["muted"])).css_classes(["ed-eye"]).build();
         eye.set_tooltip_text(Some(if l.visible { tr("Hide: a hidden layer is not recorded") } else { tr("Show") }));
         eye.set_sensitive(editable);
@@ -1128,8 +1189,10 @@ impl Editor {
                 let group_label =
                     if n > 1 { trf("Group the {n} layers (Ctrl+G)", &[("n", n.to_string())]) } else { tr("Group (Ctrl+G)").to_string() };
                 menu.append(Some(&group_label), Some("ed.group"));
-                if matches!(me.layers().get(i).map(|l| &l.source), Some(SceneSource::NameTag { .. })) {
-                    menu.append(Some(tr("Edit the name tag…")), Some("ed.edit-tag"));
+                match me.layers().get(i).map(|l| &l.source) {
+                    Some(SceneSource::NameTag { .. }) => menu.append(Some(tr("Edit the name tag…")), Some("ed.edit-tag")),
+                    Some(SceneSource::Captions { .. }) => menu.append(Some(tr("Caption style…")), Some("ed.caption-style")),
+                    _ => {}
                 }
                 menu.append(Some(tr("Rename…")), Some("ed.rename-layer"));
                 menu.append(Some(tr("Move up")), Some("ed.layer-up"));
@@ -1246,7 +1309,8 @@ impl Editor {
     }
 
     /// Adds a layer showing `source` where its kind goes: a picture under everything filling the canvas (a
-    /// background), a name tag at the bottom left, a camera in a corner; a screen or a window fills the canvas when it is the first, else a corner. Never inside a group.
+    /// background), a name tag at the bottom left, the captions in a band across the bottom of each format, a camera in
+    /// a corner; a screen or a window fills the canvas when it is the first, else a corner. Never inside a group.
     fn add_layer(self: &Rc<Self>, source: SceneSource) {
         let si = self.scene.get();
         let mut added = None;
@@ -1256,9 +1320,11 @@ impl Editor {
                 return false;
             }
             let (tw, th) = crate::layer_images::TAG;
+            let (cap_place, cap_places) = crate::scenes::caption_places();
             let (at, place, places) = match &source {
                 SceneSource::Picture { .. } => (0, Placement::Full.rect(), Default::default()),
                 SceneSource::NameTag { .. } => (s.layers.len(), Rect { x: 48, y: CANVAS.1 - 48 - th, width: tw, height: th }, Default::default()),
+                SceneSource::Captions { .. } => (s.layers.len(), cap_place, cap_places),
                 _ if s.layers.is_empty() => (0, Placement::Full.rect(), Default::default()),
                 _ => (s.layers.len(), Placement::CornerBottomRight.rect(), Default::default()),
             };
@@ -1553,6 +1619,7 @@ fn kind_icon(s: &SceneSource) -> &'static str {
         SceneSource::Camera { .. } => "camera",
         SceneSource::Picture { .. } => "image",
         SceneSource::NameTag { .. } => "text",
+        SceneSource::Captions { .. } => "captions",
     }
 }
 
@@ -2397,6 +2464,21 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             e.layer.set(None);
             e.group.set(None);
             e.more.borrow_mut().clear();
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "add-captions",
+        None,
+        Box::new(move |_| e.add_layer(SceneSource::Captions { style: CaptionStyle::Band, size: crate::scenes::CAPTION_SIZE })),
+    );
+    let e = ed.clone();
+    action(
+        "caption-style",
+        None,
+        Box::new(move |_| {
+            let Some(SceneSource::Captions { style, size }) = e.layer.get().and_then(|i| e.layers().get(i).map(|l| l.source.clone())) else { return };
+            popup_at(&e.caption_style(style, size), &e.w.name, 40.0, 16.0);
         }),
     );
     let e = ed.clone();

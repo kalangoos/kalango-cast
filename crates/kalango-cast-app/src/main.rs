@@ -5,6 +5,7 @@ mod after_recording;
 mod app;
 mod audio;
 mod broadcast;
+mod caption_layer;
 mod captions;
 mod client;
 mod control;

@@ -337,6 +337,7 @@ fn build(application: &gtk::Application) {
         preview_timer: RefCell::new(None),
     });
     app.wire();
+    app.wire_captions();
     if let Some(note) = app.w.scenes_note.clone() {
         eprintln!("kalango-cast-app: {note}");
         app.model.borrow_mut().notice = Some(note);
@@ -372,6 +373,25 @@ fn build(application: &gtk::Application) {
 }
 
 impl App {
+    /// The captions burned into the video: the pictures drawn again go to the engine (`scene.picture`, with the secret
+    /// of the daemon this app spawned: it reads them again and shows them from its next frame); the editor says again
+    /// why a captions layer shows nothing when the captions are turned on or off.
+    fn wire_captions(self: &Rc<Self>) {
+        let (socket, secret) = (self.socket.clone(), self.secret.clone());
+        crate::caption_layer::set_notify(move |paths| {
+            let Some(s) = secret.lock().ok().and_then(|s| s.clone()) else { return };
+            let socket = socket.clone();
+            let _ = std::thread::Builder::new().name("cast-captions".into()).spawn(move || {
+                // (each call reads the files as they are then: two calls crossing show the newest either way)
+                if let Err(e) = client::call(&socket, "scene.picture", json!({"secret": s, "paths": paths}), Duration::from_secs(3)) {
+                    eprintln!("{}: {}", tr("Live captions"), e.message());
+                }
+            });
+        });
+        let editor = self.w.scene_editor.clone();
+        crate::caption_layer::on_state(move || editor.refresh());
+    }
+
     fn wire(self: &Rc<Self>) {
         self.wire_live_picture();
         let app = self.clone();
@@ -622,6 +642,8 @@ impl App {
         let daemon_ready = matches!(msg, Msg::DaemonReady);
         let profile_changed = matches!(msg, Msg::SelectProfile(_));
         let effects = self.model.borrow_mut().update(msg);
+        // a recording starting or running keeps its captions' pictures up to date (a preview's otherwise)
+        crate::caption_layer::set_recording(!self.model.borrow().can_configure());
         if daemon_ready {
             self.refresh_sources();
         }
@@ -1041,8 +1063,9 @@ impl App {
                 return Ok(None);
             }
             let scene = editor.and_then(|i| c.scenes.get(i)).or(c.current()).ok_or_else(|| tr("There is no scene to record").to_string())?;
-            let formats = if editor.is_some() { cast_core::Format::ALL.iter().map(|f| f.name()).collect() } else { c.format_names() };
-            crate::scenes::resolve(scene, &sources).map(|v| Some((v, formats)))
+            let formats = if editor.is_some() { cast_core::Format::ALL.to_vec() } else { c.formats_made() };
+            let names = formats.iter().map(|f| f.name()).collect();
+            crate::scenes::resolve(scene, &sources, &formats, crate::scenes::Purpose::Preview).map(|v| Some((v, names)))
         })
     }
 
