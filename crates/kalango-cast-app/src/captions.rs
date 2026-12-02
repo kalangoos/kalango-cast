@@ -1043,6 +1043,7 @@ mod tests {
     #[test]
     #[ignore = "needs kalango-agente, the LFM3-Audio model, KALANGO_CAST_RUNAWAY and KALANGO_CAST_FALA"]
     fn the_real_model_running_on_is_cut_and_the_next_piece_is_written() {
+        let _alone = model_alone();
         let bin = transcriber().expect("kalango-agente");
         let read = |var: &str| -> Vec<f32> {
             let raw = std::fs::read(std::env::var(var).expect(var)).unwrap();
@@ -1116,6 +1117,7 @@ mod tests {
     #[test]
     #[ignore = "needs a recording of speech: KALANGO_CAST_FALA (and KALANGO_AGENTE for the model)"]
     fn real_speech_is_taken_and_written() {
+        let _alone = model_alone();
         let raw = std::fs::read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA")).unwrap();
         let pcm: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         assert!(is_speech_like(&pcm), "real speech is speech");
@@ -1163,13 +1165,24 @@ mod tests {
         assert!(!is_speech_like(&chord.iter().map(|c| c * k).collect::<Vec<_>>()), "the music alone");
         assert!(!is_speech_like(&pink.iter().map(|c| c * k).collect::<Vec<_>>()), "the noise alone");
         if let Some(bin) = transcriber() {
-            let (text, took) = transcribe(&bin, &pcm, "en").unwrap();
+            // a folder of its own (another test asking the model at the same time never sees this piece)
+            let dir = std::env::temp_dir().join(format!("kalango-cast-real-speech-{}", std::process::id()));
+            let (text, took) = transcribe_in(&dir, &bin, &pcm, "en").unwrap();
             eprintln!("texto: {text:?} em {took:?}");
             assert!(text.is_some(), "the model writes it");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
     const S: u64 = 1_000_000_000;
+
+    /// The tests that ask the real model take it one at a time: it answers one request at a time, so one test's piece
+    /// would wait behind another's (and the times a test checks would be the other's).
+    fn model_alone() -> std::sync::MutexGuard<'static, ()> {
+        static MODEL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// A look at "/v/a.mp4": recording since `since` s (its start or last resume), `media` s in, taken at `at` s.
     fn look(since: f64, media: f64, at: f64) -> Look {
@@ -1385,10 +1398,12 @@ mod tests {
     }
 
     /// The real local voice model (LFM3-Audio through kalango-agente), when it is installed: a piece is transcribed and
-    /// its file does not stay behind. `KALANGO_AGENTE=… cargo test -p kalango-cast-app captions -- --ignored`.
+    /// its file does not stay behind. All the tests with the real model: `KALANGO_AGENTE=… KALANGO_CAST_FALA=…
+    /// KALANGO_CAST_RUNAWAY=… KALANGO_CAST_CORPUS=… cargo test -p kalango-cast-app captions -- --ignored`.
     #[test]
     #[ignore = "needs kalango-agente and the LFM3-Audio model"]
     fn the_local_model_transcribes_a_piece() {
+        let _alone = model_alone();
         let bin = transcriber().expect("kalango-agente");
         let pcm: Vec<f32> = (0..RATE * PIECE_S)
             .flat_map(|i| {
@@ -1396,12 +1411,13 @@ mod tests {
                 [v, v]
             })
             .collect();
-        let (text, took) = transcribe(&bin, &pcm, "pt").unwrap();
+        // a folder of its own: the other tests that ask the model (at the same time, in this process) never count here
+        let dir = std::env::temp_dir().join(format!("kalango-cast-local-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (text, took) = transcribe_in(&dir, &bin, &pcm, "pt").unwrap();
         println!("texto: {text:?} em {took:?}");
-        let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("kalango-cast");
-        let mine = format!("legenda-{}-", std::process::id());
-        let left = std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&mine)).count()).unwrap_or(0);
-        assert_eq!(left, 0, "the piece of sound is deleted");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Each piece (raw float stereo 48 kHz, `*.f32`) in the folders of KALANGO_CAST_CORPUS (separated by `:`) through
@@ -1411,6 +1427,7 @@ mod tests {
     #[test]
     #[ignore = "needs a corpus (KALANGO_CAST_CORPUS), kalango-agente and the LFM3-Audio model"]
     fn a_corpus_through_the_gate_and_the_model() {
+        let _alone = model_alone();
         let bin = transcriber().expect("kalango-agente");
         let dirs = std::env::var("KALANGO_CAST_CORPUS").expect("KALANGO_CAST_CORPUS");
         let langs = std::env::var("KALANGO_CAST_LANGS").unwrap_or_else(|_| "pt".into());
