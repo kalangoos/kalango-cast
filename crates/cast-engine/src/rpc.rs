@@ -92,6 +92,55 @@ pub fn peer_cred(stream: &UnixStream) -> Option<(u32, u32)> {
     (r == 0).then_some((cred.pid as u32, cred.uid))
 }
 
+/// Linux's `SO_PEERPIDFD` (6.5 and later; the generic value, which x86-64 and aarch64 use): a pidfd for the peer's
+/// process as it was when it connected.
+const SO_PEERPIDFD: libc::c_int = 77;
+
+/// A pidfd for the process at the other end of `stream` (`SO_PEERPIDFD`); `None` on a kernel before 6.5.
+fn peer_pidfd(stream: &UnixStream) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let mut fd: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes (one int) into `fd`; the stream is a connected Unix socket.
+    let r = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, SO_PEERPIDFD, (&mut fd as *mut libc::c_int).cast(), &mut len) };
+    // SAFETY: on success the kernel gave us a new descriptor, which nothing else owns.
+    (r == 0 && fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// Whether the process a pidfd names is still there (a zombie still holds its pid, so it counts).
+fn pidfd_alive(fd: &std::os::fd::OwnedFd) -> bool {
+    // SAFETY: pidfd_send_signal with signal 0 only checks that the process exists and may be signalled; the
+    // descriptor is a pidfd we own, and no siginfo is passed.
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), 0, std::ptr::null::<libc::siginfo_t>(), 0) == 0 }
+}
+
+/// The process at the other end of a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub pid: u32,
+    pub uid: u32,
+    /// When it started (clock ticks since boot), when known for sure: with its pid, who it is.
+    pub start: Option<u64>,
+}
+
+/// Who is at the other end of `stream`: its uid and pid (`SO_PEERCRED`, as when it connected) and when that process
+/// started (`/proc/<pid>/stat`). /proc names a pid, not a process: had the peer ended and its pid gone to another
+/// process, the start read would be the other's. With a pidfd of the very process that connected (`SO_PEERPIDFD`), the
+/// start is kept only if that process is still alive after the read (then the pid was still its own, and /proc spoke
+/// of it); without one (a kernel before 6.5), it is taken as read.
+pub fn peer_process(stream: &UnixStream) -> Option<Peer> {
+    let (pid, uid) = peer_cred(stream)?;
+    let pidfd = peer_pidfd(stream);
+    let start = process_start(pid);
+    Some(Peer { pid, uid, start: still_theirs(start, pidfd.as_ref().map(pidfd_alive)) })
+}
+
+/// The start read from /proc, kept unless the process that connected was gone after the read (`alive_after`: `None`
+/// when there is no pidfd to tell).
+fn still_theirs(start: Option<u64>, alive_after: Option<bool>) -> Option<u64> {
+    start.filter(|_| alive_after != Some(false))
+}
+
 /// Compares two secrets without stopping at the first different byte (the length is not secret).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -305,8 +354,8 @@ pub struct ConnCtx {
     uid: Option<u32>,
     /// The peer's process (`SO_PEERCRED`): who asked for a recording the person approves.
     pid: Option<u32>,
-    /// When that process started (`/proc/<pid>/stat`): with the pid, who it is (a pid given again to another process
-    /// later is another one).
+    /// When that process started (`/proc/<pid>/stat`, checked against a pidfd: see [`peer_process`]): with the pid,
+    /// who it is (a pid given again to another process later is another one).
     start: Option<u64>,
     out: SharedOut,
 }
@@ -1476,10 +1525,9 @@ impl Daemon {
                 continue;
             }
             let d = self.clone();
-            let cred = peer_cred(&conn);
             let spawned = std::thread::Builder::new().name("cast-rpc".into()).spawn(move || {
                 // the connection's end is counted whatever happens in it (a panic must not leak the slot)
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.client(conn, cred)));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.client(conn)));
                 d.active.fetch_sub(1, Ordering::AcqRel);
             });
             if spawned.is_err() {
@@ -1488,14 +1536,16 @@ impl Daemon {
         }
     }
 
-    fn client(&self, conn: UnixStream, cred: Option<(u32, u32)>) {
+    fn client(&self, conn: UnixStream) {
         let Ok(clone) = conn.try_clone() else { return };
         let out: SharedOut = Arc::new(Mutex::new(clone));
+        // who is at the other end: the process (pid and start) a person's approval is for
+        let peer = peer_process(&conn);
         let ctx = ConnCtx {
             id: self.next_conn.fetch_add(1, Ordering::Relaxed),
-            uid: cred.map(|c| c.1),
-            pid: cred.map(|c| c.0),
-            start: cred.and_then(|c| process_start(c.0)),
+            uid: peer.map(|p| p.uid),
+            pid: peer.map(|p| p.pid),
+            start: peer.and_then(|p| p.start),
             out: out.clone(),
         };
         // a panic while serving ends this connection only, and it stops being the handler
@@ -2996,6 +3046,56 @@ mod tests {
     }
 
     /// A daemon started by hand (no secret) has no handler: the code goes to its terminal, and whoever holds it decides.
+    /// Who asks, over the real socket: the connection's process by its pid and its real start (read when it connected),
+    /// so an approval is for that very process. The same process, on another connection, uses it.
+    #[test]
+    fn who_asks_over_the_real_socket_is_this_very_process() {
+        let dir = scratch("peer-start");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let (d, log) = daemon(Consent::Ask);
+        let d = Arc::new(d);
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let params = start_params(&dir.join("a.mp4"));
+        assert_eq!(request(&sock, "record.start", params.clone()).unwrap()["error"]["code"], CONSENT_REQUIRED);
+        let me = std::process::id();
+        let start = process_start(me).expect("this process's start");
+        assert_eq!(lock(&d.pending).as_ref().and_then(|p| p.requester), Some((me, start)), "this process, by pid and start");
+        assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
+        // a reused pid (another start) would not be it; this process is
+        let r = request(&sock, "record.start", params).unwrap();
+        assert_ne!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The peer of a connection: pid, uid and start of the process at the other end, the start kept only while a pidfd
+    /// (Linux 6.5+) says that process is still the one holding the pid.
+    #[test]
+    fn the_peer_is_known_by_pid_uid_and_start_and_a_gone_one_has_no_start() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let me = std::process::id();
+        assert_eq!(peer_process(&a), Some(Peer { pid: me, uid: my_uid(), start: process_start(me) }));
+        if let Some(fd) = peer_pidfd(&a) {
+            assert!(pidfd_alive(&fd), "this process is alive");
+        }
+        // a process that ended (and was reaped): its pidfd says it is gone
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        // SAFETY: pidfd_open with a live child's pid and no flags; on success the new descriptor is ours.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) } as libc::c_int;
+        assert!(raw >= 0, "pidfd_open (Linux 5.3+)");
+        // SAFETY: `raw` is the new descriptor pidfd_open gave us, owned by nothing else.
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+        assert!(pidfd_alive(&fd));
+        let _ = (child.kill(), child.wait());
+        assert!(!pidfd_alive(&fd), "gone");
+        // the start read is kept unless the pidfd says the process was gone after the read
+        assert_eq!(still_theirs(Some(7), Some(true)), Some(7));
+        assert_eq!(still_theirs(Some(7), None), Some(7), "no pidfd (an older kernel): as read");
+        assert_eq!(still_theirs(Some(7), Some(false)), None, "its pid may be another process's now");
+        assert_eq!(still_theirs(None, Some(true)), None);
+    }
+
     #[test]
     fn without_a_secret_the_terminal_gets_the_code() {
         let dir = scratch("fallback");
