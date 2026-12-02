@@ -65,6 +65,9 @@ const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
 const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
 const GL_LINEAR: GLint = 0x2601;
+const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
+const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
+const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
 const GL_DRAW_FRAMEBUFFER: GLenum = 0x8CA9;
 const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
@@ -207,6 +210,7 @@ struct LayerProgram {
     mask_dir: GLint,
     key: GLint,
     grade: GLint,
+    picture: GLint,
 }
 
 /// The shape a layer is cut to; sizes in canvas pixels.
@@ -237,11 +241,22 @@ pub struct LayerEffects {
     pub temperature: f32,
     /// -100 (flat grey) to 100 (twice the contrast), around mid-grey.
     pub contrast: f32,
+    /// The texture is a picture with its own transparency (premultiplied alpha, see [`GlContext::picture_texture`]):
+    /// what it leaves transparent shows what is under it. False for frames of the screen, whose fourth byte is padding:
+    /// they are opaque.
+    pub picture_alpha: bool,
 }
 
 impl LayerEffects {
-    pub const NONE: LayerEffects =
-        LayerEffects { trim: [0; 4], rotation_deg: 0.0, mask: LayerMask::None, chroma_key: None, temperature: 0.0, contrast: 0.0 };
+    pub const NONE: LayerEffects = LayerEffects {
+        trim: [0; 4],
+        rotation_deg: 0.0,
+        mask: LayerMask::None,
+        chroma_key: None,
+        temperature: 0.0,
+        contrast: 0.0,
+        picture_alpha: false,
+    };
 }
 
 impl Default for LayerEffects {
@@ -275,8 +290,9 @@ void main() {
 \0";
 
 // mask: kind (0 none, 1 rectangle, 2 ellipse, 3 gradient), radius, feather; mask_dir: the gradient's direction;
-// key: the key colour's chroma (Cb, Cr, BT.709), the tolerance, 1 when keying; grade: red gain, blue gain, contrast.
-// A keyed colour within the tolerance of the key goes transparent, wholly kept 0.08 past it (a soft edge); up to 0.1
+// key: the key colour's chroma (Cb, Cr, BT.709), the tolerance, 1 when keying; grade: red gain, blue gain, contrast;
+// picture: 1 when the texture's alpha is the picture's (premultiplied: its colour is divided back before the effects,
+// and its alpha joins the layer's), 0 for frames (opaque, whatever their padding byte holds). A keyed colour within the tolerance of the key goes transparent, wholly kept 0.08 past it (a soft edge); up to 0.1
 // past it, it loses its colour toward grey (the key's spill on edges and hair).
 const LAYER_FS: &str = "#version 450 core
 uniform sampler2D tex;
@@ -286,6 +302,7 @@ uniform vec4 mask;
 uniform vec2 mask_dir;
 uniform vec4 key;
 uniform vec3 grade;
+uniform float picture;
 in vec2 uv;
 in vec2 lp;
 out vec4 color;
@@ -293,8 +310,13 @@ float edge(float d, float feather) {
     return clamp((0.5 - d) / max(feather, 1.0), 0.0, 1.0);
 }
 void main() {
-    vec3 c = texture(tex, uv).rgb;
+    vec4 t = texture(tex, uv);
+    vec3 c = t.rgb;
     float a = alpha;
+    if (picture > 0.5) {
+        c = t.a > 0.0 ? t.rgb / t.a : vec3(0.0);
+        a *= t.a;
+    }
     if (key.w > 0.5) {
         vec2 chroma = vec2(dot(c, vec3(-0.1146, -0.3854, 0.5)), dot(c, vec3(0.5, -0.4542, -0.0458)));
         float off = distance(chroma, key.xy) - key.z;
@@ -820,6 +842,7 @@ impl GlContext {
                     mask_dir: loc("mask_dir\0"),
                     key: loc("key\0"),
                     grade: loc("grade\0"),
+                    picture: loc("picture\0"),
                 }
             };
             self.layer = Some(made);
@@ -890,6 +913,7 @@ impl GlContext {
             (gl.Uniform2f)(p.mask_dir, dir[0], dir[1]);
             (gl.Uniform4f)(p.key, key[0], key[1], key[2], key[3]);
             (gl.Uniform3f)(p.grade, grade[0], grade[1], grade[2]);
+            (gl.Uniform1f)(p.picture, if effects.picture_alpha { 1.0 } else { 0.0 });
             (gl.Uniform1i)(p.tex, 0);
             (gl.ActiveTexture)(GL_TEXTURE0);
             (gl.BindTexture)(GL_TEXTURE_2D, src);
@@ -935,9 +959,36 @@ impl GlContext {
             (self.gl.TexStorage2D)(GL_TEXTURE_2D, 1, GL_RGBA8, width as GLsizei, height as GLsizei);
             (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            // a stretched layer's edge is its own, not the far edge's wrapped round (a picture's transparent side would
+            // take the colour of its other side)
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             (self.gl.BindTexture)(GL_TEXTURE_2D, 0);
         }
         tex
+    }
+
+    /// A new texture holding a `width` × `height` picture: `rgba` rows top to bottom, its alpha premultiplied (drawn with
+    /// [`LayerEffects::picture_alpha`]). Uploaded once; the driver copies it to the GPU.
+    pub fn picture_texture(&self, width: u32, height: u32, rgba: &[u8]) -> Result<GLuint, GlError> {
+        if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+            return Err(err("a picture's pixels do not match its size"));
+        }
+        let tex = self.create_texture(width, height);
+        // SAFETY: the context is current; rgba holds width × height × 4 bytes (checked above), read as tight rows.
+        let e = unsafe {
+            (self.gl.BindTexture)(GL_TEXTURE_2D, tex);
+            (self.gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 4);
+            (self.gl.PixelStorei)(GL_UNPACK_ROW_LENGTH, 0);
+            (self.gl.TexSubImage2D)(GL_TEXTURE_2D, 0, 0, 0, width as GLsizei, height as GLsizei, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr().cast());
+            (self.gl.BindTexture)(GL_TEXTURE_2D, 0);
+            (self.gl.GetError)()
+        };
+        if e != 0 {
+            self.delete_texture(tex);
+            return Err(err(format!("GL error {e:#x}")));
+        }
+        Ok(tex)
     }
 
     pub fn delete_texture(&self, tex: GLuint) {
@@ -987,6 +1038,8 @@ impl GlContext {
             (self.gl.EGLImageTargetTexture2DOES)(GL_TEXTURE_2D, image);
             (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             (self.gl.BindTexture)(GL_TEXTURE_2D, 0);
         }
         // PipeWire keeps a small pool; past it, forget the oldest (a renegotiation made new buffers)
@@ -1430,6 +1483,76 @@ mod tests {
         assert_eq!(px(&out, 64, 32, 32), (0, 0, 0));
     }
 
+    /// On the GPU: a picture's transparency shows what is under it (straight alpha in the file, premultiplied in the
+    /// texture, blended as such), with no dark edge where it is stretched, while a frame of the screen stays opaque
+    /// whatever its padding byte holds.
+    #[test]
+    fn a_picture_shows_what_its_transparent_parts_leave_under_it() {
+        let Some(mut g) = gpu() else { return };
+        let canvas = g.create_texture(32, 32);
+        let under = |g: &mut GlContext| {
+            g.clear(canvas, 32, 32, [0.0, 0.0, 0.0, 1.0]).unwrap();
+            // red, as a frame of the screen comes: its fourth byte is padding (0 here), yet it covers what is under it
+            let red = picture(g, 8, 8, &solid(8, 8, [0, 0, 255, 0]));
+            g.draw_layer(red, 8, 8, None, canvas, 32, 32, rect(0, 0, 32, 32), 1.0, &LayerEffects::NONE).unwrap();
+            g.delete_texture(red);
+        };
+        // a 32 × 32 picture (RGBA, straight alpha) of four quadrants: opaque blue, blue at half, a green fully transparent,
+        // white at a quarter
+        let mut pic = Vec::new();
+        for y in 0..32 {
+            for x in 0..32 {
+                pic.extend_from_slice(match (x < 16, y < 16) {
+                    (true, true) => &[0u8, 0, 255, 255],
+                    (false, true) => &[0, 0, 255, 128],
+                    (true, false) => &[0, 255, 0, 0],
+                    (false, false) => &[255, 255, 255, 64],
+                });
+            }
+        }
+        cast_core::picture::premultiply(&mut pic);
+        let tex = g.picture_texture(32, 32, &pic).unwrap();
+        let alpha = LayerEffects { picture_alpha: true, ..LayerEffects::NONE };
+        under(&mut g);
+        g.draw_layer(tex, 32, 32, None, canvas, 32, 32, rect(0, 0, 32, 32), 1.0, &alpha).unwrap();
+        let mut out = Vec::new();
+        g.read_bgra(canvas, 32, 32, &mut out);
+        let near = |(b, gr, r): (u8, u8, u8), (eb, eg, er): (u8, u8, u8)| b.abs_diff(eb) <= 2 && gr.abs_diff(eg) <= 2 && r.abs_diff(er) <= 2;
+        assert_eq!(px(&out, 32, 8, 8), (255, 0, 0), "opaque blue covers the red");
+        assert!(near(px(&out, 32, 24, 8), (128, 0, 127)), "blue at half over red: {:?}", px(&out, 32, 24, 8));
+        assert_eq!(px(&out, 32, 8, 24), (0, 0, 255), "a transparent pixel shows the red under it");
+        assert!(near(px(&out, 32, 24, 24), (64, 64, 255)), "white at a quarter over red: {:?}", px(&out, 32, 24, 24));
+        // the layer's opacity joins the picture's: blue at half, the layer at half, is blue at a quarter
+        under(&mut g);
+        g.draw_layer(tex, 32, 32, None, canvas, 32, 32, rect(0, 0, 32, 32), 0.5, &alpha).unwrap();
+        g.read_bgra(canvas, 32, 32, &mut out);
+        assert!(near(px(&out, 32, 24, 8), (64, 0, 191)), "blue at a quarter over red: {:?}", px(&out, 32, 24, 8));
+        g.delete_texture(tex);
+        // stretched: between an opaque white texel and a transparent black one, white at half (no grey edge)
+        let mut edge = vec![255, 255, 255, 255, 0, 0, 0, 0];
+        cast_core::picture::premultiply(&mut edge);
+        let tex = g.picture_texture(2, 1, &edge).unwrap();
+        under(&mut g);
+        g.draw_layer(tex, 2, 1, None, canvas, 32, 32, rect(0, 0, 32, 32), 1.0, &alpha).unwrap();
+        g.read_bgra(canvas, 32, 32, &mut out);
+        let (b, gr, r) = px(&out, 32, 16, 16);
+        assert!(r >= 250 && (110..=145).contains(&b) && (110..=145).contains(&gr), "the edge is white over red, not grey: ({b}, {gr}, {r})");
+        // its edges are its own: the transparent right side does not wrap round to the white left one
+        assert_eq!(px(&out, 32, 31, 16), (0, 0, 255), "the right edge shows the red under it");
+        assert_eq!(px(&out, 32, 0, 16), (255, 255, 255), "the left edge is white");
+        // a picture drawn as a frame (no picture alpha) is opaque, as frames are
+        let opaque = g.picture_texture(2, 1, &[0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        under(&mut g);
+        g.draw_layer(opaque, 2, 1, None, canvas, 32, 32, rect(0, 0, 32, 32), 1.0, &LayerEffects::NONE).unwrap();
+        g.read_bgra(canvas, 32, 32, &mut out);
+        assert_eq!(px(&out, 32, 16, 16), (0, 0, 0));
+        // pixels that do not match the size are refused
+        assert!(g.picture_texture(2, 2, &edge).is_err());
+        for t in [tex, opaque, canvas] {
+            g.delete_texture(t);
+        }
+    }
+
     /// On the GPU, by hand (`cargo test --release -p cast-encode layer_cost -- --ignored --nocapture`): what eight
     /// layers of 1920 × 1080 over a 1920 × 1080 canvas cost per frame, as the compositor draws them: plain, then with
     /// every effect on (turned, masked, keyed, adjusted, trimmed).
@@ -1448,8 +1571,17 @@ mod tests {
             chroma_key: Some(([0, 255, 0], 0.32)),
             temperature: -4.0,
             contrast: 6.0,
+            picture_alpha: false,
         };
-        for (what, fx) in [("plain", LayerEffects::NONE), ("every effect", all), ("plain", LayerEffects::NONE), ("every effect", all)] {
+        let picture = LayerEffects { picture_alpha: true, ..LayerEffects::NONE };
+        for (what, fx) in [
+            ("plain", LayerEffects::NONE),
+            ("every effect", all),
+            ("a picture", picture),
+            ("plain", LayerEffects::NONE),
+            ("every effect", all),
+            ("a picture", picture),
+        ] {
             let frame = |g: &mut GlContext| {
                 g.clear(canvas, w, h, [0.0, 0.0, 0.0, 1.0]).unwrap();
                 for _ in 0..8 {

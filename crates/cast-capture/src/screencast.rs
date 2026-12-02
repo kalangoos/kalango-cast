@@ -45,6 +45,8 @@ pub struct Window {
 pub struct Sources {
     pub monitors: Vec<Monitor>,
     pub windows: Vec<Window>,
+    /// The cameras PipeWire offers (see [`crate::cameras`]): not the compositor's, filled in by whoever lists.
+    pub cameras: Vec<crate::cameras::Camera>,
 }
 
 /// A started screencast: its PipeWire node, and its place and size (logical pixels) as the compositor says.

@@ -1,16 +1,19 @@
 //! Kalango Cast's capture: the screen through the compositor's `org.gnome.Mutter.ScreenCast` D-Bus API (niri
 //! implements it; the KalangoOS shell uses it the same way), whose PipeWire stream is consumed with DMA-BUF and
 //! explicit modifiers first (frames stay on the GPU; the fds are handed on, never mapped) and shared memory as the
-//! fallback; and the sound (desktop and microphone) as PipeWire capture streams.
+//! fallback; the cameras PipeWire offers (found in its registry, captured as the screen is); and the sound (desktop
+//! and microphone) as PipeWire capture streams.
 //!
 //! Every timestamp is `CLOCK_MONOTONIC` nanoseconds (see `cast_core::clock`).
 
 pub mod audio;
+pub mod cameras;
 pub mod guard;
 pub mod screencast;
 pub mod video;
 
 pub use audio::{AudioCapture, AudioSink, AudioTarget};
+pub use cameras::{Camera, CameraNode};
 pub use screencast::{Monitor, ScreenCast, Sources, Stream, Window};
 pub use video::{StreamFormat, VideoCapture, VideoSink};
 

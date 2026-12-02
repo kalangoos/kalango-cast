@@ -447,9 +447,11 @@ struct PreviewRun {
 
 impl PreviewRun {
     /// Whether it already captures every one of `sources` as asked (the same cursor, each window still the same app's):
-    /// showing them in another arrangement captures nothing new.
+    /// showing them in another arrangement captures nothing new. Pictures do not count: they are the person's own files.
     fn covers(&self, sources: &[Source], cursor: bool, windows: &[(u64, String)]) -> bool {
-        self.cursor == cursor && sources.iter().all(|s| self.shows.contains(s)) && windows.iter().all(|w| self.windows.iter().any(|mine| mine == w))
+        self.cursor == cursor
+            && sources.iter().filter(|s| s.needs_consent()).all(|s| self.shows.contains(s))
+            && windows.iter().all(|w| self.windows.iter().any(|mine| mine == w))
     }
 }
 
@@ -467,8 +469,24 @@ fn scene_preview_key(scene: &Scene, cursor: bool) -> String {
     format!("preview scene {scene:?} cursor={cursor}")
 }
 
-/// A scene's windows, by id: their app and title, as the compositor tells them.
-type SceneWindows = Vec<(u64, (String, String))>;
+/// What the compositor and PipeWire say about a request's sources, for the person to read and for the checks: its
+/// windows by id (their app and title) and its cameras by node (their name). A source they told nothing about shows
+/// its id or its node only.
+#[derive(Clone, Debug, Default)]
+struct Seen {
+    windows: Vec<(u64, (String, String))>,
+    cameras: Vec<(String, String)>,
+}
+
+impl Seen {
+    fn window(&self, id: u64) -> Option<(&str, &str)> {
+        self.windows.iter().find(|(i, _)| *i == id).map(|(_, (a, t))| (a.as_str(), t.as_str()))
+    }
+
+    fn camera(&self, node: &str) -> Option<&str> {
+        self.cameras.iter().find(|(n, _)| n == node).map(|(_, name)| name.as_str())
+    }
+}
 
 /// A scene's sources, each once.
 fn scene_sources(scene: &Scene) -> Vec<Source> {
@@ -995,6 +1013,16 @@ fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// Rejects a source whose names (a monitor's, a picture's path) hold control or invisible characters, or are too long.
+fn plain_source(source: &Source) -> Result<(), RpcError> {
+    match source {
+        Source::Monitor { connector } | Source::Area { connector, .. } => plain("source", connector),
+        Source::Image { path } => plain_max("path", &path.to_string_lossy(), MAX_PATH_CHARS),
+        Source::Camera { node } => plain("source", node),
+        Source::Window { .. } => Ok(()),
+    }
+}
+
 /// Validates `record.start`'s parameters into options.
 pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     let bad = |m: String| (-32602, m);
@@ -1006,9 +1034,7 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     if let Some(sc) = &scene {
         sc.check().map_err(bad)?;
         for l in &sc.layers {
-            if let Source::Monitor { connector } | Source::Area { connector, .. } = &l.source {
-                plain("source", connector)?;
-            }
+            plain_source(&l.source)?;
         }
     }
     let source: Source = match (&scene, params.get("source").filter(|v| !v.is_null())) {
@@ -1016,11 +1042,13 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
         (Some(sc), None) => sc.layers[0].source.clone(),
         (_, v) => serde_json::from_value(v.cloned().unwrap_or(Value::Null)).map_err(|e| bad(format!("source: {e}")))?,
     };
+    // a picture is a layer of a scene, never a recording of its own
+    if scene.is_none() && matches!(source, Source::Image { .. }) {
+        return Err(bad(tr("A picture is shown only as a layer of a scene").into()));
+    }
     let path_text = params.get("path").and_then(|p| p.as_str()).ok_or_else(|| bad("path".into()))?;
     plain_max("path", path_text, MAX_PATH_CHARS)?;
-    if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
-        plain("source", connector)?;
-    }
+    plain_source(&source)?;
     // one form of the path, used both for the recording and in the text the person approves (no `./`, no `//`)
     let path: PathBuf = Path::new(path_text).components().collect();
     if !path.is_absolute() {
@@ -1048,9 +1076,7 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
                 return Err(bad(tr("Every scene of a recording has its size").into()));
             }
             for l in &c.layers {
-                if let Source::Monitor { connector } | Source::Area { connector, .. } = &l.source {
-                    plain("source", connector)?;
-                }
+                plain_source(&l.source)?;
             }
         }
     }
@@ -1176,15 +1202,14 @@ fn audio_text(c: &Option<AudioChoice>) -> String {
 /// What the person is asked to approve, in words, built from the parsed request (what is shown is what runs).
 #[cfg(test)]
 fn describe(o: &RecordOptions) -> String {
-    describe_with(o, None, &[])
+    describe_with(o, None, &Seen::default())
 }
 
-/// [`describe`], naming the window (its app and title, as the compositor says) when they are known.
-/// The source as the person reads it in an approval (the window's app and title when the compositor told them).
-fn describe_source(source: &Source, window: Option<(&str, &str)>) -> String {
+/// The source as the person reads it in an approval (a window's app and title, a camera's name, when they are known).
+fn describe_source(source: &Source, seen: &Seen) -> String {
     match source {
         Source::Monitor { connector } => trf("monitor {name}", &[("name", quote_short(connector))]),
-        Source::Window { id } => match window {
+        Source::Window { id } => match seen.window(*id) {
             Some((app, title)) => {
                 trf("window {id} ({app}: {title})", &[("id", id.to_string()), ("app", quote_short(app)), ("title", quote_short(title))])
             }
@@ -1200,27 +1225,27 @@ fn describe_source(source: &Source, window: Option<(&str, &str)>) -> String {
                 ("name", quote_short(connector)),
             ],
         ),
+        Source::Image { path } => {
+            trf("image {name}", &[("name", quote_short(&path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())))])
+        }
+        Source::Camera { node } => trf("camera {name}", &[("name", quote_short(seen.camera(node).unwrap_or(node)))]),
     }
 }
 
 /// What the person approves for a preview: what it shows, and what the approval also allows.
-fn describe_preview(source: &Source, cursor: bool, window: Option<(&str, &str)>) -> String {
+fn describe_preview(source: &Source, cursor: bool, seen: &Seen) -> String {
     trf(
         "Show {source} (cursor {cursor}) in Kalango Cast's preview: nothing is recorded. While the preview is open, recording this same source from Kalango Cast does not ask again.",
-        &[("source", describe_source(source, window)), ("cursor", if cursor { tr("shown") } else { tr("hidden") }.to_string())],
+        &[("source", describe_source(source, seen)), ("cursor", if cursor { tr("shown") } else { tr("hidden") }.to_string())],
     )
 }
 
 /// What the person approves for a scene preview: every source it captures (its windows named), and that nothing is
 /// recorded. Unlike a source's preview, it never lets a recording skip the question.
-fn describe_scene_preview(scene: &Scene, cursor: bool, windows: &[(u64, (String, String))]) -> String {
+fn describe_scene_preview(scene: &Scene, cursor: bool, found: &Seen) -> String {
     let mut seen: Vec<String> = Vec::new();
     for l in &scene.layers {
-        let w = match &l.source {
-            Source::Window { id } => windows.iter().find(|(i, _)| i == id).map(|(_, (a, t))| (a.as_str(), t.as_str())),
-            _ => None,
-        };
-        let d = describe_source(&l.source, w);
+        let d = describe_source(&l.source, found);
         if !seen.contains(&d) {
             seen.push(d);
         }
@@ -1236,9 +1261,9 @@ fn describe_scene_preview(scene: &Scene, cursor: bool, windows: &[(u64, (String,
     )
 }
 
-/// `window`: the app and title of the one window recorded; `scene_windows`: those of a scene's windows, by id (what
-/// the compositor told; a window it did not tell about shows its id only).
-fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, scene_windows: &[(u64, (String, String))]) -> String {
+/// `window`: the app and title of the one window recorded; `found`: what the compositor and PipeWire told about the
+/// other sources (a scene's windows, the cameras).
+fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) -> String {
     let exists = std::fs::symlink_metadata(&o.path).is_ok();
     let mode = match (o.overwrite, exists) {
         (true, true) => tr("REPLACES an existing recording"),
@@ -1257,11 +1282,7 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, scene_windows:
                     // every source the recording may show (its scene and the ones it may switch to), once each
                     let mut seen: Vec<String> = Vec::new();
                     for l in sc.layers.iter().chain(o.collection.iter().flat_map(|c| c.layers.iter())) {
-                        let w = match &l.source {
-                            Source::Window { id } => scene_windows.iter().find(|(i, _)| i == id).map(|(_, (a, t))| (a.as_str(), t.as_str())),
-                            _ => None,
-                        };
-                        let d = describe_source(&l.source, w);
+                        let d = describe_source(&l.source, found);
                         if !seen.contains(&d) {
                             seen.push(d);
                         }
@@ -1270,7 +1291,13 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, scene_windows:
                 }),
             ],
         ),
-        None => describe_source(&o.source, window),
+        None => {
+            let mut one = found.clone();
+            if let (Source::Window { id }, Some((app, title))) = (&o.source, window) {
+                one.windows.push((*id, (app.to_string(), title.to_string())));
+            }
+            describe_source(&o.source, &one)
+        }
     };
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
@@ -1360,9 +1387,10 @@ impl Daemon {
         }
         let source: Source =
             serde_json::from_value(params.get("source").cloned().unwrap_or(Value::Null)).map_err(|e| (-32602, format!("source: {e}")))?;
-        if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
-            plain("source", connector)?;
+        if matches!(source, Source::Image { .. }) {
+            return Err((-32602, tr("A picture is shown only as a layer of a scene").into()));
         }
+        plain_source(&source)?;
         let cursor = params.get("cursor").and_then(Value::as_bool).unwrap_or(true);
         let _one = lock(&self.core.preview_starting);
         if !matches!(*lock(&self.core.slot), Slot::Idle) {
@@ -1376,7 +1404,13 @@ impl Daemon {
             Source::Window { id } => self.window_info(*id),
             _ => None,
         };
-        let what = describe_preview(&source, cursor, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str())));
+        // a camera is there now (or refused before anybody is asked), and named as PipeWire names it
+        let mut seen =
+            if matches!(source, Source::Camera { .. }) { self.sources_now(std::iter::once(&source)).map_err(app)? } else { Seen::default() };
+        if let (Source::Window { id }, Some((a, t))) = (&source, &window) {
+            seen.windows.push((*id, (a.clone(), t.clone())));
+        }
+        let what = describe_preview(&source, cursor, &seen);
         // always asked (unless it is the one showing): its approval also lets the app record this source without asking
         let used = self.check_consent(key.clone(), what.clone())?;
         let region = self.core.preview_region().ok_or_else(|| app(tr("The live picture's region could not be made").into()))?;
@@ -1417,9 +1451,7 @@ impl Daemon {
         let scene: Scene = serde_json::from_value(scene.clone()).map_err(|e| (-32602, format!("scene: {e}")))?;
         scene.check().map_err(|e| (-32602, e))?;
         for l in &scene.layers {
-            if let Source::Monitor { connector } | Source::Area { connector, .. } = &l.source {
-                plain("source", connector)?;
-            }
+            plain_source(&l.source)?;
         }
         let cursor = params.get("cursor").and_then(Value::as_bool).unwrap_or(true);
         let _one = lock(&self.core.preview_starting);
@@ -1430,8 +1462,8 @@ impl Daemon {
         if lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == key) {
             return Ok(json!({"previewing": true}));
         }
-        let found = self.scene_sources_now(std::iter::once(&scene)).map_err(app)?;
-        let windows: Vec<(u64, String)> = found.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
+        let found = self.sources_now(scene.layers.iter().map(|l| &l.source)).map_err(app)?;
+        let windows: Vec<(u64, String)> = found.windows.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
         let sources = scene_sources(&scene);
         // the one showing captures all of it already: shown in its place at once (held, so a stop waits for it)
         let covered = {
@@ -1450,7 +1482,9 @@ impl Daemon {
             }
         };
         let what = describe_scene_preview(&scene, cursor, &found);
-        let used = if covered { None } else { self.check_consent(key.clone(), what.clone())? };
+        // pictures alone are the person's own files: nothing to approve
+        let private = scene.layers.iter().any(|l| l.source.needs_consent());
+        let used = if covered || !private { None } else { self.check_consent(key.clone(), what.clone())? };
         let region = self.core.preview_region().ok_or_else(|| app(tr("The live picture's region could not be made").into()))?;
         self.core.stop_preview();
         let started = match &self.previewer {
@@ -1472,23 +1506,47 @@ impl Daemon {
         }
     }
 
-    /// Every source of `scenes` is there now (each monitor connected, each window open), or a reason: the windows'
-    /// apps and titles, by id, as the compositor tells them (what the person approves, and the apps their captures
-    /// are held to).
-    fn scene_sources_now<'s>(&self, scenes: impl Iterator<Item = &'s Scene>) -> Result<SceneWindows, String> {
-        let now = self.listed()?;
-        let mut found = Vec::new();
-        for l in scenes.flat_map(|sc| sc.layers.iter()) {
-            match &l.source {
-                Source::Window { id } => match now.windows.iter().find(|w| w.id == *id) {
-                    Some(w) => {
-                        if !found.iter().any(|(i, _)| i == id) {
-                            found.push((*id, (w.app_id.clone(), w.title.clone())));
-                        }
+    /// Every one of `sources` is there now (each monitor connected, each window open, each camera offered, each picture
+    /// a good file), or a reason: the windows' apps and titles and the cameras' names, as the compositor and PipeWire
+    /// tell them (what the person approves, and the apps the windows' captures are held to).
+    fn sources_now<'s>(&self, sources: impl Iterator<Item = &'s Source>) -> Result<Seen, String> {
+        // the compositor is asked only when the screen is shown, PipeWire only when a camera is
+        let mut screens: Option<cast_capture::Sources> = None;
+        let mut cameras: Option<Vec<cast_capture::Camera>> = None;
+        let mut found = Seen::default();
+        for source in sources {
+            match source {
+                // a bad picture fails here, before anybody is asked to approve it
+                Source::Image { path } => {
+                    cast_core::picture::check(path)?;
+                }
+                Source::Camera { node } => {
+                    let now = match &mut cameras {
+                        Some(c) => c,
+                        None => cameras.insert(self.cameras_now()?),
+                    };
+                    match now.iter().find(|c| &c.node == node) {
+                        Some(c) if found.camera(node).is_none() => found.cameras.push((node.clone(), c.name.clone())),
+                        Some(_) => {}
+                        None => return Err(trf("The camera {name} is not connected", &[("name", quote_short(node))])),
                     }
-                    None => return Err(trf("Window {id} of the scenes is not open", &[("id", id.to_string())])),
-                },
+                }
+                Source::Window { id } => {
+                    let now = match &mut screens {
+                        Some(n) => n,
+                        None => screens.insert(self.screens()?),
+                    };
+                    match now.windows.iter().find(|w| w.id == *id) {
+                        Some(w) if found.window(*id).is_none() => found.windows.push((*id, (w.app_id.clone(), w.title.clone()))),
+                        Some(_) => {}
+                        None => return Err(trf("Window {id} of the scenes is not open", &[("id", id.to_string())])),
+                    }
+                }
                 Source::Monitor { connector } | Source::Area { connector, .. } => {
+                    let now = match &mut screens {
+                        Some(n) => n,
+                        None => screens.insert(self.screens()?),
+                    };
                     if !now.monitors.iter().any(|m| &m.connector == connector) {
                         return Err(trf("Monitor {name} of the scenes is not connected", &[("name", quote_short(connector))]));
                     }
@@ -1549,14 +1607,38 @@ impl Daemon {
         Err((CONSENT_REQUIRED, format!("consent_required{ID_MARK}{id}")))
     }
 
-    /// The sources on offer now (the compositor's; tests plug a fixed list in).
+    /// The sources on offer now: the compositor's monitors and windows, and the cameras PipeWire offers (tests plug a
+    /// fixed list in). Cameras PipeWire cannot tell about leave the list without them.
     fn listed(&self) -> Result<cast_capture::Sources, String> {
+        match &self.sources {
+            Some(list) => list(),
+            None => {
+                let mut s = self.screens()?;
+                s.cameras = cast_capture::cameras::list().unwrap_or_else(|e| {
+                    eprintln!("{}: {e}", tr("cameras"));
+                    Vec::new()
+                });
+                Ok(s)
+            }
+        }
+    }
+
+    /// The compositor's monitors and windows now (no camera is looked for).
+    fn screens(&self) -> Result<cast_capture::Sources, String> {
         match &self.sources {
             Some(list) => list(),
             None => {
                 let cast = cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
                 cast.sources().map_err(|e| e.0)
             }
+        }
+    }
+
+    /// The cameras PipeWire offers now (none is opened to know it).
+    fn cameras_now(&self) -> Result<Vec<cast_capture::Camera>, String> {
+        match &self.sources {
+            Some(list) => Ok(list()?.cameras),
+            None => cast_capture::cameras::list().map_err(|e| e.0),
         }
     }
 
@@ -1679,11 +1761,17 @@ impl Daemon {
                 };
                 // a scene recording: every source it may show is there now (a scene switched to later captures a source
                 // then: it must be the one approved now), and its windows are named in the approval like a single
-                // window is (app and title); the windows' apps are kept to check them again at each switch
-                let scene_windows: SceneWindows =
-                    if o.scene.is_some() { self.scene_sources_now(o.scene.iter().chain(o.collection.iter())).map_err(app)? } else { Vec::new() };
-                o.approved_windows = scene_windows.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
-                let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str())), &scene_windows));
+                // window is (app and title); the windows' apps are kept to check them again at each switch. A camera,
+                // alone or in a scene, is there now too, and named as PipeWire names it.
+                let found = if o.scene.is_some() {
+                    self.sources_now(o.scene.iter().chain(o.collection.iter()).flat_map(|sc| sc.layers.iter().map(|l| &l.source))).map_err(app)?
+                } else if matches!(o.source, Source::Camera { .. }) {
+                    self.sources_now(std::iter::once(&o.source)).map_err(app)?
+                } else {
+                    Seen::default()
+                };
+                o.approved_windows = found.windows.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
+                let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str())), &found));
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
                 let failed = {
                     let mut slot = lock(&self.core.slot);
@@ -2509,7 +2597,7 @@ mod tests {
         })
     }
 
-    /// What is on offer: monitors DP-1 and HDMI-1, and the text editor's window 7.
+    /// What is on offer: monitors DP-1 and HDMI-1, the text editor's window 7 and the test camera.
     fn offered() -> SourceList {
         let mon = |c: &str| cast_capture::Monitor {
             connector: c.into(),
@@ -2523,7 +2611,8 @@ mod tests {
         };
         let monitors = vec![mon("DP-1"), mon("HDMI-1")];
         let windows = vec![cast_capture::screencast::Window { id: 7, title: "notes".into(), app_id: "org.gnome.TextEditor".into() }];
-        Arc::new(move || Ok(cast_capture::Sources { monitors: monitors.clone(), windows: windows.clone() }))
+        let cameras = vec![cast_capture::Camera { node: "kalango-test-cam".into(), name: "Câmera de teste".into(), width: 640, height: 480 }];
+        Arc::new(move || Ok(cast_capture::Sources { monitors: monitors.clone(), windows: windows.clone(), cameras: cameras.clone() }))
     }
 
     fn scene_of(layers: &[(Value, u32)]) -> Value {
@@ -2673,7 +2762,7 @@ mod tests {
         let sc = o.scene.as_ref().expect("the scene");
         assert_eq!(sc.layers.len(), 2);
         assert_eq!(o.source, Source::Monitor { connector: "DP-1".into() }, "the first layer stands for the scene");
-        let what = describe_with(&o, None, &[]);
+        let what = describe_with(&o, None, &Seen::default());
         assert!(what.contains("DP-1") && what.contains("HDMI-1"), "every source is approved: {what}");
         assert!(what.contains("1280×720"), "{what}");
         assert_ne!(
@@ -2689,6 +2778,78 @@ mod tests {
         ] {
             assert_eq!(parse_start(&bad).unwrap_err().0, -32602, "{bad}");
         }
+    }
+
+    /// A picture file of the test's own (private, as the app writes them).
+    fn picture_file(dir: &Path, name: &str, len_ok: bool) -> PathBuf {
+        let p = dir.join(name);
+        let mut bytes = cast_core::picture::encode(2, 2, &[90; 16]);
+        if !len_ok {
+            bytes.pop();
+        }
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_picture_is_a_layer_named_in_the_approval_and_needs_no_approval_of_its_own() {
+        let dir = scratch("pictures");
+        let (tag, background) = (picture_file(&dir, "nome.kci", true), picture_file(&dir, "fundo.kci", true));
+        let image = |p: &Path| json!({"kind": "image", "path": p});
+        let dp1 = json!({"kind": "monitor", "connector": "DP-1"});
+        let alone = tr("A picture is shown only as a layer of a scene").to_string();
+        // never a recording of its own
+        assert_eq!(parse_start(&json!({"path": "/home/me/Videos/i.mp4", "source": image(&tag)})).unwrap_err(), (-32602, alone.clone()));
+        // a layer of a scene: the approval names it by its file
+        let o = parse_start(&json!({"path": "/home/me/Videos/i.mp4", "scene": scene_of(&[(dp1.clone(), 0), (image(&tag), 640)])})).unwrap();
+        let what = describe_with(&o, None, &Seen::default());
+        assert!(what.contains(&trf("image {name}", &[("name", quote_short("nome.kci"))])) && what.contains("DP-1"), "{what}");
+        assert_eq!(
+            describe_source(&Source::Image { path: "/x/a\"b.kci".into() }, &Seen::default()),
+            trf("image {name}", &[("name", quote(r#"a"b.kci"#))])
+        );
+        // its path: absolute, no hidden characters
+        for bad in ["nome.kci", "/home/me/a\u{202e}b.kci"] {
+            let r = parse_start(
+                &json!({"path": "/home/me/Videos/i.mp4", "scene": scene_of(&[(dp1.clone(), 0), (json!({"kind": "image", "path": bad}), 640)])}),
+            );
+            assert_eq!(r.unwrap_err().0, -32602, "{bad}");
+        }
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops.clone()));
+        // a preview of pictures alone: shown, nobody asked (no screen, no camera, no sound in it)
+        let only = scene_of(&[(image(&background), 0), (image(&tag), 640)]);
+        assert_eq!(call(&d, "preview.start", json!({"scene": only, "secret": SECRET}))["result"]["previewing"], true);
+        assert_eq!(consent_asks(&log), 0);
+        assert_eq!(call(&d, "preview.start", json!({"source": image(&tag), "secret": SECRET}))["error"]["message"], alone);
+        // with a screen: asked, and the approval names the picture
+        let mixed = scene_of(&[(dp1.clone(), 0), (image(&tag), 640)]);
+        assert_eq!(call(&d, "preview.start", json!({"scene": mixed, "secret": SECRET}))["error"]["code"], CONSENT_REQUIRED);
+        match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => assert!(what.contains("nome.kci") && what.contains("DP-1"), "{what}"),
+            other => panic!("no consent request: {other:?}"),
+        }
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(call(&d, "preview.start", json!({"scene": mixed, "secret": SECRET}))["result"]["previewing"], true);
+        // another picture over the same screen: shown in place, not asked again (it is the person's own file)
+        let other = scene_of(&[(dp1.clone(), 0), (image(&background), 640)]);
+        assert_eq!(call(&d, "preview.start", json!({"scene": other, "secret": SECRET}))["result"]["previewing"], true);
+        assert_eq!(consent_asks(&log), 1);
+        assert_eq!(shown.lock().unwrap().last(), Some(&format!("in place: {}", key_of(&other, true))));
+        // a bad picture fails the start with its reason, before anybody is asked
+        let bad = picture_file(&dir, "curta.kci", false);
+        let rec = json!({"path": "/home/me/Videos/i.mp4", "scene": scene_of(&[(dp1.clone(), 0), (image(&bad), 640)])});
+        let r = call(&d, "record.start", rec);
+        assert_eq!(r["error"]["message"], trf("The picture {name} is not as long as its size says", &[("name", "curta.kci".into())]), "{r}");
+        let r = call(&d, "preview.start", json!({"scene": scene_of(&[(dp1, 0), (image(&dir.join("nada.kci")), 640)]), "secret": SECRET}));
+        assert!(
+            r["error"]["message"].as_str().unwrap().starts_with(&trf("The picture {name} could not be opened", &[("name", "nada.kci".into())])),
+            "{r}"
+        );
+        assert_eq!(consent_asks(&log), 1, "nobody was asked about a bad picture");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2725,7 +2886,7 @@ mod tests {
         let ok = json!({"path": "/home/me/Videos/c.mp4", "scene": full("DP-1"), "collection": [full("DP-1"), full("HDMI-1"), {"width": 1280, "height": 720, "layers": [{"source": {"kind": "window", "id": 7}, "place": {"x": 0, "y": 0, "width": 640, "height": 360}}]}]});
         let o = parse_start(&ok).unwrap();
         assert_eq!(o.collection.len(), 3);
-        let what = describe_with(&o, None, &[(7, ("org.gnome.TextEditor".into(), "notes".into()))]);
+        let what = describe_with(&o, None, &Seen { windows: vec![(7, ("org.gnome.TextEditor".into(), "notes".into()))], ..Seen::default() });
         assert!(what.contains("DP-1") && what.contains("HDMI-1"), "every scene's sources: {what}");
         assert!(what.contains("org.gnome.TextEditor") && what.contains("notes"), "a scene's window is named: {what}");
         assert_eq!(what.matches("DP-1").count(), 1, "each source once: {what}");
@@ -2796,7 +2957,7 @@ mod tests {
             scale: 1.0,
         };
         let monitors = vec![mon("DP-1"), mon("HDMI-1")];
-        let d = d.with_sources(Arc::new(move || Ok(cast_capture::Sources { monitors: monitors.clone(), windows: vec![] })));
+        let d = d.with_sources(Arc::new(move || Ok(cast_capture::Sources { monitors: monitors.clone(), windows: vec![], cameras: vec![] })));
         let d = d.with_previewer(fake_previewer(shown.clone(), stops.clone())).with_starter(Arc::new(move |_, _| {
             r2.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Fake { path: "/home/me/Videos/p.mp4".into(), ..Fake::default() }) as Box<dyn Running>)
@@ -2843,6 +3004,79 @@ mod tests {
         let r = call(&d, "preview.start", json!({"source": src, "secret": SECRET}));
         assert_eq!(r["result"]["recording"], true, "{r}");
         assert_eq!(shown.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sources_list_answers_the_cameras_with_their_size() {
+        let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into()).with_sources(offered());
+        let r = call(&d, "sources.list", json!({}));
+        let result = &r["result"];
+        assert_eq!(result["cameras"], json!([{"node": "kalango-test-cam", "name": "Câmera de teste", "width": 640, "height": 480}]), "{r}");
+        assert_eq!(result["monitors"][0]["connector"], "DP-1");
+        assert_eq!(result["windows"][0]["id"], 7);
+        // a camera's name is not what the person does: it goes to every caller, unlike window titles
+        assert_eq!(result["windows"][0]["title"], "", "{r}");
+        assert_eq!(call(&d, "sources.list", json!({"secret": SECRET}))["result"]["cameras"][0]["name"], "Câmera de teste");
+    }
+
+    #[test]
+    fn a_camera_always_needs_the_persons_approval_which_names_it() {
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let recs = Arc::new(AtomicUsize::new(0));
+        let r2 = recs.clone();
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops.clone())).with_starter(Arc::new(move |_, _| {
+            r2.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Fake { path: "/home/me/Videos/c.mp4".into(), ..Fake::default() }) as Box<dyn Running>)
+        }));
+        let cam = json!({"kind": "camera", "node": "kalango-test-cam"});
+        let named = trf("camera {name}", &[("name", quote_short("Câmera de teste"))]);
+        let what = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => what.clone(),
+            other => panic!("no consent request: {other:?}"),
+        };
+        // a scene of the camera alone: asked, never shown before the approval, the camera named as PipeWire names it
+        let scene = scene_of(&[(cam.clone(), 0)]);
+        assert_eq!(call(&d, "preview.start", json!({"scene": scene, "secret": SECRET}))["error"]["code"], CONSENT_REQUIRED);
+        assert!(what(&log).contains(&named), "{}", what(&log));
+        assert!(shown.lock().unwrap().is_empty());
+        // recorded in a scene with a picture: asked, both named
+        let dir = scratch("camera-scene");
+        let tag = picture_file(&dir, "nome.kci", true);
+        let rec = json!({"path": "/home/me/Videos/c.mp4", "scene": scene_of(&[(cam.clone(), 0), (json!({"kind": "image", "path": tag}), 640)])});
+        assert_eq!(call(&d, "record.start", rec)["error"]["code"], CONSENT_REQUIRED);
+        let w = what(&log);
+        assert!(w.contains(&named) && w.contains("nome.kci"), "{w}");
+        // alone: asked too, and named
+        let alone = json!({"source": cam, "path": "/home/me/Videos/c.mp4", "secret": SECRET});
+        assert_eq!(call(&d, "record.start", alone.clone())["error"]["code"], CONSENT_REQUIRED);
+        assert!(what(&log).contains(&named), "{}", what(&log));
+        assert_eq!(recs.load(Ordering::SeqCst), 0, "nothing started without the approval");
+        // a camera that is not there: refused before anybody is asked
+        let asked = consent_asks(&log);
+        let gone = json!({"kind": "camera", "node": "v4l2_input.gone"});
+        let not_there = trf("The camera {name} is not connected", &[("name", quote_short("v4l2_input.gone"))]);
+        let r = call(&d, "record.start", json!({"source": gone, "path": "/home/me/Videos/c.mp4"}));
+        assert_eq!(r["error"]["message"], not_there, "{r}");
+        let r = call(&d, "preview.start", json!({"scene": scene_of(&[(gone.clone(), 0)]), "secret": SECRET}));
+        assert_eq!(r["error"]["message"], not_there, "{r}");
+        let r = call(&d, "preview.start", json!({"source": gone, "secret": SECRET}));
+        assert_eq!(r["error"]["message"], not_there, "{r}");
+        assert_eq!(consent_asks(&log), asked);
+        // a node name with hidden characters: refused
+        let r = call(&d, "record.start", json!({"source": {"kind": "camera", "node": "a\u{202e}b"}, "path": "/home/me/Videos/c.mp4"}));
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        // its preview: asked, then shown; recording exactly it from the app then does not ask again
+        let one = json!({"source": cam, "secret": SECRET});
+        assert_eq!(call(&d, "preview.start", one.clone())["error"]["code"], CONSENT_REQUIRED);
+        assert!(what(&log).contains(&named), "{}", what(&log));
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(call(&d, "preview.start", one)["result"]["previewing"], true);
+        assert_eq!(*shown.lock().unwrap(), vec![preview_key(&Source::Camera { node: "kalango-test-cam".into() }, true)]);
+        let r = call(&d, "record.start", alone);
+        assert!(r.get("result").is_some(), "{r}");
+        assert_eq!(recs.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3194,6 +3428,7 @@ mod tests {
         let mut s = cast_capture::Sources {
             monitors: vec![],
             windows: vec![cast_capture::screencast::Window { id: 3, title: "Bank - Firefox".into(), app_id: "firefox".into() }],
+            cameras: vec![],
         };
         redact_titles(&mut s);
         assert_eq!((s.windows[0].id, s.windows[0].title.as_str(), s.windows[0].app_id.as_str()), (3, "", ""));
@@ -3260,6 +3495,7 @@ mod tests {
         let list = || cast_capture::Sources {
             monitors: vec![],
             windows: vec![cast_capture::screencast::Window { id: 3, title: "Bank".into(), app_id: "firefox".into() }],
+            cameras: vec![],
         };
         let shown = |consent: Consent, secret: Option<&str>| {
             let d = Daemon::default().with_consent(consent).with_handler_secret(SECRET.into());
@@ -3294,7 +3530,7 @@ mod tests {
     #[test]
     fn the_description_names_the_window_and_quotes_names_without_debug() {
         let o = opts(json!({"source": {"kind": "window", "id": 3}}));
-        let t = describe_with(&o, Some(("org.mozilla.firefox", "Bank \"login\"\u{202e}")), &[]);
+        let t = describe_with(&o, Some(("org.mozilla.firefox", "Bank \"login\"\u{202e}")), &Seen::default());
         assert!(t.contains("org.mozilla.firefox") && t.contains("Bank \\\"login\\\"\\u{202e}"), "{t}");
         assert!(!t.contains('\u{202e}'));
         let mut o = opts(json!({}));
@@ -3439,6 +3675,7 @@ mod tests {
             Ok(cast_capture::Sources {
                 monitors: vec![],
                 windows: vec![cast_capture::screencast::Window { id: 3, title: "Bank".into(), app_id: "firefox".into() }],
+                cameras: vec![],
             })
         });
         let title = |d: &Daemon, params: Value| call(d, "sources.list", params)["result"]["windows"][0]["title"].clone();
@@ -3467,7 +3704,7 @@ mod tests {
         // and whatever got past (a title from the compositor) is cut to a few lines of bounded length
         let mut o = opts(json!({"source": {"kind": "window", "id": 3}}));
         o.mic = Some(AudioChoice::Named(huge.clone()));
-        let text = describe_with(&o, Some((&huge, &huge)), &[]);
+        let text = describe_with(&o, Some((&huge, &huge)), &Seen::default());
         assert!(text.len() < 4096, "{} bytes", text.len());
         let mode = text.lines().next().unwrap();
         assert!(mode.starts_with(&format!("{}: ", tr("Mode"))));
