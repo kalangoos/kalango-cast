@@ -99,6 +99,9 @@ fn ask(bin: &Path, input: &Value) -> Result<Value, String> {
 /// at `bin` now, looked at again if it is another or changed); one whose answer is not the command's is never run
 /// again this session.
 fn ask_at(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
+    // one question at a time in the whole program (two pages, a page and a test): never two model servers at once
+    static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(program) = director_program(bin) else { return Err(no_director().to_string()) };
     let r = ask_in(dir, bin, &program, input);
     // (only an answer that is not the command's says it has none: a failure this time does not)
@@ -752,6 +755,8 @@ pub fn page() -> gtk::Box {
     // now and then in between)
     type Pump = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
     let pump: Pump = Rc::new(RefCell::new(None));
+    // the page, while it is held somewhere: once gone, its listener, its pump and its timers stop
+    let alive = root.downgrade();
     let again = {
         let pump = pump.clone();
         move || {
@@ -764,10 +769,10 @@ pub fn page() -> gtk::Box {
     {
         let (state, autonomy, allow_marks, note, summary) = (state.clone(), autonomy.clone(), allow_marks.clone(), note.clone(), summary.clone());
         let (proposal_row, done_row, add_history, select) = (proposal_row.clone(), done_row.clone(), add_history.clone(), select.clone());
-        let again = Rc::new(again);
+        let (again, alive) = (Rc::new(again), alive.clone());
         let f: Rc<dyn Fn()> = Rc::new(move || {
             let level = autonomy.get();
-            if level == Autonomy::Manual {
+            if level == Autonomy::Manual || alive.upgrade().is_none() {
                 return;
             }
             let Some(bin) = crate::captions::transcriber() else {
@@ -886,10 +891,10 @@ pub fn page() -> gtk::Box {
     // what the captions hear during a recording
     {
         let (state, pump, proposals, no_proposal) = (state.clone(), pump.clone(), proposals.clone(), no_proposal.clone());
-        let (done, no_done, autonomy, turning) = (done.clone(), no_done.clone(), autonomy.clone(), turning.clone());
+        let (done, no_done, autonomy, turning, alive) = (done.clone(), no_done.clone(), autonomy.clone(), turning.clone(), alive.clone());
         crate::captions::on_line(move |id, recording, at, text| {
-            // off (and not being turned on): what is said is not even kept
-            if autonomy.get() == Autonomy::Manual && !turning.pending.get() {
+            // off (and not being turned on), or the page is gone: what is said is not even kept
+            if alive.upgrade().is_none() || (autonomy.get() == Autonomy::Manual && !turning.pending.get()) {
                 return;
             }
             {
@@ -917,8 +922,11 @@ pub fn page() -> gtk::Box {
     {
         let (state, proposals, no_proposal) = (state.clone(), proposals.clone(), no_proposal.clone());
         let (done, no_done, autonomy) = (done.clone(), no_done.clone(), autonomy.clone());
-        let reading = Rc::new(Cell::new(false));
+        let (reading, alive) = (Rc::new(Cell::new(false)), alive.clone());
         glib::timeout_add_seconds_local(2, move || {
+            if alive.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
             // only while it is on and the captions listen or proposals wait (otherwise there is nothing to keep up to
             // date)
             if autonomy.get() == Autonomy::Manual || (!crate::captions::listening() && proposals.first_child().is_none()) {
@@ -950,8 +958,11 @@ pub fn page() -> gtk::Box {
         });
     }
     {
-        let cap_state = cap_state.clone();
+        let (cap_state, alive) = (cap_state.clone(), alive.clone());
         glib::timeout_add_seconds_local(1, move || {
+            if alive.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
             let on = crate::captions::listening();
             cap_state.set_label(if on {
                 tr("Captions are on: the Director hears what is said (on this computer).")
@@ -1204,6 +1215,43 @@ mod tests {
         assert_eq!(&buf, b"#!/bin/sh");
     }
 
+    /// Asked from several threads at once (two pages, a page and a test), the Director's command runs one at a time:
+    /// never two model servers.
+    #[test]
+    fn the_director_is_asked_one_question_at_a_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, log) = (dir.join("kalango-agente"), dir.join("log"));
+        let busy = dir.join("busy");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n# kalango-agente:comando:diretor\ncat > /dev/null\nmkdir '{b}' 2>/dev/null || echo overlap >> '{l}'\necho in >> '{l}'\nsleep 0.2\nrmdir '{b}' 2>/dev/null\necho '{{\"novo\": false}}'\n",
+                b = busy.display(),
+                l = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let questions = dir.join("q");
+        std::fs::create_dir_all(&questions).unwrap();
+        let askers: Vec<_> = (0..4)
+            .map(|_| {
+                let (q, bin) = (questions.clone(), bin.clone());
+                std::thread::spawn(move || ask_at(&q, &bin, &json!({"antes": [], "agora": []})))
+            })
+            .collect();
+        for a in askers {
+            assert_eq!(a.join().unwrap(), Ok(json!({"novo": false})));
+        }
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(log.lines().filter(|l| *l == "in").count(), 4, "{log}");
+        assert!(!log.contains("overlap"), "two at once: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A FIFO or a device at the program's path is never read (nor waited on): the answer is "no", at once.
     #[test]
     fn a_fifo_or_a_device_is_not_a_program() {
@@ -1337,6 +1385,8 @@ mod tests {
             say(24, 12);
             spin(3.0);
             assert!(!log.exists(), "turned on twice: still never called ({:?})", std::fs::read_to_string(&log));
+            // the page goes (nothing of it keeps listening or asking)
+            drop(page);
             // one with the command: turning it on asks it
             let (marked, marked_log) = logging_agente(&dir, "integracao", true);
             // SAFETY: as above
@@ -1349,6 +1399,9 @@ mod tests {
             let calls = std::fs::read_to_string(&marked_log).unwrap_or_default();
             assert!(calls.lines().any(|l| l == "diretor"), "asked: {calls:?}");
             assert!(calls.lines().all(|l| l == "diretor"), "only the command: {calls:?}");
+            press(&page, tr("Manual"));
+            drop(page);
+            spin(1.0);
             // SAFETY: as above (the real-model test after this one reads the person's own)
             unsafe {
                 match &before {
@@ -1418,9 +1471,14 @@ mod tests {
             spin(5.0);
             let calls = std::fs::read_to_string(&newer_log).unwrap_or_default();
             assert!(calls.lines().any(|l| l == "diretor"), "the new one is asked: {calls:?}");
-            press(&page, tr("Manual"));
+            // a page that is gone (left on, never set to Manual) asks nothing more
             drop(page);
             spin(1.0);
+            let asked = std::fs::read_to_string(&newer_log).unwrap_or_default().lines().count();
+            say(200, 24);
+            spin(4.0);
+            let after = std::fs::read_to_string(&newer_log).unwrap_or_default().lines().count();
+            assert_eq!(after, asked, "a page that is gone asked again");
             // SAFETY: as above
             unsafe {
                 match &before {
