@@ -366,7 +366,7 @@ impl Writer {
         }
         let mut head = Vec::with_capacity(4096);
         ftyp(&mut head, config);
-        let (mvhd_at, mehd_at) = moov(&mut head, config);
+        let (mvhd_at, mehd_at) = moov(&mut head, config, now_mp4());
         let mut w = Writer {
             file,
             end: 0,
@@ -689,9 +689,16 @@ fn now_mp4() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) + MP4_EPOCH_OFFSET
 }
 
-/// Writes `moov`; returns where mvhd's and mehd's durations are (patched at the end).
-fn moov(b: &mut Vec<u8>, config: &Config) -> (usize, usize) {
-    let now = now_mp4();
+/// What the writer puts in a new file before anything is recorded (`ftyp` + `moov`), made at `now` (MP4 seconds).
+pub(crate) fn empty_header(config: &Config, now: u64) -> Vec<u8> {
+    let mut head = Vec::with_capacity(4096);
+    ftyp(&mut head, config);
+    moov(&mut head, config, now);
+    head
+}
+
+/// Writes `moov`, made at `now` (MP4 seconds); returns where mvhd's and mehd's durations are (patched at the end).
+fn moov(b: &mut Vec<u8>, config: &Config, now: u64) -> (usize, usize) {
     let moov = open(b, b"moov");
     let mvhd = open_full(b, b"mvhd", 1, 0);
     boxes::u64(b, now);

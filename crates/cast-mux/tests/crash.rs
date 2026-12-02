@@ -480,26 +480,56 @@ fn an_interrupted_iso_sound_track_is_recovered() {
 }
 
 /// A recording of ours with only its header (nothing recorded, never finished: an ISO track whose sound never came) is
-/// an empty leftover and is removed; never one with something recorded, one being written, nor one with two names.
+/// set aside in the keep folder, never deleted; never one with something recorded, one being written, one with two
+/// names, nor one whose header is not exactly the writer's (round 25: a `moov` whose size claims the whole file read as
+/// "nothing recorded", and a 10 s recording was deleted).
 #[test]
-fn an_empty_leftover_is_removed_and_only_that() {
+fn only_a_provably_empty_leftover_is_set_aside() {
+    let keep = scratch(".recuperação-vazio");
+    let _ = std::fs::remove_dir_all(&keep);
     let empty = scratch("empty-leftover · ISO microfone.mp4");
     drop(record_sound(&empty, 0));
     released(&empty);
-    let i = inspect_file(&empty).unwrap();
-    assert!(cast_mux::recover::is_empty_leftover(&i), "{i:?}");
-    assert!(cast_mux::recover::remove_empty_leftover(&empty).unwrap());
-    assert!(!empty.exists());
+    assert!(cast_mux::recover::header_only(&std::fs::File::open(&empty).unwrap()));
+    let moved = cast_mux::recover::set_aside_if_nothing(&empty, &keep, false).unwrap().unwrap();
+    assert!(!empty.exists() && moved == keep.join("empty-leftover · ISO microfone.mp4.vazio") && moved.exists());
 
     let something = scratch("something-leftover.mp4");
     drop(record_sound(&something, 5));
     released(&something);
-    assert!(!cast_mux::recover::remove_empty_leftover(&something).unwrap(), "something was recorded: kept");
+    assert_eq!(cast_mux::recover::set_aside_if_nothing(&something, &keep, true).unwrap(), None, "something was recorded: kept");
     assert!(something.exists());
+
+    // its moov's size claims the whole file: a recording, not a header
+    let bytes = std::fs::read(&something).unwrap();
+    let ftyp = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let mut claims = bytes.clone();
+    claims[ftyp..ftyp + 4].copy_from_slice(&((bytes.len() - ftyp) as u32).to_be_bytes());
+    let forged = scratch("moov-claims-all.mp4");
+    std::fs::write(&forged, &claims).unwrap();
+    assert!(!cast_mux::recover::header_only(&std::fs::File::open(&forged).unwrap()));
+    assert_eq!(cast_mux::recover::set_aside_if_nothing(&forged, &keep, true).unwrap(), None);
+    assert_eq!(std::fs::read(&forged).unwrap(), claims, "untouched");
+
+    // a header with one word changed, or one byte more, is not the writer's
+    let header = scratch("header-forged.mp4");
+    drop(record_sound(&header, 0));
+    released(&header);
+    let good = std::fs::read(&header).unwrap();
+    for at in [0usize, 20, good.len() / 2, good.len() - 1] {
+        let mut b = good.clone();
+        b[at] ^= 0x10;
+        std::fs::write(&header, &b).unwrap();
+        assert!(!cast_mux::recover::header_only(&std::fs::File::open(&header).unwrap()), "byte {at}");
+    }
+    let mut b = good.clone();
+    b.push(0);
+    std::fs::write(&header, &b).unwrap();
+    assert!(!cast_mux::recover::header_only(&std::fs::File::open(&header).unwrap()));
 
     let live = scratch("live-leftover.mp4");
     let w = record_sound(&live, 0);
-    assert!(cast_mux::recover::remove_empty_leftover(&live).is_err(), "being written: refused");
+    assert!(cast_mux::recover::set_aside_if_nothing(&live, &keep, true).is_err(), "being written: refused");
     assert!(live.exists());
     drop(w);
 
@@ -508,8 +538,16 @@ fn an_empty_leftover_is_removed_and_only_that() {
     drop(record_sound(&named, 0));
     released(&named);
     std::fs::hard_link(&named, &other).unwrap();
-    assert!(cast_mux::recover::remove_empty_leftover(&named).is_err(), "two names: refused");
+    assert!(cast_mux::recover::set_aside_if_nothing(&named, &keep, true).is_err(), "two names: refused");
     assert!(named.exists() && other.exists());
+
+    // set aside again with the same name: never over the first
+    let again = scratch("empty-leftover · ISO microfone.mp4");
+    drop(record_sound(&again, 0));
+    released(&again);
+    let second = cast_mux::recover::set_aside_if_nothing(&again, &keep, false).unwrap().unwrap();
+    assert!(second != moved && moved.exists() && second.exists());
+    let _ = std::fs::remove_dir_all(&keep);
 }
 
 /// The file up to the end of its `n`-th fragment (no seek index: a recording interrupted there), and the next
@@ -677,20 +715,24 @@ fn a_huge_sparse_tail_is_cut_cheaply() {
     let _ = std::fs::remove_file(r.kept.unwrap());
 }
 
-/// An empty file is removed by `recover` only when it is a recording's name (`.mp4`), this user's, with one name and
-/// not being written: `recover notas.txt` never deletes a note (round 24).
+/// An empty file is set aside by `recover` only when it is a recording's name (`.mp4`), this user's, with one name and
+/// not being written, and only when asked for it: `recover notas.txt` never moves a note (round 24); never deleted.
 #[test]
-fn only_an_empty_recording_is_removed() {
+fn only_an_empty_recording_is_set_aside() {
+    let keep = scratch(".recuperação-zero");
+    let _ = std::fs::remove_dir_all(&keep);
     let mp4 = scratch("empty-zero.mp4");
     std::fs::write(&mp4, b"").unwrap();
-    assert!(cast_mux::recover::remove_zero_length(&mp4).unwrap());
-    assert!(!mp4.exists());
+    assert_eq!(cast_mux::recover::set_aside_if_nothing(&mp4, &keep, false).unwrap(), None, "not asked for empty files");
+    let moved = cast_mux::recover::set_aside_if_nothing(&mp4, &keep, true).unwrap().unwrap();
+    assert!(!mp4.exists() && moved.exists());
     let note = scratch("notas.txt");
     std::fs::write(&note, b"").unwrap();
-    assert!(!cast_mux::recover::remove_zero_length(&note).unwrap());
+    assert_eq!(cast_mux::recover::set_aside_if_nothing(&note, &keep, true).unwrap(), None);
     assert!(note.exists(), "not a recording's name: kept");
     let full = scratch("cheio.mp4");
     std::fs::write(&full, b"x").unwrap();
-    assert!(!cast_mux::recover::remove_zero_length(&full).unwrap());
+    assert_eq!(cast_mux::recover::set_aside_if_nothing(&full, &keep, true).unwrap(), None);
     assert!(full.exists());
+    let _ = std::fs::remove_dir_all(&keep);
 }

@@ -46,15 +46,17 @@ pub struct Found {
     /// When it was last written (seconds since the epoch).
     pub when: i64,
     pub result: Result<Recovered, String>,
-    /// Nothing was recorded in it: `Removed` (only its header, ours: it goes), or `Empty` (0 bytes: said, left there:
-    /// an empty `.mp4` may be anybody's; `kalango-cast recover` removes it when asked).
+    /// Nothing was recorded in it: `SetAside` (provably only the header of one of ours: moved into the keep folder,
+    /// never deleted, and where is said), or `Empty` (0 bytes: said, left there: an empty `.mp4` may be anybody's;
+    /// `kalango-cast recover` sets it aside when asked).
     pub nothing: Option<Nothing>,
 }
 
 /// A recording in which nothing was recorded.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Nothing {
-    Removed,
+    /// Moved there.
+    SetAside(PathBuf),
     Empty,
 }
 
@@ -105,10 +107,11 @@ pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
             continue;
         }
         let when = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        // a file of ours where nothing was recorded (only its header: a video or an ISO sound track stopped before its
-        // first piece) is a leftover: it goes (checked and locked on the open file), and that is said
-        if recover::remove_empty_leftover(&path).unwrap_or(false) {
-            found.push(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::Removed) });
+        // a file of ours where nothing was recorded (provably only its header: a video or an ISO sound track stopped
+        // before its first piece) is a leftover: set aside in the keep folder (checked and locked on the open file;
+        // never deleted), and what and where is said
+        if let Ok(Some(moved)) = recover::set_aside_if_nothing(&path, &keep, false) {
+            found.push(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::SetAside(moved)) });
             continue;
         }
         // an empty file (killed before its header): said, never "finished"
@@ -175,8 +178,14 @@ fn row(f: &Found) -> gtk::Box {
     name.set_hexpand(true);
     col.append(&name);
     let (sub, ok) = match (&f.nothing, &f.result) {
-        (Some(Nothing::Removed), _) => (tr("Nothing was recorded in it (it stopped before its first piece): removed").to_string(), true),
-        (Some(Nothing::Empty), _) => (tr("Empty: nothing was recorded in it (left there; kalango-cast recover removes it)").to_string(), false),
+        (Some(Nothing::SetAside(moved)), _) => (
+            trf(
+                "Nothing was recorded in it (it stopped before its first piece): moved to {path}",
+                &[("path", cast_core::text::escape_unsafe(&moved.display().to_string()))],
+            ),
+            true,
+        ),
+        (Some(Nothing::Empty), _) => (tr("Empty: nothing was recorded in it (left there; kalango-cast recover sets it aside)").to_string(), false),
         (None, r) => match r {
             Ok(r) if r.cut_bytes > 0 => (
                 trf(
@@ -204,8 +213,8 @@ fn row(f: &Found) -> gtk::Box {
     dot.set_size_request(6, 6);
     dot.set_valign(gtk::Align::Center);
     badge.append(&dot);
-    let word = match (f.nothing, ok) {
-        (Some(Nothing::Removed), _) => tr("Removed"),
+    let word = match (&f.nothing, ok) {
+        (Some(Nothing::SetAside(_)), _) => tr("Set aside"),
         (Some(Nothing::Empty), _) => tr("Empty"),
         (None, true) => tr("Recovered"),
         (None, false) => tr("Not recovered"),
@@ -584,7 +593,7 @@ mod tests {
     }
 
     /// A sound-only file of ours with nothing recorded (an ISO microphone track whose sound never came, left by a crash)
-    /// goes at the scan; the same file still being written stays, and so does another program's.
+    /// is set aside at the scan (never deleted); the same file still being written stays, and so does another program's.
     #[test]
     fn an_empty_iso_track_left_by_a_crash_goes() {
         let d = folder("empty-iso");
@@ -604,15 +613,16 @@ mod tests {
         std::fs::write(d.join("outro.mp4"), b"\0\0\0\x08ftyp").unwrap();
         let found = scan_and_finish(&d, Engine::Idle);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!((found[0].path.clone(), found[0].nothing), (empty.clone(), Some(Nothing::Removed)), "said as removed");
-        assert!(!empty.exists(), "the leftover went");
+        let moved = d.join(KEEP_DIR).join("aula · ISO microfone.mp4.vazio");
+        assert_eq!((found[0].path.clone(), found[0].nothing.clone()), (empty.clone(), Some(Nothing::SetAside(moved.clone()))), "said where");
+        assert!(!empty.exists() && moved.exists(), "the leftover was set aside, not deleted");
         assert!(live.exists(), "the one being written stays");
         assert!(d.join("outro.mp4").exists(), "another program's file stays");
         drop(w);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A video of ours with only its header (stopped before its first piece, round 23) is removed and said so, never
+    /// A video of ours with only its header (stopped before its first piece, round 23) is set aside and said where, never
     /// "finished" to 0 s; an empty file (killed before its header) is said and left there.
     #[test]
     fn a_header_only_video_goes_and_an_empty_file_is_said() {
@@ -637,9 +647,10 @@ mod tests {
         quiet(&zero);
         let mut found = scan_and_finish(&d, Engine::Idle);
         found.sort_by(|a, b| a.path.cmp(&b.path));
-        let said: Vec<_> = found.iter().map(|f| (f.path.file_name().unwrap().to_string_lossy().to_string(), f.nothing)).collect();
-        assert_eq!(said, vec![("header.mp4".to_string(), Some(Nothing::Removed)), ("zero.mp4".to_string(), Some(Nothing::Empty))]);
-        assert!(!header.exists() && zero.exists());
+        let said: Vec<_> = found.iter().map(|f| (f.path.file_name().unwrap().to_string_lossy().to_string(), f.nothing.clone())).collect();
+        let moved = d.join(KEEP_DIR).join("header.mp4.vazio");
+        assert_eq!(said, vec![("header.mp4".to_string(), Some(Nothing::SetAside(moved.clone()))), ("zero.mp4".to_string(), Some(Nothing::Empty))]);
+        assert!(!header.exists() && moved.exists() && zero.exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

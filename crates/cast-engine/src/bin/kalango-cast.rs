@@ -370,10 +370,13 @@ fn recover_file(path: &Path) -> Result<String, String> {
     let keep = path.parent().unwrap_or(Path::new("/")).join(".recuperação");
     // names as shown: escaped (a newline in a name never splits what is said)
     let shown = |p: &Path| cast_core::text::escape_unsafe(&p.display().to_string());
-    // a recording of ours in which nothing was recorded (only its header: stopped before its first piece) is no file to
-    // finish: it goes, and that is said
-    if cast_mux::recover::remove_empty_leftover(&path).unwrap_or(false) || cast_mux::recover::remove_zero_length(&path).unwrap_or(false) {
-        return Ok(trf("Nothing was recorded in {path} (it stopped before its first piece): removed", &[("path", shown(&path))]));
+    // a recording in which nothing was recorded (provably only its header, or an empty `.mp4`: stopped before its first
+    // piece) is no file to finish: it is set aside in `.recuperação` (never deleted), and what and where is said
+    if let Ok(Some(moved)) = cast_mux::recover::set_aside_if_nothing(&path, &keep, true) {
+        return Ok(trf(
+            "Nothing was recorded in {path} (it stopped before its first piece): moved to {kept}",
+            &[("path", shown(&path)), ("kept", shown(&moved))],
+        ));
     }
     let r = cast_mux::recover::finish_interrupted(&path, &keep).map_err(|e| format!("{}: {e}", shown(&path)))?;
     let mut said = trf("Finished: {path} · {dur} s playable", &[("path", shown(&path)), ("dur", format!("{:.2}", r.duration_s))]);
@@ -1320,7 +1323,7 @@ mod tests {
         assert!(recover_file(&path).is_err(), "a finished one is refused");
         std::fs::write(dir.join("other.mp4"), b"\0\0\0\x08ftyp").unwrap();
         assert!(recover_file(&dir.join("other.mp4")).is_err(), "another program's file is refused");
-        // one of ours with only its header (stopped before its first piece): removed, and said
+        // one of ours with only its header (stopped before its first piece): set aside, and said where
         let empty = dir.join("vazio.mp4");
         drop(cast_mux::Writer::create(&empty, &config, false).unwrap());
         // (the writer's lock goes with it a moment later in a test process with other children: waited for)
@@ -1329,11 +1332,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let said = recover_file(&empty).unwrap();
+        let moved = dir.join(".recuperação").join("vazio.mp4.vazio");
         assert_eq!(
             said,
-            trf("Nothing was recorded in {path} (it stopped before its first piece): removed", &[("path", empty.display().to_string())])
+            trf(
+                "Nothing was recorded in {path} (it stopped before its first piece): moved to {kept}",
+                &[("path", empty.display().to_string()), ("kept", moved.display().to_string())]
+            )
         );
-        assert!(!empty.exists(), "removed");
+        assert!(!empty.exists() && moved.exists(), "set aside, not deleted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

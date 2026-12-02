@@ -17,6 +17,8 @@ use cast_core::clock::{ns_to_ticks, ticks_to_ns};
 
 use crate::inspect::{inspect_open, inspect_open_published, Inspection};
 use crate::writer::{mfra_box, MOVIE_TIMESCALE};
+use crate::{AudioTrack, Config, VideoTrack};
+use cast_core::VideoCodec;
 
 /// What finishing an interrupted recording did.
 #[derive(Clone, Debug, PartialEq)]
@@ -169,6 +171,15 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
     })?;
     // nothing is written before all of it is known (one gate, read-only)
     let Plan { pending, after: i, len } = examine(&f)?;
+    // where the torn tail goes, made before the recording is written to (no keep folder, too many kept tails: refused
+    // with the recording untouched)
+    let kept_file = if i.tail_bytes > 0 {
+        let d = keep_folder(keep_dir)?;
+        let name = format!("{}.cauda", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        Some(create_kept(&d, keep_dir, &name)?)
+    } else {
+        None
+    };
     // fragments whole and real in the file but not yet published (the process stopped between its data and its index)
     // are published; the file must then read as the gate said (it is locked: anything else is put back and refused)
     for at in &pending {
@@ -187,10 +198,7 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
     }
     let good = len - i.tail_bytes;
     let mut kept = None;
-    if i.tail_bytes > 0 {
-        let d = keep_folder(keep_dir)?;
-        let name = format!("{}.cauda", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-        let (out, at) = create_kept(&d, keep_dir, &name)?;
+    if let Some((out, at)) = kept_file {
         copy_tail(&f, good, len, &out)?;
         out.sync_all()?;
         kept = Some(at);
@@ -440,48 +448,130 @@ fn copy_tail(f: &File, from: u64, to: u64, out: &File) -> io::Result<()> {
     out.set_len(to - from)
 }
 
-/// Whether `i` is a recording of ours in which nothing was recorded and that was never finished: only its header (a
-/// crash before its first fragment, an ISO sound track whose sound never came). Nothing to recover: a leftover.
-pub fn is_empty_leftover(i: &Inspection) -> bool {
-    i.is_ours() && !i.has_mfra && i.movie_duration_ms == 0 && i.fragments == 0 && i.tail_bytes == 0 && i.tracks.iter().all(|t| t.samples == 0)
+/// The largest file that can be only a header (the writer's is a few kB).
+const MAX_HEADER: u64 = 64 << 10;
+
+/// The child boxes of `b`, which must tile it exactly: (type, body).
+fn kids(b: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+    Some(children(b, 0)?.into_iter().map(|(k, s, e)| (k, &b[s..e])).collect())
 }
 
-/// Removes `path` when it is an empty leftover of ours ([`is_empty_leftover`]), checked on the open file while it is
-/// locked (never one being recorded: refused) and only by that name, still that file (a single name, this user's).
-/// Returns whether it was removed.
-pub fn remove_empty_leftover(path: &Path) -> io::Result<bool> {
+fn kid<'a>(b: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    kids(b)?.into_iter().find(|(k, _)| k == kind).map(|(_, x)| x)
+}
+
+fn be16(b: &[u8], at: usize) -> Option<u16> {
+    b.get(at..at + 2).map(|x| u16::from_be_bytes([x[0], x[1]]))
+}
+
+/// The writer's configuration and creation time as a file's `ftyp` + `moov` (and nothing else) would say them, read
+/// back from them; None when they are not that shape.
+fn header_config(file: &[u8]) -> Option<(Config, u64)> {
+    let top = kids(file)?;
+    let [(ftyp, _), (moov_kind, moov)] = top.as_slice() else { return None };
+    if ftyp != b"ftyp" || moov_kind != b"moov" {
+        return None;
+    }
+    let mvhd = kid(moov, b"mvhd")?;
+    let now = u64::from_be_bytes(mvhd.get(4..12)?.try_into().ok()?);
+    let mut config = Config { video: None, audio: Vec::new(), fragment_ns: 0, sync: false };
+    for (kind, trak) in kids(moov)? {
+        if &kind != b"trak" {
+            continue;
+        }
+        let mdia = kid(trak, b"mdia")?;
+        let hdlr = kid(mdia, b"hdlr")?;
+        let stsd = kid(kid(kid(mdia, b"minf")?, b"stbl")?, b"stsd")?;
+        let entries = kids(stsd.get(8..)?)?;
+        let [(entry_kind, entry)] = entries.as_slice() else { return None };
+        match hdlr.get(8..12)? {
+            b"vide" => {
+                let codec = match entry_kind {
+                    b"avc1" => VideoCodec::H264,
+                    b"hvc1" => VideoCodec::Hevc,
+                    _ => return None,
+                };
+                let inner = kids(entry.get(78..)?)?;
+                let [(_, params)] = inner.as_slice() else { return None };
+                if config.video.is_some() || !config.audio.is_empty() {
+                    return None;
+                }
+                let (width, height) = (u32::from(be16(entry, 24)?), u32::from(be16(entry, 26)?));
+                config.video = Some(VideoTrack { codec, width, height, config: params.to_vec() });
+            }
+            b"soun" => {
+                let inner = kids(entry.get(28..)?)?;
+                let [(_, dops)] = inner.as_slice() else { return None };
+                let name = String::from_utf8(hdlr.get(24..)?.strip_suffix(&[0])?.to_vec()).ok()?;
+                config.audio.push(AudioTrack { channels: *dops.get(1)?, pre_skip: be16(dops, 2)?, input_sample_rate: be32(dops, 4)?, name });
+            }
+            _ => return None,
+        }
+    }
+    Some((config, now))
+}
+
+/// Whether the open file is provably only the header the writer puts in a new recording before anything is recorded (a
+/// crash before its first piece, an ISO sound track whose sound never came): no larger than [`MAX_HEADER`], and every
+/// byte of it is what the writer makes from the configuration it states ([`header_config`]). A file with anything else
+/// in it, a size field that claims more, one forged word, is not.
+pub fn header_only(f: &File) -> bool {
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    if !(16..=MAX_HEADER).contains(&len) {
+        return false;
+    }
+    let mut b = vec![0u8; len as usize];
+    if f.read_exact_at(&mut b, 0).is_err() {
+        return false;
+    }
+    header_config(&b).is_some_and(|(config, now)| crate::writer::empty_header(&config, now) == b)
+}
+
+/// Sets aside `path` when nothing was recorded in it: it is only a recording's header ([`header_only`]), or, with
+/// `zero_length`, an empty `.mp4` (killed before its header). Never deleted: moved into `keep_dir` as `NAME.vazio` (never
+/// over another file), checked on the open file while it is locked (never one being recorded: refused), only a regular
+/// file of this user with a single name, and only that file (one put at that name meanwhile goes back). Returns where it
+/// went, or None when something was recorded in it.
+pub fn set_aside_if_nothing(path: &Path, keep_dir: &Path, zero_length: bool) -> io::Result<Option<PathBuf>> {
     let f = open_ours(path)?;
     crate::lock_recording(&f)?;
-    if !is_empty_leftover(&inspect_open(&f, true)?) {
-        return Ok(false);
+    let mine = f.metadata()?;
+    // (an empty file only by a recording's name: `recover notas.txt` never moves a note, round 24)
+    let mp4 = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    if !(header_only(&f) || (zero_length && mp4 && mine.len() == 0)) {
+        return Ok(None);
     }
-    let (Ok(mine), Ok(there)) = (f.metadata(), std::fs::symlink_metadata(path)) else { return Ok(false) };
+    let there = std::fs::symlink_metadata(path)?;
     if !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() {
-        return Ok(false);
+        return Ok(None);
     }
-    std::fs::remove_file(path)?;
-    Ok(true)
+    let d = keep_folder(keep_dir)?;
+    let name = format!("{}.vazio", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let old = CString::new(path.as_os_str().as_bytes()).map_err(|_| refuse(cast_core::tr("NUL in the file name")))?;
+    for n in 1..100 {
+        let candidate = if n == 1 { name.clone() } else { format!("{name}.{n}") };
+        let new = CString::new(candidate.as_bytes()).map_err(|_| refuse(cast_core::tr("NUL in the file name")))?;
+        // SAFETY: both names are NUL-terminated, `d` an open directory fd; nothing is replaced (RENAME_NOREPLACE)
+        if unsafe { libc::renameat2(libc::AT_FDCWD, old.as_ptr(), d.as_raw_fd(), new.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+            let moved = keep_dir.join(&candidate);
+            if std::fs::symlink_metadata(&moved).is_ok_and(|m| m.dev() == mine.dev() && m.ino() == mine.ino()) {
+                return Ok(Some(moved));
+            }
+            // another file was put at that name meanwhile: it goes back where it was
+            // SAFETY: as above
+            unsafe { libc::renameat2(d.as_raw_fd(), new.as_ptr(), libc::AT_FDCWD, old.as_ptr(), libc::RENAME_NOREPLACE) };
+            return Err(refuse(cast_core::tr("the file changed while it was set aside")));
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+    }
+    Err(refuse(cast_core::tr("too many kept tails with this name")))
 }
 
-/// Removes `path` when it is an empty `.mp4` (0 bytes: a recording killed before its header) of this user with a single
-/// name that nobody is writing (unlocked), by that name, still that file. Only when asked for that file (`kalango-cast
-/// recover`), and only a recording's name: any other empty file is never removed. Returns whether it was removed.
-pub fn remove_zero_length(path: &Path) -> io::Result<bool> {
-    // only a recording's name: `recover notas.txt` never deletes an empty note (round 24)
-    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
-        return Ok(false);
-    }
-    let f = open_ours(path)?;
-    crate::lock_recording(&f)?;
-    let (Ok(mine), Ok(there)) = (f.metadata(), std::fs::symlink_metadata(path)) else { return Ok(false) };
-    if mine.len() != 0 || !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() {
-        return Ok(false);
-    }
-    std::fs::remove_file(path)?;
-    Ok(true)
-}
-
-/// Removes kept tails older than `max_age` from `keep_dir` (only regular files named `*.cauda*` of this user).
+/// Removes kept tails and files set aside older than `max_age` from `keep_dir` (only regular files named `*.cauda*` or
+/// `*.vazio*` of this user).
 pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
     // only a real folder of this user: a link there would make this delete in the folder it points to
     // SAFETY: geteuid has no preconditions.
@@ -498,7 +588,8 @@ pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
         let name = e.file_name().to_string_lossy().to_string();
         let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
         let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > max_age);
-        if name.contains(".cauda") && meta.is_file() && meta.uid() == me && old && std::fs::remove_file(e.path()).is_ok() {
+        if (name.contains(".cauda") || name.contains(".vazio")) && meta.is_file() && meta.uid() == me && old && std::fs::remove_file(e.path()).is_ok()
+        {
             removed += 1;
         }
     }

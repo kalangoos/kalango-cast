@@ -597,9 +597,9 @@
   "Another program answers in the recording service's place: Kalango Cast does not use it, and starts its own service once the place is free": "Outro programa responde no lugar do serviço de gravação: o Kalango Cast não o usa, e inicia o seu próprio serviço quando o lugar ficar livre",
   "Service not answering": "Serviço sem resposta",
   "The recording service is not available ({why}): it is looked for again.": "O serviço de gravação não está disponível ({why}): ele é procurado de novo.",
-  "Nothing was recorded in it (it stopped before its first piece): removed": "Nada foi gravado nele (parou antes do primeiro pedaço): removido",
-  "Empty: nothing was recorded in it (left there; kalango-cast recover removes it)": "Vazio: nada foi gravado nele (ficou lá; o kalango-cast recover o remove)",
-  "Removed": "Removido",
+  "Nothing was recorded in it (it stopped before its first piece): moved to {path}": "Nada foi gravado nele (parou antes do primeiro pedaço): movido para {path}",
+  "Empty: nothing was recorded in it (left there; kalango-cast recover sets it aside)": "Vazio: nada foi gravado nele (ficou lá; o kalango-cast recover o põe de lado)",
+  "Set aside": "Posto de lado",
   "Empty": "Vazio",
   "PAUSED · the service is not answering…": "PAUSADO · o serviço não responde…",
   "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed).": "O serviço de gravação que não respondia foi parado. O que ele gravou está em {path} (a página Gravação o termina, se preciso)."

@@ -148,27 +148,39 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
     let keep = dir().join(".recuperação");
     let path = dir().join("case.mp4");
     let cases = 2_000;
-    let mut finished = 0;
+    let (mut finished, mut set_aside) = (0, 0);
     let started = Instant::now();
     for n in 0..cases {
         let base = &bases[n % bases.len()];
         let data = mutate(base, &mut rng);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&keep);
         std::fs::write(&path, &data).unwrap();
         let t = Instant::now();
         let result = std::panic::catch_unwind(|| {
             let _ = inspect(&data);
             let _ = inspect_file(&path);
             let _ = cast_mux::recover::check(&path);
-            cast_mux::recover::finish_interrupted(&path, &keep)
+            // as `kalango-cast recover` does: set aside when nothing was recorded, else finish
+            match cast_mux::recover::set_aside_if_nothing(&path, &keep, true) {
+                Ok(Some(moved)) => Ok(Err(moved)),
+                _ => cast_mux::recover::finish_interrupted(&path, &keep).map(Ok),
+            }
         });
         assert!(t.elapsed() < Duration::from_secs(5), "case {n}: {:?}", t.elapsed());
         let Ok(result) = result else { panic!("case {n} panicked") };
+        let header_len: usize = top_level(base).iter().take(2).map(|b| b.1).sum();
         match result {
+            // set aside (never deleted): only a file that is exactly a header the writer makes, or empty
+            Ok(Err(moved)) => {
+                assert_eq!(std::fs::read(&moved).unwrap(), data, "case {n}: set aside, yet changed");
+                assert!(data.is_empty() || data.len() == header_len, "case {n}: set aside, yet {} bytes", data.len());
+                set_aside += 1;
+            }
             // refused: not a byte changed
             Err(_) => assert_eq!(std::fs::read(&path).unwrap(), data, "case {n}: refused, yet changed"),
             // finished: a finished recording of ours, never longer than what the base held
-            Ok(r) => {
+            Ok(Ok(r)) => {
                 let i = inspect_file(&path).unwrap();
                 assert!(i.is_ours() && !i.is_unfinished(), "case {n}: finished, yet {i:?}");
                 // (a forged word inside an index the writer had already published is the file's own index: what it
@@ -184,7 +196,7 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
             }
         }
     }
-    eprintln!("{finished} finished");
+    eprintln!("{finished} finished, {set_aside} set aside");
     eprintln!("{cases} cases in {:?}", started.elapsed());
     let _ = std::fs::remove_dir_all(&keep);
 }
