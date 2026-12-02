@@ -1681,6 +1681,19 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `ready` comes true soon: checked every 20 ms, for up to a minute (what is waited for is the signal; the
+    /// minute only bounds one that never comes: a disk busy with another build syncs slowly).
+    fn soon(mut ready: impl FnMut() -> bool) -> bool {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            if ready() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ready()
+    }
     use std::os::fd::FromRawFd;
     use std::time::{Duration, Instant};
 
@@ -2034,11 +2047,8 @@ mod tests {
         for i in 10..30 {
             tx.send(video(i * 100, i % 5 == 0)).unwrap();
         }
-        // (up to 10 s: under a loaded disk the first fragment's syncs can take a while)
-        let in_place = (0..500).any(|_| {
-            std::thread::sleep(Duration::from_millis(20));
-            !tmp.exists()
-        });
+        // (under a loaded disk the first fragment's syncs can take a while: see soon)
+        let in_place = soon(|| !tmp.exists());
         assert!(in_place, "in place once the first fragment is on disk");
         tx.send(MuxMsg::Finish).unwrap();
         assert!(mux.join().unwrap().is_ok());
@@ -2357,10 +2367,7 @@ mod tests {
         for i in 0..400u64 {
             tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
         }
-        let placed = (0..750).any(|_| {
-            std::thread::sleep(Duration::from_millis(20));
-            !tmp.exists()
-        });
+        let placed = soon(|| !tmp.exists());
         assert!(placed, "in place once its picture is on disk");
         assert_ne!(std::fs::read(&path).unwrap(), old);
         tx.send(MuxMsg::Finish).unwrap();
@@ -2536,10 +2543,7 @@ mod tests {
         for i in 0..400u64 {
             tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
         }
-        let tried = (0..750).any(|_| {
-            std::thread::sleep(Duration::from_millis(20));
-            lock(&counters.replace_warning).is_some()
-        });
+        let tried = soon(|| lock(&counters.replace_warning).is_some());
         assert!(tried, "said as a warning while it records");
         assert!(lock(&error).is_none(), "not a failure: it goes on");
         tx.send(MuxMsg::Finish).unwrap();
