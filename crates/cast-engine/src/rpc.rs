@@ -4475,6 +4475,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// "The same executable" lets a later process of a program control the recording that program started (a
+    /// terminal's stop after its start), never the window's: another process running the window's executable (a second
+    /// copy of the app, or anything run as it) controls nothing of the window's recording. Real processes here (two
+    /// `sleep`s: the same executable), since what a process runs is read from the kernel.
+    #[test]
+    fn the_windows_executable_does_not_make_a_program_the_window() {
+        let dir = scratch("same-exe");
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).expect("sleep");
+        let mut kids: Vec<std::process::Child> = (0..4).map(|_| std::process::Command::new(sleep).arg("30").spawn().unwrap()).collect();
+        let me = my_uid();
+        let real = |id: u64, k: &std::process::Child| {
+            let (mut c, r) = conn(id, me);
+            c.pid = Some(k.id());
+            c.start = process_start(k.id());
+            c.exe = exe_of(k.id());
+            assert!(c.start.is_some() && c.exe.is_some(), "a real process");
+            (c, r)
+        };
+        let (window, mut window_in) = real(1, &kids[0]);
+        let (twin, _t) = real(2, &kids[1]);
+        let (starter, _s) = real(3, &kids[2]);
+        let (later, _l) = real(4, &kids[3]);
+        assert_eq!(twin.exe, window.exe);
+        let (d, _log) = spawned_daemon();
+        let d =
+            d.with_starter(Arc::new(move |o, _| Ok(Box::new(Fake { path: o.path.display().to_string(), ..Fake::default() }) as Box<dyn Running>)));
+        assert_eq!(call_from(&d, &window, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        let mut code = || loop {
+            let ev = next_event(&mut window_in);
+            if ev["type"] == "consent_requested" {
+                return ev["token"].as_str().unwrap().to_string();
+            }
+        };
+        // the window's recording: a process of the same executable is not the window
+        let p = start_params(&dir.join("w.mp4"));
+        assert_eq!(call_from(&d, &window, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = code();
+        assert_eq!(call_from(&d, &window, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        assert!(call_from(&d, &window, "record.start", p)["result"].is_object());
+        for method in ["record.mark", "record.pause", "record.stop"] {
+            assert_eq!(call_from(&d, &twin, method, json!({}))["error"]["code"], NOT_YOURS, "{method} by the window's twin");
+        }
+        assert!(call_from(&d, &window, "record.stop", json!({}))["result"].is_object());
+        // another program's recording: a later process of its executable may (a terminal's stop after its start)
+        let p = start_params(&dir.join("s.mp4"));
+        assert_eq!(call_from(&d, &starter, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = code();
+        assert_eq!(call_from(&d, &window, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        assert!(call_from(&d, &starter, "record.start", p)["result"].is_object());
+        assert!(call_from(&d, &later, "record.stop", json!({}))["result"].is_object(), "the same program, a later process");
+        for k in &mut kids {
+            let _ = (k.kill(), k.wait());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The owner is known from the moment the recording's place is taken (set with the slot, under its lock): while the
     /// window's start is under way, and the instant it is running, another program's stop (which would cancel the start),
     /// mark or pause is refused; nothing ever reads "owner unknown" as "anyone".

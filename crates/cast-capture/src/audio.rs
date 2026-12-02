@@ -94,8 +94,14 @@ pub fn manager_binary(exe: &str, owner: u32, mode: u32) -> bool {
     SESSION_MANAGERS.contains(&path) && owner == 0 && mode & 0o022 == 0
 }
 
-/// Whether process `pid` is the session manager as installed by the system, run by this user: its executable at a
-/// system path ([`manager_binary`]) and the process ours.
+/// Whether a process is the session manager as installed by the system, run by this user: its executable (`exe`, the
+/// file there `owner` and `mode`) passes [`manager_binary`] and the process (`proc_uid`) is this user's (`me`): one of
+/// another user's would be no manager of this one's sound.
+pub fn manager_process(exe: &str, owner: u32, mode: u32, proc_uid: u32, me: u32) -> bool {
+    manager_binary(exe, owner, mode) && proc_uid == me
+}
+
+/// [`manager_process`] for process `pid`, as the kernel says.
 fn system_manager(pid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else { return false };
@@ -104,7 +110,7 @@ fn system_manager(pid: u32) -> bool {
     let (Ok(file), Ok(proc_dir)) = (std::fs::metadata(path), std::fs::metadata(format!("/proc/{pid}"))) else { return false };
     // SAFETY: getuid has no preconditions
     let me = unsafe { libc::getuid() };
-    manager_binary(&exe, file.uid(), file.mode()) && proc_dir.uid() == me
+    manager_process(&exe, file.uid(), file.mode(), proc_dir.uid(), me)
 }
 
 /// The clients trusted as the session manager: those of the one process that is the system's session manager
@@ -546,6 +552,9 @@ mod tests {
         assert!(!manager_binary("/usr/bin/wireplumber", 1000, 0o100755), "not root's");
         assert!(!manager_binary("/usr/bin/wireplumber", 0, 0o100775), "group-writable");
         assert!(!manager_binary("/usr/bin/wireplumber", 0, 0o100757), "writable by others");
+        assert!(manager_process("/usr/bin/wireplumber", 0, 0o100755, 1000, 1000));
+        assert!(!manager_process("/usr/bin/wireplumber", 0, 0o100755, 1001, 1000), "another user's session manager");
+        assert!(!manager_process("/tmp/wireplumber", 1000, 0o100755, 1000, 1000));
         let dir = std::env::temp_dir().join(format!("cast-capture-{}-fake-wp", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
