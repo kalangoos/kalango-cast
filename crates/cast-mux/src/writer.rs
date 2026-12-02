@@ -125,27 +125,47 @@ pub struct Summary {
 /// in any process ([`crate::recover`]) leaves a locked file alone, and another recorder cannot take it over. Fails
 /// (`WouldBlock`) when another process holds it.
 pub fn lock_recording(f: &File) -> io::Result<()> {
-    // SAFETY: flock on a descriptor we own; no memory is passed
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() == io::ErrorKind::WouldBlock {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, cast_core::tr("the file is being recorded by another program")));
+    for attempt in 0..LOCK_TRIES {
+        // SAFETY: flock on a descriptor we own; no memory is passed
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
         }
-        return Err(e);
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::WouldBlock {
+            return Err(e);
+        }
+        if attempt + 1 < LOCK_TRIES {
+            std::thread::sleep(LOCK_WAIT);
+        }
     }
-    Ok(())
+    Err(io::Error::new(io::ErrorKind::WouldBlock, cast_core::tr("the file is being recorded by another program")))
 }
 
-/// Whether another open file holds the recording lock on `f`'s file ([`lock_recording`]): someone is writing it now.
+/// A lock seen held is looked at again this many times, this far apart: a recorder holds it all along, while a child
+/// another thread forks holds a copy of any descriptor open at that moment (and with it its lock: a probe's, a writer's
+/// just closed) only until it runs its program, a moment later. Seen held once is not being recorded.
+const LOCK_TRIES: u32 = 10;
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Whether another open file holds the recording lock on `f`'s file ([`lock_recording`]) all along [`LOCK_TRIES`]
+/// looks: someone is writing it now.
 pub fn being_recorded(f: &File) -> bool {
-    // SAFETY: flock on a descriptor we own; a shared lock taken here is dropped right away
-    unsafe {
-        if libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 {
-            return io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
+    for attempt in 0..LOCK_TRIES {
+        // SAFETY: flock on a descriptor we own; a shared lock taken here is dropped right away
+        unsafe {
+            if libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 {
+                libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+                return false;
+            }
         }
-        libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+        if io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
+            return false;
+        }
+        if attempt + 1 < LOCK_TRIES {
+            std::thread::sleep(LOCK_WAIT);
+        }
     }
-    false
+    true
 }
 
 /// Opens the output file safely: the folder must be a real directory (not a link) owned by this user; a new file
@@ -689,12 +709,13 @@ fn now_mp4() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) + MP4_EPOCH_OFFSET
 }
 
-/// What the writer puts in a new file before anything is recorded (`ftyp` + `moov`), made at `now` (MP4 seconds).
-pub(crate) fn empty_header(config: &Config, now: u64) -> Vec<u8> {
+/// What the writer puts in a new file before anything is recorded (`ftyp` + `moov`), made at `now` (MP4 seconds); with
+/// where in it the durations are that finishing writes (mvhd's, mehd's).
+pub(crate) fn empty_header(config: &Config, now: u64) -> (Vec<u8>, [usize; 2]) {
     let mut head = Vec::with_capacity(4096);
     ftyp(&mut head, config);
-    moov(&mut head, config, now);
-    head
+    let (mvhd, mehd) = moov(&mut head, config, now);
+    (head, [mvhd, mehd])
 }
 
 /// Writes `moov`, made at `now` (MP4 seconds); returns where mvhd's and mehd's durations are (patched at the end).

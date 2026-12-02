@@ -79,7 +79,8 @@ struct Plan {
 }
 
 /// The one gate of the recovery, for the app and for `kalango-cast recover` alike, read-only and complete: nothing is
-/// written unless all of it holds. The file must be a recording of ours that did not finish (no seek index) with its
+/// written unless all of it holds. The file must be a recording of ours that did not finish (no seek index), its header
+/// byte for byte the writer's ([`writer_header_len`]), with its
 /// durations where the writer puts them; every track a real one (a timescale, an id of its own); the unpublished fragments that are whole ([`whole_pending`]) are
 /// published only in what is read here ([`inspect_open_published`]); and the result must be an unfinished recording of
 /// ours with its playable part ending on a fragment. Refusals are `InvalidData`.
@@ -89,6 +90,10 @@ fn examine(f: &File) -> io::Result<Plan> {
         return Err(refuse(cast_core::tr("the recording is already finished")));
     }
     let len = f.metadata()?.len();
+    // its header the writer's own, exactly (a moov claiming the whole file is no recording to finish: round 25)
+    if writer_header_len(f, true).is_none() {
+        return Err(not_ours());
+    }
     let first = inspect_open(f, true)?;
     // (and its durations where the writer puts them: a finished file says so by them)
     if !first.is_ours() || first.has_mfra || !real_tracks(&first) || first.mvhd_duration_at.is_none() || first.mehd_duration_at.is_none() {
@@ -103,6 +108,7 @@ fn examine(f: &File) -> io::Result<Plan> {
         || !real_tracks(&after)
         || after.tail_bytes > len
         || after.unknown_runs > 0
+        || after.too_many_boxes
         || (after.video().is_none() && movie == 0)
     {
         return Err(not_ours());
@@ -437,7 +443,14 @@ fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
     let (mut at, mut seq, mut found) = (0u64, 0u32, Vec::new());
     // where each track's media ends so far (None: nothing of it yet)
     let mut ends: Vec<Option<u64>> = i.tracks.iter().map(|t| (t.samples > 0).then_some(t.end_ticks)).collect();
+    let mut boxes = 0u64;
+    // one sample at a time: at most the largest sample in memory, never the whole fragment's data
+    let mut sample = Vec::new();
     while let Some((size, t)) = box_at(f, at, len) {
+        boxes += 1;
+        if boxes > crate::inspect::MAX_BOXES {
+            return Ok(found);
+        }
         match &t {
             b"moof" if found.is_empty() => {
                 if size > MAX_INDEX {
@@ -469,18 +482,17 @@ fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
                     return Ok(found);
                 }
                 let Some(new_ends) = in_time(i, &ends, &trafs) else { return Ok(found) };
-                let mut data = vec![0u8; total as usize];
-                f.read_exact_at(&mut data, at + size + 8)?;
-                let mut pos = 0usize;
+                let mut pos = at + size + 8;
                 for run in &trafs {
                     let Some(info) = i.tracks.iter().find(|t| t.id == run.track) else { return Ok(found) };
                     for (duration, sz, flags) in &run.samples {
-                        let sample = &data[pos..pos + *sz as usize];
-                        pos += *sz as usize;
+                        sample.resize(*sz as usize, 0);
+                        f.read_exact_at(&mut sample, pos)?;
+                        pos += u64::from(*sz);
                         let ok = match info.handler.as_str() {
-                            "vide" => matches!(*flags, SYNC | NON_SYNC) && whole_access_unit(sample, &info.codec, *flags == SYNC),
+                            "vide" => matches!(*flags, SYNC | NON_SYNC) && whole_access_unit(&sample, &info.codec, *flags == SYNC),
                             // (Opus in MP4 is timed at 48 kHz)
-                            "soun" => *flags == SYNC && info.timescale == AUDIO_TIMESCALE && opus_samples(sample) == Some(*duration),
+                            "soun" => *flags == SYNC && info.timescale == AUDIO_TIMESCALE && opus_samples(&sample) == Some(*duration),
                             _ => false,
                         };
                         if !ok {
@@ -651,15 +663,33 @@ fn header_config(file: &[u8]) -> Option<(Config, u64)> {
 /// byte of it is what the writer makes from the configuration it states ([`header_config`]). A file with anything else
 /// in it, a size field that claims more, one forged word, is not.
 pub fn header_only(f: &File) -> bool {
-    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
-    if !(16..=MAX_HEADER).contains(&len) {
-        return false;
+    f.metadata().is_ok_and(|m| writer_header_len(f, false) == Some(m.len()))
+}
+
+/// The length of the file's `ftyp` + `moov` when they are byte for byte what the writer puts in a new recording, made
+/// from the configuration they state ([`header_config`]), its durations 0 (not finished) or, with `durations`, any (a
+/// finished file whose seek index was cut off); None when they are not (another program's, an older writer's, a forged
+/// word, a `moov` whose size claims what follows it).
+fn writer_header_len(f: &File, durations: bool) -> Option<u64> {
+    let len = f.metadata().ok()?.len();
+    let mut h = [0u8; 8];
+    f.read_exact_at(&mut h, 0).ok()?;
+    let ftyp = u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
+    f.read_exact_at(&mut h, ftyp).ok()?;
+    let total = ftyp.checked_add(u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]])))?;
+    if total > len.min(MAX_HEADER) {
+        return None;
     }
-    let mut b = vec![0u8; len as usize];
-    if f.read_exact_at(&mut b, 0).is_err() {
-        return false;
+    let mut b = vec![0u8; total as usize];
+    f.read_exact_at(&mut b, 0).ok()?;
+    let (config, now) = header_config(&b)?;
+    let (head, at) = crate::writer::empty_header(&config, now);
+    if durations && head.len() == b.len() {
+        for a in at {
+            b[a..a + 8].fill(0);
+        }
     }
-    header_config(&b).is_some_and(|(config, now)| crate::writer::empty_header(&config, now) == b)
+    (head == b).then_some(total)
 }
 
 /// Sets aside `path` when nothing was recorded in it: it is only a recording's header ([`header_only`]), or, with

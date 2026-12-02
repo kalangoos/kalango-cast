@@ -44,6 +44,8 @@ pub struct Inspection {
     pub fragments: u32,
     /// Bytes after the last complete fragment (a torn fragment, an unpublished `free` index, or `mfra`).
     pub tail_bytes: u64,
+    /// The file has more boxes than [`MAX_BOXES`]: it was not read to its end (no recording of ours is like that).
+    pub too_many_boxes: bool,
     pub has_mfra: bool,
     /// Track runs in the fragments that name no track of the file (none in a file of ours).
     pub unknown_runs: u32,
@@ -171,8 +173,13 @@ pub fn inspect(data: &[u8]) -> Inspection {
     walk(&mut SliceSource(data), false)
 }
 
-/// An index box larger than this is not one of ours (and is not read into memory).
+/// An index box larger than this is not read into memory; for a recording of ours (`ours_only`: the writer's are a few
+/// kB), one larger than [`MAX_OURS_INDEX_BOX`] is not one of its.
 const MAX_INDEX_BOX: u64 = 64 << 20;
+const MAX_OURS_INDEX_BOX: u64 = 1 << 20;
+/// At most this many top-level boxes are read (a 48-hour recording has under 200 000): a file of millions of tiny boxes
+/// is not walked for minutes.
+pub const MAX_BOXES: u64 = 1_000_000;
 
 /// Where the bytes come from: a file read by position or a slice.
 trait Source {
@@ -237,13 +244,20 @@ fn walk(s: &mut dyn Source, ours_only: bool) -> Inspection {
     let mut i = 0u64;
     let mut last_good = 0u64;
     let mut prev = [0u8; 4];
+    let max_box = if ours_only { MAX_OURS_INDEX_BOX } else { MAX_INDEX_BOX };
+    let mut boxes = 0u64;
     while i + 8 <= len {
+        boxes += 1;
+        if boxes > MAX_BOXES {
+            out.too_many_boxes = true;
+            break;
+        }
         let Some((kind, header, size)) = header_at(s, i) else { break };
         if size < header || i.saturating_add(size) > len {
             break;
         }
         let body_len = size - header;
-        let body = |s: &mut dyn Source| if body_len <= MAX_INDEX_BOX { s.read_at(i + header, body_len as usize) } else { None };
+        let body = |s: &mut dyn Source| if body_len <= max_box { s.read_at(i + header, body_len as usize) } else { None };
         match &kind {
             b"ftyp" => {
                 if let Some(b) = s.read_at(i + header, body_len.min(4) as usize) {

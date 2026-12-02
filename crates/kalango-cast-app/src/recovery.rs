@@ -25,6 +25,7 @@ pub const QUIET_FOR: Duration = Duration::from_secs(10);
 
 /// A scan of the Recording page (`true`: bring the person there when it finished something).
 type Scan = Rc<dyn Fn(bool)>;
+type WeakScan = std::rc::Weak<dyn Fn(bool)>;
 
 thread_local! {
     /// The Recording page's scan, for the window to ask for one (after its service went away mid-recording).
@@ -89,7 +90,10 @@ fn engine_state(socket: Option<&Path>) -> Engine {
 }
 
 /// Finishes the interrupted Kalango Cast recordings of `folder` (top level, `*.mp4`) and drops kept pieces older than
-/// a week. Returns nothing while the engine may be writing. Reads only the files' headers. Off the GTK thread.
+/// a week. Returns nothing while the engine may be writing. Off the GTK thread. Each file within its budget (the reads
+/// of `cast_mux::recover` are bounded by size: at most a million boxes walked, 1 MB of index and one sample in memory,
+/// 64 MB of tail copied) and on its own: one that breaks the reading (a panic) is said for that file, and the others
+/// are still looked at.
 pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
     let keep = folder.join(KEEP_DIR);
     recover::clean_kept(&keep, KEEP_FOR);
@@ -107,26 +111,41 @@ pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
             continue;
         }
         let when = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        // a file of ours where nothing was recorded (provably only its header: a video or an ISO sound track stopped
-        // before its first piece) is a leftover: set aside in the keep folder (checked and locked on the open file;
-        // never deleted), and what and where is said
-        if let Ok(Some(moved)) = recover::set_aside_if_nothing(&path, &keep, false) {
-            found.push(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::SetAside(moved)) });
-            continue;
+        let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look_at(&path, &keep, meta.len(), when)));
+        match one {
+            Ok(Some(f)) => found.push(f),
+            Ok(None) => {}
+            Err(_) => {
+                found.push(Found { path: path.clone(), when, result: Err(tr("it could not be read (left as it is)").to_string()), nothing: None })
+            }
         }
-        // an empty file (killed before its header): said, never "finished"
-        if meta.len() == 0 {
-            found.push(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::Empty) });
-            continue;
-        }
-        if !matches!(recover::check(&path), Ok(Some(_))) {
-            continue;
-        }
-        let result = recover::finish_interrupted(&path, &keep).map_err(|e| e.to_string());
-        found.push(Found { path, when, result, nothing: None });
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.when));
     found
+}
+
+/// What the scan does with one file: set aside (nothing recorded in it), said (empty), finished, or nothing (not an
+/// interrupted recording of ours).
+fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
+    let path = path.to_path_buf();
+    {
+        // a file of ours where nothing was recorded (provably only its header: a video or an ISO sound track stopped
+        // before its first piece) is a leftover: set aside in the keep folder (checked and locked on the open file;
+        // never deleted), and what and where is said
+        if let Ok(Some(moved)) = recover::set_aside_if_nothing(&path, keep, false) {
+            return Some(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::SetAside(moved)) });
+        }
+        // an empty file (killed before its header): said, never "finished"
+        if len == 0 {
+            return Some(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::Empty) });
+        }
+        // the same gate as `kalango-cast recover`, read-only, before anything is written
+        if !matches!(recover::check(&path), Ok(Some(_))) {
+            return None;
+        }
+        let result = recover::finish_interrupted(&path, keep).map_err(|e| e.to_string());
+        Some(Found { path, when, result, nothing: None })
+    }
 }
 
 /// "01:58:12".
@@ -364,10 +383,21 @@ pub fn page(
         })
     };
     // a scan: asks the engine, then reads and finishes off the GTK thread
+    // one scan at a time: asked again while one runs (the page shown again and again), one more runs after it, never a
+    // pile of them
+    let scanning = Rc::new(std::cell::Cell::new(false));
+    let again: Rc<std::cell::Cell<Option<bool>>> = Rc::new(std::cell::Cell::new(None));
+    // (the scan, for itself to run once more: weak, so it does not keep itself alive)
+    let scan_slot: Rc<RefCell<WeakScan>> = Rc::new(RefCell::new(std::rc::Weak::<Box<dyn Fn(bool)>>::new()));
     let scan: Rc<dyn Fn(bool)> = {
         let (found, folder, render) = (found.clone(), folder.clone(), render.clone());
         let on_found: Rc<dyn Fn()> = Rc::new(on_found);
+        let (scanning, again, scan_slot) = (scanning.clone(), again.clone(), scan_slot.clone());
         Rc::new(move |bring: bool| {
+            if scanning.replace(true) {
+                again.set(Some(again.get().unwrap_or(false) || bring));
+                return;
+            }
             let dir = folder.borrow().clone();
             let (tx, rx) = async_channel::bounded::<Vec<Found>>(1);
             std::thread::spawn(move || {
@@ -375,8 +405,17 @@ pub fn page(
                 let _ = tx.send_blocking(scan_and_finish(&dir, engine_state(socket.as_deref())));
             });
             let (found, render, on_found) = (found.clone(), render.clone(), on_found.clone());
+            let (scanning, again, scan_slot) = (scanning.clone(), again.clone(), scan_slot.clone());
             glib::spawn_future_local(async move {
-                let Ok(new) = rx.recv().await else { return };
+                let new = rx.recv().await;
+                scanning.set(false);
+                if let Some(bring) = again.take() {
+                    let next = scan_slot.borrow().upgrade();
+                    if let Some(next) = next {
+                        next(bring);
+                    }
+                }
+                let Ok(new) = new else { return };
                 let any = !new.is_empty();
                 {
                     let mut f = found.borrow_mut();
@@ -394,6 +433,7 @@ pub fn page(
         })
     };
     render();
+    *scan_slot.borrow_mut() = Rc::downgrade(&scan);
     scan(true);
     SCAN.with(|s| *s.borrow_mut() = Some(scan.clone()));
     {
@@ -651,6 +691,42 @@ mod tests {
         let moved = d.join(KEEP_DIR).join("header.mp4.vazio");
         assert_eq!(said, vec![("header.mp4".to_string(), Some(Nothing::SetAside(moved.clone()))), ("zero.mp4".to_string(), Some(Nothing::Empty))]);
         assert!(!header.exists() && moved.exists() && zero.exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// One broken file never stops the scan (round 25: a file with an empty `tkhd` killed the scan's thread and only the
+    /// first of six recordings was finished): each file is looked at on its own, the broken ones left as they are.
+    #[test]
+    fn a_broken_file_does_not_stop_the_others() {
+        let d = folder("broken");
+        let mut cuts = Vec::new();
+        for k in 0..6 {
+            let cut = d.join(format!("aula {k}.mp4"));
+            drop(recording(&cut));
+            released(&cut);
+            quiet(&cut);
+            cuts.push(cut);
+        }
+        // a copy of one with its tkhd made empty (8 bytes, the rest a skip box), and one whose moov claims the whole file
+        let data = std::fs::read(&cuts[0]).unwrap();
+        let tkhd = data.windows(4).position(|w| w == b"tkhd").unwrap() - 4;
+        let size = u32::from_be_bytes(data[tkhd..tkhd + 4].try_into().unwrap());
+        let mut empty_tkhd = data.clone();
+        empty_tkhd[tkhd..tkhd + 4].copy_from_slice(&8u32.to_be_bytes());
+        empty_tkhd[tkhd + 8..tkhd + 12].copy_from_slice(&(size - 8).to_be_bytes());
+        empty_tkhd[tkhd + 12..tkhd + 16].copy_from_slice(b"skip");
+        let ftyp = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
+        let mut claims = data.clone();
+        claims[ftyp..ftyp + 4].copy_from_slice(&((data.len() - ftyp) as u32).to_be_bytes());
+        for (name, bytes) in [("0 vazio tkhd.mp4", &empty_tkhd), ("0 moov tudo.mp4", &claims)] {
+            std::fs::write(d.join(name), bytes).unwrap();
+            quiet(&d.join(name));
+        }
+        let found = scan_and_finish(&d, Engine::Idle);
+        assert!(cuts.iter().all(|c| finished(c)), "{found:?}");
+        assert_eq!(found.iter().filter(|f| f.result.is_ok()).count(), 6, "{found:?}");
+        assert_eq!(std::fs::read(d.join("0 moov tudo.mp4")).unwrap(), claims, "never deleted nor changed");
+        assert_eq!(std::fs::read(d.join("0 vazio tkhd.mp4")).unwrap(), empty_tkhd);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

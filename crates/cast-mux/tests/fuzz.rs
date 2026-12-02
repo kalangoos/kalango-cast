@@ -435,7 +435,12 @@ fn a_forged_unpublished_fragment_is_cut() {
     let (moov, size, _) = top_level(&base)[1];
     let at = moov + hvc1[moov..moov + size].windows(4).position(|w| w == b"avc1").unwrap();
     hvc1[at..at + 4].copy_from_slice(b"hvc1");
-    assert!(!recovered("t9-hvc1-label.mp4", &hvc1).0, "H.264 data under an HEVC label");
+    // (an HEVC entry holding an avcC is no header the writer makes: the whole file is refused, not a byte changed)
+    let path = dir().join("t9-hvc1-label.mp4");
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, &hvc1).unwrap();
+    assert!(cast_mux::recover::finish_interrupted(&path, &dir().join(".recuperação-named")).is_err(), "H.264 data under an HEVC label");
+    assert_eq!(std::fs::read(&path).unwrap(), hvc1);
 }
 
 /// The sound-only ISO track: its unpublished fragment of zeros (a hole after a power cut) is cut, the whole one is
