@@ -226,10 +226,39 @@ fn resize_bounds(a0: f64, l0: f64, side: i8, centred: bool, c: f64) -> (f64, f64
     (lo.min(hi), hi)
 }
 
-/// `r` resized by dragging `handle` by (`dx`, `dy`) canvas px: a corner keeps the proportion unless `free`, an edge
-/// changes one side; `centred` grows both sides around the centre; the opposite side stays put otherwise. Whatever
-/// the drag, the layer never turns over (a side never passes the one that stays), is never smaller than
-/// [`MIN_SIDE`], and the sides it moves stay on the `canvas`: what comes back is always a place the engine takes.
+/// How one axis of a resize moves: the side that moves (−1 the near one, 1 the far one, 0 neither) and whether both
+/// move around the middle.
+type Axis = (i8, bool);
+
+/// The axis an edge handle does not drag, when the proportion is kept: it grows or shrinks around its middle, or, where
+/// the canvas leaves no room for that (a layer against an edge), from the side that has room — whichever lets it
+/// reach length `want` (else the one that comes nearest).
+fn other_axis(a0: f64, l0: f64, want: f64, c: f64) -> Axis {
+    let reach = |(side, centred): Axis| {
+        let (lo, hi) = resize_bounds(a0, l0, side, centred, c);
+        if want < lo {
+            lo - want
+        } else if want > hi {
+            want - hi
+        } else {
+            0.0
+        }
+    };
+    let mut best = (1, true);
+    for a in [(1, false), (-1, false)] {
+        if reach(a) < reach(best) {
+            best = a;
+        }
+    }
+    best
+}
+
+/// `r` resized by dragging `handle` by (`dx`, `dy`) canvas px. The proportion is kept from every handle unless `free`
+/// (Shift): a corner follows the side that changed more; an edge sets the scale, and the other axis follows it around
+/// its middle. Free, a corner changes both sides as dragged and an edge one side only. `centred` (Alt) grows both
+/// sides of the dragged axis around the centre; the opposite side stays put otherwise. Whatever the drag, the layer
+/// never turns over (a side never passes the one that stays), is never smaller than [`MIN_SIDE`], and the sides it
+/// moves stay on the `canvas`: what comes back is always a place the engine takes.
 pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centred: bool, canvas: (u32, u32)) -> Rect {
     let (sx, sy) = handle.sides();
     let (x0, y0, w0, h0) = (f64::from(r.x), f64::from(r.y), f64::from(r.width).max(1.0), f64::from(r.height).max(1.0));
@@ -237,20 +266,36 @@ pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centre
     let k = if centred { 2.0 } else { 1.0 };
     let w = if sx == 0 { w0 } else { w0 + f64::from(sx) * dx * k };
     let h = if sy == 0 { h0 } else { h0 + f64::from(sy) * dy * k };
-    let (wlo, whi) = resize_bounds(x0, w0, sx, centred, cw);
-    let (hlo, hhi) = resize_bounds(y0, h0, sy, centred, ch);
-    let (w, h) = if sx != 0 && sy != 0 && !free {
-        // the proportion kept, following the side that changed more, as far as both sides may go
-        let s = if (w / w0 - 1.0).abs() >= (h / h0 - 1.0).abs() { w / w0 } else { h / h0 };
+    // the scale the drag asks for, when the proportion is kept: a corner's side that changed more, an edge's own
+    let s = match (sx, sy) {
+        (0, _) => h / h0,
+        (_, 0) => w / w0,
+        _ if (w / w0 - 1.0).abs() >= (h / h0 - 1.0).abs() => w / w0,
+        _ => h / h0,
+    };
+    // (the other axis of an edge is placed for the scale the dragged axis can take)
+    let along = |a0: f64, l0: f64, side: i8, c: f64| {
+        let (lo, hi) = resize_bounds(a0, l0, side, centred, c);
+        s.clamp(lo / l0, hi / l0)
+    };
+    let (ax, ay): (Axis, Axis) = match (free, sx, sy) {
+        (false, 0, _) => (other_axis(x0, w0, w0 * along(y0, h0, sy, ch), cw), (sy, centred)),
+        (false, _, 0) => ((sx, centred), other_axis(y0, h0, h0 * along(x0, w0, sx, cw), ch)),
+        _ => ((sx, centred), (sy, centred)),
+    };
+    let (wlo, whi) = resize_bounds(x0, w0, ax.0, ax.1, cw);
+    let (hlo, hhi) = resize_bounds(y0, h0, ay.0, ay.1, ch);
+    let (w, h) = if free {
+        (w, h)
+    } else {
+        // the proportion kept, as far as both sides may go
         let (lo, hi) = ((wlo / w0).max(hlo / h0), (whi / w0).min(hhi / h0));
         let s = s.clamp(lo.min(hi), hi);
         (w0 * s, h0 * s)
-    } else {
-        (w, h)
     };
     let (w, h) = (w.clamp(wlo, whi), h.clamp(hlo, hhi));
     // where it starts: the side that stays put stays exactly there
-    let place = |a0: f64, l0: f64, l: f64, side: i8| -> (u32, u32) {
+    let place = |a0: f64, l0: f64, l: f64, (side, centred): Axis| -> (u32, u32) {
         let l = l.round();
         if side == 0 {
             (a0 as u32, l0 as u32)
@@ -265,8 +310,8 @@ pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centre
             (a0 as u32, l as u32)
         }
     };
-    let (x, width) = place(x0, w0, w, sx);
-    let (y, height) = place(y0, h0, h, sy);
+    let (x, width) = place(x0, w0, w, ax);
+    let (y, height) = place(y0, h0, h, ay);
     Rect { x, y, width, height }
 }
 
@@ -3107,7 +3152,7 @@ button.ed-undo { min-height: 32px; padding: 0 10px; }
 menubutton.ed-scene-menu > button, menubutton.ed-add > button { padding: 2px; min-height: 0; min-width: 0; }
 menubutton.ed-add-filter > button { min-height: 28px; padding: 0 10px; }
 .dir-side entry.ed-field { min-height: 28px; padding: 0 10px; background: @k_field; border: 1px solid @k_border; border-radius: 4px; box-shadow: none; }
-.dir-side entry.ed-field.refused { border-color: @k_coral; }
+.dir-side entry.ed-field.refused, .dir-side entry.ed-field.refused:focus-within { border-color: @k_coral; outline-color: @k_coral; }
 menubutton.ed-add-filter > button { background: transparent; border: none; box-shadow: none; }
 .ed-filter { padding: 0 12px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
 .ed-spec { padding: 14px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
@@ -3172,10 +3217,18 @@ mod tests {
         assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, true, false, CANVAS), Rect { x: 100, y: 100, width: 500, height: 200 });
         // the top-left corner: the bottom-right one stays
         assert_eq!(resize_rect(r, Handle::TopLeft, -40.0, 0.0, false, false, CANVAS), Rect { x: 60, y: 80, width: 440, height: 220 });
-        // an edge: one side only
-        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, false, false, CANVAS), Rect { x: 100, y: 100, width: 450, height: 200 });
-        // Alt: both sides, around the centre
-        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, false, true, CANVAS), Rect { x: 50, y: 100, width: 500, height: 200 });
+        // an edge keeps the proportion too (the critic squashed a person to 1118 × 324 with the side handle): the
+        // other axis follows around its middle
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, false, false, CANVAS), Rect { x: 100, y: 88, width: 450, height: 225 });
+        assert_eq!(resize_rect(r, Handle::Bottom, 0.0, -50.0, false, false, CANVAS), Rect { x: 150, y: 100, width: 300, height: 150 });
+        // with Shift, an edge changes one side only
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, true, false, CANVAS), Rect { x: 100, y: 100, width: 450, height: 200 });
+        // Alt: both sides, around the centre (the proportion kept; with Shift, one axis)
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, false, true, CANVAS), Rect { x: 50, y: 75, width: 500, height: 250 });
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, true, true, CANVAS), Rect { x: 50, y: 100, width: 500, height: 200 });
+        // against the canvas' top, the other axis grows from the side with room (down), the proportion still kept
+        let top = Rect { x: 100, y: 0, width: 400, height: 200 };
+        assert_eq!(resize_rect(top, Handle::Right, 100.0, 0.0, false, false, CANVAS), Rect { x: 100, y: 0, width: 500, height: 250 });
         // never smaller than 16 px, never left of the canvas
         assert_eq!(resize_rect(r, Handle::Right, -1000.0, 0.0, true, false, CANVAS).width, 16);
         let l = resize_rect(r, Handle::Left, -500.0, 0.0, true, false, CANVAS);
@@ -3202,7 +3255,8 @@ mod tests {
         assert_eq!(resize_rect(r, Handle::Right, 5000.0, 0.0, true, false, CANVAS).width, 1820);
         // Alt near the left edge: both sides grow as far as the nearer edge lets them
         let near = Rect { x: 10, y: 100, width: 400, height: 200 };
-        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, false, true, CANVAS), Rect { x: 0, y: 100, width: 420, height: 200 });
+        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, false, true, CANVAS), Rect { x: 0, y: 95, width: 420, height: 210 });
+        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, true, true, CANVAS), Rect { x: 0, y: 100, width: 420, height: 200 });
         // a layer hanging off the right: a quarter of it stays on the canvas, its right edge never goes farther out
         let off = Rect { x: 1700, y: 100, width: 480, height: 270 };
         assert_eq!(resize_rect(off, Handle::Left, 200.0, 0.0, true, false, CANVAS), Rect { x: 1833, y: 100, width: 347, height: 270 });
@@ -3229,11 +3283,19 @@ mod tests {
                             if !centred {
                                 for (side, a0, l0, a, l) in [(sx, s.x, s.width, n.x, n.width), (sy, s.y, s.height, n.y, n.height)] {
                                     match side {
-                                        0 => assert_eq!((a, l), (a0, l0), "an edge handle leaves the other axis: {what}"),
+                                        0 if free => assert_eq!((a, l), (a0, l0), "an edge handle with Shift leaves the other axis: {what}"),
+                                        0 => {}
                                         1 => assert_eq!(a, a0, "the near side stays: {what}"),
                                         _ => assert_eq!(a + l, a0 + l0, "the far side stays: {what}"),
                                     }
                                 }
+                            }
+                            // the proportion kept from every handle without Shift (to a pixel, and as far as the canvas
+                            // and the 16 px least side let it)
+                            if !free && n.width > 16 && n.height > 16 {
+                                let (r0, r1) = (f64::from(s.width) / f64::from(s.height), f64::from(n.width) / f64::from(n.height));
+                                let tol = r0 * (1.0 / f64::from(n.width) + 1.0 / f64::from(n.height)) + 1e-9;
+                                assert!((r0 - r1).abs() <= tol, "the proportion kept: {what}");
                             }
                         }
                     }
