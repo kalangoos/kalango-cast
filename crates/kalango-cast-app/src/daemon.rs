@@ -15,14 +15,16 @@ use crate::client;
 /// The environment variable that points at the daemon's program (for development and tests).
 pub const CASTD_ENV: &str = "KALANGO_CASTD";
 
-/// How long to wait for a daemon we just started to answer.
-const START_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long to wait for a daemon we just started to answer (a busy machine can take a while to start it: giving up
+/// too early leaves the window without its service until it is opened again).
+const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a daemon gets to finish its recording after SIGTERM before it is killed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// Whether a daemon answers on `socket`.
+/// Whether a daemon answers on `socket`: `record.status`, which answers at once (`capabilities` tries every encoder
+/// first, and on a busy GPU that took longer than the answer is waited for).
 pub fn is_running(socket: &Path) -> bool {
-    client::call(socket, "capabilities", json!({}), Duration::from_secs(2)).is_ok()
+    client::call(socket, "record.status", json!({}), Duration::from_secs(2)).is_ok()
 }
 
 /// Looks for the daemon's program: `$KALANGO_CASTD`, then next to this program, then the directories of `$PATH`.
