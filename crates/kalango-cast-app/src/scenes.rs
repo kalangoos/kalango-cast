@@ -233,6 +233,22 @@ impl TransitionKind {
         }
     }
 
+    /// What the Studio's choice of it says, lasting `ms` ("Fundir · 800 ms"; a cut has no length).
+    pub fn label(self, ms: u32) -> String {
+        match self {
+            TransitionKind::Cut => tr(self.title()).to_string(),
+            _ => trf("{name} · {ms} ms", &[("name", tr(self.title()).to_string()), ("ms", ms.to_string())]),
+        }
+    }
+
+    /// How it moves, lasting `ms`, as the line under the Studio's transitions says it ("800 ms · mola suave").
+    pub fn motion(self, ms: u32) -> String {
+        match self {
+            TransitionKind::Cut => tr("Instant · no motion").to_string(),
+            _ => trf("{ms} ms · soft spring", &[("ms", ms.to_string())]),
+        }
+    }
+
     /// As the engine takes it, lasting `ms` (a cut has no length).
     pub fn to_json(self, ms: u32) -> Value {
         match self {
@@ -1077,6 +1093,9 @@ mod tests {
         assert_eq!(Placement::Right.rect(), Rect { x: 960, y: 0, width: 960, height: 1080 });
         assert_eq!(Placement::CornerTopRight.rect(), Rect { x: 1408, y: 32, width: 480, height: 270 });
         assert_eq!(TransitionKind::Cut.to_json(320), json!({"kind": "cut"}));
+        // what the Studio says of it is its real length
+        assert!(TransitionKind::Fade.label(800).ends_with("800 ms") && TransitionKind::Fade.motion(800).starts_with("800 ms"));
+        assert!(!TransitionKind::Cut.label(800).contains("ms") && !TransitionKind::Cut.motion(800).contains("800"));
         assert_eq!(TransitionKind::Slide.to_json(320), json!({"kind": "slide", "ms": 320}));
     }
 }

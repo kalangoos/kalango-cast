@@ -71,6 +71,8 @@ pub(crate) struct Widgets {
     pub(crate) collection_dd: gtk::DropDown,
     pub(crate) transition_dd: gtk::DropDown,
     pub(crate) transition_btns: Vec<(crate::scenes::TransitionKind, gtk::Button)>,
+    /// Under the transitions: how the switch moves ("800 ms · mola suave").
+    pub(crate) transition_note: gtk::Label,
     pub(crate) swap_btn: gtk::Button,
     /// The Prévia's title ("Next scene" or the scene's name).
     pub(crate) preview_name: gtk::Label,
@@ -137,6 +139,8 @@ struct UiState {
     dialog_buttons: Vec<gtk::Button>,
     /// A row selection made by the code (a list rebuild) must not count as the person's choice.
     rebuilding: bool,
+    /// The transition choice's texts are being rewritten (its selection then is not the person's).
+    filling_transitions: bool,
     /// While recording scenes: the scene on the air, the one picked to go next, a switch sent and not answered, and
     /// each scene's index in what the recording was started with (None: its sources were not there).
     on_air: Option<usize>,
@@ -301,6 +305,7 @@ fn build(application: &gtk::Application) {
             dialog_countdown: None,
             dialog_buttons: Vec::new(),
             rebuilding: false,
+            filling_transitions: false,
             on_air: None,
             next_scene: None,
             pending_switch: None,
@@ -946,6 +951,9 @@ impl App {
         });
         let app = self.clone();
         self.w.transition_dd.connect_selected_notify(move |dd| {
+            if app.st.borrow().filling_transitions {
+                return;
+            }
             let Some(k) = crate::scenes::TransitionKind::ALL.get(dd.selected() as usize).copied() else { return };
             app.with_collection(|c| c.transition = k);
             app.render_scenes();
@@ -1017,12 +1025,13 @@ impl App {
         let profile = self.model.borrow().profile;
         let recording = self.model.borrow().is_recording();
         let scenes_on = recording && !self.st.borrow().scene_index.is_empty();
-        let (names, layers_of, selected, transition) = self.with_collection(|c| {
+        let (names, layers_of, selected, transition, ms) = self.with_collection(|c| {
             (
                 c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
                 c.scenes.iter().map(|s| s.layers.clone()).collect::<Vec<_>>(),
                 c.selected.min(c.scenes.len().saturating_sub(1)),
                 c.transition,
+                c.transition_ms,
             )
         });
         let (on_air, next) = {
@@ -1080,10 +1089,23 @@ impl App {
             self.w.collection_dd.set_selected(pi);
         }
         self.w.collection_dd.set_sensitive(self.model.borrow().can_configure());
+        // the transitions as they are: their real length (rewritten only when it changed)
         let ti = crate::scenes::TransitionKind::ALL.iter().position(|t| *t == transition).unwrap_or(0) as u32;
+        if let Some(list) = self.w.transition_dd.model().and_then(|m| m.downcast::<gtk::StringList>().ok()) {
+            let texts: Vec<String> = crate::scenes::TransitionKind::ALL.iter().map(|t| t.label(ms)).collect();
+            let shown: Vec<String> = (0..list.n_items()).filter_map(|i| list.string(i)).map(|s| s.to_string()).collect();
+            if shown != texts {
+                self.st.borrow_mut().filling_transitions = true;
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                list.splice(0, list.n_items(), &texts);
+                self.w.transition_dd.set_selected(ti);
+                self.st.borrow_mut().filling_transitions = false;
+            }
+        }
         if self.w.transition_dd.selected() != ti {
             self.w.transition_dd.set_selected(ti);
         }
+        self.w.transition_note.set_label(&transition.motion(ms));
         for (k, b) in &self.w.transition_btns {
             if *k == transition {
                 b.add_css_class("on");

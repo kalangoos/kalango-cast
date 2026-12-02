@@ -711,12 +711,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     collection_dd.set_tooltip_text(Some(tr("Each profile has its scenes, its frame rate and its sound")));
     side.append(&collection_dd);
     side.append(&caps(tr("DEFAULT TRANSITION")));
-    let transition_names: Vec<String> = crate::scenes::TransitionKind::ALL
-        .iter()
-        .map(|t| if *t == crate::scenes::TransitionKind::Cut { tr(t.title()).to_string() } else { format!("{} · 320 ms", tr(t.title())) })
-        .collect();
-    let transition_names: Vec<&str> = transition_names.iter().map(String::as_str).collect();
-    let transition_dd = gtk::DropDown::from_strings(&transition_names);
+    // the collection's transition and its real length (the app writes them as they are)
+    let transition_dd = gtk::DropDown::from_strings(&[]);
     transition_dd.add_css_class("studio-dd");
     side.append(&transition_dd);
     let sidebar = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&side).css_classes(["scenes-scroll"]).build();
@@ -814,6 +810,15 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         transitions.append(&b);
         transition_btns.push((k, b));
     }
+    // how the switch moves: the collection's length and its spring (the app writes it)
+    let transition_note = label("", &["t11", "muted"]);
+    transition_note.set_wrap(true);
+    transition_note.set_max_width_chars(1);
+    line_height(&transition_note, 13);
+    // the design's two lines, whatever the text
+    transition_note.set_size_request(104, 26);
+    transition_note.set_valign(gtk::Align::Start);
+    transitions.append(&transition_note);
     let swap = {
         let inner = hbox(6);
         inner.set_halign(gtk::Align::Center);
@@ -1304,6 +1309,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         collection_dd,
         transition_dd,
         transition_btns,
+        transition_note,
         swap_btn: swap.clone(),
         preview_name: preview_name.clone(),
         next_scene,
