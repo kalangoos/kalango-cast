@@ -570,6 +570,16 @@ impl App {
                 st.next_scene = None;
             }
         }
+        // the scene editor says why its preview did not start (the Studio's banner is not on its page)
+        match &msg {
+            Msg::PreviewFailed { code, message, .. }
+                if *code != crate::model::CONSENT_REQUIRED && self.model.borrow().preview == crate::model::PreviewPhase::Asking =>
+            {
+                self.w.scene_editor.set_problem(Some(message))
+            }
+            Msg::PreviewClicked | Msg::PreviewStarted { .. } => self.w.scene_editor.set_problem(None),
+            _ => {}
+        }
         let daemon_ready = matches!(msg, Msg::DaemonReady);
         let profile_changed = matches!(msg, Msg::SelectProfile(_));
         let effects = self.model.borrow_mut().update(msg);

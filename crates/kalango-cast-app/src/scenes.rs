@@ -358,6 +358,13 @@ pub fn sanitize(l: &mut SceneLayer) {
     l.rotation = finite(l.rotation, -360.0, 360.0, 0.0);
     l.place.width = l.place.width.clamp(1, CANVAS.0 * 4);
     l.place.height = l.place.height.clamp(1, CANVAS.1 * 4);
+    // on the canvas, as moving it keeps it: at least a quarter of it (and a pixel) on it
+    l.place.x = l.place.x.min(CANVAS.0 - (l.place.width / 4).clamp(1, CANVAS.0));
+    l.place.y = l.place.y.min(CANVAS.1 - (l.place.height / 4).clamp(1, CANVAS.1));
+    // a crop of nothing shows nothing: the whole source instead
+    if l.crop.is_some_and(|c| c.width == 0 || c.height == 0) {
+        l.crop = None;
+    }
     let max = 2000;
     l.mask = match l.mask {
         Mask::Rect { radius, feather } => Mask::Rect { radius: radius.min(max), feather: feather.min(max) },
@@ -424,10 +431,34 @@ pub fn resolve_source(s: &SceneSource, list: &SourceList) -> Option<Value> {
     }
 }
 
-/// A scene as the engine takes it, or why it cannot be recorded now (a source that is not on offer).
+/// What the engine would refuse in a layer (as it checks a scene), in English (translate with `tr`), None when it
+/// takes it.
+pub fn layer_problem(l: &SceneLayer) -> Option<&'static str> {
+    let p = l.place;
+    let (w, h) = CANVAS;
+    if p.width == 0 || p.height == 0 || p.width > 4 * w || p.height > 4 * h || p.x >= w || p.y >= h {
+        return Some(n_("its place must be on the canvas and not empty"));
+    }
+    if l.crop.is_some_and(|c| c.width == 0 || c.height == 0) {
+        return Some(n_("its crop must not be empty"));
+    }
+    if !(0.0..=1.0).contains(&l.opacity) {
+        return Some(n_("its opacity goes from 0 to 1"));
+    }
+    None
+}
+
+/// A scene as the engine takes it, or why it cannot be recorded now (a source that is not on offer, a layer the
+/// engine would refuse: named, so the person knows which one to fix).
 pub fn resolve(scene: &SceneDef, list: &SourceList) -> Result<Value, String> {
     let mut layers = Vec::new();
     for l in scene.layers.iter().filter(|l| l.visible) {
+        if let Some(why) = layer_problem(l) {
+            return Err(trf(
+                "Scene \"{scene}\", layer \"{layer}\": {why}",
+                &[("scene", scene.name.clone()), ("layer", l.title()), ("why", tr(why).to_string())],
+            ));
+        }
         let source = resolve_source(&l.source, list)
             .ok_or_else(|| trf("\"{source}\" of the scene \"{name}\" is not on offer now", &[("source", l.title()), ("name", scene.name.clone())]))?;
         layers.push(layer_json(l, source));
@@ -689,6 +720,32 @@ mod tests {
         std::os::unix::fs::symlink("/etc/hostname", &path).unwrap();
         assert_eq!(load_from(&path), Scenes::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_layer_the_engine_would_refuse_is_named_and_a_kept_one_is_brought_onto_the_canvas() {
+        // the critic's file: a resize left a layer at x 2026, off the canvas
+        let mut bad = SceneLayer { place: Rect { x: 2026, y: 100, width: 480, height: 270 }, ..full(mon("DP-1")) };
+        bad.name = Some("Canto".into());
+        let scene = SceneDef { name: "Câmera + tela".into(), layers: vec![full(mon("DP-1")), bad.clone()] };
+        let why = resolve(&scene, &list()).unwrap_err();
+        assert!(why.contains("Câmera + tela") && why.contains("Canto"), "which scene and which layer: {why}");
+        assert_eq!(layer_problem(&bad), Some("its place must be on the canvas and not empty"));
+        // kept (a file, an edit): on the canvas, a quarter of it at least, and then the engine takes it
+        sanitize(&mut bad);
+        assert_eq!(bad.place, Rect { x: 1920 - 120, y: 100, width: 480, height: 270 });
+        assert_eq!(layer_problem(&bad), None);
+        let mut low = SceneLayer {
+            place: Rect { x: 0, y: 5000, width: 16, height: 16 },
+            crop: Some(Rect { x: 0, y: 0, width: 0, height: 9 }),
+            ..full(mon("DP-1"))
+        };
+        assert_eq!(layer_problem(&low), Some("its place must be on the canvas and not empty"));
+        sanitize(&mut low);
+        assert_eq!((low.place.y, low.crop), (1080 - 4, None));
+        let v = resolve(&SceneDef { name: "S".into(), layers: vec![bad, low] }, &list()).expect("taken");
+        let engine: cast_engine::scene::Scene = serde_json::from_value(v).expect("the engine reads it");
+        engine.check().expect("and takes it");
     }
 
     #[test]

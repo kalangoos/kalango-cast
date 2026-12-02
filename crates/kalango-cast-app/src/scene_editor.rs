@@ -138,43 +138,72 @@ pub fn move_rect(r: Rect, dx: f64, dy: f64, lines: Option<&(Vec<f64>, Vec<f64>)>
     (Rect { x: x.round() as u32, y: y.round() as u32, ..r }, guides)
 }
 
+/// One axis of a resize: the layer starts at `a0` and is `l0` long on a canvas `c` long; `side` is the edge the
+/// handle moves (−1 the near one, 1 the far one, 0 neither), `centred` moves both around the middle. The lengths it
+/// may take (lo, hi): never past the edge that stays (at least [`MIN_SIDE`]), the edges it moves never off the canvas
+/// (the near one keeps at least a quarter of the layer on it, as moving and [`crate::scenes::sanitize`] do; the far
+/// one goes no farther out than it already was), and at most four canvases long (the engine's limit).
+fn resize_bounds(a0: f64, l0: f64, side: i8, centred: bool, c: f64) -> (f64, f64) {
+    let far = c.max(a0 + l0);
+    let (lo, hi) = if side == 0 {
+        (l0, l0)
+    } else if centred {
+        // starting at m − l/2 (rounded) and a quarter on the canvas: m − l/2 + ½ ≤ c − l/4
+        let m = a0 + l0 / 2.0;
+        (MIN_SIDE.max((4.0 * (m - c) + 2.0).ceil()), 2.0 * m.min(far - m))
+    } else if side > 0 {
+        (MIN_SIDE, far - a0)
+    } else {
+        // starting at r0 − l with a quarter on the canvas: r0 − l ≤ c − l/4
+        let r0 = a0 + l0;
+        (MIN_SIDE.max((4.0 * (r0 - c) / 3.0).ceil()), r0)
+    };
+    let hi = hi.min(4.0 * c);
+    (lo.min(hi), hi)
+}
+
 /// `r` resized by dragging `handle` by (`dx`, `dy`) canvas px: a corner keeps the proportion unless `free`, an edge
-/// changes one side; `centred` grows both sides around the centre; the opposite side stays put otherwise.
+/// changes one side; `centred` grows both sides around the centre; the opposite side stays put otherwise. Whatever
+/// the drag, the layer never turns over (a side never passes the one that stays), is never smaller than
+/// [`MIN_SIDE`], and the sides it moves stay on the canvas: what comes back is always a place the engine takes.
 pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centred: bool) -> Rect {
     let (sx, sy) = handle.sides();
-    let (x0, y0, w0, h0) = (f64::from(r.x), f64::from(r.y), f64::from(r.width), f64::from(r.height));
+    let (x0, y0, w0, h0) = (f64::from(r.x), f64::from(r.y), f64::from(r.width).max(1.0), f64::from(r.height).max(1.0));
+    let (cw, ch) = (f64::from(CANVAS.0), f64::from(CANVAS.1));
     let k = if centred { 2.0 } else { 1.0 };
-    let mut w = if sx == 0 { w0 } else { w0 + f64::from(sx) * dx * k };
-    let mut h = if sy == 0 { h0 } else { h0 + f64::from(sy) * dy * k };
-    if sx != 0 && sy != 0 && !free {
-        // the proportion kept, following the side that changed more
-        let a = w0 / h0.max(1.0);
-        if (w / w0.max(1.0) - 1.0).abs() >= (h / h0.max(1.0) - 1.0).abs() {
-            h = w / a;
+    let w = if sx == 0 { w0 } else { w0 + f64::from(sx) * dx * k };
+    let h = if sy == 0 { h0 } else { h0 + f64::from(sy) * dy * k };
+    let (wlo, whi) = resize_bounds(x0, w0, sx, centred, cw);
+    let (hlo, hhi) = resize_bounds(y0, h0, sy, centred, ch);
+    let (w, h) = if sx != 0 && sy != 0 && !free {
+        // the proportion kept, following the side that changed more, as far as both sides may go
+        let s = if (w / w0 - 1.0).abs() >= (h / h0 - 1.0).abs() { w / w0 } else { h / h0 };
+        let (lo, hi) = ((wlo / w0).max(hlo / h0), (whi / w0).min(hhi / h0));
+        let s = s.clamp(lo.min(hi), hi);
+        (w0 * s, h0 * s)
+    } else {
+        (w, h)
+    };
+    let (w, h) = (w.clamp(wlo, whi), h.clamp(hlo, hhi));
+    // where it starts: the side that stays put stays exactly there
+    let place = |a0: f64, l0: f64, l: f64, side: i8| -> (u32, u32) {
+        let l = l.round();
+        if side == 0 {
+            (a0 as u32, l0 as u32)
+        } else if centred {
+            let a = (a0 + (l0 - l) / 2.0).round().max(0.0);
+            (a as u32, l as u32)
+        } else if side < 0 {
+            let r0 = a0 + l0;
+            let a = (r0 - l).max(0.0);
+            (a as u32, (r0 - a) as u32)
         } else {
-            w = h * a;
+            (a0 as u32, l as u32)
         }
-    }
-    let (w, h) = (w.max(MIN_SIDE), h.max(MIN_SIDE));
-    let x = if centred {
-        x0 + (w0 - w) / 2.0
-    } else if sx < 0 {
-        x0 + w0 - w
-    } else {
-        x0
     };
-    let y = if centred {
-        y0 + (h0 - h) / 2.0
-    } else if sy < 0 {
-        y0 + h0 - h
-    } else {
-        y0
-    };
-    // past the canvas' left or top edge, the layer is cut there (places are not negative)
-    let (w, x) = if x < 0.0 { ((w + x).max(MIN_SIDE), 0.0) } else { (w, x) };
-    let (h, y) = if y < 0.0 { ((h + y).max(MIN_SIDE), 0.0) } else { (h, y) };
-    let max = |v: f64, c: u32| v.min(f64::from(c * 4));
-    Rect { x: x.round() as u32, y: y.round() as u32, width: max(w, CANVAS.0).round() as u32, height: max(h, CANVAS.1).round() as u32 }
+    let (x, width) = place(x0, w0, w, sx);
+    let (y, height) = place(y0, h0, h, sy);
+    Rect { x, y, width, height }
 }
 
 /// A number as the design writes it ("1.484").
@@ -324,6 +353,8 @@ struct Widgets {
     stage: gtk::DrawingArea,
     picture: gtk::Picture,
     preview_btn: gtk::Button,
+    /// Why the scene's preview could not start (over the stage; hidden when there is nothing to say).
+    problem: gtk::Label,
     vertical: gtk::DrawingArea,
     square: gtk::DrawingArea,
     inspector: gtk::Box,
@@ -378,6 +409,8 @@ impl Editor {
         if let Err(e) = crate::scenes::save_to(&crate::scenes::store_path(), &self.scenes.borrow()) {
             eprintln!("{}: {e}", tr("The scenes could not be saved"));
         }
+        // what the preview said of the scene before is stale now (asked again, it says it again if it still holds)
+        self.set_problem(None);
         self.w.stage.queue_draw();
         if self.refresh_pending.replace(true) {
             return;
@@ -473,6 +506,13 @@ impl Editor {
             self.w.preview_btn.set_visible(!live && self.editable.get() && !self.layers().is_empty());
             self.w.stage.queue_draw();
         }
+    }
+
+    /// Why the scene's preview could not start, over the stage (None: nothing to say). The Studio's banner is not on
+    /// this page, so without it "Show the preview" would seem to do nothing.
+    pub fn set_problem(&self, why: Option<&str>) {
+        self.w.problem.set_label(why.unwrap_or(""));
+        self.w.problem.set_visible(why.is_some());
     }
 
     /// Whether the stage is on screen (the app keeps the preview's frames coming while it is).
@@ -1303,6 +1343,15 @@ pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
     preview_btn.set_margin_bottom(16);
     preview_btn.set_tooltip_text(Some(tr("The scene live on the stage (asks for the screens' approval)")));
     stage_box.add_overlay(&preview_btn);
+    let problem = label("", &["t12", "ed-problem"]);
+    problem.set_wrap(true);
+    problem.set_max_width_chars(1);
+    problem.set_size_request(STAGE.0 as i32 - 96, -1);
+    problem.set_halign(gtk::Align::Center);
+    problem.set_valign(gtk::Align::Start);
+    problem.set_margin_top(16);
+    problem.set_visible(false);
+    stage_box.add_overlay(&problem);
     program.append(&stage_box);
     top.append(&program);
     let other = |title: &str, w: i32, h: i32| {
@@ -1491,6 +1540,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
             stage,
             picture,
             preview_btn,
+            problem,
             vertical,
             square,
             inspector,
@@ -2017,6 +2067,7 @@ fn wire_stage(ed: &Rc<Editor>) {
             e.with(|c| {
                 if let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(i)) {
                     l.place = place;
+                    crate::scenes::sanitize(l);
                 }
             });
             *e.guides.borrow_mut() = guides;
@@ -2062,6 +2113,7 @@ menubutton.ed-add-filter > button { background: transparent; border: none; box-s
 .ed-filter { padding: 0 12px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
 .ed-spec { padding: 15px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
 .ed-veil { color: #ffffff; }
+.ed-problem { padding: 8px 12px; background: alpha(@k_surface, 0.94); border: 1px solid @k_coral; border-radius: 4px; color: @k_text; }
 "#;
 
 #[cfg(test)]
@@ -2117,6 +2169,66 @@ mod tests {
         assert_eq!(resize_rect(r, Handle::Right, -1000.0, 0.0, true, false).width, 16);
         let l = resize_rect(r, Handle::Left, -500.0, 0.0, true, false);
         assert_eq!((l.x, l.x + l.width), (0, 500));
+    }
+
+    #[test]
+    fn resizing_from_any_handle_never_passes_the_other_side_nor_leaves_the_canvas() {
+        let r = Rect { x: 100, y: 100, width: 400, height: 200 };
+        // the left handle dragged far past the right edge: 16 px wide, its right edge where it was (the critic's
+        // case made x 2026, a place the engine refuses)
+        assert_eq!(resize_rect(r, Handle::Left, 3000.0, 0.0, true, false), Rect { x: 484, y: 100, width: 16, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Top, 0.0, 3000.0, true, false), Rect { x: 100, y: 284, width: 400, height: 16 });
+        assert_eq!(resize_rect(r, Handle::Right, -3000.0, 0.0, true, false), Rect { x: 100, y: 100, width: 16, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Bottom, 0.0, -3000.0, true, false), Rect { x: 100, y: 100, width: 400, height: 16 });
+        // a corner past the opposite one, the proportion kept: as small as it goes (2:1, 16 px tall)
+        assert_eq!(resize_rect(r, Handle::TopLeft, 3000.0, 3000.0, false, false), Rect { x: 468, y: 284, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::BottomRight, -3000.0, -3000.0, false, false), Rect { x: 100, y: 100, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::TopRight, -3000.0, 3000.0, false, false), Rect { x: 100, y: 284, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::BottomLeft, 3000.0, -3000.0, false, false), Rect { x: 468, y: 100, width: 32, height: 16 });
+        // far out: stopped at the canvas' edges (the proportion kept: the right edge reaches it first)
+        assert_eq!(resize_rect(r, Handle::BottomRight, 5000.0, 0.0, false, false), Rect { x: 100, y: 100, width: 1820, height: 910 });
+        assert_eq!(resize_rect(r, Handle::TopLeft, -5000.0, -5000.0, true, false), Rect { x: 0, y: 0, width: 500, height: 300 });
+        assert_eq!(resize_rect(r, Handle::Right, 5000.0, 0.0, true, false).width, 1820);
+        // Alt near the left edge: both sides grow as far as the nearer edge lets them
+        let near = Rect { x: 10, y: 100, width: 400, height: 200 };
+        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, false, true), Rect { x: 0, y: 100, width: 420, height: 200 });
+        // a layer hanging off the right: a quarter of it stays on the canvas, its right edge never goes farther out
+        let off = Rect { x: 1700, y: 100, width: 480, height: 270 };
+        assert_eq!(resize_rect(off, Handle::Left, 200.0, 0.0, true, false), Rect { x: 1833, y: 100, width: 347, height: 270 });
+        assert_eq!(resize_rect(off, Handle::Right, 300.0, 0.0, true, false).width, 480);
+        // every handle, every way, with and without Shift and Alt: always a place the engine takes, the side that
+        // stays exactly where it was
+        let starts = [r, near, off, Rect { x: 0, y: 0, width: 1920, height: 1080 }, Rect { x: 1900, y: 1060, width: 16, height: 16 }];
+        for s in starts {
+            for h in Handle::ALL {
+                for (free, centred) in [(false, false), (true, false), (false, true), (true, true)] {
+                    for dx in (-5000..=5000).step_by(250) {
+                        for dy in [-4000.0, -333.0, 0.0, 47.0, 4000.0] {
+                            let n = resize_rect(s, h, f64::from(dx), dy, free, centred);
+                            let what = format!("{s:?} {h:?} {dx} {dy} free {free} centred {centred} -> {n:?}");
+                            assert!(n.x < CANVAS.0 && n.y < CANVAS.1, "on the canvas: {what}");
+                            assert!(n.width >= 16 && n.height >= 16, "not smaller than 16 px: {what}");
+                            assert!(n.width <= CANVAS.0 * 4 && n.height <= CANVAS.1 * 4, "{what}");
+                            // what is kept is what was dragged (keeping it never moves it)
+                            let mut l = full(SceneSource::Monitor { connector: "DP-1".into() });
+                            l.place = n;
+                            crate::scenes::sanitize(&mut l);
+                            assert_eq!(l.place, n, "kept as dragged: {what}");
+                            let (sx, sy) = h.sides();
+                            if !centred {
+                                for (side, a0, l0, a, l) in [(sx, s.x, s.width, n.x, n.width), (sy, s.y, s.height, n.y, n.height)] {
+                                    match side {
+                                        0 => assert_eq!((a, l), (a0, l0), "an edge handle leaves the other axis: {what}"),
+                                        1 => assert_eq!(a, a0, "the near side stays: {what}"),
+                                        _ => assert_eq!(a + l, a0 + l0, "the far side stays: {what}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
