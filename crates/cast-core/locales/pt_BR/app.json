@@ -602,6 +602,7 @@
   "Empty: nothing was recorded in it (left there; kalango-cast recover sets it aside)": "Vazio: nada foi gravado nele (ficou lá; o kalango-cast recover o põe de lado)",
   "Set aside": "Posto de lado",
   "Not read": "Não lido",
+  "{when} · the recording stopped mid way (the computer, the session or the service went down). None of these files could be finished.": "{when} · a gravação parou no meio (o computador, a sessão ou o serviço caiu). Nenhum destes arquivos pôde ser terminado.",
   "Could not be read ({why}): left as it is; whose it is is not known": "Não deu para ler ({why}): ficou como estava; não se sabe de quem é",
   "The previous session ended suddenly: nothing could be recovered": "A sessão anterior terminou de repente: nada pôde ser recuperado",
   "Nothing was changed in these files: each one says why it was not recovered.": "Nada foi mudado nestes arquivos: cada um diz por que não foi recuperado.",

@@ -362,10 +362,17 @@ pub fn page(
                     } else {
                         tr("The previous session ended suddenly")
                     },
-                    trf(
-                        "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.",
-                        &[("when", latest)],
-                    ),
+                    if nothing_recovered {
+                        trf(
+                            "{when} · the recording stopped mid way (the computer, the session or the service went down). None of these files could be finished.",
+                            &[("when", latest)],
+                        )
+                    } else {
+                        trf(
+                            "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.",
+                            &[("when", latest)],
+                        )
+                    },
                 )
             };
             let tl = wrap(t, &["t17", "semibold"]);
