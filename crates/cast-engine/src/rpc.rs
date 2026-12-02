@@ -631,6 +631,21 @@ fn send_line(out: &SharedOut, v: &Value) -> bool {
 /// How long a pushed event may block on a handler that does not read before it is dropped as dead.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The real start ([`Recorder`]); in this crate's unit tests, its checks and its file only, then the error of a missing
+/// compositor: a test never probes the machine's encoders or GPU (slow, and blocking for minutes under load while
+/// another recording holds the encoder), nor opens a capture.
+fn default_start(o: RecordOptions, notify: FailNotify) -> Result<Box<dyn Running>, StartError> {
+    #[cfg(test)]
+    {
+        let _ = notify;
+        let starting = Recorder::prepare(o)?;
+        starting.undoer()();
+        Err(StartError::environment("no compositor in the unit tests"))
+    }
+    #[cfg(not(test))]
+    Recorder::start_notify(o, notify).map(|r| Box::new(r) as Box<dyn Running>)
+}
+
 /// Locks, whatever happened to the lock's last holder: a thread that panicked must not make the daemon answer "lock"
 /// for ever (nor stop it from stopping the recording at exit). The data is plain state that every holder leaves
 /// consistent before it can fail.
@@ -2253,7 +2268,7 @@ impl Daemon {
                 // a panic in the start (an encoder, a driver) must not leave the state at Starting for good
                 let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.starter {
                     Some(start) => start(o, notify),
-                    None => Recorder::start_notify(o, notify).map(|r| Box::new(r) as Box<dyn Running>),
+                    None => default_start(o, notify),
                 }))
                 .unwrap_or_else(|_| Err(StartError::environment(tr("The start failed unexpectedly"))));
                 let mut slot = lock(&self.core.slot);
@@ -2630,7 +2645,47 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    /// Ends the test thread's watch when the test ends (its thread's locals are dropped then).
+    struct Watch(Arc<AtomicBool>);
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    thread_local! {
+        static WATCH: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// How long one test may take, even on a loaded machine.
+    const TEST_BUDGET: Duration = Duration::from_secs(120);
+
+    /// A test that hangs fails the run instead of blocking it: past [`TEST_BUDGET`] the test binary says which test and
+    /// aborts. Armed by the helpers every test of this module uses (once per test thread).
+    fn watch() {
+        WATCH.with(|w| {
+            if w.borrow().is_some() {
+                return;
+            }
+            let done = Arc::new(AtomicBool::new(false));
+            let (d2, name) = (done.clone(), std::thread::current().name().unwrap_or("?").to_string());
+            std::thread::spawn(move || {
+                let end = Instant::now() + TEST_BUDGET;
+                while !d2.load(Ordering::Acquire) {
+                    if Instant::now() >= end {
+                        eprintln!("{name}: still running after {} s: the tests are stopped (a hang fails)", TEST_BUDGET.as_secs());
+                        std::process::abort();
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            *w.borrow_mut() = Some(Watch(done));
+        });
+    }
+
     fn scratch(name: &str) -> PathBuf {
+        watch();
         let dir = std::env::temp_dir().join(format!("kalango-cast-rpc-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2653,6 +2708,7 @@ mod tests {
     /// consent error) and a log of the events its trusted channel (the terminal) receives. It has no handler secret:
     /// consent goes through the terminal, as with a daemon started by hand (see [`spawned_daemon`] for the app's).
     fn daemon(consent: Consent) -> (Daemon, Arc<Mutex<Vec<Event>>>) {
+        watch();
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
@@ -2841,6 +2897,7 @@ mod tests {
     }
 
     fn call(d: &Daemon, method: &str, params: Value) -> Value {
+        watch();
         d.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string()).unwrap()
     }
 
@@ -3445,10 +3502,23 @@ mod tests {
         writeln!(c, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.start", "params": start_params(&dir.join("a.mp4"))})).unwrap();
         let mut rest = String::new();
         let _ = c.read_to_string(&mut rest);
-        // the connection died with the panic; its slot is free for the next one
-        let mut c = UnixStream::connect(&sock).unwrap();
-        writeln!(c, r#"{{"jsonrpc":"2.0","id":1,"method":"record.status"}}"#).unwrap();
-        assert_eq!(read_reply(&c)["result"]["recording"], false);
+        // the connection died with the panic; its slot is free for the next one (given back as its thread ends, a moment
+        // after the connection closed: a connection made in between is told "too many" and closed, and is made again)
+        let end = Instant::now() + Duration::from_secs(10);
+        let reply = loop {
+            let mut c = UnixStream::connect(&sock).unwrap();
+            let sent = c.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"record.status\"}\n");
+            let mut line = String::new();
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+            let got = sent.and_then(|_| BufReader::new(c).read_line(&mut line));
+            let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if got.is_ok() && v.get("result").is_some() {
+                break v;
+            }
+            assert!(Instant::now() < end, "the slot never came back: {line:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(reply["result"]["recording"], false);
     }
 
     #[test]
@@ -4048,12 +4118,14 @@ mod tests {
         let ok = format!("{{\"id\":1,\"method\":\"record.status\"{}}}", " ".repeat(64 - 33));
         assert_eq!(ok.len(), 64);
         let mut c = UnixStream::connect(&sock).unwrap();
-        writeln!(c, "{ok}").unwrap();
+        c.write_all(format!("{ok}\n").as_bytes()).unwrap();
         assert_eq!(read_reply(&c)["result"]["recording"], false);
-        // one byte more is refused
+        // one byte more is refused (the service may close before the newline is taken: a broken pipe is that too)
         let long = format!("{{\"id\":1,\"method\":\"record.status\"{}}}", " ".repeat(64 - 32));
         assert_eq!(long.len(), 65);
-        writeln!(c, "{long}").unwrap();
+        if let Err(e) = c.write_all(format!("{long}\n").as_bytes()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         assert_eq!(read_reply(&c)["error"]["code"], -32600);
         let mut rest = String::new();
         // closed: a clean end, or a reset when the server closes with the rest of the line unread
@@ -4365,6 +4437,7 @@ mod tests {
 
     /// A fake connection: its context and the peer end where pushed events can be read.
     fn conn(id: u64, uid: u32) -> (ConnCtx, BufReader<UnixStream>) {
+        watch();
         let (a, b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         (
@@ -4485,6 +4558,15 @@ mod tests {
         let sleep = ["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).expect("sleep");
         let mut kids: Vec<std::process::Child> = (0..4).map(|_| std::process::Command::new(sleep).arg("30").spawn().unwrap()).collect();
         let me = my_uid();
+        // a child just spawned may not have run `sleep` yet (it is still a copy of this test binary): waited for
+        let sleep_real = std::fs::canonicalize(sleep).unwrap();
+        for k in &kids {
+            let end = Instant::now() + Duration::from_secs(10);
+            while std::fs::read_link(format!("/proc/{}/exe", k.id())).ok().as_deref() != Some(sleep_real.as_path()) {
+                assert!(Instant::now() < end, "the child never ran sleep");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let real = |id: u64, k: &std::process::Child| {
             let (mut c, r) = conn(id, me);
             c.pid = Some(k.id());
@@ -4544,7 +4626,7 @@ mod tests {
         let (d, _log) = spawned_daemon();
         let d = Arc::new(d.with_starter(Arc::new(move |o, _| {
             // the start takes as long as the test wants
-            let _ = go_rx.lock().unwrap().recv();
+            let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
             Ok(Box::new(Fake { path: o.path.display().to_string(), marks: m2.clone(), ..Fake::default() }) as Box<dyn Running>)
         })));
         let me = my_uid();
@@ -5678,6 +5760,7 @@ mod tests {
     /// A daemon the app spawned: it holds a secret (consent goes through the handler only), and a log of what reaches
     /// its terminal (the app's log file).
     fn spawned_daemon() -> (Daemon, Arc<Mutex<Vec<Event>>>) {
+        watch();
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
