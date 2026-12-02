@@ -775,9 +775,11 @@ impl Model {
     }
 }
 
-/// The most of the service's approval text the dialog will lay out (the service cuts every field itself; this is the
-/// window not trusting that, for a daemon that is not ours).
-pub const MAX_WHAT_CHARS: usize = 4000;
+/// The most of the service's approval text the dialog will lay out: more than the longest text our service makes (its
+/// folder line alone can take some 8 200 characters, a 4096-character path with every character escaped), so nothing
+/// of it is ever cut; this is the window not trusting a daemon that is not ours. The service puts the folder last, so
+/// whatever is cut is never the source or the sounds.
+pub const MAX_WHAT_CHARS: usize = 12_000;
 
 /// `what`, cut to [`MAX_WHAT_CHARS`] with a mark when it was cut.
 pub fn clip_what(what: &str) -> String {
@@ -1267,6 +1269,10 @@ mod tests {
         let c = clip_what(&huge);
         assert!(c.chars().count() <= MAX_WHAT_CHARS + 1 && c.starts_with("Mode: x"));
         assert_eq!(clip_what("short"), "short");
+        // our service's longest text (a 4096-character folder, escaped, last) is shown whole
+        let folder = format!("Pasta: \"{}\"", "\\\\".repeat(4096));
+        let ours = format!("Modo: x\nArquivo: \"a.mp4\"\nFonte: {}\nSom do computador: y\nMicrofone: z\nVídeo: v\n{folder}", "w".repeat(900));
+        assert_eq!(clip_what(&ours), ours, "nothing cut");
     }
 
     #[test]

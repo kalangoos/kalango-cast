@@ -55,6 +55,7 @@
   "The service is shutting down": "O serviço está encerrando",
   "The start failed unexpectedly": "O início falhou de forma inesperada",
   "The start was cancelled": "O início foi cancelado",
+  "There is no window {id} to record: only a window that is open can be asked for": "Não há janela {id} para gravar: só uma janela aberta pode ser pedida",
   "This recording cannot be paused": "Esta gravação não pode ser pausada",
   "This recording does not take markers": "Esta gravação não aceita marcadores",
   "This recording has no replay buffer": "Esta gravação não tem buffer de replay",

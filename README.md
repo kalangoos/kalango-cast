@@ -129,7 +129,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **`sources.list` e títulos de janela**: o título e o `app_id` das janelas dizem o que a pessoa está fazendo; só
   quem apresenta o segredo do serviço (a janela que o iniciou) os recebe. Qualquer outro programa da mesma pessoa vê
   monitores e ids de janela, com título e `app_id` vazios (a menos que o serviço rode com consentimento `allow`).
-  Decisão: não pedir aprovação a cada listagem, porque a janela lista ao abrir e ao atualizar.
+  Decisão: não pedir aprovação a cada listagem, porque a janela lista ao abrir e ao atualizar. Um `record.start` de
+  janela só vale para uma janela **aberta** (que o compositor lista): uma janela que ainda não existe (os ids vêm em
+  ordem, então um programa poderia pedir a próxima que a pessoa abrir) é recusada (-32602) antes de perguntar a alguém,
+  e a pessoa sempre vê o app e o título da janela pedida. No texto da aprovação a pasta vem por último e inteira; a
+  janela mostra até 12 000 caracteres (mais do que o maior texto do serviço), então a fonte e os sons nunca somem.
 - **Panic na captura**: os callbacks do PipeWire (vídeo e som) rodam dentro de funções C; um panic ali abortaria o
   processo inteiro. Cada callback passa por `catch_unwind` (`cast_capture::guard`): o panic vira falha da gravação
   (`recording_failed` na hora, captura parada, o arquivo fica como a última fração completa) e o serviço continua de pé;

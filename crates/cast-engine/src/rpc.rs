@@ -1034,10 +1034,11 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
     let folder = quote(&o.path.parent().unwrap_or(Path::new("/")).to_string_lossy());
     let file = quote(&o.path.file_name().unwrap_or_default().to_string_lossy());
     let mut facts = vec![
-        // what decides the approval comes first (the mode and the file), then the free text that is cut to fit
+        // what decides the approval comes first (the mode and the file), then the short facts, each cut to fit; the
+        // folder, whole and the longest (up to 4096 characters), goes last, so a window that cuts a long text still
+        // shows what is recorded (the source, the sounds) above it
         (tr("Mode"), mode.to_string()),
         (tr("File"), file),
-        (tr("Folder"), folder),
         (tr("Source"), source),
         (tr("Desktop sound"), audio_text(&o.desktop_audio)),
         (tr("Microphone"), audio_text(&o.mic)),
@@ -1062,6 +1063,7 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
             trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", o.replay_s.to_string())]),
         ));
     }
+    facts.push((tr("Folder"), folder));
     facts.iter().map(|(label, value)| format!("{label}: {value}")).collect::<Vec<_>>().join("\n")
 }
 
@@ -1198,11 +1200,13 @@ impl Daemon {
         }
     }
 
-    /// The app and title of window `id`, as the compositor says (None when it cannot be asked: the person is then
-    /// shown the id only).
+    /// The app and title of window `id`, as the compositor says; `None` when it does not list it (or cannot be asked).
     fn window_info(&self, id: u64) -> Option<(String, String)> {
-        let cast = cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).ok()?;
-        let w = cast.sources().ok()?.windows.into_iter().find(|w| w.id == id)?;
+        let sources = match &self.sources {
+            Some(list) => list().ok()?,
+            None => cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).ok()?.sources().ok()?,
+        };
+        let w = sources.windows.into_iter().find(|w| w.id == id)?;
         Some((w.app_id, w.title))
     }
 
@@ -1311,8 +1315,12 @@ impl Daemon {
             "record.start" => {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
+                // only a window that is open now: never "window N" for one that does not exist yet (ids are handed out in
+                // order, so a program could otherwise ask for the next window the person opens)
                 let window = match &o.source {
-                    Source::Window { id } => self.window_info(*id),
+                    Source::Window { id } => Some(self.window_info(*id).ok_or_else(|| {
+                        (-32602, trf("There is no window {id} to record: only a window that is open can be asked for", &[("id", id.to_string())]))
+                    })?),
                     _ => None,
                 };
                 let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()))));
@@ -2491,7 +2499,63 @@ mod tests {
         let text = describe(&o);
         assert!(text.contains(&quote(&deep)), "the whole folder: {text}");
         assert!(text.contains("\"a.mp4\""));
-        assert!(!text.lines().take(3).any(|l| l.contains('…')), "nothing cut in mode, file or folder");
+        let lines: Vec<_> = text.lines().collect();
+        assert!(!lines[..2].iter().any(|l| l.contains('…')), "nothing cut in mode or file");
+        assert!(lines.last().unwrap().starts_with(&format!("{}: ", tr("Folder"))), "the folder last: {text}");
+        assert!(!lines.last().unwrap().contains('…'), "the folder whole");
+    }
+
+    /// The longest description a request can make (a 4096-character folder of characters that need escaping, the
+    /// longest window title and device names) fits in what the window lays out without cutting (its `MAX_WHAT_CHARS`,
+    /// 12 000), and the source and the sounds come before the folder, so even a window that cut it would show them.
+    #[test]
+    fn the_longest_description_fits_the_window_and_the_folder_is_last() {
+        let folder = format!("/{}", "\\".repeat(4000));
+        let mut o = opts(json!({"source": {"kind": "window", "id": 3}}));
+        o.path = PathBuf::from(format!("{folder}/{}.mp4", "\"".repeat(250)));
+        o.mic = Some(AudioChoice::Named("\\".repeat(300)));
+        o.desktop_audio = Some(AudioChoice::Named("\"".repeat(300)));
+        o.iso_audio = true;
+        o.replay_s = 120;
+        let long = "\\".repeat(10_000);
+        let text = describe_with(&o, Some((&long, &long)));
+        assert!(text.chars().count() < 12_000, "{} characters", text.chars().count());
+        let labels: Vec<_> = text.lines().map(|l| l.split(": ").next().unwrap_or_default().to_string()).collect();
+        let at = |label: &str| labels.iter().position(|l| l == label).unwrap_or_else(|| panic!("{label} missing: {labels:?}"));
+        for label in [tr("Source"), tr("Desktop sound"), tr("Microphone"), tr("Video")] {
+            assert!(at(label) < at(tr("Folder")), "{label} before the folder");
+        }
+        assert_eq!(at(tr("Folder")), labels.len() - 1);
+        assert!(text.lines().last().unwrap().contains(&quote(&folder)), "the folder whole");
+    }
+
+    /// Only a window that is open can be asked for: a request for a window the compositor does not list (one that does
+    /// not exist yet, as the next id) is refused before anyone is asked; an open one is described with its app and title.
+    #[test]
+    fn a_window_that_does_not_exist_cannot_be_asked_for() {
+        let dir = scratch("no-window");
+        let list: SourceList = Arc::new(|| {
+            Ok(cast_capture::Sources {
+                monitors: vec![],
+                windows: vec![cast_capture::Window { id: 7, title: "Notes".into(), app_id: "editor".into() }],
+            })
+        });
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(list);
+        let window = |id: u64| json!({"source": {"kind": "window", "id": id}, "path": dir.join("w.mp4")});
+        let r = start(&d, &window(8));
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(log.lock().unwrap().is_empty(), "nobody was asked");
+        assert!(lock(&d.pending).is_none());
+        assert_eq!(start(&d, &window(7))["error"]["code"], CONSENT_REQUIRED);
+        match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => assert!(what.contains("\"editor\"") && what.contains("\"Notes\""), "{what}"),
+            other => panic!("{other:?}"),
+        }
+        // a compositor that cannot be asked cannot say the window exists: refused too
+        let (d, _) = daemon(Consent::Ask);
+        assert_eq!(start(&d, &window(7))["error"]["code"], -32602);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
