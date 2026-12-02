@@ -579,6 +579,15 @@ pub struct Recorder {
     format_counters: Vec<Arc<OutputCounters>>,
 }
 
+/// Says how long a step of a recording's start took (to the daemon's log), when `KALANGO_CASTD_TIMING` is set: the start
+/// path is measured, not guessed (the consent, the captures opening, the encoder, the first frame).
+pub fn timing(what: &str, since: std::time::Instant) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("KALANGO_CASTD_TIMING").is_some()) {
+        eprintln!("kalango-castd: timing {what}: {} ms", since.elapsed().as_millis());
+    }
+}
+
 /// How often a scene recording tries to capture again a source it lost (while one is lost).
 pub const RELINK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -2188,7 +2197,9 @@ impl Recorder {
         if PANIC_IN_START.with(|p| p.get()) {
             panic!("injected panic in the start");
         }
+        let t0 = std::time::Instant::now();
         let caps = cast_encode::probe();
+        timing("start: encoders probed", t0);
         let kind = cast_encode::choose(&caps, options.encoder, options.codec).ok_or_else(|| {
             let why: Vec<String> = caps.iter().filter_map(|c| c.reason.as_ref().map(|r| format!("{}: {r}", c.kind.name()))).collect();
             format!("{} ({})", tr("No encoder available for this codec"), why.join("; "))
@@ -2358,7 +2369,9 @@ impl Recorder {
                 )?;
                 // the sources of every scene it may switch to are captured from now on, on the air or not: a switch
                 // never restarts one (like a studio's sources)
+                timing("start: scene's captures opened", t0);
                 capture.keep(options.scene.iter().chain(options.collection.iter()));
+                timing("start: the other scenes' captures opened", t0);
                 VideoInput::Scene(Box::new(capture))
             }
             None => {
@@ -2400,6 +2413,7 @@ impl Recorder {
                 return Err(tr("The screencast sent no frames").into());
             }
         };
+        timing("start: encoder open", t0);
         counters.dmabuf.store(video.dmabuf(), Ordering::Relaxed);
 
         let live_sound: LiveSound = Arc::new(Mutex::new(None));

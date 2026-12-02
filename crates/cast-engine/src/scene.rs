@@ -1438,23 +1438,39 @@ impl SceneCapture {
     /// Stops the captures (their contexts go first: they share the compositor's), then the segmentations and the
     /// compositor. Safe to repeat.
     pub fn stop(&mut self) {
+        let t0 = std::time::Instant::now();
         for s in &mut self.slots {
             if let Some(f) = s.feed.take() {
                 f.stop();
             }
         }
-        // every worker told first, then each waited for (each ends after the mask it is making)
+        crate::recorder::timing("scene stop: captures stopped", t0);
+        // every worker told to stop; none is waited for here: one still loading its model (seconds on a busy computer)
+        // ends after it, and a recording that starts right after a preview never waits for that
         let mut workers: Vec<Worker> = self.blurring.drain(..).chain(self.parked.drain(..)).map(|(_, w)| w).chain(self.retiring.drain(..)).collect();
-        for w in &mut workers {
-            w.stop();
-        }
-        for w in workers {
-            w.join();
-        }
+        end_workers(&mut workers);
+        crate::recorder::timing("scene stop: segmentations told to end", t0);
         self.stop.store(true, Ordering::Release);
         if let Some(c) = self.compositor.take() {
             let _ = c.join();
         }
+        crate::recorder::timing("scene stop: compositor ended", t0);
+    }
+}
+
+/// Tells `workers` to stop and lets them end on a thread of their own (joined there): nobody waits for a model still
+/// loading. Workers already over are let go at once.
+fn end_workers(workers: &mut Vec<Worker>) {
+    for w in workers.iter_mut() {
+        w.stop();
+    }
+    workers.retain(|w| !w.is_finished());
+    if workers.is_empty() {
+        return;
+    }
+    let left = std::mem::take(workers);
+    if let Err(e) = std::thread::Builder::new().name("cast-segment-end".into()).spawn(move || drop(left)) {
+        eprintln!("{}: {e}", tr("The background blur cannot find the person"));
     }
 }
 
@@ -1631,6 +1647,10 @@ impl Scratch {
     }
 }
 
+/// How long the first canvas waits at most for the first frames of the scene's sources (a source that sends none by
+/// then is drawn without: the rest shows).
+const FIRST_FRAMES_WAIT_NS: u64 = 3_000_000_000;
+
 /// The compositor's loop: the encoder's side learns the scene's canvas's format, then gets the canvases of every output
 /// (`outputs`: the scene's own first, then its other formats) every frame until `stop` (the scene on the air; during a
 /// transition, the two scenes mixed, at the same point in every format).
@@ -1653,6 +1673,23 @@ fn compose(
     // what is handed on each tick (an output not drawn keeps id 0)
     let mut handed = [TextureFrame { id: 0, width: 0, height: 0 }; 3];
     let mut scratch = Scratch::new();
+    // the first canvas waits for the first frame of every source the scene on the air shows (a picture is there once
+    // read; a source lost counts as there), [`FIRST_FRAMES_WAIT_NS`] at most: a file never starts black
+    let until = monotonic_ns() + FIRST_FRAMES_WAIT_NS;
+    while !stop.load(Ordering::Acquire) && monotonic_ns() < until {
+        let p = Arc::clone(&lock(program));
+        scratch.sync_slots(shared);
+        let there = |i: &usize| {
+            scratch.slots.get(*i).is_some_and(|sh| {
+                let l = lock(sh);
+                l.frames > 0 || l.lost
+            })
+        };
+        if p.current.iter().all(|(_, i)| there(i)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let mut next = monotonic_ns();
     while !stop.load(Ordering::Acquire) {
         let now = monotonic_ns();
@@ -2776,6 +2813,26 @@ mod tests {
         let m = missed.load(Ordering::Relaxed);
         assert!((8..=20).contains(&m), "a 200 ms stall at 50 a second misses about 10 canvases: {m}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The intermittent 3,5–16 s before a recording started (the critic's caption runs): starting a recording stops
+    /// the preview, and stopping it waited for each segmentation worker, one still loading its model included. A worker
+    /// just started (its model loading) is now let go at once: the stop does not wait for the load.
+    #[test]
+    fn stopping_never_waits_for_a_model_still_loading() {
+        let running = Arc::new(AtomicUsize::new(0));
+        let mut ws = vec![Worker::start(running.clone()).unwrap()];
+        let t = std::time::Instant::now();
+        end_workers(&mut ws);
+        let handed = t.elapsed();
+        assert!(ws.is_empty());
+        assert!(handed < Duration::from_millis(50), "the stop waited {handed:?}");
+        assert_eq!(running.load(Ordering::Acquire), 0, "out of the pace at once");
+        // what the stop used to wait for: a fresh worker's model loading, then its end
+        let w = Worker::start(running.clone()).unwrap();
+        let t = std::time::Instant::now();
+        w.join();
+        eprintln!("a fresh worker joined after {:?} (the time a stop used to wait); the hand-off took {handed:?}", t.elapsed());
     }
 
     #[test]

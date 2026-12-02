@@ -2242,6 +2242,7 @@ impl Daemon {
             }
             "scene.picture" => self.refresh_pictures(params),
             "record.start" => {
+                let t0 = Instant::now();
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
                 // the live picture goes to the region only the person's app receives
@@ -2340,7 +2341,9 @@ impl Daemon {
                     (id, cancel)
                 };
                 // the recording shows its own picture in the region: the preview's capture goes first
+                crate::recorder::timing("record.start: checked and approved", t0);
                 self.core.stop_preview();
+                crate::recorder::timing("record.start: the preview stopped", t0);
                 let notify: FailNotify = {
                     let core = self.core.clone();
                     Arc::new(move |e| core.recording_failed(id, e))
@@ -2366,6 +2369,7 @@ impl Daemon {
                 }))
                 .unwrap_or_else(|_| Err(StartError::environment(tr("The start failed unexpectedly"))));
                 let mut slot = lock(&self.core.slot);
+                crate::recorder::timing("record.start: started", t0);
                 let early_failure = match &mut *slot {
                     Slot::Starting { failed, .. } => failed.take(),
                     _ => None,

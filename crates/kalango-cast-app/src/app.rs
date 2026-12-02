@@ -718,7 +718,13 @@ impl App {
             Effect::StartRecording => {
                 let Some(cfg) = self.st.borrow().last_config.clone() else { return };
                 let _ = std::thread::Builder::new().name("cast-start".into()).spawn(move || {
-                    let msg = match client::call(&socket, "record.start", cfg.to_params(), Duration::from_secs(40)) {
+                    let t0 = Instant::now();
+                    let answer = client::call(&socket, "record.start", cfg.to_params(), Duration::from_secs(40));
+                    // (measured, not guessed: how long the engine took to start, when asked for)
+                    if std::env::var_os("KALANGO_CASTD_TIMING").is_some() {
+                        eprintln!("kalango-cast-app: timing record.start answered: {} ms", t0.elapsed().as_millis());
+                    }
+                    let msg = match answer {
                         Ok(status) => Msg::Started { at: Instant::now(), status },
                         Err(CallError::Rpc { code, message, request_id }) => Msg::StartFailed { code, message, request_id },
                         Err(CallError::Transport(m)) => {
@@ -906,7 +912,12 @@ impl App {
         if !self.model.borrow().can_start() {
             return;
         }
-        match self.build_config() {
+        let t0 = Instant::now();
+        let config = self.build_config();
+        if std::env::var_os("KALANGO_CASTD_TIMING").is_some() {
+            eprintln!("kalango-cast-app: timing Record clicked, the scene resolved: {} ms", t0.elapsed().as_millis());
+        }
+        match config {
             Ok(cfg) => {
                 self.st.borrow_mut().last_config = Some(cfg);
                 self.dispatch(Msg::StartClicked);
