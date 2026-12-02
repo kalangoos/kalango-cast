@@ -1145,7 +1145,13 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // every profile's scenes (kept in a private file), shared by the Studio's column and the scene editor
     let loaded = crate::scenes::load(&crate::scenes::store_path());
     let scenes_note = loaded.message();
+    let lossless = loaded.kept.is_none();
     let scenes_state = std::rc::Rc::new(std::cell::RefCell::new(loaded.scenes));
+    let scene_saver = crate::scenes::Saver::new(scenes_state.clone(), crate::scenes::store_path(), lossless);
+    if !lossless {
+        // the repaired scenes go in place of the file kept aside (once: the next start finds them whole)
+        scene_saver.soon();
+    }
     let mut scene_editor: Option<std::rc::Rc<crate::scene_editor::Editor>> = None;
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
@@ -1153,7 +1159,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         } else if s == Section::Director {
             stack.add_named(&page_scroll(&crate::director::page()), Some(s.key()));
         } else if s == Section::SceneEditor {
-            let (page, ed) = crate::scene_editor::page(scenes_state.clone());
+            let (page, ed) = crate::scene_editor::page(scenes_state.clone(), scene_saver.clone());
             stack.add_named(&page_scroll(&page), Some(s.key()));
             scene_editor = Some(ed);
         } else if s == Section::Captions {
@@ -1303,6 +1309,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         next_scene,
         scenes: scenes_state.clone(),
         scenes_note,
+        scene_saver,
         scene_editor: scene_editor.expect("the scene editor page"),
         sources_list,
         first_sources,

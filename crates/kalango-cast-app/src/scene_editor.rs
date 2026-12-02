@@ -28,6 +28,32 @@ const MARGIN: f64 = 24.0;
 /// The smallest layer side, canvas px; the undo steps kept.
 const MIN_SIDE: f64 = 16.0;
 const UNDO_MAX: usize = 50;
+/// The steps of one gesture (a slider dragged, a key held) come at most this far apart.
+const GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// A gesture's last step: what, on which layer (profile, scene, layer), when.
+type GestureStep = (Gesture, Profile, usize, Option<usize>, std::time::Instant);
+
+/// Whether `step` goes on the gesture whose last step was `last` (the same gesture on the same layer, soon enough).
+fn continues(last: Option<GestureStep>, step: Option<GestureStep>) -> bool {
+    match (last, step) {
+        (Some((g0, p0, s0, l0, t0)), Some((g, p, s, l, t))) => (g0, p0, s0, l0) == (g, p, s, l) && t.saturating_duration_since(t0) < GESTURE_GAP,
+        _ => false,
+    }
+}
+
+/// What a run of small changes comes from (each run is one undo step).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gesture {
+    /// The arrows nudging the layer on the stage.
+    Nudge,
+    /// A field's ↑/↓ steps (its index: X, Y, width, height, rotation, then the crop's four).
+    Field(usize),
+    Feather,
+    Tolerance,
+    Temperature,
+    Contrast,
+}
 
 /// A guide the layer snapped to, canvas px: a vertical line at x or a horizontal one at y.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -313,6 +339,7 @@ type DragStart = Option<(usize, Rect, Option<Handle>)>;
 /// The editor's state, shared by its widgets and the app.
 pub struct Editor {
     scenes: Rc<RefCell<Scenes>>,
+    saver: Rc<crate::scenes::Saver>,
     profile: Cell<Profile>,
     sources: RefCell<SourceList>,
     editable: Cell<bool>,
@@ -329,6 +356,9 @@ pub struct Editor {
     rows_key: RefCell<Option<RowsKey>>,
     /// The collections as they were before each change (Desfazer).
     undo: RefCell<Vec<(Profile, Collection)>>,
+    /// The last change's gesture (a slider, a field's steps, the arrows), on which layer, and when: the changes of one
+    /// gesture are one undo step.
+    gesture: Cell<Option<GestureStep>>,
     snap: Cell<bool>,
     /// While dragging on the stage: the guides caught.
     guides: RefCell<Vec<Guide>>,
@@ -385,6 +415,12 @@ impl Editor {
 
     /// Changes the collection with `f` (true: it changed), kept as an undo step, saved, shown.
     fn change(self: &Rc<Self>, f: impl FnOnce(&mut Collection) -> bool) {
+        self.change_in(None, f);
+    }
+
+    /// As [`Editor::change`], as a step of `gesture`: the steps of one gesture on the same layer, each within
+    /// [`GESTURE_GAP`] of the one before, are one undo step (the state before its first step).
+    fn change_in(self: &Rc<Self>, gesture: Option<Gesture>, f: impl FnOnce(&mut Collection) -> bool) {
         if self.filling.get() || !self.editable.get() {
             return;
         }
@@ -392,7 +428,11 @@ impl Editor {
         if !self.with(f) {
             return;
         }
-        self.push_undo(before);
+        let now = std::time::Instant::now();
+        let step = gesture.map(|g| (g, self.profile.get(), self.scene.get(), self.layer.get(), now));
+        if !continues(self.gesture.replace(step), step) {
+            self.push_undo(before);
+        }
         self.keep();
     }
 
@@ -404,11 +444,9 @@ impl Editor {
         }
     }
 
-    /// Saves, then (once the current signal is over) shows it and tells the app.
+    /// Saves (a moment after the last change), then (once the current signal is over) shows it and tells the app.
     fn keep(self: &Rc<Self>) {
-        if let Err(e) = crate::scenes::save_to(&crate::scenes::store_path(), &self.scenes.borrow()) {
-            eprintln!("{}: {e}", tr("The scenes could not be saved"));
-        }
+        self.saver.soon();
         // what the preview said of the scene before is stale now (asked again, it says it again if it still holds)
         self.set_problem(None);
         self.w.stage.queue_draw();
@@ -440,6 +478,7 @@ impl Editor {
         if let Some(c) = last {
             self.with(|now| *now = c);
             self.force_fields.set(true);
+            self.gesture.set(None);
             self.keep();
         }
     }
@@ -455,8 +494,13 @@ impl Editor {
 
     /// Changes the picked layer.
     fn edit_layer(self: &Rc<Self>, f: impl FnOnce(&mut SceneLayer)) {
+        self.edit_layer_in(None, f);
+    }
+
+    /// Changes the picked layer as a step of `gesture` (see [`Editor::change_in`]).
+    fn edit_layer_in(self: &Rc<Self>, gesture: Option<Gesture>, f: impl FnOnce(&mut SceneLayer)) {
         let (si, Some(li)) = (self.scene.get(), self.layer.get()) else { return };
-        self.change(|c| {
+        self.change_in(gesture, |c| {
             let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(li)) else { return false };
             let before = l.clone();
             f(l);
@@ -961,7 +1005,7 @@ impl Editor {
                     100.0,
                     f64::from(k.tolerance) * 100.0,
                     Box::new(move |v| {
-                        me.edit_layer(|l| {
+                        me.edit_layer_in(Some(Gesture::Tolerance), |l| {
                             if let Some(k) = &mut l.chroma_key {
                                 k.tolerance = (v / 100.0) as f32;
                             }
@@ -978,7 +1022,7 @@ impl Editor {
                     100.0,
                     f64::from(c.temperature),
                     Box::new(move |v| {
-                        me.edit_layer(|l| {
+                        me.edit_layer_in(Some(Gesture::Temperature), |l| {
                             if let Some(c) = &mut l.color {
                                 c.temperature = v as f32;
                             }
@@ -992,7 +1036,7 @@ impl Editor {
                     100.0,
                     f64::from(c.contrast),
                     Box::new(move |v| {
-                        me.edit_layer(|l| {
+                        me.edit_layer_in(Some(Gesture::Contrast), |l| {
                             if let Some(c) = &mut l.color {
                                 c.contrast = v as f32;
                             }
@@ -1240,7 +1284,7 @@ fn labelled(text: &str, w: &impl IsA<gtk::Widget>) -> gtk::Box {
 }
 
 /// The page, and its state for the app.
-pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
+pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gtk::Box, Rc<Editor>) {
     // ---- the header: the scene's name (its menu), the formats, snapping, the scale, undo
     let (formats, fbtns) = crate::ui::widgets::segmented(&["16:9 · 1920×1080", tr("9:16 · vertical"), tr("1:1 · square")], |_| {});
     formats.add_css_class("ed-seg");
@@ -1514,6 +1558,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
 
     let ed = Rc::new(Editor {
         scenes,
+        saver,
         profile: Cell::new(Profile::Work),
         sources: RefCell::new(SourceList::default()),
         editable: Cell::new(true),
@@ -1524,6 +1569,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
         refresh_pending: Cell::new(false),
         rows_key: RefCell::new(None),
         undo: RefCell::new(Vec::new()),
+        gesture: Cell::new(None),
         snap: Cell::new(true),
         guides: RefCell::new(Vec::new()),
         live: Cell::new(false),
@@ -1769,7 +1815,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         let e = ed.clone();
         f.connect(move |v| {
             let v = v.max(0.0) as u32;
-            e.edit_layer(|l| match i {
+            e.edit_layer_in(Some(Gesture::Field(i)), |l| match i {
                 0 => l.place.x = v,
                 1 => l.place.y = v,
                 2 => l.place.width = v,
@@ -1781,7 +1827,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         let e = ed.clone();
         w.rotation.connect(move |v| {
             let v = v as f32;
-            e.edit_layer(|l| l.rotation = v);
+            e.edit_layer_in(Some(Gesture::Field(4)), |l| l.rotation = v);
         });
     }
     {
@@ -1797,7 +1843,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         let e = ed.clone();
         f.connect(move |v| {
             let v = v.max(0.0) as u32;
-            e.edit_layer(|l| match i {
+            e.edit_layer_in(Some(Gesture::Field(5 + i)), |l| match i {
                 0 => l.trim.top = v,
                 1 => l.trim.right = v,
                 2 => l.trim.bottom = v,
@@ -1830,7 +1876,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         let e = ed.clone();
         w.feather.connect_value_changed(move |s| {
             let v = s.value().round() as u32;
-            e.edit_layer(|l| l.mask = l.mask.with_feather(v));
+            e.edit_layer_in(Some(Gesture::Feather), |l| l.mask = l.mask.with_feather(v));
         });
     }
     // the other formats: the scene's middle part in them, under a veil
@@ -1887,7 +1933,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
                     gdk::Key::Up => (0.0, -step),
                     _ => (0.0, step),
                 };
-                e.edit_layer(|l| l.place = move_rect(l.place, dx, dy, None, 0.0).0);
+                e.edit_layer_in(Some(Gesture::Nudge), |l| l.place = move_rect(l.place, dx, dy, None, 0.0).0);
             }
             _ => return glib::Propagation::Proceed,
         }
@@ -2262,6 +2308,23 @@ mod tests {
         assert_eq!(f.keep(Some(1408.0), 0.0, 1919.0), None);
         assert_eq!(f.keep(None, 0.0, 1919.0), None);
         assert_eq!(f.keep(Some(5000.0), 0.0, 1919.0), Some(1919.0));
+    }
+
+    #[test]
+    fn a_slider_dragged_or_a_key_held_is_one_undo_step() {
+        let t = std::time::Instant::now();
+        let at = |ms: u64| t + std::time::Duration::from_millis(ms);
+        let step = |g: Gesture, layer: usize, ms: u64| Some((g, Profile::Work, 0, Some(layer), at(ms)));
+        // the steps of a slider, each soon after the one before: one gesture
+        assert!(continues(step(Gesture::Feather, 1, 0), step(Gesture::Feather, 1, 16)));
+        assert!(continues(step(Gesture::Feather, 1, 700), step(Gesture::Feather, 1, 1400)), "however long, while it moves");
+        // a pause, another slider, another layer, or a change that is no gesture: a new step
+        assert!(!continues(step(Gesture::Feather, 1, 0), step(Gesture::Feather, 1, 900)));
+        assert!(!continues(step(Gesture::Feather, 1, 0), step(Gesture::Contrast, 1, 10)));
+        assert!(!continues(step(Gesture::Nudge, 1, 0), step(Gesture::Nudge, 2, 10)));
+        assert!(!continues(step(Gesture::Field(0), 1, 0), step(Gesture::Field(1), 1, 10)));
+        assert!(!continues(None, step(Gesture::Nudge, 1, 0)));
+        assert!(!continues(step(Gesture::Nudge, 1, 0), None));
     }
 
     #[test]

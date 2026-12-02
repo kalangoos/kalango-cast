@@ -80,6 +80,8 @@ pub(crate) struct Widgets {
     pub(crate) scenes: Rc<RefCell<crate::scenes::Scenes>>,
     /// What reading the scenes' file lost and where the file as it was is kept (said once, when the window opens).
     pub(crate) scenes_note: Option<String>,
+    /// Writes the scenes when they change (a moment after the last change, and when the window closes).
+    pub(crate) scene_saver: Rc<crate::scenes::Saver>,
     pub(crate) scene_editor: Rc<crate::scene_editor::Editor>,
     pub(crate) sources_list: gtk::ListBox,
     /// The first use's list of what the compositor offers (filled with the Studio's, never selectable).
@@ -155,7 +157,12 @@ struct App {
     secret: Arc<Mutex<Option<String>>>,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
+    /// The preview asked for again once the scene's changes rest (see [`App::preview_follows_soon`]).
+    preview_timer: RefCell<Option<glib::SourceId>>,
 }
+
+/// How long the scene's changes rest before the preview is asked for again.
+const PREVIEW_AFTER: Duration = Duration::from_millis(250);
 
 fn label(text: &str, classes: &[&str]) -> gtk::Label {
     gtk::Label::builder()
@@ -312,6 +319,7 @@ fn build(application: &gtk::Application) {
         secret,
         sources_busy: Arc::new(AtomicBool::new(false)),
         status_busy: Arc::new(AtomicBool::new(false)),
+        preview_timer: RefCell::new(None),
     });
     app.wire();
     if let Some(note) = app.w.scenes_note.clone() {
@@ -520,6 +528,8 @@ impl App {
     }
 
     fn shutdown(&self) {
+        // the scenes changed a moment ago are written before the window goes
+        self.w.scene_saver.now();
         if self.model.borrow().is_recording() {
             // blocking on purpose: the file must be finished before the window is gone
             let _ = client::call(&self.socket, "record.stop", json!({}), Duration::from_secs(15));
@@ -855,6 +865,7 @@ impl App {
         let key = self.st.borrow().selected.clone();
         let (out, filled) = {
             let mut scenes = self.w.scenes.borrow_mut();
+            let before = scenes.collections.get(crate::scenes::profile_key(profile)).cloned();
             let c = scenes.collection(profile, || key.as_ref().map(|k| key_scene_source(k, &sources)));
             // the first collection was made before the sources came: its one scene, still empty, takes the source picked
             let mut filled = false;
@@ -865,8 +876,9 @@ impl App {
                 }
             }
             let out = f(c);
-            if let Err(e) = crate::scenes::save_to(&crate::scenes::store_path(), &scenes) {
-                eprintln!("{}: {e}", tr("The scenes could not be saved"));
+            // written only when it changed (most calls only read it: the Studio's column every second while recording)
+            if before.as_ref() != Some(&*c) {
+                self.w.scene_saver.soon();
             }
             (out, filled)
         };
@@ -954,8 +966,9 @@ impl App {
         self.w.scene_editor.on_change(move || {
             if let Some(app) = app.upgrade() {
                 app.render_scenes();
-                // a preview running shows the change (the engine swaps it in place when it captures nothing new)
-                app.dispatch(Msg::PreviewSourceChanged);
+                // a preview running shows the change (the engine swaps it in place when it captures nothing new), once
+                // the changes rest a moment: a slider dragged asks for it once, not at every step
+                app.preview_follows_soon();
             }
         });
         let app = Rc::downgrade(self);
@@ -966,7 +979,21 @@ impl App {
         });
     }
 
-    /// Opens the scene editor (the rail's page).
+    /// The preview is asked for again [`PREVIEW_AFTER`] after the last of a run of scene changes.
+    fn preview_follows_soon(self: &Rc<Self>) {
+        if let Some(t) = self.preview_timer.borrow_mut().take() {
+            t.remove();
+        }
+        let app = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(PREVIEW_AFTER, move || {
+            if let Some(app) = app.upgrade() {
+                app.preview_timer.borrow_mut().take();
+                app.dispatch(Msg::PreviewSourceChanged);
+            }
+        });
+        *self.preview_timer.borrow_mut() = Some(id);
+    }
+
     /// The scene a preview shows now (None: the collection is one screen whole, previewed as a source).
     fn preview_scene(self: &Rc<Self>) -> Result<Option<serde_json::Value>, String> {
         let sources = self.model.borrow().sources.clone();
@@ -980,6 +1007,7 @@ impl App {
         })
     }
 
+    /// Opens the scene editor (the rail's page).
     fn open_scene_editor(&self) {
         if let Some(stack) = self.w.window.child().and_then(|c| find_stack(&c)) {
             stack.set_visible_child_name(crate::studio::Section::SceneEditor.key());

@@ -529,16 +529,84 @@ pub fn sanitize(l: &mut SceneLayer) {
 }
 
 /// Keeps the scenes in a private file (written aside, then put in place).
+#[cfg(test)]
 pub fn save_to(path: &Path, scenes: &Scenes) -> std::io::Result<()> {
+    write_private(path, &serde_json::to_vec_pretty(scenes).map_err(std::io::Error::other)?)
+}
+
+/// Keeps the scenes in `path` only when what would be written differs from `last` (what was last written there, or
+/// read from it); true when it wrote.
+pub fn save_if_changed(path: &Path, scenes: &Scenes, last: &mut Option<Vec<u8>>) -> std::io::Result<bool> {
+    let body = serde_json::to_vec_pretty(scenes).map_err(std::io::Error::other)?;
+    if last.as_deref() == Some(body.as_slice()) {
+        return Ok(false);
+    }
+    write_private(path, &body)?;
+    *last = Some(body);
+    Ok(true)
+}
+
+/// How long after the last change the scenes are written (a slider dragged, a layer nudged: one write when it rests).
+const SAVE_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Writes the shared scenes when they changed, a moment after the last change (and at once when asked: the window
+/// closing). Nothing is written while nothing changes, a recording's every second included.
+pub struct Saver {
+    scenes: std::rc::Rc<std::cell::RefCell<Scenes>>,
+    path: PathBuf,
+    last: std::cell::RefCell<Option<Vec<u8>>>,
+    timer: std::cell::RefCell<Option<gtk::glib::SourceId>>,
+}
+
+impl Saver {
+    /// `loaded` is what was read: written again only once it changes (unless something of the file was lost: then
+    /// the repaired scenes are written at the first chance, so the next start does not set the file aside again).
+    pub fn new(scenes: std::rc::Rc<std::cell::RefCell<Scenes>>, path: PathBuf, lossless: bool) -> std::rc::Rc<Saver> {
+        let last = lossless.then(|| serde_json::to_vec_pretty(&*scenes.borrow()).ok()).flatten();
+        std::rc::Rc::new(Saver { scenes, path, last: std::cell::RefCell::new(last), timer: std::cell::RefCell::new(None) })
+    }
+
+    /// The scenes changed: written [`SAVE_AFTER`] after the last of a run of changes.
+    pub fn soon(self: &std::rc::Rc<Self>) {
+        if let Some(t) = self.timer.borrow_mut().take() {
+            t.remove();
+        }
+        let me = std::rc::Rc::downgrade(self);
+        let id = gtk::glib::timeout_add_local_once(SAVE_AFTER, move || {
+            if let Some(me) = me.upgrade() {
+                // (this timer is done: forgotten, not removed)
+                me.timer.borrow_mut().take();
+                me.write();
+            }
+        });
+        *self.timer.borrow_mut() = Some(id);
+    }
+
+    /// Written now if they changed (the window closing).
+    pub fn now(&self) {
+        if let Some(t) = self.timer.borrow_mut().take() {
+            t.remove();
+        }
+        self.write();
+    }
+
+    fn write(&self) {
+        let scenes = self.scenes.borrow();
+        if let Err(e) = save_if_changed(&self.path, &scenes, &mut self.last.borrow_mut()) {
+            eprintln!("{}: {e}", tr("The scenes could not be saved"));
+        }
+    }
+}
+
+fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    let body = serde_json::to_vec_pretty(scenes).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
-    f.write_all(&body)?;
+    f.write_all(body)?;
     f.sync_all()?;
     std::fs::rename(tmp, path)
 }
@@ -924,6 +992,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path.with_file_name("cenas.json.invalido.2")).unwrap(), "not json");
         // nothing there yet: nothing to say
         assert_eq!(load(&path.with_file_name("nada.json")), Loaded::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn scenes_are_written_only_when_they_changed() {
+        let path = scratch("cenas-escritas");
+        let mut s = Scenes::default();
+        s.collection(Profile::Work, || Some(mon("DP-1")));
+        let mut last = None;
+        assert!(save_if_changed(&path, &s, &mut last).unwrap(), "the first time");
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for _ in 0..5 {
+            assert!(!save_if_changed(&path, &s, &mut last).unwrap(), "the same scenes: not written again");
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written);
+        s.collections.get_mut("work").unwrap().transition = TransitionKind::Cut;
+        assert!(save_if_changed(&path, &s, &mut last).unwrap(), "changed: written");
+        assert_eq!(load(&path).scenes, s);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
