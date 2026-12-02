@@ -1454,6 +1454,27 @@ fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// An area of monitor `m` lies wholly on it (as its current mode's pixels: what the area counts in), or a reason. A
+/// monitor whose size the compositor does not tell passes here (the capture then records nothing of an area off it).
+fn area_on_monitor(source: &Source, m: &cast_capture::screencast::Monitor) -> Result<(), String> {
+    let (Some(a), Ok(w), Ok(h)) = (source.crop(), u32::try_from(m.width), u32::try_from(m.height)) else { return Ok(()) };
+    if w == 0 || h == 0 || a.inside(w, h) {
+        return Ok(());
+    }
+    Err(trf(
+        "The area {w}×{h} at {x},{y} is not on the monitor {name} ({mw}×{mh})",
+        &[
+            ("w", a.width.to_string()),
+            ("h", a.height.to_string()),
+            ("x", a.x.to_string()),
+            ("y", a.y.to_string()),
+            ("name", quote_short(&m.connector)),
+            ("mw", w.to_string()),
+            ("mh", h.to_string()),
+        ],
+    ))
+}
+
 /// Validates `record.start`'s parameters into options.
 pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     let bad = |m: String| (-32602, m);
@@ -1463,6 +1484,8 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
         plain("source", connector)?;
     }
+    // an area too small to show anything, or past any screen: refused (never recorded as the whole monitor)
+    source.check_area().map_err(bad)?;
     // one form of the path, used both for the recording and in the text the person approves (no `./`, no `//`)
     let path: PathBuf = Path::new(path_text).components().collect();
     if !path.is_absolute() {
@@ -1874,6 +1897,21 @@ impl Daemon {
         Ok(())
     }
 
+    /// An area is wholly on its monitor as the compositor lists it now, or a reason (before anybody is asked). A monitor
+    /// the compositor does not list, or a compositor that cannot be asked, passes here: the capture then fails with a
+    /// reason, never recording the whole monitor ([`crate::recorder`]).
+    fn area_on_screen(&self, source: &Source) -> Result<(), RpcError> {
+        let Source::Area { connector, .. } = source else { return Ok(()) };
+        let sources = match &self.sources {
+            Some(list) => list().ok(),
+            None => cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).ok().and_then(|s| s.sources().ok()),
+        };
+        match sources.as_ref().and_then(|s| s.monitors.iter().find(|m| &m.connector == connector)) {
+            Some(m) => area_on_monitor(source, m).map_err(|e| (-32602, e)),
+            None => Ok(()),
+        }
+    }
+
     /// The app and title of window `id`, as the compositor says; `None` when it does not list it (or cannot be asked).
     fn window_info(&self, id: u64) -> Option<(String, String)> {
         let sources = match &self.sources {
@@ -2073,6 +2111,8 @@ impl Daemon {
                         // a sound device by name: only one that exists now (never a name PipeWire would take the default
                         // device for)
                         self.resolve_devices(&mut o)?;
+                        // an area wholly on its monitor (never recorded as the whole monitor)
+                        self.area_on_screen(&o.source)?;
                         // only a window that is open now: never "window N" for one that does not exist yet (ids are
                         // handed out in order, so a program could otherwise ask for the next window the person opens)
                         let window = match &o.source {
@@ -3375,6 +3415,65 @@ mod tests {
             assert!(!quote(hidden).chars().any(is_unsafe_char), "{hidden:?}");
         }
         assert!(plain("x", "Café 日本").is_ok());
+    }
+
+    /// An area too small to show anything, past any screen, or not wholly on its monitor is refused with a reason
+    /// before anybody is asked (it is never recorded as the whole monitor: the capture also fails closed, see
+    /// `recorder`'s test); an area wholly on its monitor is asked about as before.
+    #[test]
+    fn a_tiny_or_off_screen_area_is_refused_before_anything_is_asked() {
+        let area = |x: u32, y: u32, w: u32, h: u32| json!({"kind": "area", "connector": "DP-1", "x": x, "y": y, "width": w, "height": h});
+        let path = "/home/me/Videos/a.mp4";
+        for tiny in [area(0, 0, 1, 1), area(0, 0, 0, 0), area(10, 10, 15, 300), area(u32::MAX, 0, 16, 16)] {
+            let e = parse_start(&json!({"source": tiny, "path": path})).unwrap_err();
+            assert_eq!(e.0, -32602, "{tiny}: {e:?}");
+        }
+        let want = trf(
+            "An area of the screen is at least {n}×{n} pixels (this one is {w}×{h})",
+            &[("n", "16".into()), ("w", "1".into()), ("h", "1".into())],
+        );
+        assert_eq!(parse_start(&json!({"source": area(0, 0, 1, 1), "path": path})).unwrap_err().1, want);
+        // with the monitor known (1920 × 1080): an area not wholly on it is refused, nobody asked
+        let list: SourceList = Arc::new(|| {
+            Ok(cast_capture::Sources {
+                monitors: vec![cast_capture::screencast::Monitor {
+                    connector: "DP-1".into(),
+                    name: "Lab".into(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60.0,
+                    x: 0,
+                    y: 0,
+                    scale: 1.0,
+                }],
+                windows: vec![],
+            })
+        });
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(list);
+        for tiny in [area(0, 0, 1, 1), area(5000, 0, 640, 360)] {
+            let r = call(&d, "record.start", json!({"source": tiny, "path": path}));
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+        }
+        for off in [area(5000, 0, 640, 360), area(1900, 0, 640, 360), area(0, 1000, 640, 360)] {
+            let r = call(&d, "record.start", json!({"source": off.clone(), "path": path}));
+            let want = trf(
+                "The area {w}×{h} at {x},{y} is not on the monitor {name} ({mw}×{mh})",
+                &[
+                    ("w", off["width"].to_string()),
+                    ("h", off["height"].to_string()),
+                    ("x", off["x"].to_string()),
+                    ("y", off["y"].to_string()),
+                    ("name", quote_short("DP-1")),
+                    ("mw", "1920".into()),
+                    ("mh", "1080".into()),
+                ],
+            );
+            assert_eq!(r["error"]["message"], json!(want), "{off}: {r}");
+        }
+        assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 0, "nobody was asked");
+        let r = call(&d, "record.start", json!({"source": area(1280, 720, 640, 360), "path": path}));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
     }
 
     #[test]

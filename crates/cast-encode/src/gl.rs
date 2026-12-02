@@ -482,9 +482,13 @@ impl GlContext {
 
     /// Copies `src` (a `src_w` × `src_h` texture), or its `crop` rectangle, scaled into `dst` (`dst_w` × `dst_h`), on
     /// the GPU. GL's origin is bottom-left and the frames' is top-left: both are textures read and written the same
-    /// way, so the image is not flipped.
+    /// way, so the image is not flipped. A crop with nothing of it on the frame is an error: nothing is copied (never
+    /// the whole frame instead of the area the person approved).
     pub fn blit(&self, src: GLuint, src_w: u32, src_h: u32, crop: Option<Rect>, dst: GLuint, dst_w: u32, dst_h: u32) -> Result<(), GlError> {
-        let r = crop.and_then(|c| c.clipped(src_w, src_h)).unwrap_or(Rect { x: 0, y: 0, width: src_w, height: src_h });
+        let r = match crop {
+            Some(c) => c.clipped(src_w, src_h).ok_or_else(|| err("the area is not on the frame"))?,
+            None => Rect { x: 0, y: 0, width: src_w, height: src_h },
+        };
         // keep the aspect ratio: letterbox inside the destination (a window that changed size)
         let scale = (dst_w as f64 / r.width as f64).min(dst_h as f64 / r.height as f64);
         let (w, h) = ((r.width as f64 * scale).round() as i32, (r.height as f64 * scale).round() as i32);
@@ -555,5 +559,42 @@ impl Drop for GlContext {
             (self.egl.destroy_context)(self.display, self.context);
             (self.egl.terminate)(self.display);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On the GPU (skipped where there is none): an area with nothing of it on the frame (empty, past the edge) is never
+    /// copied as the whole frame: the copy fails and the target keeps what it had; an area on the frame is copied.
+    #[test]
+    fn an_area_off_the_frame_copies_nothing() {
+        let mut g = match GlContext::new(None) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+        };
+        // a 64 × 32 frame: left half red, right half blue (BGRA)
+        let mut px = Vec::new();
+        for _y in 0..32 {
+            for x in 0..64 {
+                px.extend_from_slice(if x < 32 { &[0, 0, 255, 255] } else { &[255, 0, 0, 255] });
+            }
+        }
+        let frame = cast_core::VideoFrame::Shm(cast_core::ShmFrame { data: &px, width: 64, height: 32, stride: 256, fourcc: fourcc::XRGB8888 });
+        let (src, w, h) = g.frame_texture(&frame).unwrap();
+        let dst = g.create_texture(32, 32);
+        let rect = |x, y, width, height| Rect { x, y, width, height };
+        for off in [rect(0, 0, 0, 0), rect(0, 0, 1, 1), rect(5000, 0, 100, 100), rect(0, 32, 16, 16), rect(64, 0, 32, 32)] {
+            assert!(g.blit(src, w, h, Some(off), dst, 32, 32).is_err(), "{off:?}: the copy fails");
+        }
+        // the right half only: blue everywhere, nothing of the red half
+        g.blit(src, w, h, Some(rect(32, 0, 32, 32)), dst, 32, 32).unwrap();
+        let mut out = Vec::new();
+        g.read_bgra(dst, 32, 32, &mut out);
+        assert!(out.chunks(4).all(|p| p[..3] == [255, 0, 0]), "only the area");
     }
 }

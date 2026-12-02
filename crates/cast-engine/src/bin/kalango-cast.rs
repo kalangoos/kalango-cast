@@ -426,6 +426,11 @@ fn record<W: World>(args: &[String], world: &W, con: &mut Console) -> i32 {
         ));
         return 2;
     }
+    // an area too small to show anything or past any screen: said now (never recorded as the whole monitor)
+    if let Some(Err(e)) = a.source.as_ref().map(|s| s.check_area()) {
+        con.say(format_args!("kalango-cast: {e}"));
+        return 2;
+    }
     // with no source given, the first monitor: asked on a thread of its own, so a signal ends the wait at once even
     // when the compositor never answers
     let search = a.source.is_none().then(|| spawn_search(world.first_monitor(a.bus.clone())));
@@ -1254,6 +1259,22 @@ mod tests {
             assert!(log.lock().unwrap().is_empty(), "{s}: nothing started");
         }
         assert!(seconds_ok(MAX_SECONDS) && seconds_ok(0.5));
+    }
+
+    /// An area too small to show anything (1×1, 0×0, 15 px wide) or past any screen is refused with its reason before
+    /// anything starts (never recorded as the whole monitor).
+    #[test]
+    fn a_tiny_or_off_screen_area_is_refused_before_anything_starts() {
+        let _one = one_at_a_time();
+        let _default = Dispositions::fresh();
+        for area in ["FAKE-1:0,0,1x1", "FAKE-1:0,0,0x0", "FAKE-1:0,0,15x300", "FAKE-1:70000,0,640x360"] {
+            let world = FakeWorld::default();
+            let log = world.log.clone();
+            let (code, _, err) = run(&["--area", area, "--seconds", "1", "--out", "/x/a.mp4"], world);
+            assert_eq!(code, 2, "{area}: {err}");
+            assert!(err.contains("16×16") || err.contains(tr("The area is not on the screen")), "{area}: the reason is said: {err}");
+            assert!(log.lock().unwrap().is_empty(), "{area}: nothing started");
+        }
     }
 
     /// `kalango-cast recover` finishes a recording cut short wherever it is (the app's recovery looks only in its

@@ -444,7 +444,21 @@ impl VideoSink for VideoState {
             return;
         }
         let (mut w, mut h) = (f.width, f.height);
-        if let Some(c) = self.crop.and_then(|c| c.clipped(f.width, f.height)) {
+        if let Some(c) = self.crop {
+            // the area approved must be on the monitor: never the whole monitor instead
+            let Some(c) = c.clipped(f.width, f.height).filter(|c| c.width >= cast_core::MIN_AREA_SIDE && c.height >= cast_core::MIN_AREA_SIDE) else {
+                return self.fail(trf(
+                    "The area {w}×{h} at {x},{y} is not on the monitor ({mw}×{mh}): nothing is recorded",
+                    &[
+                        ("w", c.width.to_string()),
+                        ("h", c.height.to_string()),
+                        ("x", c.x.to_string()),
+                        ("y", c.y.to_string()),
+                        ("mw", f.width.to_string()),
+                        ("mh", f.height.to_string()),
+                    ],
+                ));
+            };
             (w, h) = (c.width, c.height);
         }
         let settings =
@@ -1635,6 +1649,36 @@ mod tests {
 
     /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
     /// status has the error, and the daemon is told (it sends recording_failed).
+    /// The recording of an area with nothing of it on the monitor (or too little to show anything) fails with a
+    /// reason: no encoder is opened on the whole monitor instead.
+    #[test]
+    fn the_recording_of_an_area_off_the_monitor_fails_instead_of_recording_the_monitor() {
+        for off in [
+            Rect { x: 5000, y: 0, width: 640, height: 360 },
+            Rect { x: 0, y: 0, width: 1, height: 1 },
+            Rect { x: 1910, y: 0, width: 640, height: 360 },
+        ] {
+            let (mut st, _rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
+            st.encoder = None;
+            st.crop = Some(off);
+            st.format(&StreamFormat { width: 1920, height: 1080, fourcc: fourcc::XRGB8888, modifier: None });
+            assert!(st.encoder.is_none(), "{off:?}: no encoder");
+            let e = lock(&st.error).clone().expect("an error");
+            let want = trf(
+                "The area {w}×{h} at {x},{y} is not on the monitor ({mw}×{mh}): nothing is recorded",
+                &[
+                    ("w", off.width.to_string()),
+                    ("h", off.height.to_string()),
+                    ("x", off.x.to_string()),
+                    ("y", off.y.to_string()),
+                    ("mw", "1920".into()),
+                    ("mh", "1080".into()),
+                ],
+            );
+            assert_eq!(e, want);
+        }
+    }
+
     /// What a recording captures, for the window: the sounds it asked for, when its sound started.
     #[test]
     fn what_a_recording_captures() {
