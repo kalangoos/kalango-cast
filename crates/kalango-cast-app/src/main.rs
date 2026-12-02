@@ -19,6 +19,8 @@ mod obsws;
 mod performance;
 mod planned;
 mod recovery;
+mod scene_editor;
+mod scenes;
 mod studio;
 mod style;
 mod ui;

@@ -108,6 +108,7 @@ const APPROVE_ID: u64 = 2;
 const DENY_ID: u64 = 3;
 const RESUME_ID: u64 = 4;
 const LIVE_ID: u64 = 5;
+const SWITCH_ID: u64 = 6;
 
 /// Where the reply to `live.start` goes (one at a time).
 type LiveReply = Arc<Mutex<Option<async_channel::Sender<Result<Value, String>>>>>;
@@ -142,6 +143,15 @@ impl EventLink {
         writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": RESUME_ID, "method": "record.resume", "params": {}})).map_err(|e| e.to_string())
     }
 
+    /// Puts scene `index` of the recording on the air with `transition`: on this connection (the daemon takes what
+    /// is captured from the handler only); the answer comes as `Msg::SceneSwitched`.
+    pub fn switch_scene(&self, index: usize, transition: Value) -> Result<(), String> {
+        let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
+        let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
+        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": SWITCH_ID, "method": "scene.switch", "params": {"index": index, "transition": transition}}))
+            .map_err(|e| e.to_string())
+    }
+
     /// Goes live: on this connection too (sending the screen out is the person's decision, taken in this app); the
     /// reply comes back on `reply` (dropped, unanswered, if the connection goes).
     pub fn live_start(&self, destinations: Value, reply: async_channel::Sender<Result<Value, String>>) -> Result<(), String> {
@@ -157,8 +167,13 @@ impl EventLink {
 
 /// The reply to `live.start` on the event connection, if `line` is it.
 fn live_reply_of(line: &str) -> Option<Result<Value, String>> {
+    reply_of(line, LIVE_ID)
+}
+
+/// The reply to the call `id` on the event connection, if `line` is it.
+fn reply_of(line: &str, id: u64) -> Option<Result<Value, String>> {
     let v: Value = serde_json::from_str(line).ok()?;
-    (v["id"].as_u64() == Some(LIVE_ID) && v.get("method").is_none()).then(|| parse_reply(line).map_err(|e| e.message()))
+    (v["id"].as_u64() == Some(id) && v.get("method").is_none()).then(|| parse_reply(line).map_err(|e| e.message()))
 }
 
 /// Starts the event connection thread: connects, registers as the consent handler, forwards what the daemon pushes;
@@ -184,6 +199,10 @@ pub fn spawn_events(socket: PathBuf, tx: Sender<Msg>, secret: Arc<Mutex<Option<S
                 if registered {
                     for line in BufReader::new(s).lines() {
                         let Ok(line) = line else { break };
+                        if let Some(r) = reply_of(&line, SWITCH_ID) {
+                            let _ = tx.send_blocking(Msg::SceneSwitched(r.map(|_| ())));
+                            continue;
+                        }
                         if let Some(r) = live_reply_of(&line) {
                             if let Some(tx) = live_reply.lock().ok().and_then(|mut s| s.take()) {
                                 let _ = tx.send_blocking(r);

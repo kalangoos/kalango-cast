@@ -673,43 +673,30 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     banner_box.append(&banner_dismiss);
     let banner = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_box).build();
 
-    // ---- scenes column (240 px): the profiles are the scenes the engine knows
+    // ---- scenes column (240 px): the collection's scenes; the collection is the profile (its presets)
     let side = vbox(4);
     side.add_css_class("scenes");
     let scenes_head = hbox(0);
     scenes_head.add_css_class("scenes-head");
     scenes_head.append(&caps(tr("SCENES")));
     scenes_head.append(&spacer());
-    // the design's "+" is the icon alone (no box)
-    let add_scene = not_yet_button("", Some("plus"), Section::SceneEditor.missing());
-    add_scene.add_css_class("square32");
+    // the design's "+" is the icon alone (no box): a new scene, opened in the scene editor
+    let add_scene = gtk::Button::builder().child(&icon("plus", 14, &["text2"])).css_classes(["studio-btn", "square32"]).build();
+    add_scene.set_tooltip_text(Some(tr("New scene")));
     scenes_head.append(&add_scene);
     side.append(&scenes_head);
+    // the profiles' toggles hold the choice (the collection's field shows it); they are not drawn
     let mut profile_btns: Vec<(Profile, gtk::ToggleButton)> = Vec::new();
-    for (i, p) in Profile::ALL.into_iter().enumerate() {
-        let row = hbox(10);
-        let thumb = hbox(0);
-        thumb.add_css_class("scene-thumb");
-        sized(&thumb, 64, 36);
-        thumb.set_valign(gtk::Align::Center);
-        row.append(&thumb);
-        let texts = vbox(2);
-        texts.set_valign(gtk::Align::Center);
-        let t = label(tr(p.title()), &["t12", "medium"]);
-        line_height(&t, 15);
-        texts.append(&t);
-        let s = label(&cast_core::trf("Shortcut Alt+{n}", &[("n", (i + 1).to_string())]), &["t11", "muted"]);
-        s.set_tooltip_text(Some(tr(p.blurb())));
-        line_height(&s, 13);
-        texts.append(&s);
-        row.append(&texts);
-        let b = gtk::ToggleButton::builder().child(&row).css_classes(["scene"]).build();
+    for p in Profile::ALL {
+        let b = gtk::ToggleButton::new();
         if let Some((_, first)) = profile_btns.first() {
             b.set_group(Some(first));
         }
-        side.append(&b);
         profile_btns.push((p, b));
     }
+    // the scenes, rebuilt by the app from the collection
+    let scene_list = vbox(4);
+    side.append(&scene_list);
     let side_gap = vbox(0);
     side_gap.set_vexpand(true);
     side.append(&side_gap);
@@ -717,16 +704,21 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let side_div = divider_h();
     side_div.add_css_class("scenes-div");
     side.append(&side_div);
-    for (caption, value) in [(tr("COLLECTION"), tr("No collection")), (tr("DEFAULT TRANSITION"), tr("Cut"))] {
-        side.append(&caps(caption));
-        let field = hbox(0);
-        field.add_css_class("studio-field");
-        field.append(&label(value, &["t12", "muted"]));
-        field.append(&spacer());
-        field.append(&icon("chevdown", 10, &["muted-fg"]));
-        field.set_tooltip_text(Some(Section::SceneEditor.missing()));
-        side.append(&field);
-    }
+    side.append(&caps(tr("COLLECTION")));
+    let profile_names: Vec<&str> = Profile::ALL.iter().map(|p| tr(p.title())).collect();
+    let collection_dd = gtk::DropDown::from_strings(&profile_names);
+    collection_dd.add_css_class("studio-dd");
+    collection_dd.set_tooltip_text(Some(tr("Each profile has its scenes, its frame rate and its sound")));
+    side.append(&collection_dd);
+    side.append(&caps(tr("DEFAULT TRANSITION")));
+    let transition_names: Vec<String> = crate::scenes::TransitionKind::ALL
+        .iter()
+        .map(|t| if *t == crate::scenes::TransitionKind::Cut { tr(t.title()).to_string() } else { format!("{} · 320 ms", tr(t.title())) })
+        .collect();
+    let transition_names: Vec<&str> = transition_names.iter().map(String::as_str).collect();
+    let transition_dd = gtk::DropDown::from_strings(&transition_names);
+    transition_dd.add_css_class("studio-dd");
+    side.append(&transition_dd);
     let sidebar = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&side).css_classes(["scenes-scroll"]).build();
     sidebar.set_size_request(240, -1);
     sidebar.set_hexpand(false);
@@ -774,6 +766,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let preview_picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
     preview_picture.add_css_class("program-picture");
     preview_stack.add_named(&preview_picture, Some("live"));
+    // while recording scenes, the one picked to go next: its layout (what it shows and where)
+    let next_scene = gtk::DrawingArea::builder().hexpand(true).vexpand(true).build();
+    next_scene.add_css_class("next-scene");
+    preview_stack.add_named(&next_scene, Some("next"));
     preview_stack.set_visible_child_name("empty");
     preview_box.append(&preview_stack);
     preview_col.append(&preview_box);
@@ -805,16 +801,26 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     top_left.append(&preview_col);
     let transitions = vbox(8);
     transitions.set_margin_top(25);
-    for (t, i) in [(tr("Cut"), "cut"), (tr("Fade"), "layers"), (tr("Slide"), "next")] {
-        let b = not_yet_button(t, Some(i), Section::SceneEditor.missing());
-        b.add_css_class("transition");
+    // the transition the switch uses (the collection's), and the switch: the next scene goes on the air
+    let mut transition_btns: Vec<(crate::scenes::TransitionKind, gtk::Button)> = Vec::new();
+    for (k, i) in
+        [(crate::scenes::TransitionKind::Cut, "cut"), (crate::scenes::TransitionKind::Fade, "layers"), (crate::scenes::TransitionKind::Slide, "next")]
+    {
+        let inner = hbox(6);
+        inner.append(&icon(i, 14, &["muted-fg"]));
+        inner.append(&label(tr(k.title()), &["t12"]));
+        let b = gtk::Button::builder().child(&inner).css_classes(["studio-btn", "transition"]).build();
         b.set_size_request(104, 30);
         transitions.append(&b);
+        transition_btns.push((k, b));
     }
-    let swap = not_yet_button(tr("Switch"), None, Section::SceneEditor.missing());
-    if let Some(inner) = swap.child() {
+    let swap = {
+        let inner = hbox(6);
         inner.set_halign(gtk::Align::Center);
-    }
+        inner.append(&label(tr("Switch"), &["t13", "semibold"]));
+        gtk::Button::builder().child(&inner).css_classes(["studio-btn"]).sensitive(false).build()
+    };
+    swap.set_tooltip_text(Some(tr("While recording, puts the scene picked on the left on the air")));
     swap.add_css_class("swap");
     swap.set_size_request(104, 36);
     transitions.append(&swap);
@@ -1136,13 +1142,18 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let (obs_ask_tx, obs_ask_rx) = async_channel::unbounded::<crate::obsws::Ask>();
     // going live goes out on the app's registered connection (the app answers it)
     let (live_ask_tx, live_ask_rx) = async_channel::bounded::<crate::broadcast::Ask>(1);
+    // every profile's scenes (kept in a private file), shared by the Studio's column and the scene editor
+    let scenes_state = std::rc::Rc::new(std::cell::RefCell::new(crate::scenes::load_from(&crate::scenes::store_path())));
+    let mut scene_editor: Option<std::rc::Rc<crate::scene_editor::Editor>> = None;
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
             stack.add_named(&page_scroll(&crate::after_recording::page(&window, out_folder.clone())), Some(s.key()));
         } else if s == Section::Director {
             stack.add_named(&page_scroll(&crate::director::page()), Some(s.key()));
         } else if s == Section::SceneEditor {
-            stack.add_named(&page_scroll(&crate::planned::scene_editor(cursor_check.clone())), Some(s.key()));
+            let (page, ed) = crate::scene_editor::page(scenes_state.clone(), cursor_check.clone());
+            stack.add_named(&page_scroll(&page), Some(s.key()));
+            scene_editor = Some(ed);
         } else if s == Section::Captions {
             stack.add_named(&page_scroll(&crate::captions::page()), Some(s.key()));
         } else if s == Section::Broadcast {
@@ -1279,6 +1290,16 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         banner_label,
         banner_dismiss,
         profile_btns,
+        scene_list,
+        add_scene: add_scene.clone(),
+        collection_dd,
+        transition_dd,
+        transition_btns,
+        swap_btn: swap.clone(),
+        preview_name: preview_name.clone(),
+        next_scene,
+        scenes: scenes_state.clone(),
+        scene_editor: scene_editor.expect("the scene editor page"),
         sources_list,
         first_sources,
         sources_empty,
@@ -1334,6 +1355,14 @@ button.studio-btn { min-height: 26px; padding: 0 12px 0 10px; border-radius: 4px
 button.studio-btn:disabled { color: @k_dim; }
 button.studio-btn.square36 { min-width: 34px; min-height: 34px; padding: 0; }
 button.studio-btn.ghost { background: transparent; border-color: transparent; }
+button.studio-btn.transition.on { background: @k_raised; border-color: @k_accent; color: @k_text; }
+button.studio-btn.swap:not(:disabled) { background: @k_accent; color: @k_accent_fg; border-color: @k_accent; }
+.scenes dropdown { margin: 0 8px; }
+.scenes dropdown > button { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; box-shadow: none; }
+.scene-air { font-size: 10px; font-weight: 700; color: @k_coral; }
+togglebutton.ed-layer-btn, button.ed-layer-btn { padding: 0; margin: 0; border-radius: 4px; background: transparent; border: none; box-shadow: none; }
+togglebutton.ed-layer-btn:checked { background: @k_control2; }
+.ed-layers dropdown > button, .dir-side dropdown > button { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; box-shadow: none; }
 .studio-chip { min-height: 22px; padding: 0 8px; border-radius: 4px; background: @k_control; }
 button.studio-btn.square32 { min-width: 32px; min-height: 32px; padding: 0; background: transparent; border: none; }
 button.studio-btn.transition { min-height: 28px; padding: 0 8px; }

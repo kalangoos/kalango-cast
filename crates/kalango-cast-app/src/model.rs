@@ -188,11 +188,13 @@ pub struct StartConfig {
     pub source: Source,
     pub path: String,
     pub preset: Preset,
+    /// A scene recording: `scene` and `collection` as the engine takes them (`source` alone when none).
+    pub scene: Option<Value>,
 }
 
 impl StartConfig {
     pub fn to_params(&self) -> Value {
-        json!({
+        let mut v = json!({
             "source": serde_json::to_value(&self.source).unwrap_or(Value::Null),
             "path": self.path,
             "codec": "h264",
@@ -204,7 +206,12 @@ impl StartConfig {
             // the last 2 minutes stay in memory to save as a clip (record.replay)
             "replay_s": if self.preset.replay { REPLAY_S } else { 0 },
             "iso_audio": self.preset.iso_audio,
-        })
+        });
+        if let Some(sc) = &self.scene {
+            v["scene"] = sc["scene"].clone();
+            v["collection"] = sc["collection"].clone();
+        }
+        v
     }
 }
 
@@ -282,6 +289,8 @@ pub enum Msg {
         message: String,
         request_id: Option<String>,
     },
+    /// The daemon's answer to a scene switch.
+    SceneSwitched(Result<(), String>),
     /// The person asked to see the source before recording.
     PreviewClicked,
     /// The source or the cursor changed while the preview shows: it is asked for again (a new approval).
@@ -533,6 +542,8 @@ impl Model {
                     self.profile = p;
                 }
             }
+            Msg::SceneSwitched(Err(why)) => self.notice = Some(why),
+            Msg::SceneSwitched(Ok(())) => {}
             Msg::PreviewClicked => {
                 if self.can_preview() {
                     self.preview = PreviewPhase::Asking;
@@ -1262,6 +1273,7 @@ mod tests {
             source: Source::Monitor { connector: "DP-1".into() },
             path: "/home/x/Videos/a.mp4".into(),
             preset: p.preset(),
+            scene: None,
         };
         assert_eq!(Profile::Gamer.preset().fps, 60);
         assert!(!Profile::Podcast.preset().desktop_audio && Profile::Podcast.preset().mic);

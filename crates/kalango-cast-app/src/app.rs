@@ -65,6 +65,20 @@ pub(crate) struct Widgets {
     pub(crate) banner_label: gtk::Label,
     pub(crate) banner_dismiss: gtk::Button,
     pub(crate) profile_btns: Vec<(Profile, gtk::ToggleButton)>,
+    /// The collection's scenes (rebuilt from `scenes`), its "+", and the collection's and transition's choices.
+    pub(crate) scene_list: gtk::Box,
+    pub(crate) add_scene: gtk::Button,
+    pub(crate) collection_dd: gtk::DropDown,
+    pub(crate) transition_dd: gtk::DropDown,
+    pub(crate) transition_btns: Vec<(crate::scenes::TransitionKind, gtk::Button)>,
+    pub(crate) swap_btn: gtk::Button,
+    /// The Prévia's title ("Next scene" or the scene's name).
+    pub(crate) preview_name: gtk::Label,
+    /// The Prévia's drawing of the next scene (while recording scenes).
+    pub(crate) next_scene: gtk::DrawingArea,
+    /// Every profile's scenes (kept in a private file).
+    pub(crate) scenes: Rc<RefCell<crate::scenes::Scenes>>,
+    pub(crate) scene_editor: Rc<crate::scene_editor::Editor>,
     pub(crate) sources_list: gtk::ListBox,
     /// The first use's list of what the compositor offers (filled with the Studio's, never selectable).
     pub(crate) first_sources: gtk::ListBox,
@@ -118,6 +132,12 @@ struct UiState {
     dialog_buttons: Vec<gtk::Button>,
     /// A row selection made by the code (a list rebuild) must not count as the person's choice.
     rebuilding: bool,
+    /// While recording scenes: the scene on the air, the one picked to go next, a switch sent and not answered, and
+    /// each scene's index in what the recording was started with (None: its sources were not there).
+    on_air: Option<usize>,
+    next_scene: Option<usize>,
+    pending_switch: Option<usize>,
+    scene_index: Vec<Option<usize>>,
 }
 
 struct App {
@@ -270,6 +290,10 @@ fn build(application: &gtk::Application) {
             dialog_countdown: None,
             dialog_buttons: Vec::new(),
             rebuilding: false,
+            on_air: None,
+            next_scene: None,
+            pending_switch: None,
+            scene_index: Vec::new(),
         }),
         anim: RefCell::new(Anim {
             dot: Spring::new(0.0, motion::ELASTIC),
@@ -332,6 +356,12 @@ impl App {
             if let Some(row) = row {
                 let key = parse_key(row.widget_name().as_str());
                 let changed = app.st.borrow().selected != key;
+                // the source picked is the scene's bottom layer (a scene of one screen records it as before)
+                if changed {
+                    if let Some(k) = &key {
+                        app.set_scene_base(k);
+                    }
+                }
                 app.st.borrow_mut().selected = key;
                 app.render_output();
                 // the preview follows the source (a new source is approved again)
@@ -342,6 +372,7 @@ impl App {
         });
         let app = self.clone();
         self.w.preview_btn.connect_clicked(move |_| app.dispatch(Msg::PreviewClicked));
+        self.wire_scenes();
         let app = self.clone();
         self.w.cursor_check.connect_toggled(move |_| app.dispatch(Msg::PreviewSourceChanged));
         // back on the Studio: a preview the daemon stopped while nobody looked is asked for again (one still showing
@@ -530,6 +561,14 @@ impl App {
     }
 
     fn dispatch(self: &Rc<Self>, msg: Msg) {
+        if let Msg::SceneSwitched(r) = &msg {
+            let mut st = self.st.borrow_mut();
+            let pending = st.pending_switch.take();
+            if r.is_ok() {
+                st.on_air = pending;
+                st.next_scene = None;
+            }
+        }
         let daemon_ready = matches!(msg, Msg::DaemonReady);
         let profile_changed = matches!(msg, Msg::SelectProfile(_));
         let effects = self.model.borrow_mut().update(msg);
@@ -756,7 +795,314 @@ impl App {
         preset.cursor = self.w.cursor_check.is_active();
         preset.iso_audio = self.w.iso_check.is_active();
         preset.replay = self.w.replay_check.is_active();
-        Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset })
+        // a scene (more than one screen whole): the scene on the air and the ones it may switch to
+        let (scene, index) = {
+            let sources = self.model.borrow().sources.clone();
+            match self.with_collection(|c| crate::scenes::start_params(c, &sources))? {
+                Some((v, index)) => (Some(v), index),
+                None => (None, Vec::new()),
+            }
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            st.on_air = scene.is_some().then(|| self.current_scene());
+            st.next_scene = None;
+            st.pending_switch = None;
+            st.scene_index = index;
+        }
+        Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset, scene })
+    }
+
+    // ---- scenes -------------------------------------------------------------------------------------------------
+
+    /// The scene on the air (when recording starts) of the profile's collection.
+    fn current_scene(&self) -> usize {
+        let profile = self.model.borrow().profile;
+        self.w.scenes.borrow().collections.get(crate::scenes::profile_key(profile)).map_or(0, |c| c.selected)
+    }
+
+    /// The profile's collection, made the first time with the source picked filling its one scene.
+    fn with_collection<T>(&self, f: impl FnOnce(&mut crate::scenes::Collection) -> T) -> T {
+        let profile = self.model.borrow().profile;
+        let sources = self.model.borrow().sources.clone();
+        let key = self.st.borrow().selected.clone();
+        let (out, filled) = {
+            let mut scenes = self.w.scenes.borrow_mut();
+            let c = scenes.collection(profile, || key.as_ref().map(|k| key_scene_source(k, &sources)));
+            // the first collection was made before the sources came: its one scene, still empty, takes the source picked
+            let mut filled = false;
+            if c.scenes.len() == 1 && c.scenes[0].layers.is_empty() {
+                if let Some(k) = &key {
+                    c.scenes[0].layers.push(crate::scenes::full(key_scene_source(k, &sources)));
+                    filled = true;
+                }
+            }
+            let out = f(c);
+            if let Err(e) = crate::scenes::save_to(&crate::scenes::store_path(), &scenes) {
+                eprintln!("{}: {e}", tr("The scenes could not be saved"));
+            }
+            (out, filled)
+        };
+        // the editor shows what changed under it
+        if filled {
+            self.w.scene_editor.refresh();
+        }
+        out
+    }
+
+    /// The source picked in the Studio becomes the bottom layer of the scene on the air (not while recording).
+    fn set_scene_base(self: &Rc<Self>, key: &SourceKey) {
+        if !self.model.borrow().can_configure() {
+            return;
+        }
+        let sources = self.model.borrow().sources.clone();
+        let src = key_scene_source(key, &sources);
+        self.with_collection(|c| {
+            let i = c.selected.min(c.scenes.len().saturating_sub(1));
+            if let Some(scene) = c.scenes.get_mut(i) {
+                match scene.layers.first_mut() {
+                    Some(l) => l.source = src,
+                    None => scene.layers.push(crate::scenes::full(src)),
+                }
+            }
+        });
+        self.render_scenes();
+    }
+
+    fn wire_scenes(self: &Rc<Self>) {
+        let app = self.clone();
+        self.w.add_scene.connect_clicked(move |_| {
+            // a copy of the scene on the air, as a start (the editor changes it)
+            let n = app.with_collection(|c| {
+                let base = c.current().map(|s| s.layers.clone()).unwrap_or_default();
+                let name = c.new_name();
+                if c.scenes.len() >= crate::scenes::MAX_SCENES {
+                    return None;
+                }
+                c.scenes.push(crate::scenes::SceneDef { name, layers: base });
+                Some(c.scenes.len() - 1)
+            });
+            match n {
+                Some(n) => {
+                    if app.model.borrow().can_configure() {
+                        app.with_collection(|c| c.selected = n);
+                    }
+                    app.render_scenes();
+                    app.w.scene_editor.show_scene(n);
+                    app.open_scene_editor();
+                }
+                None => {
+                    app.model.borrow_mut().notice = Some(trf("At most {n} scenes in a collection", &[("n", crate::scenes::MAX_SCENES.to_string())]));
+                    app.render();
+                }
+            }
+        });
+        let app = self.clone();
+        self.w.collection_dd.connect_selected_notify(move |dd| {
+            let Some(p) = Profile::ALL.get(dd.selected() as usize).copied() else { return };
+            if let Some((_, b)) = app.w.profile_btns.iter().find(|(q, _)| *q == p) {
+                if !b.is_active() && app.model.borrow().can_configure() {
+                    b.set_active(true);
+                }
+            }
+            app.render_scenes();
+        });
+        let app = self.clone();
+        self.w.transition_dd.connect_selected_notify(move |dd| {
+            let Some(k) = crate::scenes::TransitionKind::ALL.get(dd.selected() as usize).copied() else { return };
+            app.with_collection(|c| c.transition = k);
+            app.render_scenes();
+        });
+        for (k, b) in &self.w.transition_btns {
+            let (app, k) = (self.clone(), *k);
+            b.connect_clicked(move |_| {
+                app.with_collection(|c| c.transition = k);
+                app.render_scenes();
+            });
+        }
+        let app = self.clone();
+        self.w.swap_btn.connect_clicked(move |_| app.switch_to_next());
+        // what the editor changes shows in the Studio's column at once
+        let app = Rc::downgrade(self);
+        self.w.scene_editor.on_change(move || {
+            if let Some(app) = app.upgrade() {
+                app.render_scenes();
+            }
+        });
+    }
+
+    /// Opens the scene editor (the rail's page).
+    fn open_scene_editor(&self) {
+        if let Some(stack) = self.w.window.child().and_then(|c| find_stack(&c)) {
+            stack.set_visible_child_name(crate::studio::Section::SceneEditor.key());
+        }
+    }
+
+    /// The scenes column, the collection's and transition's choices, the switch and the Prévia's title.
+    fn render_scenes(self: &Rc<Self>) {
+        let profile = self.model.borrow().profile;
+        let recording = self.model.borrow().is_recording();
+        let scenes_on = recording && !self.st.borrow().scene_index.is_empty();
+        let (names, layers_of, selected, transition) = self.with_collection(|c| {
+            (
+                c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                c.scenes.iter().map(|s| s.layers.clone()).collect::<Vec<_>>(),
+                c.selected.min(c.scenes.len().saturating_sub(1)),
+                c.transition,
+            )
+        });
+        let (on_air, next) = {
+            let st = self.st.borrow();
+            (st.on_air, st.next_scene)
+        };
+        // the rows
+        while let Some(c) = self.w.scene_list.first_child() {
+            self.w.scene_list.remove(&c);
+        }
+        let mut first: Option<gtk::ToggleButton> = None;
+        for (i, name) in names.iter().enumerate() {
+            let row = hbox(10);
+            let thumb = gtk::DrawingArea::builder().content_width(64).content_height(36).valign(gtk::Align::Center).build();
+            thumb.add_css_class("scene-thumb");
+            let layers = layers_of.get(i).cloned().unwrap_or_default();
+            thumb.set_draw_func(move |_, cr, w, h| crate::scene_editor::draw_layers(cr, f64::from(w), f64::from(h), &layers, None, None));
+            row.append(&thumb);
+            let texts = vbox(2);
+            texts.set_valign(gtk::Align::Center);
+            let t = label(name, &["t12", "medium"]);
+            t.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            t.set_max_width_chars(1);
+            t.set_hexpand(true);
+            texts.append(&t);
+            let sub = if scenes_on && on_air == Some(i) {
+                label(tr("On air"), &["scene-air"])
+            } else if i < 9 {
+                label(&trf("Shortcut Alt+{n}", &[("n", (i + 1).to_string())]), &["t11", "muted"])
+            } else {
+                label("", &["t11", "muted"])
+            };
+            texts.append(&sub);
+            row.append(&texts);
+            let b = gtk::ToggleButton::builder().child(&row).css_classes(["scene"]).build();
+            if let Some(f) = &first {
+                b.set_group(Some(f));
+            } else {
+                first = Some(b.clone());
+            }
+            // the scene on the air before recording; the one picked to go next while recording scenes
+            let on = if scenes_on { next.or(on_air) == Some(i) } else { selected == i };
+            b.set_active(on);
+            let app = self.clone();
+            b.connect_clicked(move |b| {
+                if b.is_active() {
+                    app.on_scene_clicked(i);
+                }
+            });
+            self.w.scene_list.append(&b);
+        }
+        // the choices shown as they are
+        let pi = Profile::ALL.iter().position(|p| *p == profile).unwrap_or(0) as u32;
+        if self.w.collection_dd.selected() != pi {
+            self.w.collection_dd.set_selected(pi);
+        }
+        self.w.collection_dd.set_sensitive(self.model.borrow().can_configure());
+        let ti = crate::scenes::TransitionKind::ALL.iter().position(|t| *t == transition).unwrap_or(0) as u32;
+        if self.w.transition_dd.selected() != ti {
+            self.w.transition_dd.set_selected(ti);
+        }
+        for (k, b) in &self.w.transition_btns {
+            if *k == transition {
+                b.add_css_class("on");
+            } else {
+                b.remove_css_class("on");
+            }
+        }
+        // the editor edits this profile's scenes, with the sources on offer, while nothing records
+        {
+            let sources = self.model.borrow().sources.clone();
+            let editable = self.model.borrow().can_configure();
+            self.w.scene_editor.set_context(profile, &sources, editable);
+        }
+        let can_switch = scenes_on && next.is_some() && next != on_air && self.st.borrow().pending_switch.is_none();
+        self.w.swap_btn.set_sensitive(can_switch);
+        if can_switch {
+            self.w.swap_btn.add_css_class("swap");
+        } else {
+            self.w.swap_btn.remove_css_class("swap");
+        }
+        let preview_title = match next.and_then(|n| names.get(n)) {
+            Some(n) if scenes_on => trf("Next scene · {name}", &[("name", n.clone())]),
+            _ => tr("Next scene").to_string(),
+        };
+        self.w.preview_name.set_label(&preview_title);
+        // the Prévia: the next scene's layout while one is picked to go next, else the live picture (or its empty state)
+        let next_layers = next.filter(|n| scenes_on && Some(*n) != on_air).and_then(|n| layers_of.get(n).cloned());
+        let showing_next = self.w.preview_stack.visible_child_name().as_deref() == Some("next");
+        match next_layers {
+            Some(layers) => {
+                self.w.next_scene.set_draw_func(move |area, cr, w, h| {
+                    // the canvas, 16:9, centred in the Prévia
+                    let (w, h) = (f64::from(w), f64::from(h));
+                    let (cw, ch) = if w / h > 16.0 / 9.0 { (h * 16.0 / 9.0, h) } else { (w, w * 9.0 / 16.0) };
+                    cr.translate(((w - cw) / 2.0).round(), ((h - ch) / 2.0).round());
+                    crate::scene_editor::draw_layers(cr, cw, ch, &layers, None, Some(&area.color()));
+                });
+                self.w.next_scene.queue_draw();
+                self.w.preview_stack.set_visible_child_name("next");
+            }
+            None if showing_next => {
+                let live = self.w.program_stack.visible_child_name().as_deref() == Some("live");
+                self.w.preview_stack.set_visible_child_name(if live { "live" } else { "empty" });
+            }
+            None => {}
+        }
+    }
+
+    fn on_scene_clicked(self: &Rc<Self>, i: usize) {
+        let scenes_on = self.model.borrow().is_recording() && !self.st.borrow().scene_index.is_empty();
+        if scenes_on {
+            // while recording: the scene that goes on the air at the next switch
+            self.st.borrow_mut().next_scene = Some(i);
+        } else if self.model.borrow().can_configure() {
+            self.with_collection(|c| c.selected = i);
+            // its bottom layer is the source the Studio shows as picked
+            let base = self.with_collection(|c| c.scenes.get(i).and_then(|s| s.layers.first()).map(|l| l.source.clone()));
+            if let Some(src) = base {
+                let sources = self.model.borrow().sources.clone();
+                if let Some(v) = crate::scenes::resolve_source(&src, &sources) {
+                    let key = match v["kind"].as_str() {
+                        Some("window") => v["id"].as_u64().map(SourceKey::Window),
+                        _ => v["connector"].as_str().map(|c| SourceKey::Monitor(c.to_string())),
+                    };
+                    self.st.borrow_mut().selected = key;
+                    self.st.borrow_mut().rendered_sources = None;
+                    self.render_sources();
+                }
+            }
+        }
+        self.render_scenes();
+    }
+
+    /// Puts the scene picked on the air, with the collection's transition (on the connection the daemon takes such
+    /// decisions from).
+    fn switch_to_next(self: &Rc<Self>) {
+        let (next, index) = {
+            let st = self.st.borrow();
+            (st.next_scene, st.next_scene.and_then(|n| st.scene_index.get(n).copied().flatten()))
+        };
+        let Some(n) = next else { return };
+        let Some(idx) = index else {
+            self.model.borrow_mut().notice =
+                Some(tr("This scene's sources were not there when the recording started: it cannot go on the air.").to_string());
+            self.render();
+            return;
+        };
+        let (kind, ms) = self.with_collection(|c| (c.transition, c.transition_ms));
+        match self.link.switch_scene(idx, kind.to_json(ms)) {
+            Ok(()) => self.st.borrow_mut().pending_switch = Some(n),
+            Err(e) => self.model.borrow_mut().notice = Some(e),
+        }
+        self.render_scenes();
     }
 
     fn choose_folder(self: &Rc<Self>) {
@@ -776,6 +1122,7 @@ impl App {
     // ---- rendering --------------------------------------------------------------------------------------------
 
     fn render(self: &Rc<Self>) {
+        self.render_scenes();
         self.render_indicator();
         self.render_banner();
         self.render_sources();
@@ -1104,7 +1451,9 @@ impl App {
                     app.w.preview_picture.set_paintable(Some(&tex));
                     if !showing {
                         app.w.program_stack.set_visible_child_name("live");
-                        app.w.preview_stack.set_visible_child_name("live");
+                        if app.w.preview_stack.visible_child_name().as_deref() != Some("next") {
+                            app.w.preview_stack.set_visible_child_name("live");
+                        }
                         showing = true;
                     }
                 }
@@ -1401,6 +1750,34 @@ fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str) {
     row.set_widget_name(key);
     row.set_tooltip_text(Some(title));
     list.append(&row);
+}
+
+/// A picked source as a scene keeps it (a window by its app and title: ids change between sessions).
+fn key_scene_source(key: &SourceKey, sources: &SourceList) -> crate::scenes::SceneSource {
+    match key {
+        SourceKey::Monitor(c) => crate::scenes::SceneSource::Monitor { connector: c.clone() },
+        SourceKey::Window(id) => match sources.windows.iter().find(|w| w.id == *id) {
+            Some(w) => crate::scenes::SceneSource::Window { app_id: w.app_id.clone(), title: w.title.clone() },
+            None => crate::scenes::SceneSource::Window { app_id: String::new(), title: String::new() },
+        },
+    }
+}
+
+/// The page stack under `w` (the rail's pages).
+fn find_stack(w: &gtk::Widget) -> Option<gtk::Stack> {
+    if let Some(s) = w.downcast_ref::<gtk::Stack>() {
+        if s.child_by_name(crate::studio::Section::SceneEditor.key()).is_some() {
+            return Some(s.clone());
+        }
+    }
+    let mut c = w.first_child();
+    while let Some(x) = c {
+        if let Some(s) = find_stack(&x) {
+            return Some(s);
+        }
+        c = x.next_sibling();
+    }
+    None
 }
 
 fn parse_key(name: &str) -> Option<SourceKey> {
