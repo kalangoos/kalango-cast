@@ -68,11 +68,37 @@ const SPEECH_MIN_MS: u32 = 250;
 const SURE_THRESHOLD: f32 = 0.95;
 const SURE_MIN_MS: u32 = 250;
 /// A voice the detector hears at all: probability 0.3 or more (speech in a big room, or far, stays around 0.3 to 0.5;
-/// a beep rarely gets there). An answer has at most 2 words plus [`WORDS_PER_S`] a second of it: the model writes a
-/// whole sentence out of a notification cut by the piece's end ("So, what do you think about the new rules?").
+/// a beep rarely gets there). An answer has at most 1 word plus [`WORDS_PER_S`] a second of it: the model writes a
+/// whole sentence out of a notification ("So, what do you think?" out of half a second of a game's jingle).
 const VOICE_THRESHOLD: f32 = 0.3;
-/// Nobody says more (fast speech is 4 to 6 words a second).
-const WORDS_PER_S: u32 = 10;
+/// Fast speech (4 to 6 words a second).
+const WORDS_PER_S: u32 = 6;
+/// What the voice model writes out of a sound it took for speech (a charger's chime: "Obrigado."; music: "Thank you.",
+/// "Legendas pela comunidade Amara.org"): such an answer alone is a caption only after [`OUT_OF_SOUNDS_SURE_MS`] of
+/// speech the detector was sure of; said in a sentence it is a caption as any other.
+const OUT_OF_SOUNDS: [&str; 13] = [
+    "obrigado",
+    "obrigada",
+    "thank you",
+    "thanks",
+    "thanks for watching",
+    "thank you for watching",
+    "tchau",
+    "gracias",
+    "you",
+    "música",
+    "music",
+    "legendas pela comunidade amara org",
+    "subtitles by the amara org community",
+];
+const OUT_OF_SOUNDS_SURE_MS: u32 = 1000;
+/// Hesitation sounds, and the small words said with them ("So uhm, uh,": what the model writes for speech in another
+/// language than the one chosen): an answer of these alone is not a caption.
+const HESITATIONS: [&str; 24] = [
+    "uh", "uhh", "uhm", "um", "umm", "hm", "hmm", "hmmm", "mm", "mmm", "mhm", "ah", "ahh", "eh", "ehh", "er", "erm", "hã", "ã", "ahn", "hum", "éh",
+    "uhn", "ehm",
+];
+const WITH_HESITATIONS: [&str; 10] = ["so", "well", "and", "oh", "e", "então", "é", "tipo", "ok", "okay"];
 /// Below this (the loudest 32 ms of the piece), nothing is heard and the detector is not even run (a muted
 /// microphone, silence): quiet speech is far louder (-55 dBFS is kept).
 const SILENCE_DBFS: f32 = -70.0;
@@ -158,14 +184,23 @@ impl Hearing {
     }
 }
 
+/// A code the model writes out of a sound ("RKA4JL"): 4 or more letters and digits, the letters capitals.
+fn code_like(w: &str) -> bool {
+    w.chars().count() >= 4
+        && w.chars().any(|c| c.is_ascii_digit())
+        && w.chars().filter(|c| c.is_uppercase()).count() >= 2
+        && !w.chars().any(char::is_lowercase)
+}
+
 /// Whether the voice model's text cannot be what was said in a piece the detector `heard`: judged on its form and on
-/// how sure the detector was, never on which words they are ("Obrigado.", "Thank you." or "python3" said aloud are
-/// captions). Made up: a short answer (one or two words) where the detector was not sure anyone spoke; one word over
-/// and over ("O, o, o, o.", "Uh, uh, uh, uh, ah"); a description in brackets ("[Música]"); more words than the voice
-/// it heard could hold ([`WORDS_PER_S`]).
+/// how sure the detector was. Made up: nothing but codes and symbols ("RKA4JL –"); a short answer (one or two words)
+/// where the detector was not sure anyone spoke; one word over and over ("O, o, o, o.", "Uh, uh, uh, uh, ah"); a
+/// description in brackets ("[Música]"); hesitations alone ("So uhm, uh,"); what the model writes out of sounds
+/// ([`OUT_OF_SOUNDS`]) without a second of sure speech; more words than the voice it heard could hold
+/// ([`WORDS_PER_S`]). "Obrigado.", "Thank you." or "python3" said clearly are captions.
 pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
-    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-    if words.len() <= 2 && !heard.is_sure() {
+    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !code_like(w)).map(str::to_lowercase).collect();
+    if words.is_empty() || (words.len() <= 2 && !heard.is_sure()) {
         return true;
     }
     // one word, or one word making up most of four or more
@@ -177,7 +212,14 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('(') && t.ends_with(')')) {
         return true;
     }
-    words.len() as u64 > 2 + u64::from(heard.voice_ms) * u64::from(WORDS_PER_S) / 1000
+    let is = |list: &[&str], w: &String| list.contains(&w.as_str());
+    if words.iter().all(|w| is(&HESITATIONS, w) || is(&WITH_HESITATIONS, w)) && words.iter().any(|w| is(&HESITATIONS, w)) {
+        return true;
+    }
+    if OUT_OF_SOUNDS.contains(&words.join(" ").as_str()) && heard.sure_ms < OUT_OF_SOUNDS_SURE_MS {
+        return true;
+    }
+    words.len() as u64 * 1000 > 1000 + u64::from(heard.voice_ms) * u64::from(WORDS_PER_S)
 }
 
 /// The text of the transcriber's `--json` answer, cleaned for showing (None when there is no speech). Whether it is a
@@ -1269,13 +1311,28 @@ mod tests {
             assert!(looks_made_up(t, SURE), "a description, not words said: {t}");
         }
         assert!(!looks_made_up("(Risos) mas eu falei sério", SURE));
-        // the words must fit the voice heard: 2 and 10 a second of it
+        // the words must fit the voice heard: 1 and 6 a second of it
         let words = |n: usize| ["um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez"].repeat(5)[..n].join(" ");
         let all = Hearing { speech_ms: 4000, sure_ms: 4000, voice_ms: 4000 };
-        assert!(!looks_made_up(&words(42), all) && looks_made_up(&words(43), all), "42 words in 4 s of voice at most");
-        assert!(!looks_made_up(&words(14), UNSURE) && looks_made_up(&words(15), UNSURE), "14 in 1,2 s");
-        let beep = Hearing { speech_ms: 288, sure_ms: 0, voice_ms: 320 };
-        assert!(looks_made_up("So, what do you think about the new rules?", beep), "a sentence out of a beep cut by the piece's end");
+        assert!(!looks_made_up(&words(25), all) && looks_made_up(&words(26), all), "25 words in 4 s of voice at most");
+        assert!(!looks_made_up(&words(8), UNSURE) && looks_made_up(&words(9), UNSURE), "8 in 1,2 s");
+        let jingle = Hearing { speech_ms: 512, sure_ms: 0, voice_ms: 512 };
+        assert!(looks_made_up("So, what do you think?", jingle), "a sentence out of half a second of a game's jingle");
+        // codes and symbols are no words: nothing else, made up; in a sentence, the sentence stays
+        assert!(looks_made_up("RKA4JL –", SURE) && looks_made_up("–", SURE));
+        assert!(!looks_made_up("o arquivo RKA4JL está pronto", SURE) && !looks_made_up("MP3 e H264", SURE), "{}", "short codes");
+        // what the model writes out of a sound: only after a second of sure speech (a charger's chime gave 0,8 s)
+        let chime = Hearing { speech_ms: 1056, sure_ms: 800, voice_ms: 1056 };
+        for t in ["Obrigado.", "Thank you.", "Legendas pela comunidade Amara.org"] {
+            assert!(looks_made_up(t, chime), "{t}");
+            assert!(!looks_made_up(t, SURE), "said clearly: {t}");
+        }
+        assert!(!looks_made_up("Obrigado a todos", chime), "in a sentence");
+        // hesitations alone are not a caption; with words they are
+        for t in ["So uhm, uh,", "Uh.", "Hmm.", "um, uh, uh,", "É... hã"] {
+            assert!(looks_made_up(t, SURE), "{t}");
+        }
+        assert!(!looks_made_up("So, uh, vamos lá", SURE) && !looks_made_up("Então tá", SURE) && !looks_made_up("Ok.", SURE));
         // the model's answer for the piece goes through it: a short one from a piece the detector was not sure of is
         // shown nowhere
         let h = process_piece(&speech(), UNSURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
@@ -1917,8 +1974,7 @@ mod tests {
         assert_eq!(locale_for("pt"), "pt_BR.UTF-8");
         // a long answer is cut at 400 characters (a caption, not a page)
         let long: String = (0..40u8).map(|i| format!("palavra{}{}extensa ", (b'a' + i / 26) as char, (b'a' + i % 26) as char)).collect();
-        let all = Hearing { speech_ms: 4000, sure_ms: 4000, voice_ms: 4000 };
-        assert!(long.chars().count() > 600 && !looks_made_up(&long, all));
+        assert!(long.chars().count() > 600);
         let t = text_of(&json!({"texto": long}).to_string()).unwrap();
         assert_eq!(t.chars().count(), 400, "{t}");
         assert!(long.starts_with(&t));

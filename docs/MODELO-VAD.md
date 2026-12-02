@@ -76,16 +76,21 @@ não foram olhados durante o ajuste:
 - **Silêncio** (pré-filtro barato): se os 32 ms mais altos do pedaço ficam abaixo de −70 dBFS (microfone mudo), o
   detector nem roda. Nos 2 269 pedaços medidos nenhum que o detector deixaria passar estava abaixo disso.
 
-O texto do modelo de voz é julgado pela forma e pelo detector, nunca pelas palavras (`looks_made_up`): "Obrigado.",
-"Thank you." e "python3" ditos em voz alta são legendas. Não vira legenda:
+O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`): "Obrigado.", "Thank you." e
+"python3" ditos com fala clara são legendas. Não vira legenda:
 
+- só códigos e símbolos ("RKA4JL –": quatro ou mais letras maiúsculas e dígitos não são palavras);
 - uma resposta de uma ou duas palavras quando o detector não teve certeza (o que o modelo inventa de um som é curto:
-  "Obrigado.", "Thank you.", "Hmm.", "RKA4JL –");
+  "Obrigado.", "Thank you.", "Hmm.");
 - uma palavra repetida ("O, o, o, o.", ou uma palavra que é 60% ou mais de quatro ou mais);
 - uma descrição entre colchetes ou parênteses ("[Música]", "(aplausos)");
-- mais palavras que a voz ouvida comporta: 2 mais 10 por segundo de voz (ninguém fala mais de 6 por segundo; o modelo
-  escreve uma frase inteira a partir de um aviso cortado no fim do pedaço: "So, what do you think about the new
-  rules?").
+- só hesitações, com ou sem "so", "e", "então"… ("So uhm, uh,": o que o modelo escreve para fala em outra língua que
+  a escolhida);
+- sozinha, uma das respostas que o modelo escreve a partir de sons ("Obrigado.", "Thank you.", "Tchau", "Legendas
+  pela comunidade Amara.org"…) com menos de 1 s de fala de que o detector teve certeza: o carregador do KDE deu
+  0,8 s de certeza e "Obrigado."; dita numa frase, é legenda como outra qualquer;
+- mais palavras que a voz ouvida comporta: 1 mais 6 por segundo de voz (fala rápida é 4 a 6 por segundo; o modelo
+  escreve uma frase inteira a partir de meio segundo de um som de jogo: "So, what do you think?").
 
 O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
 detector tem certeza: só os incertos.
@@ -131,6 +136,32 @@ sobre um som do sistema 28 de 28.
 
 De ponta a ponta (a janela, o serviço e o modelo reais, o microfone de teste num PipeWire privado), está no relatório do
 commit.
+
+### Rodada 9: a regra mais justa
+
+Medido do mesmo jeito (modelo real, pt/en, o teste que agora conta erro à parte), antes = a regra da rodada 8,
+agora = a de hoje (códigos, hesitações, respostas de sons, 1 + 6 palavras por segundo de voz). O r9 é o conjunto do
+9º crítico (sons do KDE Ocean, sintéticos novos, fala invertida, canto); o h9 foi feito depois da regra pronta e não
+foi olhado antes desta medida.
+
+| Conjunto | Legendas falsas pt / en (antes → agora) | Fala com legenda pt / en (antes → agora) |
+|---|---|---|
+| r9, não fala (239) | 3 / 3 → **0 / 0** | — |
+| r9, fala (227) | — | 223 / 222 → 223 / 174 |
+| r9, fala invertida (12) | 12 / 12 → 12 / 6 | — |
+| r9, canto (11) | — | 10 / 10 → 10 / 9 (a letra: fica) |
+| r8, não fala (385) / fala (349) | 0 / 5 → 0 / 4 | 339 / 339 → 339 / 328 |
+| h8 (94 / 165) | 0 / 0 → 0 / 0 | 162 / 161 → 162 / 154 |
+| h8b (155 / 235) | 0 / 1 → 0 / 0 | 230 / 230 → 229 / 230 |
+| **h9, nunca olhado (183 / 233)** | 2 / 10 → **0 / 2** | 213 / 214 → 211 / 211 |
+
+As legendas em inglês que somem da fala são, quase todas, hesitações: fala em português com o idioma em inglês vira
+"So uhm," (46 vezes no r9), "So uhm, uh," (13) e afins, que não são legenda. Em português, a fala perde 2 legendas no
+h9 e 1 no h8b ("Obrigado." de 1,2 s de uma voz do Lineage II, com menos de 1 s de certeza). Fala invertida ainda vira
+texto inventado: o detector a ouve como fala e o modelo escreve palavras numa língua real.
+
+De ponta a ponta (o mkmic.py do crítico: o som de carregador do KDE 4 vezes no microfone, entre falas), duas vezes:
+nenhuma deixa durante os sons (antes: "Obrigado." ×2, e "Obrigado." ×2 + "RKA4JL –").
 
 ## 4. Custo
 

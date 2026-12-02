@@ -175,7 +175,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   estava enchendo; o que se diz antes da gravação, numa pausa ou depois do fim nunca entra. Antes do modelo de voz, um detector de fala treinado (Silero VAD, MIT,
   embutido no binário e rodado na CPU com o tract: `crates/cast-vad`, detalhes e medidas em `docs/MODELO-VAD.md`)
   decide se alguém falou: ruído, música, sons do sistema e de jogos não vão ao modelo; uma resposta curta só vira
-  legenda quando o detector teve certeza da fala. Precisa do `kalango-agente` do KalangoOS com o modelo de voz
+  legenda quando o detector teve certeza da fala, um "Obrigado."/"Thank you." sozinho só depois de um segundo de fala
+  clara (o modelo os escreve a partir de sons), e respostas só de hesitações ("So uhm, uh,") ou de códigos
+  ("RKA4JL –") nunca viram. Escolha o idioma que se fala: com outro, o modelo traduz ou escreve hesitações (essas são
+  descartadas). Canto vira a letra cantada (é fala: fica). Fala tocada de trás para a frente vira texto inventado: o
+  detector a ouve como fala e o modelo escreve palavras. Precisa do `kalango-agente` do KalangoOS com o modelo de voz
   (`kalango-agente transcrever`); nada sai do computador. O servidor do modelo de voz (LFM3-Audio, uns 2,5 GB de
   memória da GPU) é do `kalango-agente`, não da janela: continua rodando depois que a janela fecha. O `kalango-agente`
   encerra os servidores de voz e visão ociosos há mais de 10 min a cada vez que roda (`encerrar_ociosos`, no
