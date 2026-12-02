@@ -164,7 +164,13 @@ fn row(f: &Found) -> gtk::Box {
             ),
             true,
         ),
-        Ok(r) => (trf("{time} recovered · nothing was missing", &[("time", clock(r.duration_s))]), true),
+        Ok(r) => (
+            trf(
+                "{time} recovered, up to the last piece saved (what came after it, at most about 2 s, was not on the disk)",
+                &[("time", clock(r.duration_s))],
+            ),
+            true,
+        ),
         Err(e) => (trf("Could not be finished: {why}", &[("why", cast_core::text::escape_unsafe(e))]), false),
     };
     col.append(&label(&sub, &["t11", "muted"]));
@@ -241,7 +247,7 @@ pub fn page(
             let all_ok = found.iter().all(|f| f.result.is_ok());
             let (t, s) = if found.is_empty() {
                 (
-                    tr("Nothing is lost"),
+                    tr("At most the last piece is lost"),
                     trf(
                         "Every recording is a fragmented MP4: each piece is closed about every 2 s. If the system goes down, you lose at most the last piece, and Kalango Cast finishes the file the next time it opens. No interrupted recording in {dir}.",
                         &[("dir", cast_core::text::escape_unsafe(&folder.borrow().display().to_string()))],
@@ -250,7 +256,7 @@ pub fn page(
             } else {
                 let latest = found.first().map(|f| when_text(f.when)).unwrap_or_default();
                 (
-                    if all_ok { tr("The previous session ended suddenly, and nothing was lost") } else { tr("The previous session ended suddenly") },
+                    if all_ok { tr("The previous session ended suddenly: its recordings were finished up to their last saved piece") } else { tr("The previous session ended suddenly") },
                     trf(
                         "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.",
                         &[("when", latest)],

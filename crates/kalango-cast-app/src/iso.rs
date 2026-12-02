@@ -297,7 +297,7 @@ pub fn view(
     safe.add_css_class("perf-capacity");
     let sh = hbox(8);
     sh.append(&icon("shield", 14, &["teal-fg"]));
-    sh.append(&label(tr("Nothing is lost"), &["t12", "semibold"]));
+    sh.append(&label(tr("At most the last piece is lost"), &["t12", "semibold"]));
     safe.append(&sh);
     safe.append(&wrap(tr("Fragmented MP4: each file closes a piece about every 2 s. If the system goes down, you lose at most the last one, and Kalango Cast finishes the file when it opens."), &["t11", "text2"]));
     right.append(&safe);
