@@ -148,8 +148,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   Decisão: não pedir aprovação a cada listagem, porque a janela lista ao abrir e ao atualizar. Um `record.start` de
   janela só vale para uma janela **aberta** (que o compositor lista): uma janela que ainda não existe (os ids vêm em
   ordem, então um programa poderia pedir a próxima que a pessoa abrir) é recusada (-32602) antes de perguntar a alguém,
-  e a pessoa sempre vê o app e o título da janela pedida. No texto da aprovação a pasta vem por último e inteira; a
-  janela mostra até 12 000 caracteres (mais do que o maior texto do serviço), então a fonte e os sons nunca somem.
+  e a pessoa sempre vê o app e o título da janela pedida. No diálogo, **o que é capturado fica sempre à vista**: o
+  microfone, o som do computador, a fonte e o arquivo vêm em linhas próprias no alto (o serviço os manda à parte, em
+  `facts`), cada uma numa linha só, cortada com "…" quando longa, fora da caixa que rola; o texto inteiro do serviço
+  fica abaixo, numa caixa com barra de rolagem sempre visível (até 12 000 caracteres, a pasta por último e inteira).
+  Um serviço que não diga esses fatos à parte faz o diálogo avisar para ler tudo antes de permitir.
 - **Panic na captura**: os callbacks do PipeWire (vídeo e som) rodam dentro de funções C; um panic ali abortaria o
   processo inteiro. Cada callback passa por `catch_unwind` (`cast_capture::guard`): o panic vira falha da gravação
   (`recording_failed` na hora, captura parada, o arquivo fica como a última fração completa) e o serviço continua de pé;

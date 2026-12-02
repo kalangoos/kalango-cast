@@ -33,6 +33,8 @@ pub struct ConsentRequest {
     /// error, which is how a request is known to be ours.
     pub request_id: String,
     pub what: String,
+    /// What is captured, on lines of its own that the dialog keeps in view (a service that is not ours may not say).
+    pub facts: Option<RequestFacts>,
     pub token: String,
     pub received: Instant,
     pub ttl: Duration,
@@ -69,6 +71,16 @@ pub struct DialogKeys {
     pub deny: bool,
     /// "Allow" is the dialog's default (Enter) and has the focus; otherwise "Deny" has the focus.
     pub allow_is_default: bool,
+}
+
+/// The short facts of a request (as the service escaped them): the dialog shows them on lines of their own, always in
+/// view, whatever the length of the full description below.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestFacts {
+    pub source: String,
+    pub desktop_audio: String,
+    pub mic: String,
+    pub file: String,
 }
 
 /// Whether the service is there.
@@ -904,6 +916,7 @@ mod tests {
         ConsentRequest {
             request_id: id.into(),
             what: format!("source: x\nfile: {id:?}"),
+            facts: None,
             token: token.into(),
             received: now,
             ttl: Duration::from_secs(120),

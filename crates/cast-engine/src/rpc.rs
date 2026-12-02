@@ -306,6 +306,8 @@ pub enum Event {
     /// is told the same id in the `consent_required` error's `data`, so a UI can tell its own request from another's.
     ConsentRequested {
         what: String,
+        /// The facts to keep in view (see [`Facts`]).
+        facts: Facts,
         token: String,
         request_id: String,
         /// How long it stays valid from now (a request handed over again has less than a new one).
@@ -325,6 +327,16 @@ pub enum Event {
         path: String,
         error: String,
     },
+}
+
+/// The short facts of a request, which the window keeps in view on lines of their own whatever the length of the rest:
+/// what is captured (the source, the computer's sound, the microphone) and the file. Escaped like the description.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub source: String,
+    pub desktop_audio: String,
+    pub mic: String,
+    pub file: String,
 }
 
 /// A callback for [`Event`]s. `kalango-castd` prints them on its terminal; a shell can show an indicator.
@@ -367,6 +379,7 @@ struct Pending {
     id: String,
     /// What the person was asked to approve (kept to hand it to a handler that registers later).
     what: String,
+    facts: Facts,
     /// The request that was held (its parameters, as text): the approval is for this one only.
     fingerprint: String,
     /// Who asked (its process, by pid and start): the approval is for it, or for whoever shows the request's id (which
@@ -412,6 +425,15 @@ struct HandlerSlot {
     /// Its process (pid and start): the window. Its own requests are the person's (they pressed Record): never held
     /// back by the flood limits, and never replaced by another program's.
     who: Option<(u32, u64)>,
+}
+
+/// Writes `v` and a newline to `out` in one write: formatting straight into the socket would send every piece of the JSON
+/// on its own (one kernel buffer each), and a few events would then fill the socket of a handler that reads them a
+/// moment later.
+fn send_line(out: &SharedOut, v: &Value) -> bool {
+    let mut line = v.to_string();
+    line.push('\n');
+    lock(out).write_all(line.as_bytes()).is_ok()
 }
 
 /// How long a pushed event may block on a handler that does not read before it is dropped as dead.
@@ -584,7 +606,7 @@ impl Core {
         let mut slot = lock(&self.handler);
         let Some(h) = slot.as_ref() else { return false };
         let note = json!({"jsonrpc": "2.0", "method": "event", "params": event_json(e)});
-        let sent = writeln!(lock(&h.out), "{note}").is_ok();
+        let sent = send_line(&h.out, &note);
         if !sent {
             *slot = None;
         }
@@ -811,6 +833,7 @@ impl Daemon {
         let waiting = Some(lock(&self.pending)).and_then(|p| {
             p.as_ref().filter(|p| !p.approved && p.created.elapsed() <= self.limits.ttl).map(|p| Event::ConsentRequested {
                 what: p.what.clone(),
+                facts: p.facts.clone(),
                 token: p.token.clone(),
                 request_id: p.id.clone(),
                 // what it has left, not a new request's whole time: the window shows what the daemon honours
@@ -868,8 +891,9 @@ fn no_handler() -> RpcError {
 
 fn event_json(e: &Event) -> Value {
     match e {
-        Event::ConsentRequested { what, token, request_id, ttl } => {
-            json!({"type": "consent_requested", "request_id": request_id, "what": what, "token": token, "ttl_s": ttl.as_secs()})
+        Event::ConsentRequested { what, facts, token, request_id, ttl } => {
+            let facts = json!({"source": facts.source, "desktop_audio": facts.desktop_audio, "mic": facts.mic, "file": facts.file});
+            json!({"type": "consent_requested", "request_id": request_id, "what": what, "facts": facts, "token": token, "ttl_s": ttl.as_secs()})
         }
         Event::ConsentSuperseded { request_id } => json!({"type": "consent_superseded", "request_id": request_id}),
         Event::RecordingStarted { path } => json!({"type": "recording_started", "path": path}),
@@ -1048,14 +1072,8 @@ fn describe(o: &RecordOptions) -> String {
 }
 
 /// [`describe`], naming the window (its app and title, as the compositor says) when they are known.
-fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
-    let exists = std::fs::symlink_metadata(&o.path).is_ok();
-    let mode = match (o.overwrite, exists) {
-        (true, true) => tr("REPLACES an existing recording"),
-        (true, false) => tr("new file (overwrite allowed, nothing there now)"),
-        (false, true) => tr("refused: the file already exists"),
-        (false, false) => tr("new file"),
-    };
+/// The short facts of request `o` (see [`Facts`]), the same words the description uses.
+fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>) -> Facts {
     let source = match &o.source {
         Source::Monitor { connector } => trf("monitor {name}", &[("name", quote_short(connector))]),
         Source::Window { id } => match window {
@@ -1075,6 +1093,23 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
             ],
         ),
     };
+    Facts {
+        source,
+        desktop_audio: audio_text(&o.desktop_audio),
+        mic: audio_text(&o.mic),
+        file: quote(&o.path.file_name().unwrap_or_default().to_string_lossy()),
+    }
+}
+
+fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
+    let exists = std::fs::symlink_metadata(&o.path).is_ok();
+    let mode = match (o.overwrite, exists) {
+        (true, true) => tr("REPLACES an existing recording"),
+        (true, false) => tr("new file (overwrite allowed, nothing there now)"),
+        (false, true) => tr("refused: the file already exists"),
+        (false, false) => tr("new file"),
+    };
+    let Facts { source, desktop_audio, mic, file } = facts_of(o, window);
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
         cast_core::VideoCodec::Hevc => "HEVC",
@@ -1092,7 +1127,6 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
     );
     // the folder and the file decide the approval: always whole (escaped; the path itself is capped at 4096 characters)
     let folder = quote(&o.path.parent().unwrap_or(Path::new("/")).to_string_lossy());
-    let file = quote(&o.path.file_name().unwrap_or_default().to_string_lossy());
     let mut facts = vec![
         // what decides the approval comes first (the mode and the file), then the short facts, each cut to fit; the
         // folder, whole and the longest (up to 4096 characters), goes last, so a window that cuts a long text still
@@ -1100,8 +1134,8 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
         (tr("Mode"), mode.to_string()),
         (tr("File"), file),
         (tr("Source"), source),
-        (tr("Desktop sound"), audio_text(&o.desktop_audio)),
-        (tr("Microphone"), audio_text(&o.mic)),
+        (tr("Desktop sound"), desktop_audio),
+        (tr("Microphone"), mic),
         (tr("Video"), video),
     ];
     if o.iso_audio {
@@ -1164,6 +1198,7 @@ impl Daemon {
         &self,
         fingerprint: String,
         what: String,
+        facts: Facts,
         requester: Option<(u32, u64)>,
         shown_id: Option<&str>,
     ) -> Result<Option<Approval>, RpcError> {
@@ -1230,6 +1265,7 @@ impl Daemon {
                         token: token.clone(),
                         id: id.clone(),
                         what: what.clone(),
+                        facts: facts.clone(),
                         fingerprint: fingerprint.clone(),
                         requester,
                         created: Instant::now(),
@@ -1237,7 +1273,7 @@ impl Daemon {
                         wrong: 0,
                         restored: false,
                     });
-                    events.push(Event::ConsentRequested { what: what.clone(), token, request_id: id, ttl: self.limits.ttl });
+                    events.push(Event::ConsentRequested { what: what.clone(), facts: facts.clone(), token, request_id: id, ttl: self.limits.ttl });
                 }
             }
             // the id, and the seconds the request has left, travel in the error's data (see `handle_from`)
@@ -1285,7 +1321,7 @@ impl Daemon {
     /// Gives back the approval `check_consent` used up, after a start that failed for the environment once the output
     /// file was open. At most once per approval, never past the first approval's own deadline (the clock is not reset),
     /// and never for a different request than the one approved.
-    fn restore_approval(&self, fingerprint: String, what: String, used: Option<Approval>) {
+    fn restore_approval(&self, fingerprint: String, what: String, facts: Facts, used: Option<Approval>) {
         let Some(used) = used else { return };
         if used.restored || used.created.elapsed() > self.limits.ttl {
             return;
@@ -1298,6 +1334,7 @@ impl Daemon {
                     token,
                     id: used.id,
                     what,
+                    facts,
                     fingerprint,
                     requester: used.requester,
                     created: used.created,
@@ -1391,7 +1428,8 @@ impl Daemon {
                     })?),
                     _ => None,
                 };
-                let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()))));
+                let shown = window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
+                let (fp, what, facts) = (fingerprint(&o), describe_with(&o, shown), facts_of(&o, shown));
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
                 let failed = {
                     let mut slot = lock(&self.core.slot);
@@ -1425,7 +1463,7 @@ impl Daemon {
                     }
                     let _ = rec.stop();
                 }
-                let used = self.check_consent(fp.clone(), what.clone(), requester, shown_id)?;
+                let used = self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id)?;
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
                     let mut slot = lock(&self.core.slot);
@@ -1486,7 +1524,7 @@ impl Daemon {
                         // the environment failed (the encoder, the compositor), not the request: the approval stands, so
                         // a retry does not ask the person again
                         if !cancelled && e.environment {
-                            self.restore_approval(fp, what, used);
+                            self.restore_approval(fp, what, facts, used);
                         }
                         Err(app(e.message))
                     }
@@ -1715,7 +1753,7 @@ impl Daemon {
                 continue;
             }
             if let Some(reply) = self.handle_from(Some(ctx), &line) {
-                let ok = writeln!(lock(&ctx.out), "{reply}").is_ok();
+                let ok = send_line(&ctx.out, &reply);
                 if !ok {
                     break;
                 }
@@ -3063,6 +3101,29 @@ mod tests {
         let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&dir2));
     }
 
+    /// Events and replies go out in one write each: a handler that reads them a moment later finds many of them waiting,
+    /// none dropped (writing every piece of the JSON on its own filled the socket after three or four).
+    #[test]
+    fn many_pushed_events_wait_for_a_handler_that_reads_later() {
+        let dir = scratch("many-events");
+        let (d, _log) = spawned_daemon();
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        let (asker, _a) = conn(2, my_uid());
+        // 60 requests, each replacing the last: 119 events, none read until the end
+        for i in 0..60 {
+            let r = call_from(&d, &asker, "record.start", start_params(&dir.join(format!("{i}.mp4"))));
+            assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{i}: {r}");
+        }
+        assert!(lock(&d.core.handler).is_some(), "the handler was never dropped");
+        let mut n = 0;
+        while n < 119 {
+            next_event(&mut ui_in);
+            n += 1;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A fake connection: its context and the peer end where pushed events can be read.
     fn conn(id: u64, uid: u32) -> (ConnCtx, BufReader<UnixStream>) {
         let (a, b) = UnixStream::pair().unwrap();
@@ -3842,6 +3903,15 @@ mod tests {
         assert_eq!(ev["request_id"], id);
         // how long it stays valid, as the code does (the same clock): a client waiting for the person waits that long
         assert!((119..=120).contains(&r["error"]["data"]["ttl_s"].as_u64().unwrap()), "{r}");
+        // what is captured, apart, for the window to keep in view (the same words as the description)
+        assert_eq!(
+            ev["facts"],
+            json!({"source": trf("monitor {name}", &[("name", "\"DP-1\"".into())]), "desktop_audio": tr("default device"), "mic": tr("default device"), "file": "\"a.mp4\""})
+        );
+        let what = ev["what"].as_str().unwrap();
+        for key in ["source", "desktop_audio", "mic", "file"] {
+            assert!(what.contains(ev["facts"][key].as_str().unwrap()), "{key} is in the description too");
+        }
         assert!(!r.to_string().contains(ev["token"].as_str().unwrap()), "the id is not the code");
         // asking again for the same thing: same id, no new event
         let again = start(&d, &start_params(&dir.join("a.mp4")));

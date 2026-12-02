@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::client::{self, CallError, EventLink};
 use crate::daemon::{self, Service};
-use crate::model::{format_timer, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, SourceList, StartConfig};
+use crate::model::{format_timer, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, RequestFacts, SourceList, StartConfig};
 use crate::motion::{self, Spring};
 use crate::style;
 
@@ -181,17 +181,11 @@ pub fn run() -> glib::ExitCode {
     app.run()
 }
 
-fn build(application: &gtk::Application) {
-    // decide the theme first (it reads the system's preference), then put GTK's own widgets in the same one: a dark
-    // GTK theme under light tokens leaves the buttons' text white on white
-    let light = crate::ui::style::wants_light();
-    if let Some(settings) = gtk::Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(!light);
-    }
-    let provider = gtk::CssProvider::new();
-    // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
+/// The window's style sheet: the sibling apps' sheet and the Studio's; of the first window's sheet only the consent
+/// dialog's rules stay.
+fn stylesheet(light: bool) -> String {
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
-    provider.load_from_string(&format!(
+    format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(light),
         crate::studio::CSS,
@@ -205,7 +199,18 @@ fn build(application: &gtk::Application) {
         crate::planned::CSS,
         crate::add_source::CSS,
         dialog_rules
-    ));
+    )
+}
+
+fn build(application: &gtk::Application) {
+    // decide the theme first (it reads the system's preference), then put GTK's own widgets in the same one: a dark
+    // GTK theme under light tokens leaves the buttons' text white on white
+    let light = crate::ui::style::wants_light();
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(!light);
+    }
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&stylesheet(light));
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
     }
@@ -865,7 +870,7 @@ impl App {
     // ---- the consent dialog -----------------------------------------------------------------------------------
 
     fn render_dialog(self: &Rc<Self>) {
-        let want = self.model.borrow().consent_dialog().map(|(r, own)| (r.request_id.clone(), r.what.clone(), own));
+        let want = self.model.borrow().consent_dialog().map(|(r, own)| (r.request_id.clone(), r.what.clone(), r.facts.clone(), own));
         let showing = self.st.borrow().dialog_request.clone();
         // the dialog shows exactly one request: when it changes (answered, replaced, expired) the dialog does too
         if showing.is_some() && showing != want.as_ref().map(|w| w.0.clone()) {
@@ -880,150 +885,19 @@ impl App {
             // shown again later, the request is a new showing ("Allow" waits its second again)
             self.model.borrow_mut().dialog_hidden();
         }
-        if let Some((id, what, own)) = want {
+        if let Some((id, what, facts, own)) = want {
             if self.st.borrow().dialog_request.is_none() {
                 self.st.borrow_mut().dialog_request = Some(id.clone());
-                self.open_dialog(&id, &what, own);
+                self.open_dialog(&id, &what, facts.as_ref(), own);
             }
         }
         // (an answer on its way turns the buttons off)
         self.apply_dialog_keys(Instant::now());
     }
 
-    fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, own: bool) {
-        use crate::ui::widgets::{icon, line_height, spacer};
-        // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
-        let dialog = gtk::Window::builder()
-            .transient_for(&self.w.window)
-            .modal(true)
-            .resizable(false)
-            .title(tr("Allow recording?"))
-            .default_width(560)
-            .css_classes(["cast-dialog", "approve-dialog"])
-            .build();
-        let no_titlebar = hbox(0);
-        no_titlebar.set_visible(false);
-        dialog.set_titlebar(Some(&no_titlebar));
-        let root = vbox(0);
-        // header: who asks, when, and the system's seal
-        let head = hbox(12);
-        head.add_css_class("approve-head");
-        let logo = match gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
-            Ok(t) => gtk::Image::from_paintable(Some(&t)),
-            Err(_) => gtk::Image::new(),
-        };
-        logo.set_pixel_size(36);
-        head.append(&logo);
-        let who = vbox(4);
-        who.set_valign(gtk::Align::Center);
-        let t = label(if own { tr("Kalango Cast wants to capture") } else { tr("Another program wants to capture") }, &["approve-title"]);
-        line_height(&t, 18);
-        who.append(&t);
-        who.append(&crate::ui::widgets::label(tr("Asked now · approval of the system"), &["t11", "muted"]));
-        head.append(&who);
-        head.append(&spacer());
-        let seal = hbox(0);
-        seal.add_css_class("approve-seal");
-        seal.set_size_request(28, 28);
-        seal.set_valign(gtk::Align::Center);
-        seal.append(&icon("shield", 28, &["gold-fg"]));
-        head.append(&seal);
-        root.append(&head);
-        let line = hbox(0);
-        line.add_css_class("approve-line");
-        root.append(&line);
-        let body = vbox(12);
-        body.add_css_class("approve-body");
-        if !own {
-            // not ours: the person must not approve it believing this app asked
-            body.append(&label(tr("Request from another program"), &["t12", "semibold", "coral-fg"]));
-        }
-        body.append(&label(tr("What may be captured"), &["t12", "semibold"]));
-        let intro = if own {
-            tr("Kalango Cast asks the recording service to do this. It describes it exactly like this:")
-        } else {
-            tr("Another program asked the recording service to do this. It describes it exactly like this:")
-        };
-        let intro_l = label(intro, &["t11", "muted"]);
-        intro_l.set_wrap(true);
-        intro_l.set_max_width_chars(1);
-        intro_l.set_hexpand(true);
-        body.append(&intro_l);
-        // the service's own words, escaped by the service; shown as plain text (no markup), never edited here
-        let what_label = gtk::Label::builder()
-            .label(crate::model::clip_what(what))
-            .selectable(false)
-            .use_markup(false)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::Char)
-            .xalign(0.0)
-            .halign(gtk::Align::Fill)
-            .css_classes(["what", "mono"])
-            .build();
-        // a tall text scrolls inside its own box: the buttons below stay on the screen whatever the service sent
-        let what_scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vscrollbar_policy(gtk::PolicyType::Automatic)
-            .propagate_natural_height(true)
-            .max_content_height(220)
-            .child(&what_label)
-            .css_classes(["approve-what"])
-            .build();
-        body.append(&what_scroll);
-        let countdown = label("", &["t11", "muted"]);
-        body.append(&countdown);
-        // how long: the engine's approval is for this one request
-        body.append(&label(tr("For how long"), &["t12", "semibold"]));
-        let seg = hbox(2);
-        seg.add_css_class("approve-seg");
-        seg.set_halign(gtk::Align::Start);
-        for (i, name) in [tr("Only now"), tr("This session"), tr("Always for this app")].into_iter().enumerate() {
-            let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
-            if i == 0 {
-                b.add_css_class("on");
-            } else {
-                b.set_sensitive(false);
-                b.set_tooltip_text(Some(tr("The recording service approves one request at a time.")));
-            }
-            seg.append(&b);
-        }
-        body.append(&seg);
-        let warn = hbox(10);
-        warn.add_css_class("approve-warn");
-        let dot = hbox(0);
-        dot.add_css_class("approve-dot");
-        dot.set_size_request(8, 8);
-        dot.set_valign(gtk::Align::Start);
-        warn.append(&dot);
-        let wl =
-            label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
-        wl.set_wrap(true);
-        wl.set_max_width_chars(1);
-        wl.set_hexpand(true);
-        warn.append(&wl);
-        body.append(&warn);
-        root.append(&body);
-        let line2 = hbox(0);
-        line2.add_css_class("approve-line");
-        root.append(&line2);
-        let buttons = hbox(8);
-        buttons.add_css_class("approve-foot");
-        // Enter allows only our own start (the person just pressed Record); another program's request is allowed by a
-        // click on the button, never by a key pressed for something else
-        let keys =
-            crate::ui::widgets::label(if own { tr("Tab moves · Enter allows · Esc denies") } else { tr("Tab moves · Esc denies") }, &["t11", "dim"]);
-        keys.set_valign(gtk::Align::Center);
-        buttons.append(&keys);
-        buttons.append(&spacer());
-        let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
-        let allow_inner = hbox(6);
-        allow_inner.append(&icon("check", 14, &["accent-on"]));
-        allow_inner.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
-        let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).build();
-        buttons.append(&deny);
-        buttons.append(&allow);
-        root.append(&buttons);
-        dialog.set_child(Some(&root));
+    fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, facts: Option<&RequestFacts>, own: bool) {
+        let DialogParts { window: dialog, deny, allow, countdown, .. } = build_dialog(what, facts, own);
+        dialog.set_transient_for(Some(&self.w.window));
         // what the buttons may do comes from the model ("Allow" off for its first second, the default only for our own
         // start), applied now, when the second is over, and on every tick; the answers name the request on the screen
         allow.set_sensitive(false);
@@ -1179,6 +1053,197 @@ fn parse_key(name: &str) -> Option<SourceKey> {
     name.strip_prefix("w:").and_then(|id| id.parse().ok()).map(SourceKey::Window)
 }
 
+/// The consent dialog's widgets, before anything is connected to them.
+struct DialogParts {
+    window: gtk::Window,
+    deny: gtk::Button,
+    allow: gtk::Button,
+    countdown: gtk::Label,
+    /// The values of the facts kept in view (microphone, computer sound, source, file), in that order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    facts: Vec<gtk::Label>,
+    /// The service's whole description, which scrolls in its own box.
+    #[cfg_attr(not(test), allow(dead_code))]
+    details: gtk::ScrolledWindow,
+}
+
+/// The consent dialog for a request: who asks; what is captured (the microphone, the computer's sound, the source and the
+/// file, each on a line of its own that stays in view whatever the rest says, cut with "…" when long); the service's
+/// whole description in a box of its own that scrolls (its scroll bar always shown); for how long; and the buttons.
+fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool) -> DialogParts {
+    use crate::ui::widgets::{icon, line_height, spacer};
+    // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
+    let dialog = gtk::Window::builder()
+        .modal(true)
+        .resizable(false)
+        .title(tr("Allow recording?"))
+        .default_width(560)
+        .css_classes(["cast-dialog", "approve-dialog"])
+        .build();
+    let no_titlebar = hbox(0);
+    no_titlebar.set_visible(false);
+    dialog.set_titlebar(Some(&no_titlebar));
+    let root = vbox(0);
+    // header: who asks, when, and the system's seal
+    let head = hbox(12);
+    head.add_css_class("approve-head");
+    let logo = match gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
+        Ok(t) => gtk::Image::from_paintable(Some(&t)),
+        Err(_) => gtk::Image::new(),
+    };
+    logo.set_pixel_size(36);
+    head.append(&logo);
+    let who = vbox(4);
+    who.set_valign(gtk::Align::Center);
+    let t = label(if own { tr("Kalango Cast wants to capture") } else { tr("Another program wants to capture") }, &["approve-title"]);
+    line_height(&t, 18);
+    who.append(&t);
+    who.append(&crate::ui::widgets::label(tr("Asked now · approval of the system"), &["t11", "muted"]));
+    head.append(&who);
+    head.append(&spacer());
+    let seal = hbox(0);
+    seal.add_css_class("approve-seal");
+    seal.set_size_request(28, 28);
+    seal.set_valign(gtk::Align::Center);
+    seal.append(&icon("shield", 28, &["gold-fg"]));
+    head.append(&seal);
+    root.append(&head);
+    let line = hbox(0);
+    line.add_css_class("approve-line");
+    root.append(&line);
+    let body = vbox(12);
+    body.add_css_class("approve-body");
+    if !own {
+        // not ours: the person must not approve it believing this app asked
+        body.append(&label(tr("Request from another program"), &["t12", "semibold", "coral-fg"]));
+    }
+    body.append(&label(tr("What may be captured"), &["t12", "semibold"]));
+    // what is captured, each on a line of its own, never pushed out of view by a long title or file name (cut with "…";
+    // the whole text is in the description below)
+    let mut fact_values = Vec::new();
+    match facts {
+        Some(f) => {
+            let grid = gtk::Grid::builder().row_spacing(4).column_spacing(10).css_classes(["approve-facts"]).build();
+            let rows = [(tr("Microphone"), &f.mic), (tr("Desktop sound"), &f.desktop_audio), (tr("Source"), &f.source), (tr("File"), &f.file)];
+            for (row, (key, value)) in rows.into_iter().enumerate() {
+                let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();
+                let v = gtk::Label::builder()
+                    .label(value.as_str())
+                    .use_markup(false)
+                    .selectable(false)
+                    .single_line_mode(true)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .max_width_chars(1)
+                    .hexpand(true)
+                    .xalign(0.0)
+                    .css_classes(["t12", "mono"])
+                    .build();
+                grid.attach(&k, 0, row as i32, 1, 1);
+                grid.attach(&v, 1, row as i32, 1, 1);
+                fact_values.push(v);
+            }
+            body.append(&grid);
+        }
+        None => {
+            // a service that is not ours did not say: the person is told to read it all
+            let l = label(
+                tr("This recording service does not say on lines of their own what it captures: read all of it below before you allow it."),
+                &["t12", "coral-fg"],
+            );
+            l.set_wrap(true);
+            l.set_max_width_chars(1);
+            body.append(&l);
+        }
+    }
+    let intro = if own {
+        tr("Kalango Cast asks the recording service to do this. It describes it exactly like this:")
+    } else {
+        tr("Another program asked the recording service to do this. It describes it exactly like this:")
+    };
+    let intro_l = label(intro, &["t11", "muted"]);
+    intro_l.set_wrap(true);
+    intro_l.set_max_width_chars(1);
+    intro_l.set_hexpand(true);
+    body.append(&intro_l);
+    // the service's own words, escaped by the service; shown as plain text (no markup), never edited here
+    let what_label = gtk::Label::builder()
+        .label(crate::model::clip_what(what))
+        .selectable(false)
+        .use_markup(false)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::Char)
+        .xalign(0.0)
+        .halign(gtk::Align::Fill)
+        .css_classes(["what", "mono"])
+        .build();
+    // a tall text scrolls inside its own box, its scroll bar always shown: the facts above and the buttons below stay on
+    // the screen whatever the service sent
+    let what_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .overlay_scrolling(false)
+        .propagate_natural_height(true)
+        .max_content_height(160)
+        .child(&what_label)
+        .css_classes(["approve-what"])
+        .build();
+    body.append(&what_scroll);
+    let countdown = label("", &["t11", "muted"]);
+    body.append(&countdown);
+    // how long: the engine's approval is for this one request
+    body.append(&label(tr("For how long"), &["t12", "semibold"]));
+    let seg = hbox(2);
+    seg.add_css_class("approve-seg");
+    seg.set_halign(gtk::Align::Start);
+    for (i, name) in [tr("Only now"), tr("This session"), tr("Always for this app")].into_iter().enumerate() {
+        let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
+        if i == 0 {
+            b.add_css_class("on");
+        } else {
+            b.set_sensitive(false);
+            b.set_tooltip_text(Some(tr("The recording service approves one request at a time.")));
+        }
+        seg.append(&b);
+    }
+    body.append(&seg);
+    let warn = hbox(10);
+    warn.add_css_class("approve-warn");
+    let dot = hbox(0);
+    dot.add_css_class("approve-dot");
+    dot.set_size_request(8, 8);
+    dot.set_valign(gtk::Align::Start);
+    warn.append(&dot);
+    let wl = label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
+    wl.set_wrap(true);
+    wl.set_max_width_chars(1);
+    wl.set_hexpand(true);
+    warn.append(&wl);
+    body.append(&warn);
+    root.append(&body);
+    let line2 = hbox(0);
+    line2.add_css_class("approve-line");
+    root.append(&line2);
+    let buttons = hbox(8);
+    buttons.add_css_class("approve-foot");
+    // Enter allows only our own start (the person just pressed Record); another program's request is allowed by a click
+    // on the button, never by a key pressed for something else
+    let keys =
+        crate::ui::widgets::label(if own { tr("Tab moves · Enter allows · Esc denies") } else { tr("Tab moves · Esc denies") }, &["t11", "dim"]);
+    keys.set_valign(gtk::Align::Center);
+    buttons.append(&keys);
+    buttons.append(&spacer());
+    let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
+    let allow_inner = hbox(6);
+    allow_inner.append(&icon("check", 14, &["accent-on"]));
+    allow_inner.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
+    let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).build();
+    buttons.append(&deny);
+    buttons.append(&allow);
+    root.append(&buttons);
+    dialog.set_child(Some(&root));
+    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll }
+}
+
 /// Puts the consent dialog's buttons as `keys` says: what can be pressed ("Allow" off for its first second), and the
 /// default (Enter) and the focus on "Allow" only for our own start, set once when it becomes so.
 fn apply_keys(dialog: &gtk::Window, deny: &gtk::Button, allow: &gtk::Button, keys: DialogKeys) {
@@ -1227,6 +1292,71 @@ mod tests {
         assert!(!allow.is_sensitive() && !deny.is_sensitive());
         assert!(!default_is_allow());
         dialog.destroy();
+        // (one test: GTK is started once per process, on one thread)
+        the_facts_stay_in_view();
+    }
+
+    /// The real consent dialog, laid out and drawn, with the longest request a program can make (the round-4 critic's:
+    /// a 255-byte file name of backslashes, a window whose app id and title are 200 backslashes each, device names of
+    /// 200 backslashes): the microphone, the computer's sound, the source and the file are each on a single line, outside
+    /// the description's scrolling box, and inside the dialog's visible area; "Allow" and "Deny" are too.
+    fn the_facts_stay_in_view() {
+        let long = |n: usize| format!("\"{}\"", "\\\\".repeat(n));
+        let facts = RequestFacts {
+            source: format!("janela 7 ({}: {})", long(200), long(200)),
+            desktop_audio: long(200),
+            mic: long(200),
+            file: format!("\"{}.mp4\"", "\\\\".repeat(251)),
+        };
+        let what = format!(
+            "Modo: arquivo novo\nArquivo: {}\nFonte: {}\nSom do computador: {}\nMicrofone: {}\nVídeo: H.264, 60 qps\nPasta: {}",
+            facts.file,
+            facts.source,
+            facts.desktop_audio,
+            facts.mic,
+            long(4000)
+        );
+        // with the window's own style sheet, as the person sees it
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(&stylesheet(false));
+        gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+        let parts = build_dialog(&what, Some(&facts), false);
+        parts.window.present();
+        let ctx = glib::MainContext::default();
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && parts.window.height() == 0 {
+            ctx.iteration(false);
+        }
+        for _ in 0..50 {
+            ctx.iteration(false);
+        }
+        let (w, h) = (parts.window.width() as f32, parts.window.height() as f32);
+        assert!(w > 0.0 && h > 0.0, "laid out");
+        assert_eq!(parts.facts.len(), 4);
+        let in_view = |widget: &gtk::Widget, what: &str| {
+            let b = widget.compute_bounds(&parts.window).unwrap_or_else(|| panic!("{what}: no bounds"));
+            assert!(b.width() > 0.0 && b.height() > 0.0, "{what} is drawn");
+            assert!(
+                b.x() >= 0.0 && b.y() >= 0.0 && b.x() + b.width() <= w + 0.5 && b.y() + b.height() <= h + 0.5,
+                "{what} {b:?} in the dialog {w}×{h}"
+            );
+            b
+        };
+        for (value, name) in parts.facts.iter().zip(["microphone", "computer sound", "source", "file"]) {
+            assert!(!value.is_ancestor(&parts.details), "the {name} is not in the scrolling box");
+            let b = in_view(value.upcast_ref(), name);
+            // one line (the rest is cut with "…", the whole is in the description)
+            assert!(b.height() < 40.0, "the {name} takes one line: {b:?}");
+            assert!(value.layout().is_ellipsized(), "the long {name} is cut to fit");
+        }
+        // and they come before the description, which is the one that scrolls
+        let details = in_view(parts.details.upcast_ref(), "the description box");
+        let last = parts.facts.last().unwrap().compute_bounds(&parts.window).unwrap();
+        assert!(last.y() + last.height() <= details.y() + 0.5, "the facts are above the description");
+        assert!(parts.details.vadjustment().upper() > parts.details.vadjustment().page_size(), "the description itself scrolls");
+        in_view(parts.allow.upcast_ref(), "Allow");
+        in_view(parts.deny.upcast_ref(), "Deny");
+        parts.window.destroy();
     }
 
     #[test]

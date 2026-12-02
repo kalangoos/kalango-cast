@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use async_channel::Sender;
 use serde_json::{json, Value};
 
-use crate::model::{ConsentRequest, Msg};
+use crate::model::{ConsentRequest, Msg, RequestFacts};
 
 /// Why a call failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -226,6 +226,12 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
             "consent_requested" => Some(Msg::ConsentRequested(ConsentRequest {
                 request_id: p["request_id"].as_str()?.to_string(),
                 what: p["what"].as_str()?.to_string(),
+                facts: p["facts"].is_object().then(|| RequestFacts {
+                    source: p["facts"]["source"].as_str().unwrap_or_default().to_string(),
+                    desktop_audio: p["facts"]["desktop_audio"].as_str().unwrap_or_default().to_string(),
+                    mic: p["facts"]["mic"].as_str().unwrap_or_default().to_string(),
+                    file: p["facts"]["file"].as_str().unwrap_or_default().to_string(),
+                }),
                 token: p["token"].as_str()?.to_string(),
                 received: now,
                 ttl: Duration::from_secs(p["ttl_s"].as_u64().unwrap_or(120)),
