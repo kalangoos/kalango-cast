@@ -117,7 +117,7 @@ struct UiState {
     /// The open dialog's "Deny" and "Allow" (see [`allow_widget`]).
     dialog_buttons: Option<(gtk::Button, allow_now::AllowNow)>,
     /// Its "Deny and do not ask again" (another program's request only).
-    dialog_deny_block: Option<gtk::Button>,
+    dialog_deny_block: Option<allow_now::AllowNow>,
     /// A row selection made by the code (a list rebuild) must not count as the person's choice.
     rebuilding: bool,
 }
@@ -959,8 +959,9 @@ impl App {
         let (app, id) = (self.clone(), shown.clone());
         deny.connect_clicked(move |_| app.dispatch(Msg::Deny(id.clone())));
         if let Some(b) = &deny_block {
+            // like "Allow": real input only (another program must not silence a program of the person for the session)
             let (app, id) = (self.clone(), shown.clone());
-            b.connect_clicked(move |_| app.dispatch(Msg::DenyAndBlock(id.clone())));
+            on_real_press(b, move || app.dispatch(Msg::DenyAndBlock { request_id: id.clone(), at: Instant::now() }));
         }
         // "Allow" answers real input only (a click, or Space/Enter on it): never the accessibility bus's "click"
         let (app, id) = (self.clone(), shown.clone());
@@ -1020,8 +1021,9 @@ impl App {
         let st = self.st.borrow();
         if let (Some(keys), Some(dialog), Some((deny, allow))) = (keys, st.dialog.as_ref(), st.dialog_buttons.as_ref()) {
             apply_keys(dialog, deny, allow, keys, &self.dialog_enter);
+            // armed with "Allow": while it waits, Tab from "Deny" never lands on it (a quick Tab+Space blocks nothing)
             if let Some(b) = &st.dialog_deny_block {
-                b.set_sensitive(keys.deny);
+                b.set_sensitive(keys.allow);
             }
         }
     }
@@ -1137,7 +1139,7 @@ struct DialogParts {
     #[cfg_attr(not(test), allow(dead_code))]
     new_mark: Option<gtk::Label>,
     /// "Deny and do not ask again": for another program's request only.
-    deny_block: Option<gtk::Button>,
+    deny_block: Option<allow_now::AllowNow>,
 }
 
 /// The consent dialog for a request: who asks; what is captured (the microphone, the computer's sound, the source and the
@@ -1343,8 +1345,15 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
     buttons.append(&allow);
     root.append(&buttons);
     // another program that asks again and again: the person can say no for the rest of the service's run
+    // last in the Tab order ("Deny" first, where the focus starts), and, like "Allow", real input only
     let deny_block = (!own).then(|| {
-        let b = gtk::Button::builder().label(tr("Deny and do not ask again")).css_classes(["add-cancel", "approve-block"]).build();
+        let b = real_press_widget(
+            tr("Deny and do not ask again"),
+            tr("This program is not asked again while the recording service runs. Press it with the mouse, or with Space on the keyboard"),
+            "block-now",
+            None,
+        );
+        b.set_sensitive(false);
         b.set_tooltip_text(Some(tr("This program is not asked again while the recording service runs.")));
         let row = hbox(0);
         row.add_css_class("approve-block-row");
@@ -1363,18 +1372,22 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
 /// action to press from outside: a person who needs a tool that presses buttons through accessibility allows on the
 /// terminal of a service started by hand instead (`kalango-cast approve CODE`; see the README).
 fn allow_widget() -> allow_now::AllowNow {
-    use crate::ui::widgets::icon;
-    let allow = allow_now::AllowNow::new();
-    allow.set_focusable(true);
-    allow.set_valign(gtk::Align::Center);
-    allow.add_css_class("allow-now");
-    allow.append(&icon("check", 14, &["accent-on"]));
-    allow.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
-    allow.update_property(&[
-        gtk::accessible::Property::Label(tr("Allow now")),
-        gtk::accessible::Property::Description(tr("Press it with the mouse, or with Space on the keyboard")),
-    ]);
-    allow
+    real_press_widget(tr("Allow now"), tr("Press it with the mouse, or with Space on the keyboard"), "allow-now", Some("check"))
+}
+
+/// A control that answers real input only (see [`allow_widget`]): `label` (read by screen readers, with `description`),
+/// styled `class`, with an `icon` before the label when given.
+fn real_press_widget(label: &str, description: &str, class: &str, icon: Option<&'static str>) -> allow_now::AllowNow {
+    let w = allow_now::AllowNow::new();
+    w.set_focusable(true);
+    w.set_valign(gtk::Align::Center);
+    w.add_css_class(class);
+    if let Some(name) = icon {
+        w.append(&crate::ui::widgets::icon(name, 14, &["accent-on"]));
+    }
+    w.append(&crate::ui::widgets::label(label, &["t12", "medium"]));
+    w.update_property(&[gtk::accessible::Property::Label(label), gtk::accessible::Property::Description(description)]);
+    w
 }
 
 /// "Allow now"'s own widget: a plain widget, not a button (no "activate" for the accessibility bus to call), that takes
@@ -1598,8 +1611,28 @@ mod tests {
         assert!(parts.details.vadjustment().upper() > parts.details.vadjustment().page_size(), "the description itself scrolls");
         in_view(parts.allow.upcast_ref(), "Allow");
         in_view(parts.deny.upcast_ref(), "Deny");
-        in_view(parts.deny_block.as_ref().expect("another program's request").upcast_ref(), "Deny and do not ask again");
+        let block = parts.deny_block.as_ref().expect("another program's request");
+        in_view(block.upcast_ref(), "Deny and do not ask again");
         assert!(build_dialog("x", None, true, false).deny_block.is_none(), "our own start: plain Deny only");
+        // the block answers real input only, like "Allow": not a button, nothing to activate from outside
+        assert!(!block.is::<gtk::Button>());
+        assert_ne!(block.accessible_role(), gtk::AccessibleRole::Button);
+        assert!(!block.is_sensitive(), "armed with Allow");
+        assert!(!block.activate());
+        // Tab order: "Deny" (where the focus starts), "Allow", the block last; while they are armed, Tab from "Deny"
+        // never lands on the block (a quick Tab and Space blocks nothing)
+        let focus = || gtk::prelude::RootExt::focus(&parts.window);
+        parts.allow.set_sensitive(false);
+        parts.deny.grab_focus();
+        parts.window.child_focus(gtk::DirectionType::TabForward);
+        assert_ne!(focus().as_ref(), Some(block.upcast_ref::<gtk::Widget>()), "while arming");
+        parts.allow.set_sensitive(true);
+        block.set_sensitive(true);
+        parts.deny.grab_focus();
+        parts.window.child_focus(gtk::DirectionType::TabForward);
+        assert_eq!(focus().as_ref(), Some(parts.allow.upcast_ref::<gtk::Widget>()), "Allow after Deny");
+        parts.window.child_focus(gtk::DirectionType::TabForward);
+        assert_eq!(focus().as_ref(), Some(block.upcast_ref::<gtk::Widget>()), "the block last");
         parts.window.destroy();
     }
 

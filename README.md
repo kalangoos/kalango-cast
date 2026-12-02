@@ -115,9 +115,14 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     janela. `PR_SET_DUMPABLE=0` fecha o `/proc/<pid>/environ` e a memória a outros processos comuns, mas não a quem
     já injeta na janela por outros meios (`LD_PRELOAD` no ambiente dela, por exemplo, antes de ela abrir). Um
     programa da mesma pessoa também pode tentar se registrar antes da janela, mas sem o segredo é recusado.
-    **Acessibilidade (AT-SPI)**: o "Permitir agora" não é um botão: não tem a ação "clicar" que qualquer programa da
-    pessoa aperta pelo barramento de acessibilidade, e só responde a entrada de verdade entregue pelo sistema de
-    janelas (um clique, ou Espaço/Enter com o foco nele). Leitores de tela o leem e o alcançam com Tab; quem depende de
+    **Acessibilidade (AT-SPI)**: o "Permitir agora" e o "Negar e não perguntar de novo" não são botões: não têm a
+    ação "clicar" que qualquer programa da pessoa aperta pelo barramento de acessibilidade, e só respondem a entrada de
+    verdade entregue pelo sistema de janelas (um clique, ou Espaço/Enter com o foco neles), e só depois de armados (o
+    bloqueio arma junto com o Permitir). O "Negar" simples continua um botão comum, que outro programa pode apertar
+    pela acessibilidade: nega aquele pedido só (o programa que pediu espera 10 s e pode perguntar de novo), nunca
+    grava nada nem silencia ninguém pela sessão. A ordem do Tab é "Negar" (onde o foco começa), "Permitir agora",
+    "Negar e não perguntar de novo" por último; enquanto os dois últimos armam, um Tab e Espaço rápidos não caem em
+    nenhum deles. Leitores de tela o leem e o alcançam com Tab; quem depende de
     uma ferramenta que aperta botões pela acessibilidade (controle por voz, acionador) não consegue permitir pela
     janela: use um serviço iniciado à mão e permita no terminal dele (`kalango-cast approve CÓDIGO`). Em X11 (não no
     Wayland), qualquer programa da pessoa pode **fingir teclas e cliques** (XTest, `xdotool`), e isso nenhuma janela

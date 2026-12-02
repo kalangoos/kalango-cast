@@ -354,8 +354,11 @@ pub enum Msg {
     /// "Deny" (or Esc, or closing the dialog) on the request whose id this is (the one the dialog showed).
     Deny(String),
     /// "Deny and do not ask again" on another program's request whose id this is: that program is not asked again
-    /// while the service runs.
-    DenyAndBlock(String),
+    /// while the service runs. Like "Allow", only once the dialog is armed.
+    DenyAndBlock {
+        request_id: String,
+        at: Instant,
+    },
     Approved,
     ApproveFailed(String),
     Tick(Instant),
@@ -803,9 +806,11 @@ impl Model {
                     return vec![Effect::Deny(req.token)];
                 }
             }
-            Msg::DenyAndBlock(request_id) => {
-                // only another program's request on the screen (our own start is the person's: plain "Deny")
-                if let Some((req, false)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id) {
+            Msg::DenyAndBlock { request_id, at } => {
+                // only another program's request on the screen (our own start is the person's: plain "Deny"), and only
+                // once it is armed, like "Allow" (a key meant for what was there before never silences a program)
+                let armed = self.dialog_keys(at).is_some_and(|k| k.allow);
+                if let Some((req, false)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id && armed) {
                     let req = req.clone();
                     self.drop_request(&req.request_id);
                     self.withdrawn_at = None;
@@ -1456,8 +1461,11 @@ mod tests {
         let t0 = Instant::now();
         let mut m = ready();
         m.update(Msg::ConsentRequested(req("theirs", "tt", t0)));
-        assert!(m.update(Msg::DenyAndBlock("other".into())).is_empty(), "not the one on the screen");
-        assert_eq!(m.update(Msg::DenyAndBlock("theirs".into())), vec![Effect::DenyAndBlock("tt".into())]);
+        m.dialog_shown("theirs", t0);
+        let block = |id: &str, at| Msg::DenyAndBlock { request_id: id.into(), at };
+        assert!(m.update(block("theirs", t0)).is_empty(), "not armed yet: a key meant for something else");
+        assert!(m.update(block("other", t0 + ALLOW_AFTER)).is_empty(), "not the one on the screen");
+        assert_eq!(m.update(block("theirs", t0 + ALLOW_AFTER)), vec![Effect::DenyAndBlock("tt".into())]);
         assert!(m.consent_dialog().is_none());
         // our own start: never blocked (only plain "Deny")
         let mut m = ready();
@@ -1465,7 +1473,8 @@ mod tests {
         m.update(consent_failed(Some("mine")));
         m.update(Msg::ConsentRequested(req("mine", "tm", t0)));
         assert!(m.consent_dialog().is_some_and(|(_, own)| own));
-        assert!(m.update(Msg::DenyAndBlock("mine".into())).is_empty());
+        m.dialog_shown("mine", t0);
+        assert!(m.update(Msg::DenyAndBlock { request_id: "mine".into(), at: t0 + ALLOW_AFTER }).is_empty());
         assert_eq!(m.update(Msg::Deny("mine".into())), vec![Effect::Deny("tm".into())]);
     }
 
