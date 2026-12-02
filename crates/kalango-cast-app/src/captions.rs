@@ -154,8 +154,10 @@ fn vtt_of(cues: &[Cue], id: Option<&str>) -> String {
         out.push_str(&format!("NOTE kalango-id {i}\n\n"));
     }
     for (i, c) in cues.iter().enumerate() {
-        // a cue's text never ends it early: no blank lines and no "-->" inside
+        // a cue's text never ends it early (no blank lines, no "-->"), and is text, never markup: "&" and "<" (and ">")
+        // escaped as WebVTT asks ("P&D" and "<3" would otherwise be broken tags and entities)
         let text = c.text.replace("-->", "→").lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+        let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         out.push_str(&format!("{}\n{} --> {}\n{}\n\n", i + 1, vtt_time(c.start), vtt_time(c.end), text));
     }
     out
@@ -177,7 +179,8 @@ pub fn read_vtt(text: &str) -> Option<(String, Vec<Cue>)> {
         let Some(times) = lines.next() else { continue };
         let Some((a, b)) = times.split_once(" --> ") else { continue };
         let (Some(start), Some(end)) = (vtt_seconds(a), vtt_seconds(b)) else { continue };
-        let text = lines.collect::<Vec<_>>().join("\n");
+        // the text as it was said (what was escaped on writing, back)
+        let text = lines.collect::<Vec<_>>().join("\n").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
         if !text.is_empty() {
             cues.push(Cue { start, end, text });
         }
@@ -1302,6 +1305,8 @@ mod tests {
         *CUES.lock().unwrap() = None;
         let h = say("primeira", 4.0);
         assert_eq!(h.kept.map(|(_, p, at)| (p, at)), Some((rec.clone(), 4.0)), "the first piece is kept (no earlier look needed)");
+        let (_, cues) = read_vtt(&std::fs::read_to_string(vtt_path(&rec)).unwrap()).unwrap();
+        assert_eq!((cues[0].start, cues[0].end), (4.0, 4.0 + PIECE_S as f64), "the cue lasts the piece: from its start, 4 s");
         // the captions turned off and on again (a new worker): the file goes on
         say("segunda", 8.0);
         let text = std::fs::read_to_string(vtt_path(&rec)).unwrap();
@@ -1363,6 +1368,25 @@ mod tests {
         assert_eq!(vtt_path(Path::new("/x/Aula 42.mp4")), PathBuf::from("/x/Aula 42.vtt"));
         assert_eq!(locale_for("en"), "en_US.UTF-8");
         assert_eq!(locale_for("pt"), "pt_BR.UTF-8");
+        // a long answer is cut at 400 characters (a caption, not a page)
+        let long: String = (0..40u8).map(|i| format!("palavra{}{}extensa ", (b'a' + i / 26) as char, (b'a' + i % 26) as char)).collect();
+        assert!(long.chars().count() > 600 && !looks_made_up(&long));
+        let t = text_of(&json!({"texto": long}).to_string()).unwrap();
+        assert_eq!(t.chars().count(), 400, "{t}");
+        assert!(long.starts_with(&t));
+    }
+
+    /// A caption is text, never markup: "&", "<" and ">" are escaped in the .vtt as WebVTT asks, and read back as said.
+    #[test]
+    fn a_caption_with_ampersands_and_angle_brackets_is_valid_webvtt() {
+        let said = "P&D <3 e a>b";
+        let v = vtt_of(&[Cue { start: 0.0, end: 4.0, text: said.into() }], Some("1-2"));
+        assert!(v.contains("\nP&amp;D &lt;3 e a&gt;b\n"), "{v}");
+        let body = v.split("\n\n").filter(|b| b.contains(" --> ")).collect::<String>();
+        assert!(!body.contains('<') && !body.replace("&amp;", "").replace("&lt;", "").replace("&gt;", "").contains('&'), "{body}");
+        let (_, cues) = read_vtt(&v).unwrap();
+        assert_eq!(cues[0].text, said, "read back as said (going on after a restart never escapes twice)");
+        assert_eq!(read_vtt(&vtt_of(&cues, Some("1-2"))).unwrap().1, cues);
     }
 
     #[test]
