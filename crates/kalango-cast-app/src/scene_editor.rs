@@ -18,10 +18,11 @@ use crate::planned::{caps, page_root, wrap};
 use crate::scenes::{full, ChromaKey, Collection, ColorFix, Mask, Placement, SceneLayer, SceneSource, Scenes, CANVAS, MAX_LAYERS};
 use crate::ui::widgets::{hbox, icon, label, line_height, vbox};
 
-/// The stage's size, px (the design's 16:9 screen), and the 9:16 and 1:1 ones.
-const STAGE: (f64, f64) = (760.0, 428.0);
-const VERTICAL: (i32, i32) = (241, 428);
-const SQUARE: i32 = 260;
+/// The stage's size, px, and the 9:16 and 1:1 ones: inside their 1 px border, so the boxes are the design's screens
+/// (760 × 428, 241 × 428, 260 × 260).
+const STAGE: (f64, f64) = (758.0, 426.0);
+const VERTICAL: (i32, i32) = (239, 426);
+const SQUARE: i32 = 258;
 /// Snapping: within this many stage px of a guide; the safe margin, canvas px.
 const SNAP_PX: f64 = 8.0;
 const MARGIN: f64 = 24.0;
@@ -720,7 +721,8 @@ impl Editor {
                     Mask::Ellipse { .. } => (1, 0, 90.0),
                     Mask::Gradient { angle, .. } => (2, 0, angle),
                 };
-                w.masks[0].set_label(&if radius > 0 { trf("Rectangle {n} px", &[("n", radius.to_string())]) } else { tr("Rectangle").to_string() });
+                // the corners' radius always shown, as the design writes it ("Retângulo 6 px")
+                w.masks[0].set_label(&trf("Rectangle {n} px", &[("n", radius.to_string())]));
                 w.masks[2].set_label(&trf("Gradient {arrow}", &[("arrow", arrow(angle).to_string())]));
                 w.masks[on].set_active(true);
                 w.feather.set_value(f64::from(l.mask.feather()));
@@ -1523,7 +1525,8 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     let mc = caps(tr("Mask"));
     mc.set_margin_top(14);
     mask_s.append(&mc);
-    let (mask_seg, masks) = crate::ui::widgets::segmented(&[tr("Rectangle"), tr("Ellipse"), tr("Gradient")], |_| {});
+    let rect = trf("Rectangle {n} px", &[("n", "0".into())]);
+    let (mask_seg, masks) = crate::ui::widgets::segmented(&[&rect, tr("Ellipse"), tr("Gradient")], |_| {});
     mask_seg.add_css_class("ed-seg");
     mask_seg.set_halign(gtk::Align::Start);
     mask_seg.set_margin_top(8);
@@ -2163,7 +2166,8 @@ menubutton.ed-add-filter > button { min-height: 28px; padding: 0 10px; }
 .dir-side entry.ed-field { min-height: 28px; padding: 0 10px; background: @k_field; border: 1px solid @k_border; border-radius: 4px; box-shadow: none; }
 menubutton.ed-add-filter > button { background: transparent; border: none; box-shadow: none; }
 .ed-filter { padding: 0 12px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
-.ed-spec { padding: 15px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
+.ed-spec { padding: 14px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
+.ed-layers { padding-right: 7px; }
 .ed-veil { color: #ffffff; }
 .ed-problem { padding: 8px 12px; background: alpha(@k_surface, 0.94); border: 1px solid @k_coral; border-radius: 4px; color: @k_text; }
 "#;
@@ -2174,8 +2178,8 @@ mod tests {
 
     #[test]
     fn the_stage_maps_to_the_canvas_and_a_moved_layer_stays_on_it() {
-        assert_eq!(stage_to_canvas(760.0, 428.0), (1920.0, 1080.0));
-        assert_eq!(stage_to_canvas(380.0, 214.0), (960.0, 540.0));
+        assert_eq!(stage_to_canvas(758.0, 426.0), (1920.0, 1080.0));
+        assert_eq!(stage_to_canvas(379.0, 213.0), (960.0, 540.0));
         let r = Rect { x: 100, y: 100, width: 480, height: 270 };
         assert_eq!(move_rect(r, 50.0, -20.0, None, 0.0).0, Rect { x: 150, y: 80, ..r });
         // far to the left or up: kept at the edge (no negative place)
