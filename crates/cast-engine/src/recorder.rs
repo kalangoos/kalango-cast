@@ -1176,6 +1176,18 @@ impl crate::scene::SceneSink for VideoState {
         f == Format::Landscape || self.extras.iter().any(|e| e.format == f && e.encoder.is_some())
     }
 
+    /// Canvases the compositor could not draw on time are frames missing from every file: counted as lost (a pause
+    /// leaves frames out on purpose: none is counted then).
+    fn missed(&mut self, ticks: u64, now_ns: u64) {
+        if self.counters.failed.load(Ordering::Acquire) || self.pauses.media_ns(&self.clock, now_ns).is_none() {
+            return;
+        }
+        self.counters.dropped.fetch_add(ticks, Ordering::Relaxed);
+        for e in self.extras.iter().filter(|e| e.encoder.is_some()) {
+            e.counters.dropped.fetch_add(ticks, Ordering::Relaxed);
+        }
+    }
+
     fn canvases(&mut self, canvases: &[TextureFrame], now_ns: u64) {
         let Some(first) = canvases.first() else { return };
         // several formats: the live picture shows them side by side (also while paused)
@@ -2283,16 +2295,22 @@ impl Recorder {
         };
         let lost = crate::scene::LostSources::new(options.on_lost.clone());
         let video = match options.scene.clone() {
-            Some(scene) => VideoInput::Scene(Box::new(crate::scene::SceneCapture::start_formats(
-                scene,
-                options.format_set(),
-                options.dbus_address.clone(),
-                crate::scene::Approved { windows: options.approved_windows.clone(), cameras: options.approved_cameras.clone() },
-                cursor,
-                fps,
-                lost.clone(),
-                move |gl| Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>),
-            )?)),
+            Some(scene) => {
+                let mut capture = crate::scene::SceneCapture::start_formats(
+                    scene,
+                    options.format_set(),
+                    options.dbus_address.clone(),
+                    crate::scene::Approved { windows: options.approved_windows.clone(), cameras: options.approved_cameras.clone() },
+                    cursor,
+                    fps,
+                    lost.clone(),
+                    move |gl| Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>),
+                )?;
+                // the sources of every scene it may switch to are captured from now on, on the air or not: a switch
+                // never restarts one (like a studio's sources)
+                capture.keep(options.scene.iter().chain(options.collection.iter()));
+                VideoInput::Scene(Box::new(capture))
+            }
             None => {
                 let make_sink = move || {
                     // the GPU context lives on this (the capture) thread; without one, only shared memory frames

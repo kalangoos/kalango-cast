@@ -10,11 +10,19 @@
 //! frame reaches the CPU); the compositor uploads the newest person mask as a small texture when it changed and blurs
 //! around it (a few passes at a fraction of the layer's size, before its draw).
 //!
+//! A recording's sources stay captured for the whole recording, on the air or not (like a studio's): the captures of
+//! every scene it may switch to start with it ([`SceneCapture::keep`]), and a switch draws from the running ones, so
+//! none is ever restarted (a webcam reopened, a screencast asked for again) and the scene coming in shows its sources
+//! from its first canvas. A source no scene of the recording shows any more (a preview showing another scene) stops
+//! once no scene on the air draws from it, after its transition, and everything it held on the GPU goes with it. A
+//! source off the air whose background a scene blurs keeps its segmentation loaded but idle (fed nothing).
+//!
 //! A source lost during a recording (a window closed, a camera unplugged, its PipeWire node gone) does not end it: one
 //! closed window must not end a live show. Its layer is no longer drawn (what is under it shows, never a frozen
 //! picture), it is logged, listed in [`LostSources`] (the recording's status) and told at once (the daemon's event).
-//! A capture is never moved to another node; the next switch to a scene that shows the source captures it anew, under
-//! the same checks as any switch (a window still the approved app's), and it leaves the list.
+//! A capture is never moved to another node; when the source is back ([`SceneCapture::relink`], or the next switch to a
+//! scene that shows it) it is captured anew in the same place, under the same checks as at the start (a window still
+//! the approved app's, a camera the very node approved), and it leaves the list.
 //!
 //! A picture (a background, a name tag) is no capture: its file is read once when the layer first appears, and the
 //! compositor uploads it once as a texture of its own, drawn with its transparency over the layers under it (frames of
@@ -349,6 +357,10 @@ pub trait SceneSink: VideoSink {
     /// A tick's drawing begins (a benchmark marks the GPU's clock here).
     fn tick_begins(&mut self) {}
 
+    /// `ticks` canvases due before `now_ns` were never drawn (the compositor was late: a stall, a slow encoder): frames
+    /// missing from the recording, to be counted as lost, never hidden.
+    fn missed(&mut self, _ticks: u64, _now_ns: u64) {}
+
     /// This tick's canvases, one per format the capture draws, the scene's own first (see [`SceneCapture::start`]): all
     /// drawn from the same frames of the sources, so every format shows the same moment. A format [`SceneSink::draws`]
     /// turned down holds a canvas of id 0. By default only the first goes on, as a frame.
@@ -389,7 +401,8 @@ struct LayerShared {
     frames: u64,
     /// A picture's pixels, until the compositor uploads them (into `bufs[0]`, then its `front` for good).
     picture: Option<cast_core::picture::Picture>,
-    /// A picture no scene on the air shows any more: its texture goes (the compositor deletes it).
+    /// A picture no scene on the air shows any more, or a capture stopped: its textures went to the compositor to
+    /// delete (until it is captured again in this slot).
     retired: bool,
     /// Its capture ended on its own (the source went away): nothing of it is drawn any more.
     lost: bool,
@@ -680,7 +693,8 @@ impl Feed {
     }
 }
 
-/// One source's capture, shared by every scene that shows it (None once it stopped).
+/// One source's capture, shared by every scene that shows it (None once it stopped; captured again in the same slot,
+/// its index never given to another source).
 struct Slot {
     key: String,
     /// The source as it is captured (an area's monitor).
@@ -703,8 +717,9 @@ pub struct SceneCapture {
     slots: Vec<Slot>,
     /// The layers' textures, by slot, for the compositor (only grows during a recording).
     shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>>,
-    /// Pictures' textures no scene shows any more, for the compositor to delete (in its context).
-    retired: Arc<Mutex<Vec<u32>>>,
+    /// The textures and fences of the pictures no scene shows any more and of the stopped captures, for the
+    /// compositor to delete (in its context).
+    retired: Arc<Mutex<Retired>>,
     program: Arc<Mutex<Arc<Program>>>,
     root: ShareRoot,
     node: String,
@@ -720,12 +735,38 @@ pub struct SceneCapture {
     pub frames: Arc<AtomicU64>,
     /// The sources lost during it.
     lost: LostSources,
-    /// The sources a layer on the air blurs, by slot, each with its segmentation worker; and the workers no layer
-    /// needs any more, told to stop (waited for when the capture stops).
+    /// The sources (as captured: their slots' keys) of the scenes this capture may switch to: captured for as long
+    /// as it runs, on the air or not.
+    kept: Vec<String>,
+    /// The sources a layer on the air blurs, by slot, each with its segmentation worker; the workers of kept sources
+    /// no layer on the air blurs now (paused: fed nothing, their model loaded); and the workers no layer needs any
+    /// more, told to stop (let go once over, the rest waited for when the capture stops).
     blurring: Vec<(usize, Worker)>,
+    parked: Vec<(usize, Worker)>,
     retiring: Vec<Worker>,
     /// How many workers run (they share a pace).
     blur_running: Arc<AtomicUsize>,
+}
+
+/// What the compositor deletes in its context before its next canvas: textures nothing draws any more, and fences
+/// nobody will wait on.
+#[derive(Default)]
+struct Retired {
+    textures: Vec<u32>,
+    fences: Vec<Fence>,
+}
+
+/// A source as it is captured: an area as its whole monitor (one capture serves the monitor and its areas).
+fn captured_of(source: &Source) -> Source {
+    match source {
+        Source::Area { connector, .. } => Source::Monitor { connector: connector.clone() },
+        s => s.clone(),
+    }
+}
+
+/// The key of a source's slot (its captured form).
+fn slot_key(source: &Source) -> String {
+    format!("{:?}", captured_of(source))
 }
 
 impl SceneCapture {
@@ -776,7 +817,7 @@ impl SceneCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>> = Arc::default();
-        let retired: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let retired: Arc<Mutex<Retired>> = Arc::default();
         let program: Arc<Mutex<Arc<Program>>> = Arc::default();
         let (root_tx, root_rx) = mpsc::channel::<Result<(ShareRoot, String), String>>();
         let (w, h) = (scene.width, scene.height);
@@ -831,7 +872,9 @@ impl SceneCapture {
             dmabuf: Arc::new(AtomicBool::new(false)),
             frames,
             lost,
+            kept: Vec::new(),
             blurring: Vec::new(),
+            parked: Vec::new(),
             retiring: Vec::new(),
             blur_running: Arc::default(),
         };
@@ -855,24 +898,44 @@ impl SceneCapture {
         Ok(out.into())
     }
 
-    /// Starts the segmentation of slot `i`'s source (once; a picture has none).
+    /// Starts the segmentation of slot `i`'s source (once; a picture has none): its paused worker taken up again, or a
+    /// new one.
     fn segment(&mut self, i: usize) {
-        if self.blurring.iter().any(|(s, _)| *s == i) || !matches!(self.slots.get(i).and_then(|s| s.feed.as_ref()), Some(Feed::Capture(..))) {
+        if !matches!(self.slots.get(i).and_then(|s| s.feed.as_ref()), Some(Feed::Capture(..))) {
             return;
         }
         let Some(sh) = lock(&self.shared).get(i).cloned() else { return };
-        match Worker::start(self.blur_running.clone()) {
-            Ok(w) => {
-                lock(&sh).seg = Some(w.seg.clone());
-                self.blurring.push((i, w));
+        // fed again when the compositor let go of it at the end of a transition that took its scene off the air
+        if let Some((_, w)) = self.blurring.iter().find(|(s, _)| *s == i) {
+            let mut l = lock(&sh);
+            if l.seg.is_none() {
+                l.seg = Some(w.seg.clone());
+                w.seg.feed_on();
             }
-            // drawn blurred whole: the background is never shown sharp because the person cannot be found
-            Err(e) => eprintln!("{}: {e}", tr("The background blur cannot find the person")),
+            return;
         }
+        let w = match self.parked.iter().position(|(s, _)| *s == i) {
+            Some(k) => {
+                let (_, mut w) = self.parked.swap_remove(k);
+                w.resume();
+                w
+            }
+            None => match Worker::start(self.blur_running.clone()) {
+                Ok(w) => w,
+                // drawn blurred whole: the background is never shown sharp because the person cannot be found
+                Err(e) => {
+                    eprintln!("{}: {e}", tr("The background blur cannot find the person"));
+                    return;
+                }
+            },
+        };
+        lock(&sh).seg = Some(w.seg.clone());
+        self.blurring.push((i, w));
     }
 
-    /// Stops the segmentations no layer on the air needs any more (their capture stops feeding them at once; the
-    /// workers end on their own and are waited for when the capture stops).
+    /// The segmentations no layer on the air needs any more: their capture stops feeding them at once; a kept source's
+    /// worker is paused (taken up again when a scene that blurs it is back on the air), any other's is told to stop.
+    /// Workers that ended are let go.
     fn prune_blur(&mut self) {
         let wanted: Vec<usize> = {
             let p = lock(&self.program);
@@ -891,18 +954,65 @@ impl SceneCapture {
                 k += 1;
                 continue;
             }
-            let (_, w) = self.blurring.swap_remove(k);
+            let (_, mut w) = self.blurring.swap_remove(k);
             if let Some(sh) = shared.get(i) {
                 lock(sh).seg = None;
             }
-            w.stop();
-            self.retiring.push(w);
+            if self.is_kept(i) {
+                w.pause();
+                self.parked.push((i, w));
+            } else {
+                w.stop();
+                self.retiring.push(w);
+            }
+        }
+        self.retiring.retain(|w| !w.is_finished());
+    }
+
+    /// Whether slot `i` captures a source of the scenes this capture keeps, and still runs.
+    fn is_kept(&self, i: usize) -> bool {
+        self.slots.get(i).is_some_and(|s| s.feed.is_some() && self.kept.contains(&s.key))
+    }
+
+    /// Keeps the captures of every source of `scenes` (the scenes a recording may switch to) for as long as this
+    /// capture runs, on the air or not, and starts the ones not captured yet now: a switch then never starts or
+    /// restarts one, and the scene coming in shows its sources from its first canvas. A source one of them blurs gets
+    /// its segmentation loaded now, paused until a scene that blurs it is on the air. A source that cannot be captured
+    /// now is only logged: it is tried again when a scene that shows it comes on the air.
+    pub fn keep<'a>(&mut self, scenes: impl IntoIterator<Item = &'a Scene>) {
+        let layers: Vec<&Layer> = scenes.into_iter().flat_map(|sc| sc.layers.iter()).collect();
+        for l in &layers {
+            let key = slot_key(&l.source);
+            if !self.kept.contains(&key) {
+                self.kept.push(key);
+            }
+        }
+        for l in layers {
+            match self.slot_for(&l.source) {
+                Ok(i) => {
+                    let has_worker = self.blurring.iter().chain(self.parked.iter()).any(|(s, _)| *s == i);
+                    if l.blur_strength().is_some() && !has_worker && matches!(self.slots[i].feed, Some(Feed::Capture(..))) {
+                        match Worker::start(self.blur_running.clone()) {
+                            Ok(mut w) => {
+                                w.pause();
+                                self.parked.push((i, w));
+                            }
+                            Err(e) => eprintln!("{}: {e}", tr("The background blur cannot find the person")),
+                        }
+                    }
+                }
+                Err(e) => eprintln!("{} {:?}: {e}", tr("A source of the recording's scenes cannot be captured now:"), captured_of(&l.source)),
+            }
         }
     }
 
     /// How the background blur of each source a layer on the air blurs goes.
     pub fn blur_status(&self) -> Vec<BlurStatus> {
-        self.blurring.iter().filter_map(|(i, w)| self.slots.get(*i).map(|s| BlurStatus { source: s.source.clone(), stats: w.seg.stats() })).collect()
+        self.blurring
+            .iter()
+            .filter(|(_, w)| w.seg.is_fed())
+            .filter_map(|(i, w)| self.slots.get(*i).map(|s| BlurStatus { source: s.source.clone(), stats: w.seg.stats() }))
+            .collect()
     }
 
     /// The picture at `path`, which a layer on the air shows, changed (the app drew the captions again): its file is
@@ -935,38 +1045,26 @@ impl SceneCapture {
         Ok(n)
     }
 
-    /// The capture of `source`: the running one, or a new one (its own context, sharing the compositor's textures).
+    /// The capture of `source`: the running one (never restarted), or, for a source not captured yet, a new one (its
+    /// own context, sharing the compositor's textures). A source whose capture stopped (no scene showed it) or ended
+    /// on its own (lost) is captured anew in its slot, under the same checks as at the start; one lost that cannot be
+    /// captured again stays lost (not drawn, still listed): a scene that shows it goes on the air without it, as the
+    /// recording went on.
     fn slot_for(&mut self, source: &Source) -> Result<usize, String> {
-        // an area is captured as its whole monitor: one capture serves the monitor and its areas
-        let captured = match source {
-            Source::Area { connector, .. } => Source::Monitor { connector: connector.clone() },
-            s => s.clone(),
+        let key = slot_key(source);
+        let Some(i) = self.slots.iter().position(|s| s.key == key) else {
+            return self.start_slot(captured_of(source), key);
         };
-        let key = format!("{captured:?}");
-        if let Some(i) = self.slots.iter().enumerate().position(|(i, s)| s.key == key && s.feed.is_some() && !self.slot_lost(i)) {
+        if self.slots[i].feed.is_some() && !self.slot_lost(i) {
             return Ok(i);
         }
-        // a source lost during the recording: captured anew, under the same checks as any (the dead capture let go)
-        let lost = self.slots.iter().enumerate().rposition(|(i, s)| s.key == key && self.slot_lost(i));
-        match self.start_slot(captured.clone(), key) {
-            Ok(i) => {
-                if let Some(old) = lost {
-                    if let Some(f) = self.slots[old].feed.take() {
-                        f.stop();
-                    }
-                    self.lost.found(&captured);
-                }
+        match self.recapture(i) {
+            Ok(()) => Ok(i),
+            Err(e) if self.slot_lost(i) => {
+                eprintln!("{} {:?}: {e}", tr("A source of the scene was lost, the recording goes on without it:"), self.slots[i].source);
                 Ok(i)
             }
-            // one that cannot be captured again stays lost (not drawn, still listed): a scene that shows it goes on the
-            // air without it, as the recording went on
-            Err(e) => match lost {
-                Some(old) => {
-                    eprintln!("{} {captured:?}: {e}", tr("A source of the scene was lost, the recording goes on without it:"));
-                    Ok(old)
-                }
-                None => Err(e),
-            },
+            Err(e) => Err(e),
         }
     }
 
@@ -975,18 +1073,96 @@ impl SceneCapture {
         lock(&self.shared).get(i).is_some_and(|sh| lock(sh).lost)
     }
 
+    /// Stops slot `i`'s feed (a capture's thread is waited for) and lets go of everything it held: its textures and
+    /// fences go to the compositor to delete, its segmentation worker is told to stop.
+    fn stop_slot(&mut self, i: usize) {
+        if let Some(f) = self.slots[i].feed.take() {
+            f.stop();
+        }
+        let Some(sh) = lock(&self.shared).get(i).cloned() else { return };
+        {
+            let mut l = lock(&sh);
+            let mut r = lock(&self.retired);
+            for b in l.bufs.iter_mut() {
+                if let Some(b) = b.take() {
+                    r.textures.push(b.tex);
+                }
+            }
+            for f in l.released.iter_mut() {
+                if let Some(f) = f.take() {
+                    r.fences.push(f);
+                }
+            }
+            if let Some(f) = l.ready.take() {
+                r.fences.push(f);
+            }
+            l.front = None;
+            l.reading = None;
+            l.picture = None;
+            l.seg = None;
+            l.retired = true;
+        }
+        let mut workers = Vec::new();
+        for list in [&mut self.blurring, &mut self.parked] {
+            while let Some(k) = list.iter().position(|(s, _)| *s == i) {
+                workers.push(list.swap_remove(k).1);
+            }
+        }
+        for mut w in workers {
+            w.stop();
+            self.retiring.push(w);
+        }
+    }
+
+    /// Captures slot `i`'s source anew in the same slot (its feed stopped or ended on its own: let go first), under the
+    /// same checks as at the start. A lost source captured again leaves the lost list.
+    fn recapture(&mut self, i: usize) -> Result<(), String> {
+        let was_lost = self.slot_lost(i);
+        self.stop_slot(i);
+        let source = self.slots[i].source.clone();
+        let Some(sh) = lock(&self.shared).get(i).cloned() else { return Err(tr("No such source").into()) };
+        {
+            let mut l = lock(&sh);
+            l.retired = false;
+            l.lost = false;
+            l.frames = 0;
+        }
+        match self.start_feed(&source, &sh) {
+            Ok(feed) => {
+                self.slots[i].feed = Some(feed);
+                if was_lost {
+                    self.lost.found(&source);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let mut l = lock(&sh);
+                l.retired = true;
+                l.lost = was_lost;
+                Err(e)
+            }
+        }
+    }
+
     /// Starts the capture of `captured` (keyed `key`) in a new slot.
     fn start_slot(&mut self, captured: Source, key: String) -> Result<usize, String> {
-        // a picture: read now, once (the compositor uploads it when it first draws it)
-        if let Source::Image { path } = &captured {
-            let picture = cast_core::picture::load(path)?;
-            let sh = Arc::new(Mutex::new(LayerShared { picture: Some(picture), ..LayerShared::default() }));
-            let mut shared = lock(&self.shared);
-            shared.push(sh);
-            self.slots.push(Slot { key, source: captured.clone(), feed: Some(Feed::Picture) });
-            return Ok(self.slots.len() - 1);
-        }
         let sh = Arc::new(Mutex::new(LayerShared::default()));
+        let feed = self.start_feed(&captured, &sh)?;
+        // the compositor's list and ours keep the same indexes
+        let mut shared = lock(&self.shared);
+        shared.push(sh);
+        self.slots.push(Slot { key, source: captured, feed: Some(feed) });
+        Ok(self.slots.len() - 1)
+    }
+
+    /// Starts feeding `sh` with `captured`: a picture read now, once (the compositor uploads it when it first draws
+    /// it), or a capture of its own (its context shares the compositor's textures).
+    fn start_feed(&self, captured: &Source, sh: &Arc<Mutex<LayerShared>>) -> Result<Feed, String> {
+        if let Source::Image { path } = captured {
+            let picture = cast_core::picture::load(path)?;
+            lock(sh).picture = Some(picture);
+            return Ok(Feed::Picture);
+        }
         let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
         let (source, lost) = (captured.clone(), self.lost.clone());
         let make_sink = move || {
@@ -995,7 +1171,7 @@ impl SceneCapture {
             modifiers.dedup();
             Ok((Box::new(LayerSink { gl, shared: sink_shared, dmabuf, source, lost }) as Box<dyn VideoSink>, modifiers))
         };
-        let (started, stream) = match &captured {
+        let (started, stream) = match captured {
             // a camera: the very node the person approved (its serial), never another of that name; gone: refused
             Source::Camera { node } => {
                 let camera = cast_capture::cameras::by_serial(approved_camera(node, &self.approved.cameras)?, node).map_err(|e| e.0)?;
@@ -1017,13 +1193,7 @@ impl SceneCapture {
             }
         };
         match started {
-            Ok(v) => {
-                // the compositor's list and ours keep the same indexes
-                let mut shared = lock(&self.shared);
-                shared.push(sh);
-                self.slots.push(Slot { key, source: captured, feed: Some(Feed::Capture(v, stream)) });
-                Ok(self.slots.len() - 1)
-            }
+            Ok(v) => Ok(Feed::Capture(v, stream)),
             Err(e) => {
                 if let Some(s) = stream {
                     s.stop();
@@ -1033,8 +1203,10 @@ impl SceneCapture {
         }
     }
 
-    /// Puts `scene` on the air with `transition` (its sources' captures start now; the ones no scene on the air
-    /// uses any more stop). One transition at a time.
+    /// Puts `scene` on the air with `transition`, drawn from the running captures (a source not captured yet starts
+    /// now; one lost is tried again). Then the captures no scene on the air draws from, and none of the kept scenes
+    /// shows, stop: the scene going out keeps its sources through its transition (it is still on the air), and a
+    /// transition's outgoing scene lets go of them at the next switch. One transition at a time.
     pub fn switch(&mut self, scene: &Scene, transition: Transition) -> Result<(), String> {
         scene.check()?;
         transition.check()?;
@@ -1044,7 +1216,6 @@ impl SceneCapture {
         if lock(&self.program).next.is_some() {
             return Err(tr("A transition is under way").into());
         }
-        self.prune();
         let layers = self.layers_of(scene)?;
         {
             let mut on_air = lock(&self.program);
@@ -1057,38 +1228,24 @@ impl SceneCapture {
             }
             *on_air = Arc::new(p);
         }
-        self.prune_blur();
+        self.prune();
         Ok(())
     }
 
-    /// Stops the captures no scene on the air draws from (their textures stay: the compositor may have read them) and
-    /// lets go of the pictures none shows (the compositor deletes their textures before its next canvas).
+    /// Stops the captures (and lets go of the pictures) no scene on the air draws from and no kept scene shows: all
+    /// their textures and fences go to the compositor, deleted before its next canvas (a draw already queued that reads
+    /// one is done first: GL deletes it after). Segmentations no layer on the air needs go idle or stop.
     pub(crate) fn prune(&mut self) {
         self.prune_blur();
         let used: Vec<usize> = {
             let p = lock(&self.program);
             p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i).collect()
         };
-        let shared = lock(&self.shared).clone();
-        for (i, s) in self.slots.iter_mut().enumerate() {
-            if used.contains(&i) {
+        for i in 0..self.slots.len() {
+            if used.contains(&i) || self.slots[i].feed.is_none() || self.kept.contains(&self.slots[i].key) {
                 continue;
             }
-            match s.feed.take() {
-                Some(Feed::Picture) => {
-                    let Some(sh) = shared.get(i) else { continue };
-                    let mut l = lock(sh);
-                    l.retired = true;
-                    l.picture = None;
-                    l.front = None;
-                    l.reading = None;
-                    if let Some(b) = l.bufs[0].take() {
-                        lock(&self.retired).push(b.tex);
-                    }
-                }
-                Some(f) => f.stop(),
-                None => {}
-            }
+            self.stop_slot(i);
         }
     }
 
@@ -1106,8 +1263,8 @@ impl SceneCapture {
             }
         }
         // every worker told first, then each waited for (each ends after the mask it is making)
-        let workers: Vec<Worker> = self.blurring.drain(..).map(|(_, w)| w).chain(self.retiring.drain(..)).collect();
-        for w in &workers {
+        let mut workers: Vec<Worker> = self.blurring.drain(..).chain(self.parked.drain(..)).map(|(_, w)| w).chain(self.retiring.drain(..)).collect();
+        for w in &mut workers {
             w.stop();
         }
         for w in workers {
@@ -1300,7 +1457,7 @@ impl Scratch {
 fn compose(
     outputs: &[Output],
     shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>,
-    retired: &Mutex<Vec<u32>>,
+    retired: &Mutex<Retired>,
     program: &Mutex<Arc<Program>>,
     sink: &mut dyn SceneSink,
     fps: u32,
@@ -1322,8 +1479,12 @@ fn compose(
             std::thread::sleep(Duration::from_nanos((next - now).min(step)));
             continue;
         }
-        // a late tick goes on from now (no burst of frames to catch up)
+        // a late tick goes on from now (no burst of frames to catch up); the canvases it missed are told
+        let missed = (now - next) / step;
         next = (next + step).max(now.saturating_sub(step) + step);
+        if missed > 0 {
+            sink.missed(missed, now);
+        }
         // nothing is drawn for nobody (the captures go on: their newest frame is drawn when it is wanted again)
         if !sink.wanted(now) {
             continue;
@@ -1341,9 +1502,16 @@ fn compose(
             sink.failed(tr("The scene has no GPU context"));
             return;
         };
-        // pictures no scene shows any more (the draws that read them ran before this tick)
-        for t in lock(retired).drain(..) {
-            gl.delete_texture(t);
+        // textures of the pictures no scene shows and of the captures stopped (the draws that read them were queued
+        // before this tick), and fences nobody waits on
+        {
+            let mut r = lock(retired);
+            for t in r.textures.drain(..) {
+                gl.delete_texture(t);
+            }
+            for f in r.fences.drain(..) {
+                gl.drop_fence(f);
+            }
         }
         // every capture used now gives its newest frame once (a source in both scenes is read once, whatever the
         // formats drawn from it)
@@ -1404,10 +1572,20 @@ fn compose(
             Some((incoming, t, began)) => {
                 let a = transition_progress(*t, now.saturating_sub(*began));
                 if a >= 1.0 {
-                    // the transition is over: the new scene is on the air (unless another switch came meanwhile)
+                    // the transition is over: the new scene is on the air (unless another switch came meanwhile); the
+                    // segmentation of a source only the outgoing scene blurred is fed no more (before a new switch can
+                    // come: one that blurs it again feeds it again)
                     let mut g = lock(program);
                     if g.generation == p.generation {
                         *g = Arc::new(Program { current: incoming.clone(), next: None, generation: p.generation });
+                        for (l, i) in p.current.iter() {
+                            let still = |(n, k): &(Layer, usize)| k == i && n.blur_strength().is_some();
+                            if l.blur_strength().is_some() && !incoming.iter().any(still) {
+                                if let Some(seg) = slots.get(*i).and_then(|sh| lock(sh).seg.take()) {
+                                    seg.feed_off();
+                                }
+                            }
+                        }
                     }
                     drop(g);
                     Some((&incoming[..], None))
@@ -1438,6 +1616,10 @@ fn compose(
         }
         // what the draws read is free once they ran: each texture let go carries a fence for its capture
         for &(i, pv) in released.iter() {
+            // (a capture stopped meanwhile writes nothing more: no fence for it)
+            if lock(&slots[i]).retired {
+                continue;
+            }
             let f = gl.fence();
             let old = lock(&slots[i]).released[pv].replace(f);
             if let Some(o) = old {
@@ -1451,6 +1633,13 @@ fn compose(
     if let Some(gl) = sink.gl() {
         for m in scratch.masks.drain(..) {
             gl.delete_texture(m.tex);
+        }
+        let mut r = lock(retired);
+        for t in r.textures.drain(..) {
+            gl.delete_texture(t);
+        }
+        for f in r.fences.drain(..) {
+            gl.drop_fence(f);
         }
     }
 }
@@ -1832,7 +2021,8 @@ mod tests {
         let since = capture.frames.load(Ordering::Relaxed);
         let canvas = canvas_after(&capture, &out, since);
         assert_eq!(px(&canvas, 8, 16), (0, 0, 255), "only the red one now");
-        assert!(lock(&capture.retired).is_empty(), "the tag's texture was deleted");
+        assert!(lock(&capture.retired).textures.is_empty(), "the tag's texture was deleted");
+        assert!(lock(&lock(&capture.shared)[1]).bufs.iter().all(Option::is_none), "nothing of it held");
         // the red one was not read again: its feed is the same
         assert_eq!(capture.slots.len(), 2);
         // a bad file: refused with its reason, the scene on the air stays
@@ -2155,14 +2345,209 @@ mod tests {
         let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
         assert_eq!(px(&canvas, 48), (0, 255), "nothing of the lost layer");
         assert_eq!(lost.now().len(), 1);
-        // a switch to a scene that shows it: captured anew, drawn again, no longer lost
+        // a switch to a scene that shows it: captured anew in its slot (the dead one let go, its texture with it),
+        // drawn again, no longer lost
         capture.switch(&scene, Transition::Cut).unwrap();
-        assert_eq!(capture.slots.len(), 3, "a new capture, the dead one let go");
-        assert!(capture.slots[1].feed.is_none());
+        assert_eq!(capture.slots.len(), 2, "captured anew in the same slot");
+        assert!(capture.slots[1].feed.is_some());
         let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        assert!(lock(&capture.retired).textures.is_empty(), "the dead capture's texture was deleted");
+        assert_eq!(held(&capture)[1].len(), 1, "one texture of its own again");
         assert_eq!(px(&canvas, 48), (255, 0), "blue again");
         assert!(lost.now().is_empty(), "captured again: no longer lost");
         capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every texture held in the slots now (by slot).
+    fn held(capture: &SceneCapture) -> Vec<Vec<u32>> {
+        lock(&capture.shared).iter().map(|sh| lock(sh).bufs.iter().flatten().map(|b| b.tex).collect()).collect()
+    }
+
+    /// On the GPU (skipped where there is none): the critic's ping-pong (switch 1 → 0 again and again while recording)
+    /// restarted every capture of the scene coming back and never freed their textures. The scenes a recording may
+    /// switch to are kept: their sources are captured once, at the start, and every switch draws from the same
+    /// captures (the same slots, the same textures: nothing restarted, nothing allocated, nothing to delete), with
+    /// cuts and with transitions. Pictures stand for the captures here (no screen in a test).
+    #[test]
+    fn switching_between_kept_scenes_restarts_nothing_and_holds_the_same_textures() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-kept", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, rgba: [u8; 4]| {
+            let p = dir.join(name);
+            std::fs::write(&p, cast_core::picture::encode(4, 4, &rgba.repeat(16))).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            p
+        };
+        let (red, yellow, blue) = (write("red.kci", [255, 0, 0, 255]), write("yellow.kci", [255, 255, 0, 255]), write("blue.kci", [0, 0, 255, 255]));
+        let picture = |p: &std::path::Path, r: Rect| Layer::plain(Source::Image { path: p.to_path_buf() }, r);
+        let (whole, tag) = (Rect { x: 0, y: 0, width: 64, height: 32 }, Rect { x: 0, y: 0, width: 16, height: 16 });
+        let s0 = Scene { width: 64, height: 32, layers: vec![picture(&red, whole), picture(&yellow, tag)] };
+        let s1 = Scene { width: 64, height: 32, layers: vec![picture(&blue, whole)] };
+        let out: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let o2 = out.clone();
+        let mut capture = match SceneCapture::start(s0.clone(), None, Approved::default(), 0, 60, LostSources::default(), move |gl| {
+            Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        capture.keep([&s0, &s1]);
+        assert_eq!(capture.slots.len(), 3, "the off-air scene's source captured at the start too");
+        let px = |buf: &[u8], x: usize, y: usize| (buf[(y * 64 + x) * 4], buf[(y * 64 + x) * 4 + 1], buf[(y * 64 + x) * 4 + 2]);
+        // every source drawn once, so every slot holds its texture
+        capture.switch(&s1, Transition::Cut).unwrap();
+        canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        capture.switch(&s0, Transition::Cut).unwrap();
+        canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        let first = held(&capture);
+        assert!(first.iter().all(|t| t.len() == 1), "{first:?}");
+        for round in 0..10 {
+            let fade = if round % 2 == 0 { Transition::Cut } else { Transition::Fade { ms: 50 } };
+            capture.switch(&s1, fade).unwrap();
+            let t = std::time::Instant::now();
+            while lock(&capture.program).next.is_some() && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+            assert_eq!(px(&canvas, 32, 24), (255, 0, 0), "round {round}: scene 1 (blue) on the air");
+            capture.switch(&s0, fade).unwrap();
+            while lock(&capture.program).next.is_some() && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+            assert_eq!(px(&canvas, 32, 24), (0, 0, 255), "round {round}: scene 0 (red) on the air");
+            assert_eq!(px(&canvas, 8, 8), (0, 255, 255), "round {round}: its picture too, from its first canvas");
+            assert_eq!(capture.slots.len(), 3, "round {round}: no new capture");
+            assert!(capture.slots.iter().all(|s| s.feed.is_some()), "round {round}: none stopped");
+            assert_eq!(held(&capture), first, "round {round}: the very same textures, none made, none let go");
+            assert!(lock(&capture.retired).textures.is_empty());
+        }
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On the GPU (skipped where there is none): without kept scenes (a preview showing one scene after another), a
+    /// source no scene on the air shows stops and everything it held goes, but only once its scene is off the air:
+    /// through a transition the outgoing scene keeps its sources (it is still drawn), and they stop at the next
+    /// switch. A source shown again is captured anew in its own slot (the list does not grow).
+    #[test]
+    fn a_source_no_scene_shows_stops_after_its_transition_and_lets_go_of_its_textures() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-prune", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, rgba: [u8; 4]| {
+            let p = dir.join(name);
+            std::fs::write(&p, cast_core::picture::encode(4, 4, &rgba.repeat(16))).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            p
+        };
+        let (red, blue) = (write("red.kci", [255, 0, 0, 255]), write("blue.kci", [0, 0, 255, 255]));
+        let whole = Rect { x: 0, y: 0, width: 64, height: 32 };
+        let s0 = Scene { width: 64, height: 32, layers: vec![Layer::plain(Source::Image { path: red.clone() }, whole)] };
+        let s1 = Scene { width: 64, height: 32, layers: vec![Layer::plain(Source::Image { path: blue.clone() }, whole)] };
+        let out: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let o2 = out.clone();
+        let mut capture = match SceneCapture::start(s0.clone(), None, Approved::default(), 0, 60, LostSources::default(), move |gl| {
+            Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        canvas_after(&capture, &out, 0);
+        // a long fade: both scenes on the air, both sources running through it
+        capture.switch(&s1, Transition::Fade { ms: 300 }).unwrap();
+        assert!(capture.slots.iter().all(|s| s.feed.is_some()), "the outgoing scene keeps its source through its transition");
+        let t = std::time::Instant::now();
+        while lock(&capture.program).next.is_some() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        // the next switch lets go of the source no scene on the air shows (the red one), textures and all
+        capture.switch(&s1, Transition::Cut).unwrap();
+        assert!(capture.slots[0].feed.is_none() && capture.slots[1].feed.is_some());
+        assert!(held(&capture)[0].is_empty(), "nothing of the red one held");
+        canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        assert!(lock(&capture.retired).textures.is_empty(), "and the compositor deleted its texture");
+        // shown again: captured anew in its own slot
+        capture.switch(&s0, Transition::Cut).unwrap();
+        let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        assert_eq!(capture.slots.len(), 2, "no new slot");
+        assert_eq!((canvas[(16 * 64 + 32) * 4], canvas[(16 * 64 + 32) * 4 + 2]), (0, 255), "red again");
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A sink that stalls once (a slow encoder, the driver busy) and counts what the compositor says it missed.
+    struct Stalls {
+        gl: GlContext,
+        stall_at: u64,
+        canvases: u64,
+        missed: Arc<AtomicU64>,
+    }
+
+    impl VideoSink for Stalls {
+        fn format(&mut self, _f: &StreamFormat) {}
+        fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) {}
+    }
+
+    impl SceneSink for Stalls {
+        fn gl(&mut self) -> Option<&mut GlContext> {
+            Some(&mut self.gl)
+        }
+
+        fn missed(&mut self, ticks: u64, _now_ns: u64) {
+            self.missed.fetch_add(ticks, Ordering::Relaxed);
+        }
+
+        fn canvases(&mut self, _canvases: &[TextureFrame], _now_ns: u64) {
+            self.canvases += 1;
+            if self.canvases == self.stall_at {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    /// On the GPU (skipped where there is none): canvases the compositor could not draw on time (a stall of 200 ms at
+    /// 50 a second: about 10) are told as missed, so the recording counts them as lost instead of a silent jump in
+    /// its timestamps; a steady run misses none.
+    #[test]
+    fn canvases_missed_in_a_stall_are_told() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-stall", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("red.kci");
+        std::fs::write(&p, cast_core::picture::encode(4, 4, &[255, 0, 0, 255].repeat(16))).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let scene = Scene { width: 64, height: 32, layers: vec![layer_of(&p)] };
+        let missed = Arc::new(AtomicU64::new(0));
+        let m2 = missed.clone();
+        let mut capture = match SceneCapture::start(scene, None, Approved::default(), 0, 50, LostSources::default(), move |gl| {
+            Ok(Box::new(Stalls { gl, stall_at: 20, canvases: 0, missed: m2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let t = std::time::Instant::now();
+        while capture.frames.load(Ordering::Relaxed) < 60 && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        capture.stop();
+        let m = missed.load(Ordering::Relaxed);
+        assert!((8..=20).contains(&m), "a 200 ms stall at 50 a second misses about 10 canvases: {m}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -83,14 +83,20 @@ pub struct Segmentation {
     made: AtomicU64,
     total_us: AtomicU64,
     last_us: AtomicU64,
-    /// When the first mask and the latest one were made (µs after `started`), for the rate.
+    /// Masks made since the worker was last taken up again (its rate is counted over that stretch only: a pause while
+    /// its source was off the air is no slower pace), and when the first and the latest of them were made (µs after
+    /// `started`).
+    rate_made: AtomicU64,
     first_at_us: AtomicU64,
     latest_at_us: AtomicU64,
     started: Instant,
+    /// Its capture feeds it now: then it counts in `running`, the workers that share the pace.
+    fed: AtomicBool,
+    running: Arc<AtomicUsize>,
 }
 
 impl Segmentation {
-    fn new() -> Segmentation {
+    fn new(running: Arc<AtomicUsize>) -> Segmentation {
         Segmentation {
             input: Mutex::new(Input { pixels: vec![0; SAMPLE_BYTES], fresh: false, at: Instant::now(), stop: false }),
             wake: Condvar::new(),
@@ -99,10 +105,35 @@ impl Segmentation {
             made: AtomicU64::new(0),
             total_us: AtomicU64::new(0),
             last_us: AtomicU64::new(0),
+            rate_made: AtomicU64::new(0),
             first_at_us: AtomicU64::new(0),
             latest_at_us: AtomicU64::new(0),
             started: Instant::now(),
+            fed: AtomicBool::new(false),
+            running,
         }
+    }
+
+    /// Its capture feeds it (again): it counts in the pace, and its rate is counted afresh from now. Once however often
+    /// it is said.
+    pub fn feed_on(&self) {
+        if self.fed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.running.fetch_add(1, Ordering::AcqRel);
+            self.rate_made.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Nothing feeds it any more (its source is off the air, or it stops): out of the pace's count at once (any thread
+    /// may say it: the compositor does when a transition takes its scene off the air). Once however often it is said.
+    pub fn feed_off(&self) {
+        if self.fed.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.running.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether its capture feeds it now.
+    pub fn is_fed(&self) -> bool {
+        self.fed.load(Ordering::Acquire)
     }
 
     /// Whether the worker waits for a frame now.
@@ -129,15 +160,16 @@ impl Segmentation {
     }
 
     /// Masks made so far, the mean time of one (ms) and the latest's (ms), and masks a second from the first to the
-    /// latest.
+    /// latest since the worker was last taken up again.
     pub fn stats(&self) -> SegmentationStats {
         let made = self.made.load(Ordering::Relaxed);
         let span_us = self.latest_at_us.load(Ordering::Relaxed).saturating_sub(self.first_at_us.load(Ordering::Relaxed));
+        let rate_made = self.rate_made.load(Ordering::Relaxed);
         SegmentationStats {
             masks: made,
             mask_ms: self.total_us.load(Ordering::Relaxed) as f64 / made.max(1) as f64 / 1e3,
             last_mask_ms: self.last_us.load(Ordering::Relaxed) as f64 / 1e3,
-            masks_per_s: if span_us > 0 { made.saturating_sub(1) as f64 / (span_us as f64 / 1e6) } else { 0.0 },
+            masks_per_s: if span_us > 0 && rate_made > 1 { (rate_made - 1) as f64 / (span_us as f64 / 1e6) } else { 0.0 },
         }
     }
 
@@ -156,31 +188,43 @@ pub struct SegmentationStats {
     pub masks_per_s: f64,
 }
 
-/// A source's segmentation worker: its thread runs until [`Worker::stop`] (or the worker is dropped).
+/// A source's segmentation worker: its thread runs until [`Worker::stop`] (or the worker is dropped). While its source
+/// is off the air it is paused: fed nothing, it waits idle (its model stays loaded) and is out of the pace's count.
 pub struct Worker {
     pub seg: Arc<Segmentation>,
     thread: Option<JoinHandle<()>>,
-    running: Arc<AtomicUsize>,
 }
 
 impl Worker {
-    /// Starts a worker; `running` counts the workers that share the pace ([`rate`]).
+    /// Starts a worker, fed from now; `running` counts the workers that share the pace ([`rate`]): the ones fed now.
     pub fn start(running: Arc<AtomicUsize>) -> Result<Worker, String> {
-        let seg = Arc::new(Segmentation::new());
-        running.fetch_add(1, Ordering::AcqRel);
-        let (s, r) = (seg.clone(), running.clone());
-        match std::thread::Builder::new().name("cast-segment".into()).spawn(move || run(&s, &r)) {
-            Ok(thread) => Ok(Worker { seg, thread: Some(thread), running }),
-            Err(e) => {
-                running.fetch_sub(1, Ordering::AcqRel);
-                Err(e.to_string())
-            }
-        }
+        let seg = Arc::new(Segmentation::new(running));
+        let s = seg.clone();
+        let thread = std::thread::Builder::new().name("cast-segment".into()).spawn(move || run(&s)).map_err(|e| e.to_string())?;
+        seg.feed_on();
+        Ok(Worker { seg, thread: Some(thread) })
     }
 
-    /// Tells the worker to stop (it ends after the mask it is making); [`Worker::join`] waits for it.
-    pub fn stop(&self) {
+    /// Its source is off the air (nothing feeds it any more): out of the pace's count until [`Worker::resume`].
+    pub fn pause(&mut self) {
+        self.seg.feed_off();
+    }
+
+    /// Its source is on the air again: counted in the pace, its rate counted afresh from now.
+    pub fn resume(&mut self) {
+        self.seg.feed_on();
+    }
+
+    /// Tells the worker to stop (it ends after the mask it is making; [`Worker::join`] waits for it): out of the pace's
+    /// count at once.
+    pub fn stop(&mut self) {
         self.seg.stop();
+        self.seg.feed_off();
+    }
+
+    /// Whether its thread is over (dropping it then waits for nothing).
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
     /// Stops the worker and waits for its thread.
@@ -189,10 +233,9 @@ impl Worker {
     }
 
     fn finish(&mut self) {
-        self.seg.stop();
+        self.stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
-            self.running.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -216,7 +259,7 @@ fn sleep_until<'a>(seg: &'a Segmentation, mut i: MutexGuard<'a, Input>, until: I
 }
 
 /// The worker's loop: wait for its turn, take the newest frame, segment it, smooth the mask in, publish it.
-fn run(seg: &Segmentation, running: &AtomicUsize) {
+fn run(seg: &Segmentation) {
     let mut segmenter = match cast_segment::Segmenter::new() {
         Ok(s) => s,
         Err(e) => {
@@ -237,7 +280,7 @@ fn run(seg: &Segmentation, running: &AtomicUsize) {
         {
             let mut i = lock(&seg.input);
             // the pace: a turn one interval after the last one began; frames are wanted from shortly before it
-            let turn = last.map(|t| t + Duration::from_secs_f64(1.0 / rate(running.load(Ordering::Acquire))));
+            let turn = last.map(|t| t + Duration::from_secs_f64(1.0 / rate(seg.running.load(Ordering::Acquire))));
             if let Some(turn) = turn {
                 i = sleep_until(seg, i, turn.checked_sub(LEAD).unwrap_or(turn));
             }
@@ -271,7 +314,8 @@ fn run(seg: &Segmentation, running: &AtomicUsize) {
         }
         let us = began.elapsed().as_micros() as u64;
         let at = seg.started.elapsed().as_micros() as u64;
-        if seg.made.fetch_add(1, Ordering::Relaxed) == 0 {
+        seg.made.fetch_add(1, Ordering::Relaxed);
+        if seg.rate_made.fetch_add(1, Ordering::Relaxed) == 0 {
             seg.first_at_us.store(at, Ordering::Relaxed);
         }
         seg.latest_at_us.store(at, Ordering::Relaxed);
@@ -334,5 +378,34 @@ mod tests {
         w.seg.offer(|_| false);
         w.join();
         assert_eq!(running.load(Ordering::Acquire), 0);
+    }
+
+    /// The pace is shared by the workers fed now only: a paused one (its source off the air) or one told to stop is
+    /// out of the count at once, not when its thread is joined (the critic saw 25 → 19 → 15 masks a second after
+    /// round trips: stopped workers still counted); one taken up again counts again, and its rate starts afresh.
+    #[test]
+    fn the_pace_counts_only_the_workers_fed_now() {
+        let running = Arc::new(AtomicUsize::new(0));
+        let n = || running.load(Ordering::Acquire);
+        let mut a = Worker::start(running.clone()).unwrap();
+        let mut b = Worker::start(running.clone()).unwrap();
+        assert_eq!(n(), 2);
+        a.pause();
+        a.pause();
+        assert_eq!(n(), 1, "paused once, counted out once");
+        a.resume();
+        a.resume();
+        assert_eq!(n(), 2);
+        b.stop();
+        assert_eq!(n(), 1, "told to stop: out of the count before it is joined");
+        let t = Instant::now();
+        while !b.is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(30), "the worker did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        b.join();
+        assert_eq!(n(), 1);
+        drop(a);
+        assert_eq!(n(), 0, "dropped: stopped and counted out");
     }
 }
