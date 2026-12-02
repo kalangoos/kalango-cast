@@ -486,6 +486,12 @@ mod tests {
         assert_eq!(std::fs::read(&live).unwrap(), before, "not a byte written into it");
         assert!(!d.join(KEEP_DIR).exists());
         drop(w);
+        // (a process another test starts at this moment holds a copy of the descriptor until it runs its program, and
+        // with it the lock: wait for that to pass)
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while cast_mux::being_recorded(&std::fs::File::open(&live).unwrap()) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let found = scan_and_finish(&d, Engine::Idle);
         assert_eq!(found.len(), 1, "its writer is gone: interrupted");
         assert!(finished(&live));

@@ -332,6 +332,12 @@ fn a_recording_being_written_is_left_alone() {
     assert!(cast_mux::open_replacement(&p).is_err(), "nor replaces it");
     assert!(std::fs::read(&p).unwrap() == before, "untouched");
     drop(w);
+    // (a process another test starts at this moment, ffprobe, holds a copy of the descriptor until it runs its program,
+    // and with it the lock: wait for that to pass)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while cast_mux::being_recorded(&std::fs::File::open(&p).unwrap()) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(cast_mux::recover::check(&p).unwrap().is_some(), "its writer is gone: an interrupted recording");
     assert!(cast_mux::recover::finish_interrupted(&p, &keep).is_ok());
     assert!(inspect_file(&p).unwrap().has_mfra);
