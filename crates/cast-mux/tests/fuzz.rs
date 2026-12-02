@@ -958,3 +958,36 @@ fn a_long_frame_inside_a_fragment_plays() {
     let _ = std::fs::remove_dir_all(&keep);
     let _ = std::fs::remove_file(&path);
 }
+
+/// A fragment with an empty sample (0 bytes), the rest of it consistent (its data without those bytes, the next run's
+/// data offset moved back): the writer never writes one, and no player opens it (round 28: "12960 s recovered"). It and
+/// what follows go to the tail, kept; what came before plays.
+#[test]
+fn a_fragment_with_an_empty_sample_is_cut() {
+    let mut d = recording("named-empty-sample.mp4", true, 6, false);
+    let moofs: Vec<(usize, usize)> = top_level(&d).iter().filter(|b| &b.2 == b"moof").map(|b| (b.0, b.1)).collect();
+    let (m, size) = *moofs.last().unwrap();
+    let trafs: Vec<_> = children_of(&d, m + 8, m + size).into_iter().filter(|k| &k.0 == b"traf").collect();
+    let trun = |traf: &([u8; 4], usize, usize)| children_of(&d, traf.1 + 8, traf.1 + traf.2).into_iter().find(|k| &k.0 == b"trun").unwrap().1;
+    let (video, sound) = (trun(&trafs[0]), trun(&trafs[1]));
+    // the video run's second sample: its bytes out of the data, its size 0
+    let first = be32_at(&d, video + 20 + 4) as usize;
+    let second = be32_at(&d, video + 20 + 12 + 4) as usize;
+    put32(&mut d, video + 20 + 12 + 4, 0);
+    let sound_offset = be32_at(&d, sound + 16);
+    put32(&mut d, sound + 16, sound_offset - second as u32);
+    let mdat = m + size;
+    let mdat_size = be32_at(&d, mdat);
+    put32(&mut d, mdat, mdat_size - second as u32);
+    let at = mdat + 8 + first;
+    d.drain(at..at + second);
+    let path = dir().join("empty-sample.mp4");
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, &d).unwrap();
+    let keep = dir().join(".recuperação-empty-sample");
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = cast_mux::recover::finish_interrupted(&path, &keep).unwrap();
+    assert!(r.cut_bytes > 0, "{r:?}");
+    assert_eq!(inspect_file(&path).unwrap().fragments as usize, moofs.len() - 1);
+    let _ = std::fs::remove_dir_all(&keep);
+}
