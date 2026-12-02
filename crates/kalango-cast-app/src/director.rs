@@ -189,9 +189,12 @@ struct Looked {
 /// looked at.
 fn look(bin: &Path) -> Option<Looked> {
     use std::io::Read as _;
-    let mut file = std::fs::File::open(bin).ok()?;
-    let stamp = stamp(&file.metadata().ok()?);
-    if stamp.2 > PROBE_MAX {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // never blocks on opening (a FIFO with nobody writing, a device), and only a regular file is read
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(bin).ok()?;
+    let meta = file.metadata().ok()?;
+    let stamp = stamp(&meta);
+    if !meta.is_file() || stamp.2 > PROBE_MAX {
         return None;
     }
     let longest = DIRECTOR_MARKS.iter().map(|m| m.len()).max().unwrap_or(0);
@@ -274,14 +277,16 @@ static FOUND: std::sync::Mutex<Vec<Looked>> = std::sync::Mutex::new(Vec::new());
 /// The program at `bin` to run for the Director: the file looked at, when the path still names it and it did not
 /// change (otherwise it is looked at again, once), and it has the command. None: it has not (or cannot be read).
 fn director_program(bin: &Path) -> Option<std::sync::Arc<std::fs::File>> {
-    let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = || FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::fs::metadata(bin).ok().map(|m| stamp(&m));
-    let same = |l: &Looked| now == Some(l.stamp);
-    if let Some(l) = found.iter().find(|l| l.path == bin).filter(|l| same(l)) {
+    if let Some(l) = found().iter().find(|l| l.path == bin).filter(|l| now == Some(l.stamp)) {
         return l.yes.then(|| l.file.clone());
     }
+    // looked at (read, copied) without the lock held: nothing waits on a slow disk
+    let l = look(bin);
+    let mut found = found();
     found.retain(|l| l.path != bin);
-    let l = look(bin)?;
+    let l = l?;
     let program = l.yes.then(|| l.file.clone());
     found.push(l);
     program
@@ -1190,6 +1195,45 @@ mod tests {
         let mut buf = [0u8; 9];
         f.read_at(&mut buf, 0).unwrap();
         assert_eq!(&buf, b"#!/bin/sh");
+    }
+
+    /// A FIFO or a device at the program's path is never read (nor waited on): the answer is "no", at once.
+    #[test]
+    fn a_fifo_or_a_device_is_not_a_program() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("kalango-agente");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo with a NUL-terminated path we own
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // nobody writing: opening it never waits (looked at on another thread, given 5 s)
+        let look_at = |p: PathBuf| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(director_support(&p)));
+            rx.recv_timeout(Duration::from_secs(5)).expect("never waits on a FIFO")
+        };
+        assert!(!look_at(fifo.clone()));
+        // someone writing a script with the mark into it: still not a program (only a regular file is read)
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let Ok(mut w) = std::fs::OpenOptions::new().write(true).open(&fifo) else { return };
+                let _ = w.write_all(b"#!/bin/sh\n# kalango-agente:comando:diretor\necho oi\n");
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!look_at(fifo.clone()));
+        // (the writer, if nothing opened the FIFO to read, is let go)
+        let _ = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        writer.join().unwrap();
+        // a device: never read
+        let t0 = Instant::now();
+        assert!(!look_at(PathBuf::from("/dev/zero")));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A program (ELF) runs without its copy's descriptor: what it starts (the model's server) never holds it. The mark
