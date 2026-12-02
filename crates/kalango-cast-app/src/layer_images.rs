@@ -2,6 +2,10 @@
 //! reads them: a private raw file (`KCI1`, width and height as little-endian u32, then RGBA with straight alpha, rows
 //! top to bottom). Each file is named after what it shows (the picture's path, size and change time; the name
 //! tag's texts), so a scene previewed again and again decodes or draws it once.
+//!
+//! A picture the person picks is read off the window's thread ([`prepare`]): its size is read from the file's header
+//! first, so one too large is refused, with its size, before anything is decoded; a file that cannot be shown is
+//! remembered (as long as it does not change) and never read again.
 
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -51,14 +55,135 @@ pub fn write_kci(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::
     std::fs::rename(tmp, path)
 }
 
-/// The engine's file for the picture at `path` (decoded the first time, kept for the next ones).
-pub fn picture(path: &Path) -> Result<PathBuf, String> {
+/// A picture file as it is now: its path, length and change time (a changed file is another picture).
+type FileKey = (PathBuf, u64, Option<u128>);
+
+/// The pictures that could not be shown, by file as it was, and why (read once: a bad or huge file is not read again).
+static REFUSED: std::sync::Mutex<Vec<(FileKey, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn refused() -> std::sync::MutexGuard<'static, Vec<(FileKey, String)>> {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The picture at `path` as it is now, and where its engine file goes (or why it cannot be read: a missing file).
+fn file_key(path: &Path) -> Result<(FileKey, PathBuf), String> {
     let meta = std::fs::metadata(path).map_err(|e| trf("{file}: {why}", &[("file", path.display().to_string()), ("why", e.to_string())]))?;
     let changed = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
     let out = named(("picture", path, meta.len(), changed), "kci");
-    if out.is_file() {
-        return Ok(out);
+    Ok(((path.to_path_buf(), meta.len(), changed), out))
+}
+
+/// Whether the picture at `path` can be decoded: its size, read from its header (nothing decoded), is in the engine's
+/// bounds. A file whose header says no size is not a picture this app reads.
+fn check_header(path: &Path) -> Result<(), String> {
+    let file = path.display().to_string();
+    let Some((_, w, h)) = gtk::gdk_pixbuf::Pixbuf::file_info(path) else {
+        return Err(trf("{file} is not a picture this app can read", &[("file", file)]));
+    };
+    if w <= 0 || h <= 0 || w as u32 > MAX.0 || h as u32 > MAX.1 {
+        return Err(trf(
+            "{file} is {pw} × {ph} pixels: a picture can be at most {w} × {h}",
+            &[("file", file), ("pw", w.to_string()), ("ph", h.to_string()), ("w", MAX.0.to_string()), ("h", MAX.1.to_string())],
+        ));
     }
+    Ok(())
+}
+
+/// The engine's file for the picture at `path` now, without waiting: Some once it is decoded, None while it still has
+/// to be ([`prepare`]), or why it cannot be shown (remembered, or what its header says).
+pub fn picture_ready(path: &Path) -> Result<Option<PathBuf>, String> {
+    let (key, out) = file_key(path)?;
+    if let Some((_, why)) = refused().iter().find(|(k, _)| *k == key) {
+        return Err(why.clone());
+    }
+    if out.is_file() {
+        return Ok(Some(out));
+    }
+    if let Err(why) = check_header(path) {
+        refused().push((key, why.clone()));
+        return Err(why);
+    }
+    Ok(None)
+}
+
+thread_local! {
+    /// The pictures being decoded now (each once however often it is asked for), and who is told when one is done.
+    static PREPARING: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ON_READY: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Who is told, on the window's thread, each time a picture read by [`prepare_in_background`] is done.
+pub fn on_ready(f: impl Fn() + 'static) {
+    ON_READY.with(|r| *r.borrow_mut() = Some(Box::new(f)));
+}
+
+/// Whether a picture is being read now.
+pub fn preparing() -> bool {
+    PREPARING.with(|p| !p.borrow().is_empty())
+}
+
+/// Reads the picture at `path` into its engine file on a thread of its own (the window never waits for a decode);
+/// `done` gets the outcome on the window's thread.
+pub fn prepare(path: PathBuf, done: impl FnOnce(Result<PathBuf, String>) + 'static) {
+    let (tx, rx) = async_channel::bounded(1);
+    let p = path.clone();
+    let spawned = std::thread::Builder::new().name("cast-picture".into()).spawn(move || {
+        let _ = tx.send_blocking(picture(&p));
+    });
+    if let Err(e) = spawned {
+        done(Err(e.to_string()));
+        return;
+    }
+    gtk::glib::MainContext::default().spawn_local(async move {
+        let r = rx.recv().await.unwrap_or_else(|_| Err(tr("The picture could not be read").to_string()));
+        done(r);
+    });
+}
+
+/// As [`prepare`] for a picture a scene needs now and that is not decoded yet: read once however often it is asked
+/// for; [`on_ready`]'s hook is told when it is done.
+pub fn prepare_in_background(path: &Path) {
+    let new = PREPARING.with(|p| {
+        let mut p = p.borrow_mut();
+        let new = !p.iter().any(|q| q == path);
+        if new {
+            p.push(path.to_path_buf());
+        }
+        new
+    });
+    if !new {
+        return;
+    }
+    let p = path.to_path_buf();
+    prepare(path.to_path_buf(), move |_| {
+        PREPARING.with(|list| list.borrow_mut().retain(|q| *q != p));
+        ON_READY.with(|r| {
+            if let Some(f) = r.borrow().as_ref() {
+                f();
+            }
+        });
+    });
+}
+
+/// The engine's file for the picture at `path` (decoded the first time, kept for the next ones). Its size is checked
+/// from its header before anything is decoded; a file that cannot be shown is remembered. It blocks while it decodes:
+/// the window calls [`prepare`] instead.
+pub fn picture(path: &Path) -> Result<PathBuf, String> {
+    let (key, out) = file_key(path)?;
+    match picture_ready(path) {
+        Ok(Some(out)) => return Ok(out),
+        Ok(None) => {}
+        Err(why) => return Err(why),
+    }
+    let decoded = decode(path, &out);
+    if let Err(why) = &decoded {
+        refused().push((key, why.clone()));
+    }
+    decoded
+}
+
+/// Decodes the picture at `path` (its header already checked) into the engine's file `out`.
+fn decode(path: &Path, out: &Path) -> Result<PathBuf, String> {
     let tex = gdk::Texture::from_filename(path)
         .map_err(|e| trf("{file} is not a picture: {why}", &[("file", path.display().to_string()), ("why", e.to_string())]))?;
     let (w, h) = (tex.width() as u32, tex.height() as u32);
@@ -73,8 +198,8 @@ pub fn picture(path: &Path) -> Result<PathBuf, String> {
     for y in 0..h as usize {
         rgba.extend_from_slice(&bytes[y * stride..y * stride + row]);
     }
-    write_kci(&out, w, h, &rgba).map_err(|e| e.to_string())?;
-    Ok(out)
+    write_kci(out, w, h, &rgba).map_err(|e| e.to_string())?;
+    Ok(out.to_path_buf())
 }
 
 /// The engine's file for a name tag (drawn the first time): a dark band with the accent's bar, the name and, under
@@ -301,6 +426,73 @@ pub fn file_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+
+    /// A PNG's signature and header only (no pixels): what its size says is all that is read of it.
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        // the start of its pixels (a reader learns the size when it gets there), then the end
+        for (kind, data) in [(&b"IDAT"[..], &[0x78u8, 0x9c, 0x03, 0x00][..]), (&b"IEND"[..], &[][..])] {
+            let mut chunk = kind.to_vec();
+            chunk.extend_from_slice(data);
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(&chunk);
+            out.extend_from_slice(&crc32(&chunk).to_be_bytes());
+        }
+        out
+    }
+
+    /// The critic's 12000 × 9000 picture froze the window ~1 s and took 220 MB to be refused with no word of its size:
+    /// now its header is read (nothing decoded), it is refused with its size, and the refusal is remembered while the
+    /// file does not change; one in bounds is read; a file that is no picture says so.
+    #[test]
+    fn a_huge_picture_is_refused_from_its_header_with_its_size_and_remembered() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-huge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let huge = dir.join("enorme.png");
+        std::fs::write(&huge, png_header(12000, 9000)).unwrap();
+        let t = std::time::Instant::now();
+        let e = picture_ready(&huge).unwrap_err();
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "only the header read: {:?}", t.elapsed());
+        let want = trf(
+            "{file} is {pw} × {ph} pixels: a picture can be at most {w} × {h}",
+            &[("file", huge.display().to_string()), ("pw", "12000".into()), ("ph", "9000".into()), ("w", "7680".into()), ("h", "4320".into())],
+        );
+        assert_eq!(e, want);
+        assert_eq!(picture(&huge).unwrap_err(), want, "the same, without decoding");
+        assert!(refused().iter().any(|((p, _, _), _)| *p == huge), "remembered");
+        // a picture in bounds (a real one, 4 × 2): not decoded yet, then read into the engine's file
+        let small = dir.join("small.png");
+        let pb = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, 4, 2).unwrap();
+        pb.fill(0xff00_00ff);
+        pb.savev(&small, "png", &[]).unwrap();
+        assert_eq!(picture_ready(&small), Ok(None), "to be read");
+        let kci = picture(&small).unwrap();
+        assert_eq!(picture_ready(&small), Ok(Some(kci)), "read once, then ready");
+        // a file that is no picture
+        let text = dir.join("nota.png");
+        std::fs::write(&text, "not a picture").unwrap();
+        assert!(picture_ready(&text).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_raw_picture_is_the_header_and_the_pixels_privately() {

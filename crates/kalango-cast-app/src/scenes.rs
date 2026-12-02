@@ -876,8 +876,13 @@ pub fn resolve_source(s: &SceneSource, list: &SourceList) -> Option<Value> {
             of_app().find(|w| !title.is_empty() && &w.title == title).or_else(|| of_app().next()).map(|w| json!({"kind": "window", "id": w.id}))
         }
         SceneSource::Camera { node, .. } => list.cameras.iter().any(|c| &c.node == node).then(|| json!({"kind": "camera", "node": node})),
-        SceneSource::Picture { file } => match crate::layer_images::picture(Path::new(file)) {
-            Ok(p) => Some(json!({"kind": "image", "path": p})),
+        // decoded off the window's thread: one not read yet is read now, in the background (it is there next time)
+        SceneSource::Picture { file } => match crate::layer_images::picture_ready(Path::new(file)) {
+            Ok(Some(p)) => Some(json!({"kind": "image", "path": p})),
+            Ok(None) => {
+                crate::layer_images::prepare_in_background(Path::new(file));
+                None
+            }
             Err(e) => {
                 eprintln!("{e}");
                 None
@@ -960,6 +965,22 @@ pub fn resolve(scene: &SceneDef, list: &SourceList, formats: &[Format], purpose:
         if let SceneSource::Captions { style, size } = l.source {
             layers.extend(caption_layers(l, style, size, formats, purpose)?);
             continue;
+        }
+        // a picture says why it cannot be shown (too large: its size), or that it is being read (never on this thread)
+        if let SceneSource::Picture { file } = &l.source {
+            match crate::layer_images::picture_ready(Path::new(file)) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    crate::layer_images::prepare_in_background(Path::new(file));
+                    return Err(trf("The picture \"{layer}\" is being read: it shows as soon as it is ready", &[("layer", l.title())]));
+                }
+                Err(why) => {
+                    return Err(trf(
+                        "Scene \"{scene}\", layer \"{layer}\": {why}",
+                        &[("scene", scene.name.clone()), ("layer", l.title()), ("why", why)],
+                    ))
+                }
+            }
         }
         let source = resolve_source(&l.source, list)
             .ok_or_else(|| trf("\"{source}\" of the scene \"{name}\" is not on offer now", &[("source", l.title()), ("name", scene.name.clone())]))?;

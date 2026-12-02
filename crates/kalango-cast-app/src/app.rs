@@ -158,6 +158,8 @@ struct UiState {
     on_air: Option<usize>,
     next_scene: Option<usize>,
     pending_switch: Option<usize>,
+    /// The preview was refused while a picture of its scene was being read: asked for again once it is ready.
+    preview_after_picture: bool,
     scene_index: Vec<Option<usize>>,
 }
 
@@ -325,6 +327,7 @@ fn build(application: &gtk::Application) {
             on_air: None,
             next_scene: None,
             pending_switch: None,
+            preview_after_picture: false,
             scene_index: Vec::new(),
         }),
         anim: RefCell::new(Anim {
@@ -429,6 +432,14 @@ impl App {
 
     fn wire(self: &Rc<Self>) {
         self.wire_live_picture();
+        // a picture read in the background is ready: the preview it held back is asked for again
+        let weak = Rc::downgrade(self);
+        crate::layer_images::on_ready(move || {
+            let Some(app) = weak.upgrade() else { return };
+            if std::mem::take(&mut app.st.borrow_mut().preview_after_picture) && !crate::layer_images::preparing() {
+                app.dispatch(Msg::PreviewClicked);
+            }
+        });
         let app = self.clone();
         self.w.record_btn.connect_clicked(move |_| app.on_record_clicked());
         let app = self.clone();
@@ -734,6 +745,8 @@ impl App {
                     Ok(Some((scene, formats))) => json!({"scene": scene, "cursor": cursor, "formats": formats}),
                     Ok(None) => json!({"source": serde_json::to_value(key.source()).unwrap_or(serde_json::Value::Null), "cursor": cursor}),
                     Err(message) => {
+                        // a picture of the scene still being read (never on this thread): the preview comes once it is
+                        self.st.borrow_mut().preview_after_picture = crate::layer_images::preparing();
                         let _ = tx.send_blocking(Msg::PreviewFailed { code: -32000, message, request_id: None });
                         return;
                     }

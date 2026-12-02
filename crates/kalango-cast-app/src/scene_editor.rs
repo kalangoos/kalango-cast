@@ -2324,11 +2324,17 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             let e2 = e.clone();
             dialog.open(window.as_ref(), gtk::gio::Cancellable::NONE, move |r| {
                 if let Some(path) = r.ok().and_then(|f| f.path()) {
-                    // decoded now, so a bad file says so here and not when recording
-                    match crate::layer_images::picture(&path) {
-                        Ok(_) => e2.add_layer(SceneSource::Picture { file: path.to_string_lossy().into_owned() }),
-                        Err(why) => e2.w.details.set_label(&why),
-                    }
+                    // read now (off the window's thread: a large picture never freezes it), so a bad or too large file
+                    // says so here and not when recording
+                    e2.w.details.set_label(tr("Reading the picture…"));
+                    let e3 = e2.clone();
+                    crate::layer_images::prepare(path.clone(), move |r| match r {
+                        Ok(_) => {
+                            e3.w.details.set_label("");
+                            e3.add_layer(SceneSource::Picture { file: path.to_string_lossy().into_owned() });
+                        }
+                        Err(why) => e3.w.details.set_label(&why),
+                    });
                 }
             });
         }),
