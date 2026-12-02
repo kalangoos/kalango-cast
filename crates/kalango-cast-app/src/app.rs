@@ -138,6 +138,10 @@ struct App {
     service: Arc<Mutex<Option<Service>>>,
     /// Starting the app's own service again after it went away (with backoff).
     restarts: RefCell<daemon::Restarts>,
+    /// The app's own service being stopped by force (taken out of `service`): no other is started meanwhile.
+    forced: RefCell<Option<daemon::ForcedStop>>,
+    /// The window looked for its service once already (a running one is adopted only the first time).
+    started_once: Cell<bool>,
     secret: client::Credential,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
@@ -295,6 +299,8 @@ fn build(application: &gtk::Application) {
         socket,
         service: Arc::new(Mutex::new(None)),
         restarts: RefCell::new(daemon::Restarts::default()),
+        forced: RefCell::new(None),
+        started_once: Cell::new(false),
         dialog_enter: Rc::new(Cell::new(false)),
         secret,
         sources_busy: Arc::new(AtomicBool::new(false)),
@@ -457,10 +463,12 @@ impl App {
     /// Starts (or finds) the daemon without blocking the window.
     fn start_service(self: &Rc<Self>) {
         self.dispatch_quiet_connecting();
+        // a service found running is used only at the window's very first start; after that, only its own
+        let adopt = !self.started_once.replace(true);
         let (tx, slot, socket, secret) = (self.tx.clone(), self.service.clone(), self.socket.clone(), self.secret.clone());
         let _ = std::thread::Builder::new().name("cast-service".into()).spawn(move || {
             // the event connection (already waiting) registers the moment this knows the daemon
-            let msg = Service::bring_up(&socket, daemon::find_binary().as_deref(), &secret, &slot);
+            let msg = Service::bring_up(&socket, daemon::find_binary().as_deref(), adopt, &secret, &slot);
             let _ = tx.send_blocking(msg);
         });
     }
@@ -559,18 +567,20 @@ impl App {
                 let _ = self.link.deny_and_block(&token);
             }
             Effect::KillService => {
-                // asked to stop (it finishes the recording), then killed if still there in 5 s; its end is seen by the
-                // watch on the next tick (ServiceExited: said, and started again)
-                let asked = self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::terminate));
-                if asked {
-                    let slot = self.service.clone();
-                    glib::timeout_add_local_once(Duration::from_secs(5), move || {
-                        if let Ok(mut s) = slot.lock() {
-                            if let Some(svc) = s.as_mut() {
-                                svc.kill_now();
-                            }
+                // that very service is taken out of the slot and stopped (asked, then killed through its own Child if
+                // it does not go); its end is seen on the tick (ServiceExited: said, and only then another started)
+                if self.forced.borrow().is_some() {
+                    return;
+                }
+                let Some(svc) = self.service.lock().ok().and_then(|mut s| s.take()) else { return };
+                match daemon::ForcedStop::start(svc, Instant::now(), daemon::ForcedStop::GRACE) {
+                    Ok(f) => *self.forced.borrow_mut() = Some(f),
+                    // not the window's to stop: left as it was
+                    Err(svc) => {
+                        if let Ok(mut s) = self.service.lock() {
+                            *s = Some(svc);
                         }
-                    });
+                    }
                 }
             }
             Effect::StopRecording => {
@@ -639,12 +649,19 @@ impl App {
             }
             why
         });
+        // the one being stopped by force: its own end, and only then another is started
+        let forced_end = self.forced.borrow_mut().as_mut().and_then(|f| f.poll(now));
+        let gone = gone.or_else(|| {
+            forced_end.inspect(|_| {
+                self.forced.borrow_mut().take();
+            })
+        });
         if let Some(why) = gone {
             self.restarts.borrow_mut().gone(now);
             self.dispatch(Msg::ServiceExited(why));
         }
         // (never a second service while the app's own is still there, even frozen: it is waited for, or stopped)
-        let own_alive = self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::started_by_app));
+        let own_alive = self.forced.borrow().is_some() || self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::started_by_app));
         if self.restarts.borrow_mut().due(now) && !own_alive {
             self.start_service();
         }
@@ -669,6 +686,7 @@ impl App {
         // stopped recording)
         if shown && now >= self.next_status.get() && !self.status_busy.swap(true, Ordering::AcqRel) {
             self.next_status.set(now + self.model.borrow().status_wait());
+            self.model.borrow_mut().status_asked = Some(now);
             let (tx, socket, busy, cred) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone(), self.secret.clone());
             let _ = std::thread::Builder::new().name("cast-status".into()).spawn(move || {
                 // (a question not answered counts from when it was asked)
@@ -815,6 +833,8 @@ impl App {
         }
         let (chip, class) = match &m.daemon {
             DaemonState::Connecting => (tr("Service starting…").to_string(), ""),
+            // there, but not answering: never green
+            DaemonState::Ready if m.silent.is_some() => (tr("Service not answering").to_string(), "bad"),
             DaemonState::Ready => (tr("Service ready").to_string(), "ok"),
             DaemonState::Unavailable(_) => (tr("Service unavailable").to_string(), "bad"),
         };

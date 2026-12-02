@@ -416,6 +416,13 @@ pub enum Effect {
     KillService,
 }
 
+/// Whether a message is the app's own service's process seen gone.
+#[derive(Clone, Copy, PartialEq)]
+enum MsgKind {
+    Exited,
+    Other,
+}
+
 /// After how long without an answer the window offers to stop the app's own service.
 pub const KILL_OFFER_AFTER: Duration = Duration::from_secs(20);
 
@@ -471,6 +478,10 @@ pub struct Model {
     pub service_is_ours: bool,
     /// The person asked to stop the service that did not answer: its end is that, not a failure.
     pub stopping_service: bool,
+    /// When the status being answered was asked (the window sets it as it asks).
+    pub status_asked: Option<Instant>,
+    /// The notice says the service is gone or being looked for (it goes when a service answers again).
+    pub service_notice: bool,
     /// What the recording in progress captures, as its status says: (the computer's sound, the microphone).
     pub capture_now: Option<(bool, bool)>,
 }
@@ -504,6 +515,8 @@ impl Default for Model {
             silent_polls: 0,
             service_is_ours: false,
             stopping_service: false,
+            status_asked: None,
+            service_notice: false,
             capture_now: None,
         }
     }
@@ -745,11 +758,21 @@ impl Model {
     }
 
     fn apply(&mut self, msg: Msg) -> Vec<Effect> {
+        let msg_kind = if matches!(msg, Msg::ServiceExited(_)) { MsgKind::Exited } else { MsgKind::Other };
         match msg {
-            Msg::DaemonReady => self.daemon = DaemonState::Ready,
+            Msg::DaemonReady => {
+                self.daemon = DaemonState::Ready;
+                // what was said of the service being gone is over
+                if std::mem::take(&mut self.service_notice) {
+                    self.notice = None;
+                }
+            }
             Msg::DaemonUnavailable(why) | Msg::ServiceExited(why) if self.stopping_service => {
-                // the service the person asked to stop is gone: that is what was asked
-                self.stopping_service = false;
+                // the service the person asked to stop is gone: that is what was asked (said until its process is seen
+                // gone: no later word of it, a signal it was sent, takes this one's place)
+                if matches!(msg_kind, MsgKind::Exited) {
+                    self.stopping_service = false;
+                }
                 self.daemon = DaemonState::Unavailable(why);
                 self.handler = false;
                 self.requests.clear();
@@ -762,13 +785,19 @@ impl Model {
                     self.own_request = None;
                     self.approving = None;
                 }
-                self.notice = Some(match path {
-                    Some(path) => trf(
-                        "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed). It is being started again.",
-                        &[("path", path)],
-                    ),
-                    None => tr("The recording service that did not answer was stopped. It is being started again.").to_string(),
-                });
+                // (the second word of it, with the recording already cleared, keeps the first, which named the file)
+                match path {
+                    Some(path) => {
+                        self.notice = Some(trf(
+                            "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed). It is being started again.",
+                            &[("path", path)],
+                        ))
+                    }
+                    None if self.notice.as_deref().is_none_or(|n| !n.contains('/')) => {
+                        self.notice = Some(tr("The recording service that did not answer was stopped. It is being started again.").to_string())
+                    }
+                    None => {}
+                }
             }
             Msg::DaemonUnavailable(why) => {
                 self.daemon = DaemonState::Unavailable(why.clone());
@@ -785,6 +814,10 @@ impl Model {
                         ),
                         None => trf("The recording service stopped answering: {why}", &[("why", why)]),
                     });
+                } else if self.notice.is_none() || self.service_notice {
+                    // why it is not there now (another program in its place, not running…), until one answers
+                    self.notice = Some(trf("The recording service is not available ({why}): it is looked for again.", &[("why", why)]));
+                    self.service_notice = true;
                 }
             }
             Msg::ServiceExited(why) => {
@@ -807,6 +840,7 @@ impl Model {
                             self.fail(trf("The recording service stopped ({why}). The service is being started again.", &[("why", why)]));
                         } else {
                             self.notice = Some(trf("The recording service stopped ({why}): it is being started again.", &[("why", why)]));
+                            self.service_notice = true;
                         }
                     }
                 }
@@ -1060,6 +1094,13 @@ impl Model {
                 }
             }
             Msg::Status(v) => {
+                // the status is the truth, never an event: a recording the service was said (pushed) to have started
+                // before this status was asked, and that the status says is not running, is not shown as recording (a
+                // program at the socket that pushes a made-up "recording_started" does not keep a REC up)
+                let not_running = v["recording"].as_bool() == Some(false) && v["starting"].as_bool() != Some(true);
+                if not_running && self.service_recording.as_ref().is_some_and(|(_, at)| self.status_asked.is_some_and(|asked| *at <= asked)) {
+                    self.service_recording = None;
+                }
                 // what the recording in progress captures (ours or another program's), for the Mixer
                 self.capture_now = match (v["captures_desktop"].as_bool(), v["captures_mic"].as_bool()) {
                     (Some(d), Some(m)) if v["recording"].as_bool() != Some(false) => Some((d, m)),
@@ -1365,12 +1406,42 @@ mod tests {
         k.update(Msg::ServiceExited("signal 15".into()));
         assert!(!k.indicator().1 && !matches!(k.phase, Phase::Error(_)), "{:?}", k.phase);
         assert!(k.notice.as_deref().is_some_and(|n| n.contains("/v/aula.mp4")), "{:?}", k.notice);
+        // its socket gone first (status refused), then its process seen gone, killed: still the true word, the file named
+        let mut k = m.clone();
+        k.update(Msg::DaemonUnavailable("not running".into()));
+        assert!(k.stopping_service, "until its process is seen gone");
+        k.update(Msg::ServiceExited("signal 9".into()));
+        assert!(!k.stopping_service);
+        let n = k.notice.clone().unwrap_or_default();
+        assert!(n.contains("/v/aula.mp4") && !n.contains("signal 9") && !matches!(k.phase, Phase::Error(_)), "{n}");
         m.stopping_service = false;
         // it answers again: as before
         m.update(Msg::Status(json!({"recording": true, "path": "/v/aula.mp4"})));
         assert!(m.silent.is_none() && m.status_wait().is_zero());
         assert_ne!(m.indicator().0, tr("REC · the service is not answering…"));
         assert!(m.indicator().1);
+    }
+
+    /// The status is the truth over a pushed event: a "recording_started" that the status asked afterwards does not
+    /// confirm leaves no REC up; one pushed after the status was asked (it may have just started) stays until the next.
+    #[test]
+    fn the_status_wins_over_a_pushed_recording() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::ServiceRecording { path: "/v/fake.mp4".into(), at: t0 });
+        assert!(m.indicator().1);
+        m.status_asked = Some(t0 + Duration::from_millis(500));
+        m.update(Msg::Status(json!({"recording": false})));
+        assert!(!m.indicator().1, "a made-up recording does not stay");
+        // asked before the push: the push may be newer, it stays until a status asked after it
+        m.update(Msg::ServiceRecording { path: "/v/new.mp4".into(), at: t0 + Duration::from_secs(1) });
+        m.update(Msg::Status(json!({"recording": false})));
+        assert!(m.indicator().1, "a status older than the push decides nothing");
+        m.status_asked = Some(t0 + Duration::from_secs(2));
+        m.update(Msg::Status(json!({"recording": false, "starting": true})));
+        assert!(m.indicator().1, "still starting");
+        m.update(Msg::Status(json!({"recording": false})));
+        assert!(!m.indicator().1);
     }
 
     /// A paused recording is said to be paused: the preview, and (in the window) the Mixer.
@@ -1413,11 +1484,15 @@ mod tests {
         assert!(!m.indicator().1);
         let Phase::Error(e) = &m.phase else { panic!("{:?}", m.phase) };
         assert!(e.contains("/v/outro.mp4"), "{e}");
-        // nothing recording: a notice only
+        // nothing recording: a notice only; then why it is still not there; gone once a service answers
         let mut m = ready();
         m.update(Msg::ServiceExited("signal 9".into()));
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.notice.as_deref().is_some_and(|n| n.contains("signal 9")));
+        m.update(Msg::DaemonUnavailable("another program in its place".into()));
+        assert!(m.notice.as_deref().is_some_and(|n| n.contains("another program in its place")), "{:?}", m.notice);
+        m.update(Msg::DaemonReady);
+        assert_eq!(m.notice, None);
         // a service that stops answering (not ours to watch): the indicator goes too
         let mut m = ready();
         m.update(Msg::ServiceRecording { path: "/v/x.mp4".into(), at: now });

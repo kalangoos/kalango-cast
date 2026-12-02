@@ -159,6 +159,48 @@ impl Restarts {
     }
 }
 
+/// The stop by force of the app's own service that stopped answering, bound to that very process: the [`Service`] is
+/// taken out of the app's slot into this (no new service is started while it is here, and nothing here ever reaches
+/// another process). It is asked to stop as on SIGTERM and let run again (SIGCONT: a stopped process takes no other
+/// signal) so it finishes its recording; if it is still there after `grace`, it is killed through its own `Child` (an
+/// unreaped child's pid is never another's).
+pub struct ForcedStop {
+    svc: Service,
+    deadline: Instant,
+    killed: bool,
+}
+
+impl ForcedStop {
+    /// How long the service has to finish before it is killed.
+    pub const GRACE: Duration = Duration::from_secs(5);
+
+    /// Starts stopping `svc` (asked at `now`): None, with the service given back, when the app did not start it.
+    pub fn start(svc: Service, now: Instant, grace: Duration) -> Result<ForcedStop, Service> {
+        let Some(child) = &svc.child else { return Err(svc) };
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: kill(2) of our own child (not reaped: its pid is still its own) with plain signal numbers
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+            libc::kill(pid, libc::SIGCONT);
+        }
+        Ok(ForcedStop { svc, deadline: now + grace, killed: false })
+    }
+
+    /// At `now`: how the process ended, once it did (then this is over); killed (once) when the grace has run out.
+    pub fn poll(&mut self, now: Instant) -> Option<String> {
+        if let Some(why) = self.svc.exited() {
+            return Some(why);
+        }
+        if now >= self.deadline && !self.killed {
+            self.killed = true;
+            if let Some(child) = self.svc.child.as_mut() {
+                let _ = child.kill();
+            }
+        }
+        None
+    }
+}
+
 /// The service as the app sees it; dropping it stops the daemon if the app started it.
 pub struct Service {
     child: Option<Child>,
@@ -191,8 +233,19 @@ impl Service {
     }
 
     /// Uses the daemon on `socket` if there is one, otherwise starts `binary` on it and waits until it answers.
+    #[cfg(test)]
     pub fn ensure_running(socket: &Path, binary: Option<&Path>) -> Result<Service, String> {
-        if let Some(found) = client::probe(socket, None, Duration::from_secs(2)) {
+        Service::ensure_running_as(socket, binary, true)
+    }
+
+    /// [`Service::ensure_running`], adopting a service found at the socket only with `adopt` (the window's very first
+    /// start). Without it (the window's own service went away, or the one it used did) whatever answers at the socket is
+    /// never used, whoever it says it is: the window starts its own (with the secret pair) once the place is free.
+    pub fn ensure_running_as(socket: &Path, binary: Option<&Path>, adopt: bool) -> Result<Service, String> {
+        if !adopt && UnixStream::connect(socket).is_ok() {
+            return Err(tr("Another program answers in the recording service's place: Kalango Cast does not use it, and starts its own service once the place is free").to_string());
+        }
+        if let Some(found) = client::probe(socket, None, Duration::from_secs(2)).filter(|_| adopt) {
             // a daemon the app did not start: the one that answered now is the one it talks to from now on
             return Ok(Service { child: None, secret: None, owner: None, daemon: Some(found) });
         }
@@ -237,8 +290,8 @@ impl Service {
     /// when the app started it: the app registers as the consent handler right after the daemon answers (a daemon the
     /// app started holds every recording request until then, and never prints their codes). Blocking: run it off the
     /// main loop. The service goes to `slot`; the message is what the window is told.
-    pub fn bring_up(socket: &Path, binary: Option<&Path>, cred: &client::Credential, slot: &std::sync::Mutex<Option<Service>>) -> Msg {
-        match Service::ensure_running(socket, binary) {
+    pub fn bring_up(socket: &Path, binary: Option<&Path>, adopt: bool, cred: &client::Credential, slot: &std::sync::Mutex<Option<Service>>) -> Msg {
+        match Service::ensure_running_as(socket, binary, adopt) {
             Ok(svc) => {
                 crate::say!(
                     "kalango-cast-app: {}",
@@ -272,29 +325,6 @@ impl Service {
             (None, Some(s)) => trf("kalango-castd was ended by signal {signal}", &[("signal", s.to_string())]),
             _ => tr("kalango-castd ended").to_string(),
         })
-    }
-
-    /// The app's own service, frozen (it stopped answering): asked to stop as on SIGTERM, and let run again (SIGCONT)
-    /// so it can (a stopped process takes no signal but SIGKILL): it finishes the recording and goes. False when the
-    /// app did not start it (not its to stop).
-    pub fn terminate(&self) -> bool {
-        let Some(child) = &self.child else { return false };
-        let pid = child.id() as libc::pid_t;
-        // SAFETY: kill(2) of our own child (not reaped: its pid is still its own) with plain signal numbers
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-            libc::kill(pid, libc::SIGCONT);
-        }
-        true
-    }
-
-    /// The app's own service, still there after [`Service::terminate`]: killed.
-    pub fn kill_now(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-            }
-        }
     }
 
     /// Stops the daemon if the app started it: SIGTERM (it finishes the recording and removes its socket), then a
@@ -362,7 +392,43 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
+    /// Ends the test thread's watch when the test ends.
+    struct Watch(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    thread_local! {
+        static WATCH: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A test that hangs fails the run instead of blocking it: past 120 s the binary says which and aborts.
+    fn watch() {
+        WATCH.with(|w| {
+            if w.borrow().is_some() {
+                return;
+            }
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (d2, name) = (done.clone(), std::thread::current().name().unwrap_or("?").to_string());
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(120);
+                while !d2.load(std::sync::atomic::Ordering::Acquire) {
+                    if Instant::now() >= end {
+                        eprintln!("{name}: still running after 120 s: the tests are stopped (a hang fails)");
+                        std::process::abort();
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            *w.borrow_mut() = Some(Watch(done));
+        });
+    }
+
     fn scratch(name: &str) -> PathBuf {
+        watch();
         let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -636,6 +702,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// After the window's own service went away, whatever answers at the socket is never adopted (round 22: a program
+    /// listening there was taken for the running service): refused, nothing started over it; once the place is free,
+    /// the window's own is started. At the very first start, a running service is still used (and checked).
+    #[test]
+    fn after_its_own_went_away_the_window_never_adopts_what_answers() {
+        let dir = scratch("no-adopt");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = rpc::bind(&sock).unwrap();
+        let d = Arc::new(Daemon::default());
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let e = Service::ensure_running_as(&sock, Some(Path::new("/nonexistent/castd")), false).err().expect("refused");
+        assert_eq!(e, tr("Another program answers in the recording service's place: Kalango Cast does not use it, and starts its own service once the place is free"));
+        let first = Service::ensure_running_as(&sock, None, true).unwrap();
+        assert!(!first.started_by_app() && first.credential().daemon.is_some(), "the first start uses a running service");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A service of the app as a test makes it: `script` run by bash, the pair given as for the real one.
+    fn own(dir: &Path, script: &str) -> Service {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg("-c").arg(script).arg(dir.join("x"));
+        let (child, handshake) = spawn_with_secret(&mut cmd, Duration::from_millis(50)).unwrap();
+        let pid = child.id();
+        Service { child: Some(child), secret: None, owner: handshake.map(|(_, o)| o), daemon: Some((pid, 0)) }
+    }
+
+    fn poll_until_gone(f: &mut ForcedStop, within: Duration) -> (String, Duration) {
+        let t = Instant::now();
+        loop {
+            if let Some(why) = f.poll(Instant::now()) {
+                return (why, t.elapsed());
+            }
+            assert!(t.elapsed() < within, "never went");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A frozen service (SIGSTOP) asked to stop goes at once, by its SIGTERM (it can finish its file), not by the kill
+    /// at the end of the grace: the SIGCONT lets it take the SIGTERM.
+    #[test]
+    fn a_frozen_service_asked_to_stop_ends_on_its_sigterm() {
+        let dir = scratch("frozen-stop");
+        let svc = own(&dir, "trap 'echo -n bye > \"$0.bye\"; exit 0' TERM; while :; do sleep 0.05; done");
+        let pid = svc.child.as_ref().unwrap().id() as libc::pid_t;
+        std::thread::sleep(Duration::from_millis(200));
+        // SAFETY: kill(2) of our own live child
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        let mut f = ForcedStop::start(svc, Instant::now(), Duration::from_secs(20)).ok().unwrap();
+        let (why, took) = poll_until_gone(&mut f, Duration::from_secs(10));
+        assert_eq!(why, trf("kalango-castd exited with code {code}", &[("code", "0".into())]), "a clean exit, not a kill");
+        assert!(took < Duration::from_secs(5), "at once, not after the grace: {took:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("x.bye")).unwrap(), "bye", "its SIGTERM handler ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The kill at the end of the grace reaches only the service being stopped: another one (the new service the app
+    /// started meanwhile, round 22's race) is never touched; and one that does not leave on SIGTERM is killed.
+    #[test]
+    fn the_forced_stop_kills_only_its_own_service() {
+        let dir = scratch("forced-race");
+        let stubborn = own(&dir, "trap '' TERM; while :; do sleep 0.05; done");
+        let mut next = own(&dir, "sleep 30");
+        let t = Instant::now();
+        let mut f = ForcedStop::start(stubborn, t, Duration::from_millis(300)).ok().unwrap();
+        let (why, took) = poll_until_gone(&mut f, Duration::from_secs(10));
+        assert_eq!(why, trf("kalango-castd was ended by signal {signal}", &[("signal", libc::SIGKILL.to_string())]));
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        // polled again (as the window's tick does) long after: nothing more
+        assert_eq!(f.poll(t + Duration::from_secs(60)), None);
+        assert_eq!(next.exited(), None, "the other service still runs");
+        // a service the app did not start is never stopped
+        let theirs = Service { child: None, secret: None, owner: None, daemon: Some((1, 1)) };
+        assert!(ForcedStop::start(theirs, t, Duration::ZERO).is_err());
+        next.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_daemon_that_never_says_ready_gets_no_secret_and_the_app_times_out() {
         let dir = scratch("never-ready");
@@ -747,7 +891,7 @@ mod tests {
         let link = client::spawn_events(sock.clone(), tx, cred.clone());
         let slot = std::sync::Mutex::new(None);
         let t0 = Instant::now();
-        let ready = Service::bring_up(&sock, Some(&bin), &cred, &slot);
+        let ready = Service::bring_up(&sock, Some(&bin), true, &cred, &slot);
         let up = t0.elapsed();
         assert!(matches!(ready, Msg::DaemonReady), "{ready:?}");
         assert!(slot.lock().unwrap().as_ref().is_some_and(Service::started_by_app));
