@@ -301,6 +301,8 @@ pub enum Event {
         what: String,
         token: String,
         request_id: String,
+        /// How long it stays valid from now (a request handed over again has less than a new one).
+        ttl: Duration,
     },
     /// A held request was replaced by a different one before it was answered (its code is dead).
     ConsentSuperseded {
@@ -511,7 +513,6 @@ struct Core {
     /// The daemon has a handler secret (the app started it): consent events go to the handler only, never to the hook.
     handler_only: AtomicBool,
     hook: Option<Hook>,
-    ttl: Duration,
     next_id: AtomicU64,
     /// The daemon is exiting: no new recording starts.
     shutting_down: AtomicBool,
@@ -529,7 +530,6 @@ impl Default for Core {
             handler_set: std::sync::Condvar::new(),
             handler_only: AtomicBool::new(false),
             hook: None,
-            ttl: CONSENT_TTL,
             next_id: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             changed: std::sync::Condvar::new(),
@@ -559,7 +559,7 @@ impl Core {
     fn push_to_handler(&self, e: &Event) -> bool {
         let mut slot = lock(&self.handler);
         let Some(h) = slot.as_ref() else { return false };
-        let note = json!({"jsonrpc": "2.0", "method": "event", "params": event_json(e, self.ttl)});
+        let note = json!({"jsonrpc": "2.0", "method": "event", "params": event_json(e)});
         let sent = writeln!(lock(&h.out), "{note}").is_ok();
         if !sent {
             *slot = None;
@@ -670,9 +670,6 @@ impl Daemon {
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
-        if let Some(core) = Arc::get_mut(&mut self.core) {
-            core.ttl = limits.ttl;
-        }
         self
     }
 
@@ -763,6 +760,8 @@ impl Daemon {
                 what: p.what.clone(),
                 token: p.token.clone(),
                 request_id: p.id.clone(),
+                // what it has left, not a new request's whole time: the window shows what the daemon honours
+                ttl: self.limits.ttl.saturating_sub(p.created.elapsed()),
             })
         });
         if let Some(e) = waiting {
@@ -807,9 +806,9 @@ fn no_handler() -> RpcError {
     (NO_HANDLER, tr("Kalango Cast, which asks the person, is not connected to the recording service: nothing will be recorded").to_string())
 }
 
-fn event_json(e: &Event, ttl: Duration) -> Value {
+fn event_json(e: &Event) -> Value {
     match e {
-        Event::ConsentRequested { what, token, request_id } => {
+        Event::ConsentRequested { what, token, request_id, ttl } => {
             json!({"type": "consent_requested", "request_id": request_id, "what": what, "token": token, "ttl_s": ttl.as_secs()})
         }
         Event::ConsentSuperseded { request_id } => json!({"type": "consent_superseded", "request_id": request_id}),
@@ -1172,7 +1171,7 @@ impl Daemon {
                         wrong: 0,
                         restored: false,
                     });
-                    events.push(Event::ConsentRequested { what: what.clone(), token, request_id: id });
+                    events.push(Event::ConsentRequested { what: what.clone(), token, request_id: id, ttl: self.limits.ttl });
                 }
             }
             // the id, and the seconds the request has left, travel in the error's data (see `handle_from`)
@@ -1251,7 +1250,7 @@ impl Daemon {
             *slot = None;
             return Err(invalid());
         }
-        if p.token != token {
+        if !ct_eq(p.token.as_bytes(), token.as_bytes()) {
             p.wrong += 1;
             if p.wrong >= MAX_WRONG_CODES {
                 *slot = None;
@@ -1267,7 +1266,8 @@ impl Daemon {
         let token = params.get("token").and_then(|t| t.as_str()).ok_or((-32602, "token".to_string()))?;
         let mut slot = lock(&self.pending);
         match slot.as_ref() {
-            Some(p) if p.token == token && p.created.elapsed() <= self.limits.ttl => {
+            // only the code of the request held now: a stale one (of a request this one replaced) denies nothing
+            Some(p) if ct_eq(p.token.as_bytes(), token.as_bytes()) && p.created.elapsed() <= self.limits.ttl => {
                 *slot = None;
                 Ok(json!({"denied": true}))
             }
@@ -2905,6 +2905,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A "no" is for the request whose code it carries: a stale code (of a request that another one replaced since, as
+    /// when the person denies what the dialog showed a moment ago) neither drops nor touches the request held now.
+    #[test]
+    fn a_deny_with_a_stale_code_does_not_drop_the_request_that_replaced_it() {
+        let dir = scratch("deny-stale");
+        let (d, _log) = spawned_daemon();
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        let (asker, _a) = conn(2, my_uid());
+        call_from(&d, &asker, "record.start", start_params(&dir.join("a.mp4")));
+        let old = next_event(&mut ui_in)["token"].as_str().unwrap().to_string();
+        let b = call_from(&d, &asker, "record.start", start_params(&dir.join("b.mp4")));
+        assert_eq!(next_event(&mut ui_in)["type"], "consent_superseded");
+        let new = next_event(&mut ui_in);
+        assert_eq!(new["request_id"], b["error"]["data"]["request_id"]);
+        // the stale "no"
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": old}))["error"]["code"], -32002);
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.id == new["request_id"].as_str().unwrap()), "the new request is still held");
+        // and it is still the person's to answer
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": new["token"]}))["result"]["approved"], true);
+        // the same on a daemon without a handler (the terminal)
+        let (d, log) = daemon(Consent::Ask);
+        start(&d, &start_params(&dir.join("a.mp4")));
+        let old = token_of(&log);
+        start(&d, &start_params(&dir.join("b.mp4")));
+        let new = token_of(&log);
+        assert_eq!(call(&d, "consent.deny", json!({"token": old}))["error"]["code"], -32002);
+        assert_eq!(approve(&d, &new)["result"]["approved"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn only_the_daemons_own_user_can_register_and_only_one_handler_at_a_time() {
         let (d, _log) = spawned_daemon();
@@ -3283,11 +3314,19 @@ mod tests {
         assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
         assert_eq!(r["error"]["data"]["request_id"], ev["request_id"]);
         assert!(log.lock().unwrap().is_empty(), "the terminal heard nothing: {:?}", log.lock().unwrap());
-        // the handler's connection drops and it registers again: the held request is handed over again
+        // the handler's connection drops and it registers again: the held request is handed over again, with the time
+        // it has left (not a new request's whole time)
+        assert_eq!(ev["ttl_s"], 120, "a new request: its whole time");
         d.connection_closed(1);
+        let left = |d: &Daemon| lock(&d.pending).as_ref().map(|p| Duration::from_secs(120).saturating_sub(p.created.elapsed()).as_secs()).unwrap();
+        lock(&d.pending).as_mut().unwrap().created -= Duration::from_secs(50);
+        let expected = left(&d);
         let (ui2, mut ui2_in) = conn(2, my_uid());
         assert_eq!(reg(&d, &ui2, Some(SECRET))["result"]["registered"], true);
-        assert_eq!(next_event(&mut ui2_in)["token"], ev["token"]);
+        let again = next_event(&mut ui2_in);
+        assert_eq!(again["token"], ev["token"]);
+        assert!((expected.saturating_sub(1)..=expected).contains(&again["ttl_s"].as_u64().unwrap()), "{again} vs {expected}");
+        assert!(again["ttl_s"].as_u64().unwrap() <= 70, "{again}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
