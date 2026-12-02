@@ -421,6 +421,16 @@ impl Responsive {
 
 /// A page in a vertical scroll: on short or narrow windows (where columns stack) it scrolls instead of growing the
 /// window; never sideways.
+/// `w` filling a box whose size never comes from it: a live picture's natural size is its frames' (1920 × 1080),
+/// which would otherwise grow the box it is in, and the page with it, while it shows.
+pub(crate) fn unmeasured(w: &impl IsA<gtk::Widget>) -> gtk::Overlay {
+    let o = gtk::Overlay::new();
+    // (an empty box: it asks for no room and wants no more than it gets, so the box around decides)
+    o.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+    o.add_overlay(w);
+    o
+}
+
 fn page_scroll(page: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).hexpand(true).child(page).build()
 }
@@ -761,7 +771,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     preview_stack.add_named(&pv, Some("empty"));
     let preview_picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
     preview_picture.add_css_class("program-picture");
-    preview_stack.add_named(&preview_picture, Some("live"));
+    preview_stack.add_named(&unmeasured(&preview_picture), Some("live"));
     // while recording scenes, the one picked to go next: its layout (what it shows and where)
     let next_scene = gtk::DrawingArea::builder().hexpand(true).vexpand(true).build();
     next_scene.add_css_class("next-scene");
@@ -858,7 +868,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     );
     let program_picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
     program_picture.add_css_class("program-picture");
-    program_stack.add_named(&program_picture, Some("live"));
+    program_stack.add_named(&unmeasured(&program_picture), Some("live"));
     program_stack.set_visible_child_name("empty");
     program_box.append(&program_stack);
     program_col.append(&program_box);
@@ -1399,7 +1409,7 @@ button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 
 .studio-center { padding: 13px 16px 16px 16px; }
 .preview-box { border-radius: 6px; border: 2px solid @k_accent; background: @k_panel; }
 .program-box { border-radius: 6px; border: 2px solid @k_border; background: @k_panel; }
-.on-air { font-size: 10px; font-weight: 700; color: @k_accent_fg; background: @k_dim; border-radius: 4px; padding: 3px 6px; }
+.on-air { font-size: 10px; font-weight: 700; color: @k_accent_fg; background: @k_dim; border-radius: 4px; padding: 0 6px; min-height: 18px; }
 .studio-panel { border-radius: 8px; background: @k_surface; border: 1px solid @k_border; }
 .studio-panel-head { min-height: 28px; padding: 8px 12px 8px 13px; }
 .studio-panel-body { padding: 4px 13px 14px 13px; }

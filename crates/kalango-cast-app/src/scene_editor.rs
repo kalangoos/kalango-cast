@@ -1368,7 +1368,6 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     line_height(&st, 15);
     program.append(&st);
     let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Fill).can_shrink(true).build();
-    picture.set_size_request(STAGE.0 as i32, STAGE.1 as i32);
     let stage = gtk::DrawingArea::builder().focusable(true).build();
     stage.set_content_width(STAGE.0 as i32);
     stage.set_content_height(STAGE.1 as i32);
@@ -1376,7 +1375,10 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     stage_box.add_css_class("plan-canvas");
     stage_box.set_halign(gtk::Align::Start);
     stage_box.set_valign(gtk::Align::Start);
-    stage_box.set_child(Some(&picture));
+    // (the live picture's frames never size the stage: 760 × 428 whatever it shows)
+    let live = crate::studio::unmeasured(&picture);
+    live.set_size_request(STAGE.0 as i32, STAGE.1 as i32);
+    stage_box.set_child(Some(&live));
     stage_box.add_overlay(&stage);
     let preview_btn = {
         let inner = hbox(6);

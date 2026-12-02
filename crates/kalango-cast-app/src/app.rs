@@ -346,10 +346,18 @@ fn build(application: &gtk::Application) {
     // a check of the screens against the design: where every text is, in window coordinates (one JSON line each)
     if let Some(path) = std::env::var_os("KALANGO_CAST_DUMP_LAYOUT") {
         let window = app.w.window.clone();
+        let again = (window.clone(), path.clone());
         glib::timeout_add_seconds_local_once(4, move || {
             let mut out = String::new();
             dump_labels(window.upcast_ref(), &window, &mut out);
             let _ = std::fs::write(path, out);
+        });
+        // and again on SIGUSR1 (a check in another state: recording, a preview showing)
+        glib::unix_signal_add_local(libc::SIGUSR1, move || {
+            let mut out = String::new();
+            dump_labels(again.0.upcast_ref(), &again.0, &mut out);
+            let _ = std::fs::write(&again.1, out);
+            glib::ControlFlow::Continue
         });
     }
 }
