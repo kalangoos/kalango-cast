@@ -2987,7 +2987,7 @@ mod tests {
     fn the_end_waits_for_the_answer_on_the_wire() {
         use std::io::Write as _;
         let dir = scratch("answer-on-the-wire");
-        let sock = dir.join("cast.sock");
+        let sock = dir.join("kalango").join("cast.sock");
         let stopped = Arc::new(AtomicUsize::new(0));
         let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), stop_takes: Duration::from_millis(100), ..Fake::default() };
         let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
@@ -2996,7 +2996,8 @@ mod tests {
         d.answer_delay = Duration::from_millis(300);
         let d = Arc::new(d);
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
-        let listener = UnixListener::bind(&sock).unwrap();
+        // the daemon's own socket (each piece of a request says who sent it, from the first byte)
+        let listener = bind(&sock).unwrap();
         let d2 = d.clone();
         std::thread::spawn(move || d2.serve(listener));
         let mut c = UnixStream::connect(&sock).unwrap();
