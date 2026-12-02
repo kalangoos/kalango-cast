@@ -3004,7 +3004,8 @@ mod tests {
         assert!(lock(&slot).is_none() && lock(&sound).is_none());
     }
 
-    /// Stopping the recording ends its live: the connection to the platform closes, then the file is finished.
+    /// Stopping the recording ends its live: the connection to the platform closes, then the file is finished at the
+    /// time it stopped (a recording paused at 2 s ends there, however long ending the live took).
     #[test]
     fn stopping_the_recording_ends_its_live() {
         use std::io::Read as _;
@@ -3021,24 +3022,28 @@ mod tests {
         let sound: LiveSound = Arc::new(Mutex::new(Some(LiveSoundTap { tx: live.tap(), pool: pcm_pool, recycle: pcm_recycle })));
         let slot = Mutex::new(Some(live));
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(4);
+        // the writer says what came, in order
+        let (said_tx, said_rx) = mpsc::channel();
         let writer = std::thread::spawn(move || {
-            let mut saw_live_end = false;
             while let Ok(m) = mux_rx.recv() {
                 match m {
-                    MuxMsg::Live(None) => saw_live_end = true,
-                    MuxMsg::Finish => break,
+                    MuxMsg::Live(None) => said_tx.send("live ended".to_string()).unwrap(),
+                    MuxMsg::EndAt(ns) => said_tx.send(format!("end at {:.1} s", ns as f64 / 1e9)).unwrap(),
+                    MuxMsg::Finish => {
+                        said_tx.send("finish".to_string()).unwrap();
+                        break;
+                    }
                     _ => {}
                 }
             }
-            if saw_live_end {
-                Ok(Summary::default())
-            } else {
-                Err("the live was not ended before the file".into())
-            }
+            Ok(Summary::default())
         });
         let t0 = Instant::now();
-        let clock = MediaClock::with_origin(monotonic_ns());
-        assert!(finish_recording(&slot, &sound, &Pauses::default(), &clock, &mux_tx, Some(writer)).is_ok(), "the live ended, then the file");
+        let clock = MediaClock::with_origin(monotonic_ns().saturating_sub(6_000_000_000));
+        let pauses = Pauses::default();
+        pauses.pause(clock.origin_ns() + 2_000_000_000);
+        assert!(finish_recording(&slot, &sound, &pauses, &clock, &mux_tx, Some(writer)).is_ok());
+        assert_eq!(said_rx.try_iter().collect::<Vec<_>>(), ["live ended", "end at 2.0 s", "finish"], "the live ended, then the file at the pause");
         assert!(t0.elapsed() < Duration::from_secs(4), "bounded");
         let mut b = [0u8; 4096];
         let closed = (0..20).any(|_| matches!(platform.read(&mut b), Ok(0) | Err(_)));
