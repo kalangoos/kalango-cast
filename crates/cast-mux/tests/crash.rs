@@ -32,6 +32,15 @@ fn config() -> Config {
     }
 }
 
+/// Waits until no one holds the recording lock of `path` any more. Its writer is gone, but a process another test
+/// starts at that moment (an ffprobe) holds a copy of every descriptor, and with it the lock, until it runs its program.
+fn released(path: &Path) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while cast_mux::being_recorded(&std::fs::File::open(path).unwrap()) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Writes `seconds` of 60 fps video (a keyframe every 2 s) and two 20 ms Opus tracks; returns the writer unfinished.
 fn record(path: &Path, seconds: u64) -> Writer {
     let mut w = Writer::create(path, &config(), true).unwrap();
@@ -264,6 +273,7 @@ fn an_interrupted_recording_is_finished_and_its_torn_tail_kept() {
 fn an_unfinished_recording_without_a_torn_tail_is_only_indexed() {
     let p = scratch("unfinished-for-recovery.mp4");
     drop(record(&p, 7));
+    released(&p);
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-none");
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
     assert_eq!((r.cut_bytes, r.kept.clone()), (0, None));
@@ -298,6 +308,7 @@ fn recovery_refuses_what_is_not_an_interrupted_recording_of_ours() {
 
     let target = scratch("link-target.mp4");
     drop(record(&target, 3));
+    released(&target);
     let link = scratch("link.mp4");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     assert!(cast_mux::recover::finish_interrupted(&link, &keep).is_err(), "a link is never followed");
@@ -334,12 +345,7 @@ fn a_recording_being_written_is_left_alone() {
     assert!(cast_mux::open_replacement(&p).is_err(), "nor replaces it");
     assert!(std::fs::read(&p).unwrap() == before, "untouched");
     drop(w);
-    // (a process another test starts at this moment, ffprobe, holds a copy of the descriptor until it runs its program,
-    // and with it the lock: wait for that to pass)
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while cast_mux::being_recorded(&std::fs::File::open(&p).unwrap()) && std::time::Instant::now() < until {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    released(&p);
     assert!(cast_mux::recover::check(&p).unwrap().is_some(), "its writer is gone: an interrupted recording");
     assert!(cast_mux::recover::finish_interrupted(&p, &keep).is_ok());
     assert!(inspect_file(&p).unwrap().has_mfra);
@@ -351,6 +357,7 @@ fn recovery_refuses_a_file_with_two_names() {
     let p = scratch("two-names.mp4");
     let other = scratch("two-names-other.mp4");
     drop(record(&p, 3));
+    released(&p);
     std::fs::hard_link(&p, &other).unwrap();
     let before = std::fs::read(&p).unwrap();
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-two-names");
@@ -383,6 +390,7 @@ fn an_interrupted_iso_sound_track_is_recovered() {
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-iso");
     let p = scratch("aula · ISO microfone.mp4");
     drop(record_sound(&p, 7));
+    released(&p);
     let before = cast_mux::recover::check(&p).unwrap().expect("an interrupted recording of ours, with no video track");
     assert!(before.is_ours() && before.video().is_none() && before.movie_duration_ms == 0, "{before:?}");
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
@@ -407,6 +415,7 @@ fn an_interrupted_iso_sound_track_is_recovered() {
     // another program's sound-only file: the same bytes with the writer's mark renamed
     let other = scratch("other-sound.mp4");
     drop(record_sound(&other, 5));
+    released(&other);
     let mut b = std::fs::read(&other).unwrap();
     while let Some(at) = b.windows(12).position(|w| w == b"Kalango Cast") {
         b[at..at + 12].copy_from_slice(b"Other Studio");

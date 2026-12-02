@@ -442,6 +442,15 @@ mod tests {
         w
     }
 
+    /// Waits until no one holds the recording lock of `path` any more: its writer is gone, but a process another test
+    /// starts at that moment holds a copy of every descriptor, and with it the lock, until it runs its program.
+    fn released(path: &Path) {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while cast_mux::being_recorded(&std::fs::File::open(path).unwrap()) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Last written long ago (quiet: not a recording someone writes now, by its time).
     fn quiet(path: &Path) {
         let then = std::time::SystemTime::now() - Duration::from_secs(3600);
@@ -461,6 +470,7 @@ mod tests {
         std::fs::write(d.join("a.mp4"), b"\0\0\0\x08ftyp").unwrap();
         let cut = d.join("cut.mp4");
         drop(recording(&cut));
+        released(&cut);
         quiet(&cut);
         let before = std::fs::read(&cut).unwrap();
         assert!(scan_and_finish(&d, Engine::Busy).is_empty());
@@ -486,12 +496,7 @@ mod tests {
         assert_eq!(std::fs::read(&live).unwrap(), before, "not a byte written into it");
         assert!(!d.join(KEEP_DIR).exists());
         drop(w);
-        // (a process another test starts at this moment holds a copy of the descriptor until it runs its program, and
-        // with it the lock: wait for that to pass)
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while cast_mux::being_recorded(&std::fs::File::open(&live).unwrap()) && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        released(&live);
         let found = scan_and_finish(&d, Engine::Idle);
         assert_eq!(found.len(), 1, "its writer is gone: interrupted");
         assert!(finished(&live));
@@ -514,6 +519,7 @@ mod tests {
             w.write_audio(0, &[0xfc, 0xff, 0xfe, 1], i * 20_000_000, 960).unwrap();
         }
         drop(w);
+        released(&iso);
         quiet(&iso);
         let found = scan_and_finish(&d, Engine::Idle);
         assert_eq!(found.len(), 1, "{found:?}");
@@ -529,6 +535,7 @@ mod tests {
         let d = folder("recent");
         let cut = d.join("cut.mp4");
         drop(recording(&cut));
+        released(&cut);
         let before = std::fs::read(&cut).unwrap();
         assert!(scan_and_finish(&d, Engine::Idle).is_empty());
         assert_eq!(std::fs::read(&cut).unwrap(), before);
