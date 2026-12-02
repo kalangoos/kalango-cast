@@ -502,3 +502,94 @@ fn a_run_naming_no_track_is_refused() {
     assert!(cast_mux::recover::finish_interrupted(&path, &dir().join(".recuperação-unknown")).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), d);
 }
+
+/// `base` with its unpublished index rebuilt: `edit` changes the boxes of the index (`mfhd`, `traf`s) and of its first
+/// run (the video's `tfhd`, `tfdt`, `trun`), each a whole box; every data offset is then set right for the new index's
+/// length, so only what `edit` did differs from a fragment of the writer's.
+fn rebuilt(base: &[u8], edit: impl Fn(&mut Vec<Vec<u8>>, &mut Vec<Vec<u8>>)) -> Vec<u8> {
+    let (at, size, _) = *top_level(base).iter().find(|b| &b.2 == b"free").unwrap();
+    let mut top: Vec<Vec<u8>> = children_of(base, at + 8, at + size).iter().map(|k| base[k.1..k.1 + k.2].to_vec()).collect();
+    let first = top.iter().position(|b| &b[4..8] == b"traf").unwrap();
+    let mut run: Vec<Vec<u8>> = children_of(&top[first], 8, top[first].len()).iter().map(|k| top[first][k.1..k.1 + k.2].to_vec()).collect();
+    edit(&mut top, &mut run);
+    let join = |kind: &[u8; 4], parts: &[Vec<u8>]| {
+        let body = parts.concat();
+        [((body.len() + 8) as u32).to_be_bytes().to_vec(), kind.to_vec(), body].concat()
+    };
+    if let Some(at) = top.iter().position(|b| &b[4..8] == b"traf") {
+        top[at] = join(b"traf", &run);
+    }
+    let mut index = join(b"free", &top);
+    // the data offsets: right after the index and the mdat header, each run's data after the one before
+    let mut offset = index.len() as u32 + 8;
+    let mut i = 8;
+    while i + 8 <= index.len() {
+        let s = be32_at(&index, i) as usize;
+        if &index[i + 4..i + 8] == b"traf" {
+            for (kind, a, _) in children_of(&index, i + 8, i + s) {
+                if &kind == b"trun" {
+                    let n = be32_at(&index, a + 12) as usize;
+                    put32(&mut index, a + 16, offset);
+                    offset += (0..n).map(|j| be32_at(&index, a + 20 + j * 12 + 4)).sum::<u32>();
+                }
+            }
+        }
+        i += s;
+    }
+    [&base[..at], &index[..], &base[at + size..]].concat()
+}
+
+/// The writer's index has its boxes once each and in its order; any other arrangement (a second `tfhd` naming another
+/// track, a second `tfdt` with another time, a second `trun`, `tfdt` before `tfhd`, one missing, a box more, a second
+/// `mfhd`, a `traf` first) is checked as one thing and read by a player as another: never published (the security
+/// review of round 25).
+#[test]
+fn an_index_with_repeated_or_reordered_boxes_is_cut() {
+    let base = with_pending(&recording("named-arranged.mp4", true, 6, true));
+    assert!(recovered("arranged-control.mp4", &rebuilt(&base, |_, _| {})).0, "rebuilt as it was: published");
+    let named = |k: &[u8; 4], v: &[Vec<u8>]| v.iter().position(|b| &b[4..8] == k).unwrap();
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "tfhd-twice",
+            rebuilt(&base, |_, r| {
+                let mut other = r[named(b"tfhd", r)].clone();
+                put32(&mut other, 12, 2);
+                r.insert(0, other);
+            }),
+        ),
+        (
+            "tfdt-twice",
+            rebuilt(&base, |_, r| {
+                let mut later = r[named(b"tfdt", r)].clone();
+                later[12..20].copy_from_slice(&(90_000u64 * 36_000).to_be_bytes());
+                r.insert(2, later);
+            }),
+        ),
+        (
+            "trun-twice",
+            rebuilt(&base, |_, r| {
+                let again = r[named(b"trun", r)].clone();
+                r.push(again);
+            }),
+        ),
+        ("tfdt-first", rebuilt(&base, |_, r| r.swap(0, 1))),
+        (
+            "no-tfdt",
+            rebuilt(&base, |_, r| {
+                r.remove(named(b"tfdt", r));
+            }),
+        ),
+        ("box-more", rebuilt(&base, |_, r| r.push([12u32.to_be_bytes().to_vec(), b"sdtp".to_vec(), vec![0; 4]].concat()))),
+        (
+            "mfhd-twice",
+            rebuilt(&base, |t, _| {
+                let again = t[named(b"mfhd", t)].clone();
+                t.push(again);
+            }),
+        ),
+        ("traf-first", rebuilt(&base, |t, _| t.swap(0, 1))),
+    ];
+    for (name, d) in cases {
+        assert!(!recovered(&format!("arranged-{name}.mp4"), &d).0, "{name}: published");
+    }
+}

@@ -282,41 +282,44 @@ type FragmentSamples = (u32, Vec<Run>);
 /// starts in the `mdat` right after it (the tracks' data one after the other, as the writer puts it).
 fn writer_fragment(b: &[u8]) -> Option<FragmentSamples> {
     let kids = children(b, 8)?;
-    let (mut seq, mut runs) = (None, Vec::new());
+    // exactly the writer's boxes, each once and in its order: `mfhd`, then the `traf`s; in each `traf` a `tfhd`, a `tfdt`
+    // and a `trun`, nothing else (a repeated or reordered box would be checked here as one and read by a player as
+    // another)
+    let ([(mfhd_kind, mfhd_start, mfhd_end)], trafs) = kids.split_at_checked(1)? else { return None };
+    let mfhd = &b[*mfhd_start..*mfhd_end];
+    if mfhd_kind != b"mfhd" || mfhd.len() != 8 || be32(mfhd, 0)? != 0 {
+        return None;
+    }
+    let seq = be32(mfhd, 4)?;
+    let mut runs = Vec::new();
     // where the next track's data starts, from the index's first byte
     let mut offset = b.len().checked_add(8)?;
-    for (t, start, end) in kids {
-        match &t {
-            b"mfhd" => seq = be32(&b[..end], start + 4),
-            b"traf" => {
-                let (mut track, mut base, mut samples) = (None, None, None);
-                for (k, s, e) in children(&b[..end], start)? {
-                    let body = &b[s..e];
-                    match &k {
-                        b"tfhd" if body.len() == 8 && be32(body, 0)? == 0x02_0000 => track = be32(body, 4),
-                        b"tfdt" if body.len() == 12 && body[0] == 1 => base = Some(u64::from_be_bytes(body[4..12].try_into().ok()?)),
-                        b"trun" => {
-                            if be32(body, 0)? != 0x0001 | 0x0100 | 0x0200 | 0x0400 {
-                                return None;
-                            }
-                            let n = be32(body, 4)? as usize;
-                            if n.checked_mul(12)?.checked_add(12)? != body.len() || be32(body, 8)? as usize != offset {
-                                return None;
-                            }
-                            let s: Vec<(u32, u32, u32)> =
-                                body[12..].chunks_exact(12).map(|x| Some((be32(x, 0)?, be32(x, 4)?, be32(x, 8)?))).collect::<Option<_>>()?;
-                            offset = offset.checked_add(s.iter().map(|x| x.1 as usize).sum())?;
-                            samples = Some(s);
-                        }
-                        _ => return None,
-                    }
-                }
-                runs.push(Run { track: track?, start: base?, samples: samples? });
-            }
-            _ => return None,
+    for (t, start, end) in trafs {
+        if t != b"traf" {
+            return None;
         }
+        let parts = children(&b[..*end], *start)?;
+        let [(hk, hs, he), (dk, ds, de), (rk, rs, re)] = parts.as_slice() else { return None };
+        if (hk, dk, rk) != (b"tfhd", b"tfdt", b"trun") {
+            return None;
+        }
+        let (tfhd, tfdt, trun) = (&b[*hs..*he], &b[*ds..*de], &b[*rs..*re]);
+        if tfhd.len() != 8 || be32(tfhd, 0)? != 0x02_0000 || tfdt.len() != 12 || be32(tfdt, 0)? != 1 << 24 {
+            return None;
+        }
+        if be32(trun, 0)? != 0x0001 | 0x0100 | 0x0200 | 0x0400 {
+            return None;
+        }
+        let n = be32(trun, 4)? as usize;
+        if n.checked_mul(12)?.checked_add(12)? != trun.len() || be32(trun, 8)? as usize != offset {
+            return None;
+        }
+        let samples: Vec<(u32, u32, u32)> =
+            trun[12..].chunks_exact(12).map(|x| Some((be32(x, 0)?, be32(x, 4)?, be32(x, 8)?))).collect::<Option<_>>()?;
+        offset = offset.checked_add(samples.iter().map(|x| x.1 as usize).sum())?;
+        runs.push(Run { track: be32(tfhd, 4)?, start: u64::from_be_bytes(tfdt[4..12].try_into().ok()?), samples });
     }
-    Some((seq?, runs)).filter(|(_, r)| !r.is_empty())
+    Some((seq, runs)).filter(|(_, r)| !r.is_empty())
 }
 
 /// How long one Opus packet plays, in 48 kHz samples, when it is one by its structure (RFC 6716 3.1 and 3.2: the TOC
