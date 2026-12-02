@@ -183,7 +183,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   (`kalango-agente transcrever`); nada sai do computador. O servidor do modelo de voz (LFM3-Audio, uns 2,5 GB de
   memória da GPU) é do `kalango-agente`, não da janela: continua rodando depois que a janela fecha. O `kalango-agente`
   encerra os servidores de voz e visão ociosos há mais de 10 min a cada vez que roda (`encerrar_ociosos`, no
-  KalangoOS); se nada mais o chamar, o servidor fica até a sessão acabar.
+  KalangoOS); se nada mais o chamar, o servidor fica até a sessão acabar. Com o Diretor ligado, o servidor do modelo
+  de texto (LFM3) também fica depois que a janela fecha, e o `encerrar_ociosos` não o encerra (só os de voz e visão:
+  o KalangoOS usa o de texto o tempo todo); ele fica até a sessão acabar.
 - **Diretor IA** (página Diretor): desligado (Manual) até a pessoa escolher Só observa, Propõe ou Age com
   limites; então lê as legendas da gravação e pergunta ao modelo local se começou um assunto novo; propõe o capítulo,
   ou o marca sozinho se a pessoa deixou (`record.mark`), e desfaz pela própria gravação (`record.unmark`). Desligado,
