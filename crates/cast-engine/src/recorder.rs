@@ -91,9 +91,12 @@ pub struct RecordOptions {
     /// The scenes this recording may switch to (`scene.switch`): their sources are approved with it.
     #[serde(default)]
     pub collection: Vec<crate::scene::Scene>,
-    /// The windows of the scenes as approved: (id, app). A window is captured only while it is still that app's.
+    /// The windows as approved: (id, app). A window is captured only while it is still that app's.
     #[serde(skip)]
     pub approved_windows: Vec<(u64, String)>,
+    /// The cameras as approved: (node name, serial). A camera is captured only as that very node.
+    #[serde(skip)]
+    pub approved_cameras: Vec<(String, u64)>,
     /// Who is told at once that a scene's source was lost (the recording goes on); never from a request.
     #[serde(skip)]
     pub on_lost: Option<crate::scene::LostNotify>,
@@ -138,6 +141,7 @@ impl RecordOptions {
             scene: None,
             collection: Vec::new(),
             approved_windows: Vec::new(),
+            approved_cameras: Vec::new(),
             on_lost: None,
         }
     }
@@ -447,7 +451,8 @@ type Opened = Result<(EncoderInfo, u32, u32), String>;
 /// What gives the video its frames: one source's capture, or a scene's compositor over several.
 pub enum VideoInput {
     Single(VideoCapture),
-    Scene(crate::scene::SceneCapture),
+    /// (Boxed: it is much larger than a single capture.)
+    Scene(Box<crate::scene::SceneCapture>),
 }
 
 impl VideoInput {
@@ -660,8 +665,15 @@ impl VideoSink for PreviewOnly {
 }
 
 impl Preview {
-    /// Starts showing `source` (with the cursor or not) in `shared`, through the compositor at `dbus_address`.
-    pub fn start(source: &Source, cursor: bool, dbus_address: Option<&str>, shared: Arc<cast_core::preview::Shared>) -> Result<Preview, String> {
+    /// Starts showing `source` (with the cursor or not) in `shared`, through the compositor at `dbus_address` (a camera:
+    /// the very node `approved` holds).
+    pub fn start(
+        source: &Source,
+        cursor: bool,
+        dbus_address: Option<&str>,
+        approved: &crate::scene::Approved,
+        shared: Arc<cast_core::preview::Shared>,
+    ) -> Result<Preview, String> {
         let crop = source.crop();
         let make_sink = move || {
             // the GPU context lives on this (the capture) thread; without one, only shared memory frames are shown
@@ -673,9 +685,10 @@ impl Preview {
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         let stream = match source {
             Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
-            // a camera: the one of that name now, linked to that very node (no compositor in it)
+            // a camera: the very node the person approved (its serial; no compositor in it)
             Source::Camera { node } => {
-                let camera = cast_capture::cameras::find(node).map_err(|e| e.0)?;
+                let serial = crate::scene::approved_camera(node, &approved.cameras)?;
+                let camera = cast_capture::cameras::by_serial(serial, node).map_err(|e| e.0)?;
                 let v = VideoCapture::start_camera(&camera, make_sink).map_err(|e| e.0)?;
                 return Ok(Preview { video: Mutex::new(Some(VideoInput::Single(v))), stream: Mutex::new(None) });
             }
@@ -700,21 +713,21 @@ impl Preview {
         scene: &crate::scene::Scene,
         cursor: bool,
         dbus_address: Option<&str>,
-        approved_windows: Vec<(u64, String)>,
+        approved: crate::scene::Approved,
         shared: Arc<cast_core::preview::Shared>,
     ) -> Result<Preview, String> {
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         let capture = crate::scene::SceneCapture::start(
             scene.clone(),
             dbus_address.map(str::to_string),
-            approved_windows,
+            approved,
             cursor,
             PREVIEW_FPS,
             // nobody is told: a preview's lost source is only logged
             crate::scene::LostSources::default(),
             move |gl| Ok(Box::new(ScenePreview { gl, tap: PreviewTap::paced(shared) }) as Box<dyn crate::scene::SceneSink>),
         )?;
-        Ok(Preview { video: Mutex::new(Some(VideoInput::Scene(capture))), stream: Mutex::new(None) })
+        Ok(Preview { video: Mutex::new(Some(VideoInput::Scene(Box::new(capture)))), stream: Mutex::new(None) })
     }
 
     /// Shows `scene` instead of the scene showing, at once, from the captures already running (a source it no longer
@@ -1690,15 +1703,15 @@ impl Recorder {
         };
         let lost = crate::scene::LostSources::new(options.on_lost.clone());
         let video = match options.scene.clone() {
-            Some(scene) => VideoInput::Scene(crate::scene::SceneCapture::start(
+            Some(scene) => VideoInput::Scene(Box::new(crate::scene::SceneCapture::start(
                 scene,
                 options.dbus_address.clone(),
-                options.approved_windows.clone(),
+                crate::scene::Approved { windows: options.approved_windows.clone(), cameras: options.approved_cameras.clone() },
                 cursor,
                 fps,
                 lost.clone(),
                 move |gl| Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>),
-            )?),
+            )?)),
             None => {
                 let make_sink = move || {
                     // the GPU context lives on this (the capture) thread; without one, only shared memory frames
@@ -1712,8 +1725,11 @@ impl Recorder {
                 };
                 let started = match (stream.as_ref(), &options.source) {
                     (Some(stream), _) => VideoCapture::start(stream.node_id, make_sink),
-                    // a camera: the one of that name now (gone: refused, never another), linked to that very node
-                    (None, Source::Camera { node }) => cast_capture::cameras::find(node).and_then(|c| VideoCapture::start_camera(&c, make_sink)),
+                    // a camera: the very node the person approved (its serial), never another of that name
+                    (None, Source::Camera { node }) => {
+                        let serial = crate::scene::approved_camera(node, &options.approved_cameras)?;
+                        cast_capture::cameras::by_serial(serial, node).and_then(|c| VideoCapture::start_camera(&c, make_sink))
+                    }
                     (None, _) => return Err(tr("Nothing to record").into()),
                 };
                 VideoInput::Single(started.map_err(|e| e.0)?)

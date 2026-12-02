@@ -90,7 +90,7 @@ impl VideoCapture {
         Self::start_on(Target { node_id, serial: None, camera: false }, make_sink)
     }
 
-    /// Starts capturing a camera (found by [`crate::cameras::find`]), as [`VideoCapture::start`] does a screen; its
+    /// Starts capturing a camera (the node of [`crate::cameras::by_serial`]), as [`VideoCapture::start`] does a screen; its
     /// frames come as BGRx or BGRA (a YUY2 camera's turned into BGRx).
     pub fn start_camera<F>(camera: &crate::cameras::CameraNode, make_sink: F) -> Result<VideoCapture, CaptureError>
     where

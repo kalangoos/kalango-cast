@@ -40,7 +40,7 @@ use cast_core::{tr, trf, Source};
 use serde_json::{json, Value};
 
 use crate::recorder::{AudioChoice, FailNotify, RecordOptions, Recorder, StartError};
-use crate::scene::Scene;
+use crate::scene::{Approved, Scene};
 use crate::stats::Status;
 
 /// The longest request line served (bytes, without the newline).
@@ -431,11 +431,11 @@ impl Previewing for crate::recorder::Preview {
     }
 }
 
-/// What a preview is asked to show.
+/// What a preview is asked to show, with what the person approved of its sources (windows by their app, cameras by
+/// their node's serial).
 pub enum PreviewOf<'a> {
-    Source(&'a Source),
-    /// A scene, with its windows as approved (id, app).
-    Scene(&'a Scene, &'a [(u64, String)]),
+    Source(&'a Source, &'a Approved),
+    Scene(&'a Scene, &'a Approved),
 }
 
 /// Starts a preview (with the cursor or not) into the live picture's region (tests replace it; the default shows the
@@ -449,7 +449,8 @@ struct PreviewRun {
     key: String,
     shows: Vec<Source>,
     cursor: bool,
-    windows: Vec<(u64, String)>,
+    /// Its windows' apps and its cameras' nodes, as approved.
+    approved: Approved,
     /// A scene preview's canvas.
     canvas: Option<(u32, u32)>,
     run: Box<dyn Previewing>,
@@ -460,36 +461,49 @@ impl PreviewRun {
     /// person approved: the same source and cursor, and a window still the app's it was when approved (`open`: the
     /// compositor's windows now; the rule of [`crate::scene::check_window`]: an id the compositor gave to another
     /// app's window since is not the window the person saw).
-    fn shows_exactly(&self, source: &Source, cursor: bool, open: &[cast_capture::screencast::Window]) -> bool {
+    /// A camera is the very node it was (`cameras`: the request's, resolved now).
+    fn shows_exactly(&self, source: &Source, cursor: bool, open: &[cast_capture::screencast::Window], cameras: &[(String, u64)]) -> bool {
         self.canvas.is_none()
-            && self.key == preview_key(source, cursor)
+            && self.key == preview_key(source, cursor, cameras)
             && match source {
-                Source::Window { id } => crate::scene::check_window(*id, &self.windows, open).is_ok(),
+                Source::Window { id } => crate::scene::check_window(*id, &self.approved.windows, open).is_ok(),
                 _ => true,
             }
     }
 
-    /// Whether it already captures every one of `sources` as asked (the same cursor, each window still the same app's):
-    /// showing them in another arrangement captures nothing new. Pictures do not count: they are the person's own files.
-    fn covers(&self, sources: &[Source], cursor: bool, windows: &[(u64, String)]) -> bool {
+    /// Whether it already captures every one of `sources` as asked (the same cursor, each window still the same app's,
+    /// each camera the same node): showing them in another arrangement captures nothing new. Pictures do not count: they
+    /// are the person's own files.
+    fn covers(&self, sources: &[Source], cursor: bool, approved: &Approved) -> bool {
         self.cursor == cursor
             && sources.iter().filter(|s| s.needs_consent()).all(|s| self.shows.contains(s))
-            && windows.iter().all(|w| self.windows.iter().any(|mine| mine == w))
+            && approved.windows.iter().all(|w| self.approved.windows.contains(w))
+            && approved.cameras.iter().all(|c| self.approved.cameras.contains(c))
     }
 }
 
 /// A preview nobody looked at for this long (the app's window left the screen, or the app went) stops by itself.
 const PREVIEW_UNSEEN: Duration = Duration::from_secs(10);
 
-/// What a preview shows: the source and the cursor (a recording of the same source and cursor may use its approval).
-fn preview_key(source: &Source, cursor: bool) -> String {
-    format!("preview {source:?} cursor={cursor}")
+/// What a preview shows: the source, the cursor and, a camera, the very node it is (a recording of the same source,
+/// cursor and node may use its approval).
+fn preview_key(source: &Source, cursor: bool, cameras: &[(String, u64)]) -> String {
+    with_cameras(format!("preview {source:?} cursor={cursor}"), cameras)
 }
 
-/// What a scene preview shows: the whole scene (every layer, its place and its effects) and the cursor. Never the key
-/// of a source's preview: a recording is never covered by a scene preview's approval.
-fn scene_preview_key(scene: &Scene, cursor: bool) -> String {
-    format!("preview scene {scene:?} cursor={cursor}")
+/// What a scene preview shows: the whole scene (every layer, its place and its effects), the cursor and its cameras'
+/// nodes. Never the key of a source's preview: a recording is never covered by a scene preview's approval.
+fn scene_preview_key(scene: &Scene, cursor: bool, cameras: &[(String, u64)]) -> String {
+    with_cameras(format!("preview scene {scene:?} cursor={cursor}"), cameras)
+}
+
+/// A key and the camera nodes (node name, serial) it is for.
+fn with_cameras(key: String, cameras: &[(String, u64)]) -> String {
+    if cameras.is_empty() {
+        key
+    } else {
+        format!("{key} cameras={cameras:?}")
+    }
 }
 
 /// What the compositor and PipeWire say about a request's sources, for the person to read and for the checks: its
@@ -498,7 +512,8 @@ fn scene_preview_key(scene: &Scene, cursor: bool) -> String {
 #[derive(Clone, Debug, Default)]
 struct Seen {
     windows: Vec<(u64, (String, String))>,
-    cameras: Vec<(String, String)>,
+    /// Each the one node of its name now (its serial, and whether a program's).
+    cameras: Vec<cast_capture::Camera>,
 }
 
 impl Seen {
@@ -506,8 +521,16 @@ impl Seen {
         self.windows.iter().find(|(i, _)| *i == id).map(|(_, (a, t))| (a.as_str(), t.as_str()))
     }
 
-    fn camera(&self, node: &str) -> Option<&str> {
-        self.cameras.iter().find(|(n, _)| n == node).map(|(_, name)| name.as_str())
+    fn camera(&self, node: &str) -> Option<&cast_capture::Camera> {
+        self.cameras.iter().find(|c| c.node == node)
+    }
+
+    /// What the person approves of these sources, held to at every capture: the windows' apps, the cameras' nodes.
+    fn approved(&self) -> Approved {
+        Approved {
+            windows: self.windows.iter().map(|(id, (app, _))| (*id, app.clone())).collect(),
+            cameras: self.cameras.iter().map(|c| (c.node.clone(), c.serial)).collect(),
+        }
     }
 }
 
@@ -1463,7 +1486,12 @@ fn describe_source(source: &Source, seen: &Seen) -> String {
         Source::Image { path } => {
             trf("image {name}", &[("name", quote_short(&path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())))])
         }
-        Source::Camera { node } => trf("camera {name}", &[("name", quote_short(seen.camera(node).unwrap_or(node)))]),
+        // a program's camera says so: its name is the one the program gave it
+        Source::Camera { node } => match seen.camera(node) {
+            Some(c) if c.program => trf("camera {name} (from a program)", &[("name", quote_short(&c.name))]),
+            Some(c) => trf("camera {name}", &[("name", quote_short(&c.name))]),
+            None => trf("camera {name}", &[("name", quote_short(node))]),
+        },
     }
 }
 
@@ -1630,19 +1658,20 @@ impl Daemon {
         if !matches!(*lock(&self.core.slot), Slot::Idle) {
             return Ok(json!({"previewing": false, "recording": true}));
         }
-        let key = preview_key(&source, cursor);
-        if lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == key) {
-            return Ok(json!({"previewing": true}));
-        }
         let window = match &source {
             Source::Window { id } => self.window_info(*id),
             _ => None,
         };
-        // a camera is there now (or refused before anybody is asked), and named as PipeWire names it
+        // a camera is one node there now (or refused before anybody is asked), named as PipeWire names it
         let mut seen =
             if matches!(source, Source::Camera { .. }) { self.sources_now(std::iter::once(&source)).map_err(app)? } else { Seen::default() };
         if let (Source::Window { id }, Some((a, t))) = (&source, &window) {
             seen.windows.push((*id, (a.clone(), t.clone())));
+        }
+        let approved = seen.approved();
+        let key = preview_key(&source, cursor, &approved.cameras);
+        if lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == key) {
+            return Ok(json!({"previewing": true}));
         }
         let what = describe_preview(&source, cursor, &seen);
         // always asked (unless it is the one showing): its approval also lets the app record this source without asking
@@ -1651,18 +1680,13 @@ impl Daemon {
         // one capture at a time: the one showing something else stops first
         self.core.stop_preview();
         let started = match &self.previewer {
-            Some(p) => p(PreviewOf::Source(&source), cursor, self.dbus_address.as_deref(), region),
-            None => {
-                crate::recorder::Preview::start(&source, cursor, self.dbus_address.as_deref(), region).map(|p| Box::new(p) as Box<dyn Previewing>)
-            }
+            Some(p) => p(PreviewOf::Source(&source, &approved), cursor, self.dbus_address.as_deref(), region),
+            None => crate::recorder::Preview::start(&source, cursor, self.dbus_address.as_deref(), &approved, region)
+                .map(|p| Box::new(p) as Box<dyn Previewing>),
         };
         match started {
             Ok(run) => {
-                let windows = match (&source, window) {
-                    (Source::Window { id }, Some((app_id, _))) => vec![(*id, app_id)],
-                    _ => Vec::new(),
-                };
-                *lock(&self.core.previewing) = Some(PreviewRun { key, shows: vec![source], cursor, windows, canvas: None, run });
+                *lock(&self.core.previewing) = Some(PreviewRun { key, shows: vec![source], cursor, approved, canvas: None, run });
                 self.core.watch_preview();
                 Ok(json!({"previewing": true}))
             }
@@ -1692,22 +1716,22 @@ impl Daemon {
         if !matches!(*lock(&self.core.slot), Slot::Idle) {
             return Ok(json!({"previewing": false, "recording": true}));
         }
-        let key = scene_preview_key(&scene, cursor);
+        let found = self.sources_now(scene.layers.iter().map(|l| &l.source)).map_err(app)?;
+        let approved = found.approved();
+        let key = scene_preview_key(&scene, cursor, &approved.cameras);
         if lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == key) {
             return Ok(json!({"previewing": true}));
         }
-        let found = self.sources_now(scene.layers.iter().map(|l| &l.source)).map_err(app)?;
-        let windows: Vec<(u64, String)> = found.windows.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
         let sources = scene_sources(&scene);
         // the one showing captures all of it already: shown in its place at once (held, so a stop waits for it)
         let covered = {
             let mut running = lock(&self.core.previewing);
             match running.as_mut() {
-                Some(p) if p.covers(&sources, cursor, &windows) => {
+                Some(p) if p.covers(&sources, cursor, &approved) => {
                     if p.canvas == Some((scene.width, scene.height)) && p.run.show(&scene).is_ok() {
                         p.key = key;
                         p.shows = sources;
-                        p.windows = windows;
+                        p.approved = approved;
                         return Ok(json!({"previewing": true}));
                     }
                     true
@@ -1722,14 +1746,14 @@ impl Daemon {
         let region = self.core.preview_region().ok_or_else(|| app(tr("The live picture's region could not be made").into()))?;
         self.core.stop_preview();
         let started = match &self.previewer {
-            Some(p) => p(PreviewOf::Scene(&scene, &windows), cursor, self.dbus_address.as_deref(), region),
-            None => crate::recorder::Preview::start_scene(&scene, cursor, self.dbus_address.as_deref(), windows.clone(), region)
+            Some(p) => p(PreviewOf::Scene(&scene, &approved), cursor, self.dbus_address.as_deref(), region),
+            None => crate::recorder::Preview::start_scene(&scene, cursor, self.dbus_address.as_deref(), approved.clone(), region)
                 .map(|p| Box::new(p) as Box<dyn Previewing>),
         };
         match started {
             Ok(run) => {
                 let canvas = Some((scene.width, scene.height));
-                *lock(&self.core.previewing) = Some(PreviewRun { key, shows: sources, cursor, windows, canvas, run });
+                *lock(&self.core.previewing) = Some(PreviewRun { key, shows: sources, cursor, approved, canvas, run });
                 self.core.watch_preview();
                 Ok(json!({"previewing": true}))
             }
@@ -1759,10 +1783,10 @@ impl Daemon {
                         Some(c) => c,
                         None => cameras.insert(self.cameras_now()?),
                     };
-                    match now.iter().find(|c| &c.node == node) {
-                        Some(c) if found.camera(node).is_none() => found.cameras.push((node.clone(), c.name.clone())),
-                        Some(_) => {}
-                        None => return Err(trf("The camera {name} is not connected", &[("name", quote_short(node))])),
+                    // one node of that name, or refused: the approval names the very node that is captured (its serial)
+                    let c = cast_capture::cameras::the_one(now, node, &quote_short(node)).map_err(|e| e.0)?;
+                    if found.camera(node).is_none() {
+                        found.cameras.push(c.clone());
                     }
                 }
                 Source::Window { id } => {
@@ -1872,7 +1896,8 @@ impl Daemon {
     fn cameras_now(&self) -> Result<Vec<cast_capture::Camera>, String> {
         match &self.sources {
             Some(list) => Ok(list()?.cameras),
-            None => cast_capture::cameras::list().map_err(|e| e.0),
+            // every node apart: two of one name must not look like one
+            None => cast_capture::cameras::all().map_err(|e| e.0),
         }
     }
 
@@ -2009,7 +2034,9 @@ impl Daemon {
                 } else {
                     Seen::default()
                 };
-                o.approved_windows = found.windows.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
+                // the cameras too: each the very node the person approves (its serial), never another of that name
+                let approved = found.approved();
+                (o.approved_windows, o.approved_cameras) = (approved.windows, approved.cameras);
                 // one window is held to the app the person approves too (part of the approval, checked again when its
                 // capture starts)
                 if let (None, Source::Window { id }, Some((app, _))) = (&o.scene, &o.source, &window) {
@@ -2059,7 +2086,7 @@ impl Daemon {
                     && self.authenticate(params).is_ok()
                     && silent(&o)
                     && !o.overwrite
-                    && lock(&self.core.previewing).as_ref().is_some_and(|p| p.shows_exactly(&o.source, o.cursor, &open_windows));
+                    && lock(&self.core.previewing).as_ref().is_some_and(|p| p.shows_exactly(&o.source, o.cursor, &open_windows, &o.approved_cameras));
                 let used = if previewed { None } else { self.check_consent(fp.clone(), what.clone())? };
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
@@ -2828,6 +2855,8 @@ mod tests {
         /// Where it says what it shows, and whether it shows a scene (with the cursor or not).
         shown: Arc<Mutex<Vec<String>>>,
         scene: Option<bool>,
+        /// The camera nodes it was approved with.
+        cameras: Vec<(String, u64)>,
     }
 
     impl Previewing for FakePreview {
@@ -2837,7 +2866,7 @@ mod tests {
 
         fn show(&self, scene: &Scene) -> Result<(), String> {
             let Some(cursor) = self.scene else { return Err("no scene".into()) };
-            self.shown.lock().unwrap().push(format!("in place: {}", scene_preview_key(scene, cursor)));
+            self.shown.lock().unwrap().push(format!("in place: {}", scene_preview_key(scene, cursor, &self.cameras)));
             Ok(())
         }
     }
@@ -2845,17 +2874,18 @@ mod tests {
     /// Previews that are not real: a source's says its key; a scene's says its key and the windows it was given.
     fn fake_previewer(shown: Arc<Mutex<Vec<String>>>, stops: Arc<AtomicUsize>) -> Previewer {
         Arc::new(move |of, cursor, _, _| {
-            let scene = match of {
-                PreviewOf::Source(source) => {
-                    shown.lock().unwrap().push(preview_key(source, cursor));
-                    None
+            let (scene, cameras) = match of {
+                PreviewOf::Source(source, approved) => {
+                    shown.lock().unwrap().push(preview_key(source, cursor, &approved.cameras));
+                    (None, approved.cameras.clone())
                 }
-                PreviewOf::Scene(scene, windows) => {
-                    shown.lock().unwrap().push(format!("{} windows={windows:?}", scene_preview_key(scene, cursor)));
-                    Some(cursor)
+                PreviewOf::Scene(scene, approved) => {
+                    let key = scene_preview_key(scene, cursor, &approved.cameras);
+                    shown.lock().unwrap().push(format!("{key} windows={:?}", approved.windows));
+                    (Some(cursor), approved.cameras.clone())
                 }
             };
-            Ok(Box::new(FakePreview { stops: stops.clone(), shown: shown.clone(), scene }) as Box<dyn Previewing>)
+            Ok(Box::new(FakePreview { stops: stops.clone(), shown: shown.clone(), scene, cameras }) as Box<dyn Previewing>)
         })
     }
 
@@ -2873,7 +2903,14 @@ mod tests {
         };
         let monitors = vec![mon("DP-1"), mon("HDMI-1")];
         let windows = vec![cast_capture::screencast::Window { id: 7, title: "notes".into(), app_id: "org.gnome.TextEditor".into() }];
-        let cameras = vec![cast_capture::Camera { node: "kalango-test-cam".into(), name: "Câmera de teste".into(), width: 640, height: 480 }];
+        let cameras = vec![cast_capture::Camera {
+            node: "kalango-test-cam".into(),
+            name: "Câmera de teste".into(),
+            width: 640,
+            height: 480,
+            program: true,
+            serial: 721,
+        }];
         Arc::new(move || Ok(cast_capture::Sources { monitors: monitors.clone(), windows: windows.clone(), cameras: cameras.clone() }))
     }
 
@@ -2884,7 +2921,7 @@ mod tests {
     }
 
     fn key_of(scene: &Value, cursor: bool) -> String {
-        scene_preview_key(&serde_json::from_value(scene.clone()).unwrap(), cursor)
+        scene_preview_key(&serde_json::from_value(scene.clone()).unwrap(), cursor, &[])
     }
 
     fn consent_asks(log: &Mutex<Vec<Event>>) -> usize {
@@ -3186,7 +3223,7 @@ mod tests {
         assert!(shown.lock().unwrap().is_empty(), "nothing shown before the approval");
         assert!(approve(&d, &token_of(&log)).get("result").is_some());
         assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["result"]["previewing"], true);
-        assert_eq!(*shown.lock().unwrap(), vec![preview_key(&Source::Monitor { connector: "DP-1".into() }, true)]);
+        assert_eq!(*shown.lock().unwrap(), vec![preview_key(&Source::Monitor { connector: "DP-1".into() }, true, &[])]);
         // the same again changes nothing; a bad source is refused
         assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["result"]["previewing"], true);
         assert_eq!(shown.lock().unwrap().len(), 1);
@@ -3328,11 +3365,83 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_is_the_one_node_the_person_approved() {
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let started: Arc<Mutex<Vec<RecordOptions>>> = Arc::default();
+        let s2 = started.clone();
+        let (d, log) = daemon(Consent::Ask);
+        let cam = |node: &str, name: &str, serial: u64, program: bool| cast_capture::Camera {
+            node: node.into(),
+            name: name.into(),
+            width: 0,
+            height: 0,
+            program,
+            serial,
+        };
+        let emeet = "v4l2_input.pci-0000_30_00.4-usb-0_2.3.1_1.0";
+        let now = Arc::new(Mutex::new(vec![cam(emeet, "EMEET SmartCam S600", 53, false), cam("kalango-test-cam", "Câmera de teste", 721, true)]));
+        let n2 = now.clone();
+        let d = d
+            .with_sources(Arc::new(move || Ok(cast_capture::Sources { monitors: vec![], windows: vec![], cameras: n2.lock().unwrap().clone() })))
+            .with_previewer(fake_previewer(shown.clone(), stops.clone()))
+            .with_starter(Arc::new(move |o, _| {
+                s2.lock().unwrap().push(o);
+                Ok(Box::new(Fake { path: "/home/me/Videos/c.mp4".into(), ..Fake::default() }) as Box<dyn Running>)
+            }));
+        let what = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => what.clone(),
+            other => panic!("no consent request: {other:?}"),
+        };
+        // a device's camera is named as it is; a program's says it is one
+        let device = json!({"source": {"kind": "camera", "node": emeet}, "path": "/home/me/Videos/c.mp4", "secret": SECRET});
+        assert_eq!(call(&d, "record.start", device)["error"]["code"], CONSENT_REQUIRED);
+        let w = what(&log);
+        let emeet_named = [("name", quote_short("EMEET SmartCam S600"))];
+        assert!(w.contains(&trf("camera {name}", &emeet_named)) && !w.contains(&trf("camera {name} (from a program)", &emeet_named)), "{w}");
+        // two nodes of one name: refused before anybody is asked (the approval could name one while the other is captured)
+        now.lock().unwrap().push(cam("kalango-test-cam", "Câmera de teste", 722, true));
+        let asked = consent_asks(&log);
+        let several = trf(
+            "Several cameras are called {name}: none is taken (which one would be recorded could not be told)",
+            &[("name", quote_short("kalango-test-cam"))],
+        );
+        let one = json!({"source": {"kind": "camera", "node": "kalango-test-cam"}, "secret": SECRET});
+        assert_eq!(call(&d, "preview.start", one.clone())["error"]["message"], json!(several));
+        let rec = json!({"source": {"kind": "camera", "node": "kalango-test-cam"}, "path": "/home/me/Videos/c.mp4", "secret": SECRET,
+            "desktop_audio": false, "mic": false});
+        assert_eq!(call(&d, "record.start", rec.clone())["error"]["message"], json!(several));
+        let in_scene = json!({"scene": scene_of(&[(json!({"kind": "camera", "node": "kalango-test-cam"}), 0)]), "secret": SECRET});
+        assert_eq!(call(&d, "preview.start", in_scene)["error"]["message"], json!(several));
+        assert_eq!(consent_asks(&log), asked);
+        // one again: its preview is approved for that node (serial 721)
+        now.lock().unwrap().pop();
+        assert_eq!(call(&d, "preview.start", one.clone())["error"]["code"], CONSENT_REQUIRED);
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(call(&d, "preview.start", one)["result"]["previewing"], true);
+        // the camera goes and another node of the same name comes (serial 900): recording it is asked about again
+        *now.lock().unwrap() = vec![cam("kalango-test-cam", "Câmera de teste", 900, true)];
+        assert_eq!(call(&d, "record.start", rec.clone())["error"]["code"], CONSENT_REQUIRED);
+        assert!(started.lock().unwrap().is_empty());
+        let token = token_of(&log);
+        assert!(call(&d, "consent.deny", json!({"token": token}))["result"]["denied"].as_bool().unwrap());
+        // the node the person saw: no question, and its capture is held to that node's serial
+        *now.lock().unwrap() = vec![cam("kalango-test-cam", "Câmera de teste", 721, true)];
+        let r = call(&d, "record.start", rec);
+        assert!(r.get("result").is_some(), "{r}");
+        assert_eq!(started.lock().unwrap()[0].approved_cameras, vec![("kalango-test-cam".to_string(), 721)]);
+    }
+
+    #[test]
     fn sources_list_answers_the_cameras_with_their_size() {
         let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into()).with_sources(offered());
         let r = call(&d, "sources.list", json!({}));
         let result = &r["result"];
-        assert_eq!(result["cameras"], json!([{"node": "kalango-test-cam", "name": "Câmera de teste", "width": 640, "height": 480}]), "{r}");
+        // a program's camera says so (its serial is no part of the list)
+        assert_eq!(
+            result["cameras"],
+            json!([{"node": "kalango-test-cam", "name": "Câmera de teste", "width": 640, "height": 480, "program": true}]),
+            "{r}"
+        );
         assert_eq!(result["monitors"][0]["connector"], "DP-1");
         assert_eq!(result["windows"][0]["id"], 7);
         // a camera's name is not what the person does: it goes to every caller, unlike window titles
@@ -3351,7 +3460,8 @@ mod tests {
             Ok(Box::new(Fake { path: "/home/me/Videos/c.mp4".into(), ..Fake::default() }) as Box<dyn Running>)
         }));
         let cam = json!({"kind": "camera", "node": "kalango-test-cam"});
-        let named = trf("camera {name}", &[("name", quote_short("Câmera de teste"))]);
+        // a program's camera (the test one): said to be a program's
+        let named = trf("camera {name} (from a program)", &[("name", quote_short("Câmera de teste"))]);
         let what = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().last() {
             Some(Event::ConsentRequested { what, .. }) => what.clone(),
             other => panic!("no consent request: {other:?}"),
@@ -3393,7 +3503,10 @@ mod tests {
         assert!(what(&log).contains(&named), "{}", what(&log));
         assert!(approve(&d, &token_of(&log)).get("result").is_some());
         assert_eq!(call(&d, "preview.start", one)["result"]["previewing"], true);
-        assert_eq!(*shown.lock().unwrap(), vec![preview_key(&Source::Camera { node: "kalango-test-cam".into() }, true)]);
+        assert_eq!(
+            *shown.lock().unwrap(),
+            vec![preview_key(&Source::Camera { node: "kalango-test-cam".into() }, true, &[("kalango-test-cam".into(), 721)])]
+        );
         let r = call(&d, "record.start", alone);
         assert!(r.get("result").is_some(), "{r}");
         assert_eq!(recs.load(Ordering::SeqCst), 1);

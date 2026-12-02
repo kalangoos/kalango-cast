@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use cast_capture::video::{StreamFormat, VideoSink};
 use cast_core::{Rect, Source, VideoFrame};
 use cast_encode::GlContext;
-use cast_engine::scene::{Layer, LostSources, Scene, SceneCapture, SceneSink, Transition};
+use cast_engine::scene::{Approved, Layer, LostSources, Scene, SceneCapture, SceneSink, Transition};
 
 /// Counts the allocations each thread makes (the compositor's are read from its own sink, on its thread).
 struct Counting;
@@ -128,7 +128,7 @@ fn run(fps: u32, steady: usize, name: &str) -> Option<(Frames, Frames)> {
     let pics = pictures(&dir);
     let ticks: Ticks = Arc::new(Mutex::new(Vec::with_capacity(100_000)));
     let t2 = ticks.clone();
-    let start = SceneCapture::start(scene(&pics, 0), None, Vec::new(), 0, fps, LostSources::default(), move |gl| {
+    let start = SceneCapture::start(scene(&pics, 0), None, Approved::default(), 0, fps, LostSources::default(), move |gl| {
         Ok(Box::new(Probe { gl, last: None, ticks: t2 }) as Box<dyn SceneSink>)
     });
     let mut capture = match start {

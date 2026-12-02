@@ -548,8 +548,8 @@ pub struct SceneCapture {
     node: String,
     cursor: u32,
     dbus_address: Option<String>,
-    /// The scenes' windows as approved: (id, app).
-    approved_windows: Vec<(u64, String)>,
+    /// The scenes' windows and cameras as approved.
+    approved: Approved,
     canvas: (u32, u32),
     stop: Arc<AtomicBool>,
     compositor: Option<JoinHandle<()>>,
@@ -568,7 +568,7 @@ impl SceneCapture {
     pub fn start<F>(
         scene: Scene,
         dbus_address: Option<String>,
-        approved_windows: Vec<(u64, String)>,
+        approved: Approved,
         cursor: u32,
         fps: u32,
         lost: LostSources,
@@ -629,7 +629,7 @@ impl SceneCapture {
             node,
             cursor,
             dbus_address,
-            approved_windows,
+            approved,
             canvas: (w, h),
             stop,
             compositor: Some(compositor),
@@ -712,9 +712,9 @@ impl SceneCapture {
             Ok((Box::new(LayerSink { gl, shared: sink_shared, dmabuf, source, lost }) as Box<dyn VideoSink>, modifiers))
         };
         let (started, stream) = match &captured {
-            // a camera: the one of that name now (gone: refused, never another), linked to that very node
+            // a camera: the very node the person approved (its serial), never another of that name; gone: refused
             Source::Camera { node } => {
-                let camera = cast_capture::cameras::find(node).map_err(|e| e.0)?;
+                let camera = cast_capture::cameras::by_serial(approved_camera(node, &self.approved.cameras)?, node).map_err(|e| e.0)?;
                 (VideoCapture::start_camera(&camera, make_sink), None)
             }
             Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
@@ -722,7 +722,7 @@ impl SceneCapture {
                 let cast = ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
                 // a window is captured only while it is still the window the person approved (its app): an id the
                 // compositor reuses, or a window gone, is refused rather than captured
-                check_window(*id, &self.approved_windows, &cast.sources().map_err(|e| e.0)?.windows)?;
+                check_window(*id, &self.approved.windows, &cast.sources().map_err(|e| e.0)?.windows)?;
                 let stream = cast.record_window(*id, self.cursor).map_err(|e| e.0)?;
                 (VideoCapture::start(stream.node_id, make_sink), Some(stream))
             }
@@ -827,6 +827,26 @@ impl Drop for SceneCapture {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// What the person approved of a recording's or a preview's sources, held to at every capture: its windows by their
+/// app, its cameras by their node's serial (resolved once, when the person was asked).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Approved {
+    /// (id, app).
+    pub windows: Vec<(u64, String)>,
+    /// (node name, serial).
+    pub cameras: Vec<(String, u64)>,
+}
+
+/// The serial of camera `node` as the person approved it: its capture is linked to that node or to nothing (never
+/// looked up by name again).
+pub fn approved_camera(node: &str, approved: &[(String, u64)]) -> Result<u64, String> {
+    approved
+        .iter()
+        .find(|(n, _)| n == node)
+        .map(|(_, serial)| *serial)
+        .ok_or_else(|| trf("The camera {name} was not approved for this recording", &[("name", node.to_string())]))
 }
 
 /// Whether window `id` may be captured: approved (as its app) and still open as that app's.
@@ -1197,6 +1217,16 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_is_captured_only_as_the_node_approved() {
+        let approved = vec![("kalango-test-cam".to_string(), 721)];
+        assert_eq!(approved_camera("kalango-test-cam", &approved), Ok(721));
+        assert_eq!(
+            approved_camera("v4l2_input.other", &approved),
+            Err(trf("The camera {name} was not approved for this recording", &[("name", "v4l2_input.other".into())]))
+        );
+    }
+
+    #[test]
     fn a_picture_layer_comes_as_the_app_sends_it_and_its_path_is_absolute() {
         let l: Layer = serde_json::from_value(json!({
             "source": {"kind": "image", "path": "/home/me/.cache/kalango-cast/tag.kci"},
@@ -1269,7 +1299,7 @@ mod tests {
         let both = Scene { width: 64, height: 32, layers: vec![picture(&red), picture(&tag)] };
         let out: Arc<Mutex<Vec<u8>>> = Arc::default();
         let o2 = out.clone();
-        let mut capture = match SceneCapture::start(both, None, Vec::new(), 0, 60, LostSources::default(), move |gl| {
+        let mut capture = match SceneCapture::start(both, None, Approved::default(), 0, 60, LostSources::default(), move |gl| {
             Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
         }) {
             Ok(c) => c,
@@ -1328,7 +1358,7 @@ mod tests {
         let out: Arc<Mutex<Vec<u8>>> = Arc::default();
         let o2 = out.clone();
         let lost = LostSources::default();
-        let mut capture = match SceneCapture::start(scene.clone(), None, Vec::new(), 0, 60, lost.clone(), move |gl| {
+        let mut capture = match SceneCapture::start(scene.clone(), None, Approved::default(), 0, 60, lost.clone(), move |gl| {
             Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
         }) {
             Ok(c) => c,
