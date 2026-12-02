@@ -455,6 +455,19 @@ struct PreviewRun {
 }
 
 impl PreviewRun {
+    /// Whether a recording of `source` alone, with the cursor or not, captures exactly what this preview shows and the
+    /// person approved: the same source and cursor, and a window still the app's it was when approved (`open`: the
+    /// compositor's windows now; the rule of [`crate::scene::check_window`]: an id the compositor gave to another
+    /// app's window since is not the window the person saw).
+    fn shows_exactly(&self, source: &Source, cursor: bool, open: &[cast_capture::screencast::Window]) -> bool {
+        self.canvas.is_none()
+            && self.key == preview_key(source, cursor)
+            && match source {
+                Source::Window { id } => crate::scene::check_window(*id, &self.windows, open).is_ok(),
+                _ => true,
+            }
+    }
+
     /// Whether it already captures every one of `sources` as asked (the same cursor, each window still the same app's):
     /// showing them in another arrangement captures nothing new. Pictures do not count: they are the person's own files.
     fn covers(&self, sources: &[Source], cursor: bool, windows: &[(u64, String)]) -> bool {
@@ -990,6 +1003,11 @@ fn error(id: &Value, code: i64, message: impl Into<String>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
 }
 
+/// Whether a recording captures no sound at all (neither the computer's nor a microphone).
+fn silent(o: &RecordOptions) -> bool {
+    [&o.desktop_audio, &o.mic].iter().all(|c| matches!(c, None | Some(AudioChoice::Off)))
+}
+
 fn audio_choice(v: Option<&Value>) -> Option<AudioChoice> {
     match v {
         None => Some(AudioChoice::Default),
@@ -1247,7 +1265,7 @@ fn describe_source(source: &Source, seen: &Seen) -> String {
 /// What the person approves for a preview: what it shows, and what the approval also allows.
 fn describe_preview(source: &Source, cursor: bool, seen: &Seen) -> String {
     trf(
-        "Show {source} (cursor {cursor}) in Kalango Cast's preview: nothing is recorded. While the preview is open, recording this same source from Kalango Cast does not ask again.",
+        "Show {source} (cursor {cursor}) in Kalango Cast's preview: nothing is recorded. While the preview is open, recording this same source from Kalango Cast, without sound and to a new file, does not ask again.",
         &[("source", describe_source(source, seen)), ("cursor", if cursor { tr("shown") } else { tr("hidden") }.to_string())],
     )
 }
@@ -1657,8 +1675,7 @@ impl Daemon {
     /// The app and title of window `id`, as the compositor says (None when it cannot be asked: the person is then
     /// shown the id only).
     fn window_info(&self, id: u64) -> Option<(String, String)> {
-        let cast = cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).ok()?;
-        let w = cast.sources().ok()?.windows.into_iter().find(|w| w.id == id)?;
+        let w = self.screens().ok()?.windows.into_iter().find(|w| w.id == id)?;
         Some((w.app_id, w.title))
     }
 
@@ -1767,8 +1784,14 @@ impl Daemon {
                 o.dbus_address = self.dbus_address.clone();
                 // the live picture goes to the region only the person's app receives
                 o.preview = self.core.preview_region();
+                // one window: the compositor's windows now (its app and title for the person, and to hold its capture
+                // to that app)
+                let open_windows = match &o.source {
+                    Source::Window { .. } if o.scene.is_none() => self.screens().map(|s| s.windows).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
                 let window = match &o.source {
-                    Source::Window { id } => self.window_info(*id),
+                    Source::Window { id } => open_windows.iter().find(|w| w.id == *id).map(|w| (w.app_id.clone(), w.title.clone())),
                     _ => None,
                 };
                 // a scene recording: every source it may show is there now (a scene switched to later captures a source
@@ -1783,6 +1806,11 @@ impl Daemon {
                     Seen::default()
                 };
                 o.approved_windows = found.windows.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
+                // one window is held to the app the person approves too (part of the approval, checked again when its
+                // capture starts)
+                if let (None, Source::Window { id }, Some((app, _))) = (&o.scene, &o.source, &window) {
+                    o.approved_windows = vec![(*id, app.clone())];
+                }
                 let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str())), &found));
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
                 let failed = {
@@ -1818,11 +1846,16 @@ impl Daemon {
                     let _ = rec.stop();
                 }
                 // the person approved a preview of exactly this source and it is showing in their app: recording it from
-                // their app (which holds the daemon's secret) does not ask again; any other source, or program, asks
-                // (one source only: a scene captures more than the preview showed, so it is always asked about)
+                // their app (which holds the daemon's secret) does not ask again, when it is provably what the person
+                // saw and approved: the same source and cursor, a window still the same app's, no sound (the preview
+                // had none) and no file replaced. Anything else asks, listing everything: another source or program, a
+                // scene (it captures more than the preview showed), a window id the compositor gave another app, the
+                // microphone or the computer's sound, an existing recording replaced.
                 let previewed = o.scene.is_none()
                     && self.authenticate(params).is_ok()
-                    && lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == preview_key(&o.source, o.cursor));
+                    && silent(&o)
+                    && !o.overwrite
+                    && lock(&self.core.previewing).as_ref().is_some_and(|p| p.shows_exactly(&o.source, o.cursor, &open_windows));
                 let used = if previewed { None } else { self.check_consent(fp.clone(), what.clone())? };
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
@@ -2992,7 +3025,8 @@ mod tests {
         assert!(approve(&d, &token_of(&log)).get("result").is_some());
         assert_eq!(call(&d, "preview.start", json!({"source": src, "secret": SECRET}))["result"]["previewing"], true);
         let with = |connector: &str, cursor: bool, secret: bool| {
-            let mut p = json!({"source": {"kind": "monitor", "connector": connector}, "path": "/home/me/Videos/p.mp4", "cursor": cursor});
+            let mut p = json!({"source": {"kind": "monitor", "connector": connector}, "path": "/home/me/Videos/p.mp4", "cursor": cursor,
+                "desktop_audio": false, "mic": false});
             if secret {
                 p["secret"] = json!(SECRET);
             }
@@ -3003,6 +3037,23 @@ mod tests {
         // the app recording another monitor, or the same one without the cursor the preview shows: asked
         assert_eq!(call(&d, "record.start", with("HDMI-1", true, true))["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(call(&d, "record.start", with("DP-1", false, true))["error"]["code"], CONSENT_REQUIRED);
+        // the same monitor with sound (the preview had none), or replacing a recording: asked, and told all of it
+        let what = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => what.clone(),
+            other => panic!("no consent request: {other:?}"),
+        };
+        for (field, value, told) in [
+            ("mic", json!(true), format!("{}: {}", tr("Microphone"), tr("default device"))),
+            ("desktop_audio", json!(true), format!("{}: {}", tr("Desktop sound"), tr("default device"))),
+            ("mic", json!("alsa_input.usb"), format!("{}: \"alsa_input.usb\"", tr("Microphone"))),
+            ("overwrite", json!(true), tr("Mode").to_string()),
+        ] {
+            let mut p = with("DP-1", true, true);
+            p[field] = value;
+            assert_eq!(call(&d, "record.start", p)["error"]["code"], CONSENT_REQUIRED, "{field}");
+            let w = what(&log);
+            assert!(w.contains(&told) && w.contains("DP-1"), "{field}: everything listed: {w}");
+        }
         assert_eq!(recs.load(Ordering::SeqCst), 0, "none of them started");
         assert_eq!(stops.load(Ordering::SeqCst), 0, "the preview goes on");
         // a scene that starts with the previewed monitor captures more than the preview showed: asked
@@ -3029,6 +3080,47 @@ mod tests {
         let r = call(&d, "preview.start", json!({"source": src, "secret": SECRET}));
         assert_eq!(r["result"]["recording"], true, "{r}");
         assert_eq!(shown.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_previewed_window_whose_id_went_to_another_app_is_asked_about_again() {
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let started: Arc<Mutex<Vec<RecordOptions>>> = Arc::default();
+        let s2 = started.clone();
+        let (d, log) = daemon(Consent::Ask);
+        let window = |app: &str, title: &str| cast_capture::screencast::Window { id: 7, title: title.into(), app_id: app.into() };
+        let open = Arc::new(Mutex::new(vec![window("org.example.Editor", "Doc")]));
+        let o2 = open.clone();
+        let d = d
+            .with_sources(Arc::new(move || Ok(cast_capture::Sources { monitors: vec![], windows: o2.lock().unwrap().clone(), cameras: vec![] })))
+            .with_previewer(fake_previewer(shown.clone(), stops.clone()))
+            .with_starter(Arc::new(move |o, _| {
+                s2.lock().unwrap().push(o);
+                Ok(Box::new(Fake { path: "/home/me/Videos/w.mp4".into(), ..Fake::default() }) as Box<dyn Running>)
+            }));
+        let win = json!({"kind": "window", "id": 7});
+        assert_eq!(call(&d, "preview.start", json!({"source": win, "secret": SECRET}))["error"]["code"], CONSENT_REQUIRED);
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(call(&d, "preview.start", json!({"source": win, "secret": SECRET}))["result"]["previewing"], true);
+        // the editor's window closes and the compositor gives id 7 to the bank's: recording "window 7" now asks, naming it
+        *open.lock().unwrap() = vec![window("org.other.Bank", "Saldo")];
+        let rec = json!({"source": win, "path": "/home/me/Videos/w.mp4", "desktop_audio": false, "mic": false, "secret": SECRET});
+        let r = call(&d, "record.start", rec.clone());
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => assert!(what.contains("org.other.Bank") && what.contains("Saldo"), "{what}"),
+            other => panic!("no consent request: {other:?}"),
+        }
+        assert!(started.lock().unwrap().is_empty(), "nothing recorded without the approval");
+        let token = token_of(&log);
+        assert!(call(&d, "consent.deny", json!({"token": token}))["result"]["denied"].as_bool().unwrap());
+        // the editor's window again under that id: exactly what the person saw, no question, held to that app
+        *open.lock().unwrap() = vec![window("org.example.Editor", "Doc")];
+        let asked = consent_asks(&log);
+        let r = call(&d, "record.start", rec);
+        assert!(r.get("result").is_some(), "{r}");
+        assert_eq!(consent_asks(&log), asked);
+        assert_eq!(started.lock().unwrap()[0].approved_windows, vec![(7, "org.example.Editor".to_string())], "checked again at its capture");
     }
 
     #[test]
@@ -3073,7 +3165,7 @@ mod tests {
         let w = what(&log);
         assert!(w.contains(&named) && w.contains("nome.kci"), "{w}");
         // alone: asked too, and named
-        let alone = json!({"source": cam, "path": "/home/me/Videos/c.mp4", "secret": SECRET});
+        let alone = json!({"source": cam, "path": "/home/me/Videos/c.mp4", "secret": SECRET, "desktop_audio": false, "mic": false});
         assert_eq!(call(&d, "record.start", alone.clone())["error"]["code"], CONSENT_REQUIRED);
         assert!(what(&log).contains(&named), "{}", what(&log));
         assert_eq!(recs.load(Ordering::SeqCst), 0, "nothing started without the approval");

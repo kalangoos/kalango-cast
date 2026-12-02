@@ -1576,7 +1576,13 @@ impl Recorder {
                 Some(ScreenCast::connect(options.dbus_address.as_deref()).and_then(|c| c.record_monitor(connector, cursor)).map_err(|e| e.0)?)
             }
             (None, Source::Window { id }) => {
-                Some(ScreenCast::connect(options.dbus_address.as_deref()).and_then(|c| c.record_window(*id, cursor)).map_err(|e| e.0)?)
+                let cast = ScreenCast::connect(options.dbus_address.as_deref()).map_err(|e| e.0)?;
+                // the window the person approved (its app) or nothing: an id the compositor gave another app's window
+                // since the approval is refused rather than recorded
+                if !options.approved_windows.is_empty() {
+                    crate::scene::check_window(*id, &options.approved_windows, &cast.sources().map_err(|e| e.0)?.windows)?;
+                }
+                Some(cast.record_window(*id, cursor).map_err(|e| e.0)?)
             }
         };
 
