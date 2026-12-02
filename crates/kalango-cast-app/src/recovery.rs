@@ -84,6 +84,8 @@ pub enum Nothing {
     /// Moved there.
     SetAside(PathBuf),
     Empty,
+    /// It could not be read (why): said apart, never as a recording of ours not recovered (it may be anybody's).
+    Unreadable(String),
 }
 
 /// Whether the engine may be writing a file right now.
@@ -175,7 +177,7 @@ fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
             Ok(recover::Verdict::Finishable(_)) => {}
             Ok(recover::Verdict::Refused(why)) => return Some(Found { path, when, result: Err(why), nothing: None }),
             Ok(recover::Verdict::NotOne) => return None,
-            Err(e) => return Some(Found { path, when, result: Err(e.to_string()), nothing: None }),
+            Err(e) => return Some(Found { path, when, result: Err(e.to_string()), nothing: Some(Nothing::Unreadable(e.to_string())) }),
         }
         let result = recover::finish_interrupted(&path, keep).map_err(|e| e.to_string());
         Some(Found { path, when, result, nothing: None })
@@ -239,6 +241,9 @@ fn row(f: &Found) -> gtk::Box {
             true,
         ),
         (Some(Nothing::Empty), _) => (tr("Empty: nothing was recorded in it (left there; kalango-cast recover sets it aside)").to_string(), false),
+        (Some(Nothing::Unreadable(why)), _) => {
+            (trf("Could not be read ({why}): left as it is; whose it is is not known", &[("why", cast_core::text::escape_unsafe(why))]), false)
+        }
         (None, r) => match r {
             Ok(r) if r.cut_bytes > 0 => (
                 trf(
@@ -269,6 +274,7 @@ fn row(f: &Found) -> gtk::Box {
     let word = match (&f.nothing, ok) {
         (Some(Nothing::SetAside(_)), _) => tr("Set aside"),
         (Some(Nothing::Empty), _) => tr("Empty"),
+        (Some(Nothing::Unreadable(_)), _) => tr("Not read"),
         (None, true) => tr("Recovered"),
         (None, false) => tr("Not recovered"),
     };
@@ -330,8 +336,11 @@ pub fn page(
             let body = vbox(0);
             body.add_css_class("recover-body");
             let found = found.borrow();
+            // something was recovered (finished, or set aside), or nothing was: then the card says so, with no shield
+            let recovered = found.iter().any(|f| f.result.is_ok() || matches!(f.nothing, Some(Nothing::SetAside(_))));
+            let nothing_recovered = !found.is_empty() && !recovered;
             let top = hbox(12);
-            top.append(&icon("shield", 16, &["teal-fg"]));
+            top.append(&if nothing_recovered { icon("alert", 16, &["coral-fg"]) } else { icon("shield", 16, &["teal-fg"]) });
             let col = vbox(8);
             col.set_hexpand(true);
             let all_ok = found.iter().all(|f| f.result.is_ok());
@@ -346,7 +355,13 @@ pub fn page(
             } else {
                 let latest = found.first().map(|f| when_text(f.when)).unwrap_or_default();
                 (
-                    if all_ok { tr("The previous session ended suddenly: its recordings were finished up to their last saved piece") } else { tr("The previous session ended suddenly") },
+                    if nothing_recovered {
+                        tr("The previous session ended suddenly: nothing could be recovered")
+                    } else if all_ok {
+                        tr("The previous session ended suddenly: its recordings were finished up to their last saved piece")
+                    } else {
+                        tr("The previous session ended suddenly")
+                    },
                     trf(
                         "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.",
                         &[("when", latest)],
@@ -372,10 +387,14 @@ pub fn page(
                 let foot = vbox(12);
                 foot.add_css_class("recover-foot");
                 foot.append(&wrap(
-                    &trf(
-                        "The files are already finished (the index was written again, nothing re-encoded); the incomplete last pieces stay in “{dir}” for 7 days.",
-                        &[("dir", KEEP_DIR.to_string())],
-                    ),
+                    &if nothing_recovered {
+                        tr("Nothing was changed in these files: each one says why it was not recovered.").to_string()
+                    } else {
+                        trf(
+                            "The files are already finished (the index was written again, nothing re-encoded); the incomplete last pieces stay in “{dir}” for 7 days.",
+                            &[("dir", KEEP_DIR.to_string())],
+                        )
+                    },
                     &["t11", "muted"],
                 ));
                 let actions = hbox(8);
@@ -408,8 +427,11 @@ pub fn page(
                     open.connect_clicked(move |_| open_after());
                 }
                 actions.append(&show);
-                actions.append(&ask);
-                actions.append(&open);
+                // (nothing to summarize or to open when nothing was recovered)
+                if !nothing_recovered {
+                    actions.append(&ask);
+                    actions.append(&open);
+                }
                 foot.append(&actions);
                 card.append(&foot);
             }
@@ -783,6 +805,24 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].result.as_ref().unwrap_err(), tr("nothing that plays was recorded in it"));
         assert_eq!(std::fs::read(&cut).unwrap(), data, "left as it is");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A file that cannot be read (another's, mode 000) is said apart, "not read", never as a recording of ours not
+    /// recovered; left as it is (round 28).
+    #[test]
+    fn an_unreadable_file_is_said_apart() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = folder("unreadable");
+        let theirs = d.join("deles.mp4");
+        std::fs::write(&theirs, b"\0\0\0\x08ftyp").unwrap();
+        quiet(&theirs);
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let found = scan_and_finish(&d, Engine::Idle);
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(matches!(found[0].nothing, Some(Nothing::Unreadable(_))), "{found:?}");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"\0\0\0\x08ftyp");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

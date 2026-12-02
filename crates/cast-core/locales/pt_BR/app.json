@@ -601,6 +601,10 @@
   "Nothing was recorded in it (it stopped before its first piece): moved to {path}": "Nada foi gravado nele (parou antes do primeiro pedaço): movido para {path}",
   "Empty: nothing was recorded in it (left there; kalango-cast recover sets it aside)": "Vazio: nada foi gravado nele (ficou lá; o kalango-cast recover o põe de lado)",
   "Set aside": "Posto de lado",
+  "Not read": "Não lido",
+  "Could not be read ({why}): left as it is; whose it is is not known": "Não deu para ler ({why}): ficou como estava; não se sabe de quem é",
+  "The previous session ended suddenly: nothing could be recovered": "A sessão anterior terminou de repente: nada pôde ser recuperado",
+  "Nothing was changed in these files: each one says why it was not recovered.": "Nada foi mudado nestes arquivos: cada um diz por que não foi recuperado.",
   "Empty": "Vazio",
   "PAUSED · the service is not answering…": "PAUSADO · o serviço não responde…",
   "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed).": "O serviço de gravação que não respondia foi parado. O que ele gravou está em {path} (a página Gravação o termina, se preciso)."
