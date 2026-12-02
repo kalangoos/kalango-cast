@@ -27,9 +27,11 @@ macro_rules! say {
 
 /// Blocks SIGINT, SIGTERM and SIGHUP (the terminal it runs in closing) in this thread (and the threads it starts
 /// afterwards), to wait for them with sigwait: each one ends the service cleanly (the recording finished, the socket
-/// removed), where SIGHUP used to kill it mid-recording. One that whoever started us ignores (nohup's SIGHUP, the SIGINT of
-/// a service a script put in the background) is left alone and stays ignored: blocked, the kernel would keep it pending
-/// (a blocked signal is never dropped) and the service would end on it.
+/// removed), where SIGHUP used to kill it mid-recording. SIGINT or SIGHUP ignored by whoever started us (nohup's SIGHUP,
+/// the SIGINT of a service a script put in the background) is left alone and stays ignored: blocked, the kernel would keep
+/// it pending (a blocked signal is never dropped) and the service would end on it. SIGTERM is always waited for, ignored
+/// or not: it is how the service is stopped, by others and by itself when the app that started it is gone (ignored and
+/// not blocked, that one would be dropped and the service would outlive its app).
 fn block_signals() -> libc::sigset_t {
     // SAFETY: sigaction only reads the disposition (no new one is given); sigset operations on local sets;
     // pthread_sigmask changes this thread's mask only.
@@ -38,7 +40,7 @@ fn block_signals() -> libc::sigset_t {
         libc::sigemptyset(&mut set);
         for sig in ENDING {
             let mut now: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(sig, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN {
+            if sig != libc::SIGTERM && libc::sigaction(sig, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN {
                 continue;
             }
             libc::sigaddset(&mut set, sig);
@@ -217,10 +219,11 @@ mod tests {
     }
 
     /// A signal ignored by whoever started the service is not blocked (it stays ignored: nohup's SIGHUP too); the
-    /// others are, SIGHUP included (the terminal closing ends the service cleanly, as SIGTERM).
+    /// others are, SIGHUP included (the terminal closing ends the service cleanly, as SIGTERM). SIGTERM is waited for
+    /// even when ignored: the service sends it to itself when its app is gone.
     #[test]
     fn a_signal_the_parent_ignores_stays_ignored() {
-        for ignored in [libc::SIGINT, libc::SIGHUP] {
+        for ignored in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
             // SAFETY: only SIG_IGN is given (no handler code runs), and the old disposition is put back after
             unsafe {
                 let mut ign: libc::sigaction = std::mem::zeroed();
@@ -230,7 +233,8 @@ mod tests {
                 let set = std::thread::spawn(block_signals).join().unwrap();
                 libc::sigaction(ignored, &old, std::ptr::null_mut());
                 for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                    assert_eq!(libc::sigismember(&set, sig) == 1, sig != ignored, "signal {sig} with {ignored} ignored");
+                    let waited = sig != ignored || sig == libc::SIGTERM;
+                    assert_eq!(libc::sigismember(&set, sig) == 1, waited, "signal {sig} with {ignored} ignored");
                 }
             }
         }
