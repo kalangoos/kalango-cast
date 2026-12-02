@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cast_core::i18n::n_;
 use cast_core::{tr, trf, Source};
 use serde_json::{json, Value};
 
@@ -1053,12 +1054,202 @@ fn plain_source(source: &Source) -> Result<(), RpcError> {
     }
 }
 
+/// Reads parameter `name` of a request (`v`: a scene, a source, a transition…) as a `T`. What does not fit is said in
+/// the person's language, naming where it is in the request ("scene.layers[1].place.x"), never in serde's English.
+fn param<T: serde::de::DeserializeOwned>(name: &str, v: &Value) -> Result<T, RpcError> {
+    // read back from its compact text, whose error positions locate the value that did not fit
+    let text = v.to_string();
+    serde_json::from_str(&text).map_err(|e| (-32602, not_typed(name, v, &text, &e)))
+}
+
+/// One step of the way to a value in a request: a key of an object, or a place in a list.
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+/// The steps to the value read last in `text` (compact JSON) once `upto` of its bytes are read.
+fn json_path(text: &str, upto: usize) -> Vec<Step> {
+    enum Frame {
+        Object { key: Option<String>, expect_key: bool },
+        Array(usize),
+    }
+    let b = text.as_bytes();
+    let end = upto.min(b.len());
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0;
+    while i < end {
+        match b[i] {
+            b'{' => stack.push(Frame::Object { key: None, expect_key: true }),
+            b'[' => stack.push(Frame::Array(0)),
+            b'}' | b']' => {
+                stack.pop();
+            }
+            b',' => match stack.last_mut() {
+                Some(Frame::Array(n)) => *n += 1,
+                Some(Frame::Object { expect_key, .. }) => *expect_key = true,
+                None => {}
+            },
+            b'"' => {
+                // a string, to its closing quote (an escaped quote is no end)
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if let Some(Frame::Object { key, expect_key: expect @ true }) = stack.last_mut() {
+                    *key = text.get(start..=i.min(b.len() - 1)).and_then(|t| serde_json::from_str(t).ok());
+                    *expect = false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    stack
+        .into_iter()
+        .filter_map(|f| match f {
+            Frame::Object { key, .. } => key.map(Step::Key),
+            Frame::Array(n) => Some(Step::Index(n)),
+        })
+        .collect()
+}
+
+/// `name` and `steps` as people read them: "scene.layers[1].place.x" (a key that is not a plain name is quoted).
+fn path_text(name: &str, steps: &[Step]) -> String {
+    let mut out = name.to_string();
+    for s in steps {
+        match s {
+            Step::Key(k) if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                out.push('.');
+                out.push_str(k);
+            }
+            Step::Key(k) => {
+                out.push('.');
+                out.push_str(&quote_short(k));
+            }
+            Step::Index(n) => out.push_str(&format!("[{n}]")),
+        }
+    }
+    out
+}
+
+/// The value serde names in `msg` ("invalid value: integer `-1`, …", "invalid type: string \"big\", …"), when it is
+/// one a request can hold as a plain value.
+fn offending(msg: &str) -> Option<Value> {
+    let rest = msg.strip_prefix("invalid value: ").or_else(|| msg.strip_prefix("invalid type: "))?;
+    let (what, _) = rest.rsplit_once(", expected ")?;
+    let tick = |w: &str| w.strip_prefix('`').and_then(|w| w.strip_suffix('`')).map(str::to_string);
+    if let Some(n) = what.strip_prefix("integer ").and_then(tick) {
+        return serde_json::from_str(&n).ok();
+    }
+    if let Some(n) = what.strip_prefix("floating point ").and_then(tick) {
+        return n.parse::<f64>().ok().map(Value::from);
+    }
+    if let Some(b) = what.strip_prefix("boolean ").and_then(tick) {
+        return b.parse::<bool>().ok().map(Value::from);
+    }
+    what.strip_prefix("string ").and_then(|s| serde_json::from_str::<String>(s).ok()).map(Value::from)
+}
+
+/// The steps under `v` to the one plain value equal to `want` (None when there is none, or more than one).
+fn find_value(v: &Value, want: &Value) -> Option<Vec<Step>> {
+    fn walk(v: &Value, want: &Value, here: &mut Vec<Step>, found: &mut Vec<Vec<Step>>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    here.push(Step::Key(k.clone()));
+                    walk(x, want, here, found);
+                    here.pop();
+                }
+            }
+            Value::Array(a) => {
+                for (i, x) in a.iter().enumerate() {
+                    here.push(Step::Index(i));
+                    walk(x, want, here, found);
+                    here.pop();
+                }
+            }
+            x if x == want || x.as_f64().is_some_and(|f| want.as_f64() == Some(f)) => found.push(here.clone()),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(v, want, &mut Vec::new(), &mut found);
+    if found.len() == 1 {
+        found.pop()
+    } else {
+        None
+    }
+}
+
+/// The value at `steps` under `v`.
+fn value_at<'v>(v: &'v Value, steps: &[Step]) -> Option<&'v Value> {
+    steps.iter().try_fold(v, |v, s| match s {
+        Step::Key(k) => v.get(k),
+        Step::Index(i) => v.get(i),
+    })
+}
+
+/// Why parameter `name` (`v`, read from its text `text`) is not what is expected, for people.
+fn not_typed(name: &str, v: &Value, text: &str, e: &serde_json::Error) -> String {
+    let full = e.to_string();
+    // serde's own words, without the position it appends
+    let msg = full.rsplit_once(" at line ").map_or(full.as_str(), |(m, _)| m);
+    let mut steps = if e.line() == 1 { json_path(text, e.column()) } else { Vec::new() };
+    // a value inside a tagged object (a source, a mask, a transition) is told at the end of that object: the one value
+    // in it serde names is where it is
+    if let (Some(want), Some(inside)) = (offending(msg), value_at(v, &steps)) {
+        if let Some(more) = find_value(inside, &want) {
+            steps.extend(more);
+        }
+    }
+    if let Some(field) = msg.strip_prefix("missing field `").and_then(|r| r.split_once('`')).map(|(f, _)| f) {
+        // told once its object ends: the object is where it is missing (the key read last is one it has)
+        if matches!(steps.last(), Some(Step::Key(_))) {
+            steps.pop();
+        }
+        return trf(
+            "Missing field {field} in {where}",
+            &[("field", path_text("", &[Step::Key(field.into())])[1..].to_string()), ("where", path_text(name, &steps))],
+        );
+    }
+    let place = path_text(name, &steps);
+    if let Some(rest) = msg.strip_prefix("unknown variant `") {
+        let (value, accepted) = rest.split_once("`, expected ").unwrap_or((rest.trim_end_matches('`'), ""));
+        let accepted = accepted.trim_start_matches("one of ").replace("` or `", ", ").replace('`', "");
+        return trf(
+            "Unknown value in {where}: {value} (accepted: {accepted})",
+            &[("where", place), ("value", quote_short(value)), ("accepted", accepted)],
+        );
+    }
+    let expected = msg.rsplit_once(", expected ").map(|(_, x)| x);
+    let hint = match expected {
+        Some("u8") => Some(tr("a whole number from 0 to 255 is expected")),
+        Some("u16" | "u32" | "u64" | "usize") => Some(tr("a whole number from 0 up is expected")),
+        Some("f32" | "f64") => Some(tr("a number is expected")),
+        Some("a boolean") => Some(tr("true or false is expected")),
+        Some("a string") => Some(tr("a text is expected")),
+        _ => None,
+    };
+    match hint {
+        Some(h) => trf("Invalid value in {where}: {hint}", &[("where", place), ("hint", h.to_string())]),
+        None => trf("Invalid value in {where}", &[("where", place)]),
+    }
+}
+
+/// A parameter that is not the text it must be.
+fn typed_text(name: &str) -> RpcError {
+    (-32602, trf("Invalid value in {where}: {hint}", &[("where", name.to_string()), ("hint", tr("a text is expected").to_string())]))
+}
+
 /// Validates `record.start`'s parameters into options.
 pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     let bad = |m: String| (-32602, m);
     // several sources at once: a scene (checked whole here; each layer's monitor name like a source's)
     let scene: Option<crate::scene::Scene> = match params.get("scene").filter(|v| !v.is_null()) {
-        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(format!("scene: {e}")))?),
+        Some(v) => Some(param("scene", v)?),
         None => None,
     };
     if let Some(sc) = &scene {
@@ -1070,13 +1261,13 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     let source: Source = match (&scene, params.get("source").filter(|v| !v.is_null())) {
         // a scene's first layer stands for it where one source is asked for
         (Some(sc), None) => sc.layers[0].source.clone(),
-        (_, v) => serde_json::from_value(v.cloned().unwrap_or(Value::Null)).map_err(|e| bad(format!("source: {e}")))?,
+        (_, v) => param("source", v.unwrap_or(&Value::Null))?,
     };
     // a picture is a layer of a scene, never a recording of its own
     if scene.is_none() && matches!(source, Source::Image { .. }) {
         return Err(bad(tr("A picture is shown only as a layer of a scene").into()));
     }
-    let path_text = params.get("path").and_then(|p| p.as_str()).ok_or_else(|| bad("path".into()))?;
+    let path_text = params.get("path").and_then(|p| p.as_str()).ok_or_else(|| typed_text("path"))?;
     plain_max("path", path_text, MAX_PATH_CHARS)?;
     plain_source(&source)?;
     // one form of the path, used both for the recording and in the text the person approves (no `./`, no `//`)
@@ -1092,7 +1283,7 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     }
     // the other scenes the recording may switch to: approved with it, the same size as its scene
     let collection: Vec<crate::scene::Scene> = match params.get("collection").filter(|v| !v.is_null()) {
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| bad(format!("collection: {e}")))?,
+        Some(v) => param("collection", v)?,
         None => Vec::new(),
     };
     if !collection.is_empty() {
@@ -1124,36 +1315,50 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     o.scene = scene;
     o.collection = collection;
     // a field of the wrong type is an error, never silently the default: what the person approves is what runs
-    let typed = |name: &str, want: &str| bad(format!("{name}: {want}"));
+    let typed = |name: &str, want: &str| bad(trf("Invalid value in {where}: {hint}", &[("where", name.to_string()), ("hint", tr(want).to_string())]));
     if let Some(v) = params.get("overwrite").filter(|v| !v.is_null()) {
-        o.overwrite = v.as_bool().ok_or_else(|| typed("overwrite", "true or false"))?;
+        o.overwrite = v.as_bool().ok_or_else(|| typed("overwrite", n_("true or false is expected")))?;
     }
     if let Some(v) = params.get("iso_audio").filter(|v| !v.is_null()) {
-        o.iso_audio = v.as_bool().ok_or_else(|| typed("iso_audio", "true or false"))?;
+        o.iso_audio = v.as_bool().ok_or_else(|| typed("iso_audio", n_("true or false is expected")))?;
     }
     if let Some(v) = params.get("replay_s").filter(|v| !v.is_null()) {
-        let n = v.as_u64().filter(|n| *n <= u64::from(crate::recorder::MAX_REPLAY_S)).ok_or_else(|| typed("replay_s", "0 to 600"))?;
+        let n = v
+            .as_u64()
+            .filter(|n| *n <= u64::from(crate::recorder::MAX_REPLAY_S))
+            .ok_or_else(|| typed("replay_s", n_("a whole number from 0 to 600 is expected")))?;
         o.replay_s = n as u32;
     }
     if let Some(v) = params.get("cursor").filter(|v| !v.is_null()) {
-        o.cursor = v.as_bool().ok_or_else(|| typed("cursor", "true or false"))?;
+        o.cursor = v.as_bool().ok_or_else(|| typed("cursor", n_("true or false is expected")))?;
     }
     if let Some(v) = params.get("encoder").filter(|v| !v.is_null()) {
-        let e = v.as_str().ok_or_else(|| typed("encoder", "a name"))?;
-        o.encoder = Some(cast_core::EncoderKind::parse(e).ok_or_else(|| bad(format!("encoder: {e}")))?);
+        let e = v.as_str().ok_or_else(|| typed("encoder", n_("a text is expected")))?;
+        o.encoder = Some(cast_core::EncoderKind::parse(e).ok_or_else(|| {
+            bad(trf(
+                "Unknown value in {where}: {value} (accepted: {accepted})",
+                &[("where", "encoder".into()), ("value", quote_short(e)), ("accepted", "nvenc, vaapi, openh264".into())],
+            ))
+        })?);
     }
     if let Some(c) = params.get("codec") {
-        o.codec = serde_json::from_value(c.clone()).map_err(|e| bad(format!("codec: {e}")))?;
+        o.codec = param("codec", c)?;
     }
     if let Some(v) = params.get("fps").filter(|v| !v.is_null()) {
-        o.fps = v.as_u64().ok_or_else(|| typed("fps", "a whole number"))?.min(u32::MAX as u64) as u32;
+        o.fps = v.as_u64().ok_or_else(|| typed("fps", n_("a whole number from 0 up is expected")))?.min(u32::MAX as u64) as u32;
     }
     if let Some(v) = params.get("bitrate_kbps").filter(|v| !v.is_null()) {
-        o.bitrate_kbps = v.as_u64().ok_or_else(|| typed("bitrate_kbps", "a whole number"))?.min(u32::MAX as u64) as u32;
+        o.bitrate_kbps = v.as_u64().ok_or_else(|| typed("bitrate_kbps", n_("a whole number from 0 up is expected")))?.min(u32::MAX as u64) as u32;
     }
     o.normalize();
-    o.desktop_audio = Some(audio_choice(params.get("desktop_audio")).ok_or_else(|| bad("desktop_audio".into()))?);
-    o.mic = Some(audio_choice(params.get("mic")).ok_or_else(|| bad("mic".into()))?);
+    let sound = |name: &str| {
+        bad(trf(
+            "Invalid value in {where}: {hint}",
+            &[("where", name.to_string()), ("hint", tr("true, false or a device's name is expected").to_string())],
+        ))
+    };
+    o.desktop_audio = Some(audio_choice(params.get("desktop_audio")).ok_or_else(|| sound("desktop_audio"))?);
+    o.mic = Some(audio_choice(params.get("mic")).ok_or_else(|| sound("mic"))?);
     for (what, c) in [("desktop_audio", &o.desktop_audio), ("mic", &o.mic)] {
         if let Some(AudioChoice::Named(n)) = c {
             plain(what, n)?;
@@ -1415,8 +1620,7 @@ impl Daemon {
         if let Some(scene) = params.get("scene").filter(|v| !v.is_null()) {
             return self.preview_scene(params, scene);
         }
-        let source: Source =
-            serde_json::from_value(params.get("source").cloned().unwrap_or(Value::Null)).map_err(|e| (-32602, format!("source: {e}")))?;
+        let source: Source = param("source", params.get("source").unwrap_or(&Value::Null))?;
         if matches!(source, Source::Image { .. }) {
             return Err((-32602, tr("A picture is shown only as a layer of a scene").into()));
         }
@@ -1478,7 +1682,7 @@ impl Daemon {
     /// asked about like a new preview.
     fn preview_scene(&self, params: &Value, scene: &Value) -> Result<Value, RpcError> {
         let app = |e: String| (-32000, e);
-        let scene: Scene = serde_json::from_value(scene.clone()).map_err(|e| (-32602, format!("scene: {e}")))?;
+        let scene: Scene = param("scene", scene)?;
         scene.check().map_err(|e| (-32602, e))?;
         for l in &scene.layers {
             plain_source(&l.source)?;
@@ -2045,7 +2249,7 @@ impl Daemon {
                 self.may_switch(ctx)?;
                 let index = params.get("index").and_then(Value::as_u64).ok_or_else(|| (-32602, "index".to_string()))? as usize;
                 let transition: crate::scene::Transition = match params.get("transition").filter(|v| !v.is_null()) {
-                    Some(t) => serde_json::from_value(t.clone()).map_err(|e| (-32602, format!("transition: {e}")))?,
+                    Some(t) => param("transition", t)?,
                     None => crate::scene::Transition::Cut,
                 };
                 let slot = lock(&self.core.slot);
@@ -4793,5 +4997,75 @@ mod tests {
         // the status lists them (empty when none)
         let st = serde_json::to_value(Status::default()).unwrap();
         assert_eq!(st["lost_sources"], json!([]));
+    }
+
+    #[test]
+    fn a_bad_value_is_said_in_the_persons_language_naming_where_it_is() {
+        let place = json!({"x": 0, "y": 0, "width": 640, "height": 360});
+        let mon = json!({"kind": "monitor", "connector": "DP-1"});
+        let layer = |extra: Value| {
+            let mut l = json!({"source": mon, "place": place});
+            for (k, v) in extra.as_object().unwrap() {
+                l[k] = v.clone();
+            }
+            l
+        };
+        let scene = |l1: Value| json!({"width": 1280, "height": 720, "layers": [layer(json!({})), l1]});
+        let invalid = |at: &str, hint: &str| trf("Invalid value in {where}: {hint}", &[("where", at.into()), ("hint", tr(hint).into())]);
+        let whole = "a whole number from 0 up is expected";
+        for (v, said) in [
+            (scene(layer(json!({"place": {"x": -5, "y": 0, "width": 640, "height": 360}}))), invalid("scene.layers[1].place.x", whole)),
+            (scene(layer(json!({"opacity": "a"}))), invalid("scene.layers[1].opacity", "a number is expected")),
+            (
+                scene(layer(json!({"chroma_key": {"color": [0, 300, 0]}}))),
+                invalid("scene.layers[1].chroma_key.color[1]", "a whole number from 0 to 255 is expected"),
+            ),
+            (scene(layer(json!({"trim": {"left": -3}}))), invalid("scene.layers[1].trim.left", whole)),
+            (json!({"width": "big", "height": 720, "layers": []}), invalid("scene.width", whole)),
+            // inside a tagged object (a source, a mask): the one value serde names
+            (scene(layer(json!({"source": {"kind": "window", "id": -1}}))), invalid("scene.layers[1].source.id", whole)),
+            (scene(layer(json!({"mask": {"shape": "rect", "radius": "big"}}))), invalid("scene.layers[1].mask.radius", "a number is expected")),
+            (
+                json!({"width": 1280, "height": 720, "layers": [{"opacity": 1, "source": mon}]}),
+                trf("Missing field {field} in {where}", &[("field", "place".into()), ("where", "scene.layers[0]".into())]),
+            ),
+            (
+                scene(layer(json!({"mask": {"shape": "star"}}))),
+                trf(
+                    "Unknown value in {where}: {value} (accepted: {accepted})",
+                    &[("where", "scene.layers[1].mask.shape".into()), ("value", "\"star\"".into()), ("accepted", "rect, ellipse, gradient".into())],
+                ),
+            ),
+        ] {
+            assert_eq!(param::<Scene>("scene", &v).unwrap_err(), (-32602, said), "{v}");
+        }
+        let fade = param::<crate::scene::Transition>("transition", &json!({"kind": "fade", "ms": -3})).unwrap_err().1;
+        assert_eq!(fade, invalid("transition.ms", whole));
+        let codec = param::<cast_core::VideoCodec>("codec", &json!("vp9")).unwrap_err().1;
+        assert_eq!(
+            codec,
+            trf(
+                "Unknown value in {where}: {value} (accepted: {accepted})",
+                &[("where", "codec".into()), ("value", "\"vp9\"".into()), ("accepted", "h264, hevc".into())]
+            )
+        );
+        assert_eq!(param::<Source>("source", &Value::Null).unwrap_err().1, trf("Invalid value in {where}", &[("where", "source".into())]));
+        // a key that is no plain name is quoted (nothing in it can fake the text)
+        assert_eq!(path_text("scene", &[Step::Key("a\u{202e}b".into()), Step::Index(2)]), format!("scene.{}[2]", quote_short("a\u{202e}b")));
+        // through the requests: the app reads the reason, never serde's English
+        let (d, _) = daemon(Consent::Ask);
+        let d = d.with_sources(offered());
+        let bad = scene(layer(json!({"place": {"x": -5, "y": 0, "width": 640, "height": 360}})));
+        let at_x = invalid("scene.layers[1].place.x", whole);
+        let r = call(&d, "preview.start", json!({"scene": bad, "secret": SECRET}));
+        assert_eq!((r["error"]["code"].clone(), r["error"]["message"].clone()), (json!(-32602), json!(at_x)), "{r}");
+        let r = call(&d, "record.start", json!({"scene": bad, "path": "/home/me/Videos/x.mp4"}));
+        assert_eq!(r["error"]["message"], json!(at_x), "{r}");
+        let r = call(
+            &d,
+            "record.start",
+            json!({"source": {"kind": "area", "connector": "DP-1", "x": -1, "y": 0, "width": 9, "height": 9}, "path": "/home/me/Videos/x.mp4"}),
+        );
+        assert_eq!(r["error"]["message"], json!(invalid("source.x", whole)), "{r}");
     }
 }
