@@ -361,7 +361,36 @@ O Cast já a lê (`confidence_of`): `confianca` (0 a 1) ou `logprob_medio` (a m�
 0 ou menos; vira e elevado a ela). Quando vem e fica abaixo de e^−1 (uma média de log-probabilidade de −1, o limite
 que o Whisper usa para a própria segunda tentativa), a resposta não vira legenda de um pedaço que não é claramente
 fala (nem a primeira nem a segunda); um pedaço claramente fala continua com uma resposta só, como antes. Sem o campo
-(o kalango-agente de hoje), tudo é como antes. O limiar ainda não foi medido aqui: será quando o campo existir.
+(o kalango-agente de hoje), tudo é como antes. O limiar foi medido na rodada 15.
+
+### Rodada 15: a confiança medida com o kalango-agente que a diz
+
+O kalango-agente (KalangoOS, ramo `agente-cast-seguro`) agora diz, no `--json transcrever`, quando o modelo escreveu
+algo: `confianca` (a média da probabilidade dos tokens), `logprob_medio`, `prob_minima`, `tokens` e `cortada` (bateu
+no teto de tokens para a duração do som: 10 por segundo mais 32). O Cast lê esses campos (`Sure`) só de um
+kalango-agente que diz tê-los: a marca `kalango-agente:transcrever:confianca` no arquivo, ou a marca
+`kalango-agente:comando:capacidades` e um `capacidades` com `transcrever` 2 ou mais (perguntado uma vez por arquivo;
+nunca a um que não tem a marca, que mandaria a palavra ao agente geral).
+
+Medido com esse kalango-agente nos oito corpora dos críticos (r14, r13, r12 com a varredura de chiado, r11, r10, r9,
+h9, h8b), pt e en, guardando a confiança de toda resposta (e da resposta do corte posterior também nos pedaços claros).
+Legendas na própria língua da fala / inventadas:
+
+| Regra | Fala | Inventadas |
+|---|---|---|
+| só a concordância (rodada 14) | 1745 | 41 |
+| + `cortada` | 1745 | 41 (as 15 respostas cortadas já caíam pelas regras do texto: "E, e, e, e…") |
+| + confiança < 0,60 em toda resposta | **1740** | **27** |
+| + confiança < 0,65 nos pedaços não claros | 1734 | 29 |
+| + confiança < 0,70 nos não claros | 1728 | 27 |
+| só a confiança < 0,93, sem a segunda resposta (a sugestão do kalango-agente) | r14: 95 das 208 | — |
+
+Ficou 0,60 em toda resposta (pedaço claro ou não, a primeira e a segunda) e `cortada` nunca vira legenda. As cinco
+legendas de fala perdidas eram quase todas erradas ("A coisa não change as vezes.").
+Na fala não clara de verdade, a confiança fica de 0,68 (2%) a 0,92 (mediana); nas invenções, a mediana é 0,59 — mas
+uma invenção repetida pode vir confiante ("Thank you." de um vocoder, 0,96): a confiança soma à segunda resposta, não a
+substitui. No silêncio, o "Obrigado." confiante que o kalango-agente mediu não chega aqui: o portão (silêncio abaixo de
+−70 dBFS, o detector de fala) não manda silêncio ao modelo.
 
 ### Limites conhecidos do detector (medidos na rodada 11)
 

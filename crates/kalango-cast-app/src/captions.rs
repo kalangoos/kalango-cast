@@ -133,24 +133,91 @@ fn found_in(short: &[char], long: &[char]) -> f32 {
 
 /// One answer of the voice model: its text (None: no speech), the time it took, and how sure it was of it when it says
 /// ([`confidence_of`]).
-type Answer = (Option<String>, Duration, Option<f32>);
+type Answer = (Option<String>, Duration, Option<Sure>);
 
-/// Below this, an answer the model says it is not sure of is no caption of a piece that is not clearly speech: a mean
-/// token probability of e^-1 (a mean log-probability of -1, the limit Whisper uses for its own fallback). Not measured
-/// here yet: the kalango-agente does not say it yet.
-const MIN_CONFIDENCE: f32 = 0.367_879_44;
+/// How sure the model was of an answer (the kalango-agente's `--json transcrever`, protocol 2).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sure {
+    /// The mean probability of its tokens, 0 to 1 (`confianca`; or e to `logprob_medio`).
+    pub mean: f32,
+    /// The least probable token's probability (`prob_minima`), when said.
+    pub least: Option<f32>,
+    /// It hit its cap of tokens for the sound's length (`cortada`): it ran on, never a caption.
+    pub cut: bool,
+}
 
-/// How sure the model was of its answer, 0 to 1, when its `--json` answer says it: `confianca` (0 to 1), or
-/// `logprob_medio` (the mean log-probability of its tokens, 0 or less: e to it). None when it does not say (an older
-/// kalango-agente): the answer is judged as before.
-pub fn confidence_of(answer: &str) -> Option<f32> {
+/// Below this mean, an answer is no caption (nor a second answer that agrees). Measured with the kalango-agente that says
+/// it, on all the critics' corpora (docs/MODELO-VAD.md, round 15): real speech in its own language 1745 -> 1740 captions
+/// (the five lost mostly wrong: "A coisa não change as vezes"), invented 41 -> 27; 0.93, its own suggestion, kept only
+/// 95 of 208 real unclear pieces in r14.
+const MIN_CONFIDENCE: f32 = 0.60;
+
+/// How sure the model was of its answer, when its `--json` answer says it: `confianca` (0 to 1) or `logprob_medio`
+/// (0 or less: e to it), with `prob_minima` and `cortada`. None when it does not say (an older kalango-agente, or no
+/// token written): the answer is judged as before.
+pub fn confidence_of(answer: &str) -> Option<Sure> {
     let v: Value = serde_json::from_str(answer.lines().last()?).ok()?;
-    let c = match (v.get("confianca").and_then(Value::as_f64), v.get("logprob_medio").and_then(Value::as_f64)) {
-        (Some(c), _) => c,
-        (None, Some(lp)) if lp <= 0.0 => lp.exp(),
+    let p = |x: f64| (x.is_finite() && (0.0..=1.0).contains(&x)).then_some(x as f32);
+    let mean = match (v.get("confianca").and_then(Value::as_f64), v.get("logprob_medio").and_then(Value::as_f64)) {
+        (Some(c), _) => p(c)?,
+        (None, Some(lp)) if lp <= 0.0 => p(lp.exp())?,
         _ => return None,
     };
-    (c.is_finite() && (0.0..=1.0).contains(&c)).then_some(c as f32)
+    let least = v.get("prob_minima").and_then(Value::as_f64).and_then(p);
+    Some(Sure { mean, least, cut: v.get("cortada").and_then(Value::as_bool).unwrap_or(false) })
+}
+
+/// The mark a kalango-agente that says how sure it was carries in its file.
+const CONFIDENCE_MARK: &[u8] = b"kalango-agente:transcrever:confianca";
+/// The mark of one that answers `capacidades` (its protocols, without doing anything).
+const CAPABILITIES_MARK: &[u8] = b"kalango-agente:comando:capacidades";
+
+/// Whether the kalango-agente at `bin` says how sure it was (its `confianca`, `prob_minima`, `cortada` mean what
+/// [`confidence_of`] reads): its file has [`CONFIDENCE_MARK`], or it has [`CAPABILITIES_MARK`] and its `capacidades`
+/// say `transcrever` 2 or more. Never asked when it has neither (an unknown word would go to the general agent).
+/// Found once per file and change.
+fn says_how_sure(bin: &Path) -> bool {
+    static KNOWN: std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, u64, bool)>> = std::sync::Mutex::new(None);
+    let Ok(meta) = std::fs::metadata(bin) else { return false };
+    let key = (bin.to_path_buf(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+    if let Some((p, m, l, yes)) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+        if (p, m, l) == key {
+            return yes;
+        }
+    }
+    let marks = |want: &[&[u8]]| -> Vec<bool> {
+        use std::io::Read as _;
+        let mut found = vec![false; want.len()];
+        let longest = want.iter().map(|m| m.len()).max().unwrap_or(0);
+        let Ok(mut f) = std::fs::File::open(bin) else { return found };
+        let (mut chunk, mut carry) = (vec![0u8; 1 << 20], Vec::new());
+        while let Ok(n) = f.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            carry.extend_from_slice(&chunk[..n]);
+            for (i, m) in want.iter().enumerate() {
+                found[i] = found[i] || carry.windows(m.len()).any(|w| w == *m);
+            }
+            let keep = carry.len().saturating_sub(longest);
+            carry.drain(..keep);
+        }
+        found
+    };
+    let found = if meta.is_file() { marks(&[CONFIDENCE_MARK, CAPABILITIES_MARK]) } else { vec![false, false] };
+    let yes = found[0]
+        || (found[1]
+            && run_within(
+                closing_inherited(std::process::Command::new(bin).args(["--json", "capacidades"]).stdin(std::process::Stdio::null())),
+                Duration::from_secs(10),
+            )
+            .ok()
+            .filter(|(ok, _, _)| *ok)
+            .and_then(|(_, out, _)| serde_json::from_slice::<Value>(&out).ok())
+            .and_then(|v| v["protocolos"]["transcrever"].as_u64())
+            .is_some_and(|n| n >= 2));
+    *KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key.0, key.1, key.2, yes));
+    yes
 }
 
 /// A piece's caption (None: none), the time the model took, and its second answer when one was asked for.
@@ -165,8 +232,9 @@ type Captioned = (Option<String>, Duration, Option<Option<String>>);
 fn caption_of(piece: &[f32], heard: Hearing, mut transcribe: impl FnMut(&[f32]) -> Result<Answer, String>) -> Result<Captioned, String> {
     let (text, took, sure) = transcribe(piece)?;
     let clear = heard.is_clearly_speech();
-    // (a model that says how sure it was, and was not: never a caption of a piece that is not clearly speech)
-    let unsure = |c: Option<f32>| !clear && c.is_some_and(|c| c < MIN_CONFIDENCE);
+    // a model that says how sure it was: an answer that ran on (its cap of tokens), or one it was not sure of, is never
+    // a caption
+    let unsure = |c: Option<Sure>| c.is_some_and(|c| c.cut || c.mean < MIN_CONFIDENCE);
     let text = text.filter(|t| !looks_made_up(t, heard) && !unsure(sure));
     let skip = (SECOND_CUT_MS as usize * RATE / 1000) * CHANNELS;
     let (Some(first), false, true) = (&text, clear, piece.len() >= 4 * skip) else { return Ok((text, took, None)) };
@@ -519,7 +587,9 @@ pub fn locale_for(language: &str) -> &'static str {
 pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, String> {
     let dir =
         crate::client::runtime_dir().ok_or_else(|| tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set").to_string())?.join("kalango-cast");
-    transcribe_in(&dir, bin, pcm, language)
+    let (text, took, sure) = transcribe_in(&dir, bin, pcm, language)?;
+    // (its fields are taken only from a kalango-agente that says it has them)
+    Ok((text, took, sure.filter(|_| says_how_sure(bin))))
 }
 
 /// [`transcribe`] with the piece's private file in `dir`.
@@ -1505,29 +1575,62 @@ mod tests {
         assert_eq!((h.text, h.answered_in), (None, Some("pt")));
     }
 
-    /// A model that says how sure it was: an unsure answer is no caption of a piece that is not clearly speech; of a
-    /// clear one it is, and one that does not say is judged as before.
+    /// A model that says how sure it was: an answer it was not sure of (under MIN_CONFIDENCE), or one that ran on, is no
+    /// caption; one that does not say is judged as before.
     #[test]
     fn an_answer_the_model_is_not_sure_of_is_no_caption_of_an_unclear_piece() {
-        assert_eq!(confidence_of(r#"{"texto":"oi","confianca":0.82}"#), Some(0.82));
-        assert!((confidence_of(r#"{"texto":"oi","logprob_medio":-1.5}"#).unwrap() - (-1.5f32).exp()).abs() < 1e-6);
+        assert_eq!(confidence_of(r#"{"texto":"oi","confianca":0.82}"#), Some(Sure { mean: 0.82, least: None, cut: false }));
+        assert_eq!(
+            confidence_of(r#"{"tipo":"transcricao","texto":"oi","confianca":0.9,"logprob_medio":-0.1,"prob_minima":0.4,"tokens":3,"cortada":true}"#),
+            Some(Sure { mean: 0.9, least: Some(0.4), cut: true })
+        );
+        assert!((confidence_of(r#"{"texto":"oi","logprob_medio":-1.5}"#).unwrap().mean - (-1.5f32).exp()).abs() < 1e-6);
         assert_eq!(confidence_of(r#"{"texto":"oi"}"#), None, "an older kalango-agente");
         assert_eq!(confidence_of(r#"{"texto":"oi","confianca":"alta"}"#), None);
         assert_eq!(confidence_of(r#"{"texto":"oi","confianca":3}"#), None, "not a probability");
         assert_eq!(confidence_of(r#"{"texto":"oi","logprob_medio":0.5}"#), None);
         let unclear = Hearing { boosted: true, ..SURE };
         let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false };
-        let says = |c: Option<f32>, h: Hearing| {
+        let sure = |mean: f32| Some(Sure { mean, ..Sure::default() });
+        let says = |c: Option<Sure>, h: Hearing| {
             caption_of(&speech(), h, |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c))).unwrap().0
         };
-        assert_eq!(says(Some(0.2), unclear), None, "unsure, of an unclear piece");
-        assert!(says(Some(0.9), unclear).is_some() && says(None, unclear).is_some());
-        assert!(says(Some(0.2), clear).is_some(), "a clear piece: one answer, as before");
+        assert_eq!(says(sure(0.2), unclear), None, "unsure, of an unclear piece");
+        assert_eq!(says(sure(0.55), clear), None, "unsure, of a clear one too");
+        assert!(says(sure(0.99), unclear).is_some() && says(sure(0.65), clear).is_some() && says(None, unclear).is_some());
+        let ran_on = Some(Sure { mean: 0.99, least: None, cut: true });
+        assert_eq!((says(ran_on, clear), says(ran_on, unclear)), (None, None), "it ran on: never a caption");
         // unsure the second time: no agreement
-        let mut c = [Some(0.9), Some(0.1)].into_iter();
+        let mut c = [sure(0.99), sure(0.1)].into_iter();
         let r = caption_of(&speech(), unclear, |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c.next().flatten())))
             .unwrap();
         assert_eq!(r.0, None);
+    }
+
+    /// The fields are taken from a kalango-agente that says it has them: its file's mark, or its `capacidades` (asked only
+    /// of one with the mark for that command; never of one without: the word would go to the general agent).
+    #[test]
+    fn only_a_kalango_agente_that_says_so_is_read_for_its_confidence() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-sure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let agent = |name: &str, body: &str| {
+            let p = dir.join(name);
+            cast_core::fork::write_program(&p, format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", log.display())).unwrap();
+            p
+        };
+        let marked = agent("marcado", "# kalango-agente:transcrever:confianca");
+        let asks = agent("pergunta", "# kalango-agente:comando:capacidades\necho '{\"tipo\":\"capacidades\",\"protocolos\":{\"transcrever\":2}}'");
+        let old = agent("antigo", "# kalango-agente:comando:capacidades\necho '{\"tipo\":\"capacidades\",\"protocolos\":{\"transcrever\":1}}'");
+        let plain = agent("publicado", "echo 'general agent'");
+        assert!(says_how_sure(&marked), "the mark");
+        assert!(says_how_sure(&asks), "its capabilities");
+        assert!(!says_how_sure(&old), "protocol 1");
+        assert!(!says_how_sure(&plain), "no mark");
+        let asked = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(asked.lines().collect::<Vec<_>>(), ["--json capacidades", "--json capacidades"], "only the two with the command were asked");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A failure is never an empty message: the last line that says something, or that it said nothing.
@@ -2641,10 +2744,11 @@ mod tests {
             passed += 1;
             for lang in langs.split(',') {
                 // an error (a model cut for running on, a failure) is never a caption
-                let (mut first, mut calls) = (None, 0);
+                let (mut first, mut calls, mut sures) = (None, 0, Vec::new());
                 let r = caption_of(&pcm, heard, |p| {
                     calls += 1;
                     let r = transcribe_in(&dir, &bin, p, lang);
+                    sures.push(r.as_ref().ok().and_then(|(_, _, s)| *s));
                     if first.is_none() {
                         first = Some(r.as_ref().ok().and_then(|(t, _, _)| t.clone()));
                     }
@@ -2663,10 +2767,19 @@ mod tests {
                 // (KALANGO_CAST_PROBE: the answer on the later cut also where none was asked, to see what it would say)
                 if second.is_empty() && text.is_some() && std::env::var_os("KALANGO_CAST_PROBE").is_some() {
                     let skip = (SECOND_CUT_MS as usize * RATE / 1000) * CHANNELS;
-                    let t = transcribe_in(&dir, &bin, &pcm[skip..], lang).ok().and_then(|(t, _, _)| t);
+                    let (t, s) = transcribe_in(&dir, &bin, &pcm[skip..], lang).ok().map(|(t, _, s)| (t, s)).unwrap_or_default();
+                    sures.push(s);
                     second = format!("\tprobe={t:?}");
                 }
-                println!("{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}{error}{second}", took.as_secs_f64());
+                let sures = sures
+                    .iter()
+                    .map(|s| s.map(|s| format!("{:.4}/{:.4}/{}", s.mean, s.least.unwrap_or(-1.0), u8::from(s.cut))).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!(
+                    "{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}{error}{second}\tsure={sures}",
+                    took.as_secs_f64()
+                );
             }
         }
         println!(
