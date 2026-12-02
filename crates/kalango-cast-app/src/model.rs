@@ -84,6 +84,17 @@ pub struct WindowInfo {
 pub struct SourceList {
     pub monitors: Vec<MonitorInfo>,
     pub windows: Vec<WindowInfo>,
+    /// The cameras PipeWire offers (a scene's layers; listing them opens none).
+    pub cameras: Vec<CameraInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraInfo {
+    /// PipeWire's node name (what the engine captures by).
+    pub node: String,
+    pub name: String,
+    pub width: i64,
+    pub height: i64,
 }
 
 impl SourceList {
@@ -119,7 +130,23 @@ impl SourceList {
                     .collect()
             })
             .unwrap_or_default();
-        SourceList { monitors, windows }
+        let cameras = v["cameras"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| {
+                        let node = c["node"].as_str()?.to_string();
+                        Some(CameraInfo {
+                            name: c["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&node).to_string(),
+                            node,
+                            width: c["width"].as_i64().unwrap_or(0),
+                            height: c["height"].as_i64().unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        SourceList { monitors, windows, cameras }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1338,6 +1365,7 @@ mod tests {
         m.update(Msg::Sources(Ok(SourceList {
             monitors: vec![MonitorInfo { connector: "DP-1".into(), name: String::new(), width: 1, height: 1, refresh_hz: 60.0 }],
             windows: vec![],
+            cameras: vec![],
         })));
         m.update(Msg::StartClicked);
         m.update(Msg::Started { at: Instant::now(), status: json!({"width": 1920, "height": 1080, "encoder": "nvenc"}) });

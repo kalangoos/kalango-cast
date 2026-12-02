@@ -34,6 +34,30 @@ pub enum SceneSource {
         #[serde(default)]
         title: String,
     },
+    /// A camera PipeWire offers, by its node name (its name kept for showing it).
+    Camera {
+        node: String,
+        #[serde(default)]
+        name: String,
+    },
+    /// A picture the person picked (its file; turned into the engine's raw picture when the scene starts).
+    Picture {
+        file: String,
+    },
+    /// A name tag the app draws: a name and, under it, a subtitle.
+    #[serde(rename = "name_tag")]
+    NameTag {
+        title: String,
+        #[serde(default)]
+        subtitle: String,
+    },
+}
+
+impl SceneSource {
+    /// Whether it is a screen or a window (what a recording of one source can be).
+    pub fn is_screen(&self) -> bool {
+        matches!(self, SceneSource::Monitor { .. } | SceneSource::Window { .. })
+    }
 }
 
 /// One layer of a scene. What the engine does with it (the effects) is sent as the engine takes it; the name and
@@ -265,7 +289,7 @@ impl Collection {
         // (its name is the app's: a renamed screen still records as itself)
         match self.scenes.as_slice() {
             [one] => match one.layers.as_slice() {
-                [l] => SceneLayer { name: None, ..l.clone() } == full(l.source.clone()),
+                [l] => l.source.is_screen() && SceneLayer { name: None, ..l.clone() } == full(l.source.clone()),
                 _ => false,
             },
             _ => false,
@@ -382,6 +406,21 @@ pub fn resolve_source(s: &SceneSource, list: &SourceList) -> Option<Value> {
             let of_app = || list.windows.iter().filter(|w| &w.app_id == app_id);
             of_app().find(|w| !title.is_empty() && &w.title == title).or_else(|| of_app().next()).map(|w| json!({"kind": "window", "id": w.id}))
         }
+        SceneSource::Camera { node, .. } => list.cameras.iter().any(|c| &c.node == node).then(|| json!({"kind": "camera", "node": node})),
+        SceneSource::Picture { file } => match crate::layer_images::picture(Path::new(file)) {
+            Ok(p) => Some(json!({"kind": "image", "path": p})),
+            Err(e) => {
+                eprintln!("{e}");
+                None
+            }
+        },
+        SceneSource::NameTag { title, subtitle } => match crate::layer_images::name_tag(title, subtitle) {
+            Ok(p) => Some(json!({"kind": "image", "path": p})),
+            Err(e) => {
+                eprintln!("{e}");
+                None
+            }
+        },
     }
 }
 
@@ -428,6 +467,9 @@ pub fn source_name(s: &SceneSource) -> String {
     match s {
         SceneSource::Monitor { connector } => trf("Screen {name}", &[("name", connector.clone())]),
         SceneSource::Window { app_id, title } if title.is_empty() => app_id.clone(),
+        SceneSource::Camera { node, name } => trf("Camera {name}", &[("name", if name.is_empty() { node.clone() } else { name.clone() })]),
+        SceneSource::Picture { file } => crate::layer_images::file_name(file),
+        SceneSource::NameTag { title, .. } => trf("Name tag · {name}", &[("name", title.clone())]),
         SceneSource::Window { app_id, title } => format!("{app_id} · {title}"),
     }
 }
@@ -547,7 +589,29 @@ mod tests {
                 WindowInfo { id: 7, title: "notes".into(), app_id: "org.gnome.TextEditor".into() },
                 WindowInfo { id: 9, title: "main.rs".into(), app_id: "org.gnome.TextEditor".into() },
             ],
+            cameras: vec![crate::model::CameraInfo { node: "kalango-test-cam".into(), name: "Câmera de teste".into(), width: 640, height: 480 }],
         }
+    }
+
+    #[test]
+    fn a_camera_a_picture_and_a_name_tag_go_to_the_engine_as_its_sources() {
+        let cam = full(SceneSource::Camera { node: "kalango-test-cam".into(), name: "Câmera de teste".into() });
+        assert_eq!(resolve_source(&cam.source, &list()), Some(json!({"kind": "camera", "node": "kalango-test-cam"})));
+        assert_eq!(resolve_source(&SceneSource::Camera { node: "gone".into(), name: String::new() }, &list()), None, "a camera not there");
+        let tag = SceneSource::NameTag { title: "Marina Duarte".into(), subtitle: "Oficina de Rust".into() };
+        let v = resolve_source(&tag, &list()).expect("drawn");
+        assert_eq!(v["kind"], "image");
+        let path = std::path::PathBuf::from(v["path"].as_str().unwrap());
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!((&b[..4], u32::from_le_bytes(b[4..8].try_into().unwrap())), (&b"KCI1"[..], crate::layer_images::TAG.0));
+        assert_eq!(resolve_source(&tag, &list()), Some(v), "drawn once, the same file next time");
+        assert_eq!(resolve_source(&SceneSource::Picture { file: "/no/such/picture.png".into() }, &list()), None);
+        // one camera filling the canvas is a scene, not a single-source recording
+        let c = Collection { scenes: vec![SceneDef { name: "Cam".into(), layers: vec![cam] }], ..Collection::starting_with(None) };
+        assert!(!c.is_single_source());
+        // kept and read back as written
+        let s: SceneSource = serde_json::from_value(json!({"kind": "name_tag", "title": "A"})).unwrap();
+        assert_eq!(s, SceneSource::NameTag { title: "A".into(), subtitle: String::new() });
     }
 
     fn mon(c: &str) -> SceneSource {

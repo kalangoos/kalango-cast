@@ -580,8 +580,19 @@ impl Editor {
             let t = if win.title.is_empty() { win.app_id.clone() } else { format!("{} · {}", win.app_id, win.title) };
             menu.append(Some(&safe(&t)), Some(&format!("ed.add::w:{}", win.id)));
         }
-        w.add_menu.set_menu_model(Some(&menu));
-        w.add_menu.set_sensitive(editable && layers.len() < MAX_LAYERS && !(sources.monitors.is_empty() && sources.windows.is_empty()));
+        let cams = gtk::gio::Menu::new();
+        for c in &sources.cameras {
+            cams.append(Some(&trf("Camera {name}", &[("name", safe(&c.name))])), Some(&format!("ed.add::c:{}", c.node)));
+        }
+        let others = gtk::gio::Menu::new();
+        others.append(Some(tr("Picture…")), Some("ed.add-picture"));
+        others.append(Some(tr("Name tag…")), Some("ed.add-tag"));
+        let all = gtk::gio::Menu::new();
+        all.append_section(None, &menu);
+        all.append_section(None, &cams);
+        all.append_section(None, &others);
+        w.add_menu.set_menu_model(Some(&all));
+        w.add_menu.set_sensitive(editable && layers.len() < MAX_LAYERS);
         // the inspector
         let picked = self.layer.get().and_then(|i| layers.get(i).cloned());
         w.inspector.set_sensitive(editable && picked.is_some());
@@ -632,6 +643,13 @@ impl Editor {
                 None => tr("Not connected now").to_string(),
             },
             SceneSource::Window { app_id, .. } => trf("A window of {app}", &[("app", safe(app_id))]),
+            SceneSource::Camera { node, .. } => match self.sources.borrow().cameras.iter().find(|c| &c.node == node) {
+                Some(c) if c.width > 0 => trf("Camera · {w}×{h}", &[("w", c.width.to_string()), ("h", c.height.to_string())]),
+                Some(_) => tr("Camera").to_string(),
+                None => tr("Not connected now").to_string(),
+            },
+            SceneSource::Picture { file } => trf("Picture · {file}", &[("file", safe(&crate::layer_images::file_name(file)))]),
+            SceneSource::NameTag { subtitle, .. } => trf("Name tag · {text}", &[("text", safe(subtitle))]),
         }
     }
 
@@ -649,7 +667,7 @@ impl Editor {
         let drag = icon("drag", 14, &["muted"]);
         drag.set_margin_start(5);
         row.append(&drag);
-        let kind = icon(if matches!(l.source, SceneSource::Monitor { .. }) { "display" } else { "window" }, 14, &["ok-fg"]);
+        let kind = icon(kind_icon(&l.source), 14, &["ok-fg"]);
         kind.set_margin_start(7);
         row.append(&kind);
         let t = label(&l.title(), &["t12", "medium"]);
@@ -679,6 +697,9 @@ impl Editor {
             me.pick(Some(i));
             if g.current_button() == 3 && me.editable.get() {
                 let menu = gtk::gio::Menu::new();
+                if matches!(me.layers().get(i).map(|l| &l.source), Some(SceneSource::NameTag { .. })) {
+                    menu.append(Some(tr("Edit the name tag…")), Some("ed.edit-tag"));
+                }
                 menu.append(Some(tr("Rename…")), Some("ed.rename-layer"));
                 menu.append(Some(tr("Move up")), Some("ed.layer-up"));
                 menu.append(Some(tr("Move down")), Some("ed.layer-down"));
@@ -702,6 +723,33 @@ impl Editor {
             row.add_controller(target);
         }
         row
+    }
+
+    /// Adds a layer showing `source` where its kind goes: a picture under everything filling the canvas (a
+    /// background), a name tag at the bottom left, a camera in a corner; a screen or a window fills the canvas when
+    /// it is the first, else a corner.
+    fn add_layer(self: &Rc<Self>, source: SceneSource) {
+        let si = self.scene.get();
+        let mut added = None;
+        self.change(|c| {
+            let Some(s) = c.scenes.get_mut(si) else { return false };
+            if s.layers.len() >= MAX_LAYERS {
+                return false;
+            }
+            let (tw, th) = crate::layer_images::TAG;
+            let (at, place) = match &source {
+                SceneSource::Picture { .. } => (0, Placement::Full.rect()),
+                SceneSource::NameTag { .. } => (s.layers.len(), Rect { x: 48, y: CANVAS.1 - 48 - th, width: tw, height: th }),
+                _ if s.layers.is_empty() => (0, Placement::Full.rect()),
+                _ => (s.layers.len(), Placement::CornerBottomRight.rect()),
+            };
+            s.layers.insert(at, SceneLayer { place, ..full(source) });
+            added = Some(at);
+            true
+        });
+        if added.is_some() {
+            self.layer.set(added);
+        }
     }
 
     /// Moves layer `from` to where `to` is (the others shift).
@@ -905,6 +953,17 @@ impl Editor {
 enum Filter {
     Chroma,
     Color,
+}
+
+/// The icon of a layer's kind.
+fn kind_icon(s: &SceneSource) -> &'static str {
+    match s {
+        SceneSource::Monitor { .. } => "display",
+        SceneSource::Window { .. } => "window",
+        SceneSource::Camera { .. } => "camera",
+        SceneSource::Picture { .. } => "image",
+        SceneSource::NameTag { .. } => "text",
+    }
 }
 
 /// A colour as the person reads it.
@@ -1377,6 +1436,8 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             let sources = e.sources.borrow().clone();
             let source = if let Some(c) = key.strip_prefix("m:") {
                 SceneSource::Monitor { connector: c.to_string() }
+            } else if let Some(cam) = key.strip_prefix("c:").and_then(|n| sources.cameras.iter().find(|c| c.node == n)) {
+                SceneSource::Camera { node: cam.node.clone(), name: cam.name.clone() }
             } else if let Some(win) =
                 key.strip_prefix("w:").and_then(|i| i.parse::<u64>().ok()).and_then(|id| sources.windows.iter().find(|w| w.id == id))
             {
@@ -1384,21 +1445,58 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             } else {
                 return;
             };
-            let si = e.scene.get();
-            let mut added = None;
-            e.change(|c| {
-                let Some(s) = c.scenes.get_mut(si) else { return false };
-                if s.layers.len() >= MAX_LAYERS {
-                    return false;
+            e.add_layer(source);
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "add-picture",
+        None,
+        Box::new(move |_| {
+            let dialog = gtk::FileDialog::builder().title(tr("A picture for the scene")).modal(true).build();
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some(tr("Pictures")));
+            filter.add_pixbuf_formats();
+            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            dialog.set_filters(Some(&filters));
+            let window = e.w.stage.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+            let e2 = e.clone();
+            dialog.open(window.as_ref(), gtk::gio::Cancellable::NONE, move |r| {
+                if let Some(path) = r.ok().and_then(|f| f.path()) {
+                    // decoded now, so a bad file says so here and not when recording
+                    match crate::layer_images::picture(&path) {
+                        Ok(_) => e2.add_layer(SceneSource::Picture { file: path.to_string_lossy().into_owned() }),
+                        Err(why) => e2.w.details.set_label(&why),
+                    }
                 }
-                let place = if s.layers.is_empty() { Placement::Full.rect() } else { Placement::CornerBottomRight.rect() };
-                s.layers.push(SceneLayer { place, ..full(source) });
-                added = Some(s.layers.len() - 1);
-                true
             });
-            if added.is_some() {
-                e.layer.set(added);
-            }
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "add-tag",
+        None,
+        Box::new(move |_| {
+            let e2 = e.clone();
+            let pop = tag_popover(tr("Name"), tr("Subtitle"), "", "", move |t, s| e2.add_layer(SceneSource::NameTag { title: t, subtitle: s }));
+            let anchor = e.w.add_menu.clone();
+            popup_at(&pop, &anchor, 8.0, 16.0);
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "edit-tag",
+        None,
+        Box::new(move |_| {
+            let Some(li) = e.layer.get() else { return };
+            let Some(SceneSource::NameTag { title, subtitle }) = e.layers().get(li).map(|l| l.source.clone()) else { return };
+            let e2 = e.clone();
+            let pop = tag_popover(tr("Name"), tr("Subtitle"), &title, &subtitle, move |t, s| {
+                e2.edit_layer(|l| l.source = SceneSource::NameTag { title: t, subtitle: s })
+            });
+            let anchor = e.w.name.clone();
+            popup_at(&pop, &anchor, 40.0, 16.0);
         }),
     );
     let e = ed.clone();
@@ -1651,6 +1749,41 @@ fn rename_popover(now: &str, done: impl Fn(String) + 'static) -> gtk::Popover {
         p2.popdown();
     });
     pop.set_child(Some(&entry));
+    pop
+}
+
+/// A popover asking for a name tag's two texts; `done` gets them (the first one not empty).
+fn tag_popover(first: &str, second: &str, now1: &str, now2: &str, done: impl Fn(String, String) + 'static) -> gtk::Popover {
+    let pop = gtk::Popover::new();
+    let b = vbox(6);
+    b.set_margin_top(8);
+    b.set_margin_bottom(8);
+    b.set_margin_start(8);
+    b.set_margin_end(8);
+    let e1 = gtk::Entry::builder().text(now1).placeholder_text(first).css_classes(["ed-field"]).width_chars(28).build();
+    let e2 = gtk::Entry::builder().text(now2).placeholder_text(second).css_classes(["ed-field"]).width_chars(28).build();
+    let ok = gtk::Button::builder().label(tr("Done")).css_classes(["studio-btn"]).halign(gtk::Align::End).build();
+    b.append(&e1);
+    b.append(&e2);
+    b.append(&ok);
+    let done = Rc::new(done);
+    let keep = {
+        let (e1, e2, p) = (e1.clone(), e2.clone(), pop.clone());
+        Rc::new(move || {
+            let t: String = e1.text().trim().chars().take(60).collect();
+            let s: String = e2.text().trim().chars().take(80).collect();
+            if !t.is_empty() {
+                done(t, s);
+                p.popdown();
+            }
+        })
+    };
+    for e in [&e1, &e2] {
+        let k = keep.clone();
+        e.connect_activate(move |_| k());
+    }
+    ok.connect_clicked(move |_| keep());
+    pop.set_child(Some(&b));
     pop
 }
 
