@@ -39,6 +39,7 @@ use cast_core::{tr, trf, Source};
 use serde_json::{json, Value};
 
 use crate::recorder::{AudioChoice, FailNotify, RecordOptions, Recorder, StartError};
+use crate::scene::Scene;
 use crate::stats::Status;
 
 /// The longest request line served (bytes, without the newline).
@@ -399,25 +400,57 @@ pub type SourceList = Arc<dyn Fn() -> Result<cast_capture::Sources, String> + Se
 /// How the daemon starts a recording (the real one by default; tests plug a slow or failing one in).
 pub type Starter = Arc<dyn Fn(RecordOptions, FailNotify) -> Result<Box<dyn Running>, StartError> + Send + Sync>;
 
-/// A preview that shows a source in the person's app before a recording.
+/// A preview that shows a source, or a scene, in the person's app before a recording.
 pub trait Previewing: Send {
     fn stop(&self);
+
+    /// Shows `scene` instead, at once, from the captures running (a scene preview of the same size); an error when it
+    /// cannot (the preview then starts anew).
+    fn show(&self, _scene: &Scene) -> Result<(), String> {
+        Err(tr("This preview shows no scene").into())
+    }
 }
 
 impl Previewing for crate::recorder::Preview {
     fn stop(&self) {
         crate::recorder::Preview::stop(self);
     }
+
+    fn show(&self, scene: &Scene) -> Result<(), String> {
+        crate::recorder::Preview::show(self, scene)
+    }
 }
 
-/// Starts a preview of a source (with the cursor or not) into the live picture's region (tests replace it; the
-/// default shows the real capture).
-pub type Previewer = Arc<dyn Fn(&Source, bool, Option<&str>, Arc<cast_core::preview::Shared>) -> Result<Box<dyn Previewing>, String> + Send + Sync>;
+/// What a preview is asked to show.
+pub enum PreviewOf<'a> {
+    Source(&'a Source),
+    /// A scene, with its windows as approved (id, app).
+    Scene(&'a Scene, &'a [(u64, String)]),
+}
 
-/// The preview that is showing: what it shows, and its run.
+/// Starts a preview (with the cursor or not) into the live picture's region (tests replace it; the default shows the
+/// real capture).
+pub type Previewer =
+    Arc<dyn Fn(PreviewOf<'_>, bool, Option<&str>, Arc<cast_core::preview::Shared>) -> Result<Box<dyn Previewing>, String> + Send + Sync>;
+
+/// The preview that is showing: what it shows (the request whole, and the sources it captures, with the cursor or
+/// not and its windows' apps), and its run.
 struct PreviewRun {
     key: String,
+    shows: Vec<Source>,
+    cursor: bool,
+    windows: Vec<(u64, String)>,
+    /// A scene preview's canvas.
+    canvas: Option<(u32, u32)>,
     run: Box<dyn Previewing>,
+}
+
+impl PreviewRun {
+    /// Whether it already captures every one of `sources` as asked (the same cursor, each window still the same app's):
+    /// showing them in another arrangement captures nothing new.
+    fn covers(&self, sources: &[Source], cursor: bool, windows: &[(u64, String)]) -> bool {
+        self.cursor == cursor && sources.iter().all(|s| self.shows.contains(s)) && windows.iter().all(|w| self.windows.iter().any(|mine| mine == w))
+    }
 }
 
 /// A preview nobody looked at for this long (the app's window left the screen, or the app went) stops by itself.
@@ -426,6 +459,26 @@ const PREVIEW_UNSEEN: Duration = Duration::from_secs(10);
 /// What a preview shows: the source and the cursor (a recording of the same source and cursor may use its approval).
 fn preview_key(source: &Source, cursor: bool) -> String {
     format!("preview {source:?} cursor={cursor}")
+}
+
+/// What a scene preview shows: the whole scene (every layer, its place and its effects) and the cursor. Never the key
+/// of a source's preview: a recording is never covered by a scene preview's approval.
+fn scene_preview_key(scene: &Scene, cursor: bool) -> String {
+    format!("preview scene {scene:?} cursor={cursor}")
+}
+
+/// A scene's windows, by id: their app and title, as the compositor tells them.
+type SceneWindows = Vec<(u64, (String, String))>;
+
+/// A scene's sources, each once.
+fn scene_sources(scene: &Scene) -> Vec<Source> {
+    let mut out: Vec<Source> = Vec::new();
+    for l in &scene.layers {
+        if !out.contains(&l.source) {
+            out.push(l.source.clone());
+        }
+    }
+    out
 }
 
 /// The one recording's state. Starting is a state of its own so the slow part runs without the lock: `record.status`
@@ -1158,6 +1211,31 @@ fn describe_preview(source: &Source, cursor: bool, window: Option<(&str, &str)>)
     )
 }
 
+/// What the person approves for a scene preview: every source it captures (its windows named), and that nothing is
+/// recorded. Unlike a source's preview, it never lets a recording skip the question.
+fn describe_scene_preview(scene: &Scene, cursor: bool, windows: &[(u64, (String, String))]) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for l in &scene.layers {
+        let w = match &l.source {
+            Source::Window { id } => windows.iter().find(|(i, _)| i == id).map(|(_, (a, t))| (a.as_str(), t.as_str())),
+            _ => None,
+        };
+        let d = describe_source(&l.source, w);
+        if !seen.contains(&d) {
+            seen.push(d);
+        }
+    }
+    trf(
+        "Show the scene {width}×{height} of {sources} (cursor {cursor}) in Kalango Cast's preview: nothing is recorded.",
+        &[
+            ("width", scene.width.to_string()),
+            ("height", scene.height.to_string()),
+            ("sources", seen.join("; ")),
+            ("cursor", if cursor { tr("shown") } else { tr("hidden") }.to_string()),
+        ],
+    )
+}
+
 /// `window`: the app and title of the one window recorded; `scene_windows`: those of a scene's windows, by id (what
 /// the compositor told; a window it did not tell about shows its id only).
 fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, scene_windows: &[(u64, (String, String))]) -> String {
@@ -1277,6 +1355,9 @@ impl Daemon {
     fn preview_start(&self, params: &Value) -> Result<Value, RpcError> {
         let app = |e: String| (-32000, e);
         self.authenticate(params)?;
+        if let Some(scene) = params.get("scene").filter(|v| !v.is_null()) {
+            return self.preview_scene(params, scene);
+        }
         let source: Source =
             serde_json::from_value(params.get("source").cloned().unwrap_or(Value::Null)).map_err(|e| (-32602, format!("source: {e}")))?;
         if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
@@ -1296,19 +1377,24 @@ impl Daemon {
             _ => None,
         };
         let what = describe_preview(&source, cursor, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str())));
+        // always asked (unless it is the one showing): its approval also lets the app record this source without asking
         let used = self.check_consent(key.clone(), what.clone())?;
         let region = self.core.preview_region().ok_or_else(|| app(tr("The live picture's region could not be made").into()))?;
         // one capture at a time: the one showing something else stops first
         self.core.stop_preview();
         let started = match &self.previewer {
-            Some(p) => p(&source, cursor, self.dbus_address.as_deref(), region),
+            Some(p) => p(PreviewOf::Source(&source), cursor, self.dbus_address.as_deref(), region),
             None => {
                 crate::recorder::Preview::start(&source, cursor, self.dbus_address.as_deref(), region).map(|p| Box::new(p) as Box<dyn Previewing>)
             }
         };
         match started {
             Ok(run) => {
-                *lock(&self.core.previewing) = Some(PreviewRun { key, run });
+                let windows = match (&source, window) {
+                    (Source::Window { id }, Some((app_id, _))) => vec![(*id, app_id)],
+                    _ => Vec::new(),
+                };
+                *lock(&self.core.previewing) = Some(PreviewRun { key, shows: vec![source], cursor, windows, canvas: None, run });
                 self.core.watch_preview();
                 Ok(json!({"previewing": true}))
             }
@@ -1318,6 +1404,98 @@ impl Daemon {
                 Err(app(e))
             }
         }
+    }
+
+    /// Shows a scene in the person's app before a recording (the editor's live picture), composed as a recording
+    /// would: the rules of a source's preview (the app only, approved by the person, one at a time, never while
+    /// recording) and a scene recording's source checks (every source there now, windows by their app, refused
+    /// otherwise). A different scene replaces the one showing: at once, from the running captures, when it captures
+    /// nothing the showing one does not (the same sources and cursor: the person approved those); otherwise it is
+    /// asked about like a new preview.
+    fn preview_scene(&self, params: &Value, scene: &Value) -> Result<Value, RpcError> {
+        let app = |e: String| (-32000, e);
+        let scene: Scene = serde_json::from_value(scene.clone()).map_err(|e| (-32602, format!("scene: {e}")))?;
+        scene.check().map_err(|e| (-32602, e))?;
+        for l in &scene.layers {
+            if let Source::Monitor { connector } | Source::Area { connector, .. } = &l.source {
+                plain("source", connector)?;
+            }
+        }
+        let cursor = params.get("cursor").and_then(Value::as_bool).unwrap_or(true);
+        let _one = lock(&self.core.preview_starting);
+        if !matches!(*lock(&self.core.slot), Slot::Idle) {
+            return Ok(json!({"previewing": false, "recording": true}));
+        }
+        let key = scene_preview_key(&scene, cursor);
+        if lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == key) {
+            return Ok(json!({"previewing": true}));
+        }
+        let found = self.scene_sources_now(std::iter::once(&scene)).map_err(app)?;
+        let windows: Vec<(u64, String)> = found.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
+        let sources = scene_sources(&scene);
+        // the one showing captures all of it already: shown in its place at once (held, so a stop waits for it)
+        let covered = {
+            let mut running = lock(&self.core.previewing);
+            match running.as_mut() {
+                Some(p) if p.covers(&sources, cursor, &windows) => {
+                    if p.canvas == Some((scene.width, scene.height)) && p.run.show(&scene).is_ok() {
+                        p.key = key;
+                        p.shows = sources;
+                        p.windows = windows;
+                        return Ok(json!({"previewing": true}));
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        let what = describe_scene_preview(&scene, cursor, &found);
+        let used = if covered { None } else { self.check_consent(key.clone(), what.clone())? };
+        let region = self.core.preview_region().ok_or_else(|| app(tr("The live picture's region could not be made").into()))?;
+        self.core.stop_preview();
+        let started = match &self.previewer {
+            Some(p) => p(PreviewOf::Scene(&scene, &windows), cursor, self.dbus_address.as_deref(), region),
+            None => crate::recorder::Preview::start_scene(&scene, cursor, self.dbus_address.as_deref(), windows.clone(), region)
+                .map(|p| Box::new(p) as Box<dyn Previewing>),
+        };
+        match started {
+            Ok(run) => {
+                let canvas = Some((scene.width, scene.height));
+                *lock(&self.core.previewing) = Some(PreviewRun { key, shows: sources, cursor, windows, canvas, run });
+                self.core.watch_preview();
+                Ok(json!({"previewing": true}))
+            }
+            Err(e) => {
+                self.restore_approval(key, what, used);
+                Err(app(e))
+            }
+        }
+    }
+
+    /// Every source of `scenes` is there now (each monitor connected, each window open), or a reason: the windows'
+    /// apps and titles, by id, as the compositor tells them (what the person approves, and the apps their captures
+    /// are held to).
+    fn scene_sources_now<'s>(&self, scenes: impl Iterator<Item = &'s Scene>) -> Result<SceneWindows, String> {
+        let now = self.listed()?;
+        let mut found = Vec::new();
+        for l in scenes.flat_map(|sc| sc.layers.iter()) {
+            match &l.source {
+                Source::Window { id } => match now.windows.iter().find(|w| w.id == *id) {
+                    Some(w) => {
+                        if !found.iter().any(|(i, _)| i == id) {
+                            found.push((*id, (w.app_id.clone(), w.title.clone())));
+                        }
+                    }
+                    None => return Err(trf("Window {id} of the scenes is not open", &[("id", id.to_string())])),
+                },
+                Source::Monitor { connector } | Source::Area { connector, .. } => {
+                    if !now.monitors.iter().any(|m| &m.connector == connector) {
+                        return Err(trf("Monitor {name} of the scenes is not connected", &[("name", quote_short(connector))]));
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Holds a request until the person approves it, or lets it through when it was approved (once) or consent is
@@ -1502,26 +1680,8 @@ impl Daemon {
                 // a scene recording: every source it may show is there now (a scene switched to later captures a source
                 // then: it must be the one approved now), and its windows are named in the approval like a single
                 // window is (app and title); the windows' apps are kept to check them again at each switch
-                let scene_windows: Vec<(u64, (String, String))> = if o.scene.is_some() {
-                    let now = self.listed().map_err(app)?;
-                    let mut found = Vec::new();
-                    for l in o.scene.iter().chain(o.collection.iter()).flat_map(|sc| sc.layers.iter()) {
-                        match &l.source {
-                            Source::Window { id } => match now.windows.iter().find(|w| w.id == *id) {
-                                Some(w) => found.push((*id, (w.app_id.clone(), w.title.clone()))),
-                                None => return Err(app(trf("Window {id} of the scenes is not open", &[("id", id.to_string())]))),
-                            },
-                            Source::Monitor { connector } | Source::Area { connector, .. } => {
-                                if !now.monitors.iter().any(|m| &m.connector == connector) {
-                                    return Err(app(trf("Monitor {name} of the scenes is not connected", &[("name", quote_short(connector))])));
-                                }
-                            }
-                        }
-                    }
-                    found
-                } else {
-                    Vec::new()
-                };
+                let scene_windows: SceneWindows =
+                    if o.scene.is_some() { self.scene_sources_now(o.scene.iter().chain(o.collection.iter())).map_err(app)? } else { Vec::new() };
                 o.approved_windows = scene_windows.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
                 let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str())), &scene_windows));
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
@@ -2312,20 +2472,196 @@ mod tests {
         d.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string()).unwrap()
     }
 
-    /// A preview that is not real: what it was asked to show, and how many times it was stopped.
-    struct FakePreview(Arc<AtomicUsize>);
+    /// A preview that is not real: how many times it was stopped, and (a scene preview) the scenes shown in its place.
+    struct FakePreview {
+        stops: Arc<AtomicUsize>,
+        /// Where it says what it shows, and whether it shows a scene (with the cursor or not).
+        shown: Arc<Mutex<Vec<String>>>,
+        scene: Option<bool>,
+    }
 
     impl Previewing for FakePreview {
         fn stop(&self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn show(&self, scene: &Scene) -> Result<(), String> {
+            let Some(cursor) = self.scene else { return Err("no scene".into()) };
+            self.shown.lock().unwrap().push(format!("in place: {}", scene_preview_key(scene, cursor)));
+            Ok(())
         }
     }
 
+    /// Previews that are not real: a source's says its key; a scene's says its key and the windows it was given.
     fn fake_previewer(shown: Arc<Mutex<Vec<String>>>, stops: Arc<AtomicUsize>) -> Previewer {
-        Arc::new(move |source, cursor, _, _| {
-            shown.lock().unwrap().push(preview_key(source, cursor));
-            Ok(Box::new(FakePreview(stops.clone())) as Box<dyn Previewing>)
+        Arc::new(move |of, cursor, _, _| {
+            let scene = match of {
+                PreviewOf::Source(source) => {
+                    shown.lock().unwrap().push(preview_key(source, cursor));
+                    None
+                }
+                PreviewOf::Scene(scene, windows) => {
+                    shown.lock().unwrap().push(format!("{} windows={windows:?}", scene_preview_key(scene, cursor)));
+                    Some(cursor)
+                }
+            };
+            Ok(Box::new(FakePreview { stops: stops.clone(), shown: shown.clone(), scene }) as Box<dyn Previewing>)
         })
+    }
+
+    /// What is on offer: monitors DP-1 and HDMI-1, and the text editor's window 7.
+    fn offered() -> SourceList {
+        let mon = |c: &str| cast_capture::Monitor {
+            connector: c.into(),
+            name: c.into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60.0,
+            x: 0,
+            y: 0,
+            scale: 1.0,
+        };
+        let monitors = vec![mon("DP-1"), mon("HDMI-1")];
+        let windows = vec![cast_capture::screencast::Window { id: 7, title: "notes".into(), app_id: "org.gnome.TextEditor".into() }];
+        Arc::new(move || Ok(cast_capture::Sources { monitors: monitors.clone(), windows: windows.clone() }))
+    }
+
+    fn scene_of(layers: &[(Value, u32)]) -> Value {
+        let layers: Vec<Value> =
+            layers.iter().map(|(src, x)| json!({"source": src, "place": {"x": x, "y": 0, "width": 640, "height": 720}})).collect();
+        json!({"width": 1280, "height": 720, "layers": layers})
+    }
+
+    fn key_of(scene: &Value, cursor: bool) -> String {
+        scene_preview_key(&serde_json::from_value(scene.clone()).unwrap(), cursor)
+    }
+
+    fn consent_asks(log: &Mutex<Vec<Event>>) -> usize {
+        log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count()
+    }
+
+    #[test]
+    fn a_scene_preview_is_only_for_the_app_checked_and_approved() {
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops.clone()));
+        let (dp1, win) = (json!({"kind": "monitor", "connector": "DP-1"}), json!({"kind": "window", "id": 7}));
+        let scene = scene_of(&[(dp1.clone(), 0), (win.clone(), 640)]);
+        // another program (without the daemon's secret) is refused before anything is asked or shown
+        assert_eq!(call(&d, "preview.start", json!({"scene": scene}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call(&d, "preview.start", json!({"scene": scene, "secret": "x"}))["error"]["code"], NOT_HANDLER);
+        // a scene the compositor cannot draw, or whose sources are not all there now: refused, nobody asked
+        let mut odd = scene.clone();
+        odd["width"] = json!(1281);
+        let mut turned = scene.clone();
+        turned["layers"][0]["rotation"] = json!(400);
+        for bad in [
+            odd,
+            turned,
+            scene_of(&[(json!({"kind": "monitor", "connector": "a\u{202e}b"}), 0)]),
+            json!({"width": 1280, "height": 720, "layers": "x"}),
+        ] {
+            let r = call(&d, "preview.start", json!({"scene": bad, "secret": SECRET}));
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+        }
+        let r = call(&d, "preview.start", json!({"scene": scene_of(&[(json!({"kind": "monitor", "connector": "DP-9"}), 0)]), "secret": SECRET}));
+        assert_eq!(r["error"]["message"], trf("Monitor {name} of the scenes is not connected", &[("name", quote_short("DP-9"))]), "{r}");
+        let r =
+            call(&d, "preview.start", json!({"scene": scene_of(&[(dp1.clone(), 0), (json!({"kind": "window", "id": 99}), 640)]), "secret": SECRET}));
+        assert_eq!(r["error"]["message"], trf("Window {id} of the scenes is not open", &[("id", "99".into())]), "{r}");
+        assert_eq!(consent_asks(&log), 0, "nobody was asked");
+        // the app: the person is asked, told every source (the window by its app and title)
+        let r = call(&d, "preview.start", json!({"scene": scene, "secret": SECRET}));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => {
+                for part in ["1280×720", "DP-1", "org.gnome.TextEditor", "notes"] {
+                    assert!(what.contains(part), "{part} in {what}");
+                }
+                assert!(
+                    !what.contains("does not ask again") && !what.contains("não pergunta de novo"),
+                    "a scene preview lets no recording skip the question: {what}"
+                );
+            }
+            other => panic!("no consent request: {other:?}"),
+        }
+        assert!(shown.lock().unwrap().is_empty(), "nothing shown before the approval");
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(call(&d, "preview.start", json!({"scene": scene, "secret": SECRET}))["result"]["previewing"], true);
+        // composed from the scene, its window held to the app it is now
+        assert_eq!(*shown.lock().unwrap(), vec![format!("{} windows=[(7, \"org.gnome.TextEditor\")]", key_of(&scene, true))]);
+        // the same again changes nothing
+        assert_eq!(call(&d, "preview.start", json!({"scene": scene, "secret": SECRET}))["result"]["previewing"], true);
+        assert_eq!(shown.lock().unwrap().len(), 1);
+        // a recording of its first source is still asked about: a scene preview's approval is not a source's
+        let rec = json!({"source": dp1, "path": "/home/me/Videos/p.mp4", "cursor": true, "secret": SECRET});
+        assert_eq!(call(&d, "record.start", rec)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        // only the app stops it; while a recording runs, none starts
+        assert_eq!(call(&d, "preview.stop", json!({}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call(&d, "preview.stop", json!({"secret": SECRET}))["result"]["previewing"], false);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        *lock(&d.core.slot) = Slot::Running { id: 1, rec: Box::new(Fake::default()), notified: false };
+        let r = call(&d, "preview.start", json!({"scene": scene, "secret": SECRET}));
+        assert_eq!(r["result"]["recording"], true, "{r}");
+        assert_eq!(shown.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_different_scene_replaces_the_one_showing() {
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops.clone()));
+        let (dp1, hdmi) = (json!({"kind": "monitor", "connector": "DP-1"}), json!({"kind": "monitor", "connector": "HDMI-1"}));
+        let start = |scene: &Value, cursor: bool| call(&d, "preview.start", json!({"scene": scene, "cursor": cursor, "secret": SECRET}));
+        let last = || shown.lock().unwrap().last().cloned().unwrap_or_default();
+        let a = scene_of(&[(dp1.clone(), 0), (hdmi.clone(), 640)]);
+        assert_eq!(start(&a, true)["error"]["code"], CONSENT_REQUIRED);
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(start(&a, true)["result"]["previewing"], true);
+        assert_eq!(consent_asks(&log), 1);
+        // the editor moves a layer and turns it: the same sources, shown in its place at once, nobody asked again
+        let mut b = a.clone();
+        b["layers"][1]["place"]["x"] = json!(320);
+        b["layers"][1]["rotation"] = json!(10);
+        assert_ne!(key_of(&a, true), key_of(&b, true), "the whole scene is in the key");
+        assert_eq!(start(&b, true)["result"]["previewing"], true);
+        assert_eq!(last(), format!("in place: {}", key_of(&b, true)));
+        // fewer of those sources: in place too
+        let c = scene_of(&[(dp1.clone(), 0)]);
+        assert_eq!(start(&c, true)["result"]["previewing"], true);
+        assert_eq!(last(), format!("in place: {}", key_of(&c, true)));
+        assert_eq!((consent_asks(&log), stops.load(Ordering::SeqCst)), (1, 0), "nothing asked, nothing stopped");
+        // what shows now captures DP-1 only: a scene that adds HDMI-1 back is a new capture, asked about
+        assert_eq!(start(&a, true)["error"]["code"], CONSENT_REQUIRED);
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(start(&a, true)["result"]["previewing"], true);
+        assert!(last().starts_with(&key_of(&a, true)), "started anew: {}", last());
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "the one showing stopped first");
+        // another cursor is another capture: asked
+        assert_eq!(start(&a, false)["error"]["code"], CONSENT_REQUIRED);
+        // another size cannot be shown in place: started anew, unasked (it captures nothing new)
+        let asked = consent_asks(&log);
+        let mut big = a.clone();
+        big["width"] = json!(1920);
+        big["height"] = json!(1080);
+        assert_eq!(start(&big, true)["result"]["previewing"], true);
+        assert!(last().starts_with(&key_of(&big, true)), "{}", last());
+        assert_eq!((consent_asks(&log), stops.load(Ordering::SeqCst)), (asked, 2));
+        // a source's preview the person approved, then a scene of only that source: no question, the scene replaces it
+        assert_eq!(call(&d, "preview.stop", json!({"secret": SECRET}))["result"]["previewing"], false);
+        let src = json!({"source": dp1, "secret": SECRET});
+        assert_eq!(call(&d, "preview.start", src.clone())["error"]["code"], CONSENT_REQUIRED);
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(call(&d, "preview.start", src)["result"]["previewing"], true);
+        let asked = consent_asks(&log);
+        assert_eq!(start(&c, true)["result"]["previewing"], true);
+        assert!(last().starts_with(&key_of(&c, true)), "{}", last());
+        assert_eq!(consent_asks(&log), asked);
+        // and the daemon's end stops it
+        let before = stops.load(Ordering::SeqCst);
+        d.shutdown();
+        assert_eq!(stops.load(Ordering::SeqCst), before + 1);
     }
 
     #[test]

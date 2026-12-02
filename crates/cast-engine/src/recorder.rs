@@ -524,20 +524,29 @@ struct PreviewTap {
     tex: Option<(u32, u32, u32)>,
     out: Vec<u8>,
     last_ns: u64,
+    /// The least time between two pictures (none when what feeds it already paces them).
+    every_ns: u64,
     /// The GPU path failed once: the CPU one from then on (or none for DMA-BUF frames).
     gpu_off: bool,
 }
 
 /// At most 20 pictures a second.
 const PREVIEW_EVERY_NS: u64 = 50_000_000;
+/// The pace a scene preview's compositor draws at (the live picture's own).
+const PREVIEW_FPS: u32 = 20;
 
 impl PreviewTap {
     fn new(shared: Arc<cast_core::preview::Shared>) -> PreviewTap {
-        PreviewTap { shared, tex: None, out: Vec::new(), last_ns: 0, gpu_off: false }
+        PreviewTap { shared, tex: None, out: Vec::new(), last_ns: 0, every_ns: PREVIEW_EVERY_NS, gpu_off: false }
+    }
+
+    /// For frames that already come at the live picture's pace (a scene preview's compositor draws [`PREVIEW_FPS`]).
+    fn paced(shared: Arc<cast_core::preview::Shared>) -> PreviewTap {
+        PreviewTap { every_ns: 0, ..PreviewTap::new(shared) }
     }
 
     fn frame(&mut self, frame: &VideoFrame, now_ns: u64, crop: Option<Rect>, gl: Option<&mut GlContext>) {
-        if !self.shared.wanted(now_ns) || now_ns.saturating_sub(self.last_ns) < PREVIEW_EVERY_NS {
+        if !self.shared.wanted(now_ns) || now_ns.saturating_sub(self.last_ns) < self.every_ns {
             return;
         }
         self.last_ns = now_ns;
@@ -585,11 +594,42 @@ impl PreviewTap {
     }
 }
 
-/// What only shows a source in the person's app, before a recording: the same capture, its frames scaled into the
-/// live picture's region (on the GPU when it can), and nothing else: no encoder, no file, no sound.
+/// What only shows a source, or a scene, in the person's app, before a recording: the same capture (a scene's
+/// compositor over its sources' captures), its frames scaled into the live picture's region (on the GPU when it can),
+/// and nothing else: no encoder, no file, no sound.
 pub struct Preview {
-    video: Mutex<Option<VideoCapture>>,
-    stream: Mutex<cast_capture::Stream>,
+    video: Mutex<Option<VideoInput>>,
+    /// The compositor's stream of a single source (a scene's layers have theirs).
+    stream: Mutex<Option<cast_capture::Stream>>,
+}
+
+/// The compositor's side of a scene [`Preview`]: each canvas scaled into the live picture's region, in the
+/// compositor's own GL context; no canvas is drawn while nobody looks.
+struct ScenePreview {
+    gl: GlContext,
+    tap: PreviewTap,
+}
+
+impl VideoSink for ScenePreview {
+    fn format(&mut self, _f: &StreamFormat) {}
+
+    fn frame(&mut self, frame: &VideoFrame, received_ns: u64) {
+        self.tap.frame(frame, received_ns, None, Some(&mut self.gl));
+    }
+
+    fn failed(&mut self, why: &str) {
+        eprintln!("{}: {why}", tr("live picture"));
+    }
+}
+
+impl crate::scene::SceneSink for ScenePreview {
+    fn gl(&mut self) -> Option<&mut GlContext> {
+        Some(&mut self.gl)
+    }
+
+    fn wanted(&self, now_ns: u64) -> bool {
+        self.tap.shared.wanted(now_ns)
+    }
 }
 
 /// The capture thread's side of a [`Preview`].
@@ -632,7 +672,7 @@ impl Preview {
             Ok((Box::new(PreviewOnly { tap: PreviewTap::new(shared), gl, crop }) as Box<dyn VideoSink>, modifiers))
         });
         match video {
-            Ok(v) => Ok(Preview { video: Mutex::new(Some(v)), stream: Mutex::new(stream) }),
+            Ok(v) => Ok(Preview { video: Mutex::new(Some(VideoInput::Single(v))), stream: Mutex::new(Some(stream)) }),
             Err(e) => {
                 stream.stop();
                 Err(e.0)
@@ -640,12 +680,41 @@ impl Preview {
         }
     }
 
+    /// Starts showing `scene` (with the cursor or not) in `shared`: its sources captured through the compositor at
+    /// `dbus_address` (its windows only while they are the approved apps'), composed on the GPU as a recording would.
+    pub fn start_scene(
+        scene: &crate::scene::Scene,
+        cursor: bool,
+        dbus_address: Option<&str>,
+        approved_windows: Vec<(u64, String)>,
+        shared: Arc<cast_core::preview::Shared>,
+    ) -> Result<Preview, String> {
+        let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
+        let capture =
+            crate::scene::SceneCapture::start(scene.clone(), dbus_address.map(str::to_string), approved_windows, cursor, PREVIEW_FPS, move |gl| {
+                Ok(Box::new(ScenePreview { gl, tap: PreviewTap::paced(shared) }) as Box<dyn crate::scene::SceneSink>)
+            })?;
+        Ok(Preview { video: Mutex::new(Some(VideoInput::Scene(capture))), stream: Mutex::new(None) })
+    }
+
+    /// Shows `scene` instead of the scene showing, at once, from the captures already running (a source it no longer
+    /// shows stops; one it did not show is captured now). Only a scene preview of the same size can.
+    pub fn show(&self, scene: &crate::scene::Scene) -> Result<(), String> {
+        let mut video = lock(&self.video);
+        let Some(VideoInput::Scene(capture)) = video.as_mut() else { return Err(tr("This preview shows no scene").into()) };
+        capture.switch(scene, crate::scene::Transition::Cut)?;
+        capture.prune();
+        Ok(())
+    }
+
     /// Stops showing (the capture and the compositor's session). Safe to repeat.
     pub fn stop(&self) {
         if let Some(v) = lock(&self.video).take() {
-            let _ = v.stop();
+            v.stop();
         }
-        lock(&self.stream).stop();
+        if let Some(s) = lock(&self.stream).as_ref() {
+            s.stop();
+        }
     }
 }
 
