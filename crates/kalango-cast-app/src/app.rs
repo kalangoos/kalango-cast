@@ -844,6 +844,8 @@ impl App {
             st.dialog_countdown = None;
             st.dialog_buttons = None;
             self.anim.borrow_mut().dialog_opacity.snap(0.0);
+            // shown again later, the request is a new showing ("Allow" waits its second again)
+            self.model.borrow_mut().dialog_hidden();
         }
         if let Some((id, what, own)) = want {
             if self.st.borrow().dialog_request.is_none() {

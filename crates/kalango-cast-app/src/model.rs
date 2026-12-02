@@ -441,10 +441,23 @@ impl Model {
         self.requests.retain(|r| r.request_id != id);
     }
 
-    /// The dialog put request `request_id` on the screen at `at` (the window calls this when it opens the dialog).
+    /// The dialog put request `request_id` on the screen at `at` (the window calls this each time it opens a dialog):
+    /// every opening is a new showing, so "Allow" waits its second again, also for a request that was shown before.
     pub fn dialog_shown(&mut self, request_id: &str, at: Instant) {
-        if self.shown.as_ref().is_none_or(|(id, _)| id != request_id) {
-            self.shown = Some((request_id.to_string(), at));
+        self.shown = Some((request_id.to_string(), at));
+    }
+
+    /// The dialog was taken off the screen (the window calls this when it closes one).
+    pub fn dialog_hidden(&mut self) {
+        self.shown = None;
+    }
+
+    /// A showing ends when the dialog no longer shows that request (answered, dropped, replaced, or hidden by the
+    /// phase): shown again later, it is a new showing.
+    fn forget_hidden_dialog(&mut self) {
+        let showing = self.consent_dialog().map(|(r, _)| r.request_id.clone());
+        if self.shown.as_ref().is_some_and(|(id, _)| Some(id) != showing.as_ref()) {
+            self.shown = None;
         }
     }
 
@@ -497,6 +510,12 @@ impl Model {
     }
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let effects = self.apply(msg);
+        self.forget_hidden_dialog();
+        effects
+    }
+
+    fn apply(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::DaemonReady => self.daemon = DaemonState::Ready,
             Msg::DaemonUnavailable(why) => {
@@ -946,11 +965,10 @@ mod tests {
         assert_eq!(m.dialog_keys(t0 + Duration::from_secs(60)).map(|k| k.allow_is_default), Some(false));
         assert_eq!(m.update(Msg::Allow { request_id: "agent".into(), at: second }), vec![Effect::Approve("ta".into())]);
         assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: false, deny: false, allow_is_default: false }), "the answer is on its way");
-        // showing it again does not restart nor shorten the wait; a request that replaces it waits its own second
+        // a request that replaces it waits its own second
         let mut m = ready();
         m.update(Msg::ConsentRequested(req("a", "ta", t0)));
         m.dialog_shown("a", t0);
-        m.dialog_shown("a", t0 + Duration::from_secs(5));
         assert_eq!(m.dialog_keys(second).map(|k| k.allow), Some(true));
         m.update(Msg::ConsentSuperseded { request_id: "a".into() });
         m.update(Msg::ConsentRequested(req("b", "tb", t0)));
@@ -970,6 +988,44 @@ mod tests {
         assert!(m.update(Msg::Allow { request_id: "mine".into(), at: just_before }).is_empty());
         assert_eq!(m.update(Msg::Allow { request_id: "mine".into(), at: second }), vec![Effect::Approve("tm".into())]);
         assert!(Model::default().dialog_keys(second).is_none(), "no dialog");
+    }
+
+    /// Every opening of the dialog is a new showing: the same request, taken off the screen and shown again (the phase
+    /// hid it, or the window closed and opened it), makes "Allow" wait its second again from the second showing.
+    #[test]
+    fn showing_the_same_request_again_waits_the_second_again() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(10);
+        // the window closes the dialog and opens it again
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("a", "ta", t0)));
+        m.dialog_shown("a", t0);
+        assert_eq!(m.dialog_keys(t0 + ALLOW_AFTER).map(|k| k.allow), Some(true));
+        m.dialog_hidden();
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "off the screen: nothing to press");
+        m.dialog_shown("a", t1);
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "shown again: the second starts again");
+        assert!(m.update(Msg::Allow { request_id: "a".into(), at: t1 + ALLOW_AFTER / 2 }).is_empty());
+        assert_eq!(m.update(Msg::Allow { request_id: "a".into(), at: t1 + ALLOW_AFTER }), vec![Effect::Approve("ta".into())]);
+        // the window presents it again with no closing in between: a new showing all the same
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("a", "ta", t0)));
+        m.dialog_shown("a", t0);
+        m.dialog_shown("a", t1);
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "the second counts from the last showing");
+        assert!(m.update(Msg::Allow { request_id: "a".into(), at: t1 }).is_empty());
+        // the phase hides it (our start in flight) and it comes back: a new showing too, even if the window did not say
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("a", "ta", t0)));
+        m.dialog_shown("a", t0);
+        m.update(Msg::StartClicked);
+        assert!(m.consent_dialog().is_none(), "hidden while our start is in flight");
+        m.update(Msg::StartFailed { code: -32000, message: "no".into(), request_id: None });
+        assert_eq!(m.consent_dialog().map(|(r, _)| r.request_id.clone()), Some("a".into()), "back on the screen");
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "the first showing's second does not count");
+        assert!(m.update(Msg::Allow { request_id: "a".into(), at: t1 }).is_empty());
+        m.dialog_shown("a", t1);
+        assert_eq!(m.dialog_keys(t1 + ALLOW_AFTER).map(|k| k.allow), Some(true));
     }
 
     /// "Deny" (and Esc, and closing the dialog) is for the request that was on the screen, like "Allow": never for one
