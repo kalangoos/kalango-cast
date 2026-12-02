@@ -301,7 +301,7 @@ fn unfinished_at_its_name(why: &str, f: &std::fs::File, path: &std::path::Path) 
     let (m, there) = (f.metadata().ok()?, std::fs::symlink_metadata(path).ok()?);
     (there.is_file() && there.ino() == m.ino() && there.dev() == m.dev()).then(|| {
         trf(
-            "{why}: what was recorded is in {path}, unfinished; Kalango Cast's recovery finishes it (it looks in the recordings folder when the app opens)",
+            "{why}: what was recorded is in {path}, unfinished; kalango-cast recover {path} finishes it (the app also does, when the file is in its recordings folder)",
             &[("why", why.to_string()), ("path", path.display().to_string())],
         )
     })
@@ -2660,6 +2660,8 @@ mod tests {
         let f = std::fs::File::open(&path).unwrap();
         let said = unfinished_at_its_name("Disco cheio", &f, &path).expect("it is there");
         assert!(said.contains("Disco cheio") && said.contains(&path.display().to_string()), "{said}");
+        // what finishes it, wherever the file is (the app's recovery looks only in its recordings folder)
+        assert!(said.contains(&format!("kalango-cast recover {}", path.display())), "{said}");
         assert!(unfinished_at_its_name("x", &f, &kept).is_none(), "another file at the name");
         let _ = std::fs::remove_dir_all(&dir);
     }

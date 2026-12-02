@@ -8,6 +8,7 @@
 //! kalango-cast sources [--bus ENDEREÇO]
 //! kalango-cast caps
 //! kalango-cast inspect ARQUIVO
+//! kalango-cast recover ARQUIVO
 //! kalango-cast openh264 download
 //! kalango-cast rpc MÉTODO [JSON] [--socket CAMINHO]
 //! kalango-cast approve CÓDIGO [--socket CAMINHO]
@@ -359,8 +360,25 @@ impl RecordArgs {
     }
 }
 
+/// `kalango-cast recover FILE`: finishes a recording that was cut short (a crash, a full disk), wherever it is: its torn
+/// tail is kept in `.recuperação` beside it, nothing is re-encoded. Refuses anything else (a finished recording, another
+/// program's file, one still being recorded).
+fn recover_file(path: &Path) -> Result<String, String> {
+    let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let keep = path.parent().unwrap_or(Path::new("/")).join(".recuperação");
+    let r = cast_mux::recover::finish_interrupted(&path, &keep).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut said = trf("Finished: {path} · {dur} s playable", &[("path", path.display().to_string()), ("dur", format!("{:.2}", r.duration_s))]);
+    if let Some(k) = &r.kept {
+        said.push_str(&trf(
+            " · its torn end ({bytes} bytes) kept in {kept}",
+            &[("bytes", r.cut_bytes.to_string()), ("kept", k.display().to_string())],
+        ));
+    }
+    Ok(said)
+}
+
 fn usage_line() -> &'static str {
-    tr("usage: kalango-cast record|sources|caps|inspect|openh264|rpc …  (see the source's header or the README)")
+    tr("usage: kalango-cast record|recover|sources|caps|inspect|openh264|rpc …  (see the source's header or the README)")
 }
 
 fn usage() -> ! {
@@ -598,6 +616,13 @@ fn main() {
             put!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
         }
         "caps" => put!("{}", serde_json::to_string_pretty(&cast_encode::probe()).unwrap_or_default()),
+        "recover" => {
+            let path = rest.first().unwrap_or_else(|| usage());
+            match recover_file(std::path::Path::new(path)) {
+                Ok(said) => say!("{said}"),
+                Err(e) => fail(e),
+            }
+        }
         "inspect" => {
             let path = rest.first().unwrap_or_else(|| usage());
             let i = cast_mux::inspect::inspect_file(std::path::Path::new(path)).unwrap_or_else(|e| fail(e));
@@ -1166,6 +1191,36 @@ mod tests {
             assert!(log.lock().unwrap().is_empty(), "{s}: nothing started");
         }
         assert!(seconds_ok(MAX_SECONDS) && seconds_ok(0.5));
+    }
+
+    /// `kalango-cast recover` finishes a recording cut short wherever it is (the app's recovery looks only in its
+    /// recordings folder) and refuses anything else.
+    #[test]
+    fn recover_finishes_a_cut_recording_anywhere() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-cli-{}-recover", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fora da pasta.mp4");
+        const PARAMS: &[u8] =
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let video = cast_mux::VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: cast_mux::avc::avcc(PARAMS).unwrap() };
+        let config = cast_mux::Config { video: Some(video), audio: vec![], fragment_ns: 2_000_000_000, sync: false };
+        let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
+        for i in 0..150u64 {
+            w.write_video(&[0, 0, 0, 5, if i % 60 == 0 { 0x65 } else { 0x41 }, 1, 2, 3, 4], i * 33_333_333, i % 60 == 0).unwrap();
+        }
+        drop(w);
+        let until = Instant::now() + Duration::from_secs(10);
+        while cast_mux::being_recorded(&std::fs::File::open(&path).unwrap()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let said = recover_file(&path).unwrap();
+        assert!(said.contains("fora da pasta.mp4"), "{said}");
+        assert!(cast_mux::inspect::inspect_file(&path).unwrap().has_mfra, "finished");
+        assert!(recover_file(&path).is_err(), "a finished one is refused");
+        std::fs::write(dir.join("other.mp4"), b"\0\0\0\x08ftyp").unwrap();
+        assert!(recover_file(&dir.join("other.mp4")).is_err(), "another program's file is refused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A wrong command line is said (exit code 2) and starts nothing.

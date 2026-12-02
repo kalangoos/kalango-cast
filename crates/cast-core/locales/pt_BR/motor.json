@@ -90,7 +90,7 @@
   "{codec}, {fps} fps, bitrate {bitrate}, encoder {encoder}, cursor {cursor}": "{codec}, {fps} quadros/s, taxa de bits {bitrate}, codificador {encoder}, cursor {cursor}",
   "{n} kbit/s": "{n} kbit/s",
   "{why}: nothing playable was recorded; its unfinished data was kept in {path}": "{why}: nada tocável foi gravado; os dados inacabados ficaram em {path}",
-  "{why}: what was recorded is in {path}, unfinished; Kalango Cast's recovery finishes it (it looks in the recordings folder when the app opens)": "{why}: o que foi gravado está em {path}, inacabado; a recuperação do Kalango Cast termina o arquivo (ela olha a pasta de gravações quando o app abre)",
+  "{why}: what was recorded is in {path}, unfinished; kalango-cast recover {path} finishes it (the app also does, when the file is in its recordings folder)": "{why}: o que foi gravado está em {path}, inacabado; kalango-cast recover {path} termina o arquivo (o app também, quando o arquivo está na pasta de gravações dele)",
   "{why}: what was recorded was kept in {path}": "{why}: o que foi gravado ficou em {path}",
   "{why}: what was recorded was kept in {path}; unfinished data (nothing playable) in {rest}": "{why}: o que foi gravado ficou em {path}; dados inacabados (nada tocável) em {rest}"
 }
