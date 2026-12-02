@@ -307,6 +307,10 @@ pub struct Editor {
     live: Cell<bool>,
     /// The app's "show the preview".
     preview_asked: RefCell<Option<Rc<dyn Fn()>>>,
+    /// The layer the inspector's fields show (profile, scene, layer): another one rewrites every field.
+    shown: Cell<Option<(Profile, usize, Option<usize>)>>,
+    /// The fields are rewritten at the next refresh whatever they show (the collection was replaced: an undo).
+    force_fields: Cell<bool>,
     w: Widgets,
 }
 
@@ -402,7 +406,17 @@ impl Editor {
         };
         if let Some(c) = last {
             self.with(|now| *now = c);
+            self.force_fields.set(true);
             self.keep();
+        }
+    }
+
+    /// What the person typed in a field and did not keep yet is kept on the layer it was typed for (called before the
+    /// inspector shows another layer).
+    fn flush_fields(&self) {
+        let w = &self.w;
+        for f in w.fields.iter().chain([&w.rotation]).chain(w.trim.iter()) {
+            f.flush();
         }
     }
 
@@ -424,6 +438,7 @@ impl Editor {
             return;
         }
         if self.profile.get() != profile {
+            self.flush_fields();
             self.scene.set(self.scenes.borrow_mut().collection(profile, || None).selected);
             self.layer.set(None);
         }
@@ -473,6 +488,7 @@ impl Editor {
     /// Shows the scene `i` of the collection (the Studio's scenes open theirs).
     pub fn show_scene(self: &Rc<Self>, i: usize) {
         if self.scene.get() != i {
+            self.flush_fields();
             self.scene.set(i);
             self.layer.set(None);
             self.refresh();
@@ -484,6 +500,9 @@ impl Editor {
 
     /// Picks the layer `i` (None: none).
     fn pick(self: &Rc<Self>, i: Option<usize>) {
+        if self.layer.get() != i {
+            self.flush_fields();
+        }
         self.layer.set(i);
         self.refresh();
     }
@@ -596,6 +615,9 @@ impl Editor {
         // the inspector
         let picked = self.layer.get().and_then(|i| layers.get(i).cloned());
         w.inspector.set_sensitive(editable && picked.is_some());
+        // another layer (or scene, or profile) than the fields showed: every field shows it, whatever was typed
+        let target = Some((self.profile.get(), si, self.layer.get()));
+        let force = self.shown.replace(target) != target || self.force_fields.replace(false);
         match &picked {
             Some(l) => {
                 w.name.set_label(&l.title());
@@ -603,11 +625,11 @@ impl Editor {
                 let p = Placement::ALL.iter().position(|p| p.rect() == l.place).unwrap_or(Placement::ALL.len());
                 w.anchor.set_selected(p as u32);
                 for (f, v) in w.fields.iter().zip([l.place.x, l.place.y, l.place.width, l.place.height]) {
-                    f.set(f64::from(v));
+                    f.set(f64::from(v), force);
                 }
-                w.rotation.set(f64::from(l.rotation));
+                w.rotation.set(f64::from(l.rotation), force);
                 for (f, v) in w.trim.iter().zip([l.trim.top, l.trim.right, l.trim.bottom, l.trim.left]) {
-                    f.set(f64::from(v));
+                    f.set(f64::from(v), force);
                 }
                 let (on, radius, angle) = match l.mask {
                     Mask::Rect { radius, .. } => (0, radius, 90.0),
@@ -622,6 +644,9 @@ impl Editor {
             None => {
                 w.name.set_label(tr("No layer picked"));
                 w.details.set_label(tr("Pick a layer in the list or on the stage"));
+                for f in w.fields.iter().chain([&w.rotation]).chain(w.trim.iter()) {
+                    f.clear();
+                }
             }
         }
         self.fill_filters(picked.as_ref(), editable);
@@ -684,6 +709,9 @@ impl Editor {
         eye.set_valign(gtk::Align::Center);
         let me = self.clone();
         eye.connect_clicked(move |_| {
+            if me.layer.get() != Some(i) {
+                me.flush_fields();
+            }
             me.layer.set(Some(i));
             me.edit_layer(|l| l.visible = !l.visible);
         });
@@ -1008,13 +1036,55 @@ fn popup_at(pop: &impl IsA<gtk::Popover>, w: &impl IsA<gtk::Widget>, x: f64, y: 
     pop.popup();
 }
 
+/// What an inspector field holds besides its widget: the value it shows, and whether the person changed its text since
+/// it was last shown or kept. Only a changed text is ever kept: a field merely focused writes nothing anywhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FieldState {
+    value: f64,
+    dirty: bool,
+}
+
+impl FieldState {
+    /// The program shows `v`; true when the text is to be rewritten. What the person is typing stays while the same
+    /// layer is shown; `force` (another layer, another scene, an undo) drops it, so it can never land on that one.
+    fn show(&mut self, v: f64, force: bool) -> bool {
+        self.value = v;
+        if self.dirty && !force {
+            return false;
+        }
+        self.dirty = false;
+        true
+    }
+
+    /// The person typed in the field.
+    fn typed(&mut self) {
+        self.dirty = true;
+    }
+
+    /// The person keeps `v` (Enter, leaving a changed field, a step): the value to apply, in range, when it is new.
+    fn keep(&mut self, v: Option<f64>, min: f64, max: f64) -> Option<f64> {
+        self.dirty = false;
+        let v = v?.round().clamp(min, max);
+        if v == self.value {
+            return None;
+        }
+        self.value = v;
+        Some(v)
+    }
+}
+
+/// What a field runs when the person keeps a value (the parsed text, or None when it is not a number).
+type OnKeep = Rc<dyn Fn(Option<f64>)>;
+
 /// An inspector field (150 × 30, or 70 × 30 for the crop): a number written as the design writes it ("1.484 px"),
-/// kept on Enter or when the field is left; ↑/↓ step it by 1 (Shift: 10).
+/// kept on Enter or when the field is left after the person changed it; ↑/↓ step it by 1 (Shift: 10).
 #[derive(Clone)]
 struct NumField {
     entry: gtk::Entry,
-    value: Rc<Cell<f64>>,
-    editing: Rc<Cell<bool>>,
+    state: Rc<Cell<FieldState>>,
+    /// Set while the program writes the text (that "changed" is not the person's).
+    writing: Rc<Cell<bool>>,
+    on_keep: Rc<RefCell<Option<OnKeep>>>,
     min: f64,
     max: f64,
     unit: &'static str,
@@ -1025,47 +1095,77 @@ impl NumField {
         format!("{}{}", grouped(v.round() as i64), self.unit)
     }
 
-    /// Shows `v` (not while the person types in it).
-    fn set(&self, v: f64) {
-        self.value.set(v);
-        if !self.editing.get() {
-            self.entry.set_text(&self.text(v));
+    fn write(&self, text: &str) {
+        self.writing.set(true);
+        self.entry.set_text(text);
+        self.writing.set(false);
+    }
+
+    /// Shows `v`; `force` drops what the person typed and did not keep (see [`FieldState::show`]).
+    fn set(&self, v: f64, force: bool) {
+        let mut s = self.state.get();
+        let rewrite = s.show(v, force);
+        self.state.set(s);
+        if rewrite {
+            self.write(&self.text(v));
+        }
+    }
+
+    /// Empty (no layer picked).
+    fn clear(&self) {
+        self.state.set(FieldState::default());
+        self.write("");
+    }
+
+    /// What the person typed and did not keep yet is kept now, on the layer it was typed for (before the inspector
+    /// shows another one).
+    fn flush(&self) {
+        if self.state.get().dirty {
+            let k = self.on_keep.borrow().clone();
+            if let Some(k) = k {
+                k(parse_number(&self.entry.text()));
+            }
         }
     }
 
     /// `f` gets each value the person keeps (in range).
     fn connect(&self, f: impl Fn(f64) + 'static) {
-        let f = Rc::new(f);
-        let keep = {
+        let keep: OnKeep = {
             let me = self.clone();
-            let f = f.clone();
-            Rc::new(move |v: Option<f64>| {
-                let v = v.map(|v| v.round().clamp(me.min, me.max));
-                if let Some(v) = v.filter(|v| *v != me.value.get()) {
-                    me.value.set(v);
+            Rc::new(move |typed: Option<f64>| {
+                let mut s = me.state.get();
+                let kept = s.keep(typed, me.min, me.max);
+                me.state.set(s);
+                if let Some(v) = kept {
                     f(v);
                 }
-                me.entry.set_text(&me.text(me.value.get()));
+                me.write(&me.text(me.state.get().value));
             })
         };
+        *self.on_keep.borrow_mut() = Some(keep.clone());
+        let me = self.clone();
+        self.entry.connect_changed(move |_| {
+            if !me.writing.get() {
+                let mut s = me.state.get();
+                s.typed();
+                me.state.set(s);
+            }
+        });
         let k = keep.clone();
         self.entry.connect_activate(move |e| k(parse_number(&e.text())));
         let focus = gtk::EventControllerFocus::new();
-        let (k, me) = (keep.clone(), self.clone());
-        focus.connect_enter(move |_| me.editing.set(true));
         let me = self.clone();
-        focus.connect_leave(move |_| {
-            me.editing.set(false);
-            k(parse_number(&me.entry.text()));
-        });
+        focus.connect_leave(move |_| me.flush());
         self.entry.add_controller(focus);
         let keys = gtk::EventControllerKey::new();
         let me = self.clone();
         keys.connect_key_pressed(move |_, key, _, state| {
             let step = if state.contains(gdk::ModifierType::SHIFT_MASK) { 10.0 } else { 1.0 };
+            let s = me.state.get();
+            let from = if s.dirty { parse_number(&me.entry.text()).unwrap_or(s.value) } else { s.value };
             match key {
-                gdk::Key::Up => keep(Some(me.value.get() + step)),
-                gdk::Key::Down => keep(Some(me.value.get() - step)),
+                gdk::Key::Up => keep(Some(from + step)),
+                gdk::Key::Down => keep(Some(from - step)),
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
@@ -1078,7 +1178,15 @@ fn field(max: f64, min: f64, unit: &'static str, width: i32) -> NumField {
     // the field's width is the design's, never its text's
     let entry = gtk::Entry::builder().css_classes(["ed-field"]).width_chars(1).max_width_chars(1).build();
     entry.set_size_request(width, 30);
-    NumField { entry, value: Rc::new(Cell::new(0.0)), editing: Rc::new(Cell::new(false)), min, max, unit }
+    NumField {
+        entry,
+        state: Rc::new(Cell::new(FieldState::default())),
+        writing: Rc::new(Cell::new(false)),
+        on_keep: Rc::new(RefCell::new(None)),
+        min,
+        max,
+        unit,
+    }
 }
 
 /// A caption over a field, and the field.
@@ -1371,6 +1479,8 @@ pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
         guides: RefCell::new(Vec::new()),
         live: Cell::new(false),
         preview_asked: RefCell::new(None),
+        shown: Cell::new(None),
+        force_fields: Cell::new(false),
         w: Widgets {
             title,
             subtitle,
@@ -2018,6 +2128,28 @@ mod tests {
         // turned a quarter: 200 wide and 320 tall around the same centre
         assert!(!hits(&l, 1110.0, 540.0));
         assert!(hits(&l, 960.0, 690.0));
+    }
+
+    #[test]
+    fn a_field_keeps_only_what_the_person_typed_and_never_on_another_layer() {
+        // the window layer's X shows 1408; the person only focuses it, picks another layer and leaves the field
+        let mut f = FieldState::default();
+        assert!(f.show(1408.0, false));
+        assert!(f.show(0.0, true), "another layer: the field shows its value");
+        assert!(!f.dirty, "nothing typed: leaving the field keeps nothing");
+        // typed for one layer: a refresh of the same layer keeps the text, and Enter keeps the value
+        f.typed();
+        assert!(!f.show(0.0, false), "what is being typed is not overwritten by a refresh");
+        assert_eq!(f.keep(Some(500.4), 0.0, 1919.0), Some(500.0));
+        assert!(!f.dirty);
+        // typed, then another layer is shown before it was kept: dropped, never kept on that one
+        f.typed();
+        assert!(f.show(1408.0, true));
+        assert!(!f.dirty);
+        // the same value again, or no number: nothing to apply; out of range: brought in
+        assert_eq!(f.keep(Some(1408.0), 0.0, 1919.0), None);
+        assert_eq!(f.keep(None, 0.0, 1919.0), None);
+        assert_eq!(f.keep(Some(5000.0), 0.0, 1919.0), Some(1919.0));
     }
 
     #[test]
