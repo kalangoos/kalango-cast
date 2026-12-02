@@ -2,7 +2,7 @@
 
 /// NVIDIA's management library (loaded at run time): the GPU's and its encoder's utilisation.
 pub struct Nvml {
-    _lib: libloading::Library,
+    _lib: &'static libloading::Library,
     device: *mut std::ffi::c_void,
     utilization: unsafe extern "C" fn(*mut std::ffi::c_void, *mut [u32; 2]) -> i32,
     encoder: unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32, *mut u32) -> i32,
@@ -21,8 +21,8 @@ impl Nvml {
     pub fn open() -> Option<Nvml> {
         type Init = unsafe extern "C" fn() -> i32;
         type ByIndex = unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32;
-        // SAFETY: NVML supports dlopen (nvidia-smi does it).
-        let lib = unsafe { libloading::Library::new("libnvidia-ml.so.1") }.ok()?;
+        // (loaded once and kept: crate::driver_library)
+        let lib = crate::driver_library("libnvidia-ml.so.1").ok()?;
         // SAFETY: nvml.h's functions with their exact signatures.
         unsafe {
             let init = *lib.get::<Init>(b"nvmlInit_v2\0").ok()?;

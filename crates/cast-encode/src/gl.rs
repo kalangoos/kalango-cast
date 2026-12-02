@@ -76,7 +76,7 @@ macro_rules! sym {
 }
 
 struct Egl {
-    _lib: Library,
+    _lib: &'static Library,
     get_proc_address: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     initialize: unsafe extern "C" fn(EGLDisplay, *mut EGLint, *mut EGLint) -> EGLBoolean,
     terminate: unsafe extern "C" fn(EGLDisplay) -> EGLBoolean,
@@ -168,8 +168,8 @@ fn cstr(p: *const c_char) -> String {
 
 impl Egl {
     fn load() -> Result<Egl, GlError> {
-        // SAFETY: loading libEGL runs its initialisers, which are designed to be loaded this way (glvnd).
-        let lib = unsafe { Library::new("libEGL.so.1") }.map_err(|e| err(format!("libEGL: {e}")))?;
+        // (loaded once and kept: crate::driver_library)
+        let lib = crate::driver_library("libEGL.so.1").map_err(|e| err(format!("libEGL: {e}")))?;
         let get_proc_address: unsafe extern "C" fn(*const c_char) -> *mut c_void =
             sym!(lib, "eglGetProcAddress").ok_or_else(|| err("eglGetProcAddress"))?;
         macro_rules! ext {

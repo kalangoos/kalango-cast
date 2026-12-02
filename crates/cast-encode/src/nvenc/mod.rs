@@ -72,14 +72,14 @@ fn codec_guid(c: VideoCodec) -> GUID {
 
 /// libnvidia-encode and its function table.
 struct Api {
-    _lib: Library,
+    _lib: &'static Library,
     f: NV_ENCODE_API_FUNCTION_LIST,
 }
 
 impl Api {
     fn load() -> Result<Api, EncodeError> {
-        // SAFETY: loading the driver's encode library runs its initialisers, which support dlopen (ffmpeg, OBS do it).
-        let lib = unsafe { Library::new("libnvidia-encode.so.1") }.map_err(|e| EncodeError(format!("libnvidia-encode: {e}")))?;
+        // (loaded once and kept: crate::driver_library)
+        let lib = crate::driver_library("libnvidia-encode.so.1").map_err(|e| EncodeError(format!("libnvidia-encode: {e}")))?;
         type MaxVersion = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;
         type CreateInstance = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
         // SAFETY: the two entry points of nvEncodeAPI.h, looked up with their exact signatures.

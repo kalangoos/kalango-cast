@@ -114,6 +114,23 @@ pub struct Capability {
 }
 
 /// What this machine can encode with, best first.
+/// A GPU driver's library (libEGL, libnvidia-encode, libnvidia-ml, libva), loaded once for the process and never
+/// unloaded. Unloading it runs the vendor's finalisers (libGLX_nvidia's __cxa_finalize, which unregisters its fork
+/// handlers) at a moment of its own: a `fork` from another thread at the same time crashed in a handler being torn down
+/// (`pthread_mutex_unlock(NULL)`, seen in the app's tests). glvnd and the NVIDIA libraries are meant to be loaded once.
+pub(crate) fn driver_library(name: &'static str) -> Result<&'static libloading::Library, libloading::Error> {
+    static LOADED: std::sync::Mutex<Vec<(&'static str, &'static libloading::Library)>> = std::sync::Mutex::new(Vec::new());
+    let mut loaded = LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, l)) = loaded.iter().find(|(n, _)| *n == name) {
+        return Ok(l);
+    }
+    // SAFETY: the drivers' libraries support being loaded at run time (glvnd, the NVIDIA libraries, libva: what
+    // ffmpeg, OBS and browsers do); loading runs their initialisers, and they are never unloaded.
+    let lib: &'static libloading::Library = Box::leak(Box::new(unsafe { libloading::Library::new(name) }?));
+    loaded.push((name, lib));
+    Ok(lib)
+}
+
 pub fn probe() -> Vec<Capability> {
     vec![nvenc::probe(), vaapi::probe(), openh264::probe()]
 }
