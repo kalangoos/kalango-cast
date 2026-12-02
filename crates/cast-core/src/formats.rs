@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Rect;
+use crate::Place;
 
 /// One of the formats a scene is recorded in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -88,9 +88,9 @@ pub fn formats_of(set: FormatSet) -> impl Iterator<Item = Format> {
 #[serde(deny_unknown_fields)]
 pub struct FormatPlaces {
     #[serde(rename = "9:16", default, skip_serializing_if = "Option::is_none")]
-    pub vertical: Option<Rect>,
+    pub vertical: Option<Place>,
     #[serde(rename = "1:1", default, skip_serializing_if = "Option::is_none")]
-    pub square: Option<Rect>,
+    pub square: Option<Place>,
 }
 
 impl FormatPlaces {
@@ -100,7 +100,7 @@ impl FormatPlaces {
     }
 
     /// Its own place in `f` (never one for the main format: that is the layer's `place`).
-    pub fn get(&self, f: Format) -> Option<Rect> {
+    pub fn get(&self, f: Format) -> Option<Place> {
         match f {
             Format::Landscape => None,
             Format::Vertical => self.vertical,
@@ -109,7 +109,7 @@ impl FormatPlaces {
     }
 
     /// Where its own place in `f` is kept (None for the main format).
-    pub fn slot(&mut self, f: Format) -> Option<&mut Option<Rect>> {
+    pub fn slot(&mut self, f: Format) -> Option<&mut Option<Place>> {
         match f {
             Format::Landscape => None,
             Format::Vertical => Some(&mut self.vertical),
@@ -121,7 +121,7 @@ impl FormatPlaces {
 /// Where a layer at `place` on the main canvas (`main`) goes in format `f` when it has no place of its own there: the
 /// whole main canvas scaled to fit `f`'s canvas and centred (for the main format, `place` itself). Always a place the
 /// canvas takes ([`place_fits`]) when `place` was one on the main canvas.
-pub fn fitted_place(place: Rect, main: (u32, u32), f: Format) -> Rect {
+pub fn fitted_place(place: Place, main: (u32, u32), f: Format) -> Place {
     if f == Format::Landscape {
         return place;
     }
@@ -129,23 +129,31 @@ pub fn fitted_place(place: Rect, main: (u32, u32), f: Format) -> Rect {
     let (cw, ch) = f.canvas(main);
     let s = (f64::from(cw) / mw).min(f64::from(ch) / mh);
     let (ox, oy) = ((f64::from(cw) - mw * s) / 2.0, (f64::from(ch) - mh * s) / 2.0);
-    let x = (f64::from(place.x) * s + ox).round().clamp(0.0, f64::from(cw - 1)) as u32;
-    let y = (f64::from(place.y) * s + oy).round().clamp(0.0, f64::from(ch - 1)) as u32;
     let width = ((f64::from(place.width) * s).round() as u32).clamp(1, 4 * cw);
     let height = ((f64::from(place.height) * s).round() as u32).clamp(1, 4 * ch);
-    Rect { x, y, width, height }
+    // at least a pixel of it on the canvas, on whichever side it sticks out
+    let x = (f64::from(place.x) * s + ox).round().clamp(1.0 - f64::from(width), f64::from(cw - 1)) as i32;
+    let y = (f64::from(place.y) * s + oy).round().clamp(1.0 - f64::from(height), f64::from(ch - 1)) as i32;
+    Place { x, y, width, height }
 }
 
 /// A layer's place in format `f`: its own there, or the fitted one.
-pub fn place_in(place: Rect, places: &FormatPlaces, main: (u32, u32), f: Format) -> Rect {
+pub fn place_in(place: Place, places: &FormatPlaces, main: (u32, u32), f: Format) -> Place {
     places.get(f).unwrap_or_else(|| fitted_place(place, main, f))
 }
 
-/// Whether a `canvas` takes `r` as a layer's place: not empty, starting on it, at most four canvases big (a layer may
-/// stick out of it: the canvas cuts it).
-pub fn place_fits(r: Rect, canvas: (u32, u32)) -> bool {
+/// Whether a `canvas` takes `r` as a layer's place: not empty, at most four canvases big, and something of it on the
+/// canvas (it may stick out of any side: the canvas cuts it).
+pub fn place_fits(r: Place, canvas: (u32, u32)) -> bool {
     let (w, h) = canvas;
-    r.width > 0 && r.height > 0 && r.width <= 4 * w && r.height <= 4 * h && r.x < w && r.y < h
+    r.width > 0
+        && r.height > 0
+        && r.width <= 4 * w
+        && r.height <= 4 * h
+        && r.x < i32::try_from(w).unwrap_or(i32::MAX)
+        && r.y < i32::try_from(h).unwrap_or(i32::MAX)
+        && r.right() > 0
+        && r.bottom() > 0
 }
 
 #[cfg(test)]
@@ -168,21 +176,21 @@ mod tests {
     #[test]
     fn a_layer_without_a_place_of_its_own_goes_where_the_whole_canvas_fitted_puts_it() {
         let main = (1920, 1080);
-        let whole = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        let whole = Place { x: 0, y: 0, width: 1920, height: 1080 };
         // the 16:9 canvas fitted in 1080 × 1920: 1080 × 608, its top at 656
-        assert_eq!(fitted_place(whole, main, Format::Vertical), Rect { x: 0, y: 656, width: 1080, height: 608 });
-        assert_eq!(fitted_place(whole, main, Format::Square), Rect { x: 0, y: 236, width: 1080, height: 608 });
+        assert_eq!(fitted_place(whole, main, Format::Vertical), Place { x: 0, y: 656, width: 1080, height: 608 });
+        assert_eq!(fitted_place(whole, main, Format::Square), Place { x: 0, y: 236, width: 1080, height: 608 });
         assert_eq!(fitted_place(whole, main, Format::Landscape), whole);
-        let corner = Rect { x: 1408, y: 778, width: 480, height: 270 };
-        assert_eq!(fitted_place(corner, main, Format::Square), Rect { x: 792, y: 674, width: 270, height: 152 });
+        let corner = Place { x: 1408, y: 778, width: 480, height: 270 };
+        assert_eq!(fitted_place(corner, main, Format::Square), Place { x: 792, y: 674, width: 270, height: 152 });
         // its own place wins
-        let own = Rect { x: 40, y: 1500, width: 1000, height: 380 };
+        let own = Place { x: 40, y: 1500, width: 1000, height: 380 };
         let places = FormatPlaces { vertical: Some(own), square: None };
         assert_eq!(place_in(corner, &places, main, Format::Vertical), own);
         assert_eq!(place_in(corner, &places, main, Format::Square), fitted_place(corner, main, Format::Square));
         // whatever the main place the canvas takes, the fitted one is taken too
         for (x, y, w, h) in [(0, 0, 1, 1), (1919, 1079, 7680, 4320), (1900, 0, 16, 16), (0, 1079, 1920, 2)] {
-            let p = Rect { x, y, width: w, height: h };
+            let p = Place { x, y, width: w, height: h };
             assert!(place_fits(p, main));
             for f in Format::ALL {
                 assert!(place_fits(fitted_place(p, main, f), f.canvas(main)), "{p:?} in {f:?}");
@@ -193,13 +201,37 @@ mod tests {
     #[test]
     fn places_read_and_write_as_the_engine_and_the_app_send_them() {
         let p: FormatPlaces = serde_json::from_value(serde_json::json!({"9:16": {"x": 0, "y": 0, "width": 1080, "height": 960}})).unwrap();
-        assert_eq!(p.vertical, Some(Rect { x: 0, y: 0, width: 1080, height: 960 }));
+        assert_eq!(p.vertical, Some(Place { x: 0, y: 0, width: 1080, height: 960 }));
         assert_eq!(p.square, None);
         assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!({"9:16": {"x": 0, "y": 0, "width": 1080, "height": 960}}));
         assert!(FormatPlaces::default().is_empty() && !p.is_empty());
         // a key that is no format is refused
         assert!(serde_json::from_value::<FormatPlaces>(serde_json::json!({"4:5": {"x": 0, "y": 0, "width": 1, "height": 1}})).is_err());
-        assert!(!place_fits(Rect { x: 1080, y: 0, width: 10, height: 10 }, SQUARE_CANVAS));
-        assert!(!place_fits(Rect { x: 0, y: 0, width: 0, height: 10 }, SQUARE_CANVAS));
+        assert!(!place_fits(Place { x: 1080, y: 0, width: 10, height: 10 }, SQUARE_CANVAS));
+        assert!(!place_fits(Place { x: 0, y: 0, width: 0, height: 10 }, SQUARE_CANVAS));
+        // a place written before (unsigned) reads the same; a negative corner reads too
+        let p: FormatPlaces = serde_json::from_value(serde_json::json!({"1:1": {"x": -300, "y": -20, "width": 400, "height": 200}})).unwrap();
+        assert_eq!(p.square, Some(Place { x: -300, y: -20, width: 400, height: 200 }));
+    }
+
+    /// A layer may stick out of every edge the same way: something of it on the canvas is all a canvas asks, past the
+    /// left and the top as past the right and the bottom; one wholly off any edge is refused.
+    #[test]
+    fn a_place_sticks_out_of_every_edge_alike() {
+        let c = (1920, 1080);
+        let p = |x, y, w, h| Place { x, y, width: w, height: h };
+        for ok in [p(-639, 0, 640, 360), p(1919, 0, 640, 360), p(0, -359, 640, 360), p(0, 1079, 640, 360), p(-3000, -1000, 7680, 4320)] {
+            assert!(place_fits(ok, c), "{ok:?}");
+        }
+        for off in [p(-640, 0, 640, 360), p(1920, 0, 640, 360), p(0, -360, 640, 360), p(0, 1080, 640, 360)] {
+            assert!(!place_fits(off, c), "{off:?}");
+        }
+        // fitted into another format, a place off the left or top stays partly on that canvas too
+        for pl in [p(-600, -300, 640, 360), p(1900, 1060, 640, 360)] {
+            for f in Format::ALL {
+                assert!(place_fits(fitted_place(pl, c, f), f.canvas(c)), "{pl:?} {f:?}");
+            }
+        }
+        assert_eq!(Place::from(crate::Rect { x: 5, y: 6, width: 7, height: 8 }), p(5, 6, 7, 8));
     }
 }

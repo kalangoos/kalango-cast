@@ -32,7 +32,7 @@ fn options(name: &str, formats: Vec<Format>, fps: u32) -> (PathBuf, RecordOption
         layers: vec![
             Layer::plain(Source::Image { path: red.clone() }, r(0, 0, 1920, 1080)),
             Layer {
-                places: FormatPlaces { vertical: Some(r(0, 0, 1080, 600)), square: None },
+                places: FormatPlaces { vertical: Some(r(0, 0, 1080, 600).into()), square: None },
                 ..Layer::plain(Source::Image { path: blue }, r(1408, 778, 480, 270))
             },
         ],

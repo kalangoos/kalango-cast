@@ -42,7 +42,7 @@ use std::time::Duration;
 use cast_capture::video::{StreamFormat, VideoCapture, VideoSink};
 use cast_capture::ScreenCast;
 use cast_core::clock::monotonic_ns;
-use cast_core::{fourcc, tr, trf, Format, FormatPlaces, Rect, Source, TextureFrame, VideoFrame};
+use cast_core::{fourcc, tr, trf, Format, FormatPlaces, Place, Rect, Source, TextureFrame, VideoFrame};
 use cast_encode::gl::{LayerEffects, LayerMask};
 use cast_encode::{Fence, GlContext, ShareRoot};
 use serde::{Deserialize, Serialize};
@@ -62,8 +62,9 @@ const MAX_FRAME_SIDE: u64 = 16384;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub source: Source,
-    /// Where it goes on the canvas (stretched to it; it may stick out: the canvas cuts it).
-    pub place: Rect,
+    /// Where it goes on the canvas (stretched to it; it may stick out of any side, left and top as right and bottom:
+    /// the canvas cuts it).
+    pub place: Place,
     /// The part of the source it shows (the whole when none).
     #[serde(default)]
     pub crop: Option<Rect>,
@@ -191,10 +192,10 @@ pub struct ColorAdjust {
 
 impl Layer {
     /// A layer of `source` at `place`, as it is (no crop, opaque, no effect).
-    pub fn plain(source: Source, place: Rect) -> Layer {
+    pub fn plain(source: Source, place: impl Into<Place>) -> Layer {
         Layer {
             source,
-            place,
+            place: place.into(),
             crop: None,
             opacity: 1.0,
             trim: None,
@@ -209,7 +210,7 @@ impl Layer {
     }
 
     /// Where it goes in format `f` of a scene whose canvas is `main`: its place there, or the fitted one.
-    pub fn place_in(&self, f: Format, main: (u32, u32)) -> Rect {
+    pub fn place_in(&self, f: Format, main: (u32, u32)) -> Place {
         cast_core::formats::place_in(self.place, &self.places, main, f)
     }
 
@@ -1833,6 +1834,26 @@ mod tests {
         Layer::plain(Source::Monitor { connector: "DP-1".into() }, Rect { x, y, width: w, height: h })
     }
 
+    /// A layer may stick out of every edge alike: past the left and the top (a negative corner, as the app sends it) as
+    /// past the right and the bottom; one with nothing of it on the canvas is refused, in every format.
+    #[test]
+    fn a_layer_sticks_out_of_every_edge_alike_and_never_wholly_off() {
+        let scene = |place: serde_json::Value, places: serde_json::Value| -> Scene {
+            serde_json::from_value(json!({"width": 1920, "height": 1080, "layers": [
+                {"source": {"kind": "monitor", "connector": "DP-1"}, "place": place, "places": places}]}))
+            .unwrap()
+        };
+        let p = |x: i32, y: i32| json!({"x": x, "y": y, "width": 640, "height": 360});
+        for (x, y) in [(-639, 0), (1919, 0), (0, -359), (0, 1079), (-639, -359)] {
+            assert_eq!(scene(p(x, y), json!({})).check(), Ok(()), "{x},{y}");
+            assert_eq!(scene(p(0, 0), json!({"9:16": p(x.min(1079), y), "1:1": p(x.min(1079), y.min(1079))})).check(), Ok(()), "{x},{y}");
+        }
+        for (x, y) in [(-640, 0), (1920, 0), (0, -360), (0, 1080)] {
+            assert!(scene(p(x, y), json!({})).check().is_err(), "{x},{y}");
+        }
+        assert!(scene(p(0, 0), json!({"9:16": p(-640, 0)})).check().is_err());
+    }
+
     #[test]
     fn a_scene_is_checked_before_anything_starts() {
         let ok = Scene { width: 1920, height: 1080, layers: vec![layer(0, 0, 1920, 1080), layer(1440, 760, 400, 300)] };
@@ -1875,10 +1896,10 @@ mod tests {
             "places": {"9:16": {"x": 40, "y": 1400, "width": 1000, "height": 480}}
         }))
         .unwrap();
-        assert_eq!(l.places.vertical, Some(Rect { x: 40, y: 1400, width: 1000, height: 480 }));
-        assert_eq!(l.place_in(Format::Vertical, (1920, 1080)), Rect { x: 40, y: 1400, width: 1000, height: 480 });
+        assert_eq!(l.places.vertical, Some(Place { x: 40, y: 1400, width: 1000, height: 480 }));
+        assert_eq!(l.place_in(Format::Vertical, (1920, 1080)), Place { x: 40, y: 1400, width: 1000, height: 480 });
         // none of its own in 1:1: where the whole canvas fitted and centred puts it
-        assert_eq!(l.place_in(Format::Square, (1920, 1080)), Rect { x: 792, y: 674, width: 270, height: 152 });
+        assert_eq!(l.place_in(Format::Square, (1920, 1080)), Place { x: 792, y: 674, width: 270, height: 152 });
         assert_eq!(l.place_in(Format::Landscape, (1920, 1080)), l.place);
         // it goes back out as it came in; a layer without any is the JSON of before
         let again: Layer = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
@@ -1888,7 +1909,7 @@ mod tests {
         assert!(serde_json::from_value::<Layer>(json!({"source": monitor, "place": place, "places": {"4:5": place}})).is_err());
         // each of its own places is on its format's canvas and not empty
         let scene = |places: FormatPlaces| Scene { width: 1920, height: 1080, layers: vec![Layer { places, ..layer(0, 0, 640, 360) }] };
-        let at = |x, y, w, h| Some(Rect { x, y, width: w, height: h });
+        let at = |x, y, w, h| Some(Place { x, y, width: w, height: h });
         assert_eq!(scene(FormatPlaces { vertical: at(1079, 1919, 10, 10), square: at(0, 0, 4320, 4320) }).check(), Ok(()));
         let vertical = trf("A layer's place in {format} must be on that canvas and not empty", &[("format", "9:16".into())]);
         let square = trf("A layer's place in {format} must be on that canvas and not empty", &[("format", "1:1".into())]);
@@ -2263,7 +2284,7 @@ mod tests {
         let red_layer = Layer::plain(Source::Image { path: red.clone() }, r(0, 0, 64, 32));
         // the blue one: the right half in 16:9, the top of the 9:16 of its own, fitted in 1:1
         let blue_layer = Layer {
-            places: FormatPlaces { vertical: Some(r(0, 0, 1080, 400)), square: None },
+            places: FormatPlaces { vertical: Some(r(0, 0, 1080, 400).into()), square: None },
             ..Layer::plain(Source::Image { path: blue.clone() }, r(32, 0, 32, 32))
         };
         let both = Scene { width: 64, height: 32, layers: vec![red_layer.clone(), blue_layer] };
@@ -2358,7 +2379,7 @@ mod tests {
         let wide = Layer { formats: vec![Format::Landscape], ..Layer::plain(Source::Image { path: wide_pic.clone() }, whole) };
         let tall = Layer {
             formats: vec![Format::Vertical],
-            places: FormatPlaces { vertical: Some(Rect { x: 0, y: 0, width: 1080, height: 1920 }), square: None },
+            places: FormatPlaces { vertical: Some(Rect { x: 0, y: 0, width: 1080, height: 1920 }.into()), square: None },
             ..Layer::plain(Source::Image { path: tall_pic.clone() }, whole)
         };
         let out: Arc<Mutex<Vec<Canvas>>> = Arc::default();

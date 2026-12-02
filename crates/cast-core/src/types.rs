@@ -87,6 +87,35 @@ impl Rect {
     }
 }
 
+/// Where a layer goes on a canvas, in its pixels: its corner may be off the canvas on any side (left and top as right
+/// and bottom: the canvas cuts what sticks out). Its JSON is a [`Rect`]'s, so every place written before reads the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Place {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Place {
+    /// Its right edge (one past its last column).
+    pub fn right(&self) -> i64 {
+        i64::from(self.x) + i64::from(self.width)
+    }
+
+    /// Its bottom edge (one past its last row).
+    pub fn bottom(&self) -> i64 {
+        i64::from(self.y) + i64::from(self.height)
+    }
+}
+
+impl From<Rect> for Place {
+    fn from(r: Rect) -> Place {
+        let i = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        Place { x: i(r.x), y: i(r.y), width: r.width, height: r.height }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoCodec {

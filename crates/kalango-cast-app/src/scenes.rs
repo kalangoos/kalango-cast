@@ -9,7 +9,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use cast_core::i18n::n_;
-use cast_core::{tr, trf, Format, FormatPlaces, Rect};
+use cast_core::{tr, trf, Format, FormatPlaces, Place, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -116,7 +116,8 @@ pub struct SceneLayer {
     pub name: Option<String>,
     #[serde(default = "yes")]
     pub visible: bool,
-    pub place: Rect,
+    /// Where it goes on the 16:9 canvas: it may stick out of any side alike (its corner may be negative).
+    pub place: Place,
     #[serde(default)]
     pub crop: Option<Rect>,
     /// Pixels cut from each side of the source.
@@ -264,13 +265,13 @@ impl SceneLayer {
     }
 
     /// Where it goes in format `f`: its place there, or where the 16:9 canvas fitted there puts it.
-    pub fn place_in(&self, f: Format) -> Rect {
+    pub fn place_in(&self, f: Format) -> Place {
         cast_core::formats::place_in(self.place, &self.places, CANVAS, f)
     }
 
     /// Its place in format `f`, to change: in 9:16 or 1:1 the fitted one becomes its own the first time (moving it
     /// there never moves it in another format).
-    pub fn place_mut(&mut self, f: Format) -> &mut Rect {
+    pub fn place_mut(&mut self, f: Format) -> &mut Place {
         let fitted = self.place_in(f);
         match self.places.slot(f) {
             Some(slot) => slot.get_or_insert(fitted),
@@ -418,7 +419,7 @@ pub fn full(source: SceneSource) -> SceneLayer {
         source,
         name: None,
         visible: true,
-        place: Rect { x: 0, y: 0, width: CANVAS.0, height: CANVAS.1 },
+        place: Place { x: 0, y: 0, width: CANVAS.0, height: CANVAS.1 },
         crop: None,
         trim: Edges::default(),
         opacity: 1.0,
@@ -621,12 +622,14 @@ fn lenient(mut v: Value) -> Loaded {
         for mut s in c.get_mut("scenes").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default() {
             let mut layers = Vec::new();
             for mut l in s.get_mut("layers").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default() {
-                for (part, keys) in [
-                    ("place", &["x", "y", "width", "height"][..]),
-                    ("crop", &["x", "y", "width", "height"]),
-                    ("trim", &["top", "right", "bottom", "left"]),
-                    ("mask", &["radius", "feather"]),
-                ] {
+                // a place's corner may be past the left or the top (negative); its size, a crop, a trim may not
+                if let Some(p) = l.get_mut("place") {
+                    signed(p, &["x", "y"]);
+                    unsigned(p, &["width", "height"], u64::from(u32::MAX));
+                }
+                for (part, keys) in
+                    [("crop", &["x", "y", "width", "height"][..]), ("trim", &["top", "right", "bottom", "left"]), ("mask", &["radius", "feather"])]
+                {
                     if let Some(p) = l.get_mut(part) {
                         unsigned(p, keys, u64::from(u32::MAX));
                     }
@@ -634,7 +637,8 @@ fn lenient(mut v: Value) -> Loaded {
                 // the places in the other formats, each read like the 16:9 one
                 if let Some(places) = l.get_mut("places").and_then(Value::as_object_mut) {
                     for p in places.values_mut() {
-                        unsigned(p, &["x", "y", "width", "height"], u64::from(u32::MAX));
+                        signed(p, &["x", "y"]);
+                        unsigned(p, &["width", "height"], u64::from(u32::MAX));
                     }
                 }
                 if let Some(color) = l.get_mut("chroma_key").and_then(|k| k.get_mut("color")).and_then(Value::as_array_mut) {
@@ -695,6 +699,20 @@ fn unsigned(v: &mut Value, keys: &[&str], max: u64) {
         for k in keys {
             if let Some(n) = o.get_mut(*k) {
                 clamp_unsigned(n, max);
+            }
+        }
+    }
+}
+
+/// The numbers under `keys` of object `v` made whole numbers a place's corner takes (12.6 → 13, −20.4 → −20).
+fn signed(v: &mut Value, keys: &[&str]) {
+    if let Some(o) = v.as_object_mut() {
+        for k in keys {
+            if let Some(n) = o.get_mut(*k) {
+                if let Some(f) = n.as_f64() {
+                    let f = if f.is_finite() { f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) } else { 0.0 };
+                    *n = json!(f as i64);
+                }
             }
         }
     }
@@ -775,14 +793,15 @@ pub fn sanitize(l: &mut SceneLayer) {
     }
 }
 
-/// A place kept on a `canvas`, as moving it keeps it: not empty, at most four canvases big, at least a quarter of it
-/// (and a pixel) on the canvas.
-fn on_canvas(p: &mut Rect, canvas: (u32, u32)) {
+/// A place kept on a `canvas`, as moving it keeps it: not empty, at most four canvases big, and at least a quarter of
+/// it (and a pixel) on the canvas, on every side alike (past the left and the top as past the right and the bottom).
+pub fn on_canvas(p: &mut Place, canvas: (u32, u32)) {
     let (w, h) = canvas;
     p.width = p.width.clamp(1, w * 4);
     p.height = p.height.clamp(1, h * 4);
-    p.x = p.x.min(w - (p.width / 4).clamp(1, w));
-    p.y = p.y.min(h - (p.height / 4).clamp(1, h));
+    let (kw, kh) = ((p.width / 4).clamp(1, w) as i32, (p.height / 4).clamp(1, h) as i32);
+    p.x = p.x.clamp(kw - p.width as i32, w as i32 - kw);
+    p.y = p.y.clamp(kh - p.height as i32, h as i32 - kh);
 }
 
 /// Keeps the scenes in a private file (written aside, then put in place).
@@ -1041,8 +1060,8 @@ pub fn source_name(s: &SceneSource) -> String {
 
 /// Where a captions layer goes when it is added, in each format: a band across the bottom (two lines of the design's
 /// size), inside the safe margin.
-pub fn caption_places() -> (Rect, FormatPlaces) {
-    let band = |canvas: (u32, u32), side: u32, h: u32| Rect { x: side, y: canvas.1 - 64 - h, width: canvas.0 - 2 * side, height: h };
+pub fn caption_places() -> (Place, FormatPlaces) {
+    let band = |canvas: (u32, u32), side: u32, h: u32| Place { x: side as i32, y: (canvas.1 - 64 - h) as i32, width: canvas.0 - 2 * side, height: h };
     let places = FormatPlaces { vertical: Some(band(canvas_of(Format::Vertical), 60, 260)), square: Some(band(canvas_of(Format::Square), 60, 180)) };
     (band(CANVAS, 160, 180), places)
 }
@@ -1102,12 +1121,16 @@ impl Placement {
     }
 
     /// The place on the 16:9 canvas (a corner is a quarter of it, 32 px from the edges).
-    pub fn rect(self) -> Rect {
+    pub fn rect(self) -> Place {
         self.rect_in(CANVAS)
     }
 
     /// The place on a `canvas` (a format's): a corner is a quarter of it, 32 px from the edges.
-    pub fn rect_in(self, canvas: (u32, u32)) -> Rect {
+    pub fn rect_in(self, canvas: (u32, u32)) -> Place {
+        Place::from(self.unsigned_in(canvas))
+    }
+
+    fn unsigned_in(self, canvas: (u32, u32)) -> Rect {
         let (w, h) = canvas;
         let (cw, ch, m) = (w / 4, h / 4, 32);
         match self {
@@ -1125,6 +1148,31 @@ impl Placement {
 mod tests {
     use super::*;
     use crate::model::{MonitorInfo, WindowInfo};
+
+    /// A scenes file written before (unsigned places) reads as it was, and a place past the left or the top (negative)
+    /// is kept and written back as it is.
+    #[test]
+    fn places_written_before_read_the_same_and_negative_ones_are_kept() {
+        let old = json!({"collections": {"work": {"scenes": [{"name": "A", "layers": [
+            {"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 1408, "y": 778, "width": 480, "height": 270},
+             "places": {"9:16": {"x": 0, "y": 656, "width": 1080, "height": 608}}},
+            {"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": -300, "y": -100, "width": 480, "height": 270}}
+        ]}]}}});
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scenes-signed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cenas.json");
+        std::fs::write(&path, old.to_string()).unwrap();
+        let loaded = load(&path);
+        assert!(!loaded.unreadable && loaded.left_out == 0 && loaded.kept.is_none());
+        let layers = &loaded.scenes.collections["work"].scenes[0].layers;
+        assert_eq!(layers[0].place, Place { x: 1408, y: 778, width: 480, height: 270 });
+        assert_eq!(layers[0].places.vertical, Some(Place { x: 0, y: 656, width: 1080, height: 608 }));
+        assert_eq!(layers[1].place, Place { x: -300, y: -100, width: 480, height: 270 });
+        save_to(&path, &loaded.scenes).unwrap();
+        assert_eq!(load(&path).scenes, loaded.scenes);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The critic: a scenes file over 256 KiB was treated as unreadable (kept aside, the scenes started over), though a
     /// legitimate full one goes past that. Every collection full (16 scenes of 8 layers each, every effect, names as
@@ -1147,7 +1195,7 @@ mod tests {
                         title: format!("Documento {i} — notas do episódio 42 sobre o borrow checker.md"),
                     });
                     l.name = Some("Camada com um nome tão longo quanto o app deixa escrever".into());
-                    l.place = Rect { x: 100 + i as u32, y: 50, width: 640, height: 360 };
+                    l.place = Place { x: 100 + i as i32, y: 50, width: 640, height: 360 };
                     l.crop = Some(Rect { x: 10, y: 10, width: 600, height: 300 });
                     l.trim = Edges { top: 1, right: 2, bottom: 3, left: 4 };
                     l.opacity = 0.75;
@@ -1157,8 +1205,8 @@ mod tests {
                     l.color = Some(ColorFix { on: true, temperature: -20.0, contrast: 15.0 });
                     l.background_blur = Some(BackgroundBlur { on: true, strength: 0.6 });
                     l.places = FormatPlaces {
-                        vertical: Some(Rect { x: 0, y: 200, width: 1080, height: 608 }),
-                        square: Some(Rect { x: 0, y: 236, width: 1080, height: 608 }),
+                        vertical: Some(Place { x: 0, y: 200, width: 1080, height: 608 }),
+                        square: Some(Place { x: 0, y: 236, width: 1080, height: 608 }),
                     };
                     sc.layers.push(l);
                 }
@@ -1244,24 +1292,24 @@ mod tests {
     fn a_layers_places_in_the_other_formats_are_kept_brought_onto_their_canvases_and_reach_the_engine() {
         let mut l = SceneLayer { place: Placement::CornerBottomRight.rect(), ..full(SceneSource::Monitor { connector: "DP-1".into() }) };
         // none of its own: the 16:9 canvas fitted, and nothing is sent for them (the engine fits it the same way)
-        assert_eq!(l.place_in(Format::Square), Rect { x: 792, y: 674, width: 270, height: 152 });
+        assert_eq!(l.place_in(Format::Square), Place { x: 792, y: 674, width: 270, height: 152 });
         assert!(layer_json(&l, json!({"kind": "monitor", "connector": "DP-1"})).get("places").is_none());
         // changed in 9:16: the fitted place becomes its own there, the 16:9 and the 1:1 ones stay as they were
         l.place_mut(Format::Vertical).y = 1500;
-        assert_eq!(l.places.vertical, Some(Rect { x: 792, y: 1500, width: 270, height: 152 }));
-        assert_eq!(l.place_in(Format::Vertical), Rect { x: 792, y: 1500, width: 270, height: 152 });
+        assert_eq!(l.places.vertical, Some(Place { x: 792, y: 1500, width: 270, height: 152 }));
+        assert_eq!(l.place_in(Format::Vertical), Place { x: 792, y: 1500, width: 270, height: 152 });
         assert_eq!((l.place, l.places.square), (Placement::CornerBottomRight.rect(), None));
-        assert_eq!(l.place_in(Format::Square), Rect { x: 792, y: 674, width: 270, height: 152 });
+        assert_eq!(l.place_in(Format::Square), Place { x: 792, y: 674, width: 270, height: 152 });
         l.place_mut(Format::Landscape).x = 1400;
         assert_eq!((l.place.x, l.places.vertical.unwrap().x), (1400, 792), "16:9 moved, 9:16 not");
         l.place_mut(Format::Landscape).x = 1408;
         // a quick placement in a format's canvas
-        assert_eq!(Placement::CornerBottomRight.rect_in(canvas_of(Format::Vertical)), Rect { x: 778, y: 1408, width: 270, height: 480 });
+        assert_eq!(Placement::CornerBottomRight.rect_in(canvas_of(Format::Vertical)), Place { x: 778, y: 1408, width: 270, height: 480 });
         // out of its canvas (a hand-edited file): brought onto it as the 16:9 one is
-        l.places.square = Some(Rect { x: 5000, y: 0, width: 400, height: 0 });
+        l.places.square = Some(Place { x: 5000, y: 0, width: 400, height: 0 });
         assert_eq!(layer_problem(&l), Some("its place in 1:1 must be on that canvas and not empty"));
         sanitize(&mut l);
-        assert_eq!(l.places.square, Some(Rect { x: 1080 - 100, y: 0, width: 400, height: 1 }));
+        assert_eq!(l.places.square, Some(Place { x: 1080 - 100, y: 0, width: 400, height: 1 }));
         assert_eq!(layer_problem(&l), None);
         // the engine reads them as the app sends them, and takes them
         let v = resolve(
@@ -1274,12 +1322,12 @@ mod tests {
         assert_eq!(v["layers"][1]["places"]["9:16"], json!({"x": 792, "y": 1500, "width": 270, "height": 152}));
         let engine: cast_engine::scene::Scene = serde_json::from_value(v).expect("the engine reads the app's places");
         engine.check().expect("and takes them");
-        assert_eq!(engine.layers[1].place_in(Format::Vertical, CANVAS), Rect { x: 792, y: 1500, width: 270, height: 152 });
+        assert_eq!(engine.layers[1].place_in(Format::Vertical, CANVAS), Place { x: 792, y: 1500, width: 270, height: 152 });
         // one without places: the engine fits it where the app's stage shows it
         let whole = full(SceneSource::Monitor { connector: "DP-1".into() });
         assert_eq!(engine.layers[0].place_in(Format::Vertical, CANVAS), whole.place_in(Format::Vertical));
-        assert_eq!(whole.place_in(Format::Vertical), Rect { x: 0, y: 656, width: 1080, height: 608 });
-        // kept in the file and read back, a negative number brought to 0 as the 16:9 place's
+        assert_eq!(whole.place_in(Format::Vertical), Place { x: 0, y: 656, width: 1080, height: 608 });
+        // kept in the file and read back: a corner past the left kept (signed, as the 16:9 place's), a fraction rounded
         let text = json!({"collections": {"work": {"scenes": [{"name": "F", "layers": [{
             "source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 1920, "height": 1080},
             "places": {"9:16": {"x": -30, "y": 400.4, "width": 1080, "height": 608}}
@@ -1288,7 +1336,7 @@ mod tests {
         std::fs::write(&path, text.to_string()).unwrap();
         let got = load(&path);
         assert_eq!(got.left_out, 0);
-        assert_eq!(got.scenes.collections["work"].scenes[0].layers[0].places.vertical, Some(Rect { x: 0, y: 400, width: 1080, height: 608 }));
+        assert_eq!(got.scenes.collections["work"].scenes[0].layers[0].places.vertical, Some(Place { x: -30, y: 400, width: 1080, height: 608 }));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1467,7 +1515,8 @@ mod tests {
         let c = &got.scenes.collections["work"];
         assert_eq!(c.scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Tela", "Azul"]);
         assert_eq!((c.selected, c.transition, c.transition_ms), (1, TransitionKind::Fade, 800));
-        assert_eq!(c.scenes[0].layers[0].place, Rect { x: 0, y: 1, width: 1920, height: 1080 });
+        // (a corner past the left is a place now, kept as it is; a fraction is rounded)
+        assert_eq!(c.scenes[0].layers[0].place, Place { x: -20, y: 1, width: 1920, height: 1080 });
         assert_eq!(c.scenes[1].layers[0].mask, Mask::Rect { radius: 0, feather: 0 });
         assert_eq!((got.unreadable, got.left_out, got.kept.clone(), got.message()), (false, 0, None, None), "nothing lost, nothing to say");
         // a layer that cannot be read at all: it alone is left out, the file as it was is kept aside, and said
@@ -1620,7 +1669,7 @@ mod tests {
     #[test]
     fn a_layer_the_engine_would_refuse_is_named_and_a_kept_one_is_brought_onto_the_canvas() {
         // the critic's file: a resize left a layer at x 2026, off the canvas
-        let mut bad = SceneLayer { place: Rect { x: 2026, y: 100, width: 480, height: 270 }, ..full(mon("DP-1")) };
+        let mut bad = SceneLayer { place: Place { x: 2026, y: 100, width: 480, height: 270 }, ..full(mon("DP-1")) };
         bad.name = Some("Canto".into());
         let scene = SceneDef::new("Câmera + tela", vec![full(mon("DP-1")), bad.clone()]);
         let why = resolve(&scene, &list(), &[Format::Landscape], Purpose::Record).unwrap_err();
@@ -1628,10 +1677,10 @@ mod tests {
         assert_eq!(layer_problem(&bad), Some("its place must be on the canvas and not empty"));
         // kept (a file, an edit): on the canvas, a quarter of it at least, and then the engine takes it
         sanitize(&mut bad);
-        assert_eq!(bad.place, Rect { x: 1920 - 120, y: 100, width: 480, height: 270 });
+        assert_eq!(bad.place, Place { x: 1920 - 120, y: 100, width: 480, height: 270 });
         assert_eq!(layer_problem(&bad), None);
         let mut low = SceneLayer {
-            place: Rect { x: 0, y: 5000, width: 16, height: 16 },
+            place: Place { x: 0, y: 5000, width: 16, height: 16 },
             crop: Some(Rect { x: 0, y: 0, width: 0, height: 9 }),
             ..full(mon("DP-1"))
         };
@@ -1662,9 +1711,9 @@ mod tests {
 
     #[test]
     fn placements_and_transitions_are_what_the_engine_takes() {
-        assert_eq!(Placement::Full.rect(), Rect { x: 0, y: 0, width: 1920, height: 1080 });
-        assert_eq!(Placement::Right.rect(), Rect { x: 960, y: 0, width: 960, height: 1080 });
-        assert_eq!(Placement::CornerTopRight.rect(), Rect { x: 1408, y: 32, width: 480, height: 270 });
+        assert_eq!(Placement::Full.rect(), Place { x: 0, y: 0, width: 1920, height: 1080 });
+        assert_eq!(Placement::Right.rect(), Place { x: 960, y: 0, width: 960, height: 1080 });
+        assert_eq!(Placement::CornerTopRight.rect(), Place { x: 1408, y: 32, width: 480, height: 270 });
         assert_eq!(TransitionKind::Cut.to_json(320), json!({"kind": "cut"}));
         // what the Studio says of it is its real length
         assert!(TransitionKind::Fade.label(800).ends_with("800 ms") && TransitionKind::Fade.motion(800).starts_with("800 ms"));

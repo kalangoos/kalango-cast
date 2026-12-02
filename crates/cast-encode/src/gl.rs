@@ -566,7 +566,8 @@ pub fn layer_src(src_w: u32, src_h: u32, crop: Option<Rect>, trim: [u32; 4]) -> 
 /// Where the corners of a layer placed at `place` and turned `rotation_deg` clockwise around its centre land on a
 /// `canvas_w` × `canvas_h` canvas, in device coordinates (row `y` is device `-1 + 2y/h`), in the order the quad is
 /// drawn: top-left, top-right, bottom-left, bottom-right of the layer. The layer program's vertex stage does the same.
-pub fn layer_corners(canvas_w: u32, canvas_h: u32, place: Rect, rotation_deg: f32) -> [[f32; 2]; 4] {
+pub fn layer_corners(canvas_w: u32, canvas_h: u32, place: impl Into<cast_core::Place>, rotation_deg: f32) -> [[f32; 2]; 4] {
+    let place = place.into();
     let (cos, sin) = turn(rotation_deg);
     let (cos, sin) = (f64::from(cos), f64::from(sin));
     let (w, h) = (f64::from(place.width), f64::from(place.height));
@@ -1385,7 +1386,7 @@ impl GlContext {
         dst: GLuint,
         dst_w: u32,
         dst_h: u32,
-        place: Rect,
+        place: impl Into<cast_core::Place>,
         opacity: f32,
         effects: &LayerEffects,
     ) -> Result<(), GlError> {
@@ -1406,13 +1407,15 @@ impl GlContext {
         dst: GLuint,
         dst_w: u32,
         dst_h: u32,
-        place: Rect,
+        place: impl Into<cast_core::Place>,
         opacity: f32,
         effects: &LayerEffects,
         person: Option<GLuint>,
     ) -> Result<(), GlError> {
         let Some(s) = layer_src(src_w, src_h, crop, effects.trim) else { return Ok(()) };
-        let d = [place.x as f32, place.y as f32, (place.x + place.width) as f32, (place.y + place.height) as f32];
+        // (a place may stick out of any side of the canvas: the draw is cut there, nothing wraps)
+        let place = place.into();
+        let d = [place.x as f32, place.y as f32, place.right() as f32, place.bottom() as f32];
         let (cos, sin) = turn(effects.rotation_deg);
         let (mask, dir) = mask_uniforms(effects.mask, effects.rotation_deg);
         let key = key_uniform(effects.chroma_key);
@@ -2242,7 +2245,17 @@ mod tests {
 
     /// Draws one layer of a `pic` (`pw` × `ph`) over a `cw` × `ch` canvas of `background`, and reads the canvas back.
     #[allow(clippy::too_many_arguments)]
-    fn drawn(g: &mut GlContext, pic: &[u8], pw: u32, ph: u32, cw: u32, ch: u32, background: [f32; 4], place: Rect, fx: &LayerEffects) -> Vec<u8> {
+    fn drawn(
+        g: &mut GlContext,
+        pic: &[u8],
+        pw: u32,
+        ph: u32,
+        cw: u32,
+        ch: u32,
+        background: [f32; 4],
+        place: impl Into<cast_core::Place>,
+        fx: &LayerEffects,
+    ) -> Vec<u8> {
         let src = picture(g, pw, ph, pic);
         let canvas = g.create_texture(cw, ch);
         g.clear(canvas, cw, ch, background).unwrap();
@@ -2252,6 +2265,59 @@ mod tests {
         g.delete_texture(src);
         g.delete_texture(canvas);
         out
+    }
+
+    /// On the GPU (skipped where there is none): a layer sticking out of any edge of the canvas — past the left and the
+    /// top as past the right and the bottom — shows the part of it on the canvas, where it falls; the canvas cuts the
+    /// rest (nothing wraps round to the other side, nothing falls back to the whole layer elsewhere).
+    #[test]
+    fn a_layer_off_any_edge_is_cut_by_the_canvas_never_wrapped() {
+        let mut g = match GlContext::new(None) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+        };
+        // a 16 × 16 picture (BGRA): its left half red, its right half green; its top two rows white
+        let mut pic = Vec::new();
+        for y in 0..16 {
+            for x in 0..16 {
+                pic.extend_from_slice(if y < 2 {
+                    &[255, 255, 255, 255]
+                } else if x < 8 {
+                    &[0, 0, 255, 255]
+                } else {
+                    &[0, 255, 0, 255]
+                });
+            }
+        }
+        let place = |x, y| cast_core::Place { x, y, width: 16, height: 16 };
+        let green = (0, 255, 0);
+        let red = (0, 0, 255);
+        // half off the left: only its green half shows, at the canvas' left edge; nothing at the right edge
+        let out = drawn(&mut g, &pic, 16, 16, 32, 32, BLUE, place(-8, 8), &LayerEffects::NONE);
+        assert_eq!(px(&out, 32, 2, 16), green);
+        assert_eq!(px(&out, 32, 10, 16), ON_BLUE, "past its right edge");
+        assert_eq!(px(&out, 32, 30, 16), ON_BLUE, "nothing wrapped to the right");
+        // half off the right: its red half at the canvas' right edge, nothing at the left
+        let out = drawn(&mut g, &pic, 16, 16, 32, 32, BLUE, place(24, 8), &LayerEffects::NONE);
+        assert_eq!(px(&out, 32, 29, 16), red);
+        assert_eq!(px(&out, 32, 1, 16), ON_BLUE, "nothing wrapped to the left");
+        // off the top: its white rows are cut, the rest shows from the canvas' top
+        let out = drawn(&mut g, &pic, 16, 16, 32, 32, BLUE, place(8, -4), &LayerEffects::NONE);
+        assert_eq!(px(&out, 32, 10, 0), red, "its third row on the canvas' first");
+        assert_eq!(px(&out, 32, 10, 30), ON_BLUE, "nothing wrapped to the bottom");
+        // off the bottom: its top shows at the canvas' bottom
+        let out = drawn(&mut g, &pic, 16, 16, 32, 32, BLUE, place(8, 30), &LayerEffects::NONE);
+        assert_eq!(px(&out, 32, 10, 30), (255, 255, 255));
+        assert_eq!(px(&out, 32, 10, 1), ON_BLUE, "nothing wrapped to the top");
+        // off a corner, turned: what is on the canvas is drawn, nothing elsewhere
+        let mut turned = LayerEffects::NONE;
+        turned.rotation_deg = 90.0;
+        let out = drawn(&mut g, &pic, 16, 16, 32, 32, BLUE, place(-8, -8), &turned);
+        assert_ne!(px(&out, 32, 2, 2), ON_BLUE);
+        assert_eq!(px(&out, 32, 30, 30), ON_BLUE);
     }
 
     const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];

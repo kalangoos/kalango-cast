@@ -151,8 +151,8 @@ fn scene(pics: &[PathBuf], shift: u32) -> Scene {
             let i = i as u32;
             let place = Rect { x: (i * 8 + shift) % 64, y: 0, width: 1920, height: 1080 };
             let places = FormatPlaces {
-                vertical: Some(Rect { x: shift % 64, y: i * 240, width: 1080, height: 608 }),
-                square: Some(Rect { x: i * 8 + shift % 64, y: i * 135, width: 960, height: 540 }),
+                vertical: Some(Rect { x: shift % 64, y: i * 240, width: 1080, height: 608 }.into()),
+                square: Some(Rect { x: i * 8 + shift % 64, y: i * 135, width: 960, height: 540 }.into()),
             };
             Layer { opacity: 0.9, places, ..Layer::plain(Source::Image { path: p.clone() }, place) }
         })

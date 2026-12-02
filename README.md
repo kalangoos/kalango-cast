@@ -180,6 +180,9 @@ canvas de 1920 × 1080; uma **coleção** é o conjunto de cenas entre as quais 
   raio e esfumado, elipse, degradê); chroma key; cor (temperatura e contraste); **desfoque do fundo** (o modelo de
   segmentação local, na CPU, acha a pessoa: 15 a 30 máscaras/s divididas entre as fontes desfocadas; até a primeira
   máscara a camada sai toda desfocada, nunca o fundo nítido; fora do ar o modelo fica carregado e parado).
+- **Lugar**: uma camada pode passar de qualquer borda do canvas do mesmo jeito — da esquerda e de cima como da direita
+  e de baixo (o canto pode ser negativo) —, sempre com pelo menos um quarto dela na tela; o canvas corta o resto na
+  GPU, sem dar a volta. Um `cenas.json` antigo (lugares sem sinal) é lido igual.
 - **Grupos**: camadas vizinhas que se movem, escalam, escondem e reordenam juntas (Ctrl+G).
 - **Formatos**: 16:9 sempre; 9:16 e 1:1 quando a coleção pede, cada um no seu arquivo, das mesmas capturas, no mesmo
   instante; cada camada tem o seu lugar em cada formato (ou o 16:9 encaixado e centrado).

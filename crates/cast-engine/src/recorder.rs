@@ -3162,7 +3162,7 @@ mod tests {
             layers: vec![
                 Layer::plain(Source::Image { path: write("red.kci", [255, 0, 0, 255]) }, r(0, 0, 1920, 1080)),
                 Layer {
-                    places: cast_core::FormatPlaces { vertical: Some(r(0, 0, 1080, 600)), square: None },
+                    places: cast_core::FormatPlaces { vertical: Some(r(0, 0, 1080, 600).into()), square: None },
                     ..Layer::plain(Source::Image { path: write("blue.kci", [0, 0, 255, 255]) }, r(1408, 778, 480, 270))
                 },
             ],

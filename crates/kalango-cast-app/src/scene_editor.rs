@@ -13,7 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use cast_core::{tr, trf, Rect};
+use cast_core::{tr, trf, Place};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
@@ -155,7 +155,7 @@ fn hits(l: &SceneLayer, f: Format, x: f64, y: f64) -> bool {
 
 /// The lines a layer snaps to: the `canvas`' edges, its centre and its safe margin, and the other layers' edges and
 /// centres. (vertical xs, horizontal ys), canvas px.
-pub fn snap_lines(others: &[Rect], canvas: (u32, u32)) -> (Vec<f64>, Vec<f64>) {
+pub fn snap_lines(others: &[Place], canvas: (u32, u32)) -> (Vec<f64>, Vec<f64>) {
     let (w, h) = (f64::from(canvas.0), f64::from(canvas.1));
     let mut xs = vec![0.0, MARGIN, w / 2.0, w - MARGIN, w];
     let mut ys = vec![0.0, MARGIN, h / 2.0, h - MARGIN, h];
@@ -182,8 +182,9 @@ fn nearest(edges: &[f64], lines: &[f64], thr: f64) -> Option<(f64, f64)> {
 }
 
 /// `r` moved by (`dx`, `dy`) canvas px: with `lines`, its edges or its centre caught by a line within `thr` canvas
-/// px (the guides it caught come back); kept with at least a quarter of it on the `canvas`, never left of or above it.
-pub fn move_rect(r: Rect, dx: f64, dy: f64, lines: Option<&(Vec<f64>, Vec<f64>)>, thr: f64, canvas: (u32, u32)) -> (Rect, Vec<Guide>) {
+/// px (the guides it caught come back); kept with at least a quarter of it on the `canvas`, past every edge alike (as
+/// [`crate::scenes::on_canvas`] keeps it).
+pub fn move_rect(r: Place, dx: f64, dy: f64, lines: Option<&(Vec<f64>, Vec<f64>)>, thr: f64, canvas: (u32, u32)) -> (Place, Vec<Guide>) {
     let (w, h) = (f64::from(r.width), f64::from(r.height));
     let (mut x, mut y) = (f64::from(r.x) + dx, f64::from(r.y) + dy);
     let mut guides = Vec::new();
@@ -197,30 +198,36 @@ pub fn move_rect(r: Rect, dx: f64, dy: f64, lines: Option<&(Vec<f64>, Vec<f64>)>
             guides.push(Guide::H(l));
         }
     }
-    let x = x.clamp(0.0, (f64::from(canvas.0) - w * 0.25).max(0.0));
-    let y = y.clamp(0.0, (f64::from(canvas.1) - h * 0.25).max(0.0));
-    (Rect { x: x.round() as u32, y: y.round() as u32, ..r }, guides)
+    let keep = |l: f64, c: u32| (l / 4.0).floor().clamp(1.0, f64::from(c));
+    let (kw, kh) = (keep(w, canvas.0), keep(h, canvas.1));
+    let x = x.round().clamp(kw - w, f64::from(canvas.0) - kw);
+    let y = y.round().clamp(kh - h, f64::from(canvas.1) - kh);
+    (Place { x: x as i32, y: y as i32, ..r }, guides)
 }
 
 /// One axis of a resize: the layer starts at `a0` and is `l0` long on a canvas `c` long; `side` is the edge the
 /// handle moves (−1 the near one, 1 the far one, 0 neither), `centred` moves both around the middle. The lengths it
-/// may take (lo, hi): never past the edge that stays (at least [`MIN_SIDE`]), the edges it moves never off the canvas
-/// (the near one keeps at least a quarter of the layer on it, as moving and [`crate::scenes::sanitize`] do; the far
-/// one goes no farther out than it already was), and at most four canvases long (the engine's limit).
+/// may take (lo, hi): never past the edge that stays (at least [`MIN_SIDE`]), at least a quarter of the layer on the
+/// canvas whichever side it sticks out of (as moving and [`crate::scenes::sanitize`] keep it), the edges it moves no
+/// farther out than the canvas or than they already were, the same past the left and top as past the right and
+/// bottom, and at most four canvases long (the engine's limit).
 fn resize_bounds(a0: f64, l0: f64, side: i8, centred: bool, c: f64) -> (f64, f64) {
     let far = c.max(a0 + l0);
+    let near = a0.min(0.0);
     let (lo, hi) = if side == 0 {
         (l0, l0)
     } else if centred {
-        // starting at m − l/2 (rounded) and a quarter on the canvas: m − l/2 + ½ ≤ c − l/4
+        // starting at m − l/2 (rounded) and a quarter on the canvas on either side: m − l/2 + ½ ≤ c − l/4, and
+        // m + l/2 − ½ ≥ l/4
         let m = a0 + l0 / 2.0;
-        (MIN_SIDE.max((4.0 * (m - c) + 2.0).ceil()), 2.0 * m.min(far - m))
+        (MIN_SIDE.max((4.0 * (m - c) + 2.0).ceil()).max((2.0 - 4.0 * m).ceil()), 2.0 * (m - near).min(far - m))
     } else if side > 0 {
-        (MIN_SIDE, far - a0)
+        // starting at a0 with a quarter on the canvas: a0 + l ≥ l/4
+        (MIN_SIDE.max((-4.0 * a0 / 3.0).ceil()), far - a0)
     } else {
         // starting at r0 − l with a quarter on the canvas: r0 − l ≤ c − l/4
         let r0 = a0 + l0;
-        (MIN_SIDE.max((4.0 * (r0 - c) / 3.0).ceil()), r0)
+        (MIN_SIDE.max((4.0 * (r0 - c) / 3.0).ceil()), r0 - near)
     };
     let hi = hi.min(4.0 * c);
     (lo.min(hi), hi)
@@ -259,7 +266,7 @@ fn other_axis(a0: f64, l0: f64, want: f64, c: f64) -> Axis {
 /// sides of the dragged axis around the centre; the opposite side stays put otherwise. Whatever the drag, the layer
 /// never turns over (a side never passes the one that stays), is never smaller than [`MIN_SIDE`], and the sides it
 /// moves stay on the `canvas`: what comes back is always a place the engine takes.
-pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centred: bool, canvas: (u32, u32)) -> Rect {
+pub fn resize_rect(r: Place, handle: Handle, dx: f64, dy: f64, free: bool, centred: bool, canvas: (u32, u32)) -> Place {
     let (sx, sy) = handle.sides();
     let (x0, y0, w0, h0) = (f64::from(r.x), f64::from(r.y), f64::from(r.width).max(1.0), f64::from(r.height).max(1.0));
     let (cw, ch) = (f64::from(canvas.0), f64::from(canvas.1));
@@ -295,28 +302,27 @@ pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centre
     };
     let (w, h) = (w.clamp(wlo, whi), h.clamp(hlo, hhi));
     // where it starts: the side that stays put stays exactly there
-    let place = |a0: f64, l0: f64, l: f64, (side, centred): Axis| -> (u32, u32) {
+    let place = |a0: f64, l0: f64, l: f64, (side, centred): Axis| -> (i32, u32) {
         let l = l.round();
         if side == 0 {
-            (a0 as u32, l0 as u32)
+            (a0 as i32, l0 as u32)
         } else if centred {
-            let a = (a0 + (l0 - l) / 2.0).round().max(0.0);
-            (a as u32, l as u32)
+            let a = (a0 + (l0 - l) / 2.0).round();
+            (a as i32, l as u32)
         } else if side < 0 {
             let r0 = a0 + l0;
-            let a = (r0 - l).max(0.0);
-            (a as u32, (r0 - a) as u32)
+            ((r0 - l) as i32, l as u32)
         } else {
-            (a0 as u32, l as u32)
+            (a0 as i32, l as u32)
         }
     };
     let (x, width) = place(x0, w0, w, ax);
     let (y, height) = place(y0, h0, h, ay);
-    Rect { x, y, width, height }
+    Place { x, y, width, height }
 }
 
 /// A place of format `f`'s canvas as a box on the stage: (x, y, width, height), stage px.
-fn stage_rect(r: Rect, f: Format) -> (f64, f64, f64, f64) {
+fn stage_rect(r: Place, f: Format) -> (f64, f64, f64, f64) {
     let (ox, oy, _, _, _) = fit_box(STAGE.0, STAGE.1, f);
     let (sx, sy) = stage_scale(f);
     (ox + f64::from(r.x) / sx, oy + f64::from(r.y) / sy, f64::from(r.width) / sx, f64::from(r.height) / sy)
@@ -493,8 +499,8 @@ type OnFormat = Rc<RefCell<Option<Rc<dyn Fn(Format)>>>>;
 /// places when it began; the handle (None: moving).
 #[derive(Clone, Debug)]
 enum DragStart {
-    Layer(usize, Rect, Option<Handle>),
-    Group(u32, Rect, Vec<(usize, Rect)>, Option<Handle>),
+    Layer(usize, Place, Option<Handle>),
+    Group(u32, Place, Vec<(usize, Place)>, Option<Handle>),
 }
 
 /// The editor's state, shared by its widgets and the app.
@@ -609,7 +615,7 @@ impl Editor {
 
     /// Places the picked group's layers in the format the stage edits so their box becomes `to` (moved and scaled
     /// with it), as a step of `gesture`.
-    fn edit_group_box(self: &Rc<Self>, gesture: Option<Gesture>, to: impl FnOnce(Rect) -> Rect) {
+    fn edit_group_box(self: &Rc<Self>, gesture: Option<Gesture>, to: impl FnOnce(Place) -> Place) {
         let (Some(g), f) = (self.group.get(), self.format.get()) else { return };
         self.edit_scene_in(gesture, |s| {
             let Some(from) = crate::groups::bounds(s, g, f) else { return false };
@@ -617,8 +623,8 @@ impl Editor {
             if to == from {
                 return false;
             }
-            let start: Vec<(usize, Rect)> = crate::groups::members(s, g).into_iter().map(|i| (i, s.layers[i].place_in(f))).collect();
-            let before: Vec<Rect> = start.iter().map(|(_, r)| *r).collect();
+            let start: Vec<(usize, Place)> = crate::groups::members(s, g).into_iter().map(|i| (i, s.layers[i].place_in(f))).collect();
+            let before: Vec<Place> = start.iter().map(|(_, r)| *r).collect();
             crate::groups::place_members(s, f, &start, from, to);
             start.iter().map(|(i, _)| s.layers[*i].place_in(f)).collect::<Vec<_>>() != before
         });
@@ -629,10 +635,10 @@ impl Editor {
     fn nudge_group(self: &Rc<Self>, dx: f64, dy: f64) {
         let (Some(g), f) = (self.group.get(), self.format.get()) else { return };
         self.edit_scene_in(Some(Gesture::Nudge), |s| {
-            let start: Vec<(usize, Rect)> = crate::groups::members(s, g).into_iter().map(|i| (i, s.layers[i].place_in(f))).collect();
+            let start: Vec<(usize, Place)> = crate::groups::members(s, g).into_iter().map(|i| (i, s.layers[i].place_in(f))).collect();
             let (dx, dy) = crate::groups::clamp_shift(&start, f, dx, dy);
             let Some(from) = crate::groups::bounds(s, g, f).filter(|_| dx != 0.0 || dy != 0.0) else { return false };
-            let to = Rect { x: (f64::from(from.x) + dx).round() as u32, y: (f64::from(from.y) + dy).round() as u32, ..from };
+            let to = Place { x: (f64::from(from.x) + dx).round() as i32, y: (f64::from(from.y) + dy).round() as i32, ..from };
             crate::groups::place_members(s, f, &start, from, to);
             true
         });
@@ -1163,8 +1169,8 @@ impl Editor {
                 let place = l.place_in(f);
                 let p = Placement::ALL.iter().position(|p| p.rect_in(canvas_of(f)) == place).unwrap_or(Placement::ALL.len());
                 w.anchor.set_selected(p as u32);
-                for (field, v) in w.fields.iter().zip([place.x, place.y, place.width, place.height]) {
-                    field.set(f64::from(v), force);
+                for (field, v) in w.fields.iter().zip([f64::from(place.x), f64::from(place.y), f64::from(place.width), f64::from(place.height)]) {
+                    field.set(v, force);
                 }
                 w.rotation.set(f64::from(l.rotation), force);
                 for (f, v) in w.trim.iter().zip([l.trim.top, l.trim.right, l.trim.bottom, l.trim.left]) {
@@ -1186,11 +1192,11 @@ impl Editor {
                     w.name.set_label(&g.name);
                     let n = crate::groups::members(&scene, g.id).len();
                     w.details.set_label(&trf("Group · {n} layers · moves and scales them together", &[("n", n.to_string())]));
-                    let b = crate::groups::bounds(&scene, g.id, f).unwrap_or(Rect { x: 0, y: 0, width: 1, height: 1 });
+                    let b = crate::groups::bounds(&scene, g.id, f).unwrap_or(Place { x: 0, y: 0, width: 1, height: 1 });
                     let p = Placement::ALL.iter().position(|p| p.rect_in(canvas_of(f)) == b).unwrap_or(Placement::ALL.len());
                     w.anchor.set_selected(p as u32);
-                    for (field, v) in w.fields.iter().zip([b.x, b.y, b.width, b.height]) {
-                        field.set(f64::from(v), force);
+                    for (field, v) in w.fields.iter().zip([f64::from(b.x), f64::from(b.y), f64::from(b.width), f64::from(b.height)]) {
+                        field.set(v, force);
                     }
                     for f in [&w.rotation].into_iter().chain(w.trim.iter()) {
                         f.clear();
@@ -1446,7 +1452,9 @@ impl Editor {
             let (cap_place, cap_places) = crate::scenes::caption_places();
             let (at, place, places) = match &source {
                 SceneSource::Picture { .. } => (0, Placement::Full.rect(), Default::default()),
-                SceneSource::NameTag { .. } => (s.layers.len(), Rect { x: 48, y: CANVAS.1 - 48 - th, width: tw, height: th }, Default::default()),
+                SceneSource::NameTag { .. } => {
+                    (s.layers.len(), Place { x: 48, y: (CANVAS.1 - 48 - th) as i32, width: tw, height: th }, Default::default())
+                }
                 SceneSource::Captions { .. } => (s.layers.len(), cap_place, cap_places),
                 _ if s.layers.is_empty() => (0, Placement::Full.rect(), Default::default()),
                 _ => (s.layers.len(), Placement::CornerBottomRight.rect(), Default::default()),
@@ -2225,8 +2233,8 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     tc.set_margin_top(14);
     transform_s.append(&tc);
     let fields = [
-        field(f64::from(CANVAS.0 - 1), 0.0, " px", 150),
-        field(f64::from(CANVAS.1 - 1), 0.0, " px", 150),
+        field(f64::from(CANVAS.0 - 1), -f64::from(CANVAS.0 * 4), " px", 150),
+        field(f64::from(CANVAS.1 - 1), -f64::from(CANVAS.1 * 4), " px", 150),
         field(f64::from(CANVAS.0 * 4), MIN_SIDE, " px", 150),
         field(f64::from(CANVAS.1 * 4), MIN_SIDE, " px", 150),
     ];
@@ -2658,25 +2666,26 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
     for (i, f) in w.fields.iter().enumerate() {
         let e = ed.clone();
         f.connect(move |v| {
-            let v = v.max(0.0) as u32;
+            // a corner may be past the left or the top as past the right or the bottom (kept on the canvas after)
+            let (at, side) = (v as i32, v.max(1.0) as u32);
             let format = e.format.get();
             // a group: its box moves (X, Y) or scales its layers (width, height)
             if e.group.get().is_some() {
                 e.edit_group_box(Some(Gesture::Field(i)), |b| match i {
-                    0 => Rect { x: v, ..b },
-                    1 => Rect { y: v, ..b },
-                    2 => Rect { width: v.max(1), ..b },
-                    _ => Rect { height: v.max(1), ..b },
+                    0 => Place { x: at, ..b },
+                    1 => Place { y: at, ..b },
+                    2 => Place { width: side, ..b },
+                    _ => Place { height: side, ..b },
                 });
                 return;
             }
             e.edit_layer_in(Some(Gesture::Field(i)), |l| {
                 let p = l.place_mut(format);
                 match i {
-                    0 => p.x = v,
-                    1 => p.y = v,
-                    2 => p.width = v,
-                    _ => p.height = v,
+                    0 => p.x = at,
+                    1 => p.y = at,
+                    2 => p.width = side,
+                    _ => p.height = side,
                 }
             });
         });
@@ -2988,7 +2997,7 @@ fn wire_stage(ed: &Rc<Editor>) {
     let before: Rc<RefCell<Option<Collection>>> = Rc::new(RefCell::new(None));
     // what dragging the group `g` starts from in format `f`: its box and its layers' places
     let group_start = |s: &SceneDef, g: u32, f: Format, handle: Option<Handle>| {
-        let members: Vec<(usize, Rect)> = crate::groups::members(s, g).into_iter().map(|i| (i, s.layers[i].place_in(f))).collect();
+        let members: Vec<(usize, Place)> = crate::groups::members(s, g).into_iter().map(|i| (i, s.layers[i].place_in(f))).collect();
         crate::groups::bounds(s, g, f).map(|b| DragStart::Group(g, b, members, handle))
     };
     let drag = gtk::GestureDrag::new();
@@ -3054,7 +3063,7 @@ fn wire_stage(ed: &Rc<Editor>) {
             let scene = e.scene_def();
             let guides = match st {
                 DragStart::Layer(i, r, handle) => {
-                    let others: Vec<Rect> =
+                    let others: Vec<Place> =
                         scene.layers.iter().enumerate().filter(|(j, _)| *j != i && scene.shows(*j)).map(|(_, l)| l.place_in(format)).collect();
                     let (place, guides) = match handle {
                         Some(h) => (resize_rect(r, h, cx, cy, free, centred, canvas), Vec::new()),
@@ -3074,7 +3083,7 @@ fn wire_stage(ed: &Rc<Editor>) {
                 }
                 DragStart::Group(gid, b, members, handle) => {
                     // snapped as one box to what is not in it; each of its layers kept on the canvas
-                    let others: Vec<Rect> = scene
+                    let others: Vec<Place> = scene
                         .layers
                         .iter()
                         .enumerate()
@@ -3088,7 +3097,7 @@ fn wire_stage(ed: &Rc<Editor>) {
                             let (moved, guides) = move_rect(b, cx, cy, e.snap.get().then_some(&lines), SNAP_PX * sx, canvas);
                             let want = (f64::from(moved.x) - f64::from(b.x), f64::from(moved.y) - f64::from(b.y));
                             let (dx, dy) = crate::groups::clamp_shift(&members, format, want.0, want.1);
-                            let to = Rect { x: (f64::from(b.x) + dx).round() as u32, y: (f64::from(b.y) + dy).round() as u32, ..b };
+                            let to = Place { x: (f64::from(b.x) + dx).round() as i32, y: (f64::from(b.y) + dy).round() as i32, ..b };
                             (to, if (dx, dy) == want { guides } else { Vec::new() })
                         }
                     };
@@ -3184,27 +3193,27 @@ mod tests {
         let (ox, _, w, _, _) = fit_box(STAGE.0, STAGE.1, Format::Square);
         assert_eq!((ox, w), (166.0, 426.0));
         // a layer moved in 9:16 stays on its canvas, not the 16:9 one
-        let r = Rect { x: 100, y: 100, width: 480, height: 270 };
-        assert_eq!(move_rect(r, 5000.0, 5000.0, None, 0.0, crate::scenes::canvas_of(Format::Vertical)).0, Rect { x: 1080 - 120, y: 1853, ..r });
-        let r = Rect { x: 100, y: 100, width: 480, height: 270 };
-        assert_eq!(move_rect(r, 50.0, -20.0, None, 0.0, CANVAS).0, Rect { x: 150, y: 80, ..r });
-        // far to the left or up: kept at the edge (no negative place)
-        assert_eq!(move_rect(r, -5000.0, -5000.0, None, 0.0, CANVAS).0, Rect { x: 0, y: 0, ..r });
+        let r = Place { x: 100, y: 100, width: 480, height: 270 };
+        assert_eq!(move_rect(r, 5000.0, 5000.0, None, 0.0, crate::scenes::canvas_of(Format::Vertical)).0, Place { x: 1080 - 120, y: 1853, ..r });
+        let r = Place { x: 100, y: 100, width: 480, height: 270 };
+        assert_eq!(move_rect(r, 50.0, -20.0, None, 0.0, CANVAS).0, Place { x: 150, y: 80, ..r });
+        // far to the left or up: a quarter of it stays on the canvas, as far to the right or down does (symmetric)
+        assert_eq!(move_rect(r, -5000.0, -5000.0, None, 0.0, CANVAS).0, Place { x: 120 - 480, y: 67 - 270, ..r });
         // far to the right: a quarter of it stays on the canvas
-        assert_eq!(move_rect(r, 5000.0, 5000.0, None, 0.0, CANVAS).0, Rect { x: 1920 - 120, y: (1080.0f64 - 270.0 * 0.25).round() as u32, ..r });
+        assert_eq!(move_rect(r, 5000.0, 5000.0, None, 0.0, CANVAS).0, Place { x: 1920 - 120, y: (1080.0f64 - 270.0 * 0.25).round() as i32, ..r });
     }
 
     #[test]
     fn a_moved_layer_snaps_to_the_margin_the_centre_and_the_other_layers() {
-        let r = Rect { x: 100, y: 100, width: 480, height: 270 };
-        let lines = snap_lines(&[Rect { x: 1000, y: 600, width: 200, height: 100 }], CANVAS);
+        let r = Place { x: 100, y: 100, width: 480, height: 270 };
+        let lines = snap_lines(&[Place { x: 1000, y: 600, width: 200, height: 100 }], CANVAS);
         // its right edge 10 px short of the safe margin (1920 − 24): caught there
         let (m, g) = move_rect(r, 1896.0 - 580.0 - 10.0, 0.0, Some(&lines), 20.0, CANVAS);
-        assert_eq!(m.x + m.width, 1896);
+        assert_eq!(m.right(), 1896);
         assert_eq!(g, vec![Guide::V(1896.0)]);
         // its centre near the canvas' centre: caught there, both ways
         let (m, g) = move_rect(r, 960.0 - 340.0 + 5.0, 540.0 - 235.0 - 6.0, Some(&lines), 20.0, CANVAS);
-        assert_eq!((m.x + m.width / 2, m.y + m.height / 2), (960, 540));
+        assert_eq!((m.x + m.width as i32 / 2, m.y + m.height as i32 / 2), (960, 540));
         assert_eq!(g, vec![Guide::V(960.0), Guide::H(540.0)]);
         // its top near another layer's bottom (700)
         let (m, _) = move_rect(r, 0.0, 700.0 - 100.0 + 4.0, Some(&lines), 20.0, CANVAS);
@@ -3214,62 +3223,104 @@ mod tests {
         assert!(move_rect(r, 1896.0 - 580.0 - 10.0, 0.0, None, 20.0, CANVAS).1.is_empty());
     }
 
+    /// The critic: a layer could not pass the left or the top edge (unsigned places) but could go 3/4 past the right and
+    /// the bottom. Now, in every format, moved far past each edge it keeps the same part on the canvas (a quarter of it)
+    /// on every side; resized from each handle far out it stops as far out on the left and top as on the right and
+    /// bottom; and what moving or resizing gives is kept as it is (sanitize, the engine's check).
+    #[test]
+    fn every_edge_of_every_format_is_passed_alike() {
+        for f in Format::ALL {
+            let c = canvas_of(f);
+            let r = Place { x: 100, y: 100, width: 480, height: 270 };
+            let (kw, kh) = (120i64, 67i64);
+            let left = move_rect(r, -9000.0, 0.0, None, 0.0, c).0;
+            let right = move_rect(r, 9000.0, 0.0, None, 0.0, c).0;
+            let up = move_rect(r, 0.0, -9000.0, None, 0.0, c).0;
+            let down = move_rect(r, 0.0, 9000.0, None, 0.0, c).0;
+            // the part on the canvas: the same on each side
+            assert_eq!(left.right(), kw, "{f:?} left");
+            assert_eq!(i64::from(c.0) - i64::from(right.x), kw, "{f:?} right");
+            assert_eq!(up.bottom(), kh, "{f:?} up");
+            assert_eq!(i64::from(c.1) - i64::from(down.y), kh, "{f:?} down");
+            for p in [left, right, up, down] {
+                assert!(cast_core::formats::place_fits(p, c), "{f:?} {p:?}");
+                let mut l = full(SceneSource::Monitor { connector: "DP-1".into() });
+                *l.place_mut(f) = p;
+                crate::scenes::sanitize(&mut l);
+                assert_eq!(l.place_in(f), p, "{f:?}: kept as moved");
+            }
+            // a handle dragged far out: as far past the left and top as past the right and bottom (free, so each
+            // axis alone)
+            let at = Place { x: 300, y: 300, width: 400, height: 200 };
+            let l = resize_rect(at, Handle::Left, -9000.0, 0.0, true, false, c);
+            let rr = resize_rect(Place { x: i32::try_from(c.0).unwrap() - 700, ..at }, Handle::Right, 9000.0, 0.0, true, false, c);
+            assert_eq!(l.x.min(0), 0, "{f:?}: the left edge stops at the canvas' edge, as the right one does");
+            assert_eq!(rr.right().max(i64::from(c.0)), i64::from(c.0));
+            // one already hanging off the left keeps hanging there when resized from the right, and may grow back
+            let off = Place { x: -200, y: 100, width: 400, height: 200 };
+            let g = resize_rect(off, Handle::Right, 100.0, 0.0, true, false, c);
+            assert_eq!((g.x, g.width), (-200, 500));
+            let s = resize_rect(off, Handle::Left, -100.0, 0.0, true, false, c);
+            assert_eq!((s.x, s.right()), (-200, 200), "no farther out than it already was");
+        }
+    }
+
     #[test]
     fn resizing_keeps_the_proportion_frees_it_and_grows_from_the_centre() {
-        let r = Rect { x: 100, y: 100, width: 400, height: 200 };
+        let r = Place { x: 100, y: 100, width: 400, height: 200 };
         // bottom-right corner: wider by 100, the proportion kept (2:1)
-        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, false, false, CANVAS), Rect { x: 100, y: 100, width: 500, height: 250 });
+        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, false, false, CANVAS), Place { x: 100, y: 100, width: 500, height: 250 });
         // with Shift: only what was dragged
-        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, true, false, CANVAS), Rect { x: 100, y: 100, width: 500, height: 200 });
+        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, true, false, CANVAS), Place { x: 100, y: 100, width: 500, height: 200 });
         // the top-left corner: the bottom-right one stays
-        assert_eq!(resize_rect(r, Handle::TopLeft, -40.0, 0.0, false, false, CANVAS), Rect { x: 60, y: 80, width: 440, height: 220 });
+        assert_eq!(resize_rect(r, Handle::TopLeft, -40.0, 0.0, false, false, CANVAS), Place { x: 60, y: 80, width: 440, height: 220 });
         // an edge keeps the proportion too (the critic squashed a person to 1118 × 324 with the side handle): the
         // other axis follows around its middle
-        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, false, false, CANVAS), Rect { x: 100, y: 88, width: 450, height: 225 });
-        assert_eq!(resize_rect(r, Handle::Bottom, 0.0, -50.0, false, false, CANVAS), Rect { x: 150, y: 100, width: 300, height: 150 });
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, false, false, CANVAS), Place { x: 100, y: 88, width: 450, height: 225 });
+        assert_eq!(resize_rect(r, Handle::Bottom, 0.0, -50.0, false, false, CANVAS), Place { x: 150, y: 100, width: 300, height: 150 });
         // with Shift, an edge changes one side only
-        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, true, false, CANVAS), Rect { x: 100, y: 100, width: 450, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, true, false, CANVAS), Place { x: 100, y: 100, width: 450, height: 200 });
         // Alt: both sides, around the centre (the proportion kept; with Shift, one axis)
-        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, false, true, CANVAS), Rect { x: 50, y: 75, width: 500, height: 250 });
-        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, true, true, CANVAS), Rect { x: 50, y: 100, width: 500, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, false, true, CANVAS), Place { x: 50, y: 75, width: 500, height: 250 });
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, true, true, CANVAS), Place { x: 50, y: 100, width: 500, height: 200 });
         // against the canvas' top, the other axis grows from the side with room (down), the proportion still kept
-        let top = Rect { x: 100, y: 0, width: 400, height: 200 };
-        assert_eq!(resize_rect(top, Handle::Right, 100.0, 0.0, false, false, CANVAS), Rect { x: 100, y: 0, width: 500, height: 250 });
+        let top = Place { x: 100, y: 0, width: 400, height: 200 };
+        assert_eq!(resize_rect(top, Handle::Right, 100.0, 0.0, false, false, CANVAS), Place { x: 100, y: 0, width: 500, height: 250 });
         // never smaller than 16 px, never left of the canvas
         assert_eq!(resize_rect(r, Handle::Right, -1000.0, 0.0, true, false, CANVAS).width, 16);
         let l = resize_rect(r, Handle::Left, -500.0, 0.0, true, false, CANVAS);
-        assert_eq!((l.x, l.x + l.width), (0, 500));
+        assert_eq!((i64::from(l.x), l.right()), (0, 500));
     }
 
     #[test]
     fn resizing_from_any_handle_never_passes_the_other_side_nor_leaves_the_canvas() {
-        let r = Rect { x: 100, y: 100, width: 400, height: 200 };
+        let r = Place { x: 100, y: 100, width: 400, height: 200 };
         // the left handle dragged far past the right edge: 16 px wide, its right edge where it was (the critic's
         // case made x 2026, a place the engine refuses)
-        assert_eq!(resize_rect(r, Handle::Left, 3000.0, 0.0, true, false, CANVAS), Rect { x: 484, y: 100, width: 16, height: 200 });
-        assert_eq!(resize_rect(r, Handle::Top, 0.0, 3000.0, true, false, CANVAS), Rect { x: 100, y: 284, width: 400, height: 16 });
-        assert_eq!(resize_rect(r, Handle::Right, -3000.0, 0.0, true, false, CANVAS), Rect { x: 100, y: 100, width: 16, height: 200 });
-        assert_eq!(resize_rect(r, Handle::Bottom, 0.0, -3000.0, true, false, CANVAS), Rect { x: 100, y: 100, width: 400, height: 16 });
+        assert_eq!(resize_rect(r, Handle::Left, 3000.0, 0.0, true, false, CANVAS), Place { x: 484, y: 100, width: 16, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Top, 0.0, 3000.0, true, false, CANVAS), Place { x: 100, y: 284, width: 400, height: 16 });
+        assert_eq!(resize_rect(r, Handle::Right, -3000.0, 0.0, true, false, CANVAS), Place { x: 100, y: 100, width: 16, height: 200 });
+        assert_eq!(resize_rect(r, Handle::Bottom, 0.0, -3000.0, true, false, CANVAS), Place { x: 100, y: 100, width: 400, height: 16 });
         // a corner past the opposite one, the proportion kept: as small as it goes (2:1, 16 px tall)
-        assert_eq!(resize_rect(r, Handle::TopLeft, 3000.0, 3000.0, false, false, CANVAS), Rect { x: 468, y: 284, width: 32, height: 16 });
-        assert_eq!(resize_rect(r, Handle::BottomRight, -3000.0, -3000.0, false, false, CANVAS), Rect { x: 100, y: 100, width: 32, height: 16 });
-        assert_eq!(resize_rect(r, Handle::TopRight, -3000.0, 3000.0, false, false, CANVAS), Rect { x: 100, y: 284, width: 32, height: 16 });
-        assert_eq!(resize_rect(r, Handle::BottomLeft, 3000.0, -3000.0, false, false, CANVAS), Rect { x: 468, y: 100, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::TopLeft, 3000.0, 3000.0, false, false, CANVAS), Place { x: 468, y: 284, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::BottomRight, -3000.0, -3000.0, false, false, CANVAS), Place { x: 100, y: 100, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::TopRight, -3000.0, 3000.0, false, false, CANVAS), Place { x: 100, y: 284, width: 32, height: 16 });
+        assert_eq!(resize_rect(r, Handle::BottomLeft, 3000.0, -3000.0, false, false, CANVAS), Place { x: 468, y: 100, width: 32, height: 16 });
         // far out: stopped at the canvas' edges (the proportion kept: the right edge reaches it first)
-        assert_eq!(resize_rect(r, Handle::BottomRight, 5000.0, 0.0, false, false, CANVAS), Rect { x: 100, y: 100, width: 1820, height: 910 });
-        assert_eq!(resize_rect(r, Handle::TopLeft, -5000.0, -5000.0, true, false, CANVAS), Rect { x: 0, y: 0, width: 500, height: 300 });
+        assert_eq!(resize_rect(r, Handle::BottomRight, 5000.0, 0.0, false, false, CANVAS), Place { x: 100, y: 100, width: 1820, height: 910 });
+        assert_eq!(resize_rect(r, Handle::TopLeft, -5000.0, -5000.0, true, false, CANVAS), Place { x: 0, y: 0, width: 500, height: 300 });
         assert_eq!(resize_rect(r, Handle::Right, 5000.0, 0.0, true, false, CANVAS).width, 1820);
         // Alt near the left edge: both sides grow as far as the nearer edge lets them
-        let near = Rect { x: 10, y: 100, width: 400, height: 200 };
-        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, false, true, CANVAS), Rect { x: 0, y: 95, width: 420, height: 210 });
-        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, true, true, CANVAS), Rect { x: 0, y: 100, width: 420, height: 200 });
+        let near = Place { x: 10, y: 100, width: 400, height: 200 };
+        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, false, true, CANVAS), Place { x: 0, y: 95, width: 420, height: 210 });
+        assert_eq!(resize_rect(near, Handle::Right, 500.0, 0.0, true, true, CANVAS), Place { x: 0, y: 100, width: 420, height: 200 });
         // a layer hanging off the right: a quarter of it stays on the canvas, its right edge never goes farther out
-        let off = Rect { x: 1700, y: 100, width: 480, height: 270 };
-        assert_eq!(resize_rect(off, Handle::Left, 200.0, 0.0, true, false, CANVAS), Rect { x: 1833, y: 100, width: 347, height: 270 });
+        let off = Place { x: 1700, y: 100, width: 480, height: 270 };
+        assert_eq!(resize_rect(off, Handle::Left, 200.0, 0.0, true, false, CANVAS), Place { x: 1833, y: 100, width: 347, height: 270 });
         assert_eq!(resize_rect(off, Handle::Right, 300.0, 0.0, true, false, CANVAS).width, 480);
         // every handle, every way, with and without Shift and Alt: always a place the engine takes, the side that
         // stays exactly where it was
-        let starts = [r, near, off, Rect { x: 0, y: 0, width: 1920, height: 1080 }, Rect { x: 1900, y: 1060, width: 16, height: 16 }];
+        let starts = [r, near, off, Place { x: 0, y: 0, width: 1920, height: 1080 }, Place { x: 1900, y: 1060, width: 16, height: 16 }];
         for s in starts {
             for h in Handle::ALL {
                 for (free, centred) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -3277,7 +3328,7 @@ mod tests {
                         for dy in [-4000.0, -333.0, 0.0, 47.0, 4000.0] {
                             let n = resize_rect(s, h, f64::from(dx), dy, free, centred, CANVAS);
                             let what = format!("{s:?} {h:?} {dx} {dy} free {free} centred {centred} -> {n:?}");
-                            assert!(n.x < CANVAS.0 && n.y < CANVAS.1, "on the canvas: {what}");
+                            assert!(n.x < CANVAS.0 as i32 && n.y < CANVAS.1 as i32 && n.right() > 0 && n.bottom() > 0, "on the canvas: {what}");
                             assert!(n.width >= 16 && n.height >= 16, "not smaller than 16 px: {what}");
                             assert!(n.width <= CANVAS.0 * 4 && n.height <= CANVAS.1 * 4, "{what}");
                             // what is kept is what was dragged (keeping it never moves it)
@@ -3292,7 +3343,7 @@ mod tests {
                                         0 if free => assert_eq!((a, l), (a0, l0), "an edge handle with Shift leaves the other axis: {what}"),
                                         0 => {}
                                         1 => assert_eq!(a, a0, "the near side stays: {what}"),
-                                        _ => assert_eq!(a + l, a0 + l0, "the far side stays: {what}"),
+                                        _ => assert_eq!(i64::from(a) + i64::from(l), i64::from(a0) + i64::from(l0), "the far side stays: {what}"),
                                     }
                                 }
                             }
@@ -3326,7 +3377,7 @@ mod tests {
     #[test]
     fn a_turned_layer_is_hit_where_it_is_drawn() {
         let mut l = full(SceneSource::Monitor { connector: "DP-1".into() });
-        l.place = Rect { x: 800, y: 440, width: 320, height: 200 };
+        l.place = Place { x: 800, y: 440, width: 320, height: 200 };
         assert!(hits(&l, Format::Landscape, 960.0, 540.0) && hits(&l, Format::Landscape, 1110.0, 540.0));
         l.rotation = 90.0;
         // turned a quarter: 200 wide and 320 tall around the same centre

@@ -5713,7 +5713,7 @@ mod tests {
         let invalid = |at: &str, hint: &str| trf("Invalid value in {where}: {hint}", &[("where", at.into()), ("hint", tr(hint).into())]);
         let whole = "a whole number from 0 up is expected";
         for (v, said) in [
-            (scene(layer(json!({"place": {"x": -5, "y": 0, "width": 640, "height": 360}}))), invalid("scene.layers[1].place.x", whole)),
+            (scene(layer(json!({"place": {"x": 0, "y": 0, "width": -5, "height": 360}}))), invalid("scene.layers[1].place.width", whole)),
             (scene(layer(json!({"opacity": "a"}))), invalid("scene.layers[1].opacity", "a number is expected")),
             (
                 scene(layer(json!({"chroma_key": {"color": [0, 300, 0]}}))),
@@ -5759,8 +5759,8 @@ mod tests {
         // through the requests: the app reads the reason, never serde's English
         let (d, _) = daemon(Consent::Ask);
         let d = d.with_sources(offered());
-        let bad = scene(layer(json!({"place": {"x": -5, "y": 0, "width": 640, "height": 360}})));
-        let at_x = invalid("scene.layers[1].place.x", whole);
+        let bad = scene(layer(json!({"place": {"x": 0, "y": 0, "width": -5, "height": 360}})));
+        let at_x = invalid("scene.layers[1].place.width", whole);
         let r = call(&d, "preview.start", json!({"scene": bad, "secret": SECRET}));
         assert_eq!((r["error"]["code"].clone(), r["error"]["message"].clone()), (json!(-32602), json!(at_x)), "{r}");
         let r = call(&d, "record.start", json!({"scene": bad, "path": "/home/me/Videos/x.mp4"}));

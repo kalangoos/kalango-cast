@@ -4,7 +4,7 @@
 //! format, and moving or scaling a group changes the places of its layers in the format being laid out. One level only
 //! (no group in a group).
 
-use cast_core::{tr, Format, Rect};
+use cast_core::{tr, Format, Place};
 
 use crate::scenes::{canvas_of, LayerGroup, SceneDef, SceneLayer};
 
@@ -119,29 +119,30 @@ pub fn remove(s: &mut SceneDef, id: u32) -> bool {
 }
 
 /// The box around group `id`'s layers in format `f` (their places, unturned); None when it has none.
-pub fn bounds(s: &SceneDef, id: u32, f: Format) -> Option<Rect> {
-    let places: Vec<Rect> = members(s, id).into_iter().map(|i| s.layers[i].place_in(f)).collect();
+pub fn bounds(s: &SceneDef, id: u32, f: Format) -> Option<Place> {
+    let places: Vec<Place> = members(s, id).into_iter().map(|i| s.layers[i].place_in(f)).collect();
     union(&places)
 }
 
 /// The box around `places`.
-pub fn union(places: &[Rect]) -> Option<Rect> {
+pub fn union(places: &[Place]) -> Option<Place> {
     let x0 = places.iter().map(|r| r.x).min()?;
     let y0 = places.iter().map(|r| r.y).min()?;
-    let x1 = places.iter().map(|r| r.x.saturating_add(r.width)).max()?;
-    let y1 = places.iter().map(|r| r.y.saturating_add(r.height)).max()?;
-    Some(Rect { x: x0, y: y0, width: (x1 - x0).max(1), height: (y1 - y0).max(1) })
+    let x1 = places.iter().map(Place::right).max()?;
+    let y1 = places.iter().map(Place::bottom).max()?;
+    let side = |a: i64, b: i32| u32::try_from(a - i64::from(b)).unwrap_or(u32::MAX).max(1);
+    Some(Place { x: x0, y: y0, width: side(x1, x0), height: side(y1, y0) })
 }
 
 /// Where `r` (a place inside the box `from`) goes when `from` becomes `to`: moved and scaled with it.
-pub fn map_place(r: Rect, from: Rect, to: Rect) -> Rect {
+pub fn map_place(r: Place, from: Place, to: Place) -> Place {
     let kx = f64::from(to.width) / f64::from(from.width.max(1));
     let ky = f64::from(to.height) / f64::from(from.height.max(1));
     let x = f64::from(to.x) + (f64::from(r.x) - f64::from(from.x)) * kx;
     let y = f64::from(to.y) + (f64::from(r.y) - f64::from(from.y)) * ky;
-    Rect {
-        x: x.round().max(0.0) as u32,
-        y: y.round().max(0.0) as u32,
+    Place {
+        x: x.round() as i32,
+        y: y.round() as i32,
         width: (f64::from(r.width) * kx).round().max(1.0) as u32,
         height: (f64::from(r.height) * ky).round().max(1.0) as u32,
     }
@@ -149,7 +150,7 @@ pub fn map_place(r: Rect, from: Rect, to: Rect) -> Rect {
 
 /// Places the layers of `start` (each layer's index and its place in format `f` when the gesture began: a drag never
 /// piles up rounding) so that their box `from` becomes `to`: each moved and scaled with it, kept on the canvas.
-pub fn place_members(s: &mut SceneDef, f: Format, start: &[(usize, Rect)], from: Rect, to: Rect) {
+pub fn place_members(s: &mut SceneDef, f: Format, start: &[(usize, Place)], from: Place, to: Place) {
     for &(i, r) in start {
         // (a layer that stays where it is keeps a format it has no place of its own in as it was)
         if let Some(l) = s.layers.get_mut(i).filter(|l| l.place_in(f) != map_place(r, from, to)) {
@@ -159,13 +160,14 @@ pub fn place_members(s: &mut SceneDef, f: Format, start: &[(usize, Rect)], from:
     }
 }
 
-/// How far, at most, the layers of `start` (places in format `f`) move together by (`dx`, `dy`) canvas px: each keeps
-/// its left and top edges on the canvas and a quarter of itself on it, as moving one layer does.
-pub fn clamp_shift(start: &[(usize, Rect)], f: Format, dx: f64, dy: f64) -> (f64, f64) {
+/// How far, at most, the layers of `start` (places in format `f`) move together by (`dx`, `dy`) canvas px: each keeps a
+/// quarter of itself on the canvas, on every side alike, as moving one layer does.
+pub fn clamp_shift(start: &[(usize, Place)], f: Format, dx: f64, dy: f64) -> (f64, f64) {
     let (cw, ch) = canvas_of(f);
-    let axis = |d: f64, at: fn(&Rect) -> (u32, u32), c: u32| {
-        let lo = start.iter().map(|(_, r)| -f64::from(at(r).0)).fold(f64::MIN, f64::max);
-        let hi = start.iter().map(|(_, r)| f64::from(c) - (f64::from(at(r).1) / 4.0).floor().max(1.0) - f64::from(at(r).0)).fold(f64::MAX, f64::min);
+    let axis = |d: f64, at: fn(&Place) -> (i32, u32), c: u32| {
+        let keep = |l: u32| (f64::from(l) / 4.0).floor().clamp(1.0, f64::from(c));
+        let lo = start.iter().map(|(_, r)| keep(at(r).1) - f64::from(at(r).1) - f64::from(at(r).0)).fold(f64::MIN, f64::max);
+        let hi = start.iter().map(|(_, r)| f64::from(c) - keep(at(r).1) - f64::from(at(r).0)).fold(f64::MAX, f64::min);
         d.clamp(lo.min(hi), hi.max(lo))
     };
     (axis(dx, |r| (r.x, r.width), cw), axis(dy, |r| (r.y, r.height), ch))
@@ -267,7 +269,7 @@ mod tests {
         let layers = (0..n)
             .map(|i| SceneLayer {
                 name: Some(format!("L{i}")),
-                place: Rect { x: 100 * i as u32, y: 50 * i as u32, width: 200, height: 100 },
+                place: Place { x: 100 * i as i32, y: 50 * i as i32, width: 200, height: 100 },
                 ..full(SceneSource::Monitor { connector: format!("M{i}") })
             })
             .collect();
@@ -325,30 +327,36 @@ mod tests {
         let mut s = scene(3);
         let g = group(&mut s, &[1, 2], "G".into()).unwrap();
         let b = bounds(&s, g, Format::Landscape).unwrap();
-        assert_eq!(b, Rect { x: 100, y: 50, width: 300, height: 150 });
-        let start: Vec<(usize, Rect)> = members(&s, g).into_iter().map(|i| (i, s.layers[i].place)).collect();
+        assert_eq!(b, Place { x: 100, y: 50, width: 300, height: 150 });
+        let start: Vec<(usize, Place)> = members(&s, g).into_iter().map(|i| (i, s.layers[i].place)).collect();
         // twice as big from its top-left corner, then moved
-        let to = Rect { x: 400, y: 300, width: 600, height: 300 };
+        let to = Place { x: 400, y: 300, width: 600, height: 300 };
         place_members(&mut s, Format::Landscape, &start, b, to);
-        assert_eq!(s.layers[1].place, Rect { x: 400, y: 300, width: 400, height: 200 });
-        assert_eq!(s.layers[2].place, Rect { x: 600, y: 400, width: 400, height: 200 });
+        assert_eq!(s.layers[1].place, Place { x: 400, y: 300, width: 400, height: 200 });
+        assert_eq!(s.layers[2].place, Place { x: 600, y: 400, width: 400, height: 200 });
         assert_eq!(bounds(&s, g, Format::Landscape), Some(to));
         assert!(s.layers.iter().all(|l| l.places.is_empty()), "9:16 and 1:1 untouched");
         // in 9:16 its own places (the fitted ones the first time), the 16:9 untouched
         let tall = bounds(&s, g, Format::Vertical).unwrap();
-        let start: Vec<(usize, Rect)> = members(&s, g).into_iter().map(|i| (i, s.layers[i].place_in(Format::Vertical))).collect();
-        let moved = Rect { y: tall.y + 500, ..tall };
+        let start: Vec<(usize, Place)> = members(&s, g).into_iter().map(|i| (i, s.layers[i].place_in(Format::Vertical))).collect();
+        let moved = Place { y: tall.y + 500, ..tall };
         place_members(&mut s, Format::Vertical, &start, tall, moved);
         assert_eq!(bounds(&s, g, Format::Vertical), Some(moved));
-        assert_eq!(s.layers[1].place, Rect { x: 400, y: 300, width: 400, height: 200 }, "16:9 as it was");
+        assert_eq!(s.layers[1].place, Place { x: 400, y: 300, width: 400, height: 200 }, "16:9 as it was");
         assert!(s.layers[0].places.is_empty(), "the layer outside the group untouched");
-        // a move never takes one of them off the canvas: the shift stops for the first that would go
-        let start = [(1, Rect { x: 10, y: 10, width: 400, height: 200 }), (2, Rect { x: 1500, y: 900, width: 400, height: 200 })];
-        assert_eq!(clamp_shift(&start, Format::Landscape, -50.0, 0.0), (-10.0, 0.0));
-        assert_eq!(clamp_shift(&start, Format::Landscape, 500.0, 500.0), (320.0, 130.0));
+        // a move never takes one of them off the canvas: each keeps a quarter of itself on it, past every edge alike,
+        // and the shift stops for the first that would go
+        let start = [(1, Place { x: 10, y: 10, width: 400, height: 200 }), (2, Place { x: 1500, y: 900, width: 400, height: 200 })];
+        assert_eq!(clamp_shift(&start, Format::Landscape, -50.0, 0.0), (-50.0, 0.0));
+        assert_eq!(clamp_shift(&start, Format::Landscape, -5000.0, -5000.0), (-310.0, -160.0), "the first: 100 × 50 of it still on");
+        assert_eq!(clamp_shift(&start, Format::Landscape, 500.0, 500.0), (320.0, 130.0), "the second: 100 × 50 of it still on");
         assert_eq!(
-            map_place(Rect { x: 0, y: 0, width: 3, height: 3 }, Rect { x: 0, y: 0, width: 3, height: 3 }, Rect { x: 0, y: 0, width: 1, height: 1 })
-                .width,
+            map_place(
+                Place { x: 0, y: 0, width: 3, height: 3 },
+                Place { x: 0, y: 0, width: 3, height: 3 },
+                Place { x: 0, y: 0, width: 1, height: 1 }
+            )
+            .width,
             1
         );
     }
