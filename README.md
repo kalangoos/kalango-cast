@@ -179,11 +179,15 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   ordem, então um programa poderia pedir a próxima que a pessoa abrir) é recusada (-32602) antes de perguntar a alguém,
   e a pessoa sempre vê o app e o título da janela pedida. No diálogo, **quem pede e o que é capturado ficam sempre à
   vista**: o programa (o pid e o executável que o kernel diz, `/proc/<pid>/exe`, **lido quando o serviço aceita a
-  conexão** e conferido de novo, pelo arquivo — dispositivo e inode —, quando o processo pergunta e quando usa a
-  aprovação: quem deu `exec` em outro arquivo depois de conectar ouve "o programa mudou" e ninguém é perguntado, e a
-  aprovação só serve a um processo que roda o mesmo executável; nunca um nome que o programa escolheu; "Kalango Cast"
-  para a janela; quem esconde o executável (`PR_SET_DUMPABLE`) aparece como "um programa que não deixa ver o seu
-  executável"; cortado no meio quando longo, e inteiro na primeira linha do texto do serviço), o microfone, o som do computador, a fonte e o arquivo vêm em linhas próprias
+  conexão**; a identidade fica presa à conexão: o pidfd do processo que conectou (`SO_PEERPIDFD`) e, em **todo
+  pedido**, o remetente de cada pedaço de dados dito pelo kernel (`SO_PASSCRED`/`SCM_CREDENTIALS`): um pedido mandado
+  por outro processo que segura o mesmo socket (um filho, um descritor passado) é recusado e a conexão fechada; um
+  processo que conectou e terminou não pede nem usa nada ("o programa que conectou terminou"); quem deu `exec` em outro
+  arquivo (dispositivo e inode) depois de conectar ouve "o programa mudou" e ninguém é perguntado; a aprovação só serve
+  a um processo que roda o mesmo executável; sem pidfd (Linux antes do 6.5) a linha diz "(não verificado)"; nunca um
+  nome que o programa escolheu; "Kalango Cast" para a janela; quem esconde o executável (`PR_SET_DUMPABLE`) aparece como
+  "um programa que não deixa ver o seu executável"; cortado no meio quando longo, e inteiro na primeira linha do texto
+  do serviço), o microfone, o som do computador, a fonte e o arquivo vêm em linhas próprias
   no alto (o serviço os manda à parte, em
   `facts`), cada uma numa linha só, cortada com "…" quando longa, fora da caixa que rola; o texto inteiro do serviço
   fica abaixo, numa caixa com barra de rolagem sempre visível (até 12 000 caracteres, a pasta por último e inteira).
@@ -214,8 +218,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   vazio ou começando com `ftyp`) — nunca `.bashrc` nem o destino de um link.
 - **O que NÃO está feito**: nada impede um programa **hostil da mesma pessoa** que leia o terminal ou a memória do
   daemon (ou edite o `cast.toml` para `allow`); a linha "Programa" não é prova: um processo pode dar `exec` entre
-  conectar e o serviço aceitar a conexão (microssegundos; aparece então o executável novo), e qualquer programa da
-  pessoa pode iniciar o programa mostrado; não há diálogo do compositor por janela, nem registro de auditoria,
+  conectar e o serviço aceitar a conexão (microssegundos; aparece então, e é ele que fala, o executável novo), qualquer
+  programa da pessoa pode iniciar o programa mostrado, e outro processo do **mesmo executável** pode usar a aprovação
+  com o `request_id` (o id é a credencial, que só quem perguntou recebeu); não há diálogo do compositor por janela, nem registro de auditoria,
   nem aviso de que o microfone está aberto fora do daemon; as pastas
   *acima* da pasta de saída podem ser links; o conteúdo gravado não é cifrado.
 

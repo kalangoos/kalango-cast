@@ -186,11 +186,69 @@ fn exe_now(pid: u32, start: u64) -> Option<Exe> {
 /// still alive after the read (then the pid was still its own, and /proc spoke of it); without one (a kernel before
 /// 6.5), it is taken as read.
 pub fn peer_process(stream: &UnixStream) -> Option<Peer> {
+    peer_identity(stream).map(|(p, _)| p)
+}
+
+/// [`peer_process`], and the pidfd of the very process that connected (`None` before Linux 6.5): kept with the
+/// connection, it tells on every request whether that process is still there (a pid alone may be another's by then).
+pub fn peer_identity(stream: &UnixStream) -> Option<(Peer, Option<std::os::fd::OwnedFd>)> {
     let (pid, uid) = peer_cred(stream)?;
     let pidfd = peer_pidfd(stream);
     let exe = exe_of(pid);
     let start = still_theirs(process_start(pid), pidfd.as_ref().map(pidfd_alive));
-    Some(Peer { pid, uid, exe: start.and(exe), start })
+    Some((Peer { pid, uid, exe: start.and(exe), start }, pidfd))
+}
+
+/// Asks the kernel to tell, with every piece of data that arrives on `stream`, which process sent it (`SO_PASSCRED`):
+/// a request that comes from another process than the one that connected (a child it shared the socket with) is
+/// refused. Data sent before this was set carries no sender.
+fn pass_credentials(stream: &UnixStream) -> bool {
+    let on: libc::c_int = 1;
+    // SAFETY: setsockopt reads one int from `on`, which lives for the call; the fd is a connected Unix socket.
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) == 0
+    }
+}
+
+/// Reads what came on `stream` into `buf`, and which process sent it (`SCM_CREDENTIALS`, with [`pass_credentials`]):
+/// `Some(0)` for data sent before the service asked, `None` when the kernel said nothing. The kernel never joins in one
+/// read the data of two different senders.
+fn read_with_sender(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize, Option<u32>)> {
+    // room for one SCM_CREDENTIALS message, aligned for the cmsghdr
+    let mut space = [0u64; 8];
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    // SAFETY: an all-zero msghdr is a valid empty one; its pointers are set right after to buffers that outlive the call.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = space.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&space) as _;
+    // SAFETY: recvmsg writes at most `iov_len` bytes into `buf` and at most `msg_controllen` bytes into `space`, both
+    // owned by this frame; the fd is a connected Unix socket.
+    let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut sender = None;
+    // SAFETY: the CMSG_* macros walk the control data the kernel wrote into `space` (bounded by `msg_controllen`); a
+    // credentials message holds one ucred, read unaligned.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&msg);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_CREDENTIALS {
+                let cred = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::ucred>());
+                sender = Some(cred.pid.max(0) as u32);
+            }
+            c = libc::CMSG_NXTHDR(&msg, c);
+        }
+    }
+    Ok((n as usize, sender))
 }
 
 /// The start read from /proc, kept unless the process that connected was gone after the read (`alive_after`: `None`
@@ -493,7 +551,30 @@ pub struct ConnCtx {
     start: Option<u64>,
     /// The executable it ran when the connection was accepted (see [`peer_process`]).
     exe: Option<Exe>,
+    /// The pidfd of the process that connected (see [`peer_identity`]): whether it is still there.
+    pidfd: Option<Arc<std::os::fd::OwnedFd>>,
     out: SharedOut,
+}
+
+/// What the process that made connection `c` runs now: `Err` when that process has ended (its pidfd says so: whoever
+/// holds the socket now is somebody else). Without a pidfd the start is checked around the read instead.
+fn current_exe(c: &ConnCtx) -> Result<Option<Exe>, RpcError> {
+    let ended =
+        || (-32000, tr("The program that connected has ended: another process holds its connection. Nothing is asked or allowed").to_string());
+    let Some((pid, start)) = c.pid.zip(c.start) else { return Ok(None) };
+    match &c.pidfd {
+        Some(fd) => {
+            if !pidfd_alive(fd) {
+                return Err(ended());
+            }
+            let exe = exe_of(pid);
+            if !pidfd_alive(fd) {
+                return Err(ended());
+            }
+            Ok(exe)
+        }
+        None => Ok(exe_now(pid, start)),
+    }
 }
 
 /// The connection registered as the consent handler.
@@ -1169,18 +1250,22 @@ fn requester_of(ctx: Option<&ConnCtx>) -> Option<(u32, u64)> {
 }
 
 /// Who `requester` is, for the person: its pid, then the executable the kernel said it ran when the service accepted
-/// its connection (`exe`, quoted; never its `comm` or arguments, which it sets itself). `record.start` refuses a process
-/// that runs another executable by the time it asks, so this is also what runs when the person reads it. What it does
-/// not prove: a process may run another executable between connecting and the service accepting (a few microseconds;
-/// it then shows that one), and any program of the same person may start the program shown. The window, "Kalango Cast";
-/// a process that hides its executable (`PR_SET_DUMPABLE`), said plainly.
-fn program_of(requester: Option<(u32, u64)>, window: bool, exe: Option<&Exe>) -> String {
+/// its connection (`exe`, quoted; never its `comm` or arguments, which it sets itself). Every request is refused unless
+/// it was sent by the process that connected (`SCM_CREDENTIALS`), that process is still there (its pidfd) and runs that
+/// same file (device and inode), so this is the program that asks, when the person reads it and when the approval is
+/// used. What it does not prove: a process may run another executable between connecting and the service accepting (a
+/// few microseconds; it then shows, and is, that one), and any program of the same person may start the program shown.
+/// The window, "Kalango Cast"; a process that hides its executable (`PR_SET_DUMPABLE`), said plainly.
+/// `verified`: the process is known by its pidfd (every request checked to come from it, alive and running that
+/// file); without one (Linux before 6.5) the line says "not verified".
+fn program_of(requester: Option<(u32, u64)>, window: bool, exe: Option<&Exe>, verified: bool) -> String {
     let Some((pid, _)) = requester.filter(|(pid, _)| *pid > 0) else { return tr("an unknown program").to_string() };
     if window {
         return trf("pid {pid} · Kalango Cast", &[("pid", pid.to_string())]);
     }
     match exe {
-        Some(exe) => trf("pid {pid} · {exe}", &[("exe", quote_short(&exe.path)), ("pid", pid.to_string())]),
+        Some(exe) if verified => trf("pid {pid} · {exe}", &[("exe", quote_short(&exe.path)), ("pid", pid.to_string())]),
+        Some(exe) => trf("pid {pid} · {exe} (not verified)", &[("exe", quote_short(&exe.path)), ("pid", pid.to_string())]),
         None => trf("pid {pid} · a program that does not let its executable be seen", &[("pid", pid.to_string())]),
     }
 }
@@ -1819,6 +1904,18 @@ impl Daemon {
 
     fn call(&self, ctx: Option<&ConnCtx>, method: &str, params: &Value) -> Result<Value, RpcError> {
         let app = |e: String| (-32000, e);
+        // on every request: the process that connected is still there and runs the executable it connected with (the
+        // window's own connections too, but only another program is refused for it)
+        let from_window = self.is_window(requester_of(ctx));
+        let exe = match ctx {
+            None => None,
+            Some(c) => match current_exe(c) {
+                Ok(exe) if from_window || exe == c.exe => exe,
+                Ok(_) => return Err(program_changed()),
+                Err(_) if from_window => None,
+                Err(e) => return Err(e),
+            },
+        };
         match method {
             "capabilities" => Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1855,13 +1952,6 @@ impl Daemon {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
                 let requester = requester_of(ctx);
-                let from_window = self.is_window(requester);
-                // what the asking process runs now: the executable it connected with, or it is refused (a process that
-                // ran another file after connecting would be shown as that file while another one holds the socket)
-                let exe = ctx.and_then(|c| c.pid.zip(c.start)).and_then(|(pid, start)| exe_now(pid, start));
-                if !from_window && ctx.is_some_and(|c| c.exe != exe) {
-                    return Err(program_changed());
-                }
                 // a request_id is text or nothing at all (anything else is refused, never taken for "none")
                 let shown_id = match params.get("request_id") {
                     None => None,
@@ -1899,7 +1989,9 @@ impl Daemon {
                         // whether it would replace a recording: asked of the file system with a deadline
                         let exists = self.exists_within(&o.path, self.is_window(requester))?;
                         let mut facts = facts_of(&o, shown);
-                        facts.program = program_of(requester, from_window, exe.as_ref());
+                        // checked against the process that connected only with its pidfd; said so otherwise
+                        let verified = ctx.is_some_and(|c| c.pidfd.is_some());
+                        facts.program = program_of(requester, from_window, exe.as_ref(), verified);
                         (describe_request(&facts.program, &o, shown, exists), facts)
                     }
                 };
@@ -2144,7 +2236,12 @@ impl Daemon {
                 // another user (or unknown): closed without a word
                 continue;
             }
-            let peer = peer_process(&conn);
+            // from now on every piece of data says who sent it
+            pass_credentials(&conn);
+            let (peer, pidfd) = match peer_identity(&conn) {
+                Some((p, fd)) => (Some(p), fd),
+                None => (None, None),
+            };
             let pid = peer.as_ref().map_or(0, |p| p.pid);
             let window = self.is_window(peer.as_ref().and_then(|p| p.start.map(|s| (p.pid, s))));
             let refused = {
@@ -2165,7 +2262,7 @@ impl Daemon {
             let d = self.clone();
             let spawned = std::thread::Builder::new().name("cast-rpc".into()).spawn(move || {
                 // the connection's end is counted whatever happens in it (a panic must not leak the slot)
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.client(conn, peer)));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.client(conn, peer, pidfd)));
                 lock(&d.places).give_back(window, pid);
             });
             if spawned.is_err() {
@@ -2174,7 +2271,7 @@ impl Daemon {
         }
     }
 
-    fn client(&self, conn: UnixStream, peer: Option<Peer>) {
+    fn client(&self, conn: UnixStream, peer: Option<Peer>, pidfd: Option<std::os::fd::OwnedFd>) {
         // a peer that sends and never reads: a reply that cannot be written in `write_wait` drops the connection
         // (the socket's own deadline, shared by both its descriptors; the window's handler connection sets a shorter one)
         let _ = conn.set_write_timeout(Some(self.limits.write_wait));
@@ -2187,6 +2284,7 @@ impl Daemon {
             pid: peer.as_ref().map(|p| p.pid),
             start: peer.as_ref().and_then(|p| p.start),
             exe: peer.and_then(|p| p.exe),
+            pidfd: pidfd.map(Arc::new),
             out: out.clone(),
         };
         // a panic while serving ends this connection only, and it stops being the handler
@@ -2194,7 +2292,7 @@ impl Daemon {
         self.connection_closed(ctx.id);
     }
 
-    fn serve_connection(&self, mut conn: UnixStream, ctx: &ConnCtx) {
+    fn serve_connection(&self, conn: UnixStream, ctx: &ConnCtx) {
         // each request must come whole within `idle` of the last one (or of connecting): a connection that sends nothing,
         // or a byte now and then without ever ending the line, is closed (somebody holding places). The window's
         // registered connection waits for the daemon's own messages, so it has no such deadline.
@@ -2225,8 +2323,15 @@ impl Daemon {
                 return;
             }
             let _ = conn.set_read_timeout(wait);
-            match conn.read(&mut chunk) {
-                Ok(0) => {
+            match read_with_sender(&conn, &mut chunk) {
+                // a piece sent by another process than the one that connected (one it shared the socket with): its
+                // requests would be told as that one's. Refused, and the connection closed
+                Ok((n, Some(sender))) if n > 0 && sender != 0 && Some(sender) != ctx.pid => {
+                    let why = tr("A request came from another process than the one that connected: the connection is closed");
+                    let _ = send_line(&ctx.out, &error(&Value::Null, -32000, why.to_string()));
+                    return;
+                }
+                Ok((0, _)) => {
                     // a line cut by the end of the stream is served as it is
                     if !pending.is_empty() && pending.len() <= self.limits.line {
                         let line = std::mem::take(&mut pending);
@@ -2234,7 +2339,7 @@ impl Daemon {
                     }
                     return;
                 }
-                Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                Ok((n, _)) => pending.extend_from_slice(&chunk[..n]),
                 // the deadline is checked again above (the registered connection simply waits again)
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
                 Err(_) => return,
@@ -3837,7 +3942,10 @@ mod tests {
     fn conn(id: u64, uid: u32) -> (ConnCtx, BufReader<UnixStream>) {
         let (a, b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        (ConnCtx { id, uid: Some(uid), pid: Some(10_000 + id as u32), start: Some(1), exe: None, out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
+        (
+            ConnCtx { id, uid: Some(uid), pid: Some(10_000 + id as u32), start: Some(1), exe: None, pidfd: None, out: Arc::new(Mutex::new(a)) },
+            BufReader::new(b),
+        )
     }
 
     fn call_from(d: &Daemon, c: &ConnCtx, method: &str, params: Value) -> Value {
@@ -4109,7 +4217,7 @@ mod tests {
         // asking again for the held one is not a new question
         assert_eq!(call_from(&d, &flooder, "record.start", start_params(&dir.join("f0.mp4")))["error"]["code"], CONSENT_REQUIRED);
         // the window asks: at once, whatever the flood did
-        let window = ConnCtx { id: 9, uid: Some(my_uid()), pid: ui.pid, start: ui.start, exe: None, out: conn(9, my_uid()).0.out };
+        let window = ConnCtx { id: 9, uid: Some(my_uid()), pid: ui.pid, start: ui.start, exe: None, pidfd: None, out: conn(9, my_uid()).0.out };
         let mine = call_from(&d, &window, "record.start", start_params(&dir.join("mine.mp4")));
         assert_eq!(mine["error"]["code"], CONSENT_REQUIRED, "{mine}");
         assert_eq!(next_event(&mut ui_in)["type"], "consent_superseded");
@@ -4253,6 +4361,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A request sent on a connection by another process than the one that connected (a child it shared the socket
+    /// with, as in the critic's fork + exec) is refused and the connection closed, by the kernel's word on who sent each
+    /// piece (`SCM_CREDENTIALS`); the process that connected, on the same kind of connection, is answered.
+    #[test]
+    fn a_request_from_another_process_on_the_connection_is_refused() {
+        use std::os::fd::OwnedFd;
+        let dir = scratch("other-sender");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let (d, _log) = daemon(Consent::Ask);
+        let d = Arc::new(d);
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "record.status", "params": {}}).to_string();
+        // from this process: answered
+        let mut mine = UnixStream::connect(&sock).unwrap();
+        mine.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(mine, "{line}").unwrap();
+        let mut reply = String::new();
+        BufReader::new(mine.try_clone().unwrap()).read_line(&mut reply).unwrap();
+        assert!(reply.contains("\"result\""), "{reply}");
+        // from a child that holds a copy of the connection (its standard input): refused, and closed
+        let theirs = UnixStream::connect(&sock).unwrap();
+        theirs.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s\\n' \"$REQ\" >&0"])
+            .env("REQ", &line)
+            .stdin(std::process::Stdio::from(OwnedFd::from(theirs.try_clone().unwrap())))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut r = BufReader::new(theirs);
+        let mut reply = String::new();
+        r.read_line(&mut reply).unwrap();
+        assert!(reply.contains(tr("A request came from another process than the one that connected: the connection is closed")), "{reply}");
+        let mut more = String::new();
+        assert_eq!(r.read_line(&mut more).unwrap(), 0, "closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A connection whose process has ended (its pidfd says so) is somebody else's now: nothing is asked or allowed on
+    /// it. Without a pidfd, the program line says it is not verified.
+    #[test]
+    fn a_connection_whose_process_ended_asks_nothing_and_no_pidfd_is_not_verified() {
+        use std::os::fd::FromRawFd;
+        let dir = scratch("ended");
+        let (d, log) = daemon(Consent::Ask);
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let pid = child.id();
+        // SAFETY: pidfd_open returns a new descriptor (or -1); nothing else owns it.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) } as libc::c_int;
+        assert!(fd >= 0);
+        // SAFETY: `fd` was just opened for us above.
+        let pidfd = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let start = process_start(pid).unwrap_or(1);
+        child.wait().unwrap();
+        let gone = ConnCtx { pid: Some(pid), start: Some(start), exe: None, pidfd: Some(pidfd), ..conn(1, my_uid()).0 };
+        let r = call_from(&d, &gone, "record.start", start_params(&dir.join("a.mp4")));
+        assert_eq!(r["error"]["code"], -32000, "{r}");
+        assert!(r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&tr("The program that connected has ended: another process holds its connection. Nothing is asked or allowed")[..20]));
+        assert!(log.lock().unwrap().is_empty());
+        // this process, known without a pidfd: asked, and said not verified
+        let me = std::process::id();
+        let exe = exe_of(me);
+        let unverified = ConnCtx { pid: Some(me), start: process_start(me), exe: exe.clone(), pidfd: None, ..conn(2, my_uid()).0 };
+        assert_eq!(call_from(&d, &unverified, "record.start", start_params(&dir.join("b.mp4")))["error"]["code"], CONSENT_REQUIRED);
+        let expected = trf("pid {pid} · {exe} (not verified)", &[("exe", quote_short(&exe.unwrap().path)), ("pid", me.to_string())]);
+        assert!(matches!(log.lock().unwrap().last(), Some(Event::ConsentRequested { facts, .. }) if facts.program == expected));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The dialog says who asks, from what the kernel says of the process at the other end: its executable
     /// (`/proc/<pid>/exe`, never a name it set) and pid; the window is "Kalango Cast"; a process that cannot be told is
     /// "an unknown program". A `request_id` that is not text is refused, never taken for none.
@@ -4284,8 +4467,8 @@ mod tests {
         let (ghost, _g) = conn(1, my_uid());
         call_from(&d, &ghost, "record.start", start_params(&dir.join("b.mp4")));
         assert_eq!(program(&log), trf("pid {pid} · a program that does not let its executable be seen", &[("pid", "10001".into())]));
-        assert_eq!(program_of(None, false, None), tr("an unknown program"));
-        assert_eq!(program_of(Some((42, 1)), true, None), trf("pid {pid} · Kalango Cast", &[("pid", "42".into())]));
+        assert_eq!(program_of(None, false, None, true), tr("an unknown program"));
+        assert_eq!(program_of(Some((42, 1)), true, None, true), trf("pid {pid} · Kalango Cast", &[("pid", "42".into())]));
         // a pid given to another process since (another start) is not read as the one that asked
         let start = process_start(me).unwrap();
         assert_eq!(exe_now(me, start + 1), None);
@@ -4354,7 +4537,7 @@ mod tests {
         let d = d.with_limits(Limits { prompt_gap: Duration::from_millis(100), read_time, ..Limits::default() });
         let (asker, _a) = conn(1, my_uid());
         // the same program on another connection (same process)
-        let again = ConnCtx { id: 99, uid: asker.uid, pid: asker.pid, start: asker.start, exe: None, out: asker.out.clone() };
+        let again = ConnCtx { id: 99, uid: asker.uid, pid: asker.pid, start: asker.start, exe: None, pidfd: None, out: asker.out.clone() };
         let q1 = start_params(&dir.join("Cast.mp4"));
         let mut q2 = start_params(&dir.join("Sync-Publico").join("Cast.mp4"));
         q2["mic"] = json!(true);
