@@ -2,7 +2,8 @@
 //! the video path needs: importing a DMA-BUF as a texture (no copy: the texture *is* the compositor's buffer),
 //! uploading a shared-memory frame, scaling/cropping one texture into another on the GPU, and, for scenes, contexts
 //! that share textures with another one (each source's capture thread has its own), fences that hand a texture from
-//! one thread to another, and drawing a layer (placed, cropped, with an opacity) onto a canvas.
+//! one thread to another, and drawing a layer onto a canvas in one draw (placed, cropped and trimmed, turned, masked,
+//! chroma keyed, colour adjusted, with an opacity).
 //!
 //! libEGL is opened at run time (dlopen) so the engine starts on machines without a GPU; every GL function comes from
 //! `eglGetProcAddress`. All calls happen on the thread that made the context current (the capture thread).
@@ -147,6 +148,8 @@ struct Gl {
     DeleteProgram: unsafe extern "C" fn(GLuint),
     GetUniformLocation: unsafe extern "C" fn(GLuint, *const c_char) -> GLint,
     Uniform4f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat),
+    Uniform3f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat),
+    Uniform2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
     Uniform1f: unsafe extern "C" fn(GLint, GLfloat),
     Uniform1i: unsafe extern "C" fn(GLint, GLint),
     GenVertexArrays: unsafe extern "C" fn(GLsizei, *mut GLuint),
@@ -187,50 +190,220 @@ pub struct Fence(GLsync);
 // SAFETY: a GL sync object belongs to the share group, not to a thread; it is waited on and deleted exactly once.
 unsafe impl Send for Fence {}
 
-/// The program that draws a layer: a quad placed in normalized device coordinates, sampling a rectangle of a texture,
-/// with an opacity.
+/// The program that draws a layer: a quad placed on the canvas (and turned around its centre), sampling a rectangle of
+/// a texture, with an opacity, a mask, a chroma key and a colour adjustment. The uniforms' locations are looked up
+/// once, when it is made.
+#[derive(Clone, Copy)]
 struct LayerProgram {
     program: GLuint,
     vao: GLuint,
     dst: GLint,
+    canvas: GLint,
+    rot: GLint,
     src: GLint,
     alpha: GLint,
     tex: GLint,
+    mask: GLint,
+    mask_dir: GLint,
+    key: GLint,
+    grade: GLint,
 }
 
+/// The shape a layer is cut to; sizes in canvas pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LayerMask {
+    #[default]
+    None,
+    /// The place's rectangle, its corners rounded by `radius`, its edges soft over `feather`.
+    Rect { radius: f32, feather: f32 },
+    /// The ellipse that fills the place, its edge soft over `feather`.
+    Ellipse { feather: f32 },
+    /// Opaque, then a linear fade to transparent toward `angle_deg` (0: the right, 90: the bottom) over the last
+    /// `feather` pixels before the far edge (0: across the whole layer).
+    Gradient { angle_deg: f32, feather: f32 },
+}
+
+/// How a layer looks besides its place, crop and opacity. [`LayerEffects::NONE`] draws it as it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerEffects {
+    /// Pixels cut from each side of the part shown (top, right, bottom, left), against the frame's real size.
+    pub trim: [u32; 4],
+    /// Degrees clockwise around the centre of the place.
+    pub rotation_deg: f32,
+    pub mask: LayerMask,
+    /// The key colour (RGB) and how far from it a colour still goes (0…1): those pixels become transparent.
+    pub chroma_key: Option<([u8; 3], f32)>,
+    /// -100 (cooler, bluer) to 100 (warmer, redder).
+    pub temperature: f32,
+    /// -100 (flat grey) to 100 (twice the contrast), around mid-grey.
+    pub contrast: f32,
+}
+
+impl LayerEffects {
+    pub const NONE: LayerEffects =
+        LayerEffects { trim: [0; 4], rotation_deg: 0.0, mask: LayerMask::None, chroma_key: None, temperature: 0.0, contrast: 0.0 };
+}
+
+impl Default for LayerEffects {
+    fn default() -> Self {
+        LayerEffects::NONE
+    }
+}
+
+/// How much the temperature changes the red and blue gains at ±100.
+const TEMPERATURE_GAIN: f32 = 0.3;
+
+// The place is in canvas pixels (row 0 the top): the quad turns around its centre in pixels, so the canvas's aspect
+// does not skew it, then goes to device coordinates (row y is device -1 + 2y/h; nothing is flipped: frames and
+// canvases are textures read and written the same way). `lp` is where in the (unturned) place, in pixels, for the mask.
 const LAYER_VS: &str = "#version 450 core
 uniform vec4 dst;
+uniform vec2 canvas;
+uniform vec2 rot;
 uniform vec4 src;
 out vec2 uv;
+out vec2 lp;
 void main() {
     vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-    gl_Position = vec4(mix(dst.xy, dst.zw, p), 0.0, 1.0);
+    vec2 size = dst.zw - dst.xy;
+    lp = p * size;
+    vec2 d = lp - 0.5 * size;
+    vec2 at = dst.xy + 0.5 * size + vec2(d.x * rot.x - d.y * rot.y, d.x * rot.y + d.y * rot.x);
+    gl_Position = vec4(at / canvas * 2.0 - 1.0, 0.0, 1.0);
     uv = mix(src.xy, src.zw, p);
 }
 \0";
 
+// mask: kind (0 none, 1 rectangle, 2 ellipse, 3 gradient), radius, feather; mask_dir: the gradient's direction;
+// key: the key colour's chroma (Cb, Cr, BT.709), the tolerance, 1 when keying; grade: red gain, blue gain, contrast.
+// A keyed colour within the tolerance of the key goes transparent, wholly kept 0.08 past it (a soft edge); up to 0.1
+// past it, it loses its colour toward grey (the key's spill on edges and hair).
 const LAYER_FS: &str = "#version 450 core
 uniform sampler2D tex;
 uniform float alpha;
+uniform vec4 dst;
+uniform vec4 mask;
+uniform vec2 mask_dir;
+uniform vec4 key;
+uniform vec3 grade;
 in vec2 uv;
+in vec2 lp;
 out vec4 color;
+float edge(float d, float feather) {
+    return clamp((0.5 - d) / max(feather, 1.0), 0.0, 1.0);
+}
 void main() {
-    color = vec4(texture(tex, uv).rgb, alpha);
+    vec3 c = texture(tex, uv).rgb;
+    float a = alpha;
+    if (key.w > 0.5) {
+        vec2 chroma = vec2(dot(c, vec3(-0.1146, -0.3854, 0.5)), dot(c, vec3(0.5, -0.4542, -0.0458)));
+        float off = distance(chroma, key.xy) - key.z;
+        a *= pow(clamp(off / 0.08, 0.0, 1.0), 1.5);
+        float grey = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = mix(vec3(grey), c, pow(clamp(off / 0.1, 0.0, 1.0), 1.5));
+    }
+    c = clamp((c * vec3(grade.x, 1.0, grade.y) - 0.5) * grade.z + 0.5, 0.0, 1.0);
+    if (mask.x > 0.5) {
+        vec2 hs = 0.5 * (dst.zw - dst.xy);
+        vec2 q = lp - hs;
+        float m;
+        if (mask.x < 1.5) {
+            float r = min(mask.y, min(hs.x, hs.y));
+            vec2 e = abs(q) - (hs - r);
+            m = edge(length(max(e, 0.0)) + min(max(e.x, e.y), 0.0) - r, mask.z);
+        } else if (mask.x < 2.5) {
+            float k0 = length(q / hs);
+            float k1 = length(q / (hs * hs));
+            m = edge(k1 > 1e-6 ? k0 * (k0 - 1.0) / k1 : -min(hs.x, hs.y), mask.z);
+        } else {
+            float reach = abs(hs.x * mask_dir.x) + abs(hs.y * mask_dir.y);
+            float left = reach - dot(q, mask_dir);
+            float fade = mask.z > 0.0 ? min(mask.z, 2.0 * reach) : 2.0 * reach;
+            m = clamp(left / max(fade, 1e-6), 0.0, 1.0);
+        }
+        a *= m;
+    }
+    color = vec4(c, a);
 }
 \0";
 
-/// Where a layer goes on a canvas of `canvas_w` × `canvas_h` and what of its source it shows, as the layer program
-/// takes them: (dst x0, y0, x1, y1 in normalized device coordinates; src u0, v0, u1, v1). Frames and canvases are
-/// textures whose row 0 is the picture's top, and both are read and written the same way, so nothing is flipped:
-/// pixel row `y` is device `-1 + 2y/h`.
-pub fn layer_coords(canvas_w: u32, canvas_h: u32, place: Rect, src_w: u32, src_h: u32, crop: Option<Rect>) -> ([f32; 4], [f32; 4]) {
+/// What of a `src_w` × `src_h` frame a layer shows, as texture coordinates (u0, v0, u1, v1): its `crop` (clipped to
+/// the frame; the whole frame when none or when nothing of it is on the frame), then `trim` pixels cut from each side
+/// of that (top, right, bottom, left). None when the trim leaves nothing of this frame. Frames and canvases are
+/// textures whose row 0 is the picture's top, read and written the same way: nothing is flipped.
+pub fn layer_src(src_w: u32, src_h: u32, crop: Option<Rect>, trim: [u32; 4]) -> Option<[f32; 4]> {
     let c = crop.and_then(|c| c.clipped(src_w, src_h)).unwrap_or(Rect { x: 0, y: 0, width: src_w, height: src_h });
-    let nx = |x: f64| (-1.0 + 2.0 * x / canvas_w as f64) as f32;
-    let ny = |y: f64| (-1.0 + 2.0 * y / canvas_h as f64) as f32;
-    let dst = [nx(place.x as f64), ny(place.y as f64), nx((place.x + place.width) as f64), ny((place.y + place.height) as f64)];
-    let (sw, sh) = (src_w.max(1) as f64, src_h.max(1) as f64);
-    let src = [(c.x as f64 / sw) as f32, (c.y as f64 / sh) as f32, ((c.x + c.width) as f64 / sw) as f32, ((c.y + c.height) as f64 / sh) as f32];
-    (dst, src)
+    let [top, right, bottom, left] = trim;
+    let w = c.width.saturating_sub(left.saturating_add(right));
+    let h = c.height.saturating_sub(top.saturating_add(bottom));
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (x, y) = (f64::from(c.x) + f64::from(left), f64::from(c.y) + f64::from(top));
+    let (sw, sh) = (f64::from(src_w.max(1)), f64::from(src_h.max(1)));
+    Some([(x / sw) as f32, (y / sh) as f32, ((x + f64::from(w)) / sw) as f32, ((y + f64::from(h)) / sh) as f32])
+}
+
+/// Where the corners of a layer placed at `place` and turned `rotation_deg` clockwise around its centre land on a
+/// `canvas_w` × `canvas_h` canvas, in device coordinates (row `y` is device `-1 + 2y/h`), in the order the quad is
+/// drawn: top-left, top-right, bottom-left, bottom-right of the layer. The layer program's vertex stage does the same.
+pub fn layer_corners(canvas_w: u32, canvas_h: u32, place: Rect, rotation_deg: f32) -> [[f32; 2]; 4] {
+    let (cos, sin) = turn(rotation_deg);
+    let (cos, sin) = (f64::from(cos), f64::from(sin));
+    let (w, h) = (f64::from(place.width), f64::from(place.height));
+    let (cx, cy) = (f64::from(place.x) + w / 2.0, f64::from(place.y) + h / 2.0);
+    let mut out = [[0.0; 2]; 4];
+    for (i, o) in out.iter_mut().enumerate() {
+        let (dx, dy) = ((i & 1) as f64 * w - w / 2.0, (i >> 1) as f64 * h - h / 2.0);
+        let (x, y) = (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+        *o = [(x / f64::from(canvas_w) * 2.0 - 1.0) as f32, (y / f64::from(canvas_h) * 2.0 - 1.0) as f32];
+    }
+    out
+}
+
+/// The cosine and sine of a clockwise turn of `deg` degrees (rows go down, so clockwise is the positive angle).
+fn turn(deg: f32) -> (f32, f32) {
+    let r = deg.to_radians();
+    (r.cos(), r.sin())
+}
+
+/// The mask as the layer program takes it: (kind, radius, feather, 0) and the gradient's direction. A layer turned
+/// off the right angles gets a plain rectangle mask: its edges, no longer on pixel rows, are smoothed over a pixel.
+fn mask_uniforms(mask: LayerMask, rotation_deg: f32) -> ([f32; 4], [f32; 2]) {
+    match mask {
+        LayerMask::None if rotation_deg % 90.0 != 0.0 => ([1.0, 0.0, 0.0, 0.0], [1.0, 0.0]),
+        LayerMask::None => ([0.0; 4], [1.0, 0.0]),
+        LayerMask::Rect { radius, feather } => ([1.0, radius.max(0.0), feather.max(0.0), 0.0], [1.0, 0.0]),
+        LayerMask::Ellipse { feather } => ([2.0, 0.0, feather.max(0.0), 0.0], [1.0, 0.0]),
+        LayerMask::Gradient { angle_deg, feather } => {
+            let (cos, sin) = turn(angle_deg);
+            ([3.0, 0.0, feather.max(0.0), 0.0], [cos, sin])
+        }
+    }
+}
+
+/// A colour's chroma (Cb, Cr of BT.709, centred on 0), as the layer program reckons it.
+pub fn chroma(rgb: [u8; 3]) -> [f32; 2] {
+    let [r, g, b] = rgb.map(|v| f32::from(v) / 255.0);
+    [-0.1146 * r - 0.3854 * g + 0.5 * b, 0.5 * r - 0.4542 * g - 0.0458 * b]
+}
+
+/// The chroma key as the layer program takes it: the key's chroma, the tolerance, and 1 when keying.
+fn key_uniform(key: Option<([u8; 3], f32)>) -> [f32; 4] {
+    match key {
+        Some((rgb, tolerance)) => {
+            let [cb, cr] = chroma(rgb);
+            [cb, cr, tolerance.clamp(0.0, 1.0), 1.0]
+        }
+        None => [0.0; 4],
+    }
+}
+
+/// The colour adjustment as the layer program takes it: the red gain, the blue gain and the contrast factor (all 1:
+/// nothing changes).
+pub fn grade_uniform(temperature: f32, contrast: f32) -> [f32; 3] {
+    let t = temperature.clamp(-100.0, 100.0) / 100.0 * TEMPERATURE_GAIN;
+    [1.0 + t, 1.0 - t, 1.0 + contrast.clamp(-100.0, 100.0) / 100.0]
 }
 
 /// A texture imported from a DMA-BUF, kept while its buffer comes back (PipeWire cycles a few buffers).
@@ -370,6 +543,8 @@ impl Gl {
             DeleteProgram: f!("glDeleteProgram"),
             GetUniformLocation: f!("glGetUniformLocation"),
             Uniform4f: f!("glUniform4f"),
+            Uniform3f: f!("glUniform3f"),
+            Uniform2f: f!("glUniform2f"),
             Uniform1f: f!("glUniform1f"),
             Uniform1i: f!("glUniform1i"),
             GenVertexArrays: f!("glGenVertexArrays"),
@@ -632,7 +807,20 @@ impl GlContext {
                 let mut vao = 0;
                 (gl.GenVertexArrays)(1, &mut vao);
                 let loc = |n: &str| (gl.GetUniformLocation)(program, n.as_ptr().cast());
-                LayerProgram { program, vao, dst: loc("dst\0"), src: loc("src\0"), alpha: loc("alpha\0"), tex: loc("tex\0") }
+                LayerProgram {
+                    program,
+                    vao,
+                    dst: loc("dst\0"),
+                    canvas: loc("canvas\0"),
+                    rot: loc("rot\0"),
+                    src: loc("src\0"),
+                    alpha: loc("alpha\0"),
+                    tex: loc("tex\0"),
+                    mask: loc("mask\0"),
+                    mask_dir: loc("mask_dir\0"),
+                    key: loc("key\0"),
+                    grade: loc("grade\0"),
+                }
             };
             self.layer = Some(made);
         }
@@ -659,7 +847,8 @@ impl GlContext {
     }
 
     /// Draws `src` (a `src_w` × `src_h` texture), or its `crop` rectangle, into the `place` rectangle of `dst` (a
-    /// `dst_w` × `dst_h` canvas), stretched to it, with `opacity` (0…1) over what is there.
+    /// `dst_w` × `dst_h` canvas), stretched to it, with `opacity` (0…1) and `effects` over what is there. One draw; a
+    /// trim that leaves nothing of this frame draws nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_layer(
         &mut self,
@@ -672,12 +861,15 @@ impl GlContext {
         dst_h: u32,
         place: Rect,
         opacity: f32,
+        effects: &LayerEffects,
     ) -> Result<(), GlError> {
-        let (d, s) = layer_coords(dst_w, dst_h, place, src_w, src_h, crop);
-        let (program, vao, ud, us, ua, ut) = {
-            let p = self.layer_program()?;
-            (p.program, p.vao, p.dst, p.src, p.alpha, p.tex)
-        };
+        let Some(s) = layer_src(src_w, src_h, crop, effects.trim) else { return Ok(()) };
+        let d = [place.x as f32, place.y as f32, (place.x + place.width) as f32, (place.y + place.height) as f32];
+        let (cos, sin) = turn(effects.rotation_deg);
+        let (mask, dir) = mask_uniforms(effects.mask, effects.rotation_deg);
+        let key = key_uniform(effects.chroma_key);
+        let grade = grade_uniform(effects.temperature, effects.contrast);
+        let p = *self.layer_program()?;
         // SAFETY: the context is current; the textures, framebuffer, program and vertex array are ours.
         unsafe {
             let gl = &self.gl;
@@ -688,16 +880,22 @@ impl GlContext {
                 return Err(err("incomplete framebuffer"));
             }
             (gl.Viewport)(0, 0, dst_w as GLsizei, dst_h as GLsizei);
-            (gl.UseProgram)(program);
-            (gl.Uniform4f)(ud, d[0], d[1], d[2], d[3]);
-            (gl.Uniform4f)(us, s[0], s[1], s[2], s[3]);
-            (gl.Uniform1f)(ua, opacity.clamp(0.0, 1.0));
-            (gl.Uniform1i)(ut, 0);
+            (gl.UseProgram)(p.program);
+            (gl.Uniform4f)(p.dst, d[0], d[1], d[2], d[3]);
+            (gl.Uniform2f)(p.canvas, dst_w as f32, dst_h as f32);
+            (gl.Uniform2f)(p.rot, cos, sin);
+            (gl.Uniform4f)(p.src, s[0], s[1], s[2], s[3]);
+            (gl.Uniform1f)(p.alpha, opacity.clamp(0.0, 1.0));
+            (gl.Uniform4f)(p.mask, mask[0], mask[1], mask[2], mask[3]);
+            (gl.Uniform2f)(p.mask_dir, dir[0], dir[1]);
+            (gl.Uniform4f)(p.key, key[0], key[1], key[2], key[3]);
+            (gl.Uniform3f)(p.grade, grade[0], grade[1], grade[2]);
+            (gl.Uniform1i)(p.tex, 0);
             (gl.ActiveTexture)(GL_TEXTURE0);
             (gl.BindTexture)(GL_TEXTURE_2D, src);
             (gl.Enable)(GL_BLEND);
             (gl.BlendFuncSeparate)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            (gl.BindVertexArray)(vao);
+            (gl.BindVertexArray)(p.vao);
             (gl.DrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
             (gl.BindVertexArray)(0);
             (gl.Disable)(GL_BLEND);
@@ -946,19 +1144,67 @@ impl Drop for GlContext {
 mod tests {
     use super::*;
 
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
+        Rect { x, y, width, height }
+    }
+
     #[test]
-    fn layers_are_placed_in_device_coordinates_without_flipping() {
-        // a 1920 × 1080 canvas, a layer in its right half from a 640 × 360 source's left half
-        let (d, s) =
-            layer_coords(1920, 1080, Rect { x: 960, y: 0, width: 960, height: 540 }, 640, 360, Some(Rect { x: 0, y: 0, width: 320, height: 360 }));
-        assert_eq!(d, [0.0, -1.0, 1.0, 0.0], "row 0 (the top) is device -1: nothing is flipped");
-        assert_eq!(s, [0.0, 0.0, 0.5, 1.0]);
+    fn a_layer_shows_its_crop_then_its_trim() {
+        // a 640 × 360 source's left half
+        assert_eq!(layer_src(640, 360, Some(rect(0, 0, 320, 360)), [0; 4]), Some([0.0, 0.0, 0.5, 1.0]));
         // no crop: the whole source; a crop past the edge is clipped
-        let (_, s) = layer_coords(100, 100, Rect { x: 0, y: 0, width: 100, height: 100 }, 200, 100, None);
-        assert_eq!(s, [0.0, 0.0, 1.0, 1.0]);
-        let (_, s) =
-            layer_coords(100, 100, Rect { x: 0, y: 0, width: 100, height: 100 }, 200, 100, Some(Rect { x: 100, y: 50, width: 500, height: 500 }));
-        assert_eq!(s, [0.5, 0.5, 1.0, 1.0]);
+        assert_eq!(layer_src(200, 100, None, [0; 4]), Some([0.0, 0.0, 1.0, 1.0]));
+        assert_eq!(layer_src(200, 100, Some(rect(100, 50, 500, 500)), [0; 4]), Some([0.5, 0.5, 1.0, 1.0]));
+        // a trim cuts each side (top, right, bottom, left) of what the crop shows
+        assert_eq!(layer_src(200, 100, None, [10, 20, 30, 40]), Some([0.2, 0.1, 0.9, 0.7]));
+        assert_eq!(layer_src(200, 100, Some(rect(100, 0, 100, 100)), [0, 0, 50, 50]), Some([0.75, 0.0, 1.0, 0.5]));
+        // a trim that leaves nothing of this frame: nothing to draw
+        assert_eq!(layer_src(200, 100, None, [0, 100, 0, 100]), None);
+        assert_eq!(layer_src(200, 100, None, [60, 0, 40, 0]), None);
+        assert_eq!(layer_src(200, 100, None, [0, u32::MAX, 0, u32::MAX]), None, "no overflow");
+    }
+
+    #[test]
+    fn a_turned_layer_turns_around_its_centre_in_pixels() {
+        let close = |a: [[f32; 2]; 4], b: [[f32; 2]; 4]| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-5);
+        // unturned: placed as it is, row 0 (the top) is device -1 (nothing flipped)
+        let c = layer_corners(1920, 1080, rect(960, 0, 960, 540), 0.0);
+        assert!(close(c, [[0.0, -1.0], [1.0, -1.0], [0.0, 0.0], [1.0, 0.0]]), "{c:?}");
+        // a 100 × 50 layer on a 200 × 100 canvas, turned 90° clockwise around (50, 25): its top-left corner goes to
+        // the top-right, and it is 50 wide and 100 tall in pixels (the canvas's aspect does not skew it)
+        let c = layer_corners(200, 100, rect(0, 0, 100, 50), 90.0);
+        let px = |x: f32, y: f32| [x / 200.0 * 2.0 - 1.0, y / 100.0 * 2.0 - 1.0];
+        assert!(close(c, [px(75.0, -25.0), px(75.0, 75.0), px(25.0, -25.0), px(25.0, 75.0)]), "{c:?}");
+        // 45°: a square becomes a diamond whose top corner is straight above the centre
+        let c = layer_corners(64, 64, rect(16, 16, 32, 32), 45.0);
+        let d = 16.0 * std::f32::consts::SQRT_2;
+        let q = |x: f32, y: f32| [x / 32.0 - 1.0, y / 32.0 - 1.0];
+        assert!(close(c, [q(32.0, 32.0 - d), q(32.0 + d, 32.0), q(32.0 - d, 32.0), q(32.0, 32.0 + d)]), "{c:?}");
+        // -90 undoes 90; 360 is no turn
+        assert!(close(layer_corners(64, 64, rect(8, 8, 20, 10), 360.0), layer_corners(64, 64, rect(8, 8, 20, 10), 0.0)));
+    }
+
+    #[test]
+    fn effects_reach_the_shader_as_neutral_values_when_unset() {
+        assert_eq!(grade_uniform(0.0, 0.0), [1.0, 1.0, 1.0], "nothing changes");
+        let [r, b, _] = grade_uniform(100.0, 0.0);
+        assert!(r > 1.0 && b < 1.0, "warmer: more red, less blue");
+        let [r, b, _] = grade_uniform(-100.0, 0.0);
+        assert!(r < 1.0 && b > 1.0, "cooler: less red, more blue");
+        assert_eq!(grade_uniform(0.0, -100.0)[2], 0.0, "no contrast: flat grey");
+        assert_eq!(grade_uniform(0.0, 100.0)[2], 2.0);
+        assert_eq!(key_uniform(None)[3], 0.0, "no key");
+        assert_eq!(key_uniform(Some(([0, 255, 0], 0.32)))[2..], [0.32, 1.0]);
+        // green and red are far apart in chroma, grey sits in the middle
+        let (g, r, grey) = (chroma([0, 255, 0]), chroma([255, 0, 0]), chroma([128, 128, 128]));
+        let dist = |a: [f32; 2], b: [f32; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+        assert!(dist(g, r) > 0.9 && dist(g, grey) > 0.5 && dist(grey, [0.0, 0.0]) < 1e-3);
+        assert_eq!(mask_uniforms(LayerMask::None, 0.0).0[0], 0.0, "no mask");
+        assert_eq!(mask_uniforms(LayerMask::None, 180.0).0[0], 0.0, "a right angle keeps pixel rows: no mask");
+        assert_eq!(mask_uniforms(LayerMask::None, 30.0).0, [1.0, 0.0, 0.0, 0.0], "a turned layer's edges are smoothed");
+        let (m, d) = mask_uniforms(LayerMask::Gradient { angle_deg: 90.0, feather: 0.0 }, 0.0);
+        assert_eq!(m[0], 3.0);
+        assert!(d[0].abs() < 1e-6 && (d[1] - 1.0).abs() < 1e-6, "90°: toward the bottom (rows go down)");
     }
 
     /// One pixel of a BGRA read-back, as (b, g, r).
@@ -1000,8 +1246,9 @@ mod tests {
         .unwrap();
         root.wait(fence);
         // the right half of the canvas, opaque; then a half-transparent copy over the top-left quarter
-        root.draw_layer(tex, 16, 16, None, canvas, 64, 32, Rect { x: 32, y: 0, width: 32, height: 32 }, 1.0).unwrap();
-        root.draw_layer(tex, 16, 16, None, canvas, 64, 32, Rect { x: 0, y: 0, width: 16, height: 16 }, 0.5).unwrap();
+        let none = LayerEffects::NONE;
+        root.draw_layer(tex, 16, 16, None, canvas, 64, 32, rect(32, 0, 32, 32), 1.0, &none).unwrap();
+        root.draw_layer(tex, 16, 16, None, canvas, 64, 32, rect(0, 0, 16, 16), 0.5, &none).unwrap();
         let mut out = Vec::new();
         root.read_bgra(canvas, 64, 32, &mut out);
         assert_eq!(px(&out, 64, 48, 16), (0, 0, 255), "the layer: red");
@@ -1011,5 +1258,215 @@ mod tests {
         assert_eq!(px(&out, 64, 4, 24), (255, 0, 0), "the half-transparent layer stays in its quarter (top-left, not flipped)");
         root.delete_texture(tex);
         root.delete_texture(canvas);
+    }
+
+    /// A GPU context for the effect tests, or None (skipped) where there is no GPU.
+    fn gpu() -> Option<GlContext> {
+        match GlContext::new(None) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("no GPU here ({e}): skipped");
+                None
+            }
+        }
+    }
+
+    /// A texture of its own holding a `w` × `h` BGRA picture.
+    fn picture(g: &mut GlContext, w: u32, h: u32, bgra: &[u8]) -> GLuint {
+        let frame = cast_core::VideoFrame::Shm(cast_core::ShmFrame { data: bgra, width: w, height: h, stride: w * 4, fourcc: fourcc::XRGB8888 });
+        let (src, sw, sh) = g.frame_texture(&frame).unwrap();
+        let mine = g.create_texture(sw, sh);
+        g.blit(src, sw, sh, None, mine, sw, sh).unwrap();
+        mine
+    }
+
+    /// Draws one layer of a `pic` (`pw` × `ph`) over a `cw` × `ch` canvas of `background`, and reads the canvas back.
+    #[allow(clippy::too_many_arguments)]
+    fn drawn(g: &mut GlContext, pic: &[u8], pw: u32, ph: u32, cw: u32, ch: u32, background: [f32; 4], place: Rect, fx: &LayerEffects) -> Vec<u8> {
+        let src = picture(g, pw, ph, pic);
+        let canvas = g.create_texture(cw, ch);
+        g.clear(canvas, cw, ch, background).unwrap();
+        g.draw_layer(src, pw, ph, None, canvas, cw, ch, place, 1.0, fx).unwrap();
+        let mut out = Vec::new();
+        g.read_bgra(canvas, cw, ch, &mut out);
+        g.delete_texture(src);
+        g.delete_texture(canvas);
+        out
+    }
+
+    const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    const RED: (u8, u8, u8) = (0, 0, 255);
+    const ON_BLUE: (u8, u8, u8) = (255, 0, 0);
+
+    #[test]
+    fn a_turned_layer_covers_the_turned_area() {
+        let Some(mut g) = gpu() else { return };
+        let red = solid(16, 16, [0, 0, 255, 255]);
+        // a wide strip on a wide canvas, turned 90°: tall, as many pixels tall as it was wide (the canvas's aspect
+        // does not squash it)
+        let turned = LayerEffects { rotation_deg: 90.0, ..LayerEffects::NONE };
+        let out = drawn(&mut g, &red, 16, 16, 128, 64, BLUE, rect(40, 24, 48, 16), &turned);
+        assert_eq!(px(&out, 128, 64, 32), RED, "the centre stays");
+        assert_eq!(px(&out, 128, 64, 10), RED, "it reaches up 24 px from the centre");
+        assert_eq!(px(&out, 128, 64, 54), RED, "and down");
+        assert_eq!(px(&out, 128, 44, 32), ON_BLUE, "where it was, sideways, is empty now");
+        assert_eq!(px(&out, 128, 84, 32), ON_BLUE);
+        // a square turned 45°: a diamond, past the square's top but not in its corners
+        let diamond = LayerEffects { rotation_deg: 45.0, ..LayerEffects::NONE };
+        let out = drawn(&mut g, &red, 16, 16, 64, 64, BLUE, rect(16, 16, 32, 32), &diamond);
+        assert_eq!(px(&out, 64, 32, 32), RED);
+        assert_eq!(px(&out, 64, 32, 12), RED, "above the square, under the diamond's top corner");
+        assert_eq!(px(&out, 64, 17, 17), ON_BLUE, "the square's corner is out of the diamond");
+        assert_eq!(px(&out, 64, 46, 46), ON_BLUE);
+    }
+
+    #[test]
+    fn masks_cut_the_layer_to_their_shape() {
+        let Some(mut g) = gpu() else { return };
+        let red = solid(16, 16, [0, 0, 255, 255]);
+        let whole = rect(0, 0, 64, 64);
+        let ellipse = LayerEffects { mask: LayerMask::Ellipse { feather: 0.0 }, ..LayerEffects::NONE };
+        let out = drawn(&mut g, &red, 16, 16, 64, 64, BLUE, whole, &ellipse);
+        assert_eq!(px(&out, 64, 32, 32), RED, "the middle shows");
+        assert_eq!(px(&out, 64, 32, 2), RED, "the top of the ellipse shows");
+        for (x, y) in [(2, 2), (61, 2), (2, 61), (61, 61)] {
+            assert_eq!(px(&out, 64, x, y), ON_BLUE, "the corner ({x}, {y}) is transparent");
+        }
+        let rounded = LayerEffects { mask: LayerMask::Rect { radius: 16.0, feather: 0.0 }, ..LayerEffects::NONE };
+        let out = drawn(&mut g, &red, 16, 16, 64, 64, BLUE, whole, &rounded);
+        assert_eq!(px(&out, 64, 1, 1), ON_BLUE, "a rounded corner is cut");
+        assert_eq!(px(&out, 64, 1, 32), RED, "the edge between the corners is not");
+        assert_eq!(px(&out, 64, 8, 8), RED, "inside the corner's arc");
+        // a gradient toward the bottom: opaque at the top, gone at the bottom, half way in the middle
+        let fade = LayerEffects { mask: LayerMask::Gradient { angle_deg: 90.0, feather: 0.0 }, ..LayerEffects::NONE };
+        let out = drawn(&mut g, &red, 16, 16, 64, 64, BLUE, whole, &fade);
+        let (b, _, r) = px(&out, 64, 32, 0);
+        assert!(r > 245 && b < 10, "top: ({b}, {r})");
+        let (b, _, r) = px(&out, 64, 32, 63);
+        assert!(r < 10 && b > 245, "bottom: ({b}, {r})");
+        let (b, _, r) = px(&out, 64, 32, 32);
+        assert!((110..=145).contains(&r) && (110..=145).contains(&b), "middle: ({b}, {r})");
+        // feathered over the last 16 px: opaque until then
+        let short = LayerEffects { mask: LayerMask::Gradient { angle_deg: 90.0, feather: 16.0 }, ..LayerEffects::NONE };
+        let out = drawn(&mut g, &red, 16, 16, 64, 64, BLUE, whole, &short);
+        assert_eq!(px(&out, 64, 32, 40), RED);
+        let (b, _, r) = px(&out, 64, 32, 56);
+        assert!(r < 140 && b > 115, "within the fade: ({b}, {r})");
+    }
+
+    #[test]
+    fn a_chroma_key_removes_green_and_keeps_red() {
+        let Some(mut g) = gpu() else { return };
+        // left half green, right half red
+        let mut pic = Vec::new();
+        for _ in 0..16 {
+            for x in 0..32 {
+                pic.extend_from_slice(if x < 16 { &[0, 255, 0, 255] } else { &[0, 0, 255, 255] });
+            }
+        }
+        let keyed = LayerEffects { chroma_key: Some(([0, 255, 0], 0.32)), ..LayerEffects::NONE };
+        let out = drawn(&mut g, &pic, 32, 16, 64, 32, BLUE, rect(0, 0, 64, 32), &keyed);
+        assert_eq!(px(&out, 64, 12, 16), ON_BLUE, "the green is gone: the background shows");
+        assert_eq!(px(&out, 64, 52, 16), RED, "the red stays as it was");
+        // without the key, the green is there
+        let out = drawn(&mut g, &pic, 32, 16, 64, 32, BLUE, rect(0, 0, 64, 32), &LayerEffects::NONE);
+        assert_eq!(px(&out, 64, 12, 16), (0, 255, 0));
+    }
+
+    #[test]
+    fn colour_adjustments_move_the_pixel_the_right_way() {
+        let Some(mut g) = gpu() else { return };
+        let grey = solid(8, 8, [128, 128, 128, 255]);
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let one = |g: &mut GlContext, pic: &[u8], fx: LayerEffects| {
+            let out = drawn(g, pic, 8, 8, 8, 8, black, rect(0, 0, 8, 8), &fx);
+            px(&out, 8, 4, 4)
+        };
+        let (b, gr, r) = one(&mut g, &grey, LayerEffects { temperature: 60.0, ..LayerEffects::NONE });
+        assert!(r > 140 && b < 116 && (126..=130).contains(&gr), "warmer: ({b}, {gr}, {r})");
+        let (b, gr, r) = one(&mut g, &grey, LayerEffects { temperature: -60.0, ..LayerEffects::NONE });
+        assert!(r < 116 && b > 140 && (126..=130).contains(&gr), "cooler: ({b}, {gr}, {r})");
+        let light = solid(8, 8, [176, 176, 176, 255]);
+        let (b, _, _) = one(&mut g, &light, LayerEffects { contrast: 50.0, ..LayerEffects::NONE });
+        assert!(b > 195, "more contrast: lighter than light ({b})");
+        let (b, _, _) = one(&mut g, &light, LayerEffects { contrast: -50.0, ..LayerEffects::NONE });
+        assert!((140..=160).contains(&b), "less contrast: toward mid-grey ({b})");
+        let dark = solid(8, 8, [64, 64, 64, 255]);
+        let (b, _, _) = one(&mut g, &dark, LayerEffects { contrast: 50.0, ..LayerEffects::NONE });
+        assert!(b < 40, "more contrast: darker than dark ({b})");
+        assert_eq!(one(&mut g, &grey, LayerEffects::NONE), (128, 128, 128), "no adjustment, no change");
+    }
+
+    #[test]
+    fn a_trim_shows_only_its_part() {
+        let Some(mut g) = gpu() else { return };
+        // four quadrants: red, green on top; blue, white below
+        let mut pic = Vec::new();
+        for y in 0..32 {
+            for x in 0..32 {
+                pic.extend_from_slice(match (x < 16, y < 16) {
+                    (true, true) => &[0, 0, 255, 255],
+                    (false, true) => &[0, 255, 0, 255],
+                    (true, false) => &[255, 0, 0, 255],
+                    (false, false) => &[255, 255, 255, 255],
+                });
+            }
+        }
+        let black = [0.0, 0.0, 0.0, 1.0];
+        // the top and left cut off: only the white quadrant, stretched over the whole place
+        let fx = LayerEffects { trim: [16, 0, 0, 16], ..LayerEffects::NONE };
+        let out = drawn(&mut g, &pic, 32, 32, 64, 64, black, rect(0, 0, 64, 64), &fx);
+        for (x, y) in [(4, 4), (60, 4), (4, 60), (32, 32), (60, 60)] {
+            assert_eq!(px(&out, 64, x, y), (255, 255, 255), "({x}, {y}) is of the white quadrant");
+        }
+        // the top cut off: the bottom half (blue, white) fills it
+        let fx = LayerEffects { trim: [16, 0, 0, 0], ..LayerEffects::NONE };
+        let out = drawn(&mut g, &pic, 32, 32, 64, 64, black, rect(0, 0, 64, 64), &fx);
+        assert_eq!(px(&out, 64, 8, 4), (255, 0, 0), "blue at the top-left");
+        assert_eq!(px(&out, 64, 56, 60), (255, 255, 255), "white at the bottom-right");
+        // a trim that leaves nothing of the frame draws nothing
+        let fx = LayerEffects { trim: [0, 16, 0, 16], ..LayerEffects::NONE };
+        let out = drawn(&mut g, &pic, 32, 32, 64, 64, black, rect(0, 0, 64, 64), &fx);
+        assert_eq!(px(&out, 64, 32, 32), (0, 0, 0));
+    }
+
+    /// On the GPU, by hand (`cargo test --release -p cast-encode layer_cost -- --ignored --nocapture`): what eight
+    /// layers of 1920 × 1080 over a 1920 × 1080 canvas cost per frame, as the compositor draws them: plain, then with
+    /// every effect on (turned, masked, keyed, adjusted, trimmed).
+    #[test]
+    #[ignore]
+    fn layer_cost() {
+        let Some(mut g) = gpu() else { return };
+        let (w, h) = (1920, 1080);
+        let src = g.create_texture(w, h);
+        let canvas = g.create_texture(w, h);
+        let whole = rect(0, 0, w, h);
+        let all = LayerEffects {
+            trim: [24, 8, 8, 8],
+            rotation_deg: 7.0,
+            mask: LayerMask::Ellipse { feather: 4.0 },
+            chroma_key: Some(([0, 255, 0], 0.32)),
+            temperature: -4.0,
+            contrast: 6.0,
+        };
+        for (what, fx) in [("plain", LayerEffects::NONE), ("every effect", all), ("plain", LayerEffects::NONE), ("every effect", all)] {
+            let frame = |g: &mut GlContext| {
+                g.clear(canvas, w, h, [0.0, 0.0, 0.0, 1.0]).unwrap();
+                for _ in 0..8 {
+                    g.draw_layer(src, w, h, None, canvas, w, h, whole, 0.9, &fx).unwrap();
+                }
+            };
+            for _ in 0..30 {
+                frame(&mut g);
+            }
+            g.finish();
+            let n = 600;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                frame(&mut g);
+            }
+            g.finish();
+            eprintln!("8 layers, 1080p, {what}: {:.3} ms per frame", t.elapsed().as_secs_f64() * 1e3 / f64::from(n));
+        }
     }
 }

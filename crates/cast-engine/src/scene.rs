@@ -1,8 +1,9 @@
 //! Scenes: a recording of several sources at once, composed on the GPU. Each source has its own capture thread with a
 //! GL context that shares textures with the compositor's: it copies its newest frame into one of three textures of its
 //! own and marks it with a fence. The compositor, at the recording's frame rate and in the context the encoder works
-//! in, waits for those fences on the GPU, draws every layer onto the canvas (placed, cropped, with an opacity; bottom
-//! to top) and hands the canvas to the encoder as a frame. No frame goes through the CPU.
+//! in, waits for those fences on the GPU, draws every layer onto the canvas (placed, cropped and trimmed, turned,
+//! masked, chroma keyed, colour adjusted, with an opacity; bottom to top, one draw each) and hands the canvas to the
+//! encoder as a frame. No frame goes through the CPU.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
@@ -13,13 +14,20 @@ use cast_capture::video::{StreamFormat, VideoCapture, VideoSink};
 use cast_capture::ScreenCast;
 use cast_core::clock::monotonic_ns;
 use cast_core::{fourcc, tr, trf, Rect, Source, TextureFrame, VideoFrame};
+use cast_encode::gl::{LayerEffects, LayerMask};
 use cast_encode::{Fence, GlContext, ShareRoot};
 use serde::{Deserialize, Serialize};
 
 /// At most this many layers in a scene (each is a capture of its own).
 pub const MAX_LAYERS: usize = 8;
 
-/// One source of a scene and where it goes.
+/// The largest radius or feather of a mask, canvas pixels.
+pub const MAX_MASK_PX: f32 = 2000.0;
+/// No frame is this many pixels wide or tall: a trim that takes this much of a side leaves nothing of any picture.
+const MAX_FRAME_SIDE: u64 = 16384;
+
+/// One source of a scene and where it goes. Every effect is optional: a layer without them (the JSON of before) is
+/// drawn as it is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub source: Source,
@@ -31,10 +39,153 @@ pub struct Layer {
     /// 0 (invisible) to 1 (opaque).
     #[serde(default = "opaque")]
     pub opacity: f32,
+    /// Pixels cut from each side of what it shows (after `crop`), against the frame's real size when drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<Trim>,
+    /// Degrees clockwise around the centre of `place`, -360 to 360.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation: f32,
+    /// The shape it is cut to (the whole place when none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Mask>,
+    /// A colour that becomes transparent (a green screen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_key: Option<ChromaKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorAdjust>,
 }
 
 fn opaque() -> f32 {
     1.0
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// Pixels cut from each side of a layer's picture; a side left out cuts nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Trim {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+/// The shape a layer is cut to, in its place (it turns with it). Sizes in canvas pixels, 0 to [`MAX_MASK_PX`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "lowercase")]
+pub enum Mask {
+    /// The place's rectangle, its corners rounded by `radius`, its edges soft over `feather`.
+    Rect {
+        #[serde(default)]
+        radius: f32,
+        #[serde(default)]
+        feather: f32,
+    },
+    /// The ellipse that fills the place, its edge soft over `feather`.
+    Ellipse {
+        #[serde(default)]
+        feather: f32,
+    },
+    /// A linear fade to transparent toward `angle` degrees (0: the right, 90, the default: the bottom), over the last
+    /// `feather` pixels before the far edge (0: across the whole layer).
+    Gradient {
+        #[serde(default = "toward_the_bottom")]
+        angle: f32,
+        #[serde(default)]
+        feather: f32,
+    },
+}
+
+fn toward_the_bottom() -> f32 {
+    90.0
+}
+
+/// Pixels near `color` become transparent, with a soft edge, and lose its tint at the edges (spill).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChromaKey {
+    /// Red, green, blue.
+    pub color: [u8; 3],
+    /// How far from the colour a pixel still goes, 0 to 1.
+    #[serde(default = "key_tolerance")]
+    pub tolerance: f32,
+}
+
+fn key_tolerance() -> f32 {
+    0.3
+}
+
+/// A colour adjustment, each -100 to 100 (0: none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorAdjust {
+    /// Toward red (warmer) or blue (cooler).
+    pub temperature: f32,
+    /// Around mid-grey: -100 is flat grey, 100 twice the contrast.
+    pub contrast: f32,
+}
+
+impl Layer {
+    /// A layer of `source` at `place`, as it is (no crop, opaque, no effect).
+    pub fn plain(source: Source, place: Rect) -> Layer {
+        Layer { source, place, crop: None, opacity: 1.0, trim: None, rotation: 0.0, mask: None, chroma_key: None, color: None }
+    }
+
+    /// The effects as the compositor draws them.
+    pub fn effects(&self) -> LayerEffects {
+        let t = self.trim.unwrap_or_default();
+        LayerEffects {
+            trim: [t.top, t.right, t.bottom, t.left],
+            rotation_deg: self.rotation,
+            mask: match self.mask {
+                None => LayerMask::None,
+                Some(Mask::Rect { radius, feather }) => LayerMask::Rect { radius, feather },
+                Some(Mask::Ellipse { feather }) => LayerMask::Ellipse { feather },
+                Some(Mask::Gradient { angle, feather }) => LayerMask::Gradient { angle_deg: angle, feather },
+            },
+            chroma_key: self.chroma_key.map(|k| (k.color, k.tolerance)),
+            temperature: self.color.map_or(0.0, |c| c.temperature),
+            contrast: self.color.map_or(0.0, |c| c.contrast),
+        }
+    }
+
+    /// Refuses effects the compositor cannot draw (out of range, not numbers, a trim that leaves nothing).
+    fn check_effects(&self) -> Result<(), String> {
+        if !(-360.0..=360.0).contains(&self.rotation) {
+            return Err(tr("A layer's rotation goes from -360 to 360 degrees").into());
+        }
+        let px = |v: f32| (0.0..=MAX_MASK_PX).contains(&v);
+        match self.mask {
+            Some(Mask::Rect { radius, feather }) if !px(radius) || !px(feather) => {
+                return Err(tr("A layer's mask radius and feather go from 0 to 2000 px").into())
+            }
+            Some(Mask::Ellipse { feather }) | Some(Mask::Gradient { feather, .. }) if !px(feather) => {
+                return Err(tr("A layer's mask radius and feather go from 0 to 2000 px").into())
+            }
+            Some(Mask::Gradient { angle, .. }) if !(-360.0..=360.0).contains(&angle) => {
+                return Err(tr("A layer's mask angle goes from -360 to 360 degrees").into())
+            }
+            _ => {}
+        }
+        if self.chroma_key.is_some_and(|k| !(0.0..=1.0).contains(&k.tolerance)) {
+            return Err(tr("A layer's chroma key tolerance goes from 0 to 1").into());
+        }
+        if self.color.is_some_and(|c| !(-100.0..=100.0).contains(&c.temperature) || !(-100.0..=100.0).contains(&c.contrast)) {
+            return Err(tr("A layer's temperature and contrast go from -100 to 100").into());
+        }
+        if let Some(t) = self.trim {
+            // against what is known of the picture now (the crop, an area's size); the frame decides the rest when drawn
+            let (w, h) = layer_crop(&self.source, self.crop)
+                .flatten()
+                .map_or((MAX_FRAME_SIDE, MAX_FRAME_SIDE), |c| (u64::from(c.width).min(MAX_FRAME_SIDE), u64::from(c.height).min(MAX_FRAME_SIDE)));
+            if u64::from(t.left) + u64::from(t.right) >= w || u64::from(t.top) + u64::from(t.bottom) >= h {
+                return Err(tr("A layer's trim must leave part of its picture").into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What a recording shows when it is more than one source: a canvas of the recording's size and its layers.
@@ -66,16 +217,22 @@ impl Scene {
             if !(0.0..=1.0).contains(&l.opacity) {
                 return Err(tr("A layer's opacity goes from 0 to 1").into());
             }
+            l.check_effects()?;
         }
         Ok(())
     }
 }
 
-/// What the compositor draws into: the encoder's side of a scene (the recording's video state). Runs on the
-/// compositor's thread.
+/// What the compositor draws into: the encoder's side of a scene (the recording's video state), or the preview's.
+/// Runs on the compositor's thread.
 pub trait SceneSink: VideoSink {
     /// The GL context the canvas is drawn in (the encoder's, once it is open), current on this thread.
     fn gl(&mut self) -> Option<&mut GlContext>;
+
+    /// Whether a canvas is wanted at `now_ns` (a preview nobody looks at wants none: nothing is drawn for it).
+    fn wanted(&self, _now_ns: u64) -> bool {
+        true
+    }
 }
 
 /// A texture of one layer, in the share group.
@@ -447,7 +604,7 @@ impl SceneCapture {
     }
 
     /// Stops the captures no scene on the air draws from (their textures stay: the compositor may have read them).
-    fn prune(&mut self) {
+    pub(crate) fn prune(&mut self) {
         let used: Vec<usize> = {
             let p = lock(&self.program);
             p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i).collect()
@@ -516,7 +673,7 @@ fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[(usize, Optio
     for (layer, slot) in layers {
         let Some(Some(b)) = frames.iter().find(|(i, _)| i == slot).map(|(_, b)| *b) else { continue };
         let Some(crop) = layer_crop(&layer.source, layer.crop) else { continue };
-        if let Err(e) = gl.draw_layer(b.tex, b.width, b.height, crop, target, w, h, layer.place, layer.opacity) {
+        if let Err(e) = gl.draw_layer(b.tex, b.width, b.height, crop, target, w, h, layer.place, layer.opacity, &layer.effects()) {
             eprintln!("{}: {e}", tr("scene"));
         }
     }
@@ -549,6 +706,10 @@ fn compose(
         }
         // a late tick goes on from now (no burst of frames to catch up)
         next = (next + step).max(now.saturating_sub(step) + step);
+        // nothing is drawn for nobody (the captures go on: their newest frame is drawn when it is wanted again)
+        if !sink.wanted(now) {
+            continue;
+        }
         let p = lock(program).clone();
         let slots = lock(shared).clone();
         let Some(gl) = sink.gl() else {
@@ -596,7 +757,7 @@ fn compose(
                         .and_then(|_| {
                             for (new, part, place, alpha) in transition_draws(*t, a, w, h) {
                                 let src = if new { tex[2] } else { tex[1] };
-                                gl.draw_layer(src, w, h, Some(part), tex[0], w, h, place, alpha).map_err(|e| e.0)?;
+                                gl.draw_layer(src, w, h, Some(part), tex[0], w, h, place, alpha, &LayerEffects::NONE).map_err(|e| e.0)?;
                             }
                             Ok(())
                         })
@@ -623,9 +784,10 @@ fn compose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn layer(x: u32, y: u32, w: u32, h: u32) -> Layer {
-        Layer { source: Source::Monitor { connector: "DP-1".into() }, place: Rect { x, y, width: w, height: h }, crop: None, opacity: 1.0 }
+        Layer::plain(Source::Monitor { connector: "DP-1".into() }, Rect { x, y, width: w, height: h })
     }
 
     #[test]
@@ -659,6 +821,113 @@ mod tests {
         .unwrap();
         assert_eq!(s.layers[0].opacity, 1.0);
         assert!(s.layers[0].crop.is_none());
+    }
+
+    #[test]
+    fn layer_effects_come_in_the_apps_json_and_old_json_still_reads() {
+        let monitor = json!({"kind": "monitor", "connector": "DP-1"});
+        let place = json!({"x": 0, "y": 0, "width": 640, "height": 360});
+        // the JSON of before: no effect at all, drawn as it is, written back the same
+        let old = json!({"source": monitor, "place": place, "opacity": 0.5});
+        let l: Layer = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(
+            l,
+            Layer { opacity: 0.5, ..Layer::plain(Source::Monitor { connector: "DP-1".into() }, Rect { x: 0, y: 0, width: 640, height: 360 }) }
+        );
+        assert_eq!(l.effects(), LayerEffects::NONE);
+        assert_eq!(serde_json::to_value(&l).unwrap(), json!({"source": monitor, "place": place, "crop": null, "opacity": 0.5}));
+        // every effect, as the app sends them
+        let l: Layer = serde_json::from_value(json!({
+            "source": monitor, "place": place,
+            "trim": {"top": 24, "right": 0, "bottom": 0, "left": 0},
+            "rotation": -12.5,
+            "mask": {"shape": "rect", "radius": 6, "feather": 0},
+            "chroma_key": {"color": [0, 255, 0], "tolerance": 0.32},
+            "color": {"temperature": -4, "contrast": 6}
+        }))
+        .unwrap();
+        assert_eq!(l.trim, Some(Trim { top: 24, ..Trim::default() }));
+        assert_eq!(l.mask, Some(Mask::Rect { radius: 6.0, feather: 0.0 }));
+        assert_eq!(l.chroma_key, Some(ChromaKey { color: [0, 255, 0], tolerance: 0.32 }));
+        assert_eq!(l.color, Some(ColorAdjust { temperature: -4.0, contrast: 6.0 }));
+        let fx = l.effects();
+        assert_eq!(fx.trim, [24, 0, 0, 0], "top, right, bottom, left");
+        assert_eq!(fx.rotation_deg, -12.5);
+        assert_eq!(fx.mask, LayerMask::Rect { radius: 6.0, feather: 0.0 });
+        assert_eq!(fx.chroma_key, Some(([0, 255, 0], 0.32)));
+        assert_eq!((fx.temperature, fx.contrast), (-4.0, 6.0));
+        // and it goes back out as it came in
+        let again: Layer = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
+        assert_eq!(again, l);
+        // the other masks, nulls, and what may be left out
+        let mask = |v: serde_json::Value| serde_json::from_value::<Mask>(v).unwrap();
+        assert_eq!(mask(json!({"shape": "ellipse", "feather": 4})), Mask::Ellipse { feather: 4.0 });
+        assert_eq!(mask(json!({"shape": "gradient", "angle": 90, "feather": 0})), Mask::Gradient { angle: 90.0, feather: 0.0 });
+        assert_eq!(mask(json!({"shape": "gradient"})), Mask::Gradient { angle: 90.0, feather: 0.0 });
+        assert_eq!(mask(json!({"shape": "rect"})), Mask::Rect { radius: 0.0, feather: 0.0 });
+        assert!(serde_json::from_value::<Mask>(json!({"shape": "star"})).is_err());
+        let l: Layer =
+            serde_json::from_value(json!({"source": monitor, "place": place, "mask": null, "chroma_key": null, "color": null, "trim": {"left": 8}}))
+                .unwrap();
+        assert_eq!((l.mask, l.chroma_key, l.color), (None, None, None));
+        assert_eq!(l.effects().trim, [0, 0, 0, 8]);
+        assert_eq!(serde_json::from_value::<ColorAdjust>(json!({"contrast": 10})).unwrap(), ColorAdjust { temperature: 0.0, contrast: 10.0 });
+        // a key colour is three bytes
+        assert!(serde_json::from_value::<ChromaKey>(json!({"color": [0, 300, 0], "tolerance": 0.3})).is_err());
+        assert!(serde_json::from_value::<ChromaKey>(json!({"color": [0, 255], "tolerance": 0.3})).is_err());
+    }
+
+    #[test]
+    fn effects_out_of_range_are_refused_with_a_reason() {
+        let ok = Scene { width: 1280, height: 720, layers: vec![layer(0, 0, 640, 360)] };
+        let with = |l: Layer| Scene { layers: vec![l], ..ok.clone() };
+        let good = Layer {
+            trim: Some(Trim { top: 24, right: 0, bottom: 0, left: 0 }),
+            rotation: 360.0,
+            mask: Some(Mask::Rect { radius: 2000.0, feather: 0.0 }),
+            chroma_key: Some(ChromaKey { color: [0, 255, 0], tolerance: 1.0 }),
+            color: Some(ColorAdjust { temperature: -100.0, contrast: 100.0 }),
+            ..layer(0, 0, 640, 360)
+        };
+        assert_eq!(with(good.clone()).check(), Ok(()));
+        let rotation = tr("A layer's rotation goes from -360 to 360 degrees");
+        let mask = tr("A layer's mask radius and feather go from 0 to 2000 px");
+        let angle = tr("A layer's mask angle goes from -360 to 360 degrees");
+        let key = tr("A layer's chroma key tolerance goes from 0 to 1");
+        let color = tr("A layer's temperature and contrast go from -100 to 100");
+        let trim = tr("A layer's trim must leave part of its picture");
+        let t = |top, right, bottom, left| Some(Trim { top, right, bottom, left });
+        let area = Source::Area { connector: "DP-1".into(), x: 0, y: 0, width: 400, height: 300 };
+        for (bad, why) in [
+            (Layer { rotation: 360.5, ..good.clone() }, rotation),
+            (Layer { rotation: -400.0, ..good.clone() }, rotation),
+            (Layer { rotation: f32::NAN, ..good.clone() }, rotation),
+            (Layer { rotation: f32::INFINITY, ..good.clone() }, rotation),
+            (Layer { mask: Some(Mask::Rect { radius: 2000.5, feather: 0.0 }), ..good.clone() }, mask),
+            (Layer { mask: Some(Mask::Rect { radius: 0.0, feather: -1.0 }), ..good.clone() }, mask),
+            (Layer { mask: Some(Mask::Ellipse { feather: f32::NAN }), ..good.clone() }, mask),
+            (Layer { mask: Some(Mask::Gradient { angle: 90.0, feather: 2001.0 }), ..good.clone() }, mask),
+            (Layer { mask: Some(Mask::Gradient { angle: 720.0, feather: 0.0 }), ..good.clone() }, angle),
+            (Layer { mask: Some(Mask::Gradient { angle: f32::NAN, feather: 0.0 }), ..good.clone() }, angle),
+            (Layer { chroma_key: Some(ChromaKey { color: [0, 255, 0], tolerance: 1.01 }), ..good.clone() }, key),
+            (Layer { chroma_key: Some(ChromaKey { color: [0, 255, 0], tolerance: -0.1 }), ..good.clone() }, key),
+            (Layer { chroma_key: Some(ChromaKey { color: [0, 255, 0], tolerance: f32::NAN }), ..good.clone() }, key),
+            (Layer { color: Some(ColorAdjust { temperature: 101.0, contrast: 0.0 }), ..good.clone() }, color),
+            (Layer { color: Some(ColorAdjust { temperature: 0.0, contrast: -100.5 }), ..good.clone() }, color),
+            (Layer { color: Some(ColorAdjust { temperature: f32::NEG_INFINITY, contrast: 0.0 }), ..good.clone() }, color),
+            // a trim that leaves nothing: of the crop, of an area, of any picture at all
+            (Layer { crop: Some(Rect { x: 0, y: 0, width: 100, height: 100 }), trim: t(0, 50, 0, 50), ..good.clone() }, trim),
+            (Layer { crop: Some(Rect { x: 0, y: 0, width: 100, height: 100 }), trim: t(100, 0, 0, 0), ..good.clone() }, trim),
+            (Layer { source: area.clone(), trim: t(150, 0, 150, 0), ..good.clone() }, trim),
+            (Layer { trim: t(0, u32::MAX, 0, u32::MAX), ..good.clone() }, trim),
+            (Layer { trim: t(16384, 0, 0, 0), ..good.clone() }, trim),
+        ] {
+            assert_eq!(with(bad.clone()).check(), Err(why.to_string()), "{bad:?}");
+        }
+        // what the crop or the area leaves room for passes
+        assert_eq!(with(Layer { crop: Some(Rect { x: 0, y: 0, width: 100, height: 100 }), trim: t(0, 49, 0, 50), ..good.clone() }).check(), Ok(()));
+        assert_eq!(with(Layer { source: area, trim: t(0, 199, 0, 200), ..good.clone() }).check(), Ok(()));
+        assert_eq!(with(Layer { trim: t(4000, 0, 0, 0), ..good }).check(), Ok(()), "a monitor's size is known when it is drawn");
     }
 
     #[test]
