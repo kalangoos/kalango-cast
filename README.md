@@ -179,9 +179,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Testado**: testes de unidade e de integração com o serviço de verdade num socket (inclusive pelo caminho real da
   janela: registro, `live.start` pela conexão registrada, perguntas pelo `call()`); os testes `#[ignore]` das legendas
   usam o modelo de voz real (`KALANGO_AGENTE=… KALANGO_CAST_FALA=… KALANGO_CAST_RUNAWAY=… KALANGO_CAST_CORPUS=… cargo
-  test -p kalango-cast-app captions -- --ignored`). O 7º crítico fez uma transmissão para um `ffmpeg -listen` local
-  com os binários de verdade num Xvfb (som desligado) e achou a transmissão acabando sozinha aos 15 s — corrigido e
-  coberto pelo teste do caminho real da janela; essa transmissão de ponta a ponta não foi repetida depois.
+  test -p kalango-cast-app captions -- --ignored`). De ponta a ponta, com os binários de verdade num Xvfb (a janela
+  iniciando o próprio `kalango-castd`, um ScreenCast de teste num barramento privado, gravação pedida pelo RPC com
+  som desligado, "Ir ao ar" clicado na janela, um `ffmpeg -listen` local como plataforma): a transmissão ficou no ar
+  enquanto a janela respondia (o `ffmpeg` recebeu 64,8 s) e, com a janela congelada (SIGSTOP), acabou 16 s depois
+  com o motivo no `live.status` e na página.
 
 ## Usar
 
