@@ -2,15 +2,16 @@
 //! child process (no shell: the program and its arguments are passed as they are, the socket is the user-owned one
 //! in `$XDG_RUNTIME_DIR`), and stop it when the app exits, but only if the app started it.
 
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cast_core::{tr, trf};
-use serde_json::json;
 
 use crate::client;
+use crate::model::Msg;
 
 /// The environment variable that points at the daemon's program (for development and tests).
 pub const CASTD_ENV: &str = "KALANGO_CASTD";
@@ -20,9 +21,11 @@ const START_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a daemon gets to finish its recording after SIGTERM before it is killed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// Whether a daemon answers on `socket`.
+/// Whether a daemon answers on `socket` (`record.status`: it answers at once, where `capabilities` first probes the
+/// encoders, which takes a good part of a second the app would wait before it registers as the consent handler).
+#[cfg(test)]
 pub fn is_running(socket: &Path) -> bool {
-    client::call(socket, "capabilities", json!({}), Duration::from_secs(2)).is_ok()
+    client::probe(socket, None, Duration::from_secs(2)).is_some()
 }
 
 /// Looks for the daemon's program: `$KALANGO_CASTD`, then next to this program, then the directories of `$PATH`.
@@ -67,16 +70,17 @@ const READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// before the daemon is protected), then closes its writing side. If the byte does not come within `ready_timeout`
 /// (a stand-in or a daemon that is not ours), no secret is ever created or sent and the result is `None`: the
 /// consent then stays on the daemon's terminal. The secret is in neither the environment, the arguments, nor any file;
-/// the parent keeps it in memory only.
-pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io::Result<(Child, Option<String>)> {
+/// the parent keeps it in memory only. With the secret comes the parent's end of the pair, which the app keeps open for
+/// as long as it lives (close-on-exec, so no other child of it holds it): the daemon stops when it closes, which is how
+/// a daemon whose app crashed or was killed goes away instead of holding every request with nobody to ask.
+pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io::Result<(Child, Option<(String, UnixStream)>)> {
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
     let (mut parent, child_end) = UnixStream::pair()?;
     cmd.arg("--secret-fd").arg(SECRET_FD.to_string());
     // its standard input (posix_spawn puts it there: no fork, no code of ours in the child before exec)
     cmd.stdin(Stdio::from(std::os::fd::OwnedFd::from(child_end)));
     let child = cmd.spawn();
-    // our copy of the child's end goes with the Command's stdin now (the handshake reads our end only)
+    // our copy of the child's end goes with the Command's stdin now: only the pair's parent end stays with the app
     cmd.stdin(Stdio::null());
     let child = child?;
     parent.set_read_timeout(Some(ready_timeout))?;
@@ -90,7 +94,7 @@ pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io:
     let secret = new_secret()?;
     parent.write_all(secret.as_bytes())?;
     parent.shutdown(std::net::Shutdown::Write)?;
-    Ok((child, Some(secret)))
+    Ok((child, Some((secret, parent))))
 }
 
 /// The service as the app sees it; dropping it stops the daemon if the app started it.
@@ -99,12 +103,24 @@ pub struct Service {
     /// The consent-handler secret of the daemon we spawned, if it said it was ready (memory only; never logged or
     /// written). None: no handler, consent stays on the daemon's terminal.
     secret: Option<String>,
+    /// Our end of the secret's socket pair, open while the app lives: the daemon we started stops when it closes.
+    owner: Option<UnixStream>,
+    /// The service's process (pid and start): the one every connection of the app must reach (the child we started,
+    /// which we do not reap while it lives, so its pid is never another's; or the daemon found running, as it was then).
+    daemon: Option<(u32, u64)>,
 }
 
 impl Service {
     /// The secret to register as the consent handler with (only for a daemon this app spawned).
+    #[cfg(test)]
     pub fn secret(&self) -> Option<&str> {
         self.secret.as_deref()
+    }
+
+    /// Who the service is: its process, which every connection of the app must reach, and the secret (only for a
+    /// daemon this app started; one it did not start gets none).
+    pub fn credential(&self) -> client::Trust {
+        client::Trust { daemon: self.daemon, secret: self.secret.clone().filter(|_| self.child.is_some()) }
     }
 
     /// Whether this app started the daemon (and so stops it on exit).
@@ -114,26 +130,26 @@ impl Service {
 
     /// Uses the daemon on `socket` if there is one, otherwise starts `binary` on it and waits until it answers.
     pub fn ensure_running(socket: &Path, binary: Option<&Path>) -> Result<Service, String> {
-        if is_running(socket) {
-            return Ok(Service { child: None, secret: None });
+        if let Some(found) = client::probe(socket, None, Duration::from_secs(2)) {
+            // a daemon the app did not start: the one that answered now is the one it talks to from now on
+            return Ok(Service { child: None, secret: None, owner: None, daemon: Some(found) });
         }
         let binary = binary.ok_or_else(|| tr("kalango-castd was not found: install it next to this app or set KALANGO_CASTD").to_string())?;
         let mut cmd = Command::new(binary);
-        cmd.arg("--socket").arg(socket).stdout(Stdio::null());
-        // a process group of its own: the terminal the app was started from closing (SIGHUP to the app's group) or a
-        // Ctrl+C there reaches the app, which finishes the recording and then stops this service; never the service
-        // alone, mid-recording
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        // its messages go to a file the person owns, next to the socket's folder (never to a terminal we do not own)
-        match log_file(socket) {
-            Some(f) => cmd.stderr(Stdio::from(f)),
-            None => cmd.stderr(Stdio::null()),
-        };
-        let (mut child, secret) = spawn_with_secret(&mut cmd, READY_TIMEOUT).map_err(|e| format!("{}: {e}", binary.display()))?;
+        cmd.arg("--socket").arg(socket);
+        as_service(&mut cmd, socket);
+        let (mut child, handshake) = spawn_with_secret(&mut cmd, READY_TIMEOUT).map_err(|e| format!("{}: {e}", binary.display()))?;
+        let (secret, owner) = handshake.map_or((None, None), |(s, o)| (Some(s), Some(o)));
         let end = Instant::now() + START_TIMEOUT;
         loop {
-            if is_running(socket) {
-                return Ok(Service { child: Some(child), secret });
+            if let Some(answered) = client::probe(socket, Some(child.id()), Duration::from_secs(2)) {
+                // our own child, or somebody else who took the socket's place: never trusted as the service
+                if answered.0 == child.id() && client::process_start(child.id()) == Some(answered.1) {
+                    return Ok(Service { child: Some(child), secret, owner, daemon: Some(answered) });
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(client::impostor().message());
             }
             if let Ok(Some(status)) = child.try_wait() {
                 let how = match (status.code(), status.signal()) {
@@ -155,12 +171,40 @@ impl Service {
         }
     }
 
+    /// Starts (or finds) the daemon on `socket`, then makes it known to the event connection at once, with the secret
+    /// when the app started it: the app registers as the consent handler right after the daemon answers (a daemon the
+    /// app started holds every recording request until then, and never prints their codes). Blocking: run it off the
+    /// main loop. The service goes to `slot`; the message is what the window is told.
+    pub fn bring_up(socket: &Path, binary: Option<&Path>, cred: &client::Credential, slot: &std::sync::Mutex<Option<Service>>) -> Msg {
+        match Service::ensure_running(socket, binary) {
+            Ok(svc) => {
+                crate::say!(
+                    "kalango-cast-app: {}",
+                    if svc.started_by_app() { "started kalango-castd (stopped when the app exits)" } else { "using the running kalango-castd" }
+                );
+                // the handler secret is kept in memory only, and the event connection goes with it now
+                cred.set(svc.credential());
+                if let Ok(mut s) = slot.lock() {
+                    *s = Some(svc);
+                }
+                Msg::DaemonReady
+            }
+            Err(e) => {
+                // no daemon of ours: the event connection still tries (one may be started later), with no secret
+                cred.set(client::Trust::default());
+                Msg::DaemonUnavailable(e)
+            }
+        }
+    }
+
     /// Stops the daemon if the app started it: SIGTERM (it finishes the recording and removes its socket), then a
     /// kill if it does not leave in time.
     pub fn stop(&mut self) {
         let Some(mut child) = self.child.take() else { return };
         // SAFETY: kill(2) with the pid of our own live child and a plain signal number.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        // (letting go of our end of the pair says the same: the daemon stops when its app is gone)
+        drop(self.owner.take());
         let end = Instant::now() + STOP_TIMEOUT;
         while Instant::now() < end {
             if matches!(child.try_wait(), Ok(Some(_))) {
@@ -177,6 +221,20 @@ impl Drop for Service {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// How the service's process is started (its standard input is the secret's pair, given by [`spawn_with_secret`]).
+fn as_service(cmd: &mut Command, socket: &Path) {
+    cmd.stdout(Stdio::null());
+    // a process group of its own: the terminal the app was started from closing (SIGHUP to the app's group) or a
+    // Ctrl+C there reaches the app, which finishes the recording and then stops this service; never the service
+    // alone, mid-recording. (The app still owns it: the service stops when the app's end of the pair closes.)
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    // its messages go to a file the person owns, next to the socket's folder (never to a terminal we do not own)
+    match log_file(socket) {
+        Some(f) => cmd.stderr(Stdio::from(f)),
+        None => cmd.stderr(Stdio::null()),
+    };
 }
 
 fn log_path(socket: &Path) -> PathBuf {
@@ -201,6 +259,7 @@ mod tests {
     }
     use super::*;
     use cast_engine::rpc::{self, Daemon};
+    use serde_json::json;
     use std::sync::Arc;
 
     fn scratch(name: &str) -> PathBuf {
@@ -246,29 +305,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The service the app starts has a process group of its own: the SIGHUP or the Ctrl+C of the app's terminal (sent
-    /// to the app's group) reaches the app, which finishes the recording first; never the service alone.
-    #[test]
-    fn the_service_gets_a_process_group_of_its_own() {
-        let dir = scratch("own-group");
-        let sock = dir.join("kalango").join("cast.sock");
-        let seen = dir.join("pgid");
-        // a stand-in that writes its process group and its pid, then exits (a daemon that cannot start)
-        let bin = dir.join("castd");
-        std::fs::write(&bin, format!("#!/bin/bash\nread -r _ _ _ _ pgid _ < /proc/$$/stat; echo \"$pgid $$\" > {}\nexit 1\n", seen.display()))
-            .unwrap();
-        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        assert!(Service::ensure_running(&sock, Some(&bin)).is_err());
-        let text = std::fs::read_to_string(&seen).unwrap();
-        let (pgid, pid) = text.trim().split_once(' ').unwrap();
-        assert_eq!(pgid, pid, "the leader of its own group: {text}");
-        // SAFETY: getpgrp has no preconditions
-        assert_ne!(pgid.parse::<i32>().unwrap(), unsafe { libc::getpgrp() }, "not the app's group");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A stand-in daemon in bash: reads fd 3 before saying ready (to see whether anything was written early), says ready
-    /// (or not), reads the secret, then waits so /proc can be inspected.
+    /// A stand-in daemon in bash: reads its end of the pair (its standard input) before saying ready (to see whether
+    /// anything was written early), says ready (or not), reads the secret, then waits so /proc can be inspected.
     fn stand_in(dir: &std::path::Path, say_ready: bool) -> Command {
         let script = if say_ready {
             r#"read -t 0.4 -n 64 early; echo -n "${#early}" > "$0.early"; printf R >&0; read -n 64 got; echo -n "$got" > "$0"; sleep 30; :"#
@@ -297,8 +335,8 @@ mod tests {
     #[test]
     fn the_secret_is_sent_only_after_ready_and_is_nowhere_else() {
         let dir = scratch("handshake");
-        let (mut child, secret) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
-        let secret = secret.expect("the daemon said ready");
+        let (child, handshake) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
+        let (secret, owner) = handshake.expect("the daemon said ready");
         assert_eq!(secret.len(), 64);
         // nothing had been written to the daemon's end before it said ready
         assert_eq!(wait_for(&dir.join("seen.early")), "0");
@@ -315,9 +353,50 @@ mod tests {
         assert!(!has(&cmdline), "not in the arguments");
         assert!(!has(&environ), "not in the environment");
         assert!(String::from_utf8_lossy(&cmdline).contains("--secret-fd"));
+        // the app keeps the secret with this very daemon's pid (the only process it goes to), never its own
+        let pid = child.id();
+        let started = client::process_start(pid).unwrap();
+        let svc = Service { child: Some(child), secret: Some(secret.clone()), owner: Some(owner), daemon: Some((pid, started)) };
+        assert_eq!(svc.credential(), client::Trust { daemon: Some((pid, started)), secret: Some(secret.clone()) });
+        assert_ne!(pid, std::process::id());
+        let found = Service { child: None, secret: Some(secret.clone()), owner: None, daemon: Some((pid, started)) };
+        assert_eq!(found.credential().secret, None, "no daemon of ours: no secret");
+        let mut svc = svc;
+        let mut child = svc.child.take().expect("the stand-in");
         let (mut c2, s2) = spawn_with_secret(Command::new("/bin/sleep").arg("30"), Duration::from_millis(100)).unwrap();
         assert!(s2.is_none());
         let _ = (child.kill(), child.wait(), c2.kill(), c2.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon the app just started must be the one that answers at the socket: when another process answers there
+    /// (it took the path while our child did not bind it), the app refuses it as its service, gives it no secret and stops
+    /// its child; the reason is said.
+    #[test]
+    fn a_process_that_answers_in_place_of_the_child_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("not-the-child");
+        let sock = dir.join("kalango").join("cast.sock");
+        // our "daemon": says ready, takes the secret, and stays without ever binding the socket
+        let child = dir.join("castd-stand-in.sh");
+        std::fs::write(&child, "#!/bin/bash\nprintf R >&0\ncat >/dev/null\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // the other process: a daemon in this test process, which takes the path a moment after the child started
+        let impostor = {
+            let sock = sock.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                let listener = rpc::bind(&sock).unwrap();
+                let d = Arc::new(Daemon::default());
+                std::thread::spawn(move || d.serve(listener));
+            })
+        };
+        let t = Instant::now();
+        let r = Service::ensure_running(&sock, Some(&child));
+        impostor.join().unwrap();
+        let e = r.err().expect("another process at the socket is never the service");
+        assert_eq!(e, client::impostor().message());
+        assert!(t.elapsed() < START_TIMEOUT, "refused as soon as it answered: {:?}", t.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -335,10 +414,13 @@ mod tests {
         // SAFETY: registers a plain function that only adds to an atomic counter (it is safe to run in any thread)
         assert_eq!(unsafe { libc::pthread_atfork(Some(count_fork), None, None) }, 0);
         let dir = scratch("no-fork");
+        // started as the service is (its own process group, its messages to the log)
+        let mut cmd = stand_in(&dir, true);
+        as_service(&mut cmd, &dir.join("kalango").join("cast.sock"));
         let before = FORKS.load(std::sync::atomic::Ordering::SeqCst);
-        let (mut child, secret) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
+        let (mut child, handshake) = spawn_with_secret(&mut cmd, Duration::from_secs(5)).unwrap();
         assert_eq!(FORKS.load(std::sync::atomic::Ordering::SeqCst), before, "no fork: the fork handlers never ran");
-        let secret = secret.expect("the daemon said ready");
+        let (secret, _owner) = handshake.expect("the daemon said ready");
         let end = Instant::now() + Duration::from_secs(5);
         while std::fs::read_to_string(dir.join("seen")).map(|s| s.is_empty()).unwrap_or(true) {
             assert!(Instant::now() < end, "the daemon never got the secret");
@@ -346,6 +428,27 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(dir.join("seen")).unwrap(), secret, "the secret reached it, on its standard input");
         let _ = (child.kill(), child.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The service the app starts has a process group of its own: the SIGHUP or the Ctrl+C of the app's terminal (sent
+    /// to the app's group) reaches the app, which finishes the recording first; never the service alone.
+    #[test]
+    fn the_service_gets_a_process_group_of_its_own() {
+        let dir = scratch("own-group");
+        let sock = dir.join("kalango").join("cast.sock");
+        let seen = dir.join("pgid");
+        // a stand-in that writes its process group and its pid, then exits (a daemon that cannot start)
+        let bin = dir.join("castd");
+        std::fs::write(&bin, format!("#!/bin/bash\nread -r _ _ _ _ pgid _ < /proc/$$/stat; echo \"$pgid $$\" > {}\nexit 1\n", seen.display()))
+            .unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(Service::ensure_running(&sock, Some(&bin)).is_err());
+        let text = std::fs::read_to_string(&seen).unwrap();
+        let (pgid, pid) = text.trim().split_once(' ').unwrap();
+        assert_eq!(pgid, pid, "the leader of its own group: {text}");
+        // SAFETY: getpgrp has no preconditions
+        assert_ne!(pgid.parse::<i32>().unwrap(), unsafe { libc::getpgrp() }, "not the app's group");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -396,6 +499,107 @@ mod tests {
         assert!(std::fs::read(format!("/proc/{pid}/environ")).is_err(), "environ is closed to other processes");
         s.stop();
         assert!(!is_running(&sock), "stopped with the app");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run of exactly 32 hex digits in `text` (an approval code).
+    fn code_in(text: &str) -> Option<String> {
+        text.split(|c: char| !c.is_ascii_hexdigit()).find(|w| w.len() == 32).map(str::to_string)
+    }
+
+    /// The race a blind critic found, with the real daemon and the app's own start-up code (`spawn_events` first, then
+    /// `bring_up`, as the window does): another program asks to record the moment the daemon answers, before the app has
+    /// registered, while a third reads the daemon's log (`castd.log`, which any program of the person can read) as fast as
+    /// it can. No code ever reaches the log, the app registers at its first attempt, and the request reaches the app's
+    /// dialog (another program's). The request is denied, so nothing ever reaches the compositor. Needs a built
+    /// `kalango-castd`: `KALANGO_CASTD=target/debug/kalango-castd cargo test -p kalango-cast-app -- --ignored`.
+    #[test]
+    #[ignore = "needs KALANGO_CASTD (a built kalango-castd)"]
+    fn a_request_racing_the_apps_start_reaches_its_dialog_and_no_code_reaches_the_log() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let bin = find_binary().expect("set KALANGO_CASTD");
+        let dir = scratch("race");
+        let sock = dir.join("kalango").join("cast.sock");
+        let log = log_path(&sock);
+        let stop = Arc::new(AtomicBool::new(false));
+        // the reader of the log
+        let reader = {
+            let (log, stop) = (log.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    if let Some(code) = std::fs::read_to_string(&log).ok().as_deref().and_then(code_in) {
+                        return (Some(code), reads);
+                    }
+                    reads += 1;
+                }
+                (None, reads)
+            })
+        };
+        // the program that asks the moment the socket answers
+        let asker = {
+            let (sock, path) = (sock.clone(), dir.join("asked.mp4"));
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Ok(mut s) = UnixStream::connect(&sock) {
+                        let params = json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": path, "desktop_audio": false, "mic": false});
+                        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.start", "params": params})).unwrap();
+                        let asked = Instant::now();
+                        let mut line = String::new();
+                        BufReader::new(s).read_line(&mut line).unwrap();
+                        return (serde_json::from_str::<serde_json::Value>(&line).unwrap(), asked.elapsed());
+                    }
+                    assert!(Instant::now() < end, "the daemon never answered");
+                    std::thread::yield_now();
+                }
+            })
+        };
+        // the app: the event connection first (it waits), then the service
+        let (tx, rx) = async_channel::unbounded();
+        let cred = client::Credential::default();
+        let link = client::spawn_events(sock.clone(), tx, cred.clone());
+        let slot = std::sync::Mutex::new(None);
+        let t0 = Instant::now();
+        let ready = Service::bring_up(&sock, Some(&bin), &cred, &slot);
+        let up = t0.elapsed();
+        assert!(matches!(ready, Msg::DaemonReady), "{ready:?}");
+        assert!(slot.lock().unwrap().as_ref().is_some_and(Service::started_by_app));
+        let mut model = crate::model::Model::default();
+        model.update(ready);
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut registered = None;
+        while model.consent_dialog().is_none() {
+            match rx.try_recv() {
+                Ok(Msg::HandlerUnavailable(why)) => panic!("a registration was refused or lost: {why}"),
+                Ok(Msg::HandlerRegistered) => registered = Some(t0.elapsed()),
+                Ok(m) => {
+                    model.update(m);
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(Instant::now() < end, "the request never reached the app");
+        }
+        let (reply, waited) = asker.join().unwrap();
+        assert_eq!(reply["error"]["code"], -32001, "held for the person: {reply}");
+        let (request, own) = model.consent_dialog().map(|(r, own)| (r.clone(), own)).unwrap();
+        assert!(!own, "shown as another program's request");
+        assert_eq!(reply["error"]["data"]["request_id"].as_str(), Some(request.request_id.as_str()));
+        // the code the app holds is the one a program would need: it never reached the log
+        stop.store(true, Ordering::Release);
+        let (leaked, reads) = reader.join().unwrap();
+        assert_eq!(leaked, None, "a code reached the log");
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!text.contains(&request.token), "{text}");
+        assert!(code_in(&text).is_none(), "{text}");
+        // a program holding the code still cannot decide: only the app's connection
+        let other = client::call(&sock, "consent.approve", json!({"token": request.token}), Duration::from_secs(5));
+        assert!(matches!(other, Err(client::CallError::Rpc { code: -32003, .. })), "{other:?}");
+        link.deny(&request.token).unwrap();
+        eprintln!("daemon up after {up:?}; registered at {registered:?}; the asker waited {waited:?}; the log was read {reads} times");
+        slot.lock().unwrap().take().unwrap().stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

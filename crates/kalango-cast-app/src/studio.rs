@@ -665,7 +665,22 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     toolbar.set_widget_name("toolbar");
     let brand = label(tr("Kalango Cast"), &["app-title"]);
     brand.set_widget_name("brand");
+    brand.set_hexpand(false);
     toolbar.append(&brand);
+    // the recording indicator, in the header of every page (a recording of another program the person allowed
+    // included): the red dot, what records, and its time
+    let header_rec = hbox(6);
+    header_rec.add_css_class("header-rec");
+    header_rec.set_valign(gtk::Align::Center);
+    header_rec.set_margin_start(14);
+    let header_dot = gtk::Label::new(Some("●"));
+    header_dot.add_css_class("header-rec-dot");
+    header_rec.append(&header_dot);
+    let header_rec_label = gtk::Label::new(None);
+    header_rec_label.add_css_class("header-rec-text");
+    header_rec.append(&header_rec_label);
+    header_rec.set_visible(false);
+    toolbar.append(&header_rec);
     toolbar.append(&spacer());
     let search = hbox(8);
     search.add_css_class("searchbox");
@@ -1022,13 +1037,20 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // the replay buffer's choice: the state behind Performance's switch (the profile sets where it starts)
     let replay_check = gtk::CheckButton::new();
     let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
-    for (name, ic, sw) in [(tr("Computer sound"), "volume", &desktop_switch), (tr("Microphone"), "mic", &mic_switch)] {
+    // under each row while a recording runs: whether that recording captures it (the switch is the next recording's)
+    let desktop_now = label("", &["t11", "semibold"]);
+    let mic_now = label("", &["t11", "semibold"]);
+    // the same, on the Audio page
+    let audio_now = label("", &["t12", "semibold", "capture-on"]);
+    for (name, ic, sw, now) in [(tr("Computer sound"), "volume", &desktop_switch, &desktop_now), (tr("Microphone"), "mic", &mic_switch, &mic_now)] {
         let ch = hbox(10);
         ch.add_css_class("channel");
         ch.append(&icon(ic, 14, &["muted-fg"]));
         let col = vbox(6);
         col.set_hexpand(true);
         col.append(&label(name, &["t12", "medium"]));
+        now.set_visible(false);
+        col.append(now);
         let meter = hbox(0);
         meter.add_css_class("meter");
         meter.set_tooltip_text(Some(Section::Audio.missing()));
@@ -1257,7 +1279,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             });
             stack.add_named(&page_scroll(&page), Some(s.key()));
         } else if s == Section::Audio {
-            stack.add_named(&page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone(), iso_check.clone())), Some(s.key()));
+            stack.add_named(
+                &page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone(), iso_check.clone(), audio_now.clone())),
+                Some(s.key()),
+            );
         } else if s == Section::Performance {
             stack.add_named(&page_scroll(&crate::performance::page(replay_check.clone())), Some(s.key()));
         } else if s != Section::Studio && s != Section::Recording {
@@ -1380,6 +1405,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         folder_btn,
         desktop_switch,
         mic_switch,
+        desktop_now,
+        mic_now,
+        audio_now,
+        header_rec,
+        header_rec_label,
         cursor_check,
         iso_check: iso_check.clone(),
         replay_check: replay_check.clone(),
@@ -1394,6 +1424,10 @@ pub const CSS: &str = r#"
 .app-menu > contents { padding: 6px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 button.app-menu-item { min-height: 30px; padding: 0 12px; border-radius: 4px; background: transparent; box-shadow: none; }
 button.app-menu-item:hover { background: @k_surface2; }
+.header-rec { padding: 2px 10px; border-radius: 6px; background: alpha(@k_red, 0.14); }
+.header-rec-dot { color: @k_red; font-size: 12px; }
+.capture-on { color: @k_red; }
+.header-rec-text { color: @k_red; font-size: 12px; font-weight: 600; }
 .caps { font-size: 10px; font-weight: 600; color: @k_dim; letter-spacing: 0; }
 .accent-text { color: @k_accent_text; }
 .accent-fg { color: @k_accent_text; }
@@ -1455,8 +1489,14 @@ button.approve-opt.on { background: @k_raised; color: @k_text; }
 .approve-warn { padding: 12px; border-radius: 6px; background: @k_surface2; }
 .approve-dot { min-width: 8px; min-height: 8px; border-radius: 99px; background: @k_red; margin-top: 3px; }
 .approve-foot { padding: 14px 20px; }
-.approve-foot button.first-primary:disabled { opacity: 0.45; }
 .approve-foot button:focus-visible { outline: 2px solid @k_accent_text; outline-offset: 2px; }
+.approve-block-row { padding: 0 20px 14px 20px; }
+.allow-now { min-height: 36px; padding: 0 12px; border-radius: 4px; background: @k_accent; color: @k_accent_fg; font-size: 12px; font-weight: 500; }
+.allow-now:disabled { opacity: 0.5; }
+.allow-now:focus-visible { outline: 2px solid @k_accent_text; outline-offset: 2px; }
+.block-now { min-height: 32px; padding: 0 12px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; color: @k_text; font-size: 12px; }
+.block-now:disabled { opacity: 0.5; }
+.block-now:focus-visible { outline: 2px solid @k_accent_text; outline-offset: 2px; }
 .scrim { background: alpha(@k_scrim, 0.62); }
 .banner { margin: 12px 16px 0 16px; padding: 12px 14px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_gold; }
 .banner.error { border-color: @k_coral; }

@@ -31,7 +31,7 @@ O código compila e passa no `clippy -D warnings` e nos testes de unidade. Pouco
 | VA-API (AMD, Intel), OpenH264 | só a detecção do VA-API existe; o OpenH264 não foi rodado (o download conferido tem teste `#[ignore]`, `KALANGO_CAST_OPENH264_NET=1`) |
 
 | **Janela `kalango-cast-app`** (GTK4) | **abre e funciona numa sessão niri aninhada do KalangoOS** (capturas em [`docs/capturas/`](docs/capturas/)); **sem captura**: o niri aninhado em que foi aberta não oferece o ScreenCast (`org.gnome.Mutter.DisplayConfig` ausente no barramento dele), então a janela mostrou, de verdade, "A captura não está disponível nesta sessão" e o botão Gravar ficou desligado. **Nenhuma gravação foi feita pela janela**, nem com o niri com o patch de `tests/niri/` |
-| Consentimento pela janela | testado com o código do serviço de verdade (testes de unidade e de integração: o código chega só à janela autenticada, um cliente falso que se registra antes não recebe nada e não aprova, segredo errado, o segredo não está no `cmdline`/`environ` do filho, pedido de outro programa rotulado como tal, pedido trocado vira `consent_superseded`, negar derruba o pedido; o aperto de mão por socketpair (segredo só depois do "pronto"; um daemon que nunca diz "pronto" não recebe segredo e a janela cai no terminal) foi testado com um substituto em bash e com o `kalango-castd` de verdade na sessão aninhada); na sessão aninhada o diálogo apareceu para um pedido feito por `kalango-cast rpc record.start`, mas **ninguém clicou Permitir/Negar nessa sessão** (sem ferramenta de clique) |
+| Consentimento pela janela | testado com o código do serviço de verdade (testes de unidade e de integração: o código chega só à janela autenticada, um cliente falso que se registra antes não recebe nada e não aprova, segredo errado, o segredo não está no `cmdline`/`environ` do filho, pedido de outro programa rotulado como tal, pedido trocado vira `consent_superseded`, negar derruba o pedido; com o `kalango-castd` de verdade, um pedido feito no instante em que o daemon responde espera a janela se registrar e chega só a ela, e um leitor do `castd.log` em laço nunca acha um código; o aperto de mão por socketpair (segredo só depois do "pronto"; um daemon que nunca diz "pronto" não recebe segredo e a janela cai no terminal) foi testado com um substituto em bash e com o `kalango-castd` de verdade na sessão aninhada); na sessão aninhada o diálogo apareceu para um pedido feito por `kalango-cast rpc record.start`, mas **ninguém clicou Permitir/Negar nessa sessão** (sem ferramenta de clique) |
 
 Testes que dependem de máquina, rede ou compositor são `#[ignore]` e dizem a variável de ambiente que os liga:
 `KALANGO_CAST_GPU` (NVENC), `KALANGO_CAST_OPENH264_NET` (download), `KALANGO_CAST_NIRI` (sessão completa) e `KALANGO_CASTD` (a janela iniciando o `kalango-castd` de verdade como processo filho).
@@ -70,7 +70,12 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Consentimento (feito)**: `consent = "ask"` (padrão) ou `"allow"` em `$XDG_CONFIG_HOME/kalango/cast.toml`. Com `ask`,
   um cliente do socket não começa a gravar sozinho: recebe `consent_required` (erro -32001); o código de uso único
   (válido 120 s, cancelado após 5 erros, só para aquele pedido) aparece **apenas** no terminal do `kalango-castd`
-  (o `Hook` do daemon), e a pessoa roda `kalango-cast approve CÓDIGO`; o mesmo `record.start` passa uma vez. O
+  (o `Hook` do daemon), e a pessoa roda `kalango-cast approve CÓDIGO`; o mesmo `record.start` passa uma vez, para o
+  programa que pediu: o mesmo processo (pid e início), ou quem manda no pedido o `"request_id"` que veio no erro, **pelo
+  socket, nunca digitado** (um argumento fica em `/proc/<pid>/cmdline`, que qualquer processo lê, e no histórico do
+  shell). O `kalango-cast rpc record.start` faz isso sozinho: espera no próprio processo e pede de novo a cada segundo,
+  com o id guardado na memória, até a pessoa responder ou o pedido acabar; o `approve` não mostra o id. Um pedido que
+  traz um `request_id` nunca vira um pedido novo (não troca o que outro programa pediu enquanto isso). O
   `kalango-cast record` na linha de comando é a própria pessoa pedindo e não passa por isso.
 - **Consentimento pela janela (feito, com autenticação por segredo)**: a `kalango-cast-app` se registra como **quem
   trata o consentimento** (`consent.handler.register`). Enquanto ela está registrada, o código e a descrição do
@@ -86,31 +91,130 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     criado nem enviado e a janela segue sem tratador (consentimento no terminal). O registro precisa apresentar o
     segredo (comparação em tempo constante); ausente ou errado: -32003. Nada (código, descrição, silêncio do terminal)
     é entregue antes disso.
+  - **Um daemon iniciado pela janela nunca escreve um código.** A janela manda o terminal do daemon para
+    `castd.log`, que qualquer programa da pessoa pode ler; por isso, num daemon com segredo, o código e a descrição vão
+    **só** para a janela registrada, nunca ao terminal/log. Um pedido novo que chega antes de a janela se registrar
+    (ela ainda está iniciando, ou a conexão dela caiu) **espera por ela** (até 5 s) e, se ela não vem, é recusado (erro
+    -32004), sem código em lugar nenhum; enquanto não há janela registrada, ninguém aprova nem nega. A janela se
+    registra assim que sabe qual daemon iniciou, numa tentativa só e já com o segredo (a conexão de eventos espera por
+    isso: não há tentativa sem segredo nem a pausa de 700 ms antes de tentar de novo).
   - **Sem segredo, não há tratador.** Um daemon que **não** foi iniciado por uma janela que lhe deu o segredo
     (systemd, ou à mão) não aceita tratador nenhum: o consentimento fica no terminal (ou no diário), com
-    `kalango-cast approve CÓDIGO`, como antes. (Um desenho com socketpair para um daemon iniciado pelo systemd fica
+    `kalango-cast approve CÓDIGO`, como antes. A janela, com um daemon assim, diz que a aprovação está no terminal
+    do serviço, espera o pedido dela pelo tempo que o daemon diz (`ttl_s` no erro `consent_required`, 120 s num
+    pedido novo; não mais "expirou" depois de 5 s) e pede de novo a cada 2 s, com o `request_id` pelo socket,
+    começando a gravar quando a pessoa aprova lá. Uma **segunda janela** do Kalango Cast ligada ao serviço de outra
+    janela (que já é o tratador) ouve -32007 ao tentar se registrar e diz a verdade: a aprovação é no diálogo daquela
+    outra janela, não num terminal. (Um desenho com socketpair para um daemon iniciado pelo systemd fica
     para depois.)
   - **O executável de quem conecta não é credencial** (conectar e depois dar `exec`, ou compartilhar o descritor,
-    não se resolve conferindo o pid) e **não é olhado**; não há modo de desenvolvimento que enfraqueça nada.
+    não se resolve conferindo o pid): serve só para dizer à pessoa quem pede (veja o diálogo abaixo); não há modo de
+    desenvolvimento que enfraqueça nada.
   - **Risco que resta:** um processo da mesma pessoa que consiga **ptrace/injetar código na janela depois de ela
     ter o segredo, ou ler a memória dela** (`ptrace_scope` frouxo, mesmo usuário, ou root) ainda vence: passa a ser a
     janela. `PR_SET_DUMPABLE=0` fecha o `/proc/<pid>/environ` e a memória a outros processos comuns, mas não a quem
     já injeta na janela por outros meios (`LD_PRELOAD` no ambiente dela, por exemplo, antes de ela abrir). Um
     programa da mesma pessoa também pode tentar se registrar antes da janela, mas sem o segredo é recusado.
+    **Acessibilidade (AT-SPI)**: o "Permitir agora" e o "Negar e não perguntar de novo" não são botões: não têm a
+    ação "clicar" que qualquer programa da pessoa aperta pelo barramento de acessibilidade, e só respondem a entrada de
+    verdade entregue pelo sistema de janelas (um clique, ou Espaço/Enter com o foco neles), e só depois de armados (o
+    bloqueio arma junto com o Permitir). O "Negar" simples continua um botão comum, que outro programa pode apertar
+    pela acessibilidade: nega aquele pedido só (o programa que pediu espera 10 s e pode perguntar de novo), nunca
+    grava nada nem silencia ninguém pela sessão. A ordem do Tab é "Negar" (onde o foco começa), "Permitir agora",
+    "Negar e não perguntar de novo" por último; enquanto os dois últimos armam, um Tab e Espaço rápidos não caem em
+    nenhum deles. Leitores de tela o leem e o alcançam com Tab; quem depende de
+    uma ferramenta que aperta botões pela acessibilidade (controle por voz, acionador) não consegue permitir pela
+    janela: use um serviço iniciado à mão e permita no terminal dele (`kalango-cast approve CÓDIGO`). Em X11 (não no
+    Wayland), qualquer programa da pessoa pode **fingir teclas e cliques** (XTest, `xdotool`), e isso nenhuma janela
+    distingue de uma pessoa.
 - **Cada pedido tem um nome (`request_id`)**: o erro `consent_required` de quem pediu traz o mesmo `request_id` do
   evento enviado à janela; a janela só rotula um pedido como **seu** se o id for o que o `record.start` dela
-  recebeu, e mostra os outros como "Pedido de outro programa", com as linhas exatas do motor. Um pedido novo e
-  diferente que troca um pedido sem resposta **não é silencioso**: o tratador recebe `consent_superseded` (e o
-  terminal, se não há tratador).
+  recebeu, e mostra os outros como "Pedido de outro programa", com as linhas exatas do motor. Um pedido novo que
+  troca um pedido sem resposta **não é silencioso**: o tratador recebe `consent_superseded` (e o terminal, se não há
+  tratador). O mesmo pedido vindo de outro programa é um pedido novo dele (código e id próprios), sem nada que
+  confirme o que estava retido. Um pedido **já aprovado** não é trocado por nenhum outro programa: quem chega recebe
+  "outro pedido de gravação foi permitido e vai começar" (a mesma resposta qualquer que seja o pedido), até o
+  programa que pediu começar ou a aprovação vencer; só o próprio programa que pediu pode trocá-lo, com
+  `consent_superseded`.
 - **Indicador**: o daemon avisa início, fim e falha da gravação ao `Hook` (impresso no terminal do `kalango-castd`)
   e à janela registrada. A falha é avisada **no momento em que o escritor a vê** (disco cheio, por exemplo), sem
   esperar um `record.stop`, e a captura de vídeo e de som é parada ali; descartar uma gravação falha no `record.start`
-  seguinte não repete o aviso. A **janela tem um indicador sempre visível** (ponto vermelho e cronômetro no alto, fora de
-  qualquer rolagem). **Não há indicador do sistema (ilha da barra) nem sinal D-Bus ainda.**
+  seguinte não repete o aviso. A **janela tem um indicador sempre visível** (ponto vermelho, o estado e o cronômetro na
+  barra do alto da janela, em **todas as páginas**, a primeira vez e Áudio incluídas, fora de qualquer rolagem), que segue **o que o próprio serviço diz** na conexão registrada (`recording_started`/`stopped`/
+  `failed`): uma gravação que o serviço diz estar rodando aparece ("REC · o serviço está gravando") e pode ser parada
+  ali, também a de outro programa ou a nossa depois de uma resposta em que não dá para confiar. Durante uma gravação,
+  o **Mixer do Estúdio mostra o que essa gravação de fato capta** ("Nesta gravação: LIGADO/desligado" no lugar dos
+  interruptores, que são a escolha da próxima gravação), e a página Áudio diz o mesmo numa linha: vem do
+  `record.status` do serviço (`captures_desktop`, `captures_mic`), também para a gravação de outro programa. **Não há
+  indicador do sistema (ilha da barra) nem sinal D-Bus ainda.**
+- **Inundação e conexões presas**: cada programa (que não a janela) põe no máximo **uma** pergunta nova à pessoa a cada
+  2 s (a vez é de cada programa: um que peça o tempo todo não tira a vez dos outros; o excesso ouve -32005 na hora, antes
+  de o compositor ser consultado). **Uma pergunta na tela não é trocada por baixo do clique**: nem por outro programa nem
+  pelo próprio programa que a fez, antes de a pessoa ter 10 s para lê-la (quem chega ouve -32006; o `kalango-cast rpc
+  record.start` pede de novo sozinho). Um programa que muda de ideia retira a pergunta (`consent.cancel` com o
+  `request_id`: o diálogo fecha) e só pergunta de novo quando a pessoa já teve os 10 s da que retirou. Toda pergunta nova
+  é um diálogo novo; o que chega onde outro foi retirado, trocado ou expirou há menos de 30 s vem marcado **"PEDIDO
+  NOVO"** no alto, e o seu Permitir só arma depois de 3 s (o comum é 1 s). As linhas fixas do diálogo dizem o
+  **destino inteiro** (pasta e arquivo, cortado no meio quando longo) e, quando pedidos, os arquivos ISO de som e o
+  buffer de replay; o mesmo nome de arquivo em outra pasta nunca parece o mesmo pedido. **Depois de um "Negar"** o
+  programa que pediu (pelo executável, como o diálogo o nomeia) espera para perguntar de novo: 10 s, o dobro a cada
+  "não" seguido, até 10 min (quem pergunta antes ouve -32005 com os segundos que faltam); um "Permitir" zera a conta. No
+  pedido de outro programa há também **"Negar e não perguntar de novo"**: esse programa não é perguntado de novo
+  enquanto o serviço roda (-32008). O pedido da própria janela nunca espera.
+  O pedido da própria janela (a pessoa apertou Gravar) não espera vez nenhuma, troca a pergunta de outro programa e não é
+  trocado por ninguém. Um `request_id` inventado (ou de um pedido que já não está retido) é recusado na hora, antes do
+  compositor, e nunca vira pergunta nova; pedir de novo o pedido retido não consulta o compositor de novo. A janela junta as mensagens que chegam e desenha uma vez por lote, e guarda
+  no máximo 4 pedidos (nunca larga o seu). **Lugares guardados para a janela**: das 16 conexões, os programas que não
+  são a janela (o aplicativo que iniciou o daemon, conhecido desde o começo pela ponta do socketpair do segredo) usam
+  juntos no máximo 12, por mais processos que abram (um `fork` não dobra nada), e cada um (pid) no máximo 8; a janela
+  usa as que sobram, até 16. Cada pedido tem de chegar **inteiro** em até 30 s do anterior (ou da conexão): quem manda um
+  byte de vez em quando sem terminar a linha é fechado do mesmo jeito (a conexão registrada da janela não tem prazo), e
+  quem manda pedidos sem ler as respostas também: uma resposta que não sai em 5 s derruba a conexão. **Uma pasta que não
+  responde não trava ninguém**: o serviço pergunta ao sistema de arquivos se o arquivo pedido existe numa thread à parte,
+  fora de toda trava, por no máximo 2 s; se a pasta (de rede, FUSE) não responde, o pedido é recusado ("A pasta de … não
+  responde"), e os pedidos dos outros seguem na hora. Os programas que não são a janela têm no máximo 4 dessas perguntas
+  esperando ao mesmo tempo.
+- **A janela só fala com o serviço que ela encontrou ou iniciou.** Quem está do outro lado de cada conexão é
+  conferido (`SO_PEERCRED` e o início do processo em `/proc`) contra o processo do serviço: o filho que ela iniciou (que
+  ela não colhe enquanto vive, então o pid dele nunca é de outro), ou o daemon que respondeu quando ela abriu. Um
+  programa da mesma pessoa que renomeie o `cast.sock` e escute no lugar dele **não recebe nada** (nenhum pedido é
+  escrito, nenhuma resposta dele é lida, a conexão de eventos não se registra com ele): a janela mostra "Outro programa
+  está no socket do serviço de gravação…" e nunca rotula como seu um pedido que não veio do serviço. **Sem um serviço
+  em que confie, a janela não fala com ninguém**: se o daemon que ela iniciou não sobe (outro programa ficou no caminho
+  do socket e ele não conseguiu se ligar), ou se quem responde no lugar dele é outro processo (a esse ela nem escreve),
+  ela diz "O Kalango Cast não tem um serviço de gravação em que possa confiar…" e não registra, não pede, não nega
+  nada com quem estiver lá. Parar vai pela
+  conexão registrada, feita com o serviço de verdade, então chega a ele mesmo com outro programa no caminho do socket.
 - **`sources.list` e títulos de janela**: o título e o `app_id` das janelas dizem o que a pessoa está fazendo; só
   quem apresenta o segredo do serviço (a janela que o iniciou) os recebe. Qualquer outro programa da mesma pessoa vê
   monitores e ids de janela, com título e `app_id` vazios (a menos que o serviço rode com consentimento `allow`).
-  Decisão: não pedir aprovação a cada listagem, porque a janela lista ao abrir e ao atualizar.
+  Decisão: não pedir aprovação a cada listagem, porque a janela lista ao abrir e ao atualizar. Um `record.start` de
+  janela só vale para uma janela **aberta** (que o compositor lista): uma janela que ainda não existe (os ids vêm em
+  ordem, então um programa poderia pedir a próxima que a pessoa abrir) é recusada (-32602) antes de perguntar a alguém,
+  e a pessoa sempre vê o app e o título da janela pedida. No diálogo, **quem pede e o que é capturado ficam sempre à
+  vista**: o programa (o pid e o executável que o kernel diz, `/proc/<pid>/exe`, **lido quando o serviço aceita a
+  conexão**; a identidade fica presa à conexão: o pidfd do processo que conectou (`SO_PEERPIDFD`) e, em **todo
+  pedido**, o remetente de cada pedaço de dados dito pelo kernel (`SO_PASSCRED` no socket que escuta, antes de qualquer
+  conexão, e `SCM_CREDENTIALS`): só é servido o que diz vir do processo que conectou; um pedido mandado por outro
+  processo que segura o mesmo socket (um filho, um descritor passado), ou sem remetente, ou com descritores anexados
+  (`SCM_RIGHTS`, fechados na hora), é recusado e a conexão fechada; um
+  processo que conectou e terminou não pede nem usa nada ("o programa que conectou terminou"); quem deu `exec` em outro
+  arquivo (dispositivo e inode) depois de conectar ouve "o programa mudou" e ninguém é perguntado; a aprovação só serve
+  a um processo que roda o mesmo executável; sem pidfd (Linux antes do 6.5) a linha diz "(não verificado)"; nunca um
+  nome que o programa escolheu; "Kalango Cast" para a janela; quem esconde o executável (`PR_SET_DUMPABLE`) aparece como
+  "um programa que não deixa ver o seu executável"; cortado no meio quando longo, e inteiro na primeira linha do texto
+  do serviço), o microfone, o som do computador, a fonte e o arquivo vêm em linhas próprias
+  no alto (o serviço os manda à parte, em
+  `facts`), cada uma numa linha só, cortada com "…" quando longa, fora da caixa que rola; o texto inteiro do serviço
+  fica abaixo, numa caixa com barra de rolagem sempre visível (até 12 000 caracteres, a pasta por último e inteira).
+  Um serviço que não diga esses fatos à parte faz o diálogo avisar para ler tudo antes de permitir. **Se um som é
+  capturado é uma palavra fixa do serviço**, nunca algo que o pedido soletre: "desligado", ou "LIGADO — o dispositivo
+  padrão", ou "LIGADO — dispositivo "X"" (um dispositivo que um programa chame de "desligado" aparece como `LIGADO —
+  dispositivo "desligado"`). Um som pedido por nome só vale para um dispositivo que existe agora (uma saída para o som
+  do computador, uma entrada para o microfone): nome vazio, parecido ou inexistente é recusado (-32602) antes de alguém
+  ser perguntado. A captura fixa o dispositivo pelo `object.serial` (resolvido de novo na hora de começar) com
+  `node.dont-reconnect`/`node.dont-fallback`: se ele some, o som fica sem ligação, **nunca cai no dispositivo padrão**
+  (testado num PipeWire próprio, com um WirePlumber próprio e só dispositivos de laboratório).
 - **Panic na captura**: os callbacks do PipeWire (vídeo e som) rodam dentro de funções C; um panic ali abortaria o
   processo inteiro. Cada callback passa por `catch_unwind` (`cast_capture::guard`): o panic vira falha da gravação
   (`recording_failed` na hora, captura parada, o arquivo fica como a última fração completa) e o serviço continua de pé;
@@ -129,8 +233,15 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   termina em `.mp4`, sem `..`; `overwrite` só troca uma gravação nossa anterior (arquivo comum seu, com um só nome,
   vazio ou começando com `ftyp`) — nunca `.bashrc` nem o destino de um link.
 - **O que NÃO está feito**: nada impede um programa **hostil da mesma pessoa** que leia o terminal ou a memória do
-  daemon (ou edite o `cast.toml` para `allow`); não há diálogo do compositor por janela, nem registro de auditoria,
-  nem limite de tempo ocioso nas conexões, nem aviso de que o microfone está aberto fora do daemon; as pastas
+  daemon (ou edite o `cast.toml` para `allow`); a linha "Programa" não é prova: um processo pode dar `exec` entre
+  conectar e o serviço aceitar a conexão (microssegundos; aparece então, e é ele que fala, o executável novo), qualquer
+  programa da pessoa pode iniciar o programa mostrado, e outro processo do **mesmo executável** pode usar a aprovação
+  com o `request_id` (o id é a credencial, que só quem perguntou recebeu); **"Microfone: desligado" não garante que
+  nenhum microfone seja ouvido**: o som do computador é o que sai numa saída de som, e uma saída pode levar o microfone
+  (uma mistura, um loopback, um app de chamada com retorno); quando a saída pedida por nome é virtual, a linha do som
+  do computador diz isso ("virtual: pode levar um microfone"); a saída
+  padrão não é conferida; não há diálogo do compositor por janela, nem registro de auditoria,
+  nem aviso de que o microfone está aberto fora do daemon; as pastas
   *acima* da pasta de saída podem ser links; o conteúdo gravado não é cifrado.
 
 ## A janela (`kalango-cast-app`)
@@ -146,7 +257,12 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   codificador. Nada é simulado.
 - **Serviço**: se o `kalango-castd` não responde no socket da pessoa, a janela o inicia como processo filho (sem
   shell, o socket é o do `$XDG_RUNTIME_DIR`, a saída vai para `castd.log` na mesma pasta) e o encerra ao sair, só se
-  ela mesma o iniciou. Fechar a janela durante uma gravação a termina antes.
+  ela mesma o iniciou. Fechar a janela durante uma gravação a termina antes. **O daemon que a janela iniciou é dela**:
+  a janela mantém aberta a sua ponta do socketpair do segredo enquanto vive, e se ela some sem fechar (trava, é morta
+  com SIGKILL) o daemon vê a ponta fechar e para sozinho, como num SIGTERM: tira o socket do lugar (só o seu), recusa
+  inícios novos, termina e guarda a gravação em andamento e sai; a próxima janela inicia o seu próprio daemon. Sem
+  isso, o daemon órfão recusaria todo pedido (sem tratador) e uma janela nova não poderia se registrar (sem o
+  segredo). Não é `PR_SET_PDEATHSIG`: esse segue a thread que criou o daemon, que na janela acaba logo depois.
 - **Movimento**: molas simples implementadas no aplicativo (`motion.rs`, sem depender de outro repositório); o relógio
   de quadros só roda enquanto algo se mexe.
 - **Textos**: `tr()` do `cast-core` com o catálogo pt_BR (`locales/pt_BR/app.json`); as outras 7 línguas do KalangoOS
@@ -169,8 +285,8 @@ target/release/kalango-cast record --area DP-1:100,100,1280x720 --codec hevc --o
 target/release/kalango-cast caps                            # codificadores desta máquina
 
 target/release/kalango-castd &                              # o serviço
-target/release/kalango-cast rpc record.start '{"source":{"kind":"monitor","connector":"DP-1"},"path":"'"$HOME"'/Videos/a.mp4"}'   # consent_required: o código aparece no terminal do kalango-castd
-target/release/kalango-cast approve CÓDIGO                  # a pessoa aprova; repita o record.start
+target/release/kalango-cast rpc record.start '{"source":{"kind":"monitor","connector":"DP-1"},"path":"'"$HOME"'/Videos/a.mp4"}'   # consent_required: o código aparece no terminal do kalango-castd, e este comando espera
+target/release/kalango-cast approve CÓDIGO                  # a pessoa aprova (outro terminal); o record.start que espera segue sozinho
 target/release/kalango-cast rpc record.status
 target/release/kalango-cast rpc record.stop
 ```

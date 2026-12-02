@@ -82,6 +82,22 @@ pub struct RecordOptions {
     /// Each sound also in a file of its own next to the recording (`<name> · ISO <sound>.mp4`).
     #[serde(default)]
     pub iso_audio: bool,
+    /// The named sink's and source's `object.serial`, which the service resolves before it asks and again before it
+    /// starts (never from a request): the capture takes that very device, and never falls back to the default one.
+    #[serde(skip)]
+    pub desktop_serial: Option<String>,
+    #[serde(skip)]
+    pub mic_serial: Option<String>,
+    /// The computer's sound named is a virtual device (a mix, a loopback): it may carry a microphone (said to the person).
+    #[serde(skip)]
+    pub desktop_virtual: bool,
+}
+
+/// What a recording with these sound `targets` captures: (the computer's sound, the microphone); nothing when its sound
+/// did not start.
+fn captures_of(targets: &[(AudioTarget, &'static str)], started: bool) -> (bool, bool) {
+    let has = |desktop: bool| started && targets.iter().any(|(t, _)| matches!(t, AudioTarget::Desktop { .. }) == desktop);
+    (has(true), has(false))
 }
 
 /// The longest replay buffer, seconds.
@@ -119,6 +135,9 @@ impl RecordOptions {
             overwrite: false,
             replay_s: 0,
             iso_audio: false,
+            desktop_serial: None,
+            mic_serial: None,
+            desktop_virtual: false,
         }
     }
 
@@ -141,15 +160,17 @@ impl RecordOptions {
 
     fn audio_targets(&self) -> Vec<(AudioTarget, &'static str)> {
         let mut t = Vec::new();
-        let named = |c: &AudioChoice| match c {
-            AudioChoice::Named(n) => Some(n.clone()),
+        // a named device by its serial when the service resolved it (that very node), else by its name; either way that
+        // device only (the capture never falls back to the default one)
+        let named = |c: &AudioChoice, serial: &Option<String>| match c {
+            AudioChoice::Named(n) => Some(serial.clone().unwrap_or_else(|| n.clone())),
             _ => None,
         };
         if let Some(c) = self.desktop_audio.as_ref().filter(|c| **c != AudioChoice::Off) {
-            t.push((AudioTarget::Desktop { sink: named(c) }, n_("Desktop")));
+            t.push((AudioTarget::Desktop { sink: named(c, &self.desktop_serial) }, n_("Desktop")));
         }
         if let Some(c) = self.mic.as_ref().filter(|c| **c != AudioChoice::Off) {
-            t.push((AudioTarget::Mic { source: named(c) }, n_("Microphone")));
+            t.push((AudioTarget::Mic { source: named(c, &self.mic_serial) }, n_("Microphone")));
         }
         t
     }
@@ -366,6 +387,8 @@ pub struct Recorder {
     info: EncoderInfo,
     size: (u32, u32),
     audio_tracks: u32,
+    /// What it captures: (the computer's sound, the microphone).
+    captures: (bool, bool),
     cpu_start: u64,
     nvml: Option<Nvml>,
     error: Arc<Mutex<Option<String>>>,
@@ -1344,6 +1367,7 @@ impl Recorder {
         Ok(Recorder {
             audio_tracks: if audio.is_some() { targets.len() as u32 } else { 0 },
             placeable,
+            captures: captures_of(&targets, audio.is_some()),
             options,
             counters,
             output: ours.and_then(|f| f.try_clone().ok()),
@@ -1463,6 +1487,8 @@ impl Recorder {
             audio_dropped: c.audio_dropped.load(Ordering::Relaxed),
             bitrate_kbps: (c.video_bytes.load(Ordering::Relaxed) + c.audio_bytes.load(Ordering::Relaxed)) as f64 * 8.0 / elapsed / 1000.0,
             audio_tracks: self.audio_tracks,
+            captures_desktop: self.captures.0,
+            captures_mic: self.captures.1,
             audio_packets: c.audio_packets.load(Ordering::Relaxed),
             audio_corrections: c.audio_corrections.load(Ordering::Relaxed),
             encode_ms_avg: c.encode_ns_sum.load(Ordering::Relaxed) as f64 / frames.max(1) as f64 / 1e6,
@@ -1609,6 +1635,34 @@ mod tests {
 
     /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
     /// status has the error, and the daemon is told (it sends recording_failed).
+    /// What a recording captures, for the window: the sounds it asked for, when its sound started.
+    #[test]
+    fn what_a_recording_captures() {
+        let d = (AudioTarget::Desktop { sink: None }, "Desktop");
+        let m = (AudioTarget::Mic { source: None }, "Microphone");
+        assert_eq!(captures_of(&[d.clone(), m.clone()], true), (true, true));
+        assert_eq!(captures_of(std::slice::from_ref(&m), true), (false, true));
+        assert_eq!(captures_of(std::slice::from_ref(&d), true), (true, false));
+        assert_eq!(captures_of(&[d, m], false), (false, false), "the sound did not start");
+        assert_eq!(captures_of(&[], true), (false, false));
+    }
+
+    /// A named device is taken by the serial the service resolved (that very node), else by its name; the defaults
+    /// name none.
+    #[test]
+    fn a_named_device_is_taken_by_its_serial() {
+        let mut o = RecordOptions::new(Source::Monitor { connector: "DP-1".into() }, PathBuf::from("/x/a.mp4"));
+        assert_eq!(
+            o.audio_targets().iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
+            vec![AudioTarget::Desktop { sink: None }, AudioTarget::Mic { source: None }]
+        );
+        o.mic = Some(AudioChoice::Named("lab-mic".into()));
+        o.desktop_audio = Some(AudioChoice::Off);
+        assert_eq!(o.audio_targets()[0].0, AudioTarget::Mic { source: Some("lab-mic".into()) });
+        o.mic_serial = Some("42".into());
+        assert_eq!(o.audio_targets()[0].0, AudioTarget::Mic { source: Some("42".into()) });
+    }
+
     #[test]
     fn a_failing_video_sink_ends_the_recording_visibly() {
         let told = Arc::new(Mutex::new(Vec::new()));

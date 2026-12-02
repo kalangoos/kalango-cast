@@ -4,6 +4,11 @@
 //!
 //! `--secret-fd N`: the app that spawned us keeps the other end of the socketpair N. We make ourselves undumpable first,
 //! say "ready" on it, and only then does the app send a random secret; a consent handler must present it to register.
+//! With it, approval codes never reach this terminal (the app sends it to a log file): they go to the handler only.
+//! The app that started us owns us: it keeps its end of the pair open while it lives, and when it is gone (it exited,
+//! crashed or was killed) we stop as on SIGTERM: no new client finds the socket, a recording in progress is finished
+//! and kept, and we exit; the next app starts its own daemon. (`PR_SET_PDEATHSIG` would not do: it follows the thread
+//! that spawned us, which in the app ends right after the start.)
 //! Without `--secret-fd` there is no consent handler at all: consent stays on this terminal (or the journal).
 
 use std::io::Write;
@@ -96,13 +101,14 @@ fn main() {
         say!("{}", tr("XDG_RUNTIME_DIR is not set: pass --socket"));
         std::process::exit(1);
     };
-    let secret = secret_fd.map(|fd| match rpc::receive_secret(fd, std::time::Duration::from_secs(10)) {
-        Ok(s) => s,
-        Err(e) => {
+    let (secret, owner) = match secret_fd.map(|fd| (fd, rpc::receive_secret(fd, std::time::Duration::from_secs(10)))) {
+        None => (None, None),
+        Some((_, Ok((s, owner)))) => (Some(s), Some(owner)),
+        Some((fd, Err(e))) => {
             say!("kalango-castd: --secret-fd {fd}: {e}");
             std::process::exit(2);
         }
-    });
+    };
     let set = block_signals();
     let listener = match rpc::bind(&socket) {
         Ok(l) => l,
@@ -111,27 +117,82 @@ fn main() {
             std::process::exit(1);
         }
     };
-    // The trusted channel: what the person sees on this terminal. The approval code is shown here and nowhere else.
+    // The trusted channel: what the person sees on this terminal. Without a secret the approval code is shown here and
+    // nowhere else; with one (the app started us and sends this terminal to a log file) it is never shown here: the
+    // daemon hands consent events to the app only
     let hook = Box::new(|e: &Event| print_event(&mut std::io::stderr(), e));
     let mut daemon = Daemon::with_bus(bus).with_consent(rpc::load_consent()).with_hook(hook);
     if let Some(s) = secret {
-        daemon = daemon.with_handler_secret(s);
+        // the app at the other end of the pair is the window, from the start
+        daemon = daemon.with_handler_secret(s).with_owner(owner.as_ref().and_then(rpc::peer_process));
+        say!("kalango-castd: {}", tr("Recording requests are asked in Kalango Cast only: no approval code is printed here"));
     }
     let daemon = Arc::new(daemon);
+    // the socket we bound (only it is removed at the end: a new daemon may have bound the path by then)
+    let ours = socket_id(&socket);
     let d = daemon.clone();
     std::thread::spawn(move || d.serve(listener));
     say!("kalango-castd: {} {}", tr("listening on"), socket.display());
+    // the app that started us is gone: stop as on SIGTERM (started after the signals are blocked, so this thread never
+    // takes the signal itself)
+    if let Some(owner) = owner {
+        std::thread::spawn(move || {
+            rpc::wait_until_owner_gone(&owner);
+            say!("kalango-castd: {}", tr("the app that started kalango-castd is gone: stopping"));
+            // SAFETY: kill(2) with our own pid and a plain signal number; it is blocked in every thread, so `sigwait`
+            // below takes it.
+            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        });
+    }
     let mut sig = 0;
     // SAFETY: waits for one of the signals blocked in `set`.
     unsafe { libc::sigwait(&set, &mut sig) };
     say!("kalango-castd: {}", tr("stopping"));
+    // no new client finds us from now on (a new app starts its own daemon at once), while a recording in progress is
+    // finished and kept and new starts are refused
+    remove_if_ours(&socket, ours);
     daemon.shutdown();
-    let _ = std::fs::remove_file(&socket);
+    remove_if_ours(&socket, ours);
+}
+
+/// The identity (device, inode) of the socket file at `path`.
+fn socket_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Removes the socket file at `path` if it is still the one we bound.
+fn remove_if_ours(path: &std::path::Path, ours: Option<(u64, u64)>) {
+    if ours.is_some() && socket_id(path) == ours {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the socket we bound is removed: a file another daemon put at the same path since stays.
+    #[test]
+    fn only_our_own_socket_is_removed() {
+        let dir = std::env::temp_dir().join(format!("kalango-castd-{}-ours", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cast.sock");
+        let first = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let ours = socket_id(&path);
+        assert!(ours.is_some());
+        // another daemon took the path meanwhile
+        std::fs::remove_file(&path).unwrap();
+        let second = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        remove_if_ours(&path, ours);
+        assert!(path.exists(), "the other daemon's socket stays");
+        remove_if_ours(&path, socket_id(&path));
+        assert!(!path.exists(), "ours goes");
+        remove_if_ours(&path, None);
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn an_event_on_a_full_terminal_does_not_panic() {

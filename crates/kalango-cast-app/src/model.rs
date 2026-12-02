@@ -33,6 +33,8 @@ pub struct ConsentRequest {
     /// error, which is how a request is known to be ours.
     pub request_id: String,
     pub what: String,
+    /// What is captured, on lines of its own that the dialog keeps in view (a service that is not ours may not say).
+    pub facts: Option<RequestFacts>,
     pub token: String,
     pub received: Instant,
     pub ttl: Duration,
@@ -46,6 +48,53 @@ impl ConsentRequest {
     pub fn seconds_left(&self, now: Instant) -> u64 {
         self.ttl.saturating_sub(now.saturating_duration_since(self.received)).as_secs()
     }
+}
+
+/// The most requests the window keeps for the person (the daemon holds one at a time).
+pub const MAX_REQUESTS: usize = 4;
+
+/// How long the daemon keeps a request for the person when it does not say (`cast_engine::rpc`'s default).
+const DEFAULT_TTL: Duration = Duration::from_secs(120);
+
+/// How often our held request is asked again while the person decides on the daemon's terminal.
+pub const ASK_AGAIN_EVERY: Duration = Duration::from_secs(2);
+
+/// How long "Allow" stays off once a request is on the screen.
+pub const ALLOW_AFTER: Duration = Duration::from_secs(1);
+
+/// How long "Allow" stays off for a new request that comes where another one was withdrawn or replaced shortly before
+/// (marked "new request": the person may be about to click on what they were reading).
+pub const ALLOW_AFTER_NEW: Duration = Duration::from_secs(3);
+
+/// A request shown within this time of the one on the screen being withdrawn, replaced or expired is marked new.
+pub const NEW_MARK_WINDOW: Duration = Duration::from_secs(30);
+
+/// What the consent dialog's buttons may do (see [`Model::dialog_keys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogKeys {
+    /// "Allow" can be pressed.
+    pub allow: bool,
+    /// "Deny" can be pressed (not while an answer is on its way).
+    pub deny: bool,
+    /// "Allow" is the dialog's default (Enter) and has the focus; otherwise "Deny" has the focus.
+    pub allow_is_default: bool,
+}
+
+/// The short facts of a request (as the service escaped them): the dialog shows them on lines of their own, always in
+/// view, whatever the length of the full description below.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestFacts {
+    /// Who asks (the executable and pid the service sees at the other end of the connection).
+    pub program: String,
+    pub source: String,
+    pub desktop_audio: String,
+    pub mic: String,
+    /// The whole destination (the folder and the file).
+    pub file: String,
+    /// The sounds also in files of their own, when asked (empty otherwise).
+    pub iso_audio: String,
+    /// The last seconds kept in memory, when asked (empty otherwise).
+    pub replay: String,
 }
 
 /// Whether the service is there.
@@ -281,19 +330,35 @@ pub enum Msg {
         code: i64,
         message: String,
         request_id: Option<String>,
+        /// How long a request held for the person stays valid, as the daemon says.
+        expires_in: Option<Duration>,
     },
     /// The daemon pushed a consent request to us, its registered handler.
     ConsentRequested(ConsentRequest),
     /// The daemon replaced a held request with a different one before it was answered.
     ConsentSuperseded {
         request_id: String,
+        at: Instant,
     },
     /// We could not register as the consent handler (the code then goes to the daemon's terminal).
     HandlerUnavailable(String),
     /// We are the registered consent handler.
     HandlerRegistered,
-    Allow,
-    Deny,
+    /// Another Kalango Cast window is this service's consent handler: its requests, ours included, go to that window.
+    HandlerElsewhere(String),
+    /// "Allow" pressed at `at` on the request whose id this is (the one the dialog showed).
+    Allow {
+        request_id: String,
+        at: Instant,
+    },
+    /// "Deny" (or Esc, or closing the dialog) on the request whose id this is (the one the dialog showed).
+    Deny(String),
+    /// "Deny and do not ask again" on another program's request whose id this is: that program is not asked again
+    /// while the service runs. Like "Allow", only once the dialog is armed.
+    DenyAndBlock {
+        request_id: String,
+        at: Instant,
+    },
     Approved,
     ApproveFailed(String),
     Tick(Instant),
@@ -312,14 +377,31 @@ pub enum Msg {
         error: String,
     },
     DismissError,
+    /// The service said on the connection checked to be it that a recording started (ours or another program's).
+    ServiceRecording {
+        path: String,
+        at: Instant,
+    },
+    /// The service said a recording stopped.
+    ServiceStopped {
+        path: String,
+    },
+    /// A call reached another process at the service's socket, not the service: it was refused, and nothing changes
+    /// but the warning (what is recording is known from the service's own word).
+    Impostor(String),
 }
 
 /// What the shell must do after an update.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     StartRecording,
+    /// `record.start` again for our held request (named by this id), to start once the person allows it on the
+    /// daemon's terminal (we are not its consent handler).
+    AskAgain(String),
     Approve(String),
     Deny(String),
+    /// Deny, and the program that asked is not asked again while the service runs.
+    DenyAndBlock(String),
     StopRecording,
 }
 
@@ -342,6 +424,20 @@ pub struct Model {
     pub awaiting_since: Option<Instant>,
     /// Set when we are not the daemon's consent handler: the approval is on the daemon's terminal.
     pub handler_problem: Option<String>,
+    /// We are the daemon's registered consent handler (its requests come to us).
+    pub handler: bool,
+    /// Another Kalango Cast window is (our requests are allowed in its dialog, not on a terminal).
+    pub handler_elsewhere: bool,
+    /// How long our held request stays valid, as the daemon said.
+    pub own_expires_in: Option<Duration>,
+    /// When to ask again for our held request (see [`Effect::AskAgain`]).
+    pub next_ask: Option<Instant>,
+    /// The request the dialog put on the screen, and when (see [`Model::dialog_keys`]).
+    pub shown: Option<(String, Instant)>,
+    /// The request on the screen is marked new (it came where another was withdrawn shortly before).
+    pub shown_new: bool,
+    /// When a request on the screen was last taken away before the person answered (withdrawn, replaced, expired).
+    pub withdrawn_at: Option<Instant>,
     pub stats: Stats,
     pub started_at: Option<Instant>,
     /// A one-line result of the last action that asks for attention (denied, expired, a problem at the end...), shown
@@ -350,6 +446,11 @@ pub struct Model {
     /// The last recording's "Saved …": a result that went well, shown as done (never as attention), until the next start
     /// or a notice.
     pub saved: Option<String>,
+    /// What the service itself says it is recording (on the connection checked to be it): the indicator follows it,
+    /// whatever any other reply said.
+    pub service_recording: Option<(String, Instant)>,
+    /// What the recording in progress captures, as its status says: (the computer's sound, the microphone).
+    pub capture_now: Option<(bool, bool)>,
 }
 
 impl Default for Model {
@@ -365,10 +466,19 @@ impl Default for Model {
             approving: None,
             awaiting_since: None,
             handler_problem: None,
+            handler: false,
+            handler_elsewhere: false,
+            own_expires_in: None,
+            next_ask: None,
+            shown: None,
+            shown_new: false,
+            withdrawn_at: None,
             stats: Stats::default(),
             started_at: None,
             notice: None,
             saved: None,
+            service_recording: None,
+            capture_now: None,
         }
     }
 }
@@ -404,8 +514,29 @@ impl Model {
             // the engine's media time leaves the pauses out; until its first status, the time since the start
             (Phase::Recording | Phase::Stopping, Some(_)) if self.stats.duration_s > 0.0 => self.stats.duration_s as u64,
             (Phase::Recording | Phase::Stopping, Some(t)) => now.saturating_duration_since(t).as_secs(),
-            _ => 0,
+            // a recording the service says runs, which this window did not start (or lost track of)
+            _ => self.service_recording.as_ref().map_or(0, |(_, at)| now.saturating_duration_since(*at).as_secs()),
         }
+    }
+
+    /// What the indicator says, and whether its red dot and timer show: whenever something records, ours, or anything
+    /// the service itself says it is recording.
+    pub fn indicator(&self) -> (&'static str, bool) {
+        match &self.phase {
+            Phase::Recording if self.stats.paused => (tr("PAUSED"), true),
+            Phase::Recording => (tr("REC"), true),
+            Phase::Stopping => (tr("Finishing the file…"), true),
+            _ if self.service_recording.is_some() => (tr("REC · the service is recording"), true),
+            Phase::Starting => (tr("Starting…"), false),
+            Phase::AwaitingConsent => (tr("Waiting for your permission"), false),
+            Phase::Error(_) => (tr("Stopped with an error"), false),
+            Phase::Idle => (tr("Ready"), false),
+        }
+    }
+
+    /// The Stop button can be pressed: our recording, or one the service says runs (the person may always stop it).
+    pub fn can_stop(&self) -> bool {
+        self.phase == Phase::Recording || (self.service_recording.is_some() && !matches!(self.phase, Phase::Stopping | Phase::Starting))
     }
 
     /// The request the dialog shows, and whether it is our own start (true) or another program's (false). Ours only
@@ -424,10 +555,65 @@ impl Model {
         self.requests.retain(|r| r.request_id != id);
     }
 
+    /// The dialog put request `request_id` on the screen at `at` (the window calls this each time it opens a dialog):
+    /// every opening is a new showing, so "Allow" waits its second again, also for a request that was shown before.
+    /// Whether it is marked new: it comes within [`NEW_MARK_WINDOW`] of the request on the screen being taken away before
+    /// the person answered, and then "Allow" waits [`ALLOW_AFTER_NEW`].
+    pub fn dialog_shown(&mut self, request_id: &str, at: Instant) -> bool {
+        self.shown_new = self.withdrawn_at.is_some_and(|t| at.saturating_duration_since(t) < NEW_MARK_WINDOW);
+        self.shown = Some((request_id.to_string(), at));
+        self.shown_new
+    }
+
+    /// How long "Allow" stays off for the request on the screen.
+    pub fn arming(&self) -> Duration {
+        if self.shown_new {
+            ALLOW_AFTER_NEW
+        } else {
+            ALLOW_AFTER
+        }
+    }
+
+    /// The dialog was taken off the screen (the window calls this when it closes one).
+    pub fn dialog_hidden(&mut self) {
+        self.shown = None;
+        self.shown_new = false;
+    }
+
+    /// A showing ends when the dialog no longer shows that request (answered, dropped, replaced, or hidden by the
+    /// phase): shown again later, it is a new showing.
+    fn forget_hidden_dialog(&mut self) {
+        let showing = self.consent_dialog().map(|(r, _)| r.request_id.clone());
+        if self.shown.as_ref().is_some_and(|(id, _)| Some(id) != showing.as_ref()) {
+            self.shown = None;
+        }
+    }
+
+    /// What the dialog's buttons may do at `now`; `None` when there is no dialog. "Allow" waits [`ALLOW_AFTER`] once
+    /// the request is on the screen (a click or a key meant for what was there before never lands on it), and only our
+    /// own start (the person just pressed Record) makes it the default and focused button: another program's request is
+    /// allowed by a click on it, never by Enter; its dialog focuses "Deny".
+    pub fn dialog_keys(&self, now: Instant) -> Option<DialogKeys> {
+        let (req, own) = self.consent_dialog()?;
+        let answering = self.approving.is_some();
+        let on_screen_since = self.shown.as_ref().filter(|(id, _)| *id == req.request_id).map(|(_, at)| *at);
+        let allow = !answering && on_screen_since.is_some_and(|at| now.saturating_duration_since(at) >= self.arming());
+        Some(DialogKeys { allow, deny: !answering, allow_is_default: allow && own })
+    }
+
     /// What the preview area says. There is no live picture yet (the engine records but does not stream frames to
     /// the window), so this is always text, and it says why capture works or does not.
     pub fn preview(&self) -> Preview {
         let (title, body) = match (&self.daemon, &self.capture, &self.phase) {
+            // another window of Kalango Cast asks for this service: the person allows it there, not on a terminal
+            (_, _, Phase::AwaitingConsent) if !self.handler && self.handler_elsewhere => (
+                tr("Waiting for your permission"),
+                tr("Another Kalango Cast window is the one that asks for this recording service: allow the recording in that window's dialog. Nothing is recorded until you allow it.").to_string(),
+            ),
+            (_, _, Phase::AwaitingConsent) if !self.handler => (
+                tr("Waiting for your permission"),
+                tr("This recording service was not started by Kalango Cast, so it asks on its own terminal: allow it there with kalango-cast approve CODE. Nothing is recorded until you allow it.").to_string(),
+            ),
             (_, _, Phase::AwaitingConsent) => (tr("Waiting for your permission"), tr("Nothing is recorded until you allow it.").to_string()),
             (_, _, Phase::Recording | Phase::Stopping) => {
                 let size = if self.stats.width > 0 { format!("{}×{}", self.stats.width, self.stats.height) } else { String::from("…") };
@@ -461,6 +647,16 @@ impl Model {
     }
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let effects = self.apply(msg);
+        self.forget_hidden_dialog();
+        // nothing records: nothing to say of what it captures
+        if !self.indicator().1 {
+            self.capture_now = None;
+        }
+        effects
+    }
+
+    fn apply(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::DaemonReady => self.daemon = DaemonState::Ready,
             Msg::DaemonUnavailable(why) => {
@@ -494,7 +690,8 @@ impl Model {
                 }
             }
             Msg::Started { at, status } => {
-                if self.phase == Phase::Starting {
+                // (also while waiting: asking again started it, once the person allowed it on the daemon's terminal)
+                if matches!(self.phase, Phase::Starting | Phase::AwaitingConsent) {
                     self.phase = Phase::Recording;
                     self.started_at = Some(at);
                     self.own_request = None;
@@ -503,15 +700,24 @@ impl Model {
                     self.notice = status["audio_error"].as_str().map(str::to_string);
                 }
             }
-            Msg::StartFailed { code, message, request_id } => {
+            Msg::StartFailed { code, message, request_id, expires_in } => {
                 if self.phase == Phase::Starting {
                     if code == CONSENT_REQUIRED {
                         self.phase = Phase::AwaitingConsent;
                         self.own_request = request_id;
+                        self.own_expires_in = expires_in;
                         self.awaiting_since = None;
+                        self.next_ask = None;
                     } else {
                         self.fail(message);
                     }
+                } else if self.phase == Phase::AwaitingConsent && code != CONSENT_REQUIRED {
+                    // asking again was answered with an end (denied, expired, replaced): nothing was recorded
+                    self.phase = Phase::Idle;
+                    self.own_request = None;
+                    self.awaiting_since = None;
+                    self.next_ask = None;
+                    self.notice = Some(message);
                 }
             }
             Msg::ConsentRequested(req) => {
@@ -519,9 +725,20 @@ impl Model {
                 if !matches!(self.phase, Phase::Recording | Phase::Stopping) {
                     self.drop_request(&req.request_id);
                     self.requests.push(req);
+                    // the daemon holds one request at a time: a few kept here is plenty, whatever a flood sends (ours,
+                    // if held, is never the one let go)
+                    while self.requests.len() > MAX_REQUESTS {
+                        let own = self.own_request.clone();
+                        let Some(i) = self.requests.iter().position(|r| Some(&r.request_id) != own.as_ref()) else { break };
+                        self.requests.remove(i);
+                    }
                 }
             }
-            Msg::ConsentSuperseded { request_id } => {
+            Msg::ConsentSuperseded { request_id, at } => {
+                // taken away from under the person's eyes: what comes next where it was is marked new
+                if self.shown.as_ref().is_some_and(|(id, _)| *id == request_id) {
+                    self.withdrawn_at = Some(at);
+                }
                 self.drop_request(&request_id);
                 if self.phase == Phase::AwaitingConsent && self.own_request.as_deref() == Some(request_id.as_str()) {
                     self.phase = Phase::Idle;
@@ -530,12 +747,30 @@ impl Model {
                         Some(tr("Your request was replaced by a different one before you answered: press Record to ask again.").to_string());
                 }
             }
-            Msg::HandlerUnavailable(why) => self.handler_problem = Some(why),
-            Msg::HandlerRegistered => self.handler_problem = None,
-            Msg::Allow => {
-                if let Some((req, _)) = self.consent_dialog() {
+            Msg::HandlerUnavailable(why) => {
+                self.handler_problem = Some(why);
+                self.handler = false;
+                self.handler_elsewhere = false;
+            }
+            Msg::HandlerElsewhere(why) => {
+                self.handler_problem = Some(why);
+                self.handler = false;
+                self.handler_elsewhere = true;
+            }
+            Msg::HandlerRegistered => {
+                self.handler_problem = None;
+                self.handler = true;
+                self.handler_elsewhere = false;
+            }
+            Msg::Allow { request_id, at } => {
+                // only the request that was on the screen (one that replaced it meanwhile was never seen), and only once
+                // "Allow" could be pressed (whatever the window did with the button)
+                let pressable = self.dialog_keys(at).is_some_and(|k| k.allow);
+                if let Some((req, _)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id && pressable) {
                     let req = req.clone();
                     let token = req.token.clone();
+                    // the person answered what they read: nothing was taken from under their click
+                    self.withdrawn_at = None;
                     // our own start: the same record.start is re-sent when the daemon confirms the approval
                     self.approving = Some(req);
                     return vec![Effect::Approve(token)];
@@ -563,10 +798,12 @@ impl Model {
                     }
                 }
             }
-            Msg::Deny => {
-                if let Some((req, own)) = self.consent_dialog() {
+            Msg::Deny(request_id) => {
+                // the request that was on the screen, like "Allow": never one that replaced it meanwhile
+                if let Some((req, own)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id) {
                     let req = req.clone();
                     self.drop_request(&req.request_id);
+                    self.withdrawn_at = None;
                     if own {
                         self.phase = Phase::Idle;
                         self.own_request = None;
@@ -575,28 +812,64 @@ impl Model {
                     return vec![Effect::Deny(req.token)];
                 }
             }
+            Msg::DenyAndBlock { request_id, at } => {
+                // only another program's request on the screen (our own start is the person's: plain "Deny"), and only
+                // once it is armed, like "Allow" (a key meant for what was there before never silences a program)
+                let armed = self.dialog_keys(at).is_some_and(|k| k.allow);
+                if let Some((req, false)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id && armed) {
+                    let req = req.clone();
+                    self.drop_request(&req.request_id);
+                    self.withdrawn_at = None;
+                    self.notice = Some(
+                        tr("You did not allow the recording, and that program will not ask again while the recording service runs.").to_string(),
+                    );
+                    return vec![Effect::DenyAndBlock(req.token)];
+                }
+            }
             Msg::Tick(now) => {
+                if let Some((id, _)) = &self.shown {
+                    if self.requests.iter().any(|r| r.request_id == *id && r.expired(now)) {
+                        self.withdrawn_at = Some(now);
+                    }
+                }
                 self.requests.retain(|r| !r.expired(now));
                 if self.phase == Phase::AwaitingConsent {
                     let since = *self.awaiting_since.get_or_insert(now);
                     let waited = now.saturating_duration_since(since);
-                    let gone = match &self.own_request {
-                        // our request was held and has now expired or been answered elsewhere (it may still be
-                        // on its way for a moment after the reply)
-                        Some(id) => waited >= Duration::from_secs(5) && !self.requests.iter().any(|r| &r.request_id == id),
+                    let gone = match self.own_request.clone() {
+                        // the dialog shows it: it goes when it is answered or expires
+                        Some(id) if self.requests.iter().any(|r| r.request_id == id) => false,
+                        // we are its handler and it is not here: it expired or was answered (it may still be on its
+                        // way for a moment after the reply)
+                        Some(_) if self.handler => waited >= Duration::from_secs(5),
+                        // not our daemon: the person is asked on its terminal, for as long as the daemon said; we ask
+                        // again now and then (same parameters, naming the request) to start once they allow it
+                        Some(id) => {
+                            if waited >= self.own_expires_in.unwrap_or(DEFAULT_TTL) {
+                                true
+                            } else {
+                                let next = *self.next_ask.get_or_insert(since + ASK_AGAIN_EVERY);
+                                if now >= next {
+                                    self.next_ask = Some(now + ASK_AGAIN_EVERY);
+                                    return vec![Effect::AskAgain(id)];
+                                }
+                                false
+                            }
+                        }
                         // we never learned which request is ours: give up when it would have expired anyway
-                        None => waited >= Duration::from_secs(130),
+                        None => waited >= DEFAULT_TTL + Duration::from_secs(10),
                     };
                     if gone {
                         self.phase = Phase::Idle;
                         self.own_request = None;
                         self.awaiting_since = None;
+                        self.next_ask = None;
                         self.notice = Some(tr("The request expired without an answer: nothing was recorded.").to_string());
                     }
                 }
             }
             Msg::StopClicked => {
-                if self.phase == Phase::Recording {
+                if self.can_stop() {
                     self.phase = Phase::Stopping;
                     return vec![Effect::StopRecording];
                 }
@@ -625,6 +898,12 @@ impl Model {
                 }
             }
             Msg::Status(v) => {
+                // what the recording in progress captures (ours or another program's), for the Mixer
+                self.capture_now = match (v["captures_desktop"].as_bool(), v["captures_mic"].as_bool()) {
+                    (Some(d), Some(m)) if v["recording"].as_bool() != Some(false) => Some((d, m)),
+                    // nothing records (or it is still starting): nothing to say yet
+                    _ => None,
+                };
                 // something to say that does not stop the recording (the new one could not take the old one's place)
                 if self.phase == Phase::Recording {
                     if let Some(w) = v["warning"].as_str() {
@@ -645,9 +924,28 @@ impl Model {
                 }
             }
             Msg::RecordingFailed { path, error } => {
+                self.service_recording = None;
                 // also once the status said it failed: the event brings the final word (where what was recorded is)
                 if matches!(self.phase, Phase::Recording | Phase::Stopping | Phase::Starting | Phase::Error(_)) {
                     self.fail(trf("Recording failed ({path}): {error}", &[("path", path), ("error", error)]));
+                }
+            }
+            Msg::ServiceRecording { path, at } => self.service_recording = Some((path, at)),
+            Msg::ServiceStopped { path } => {
+                self.service_recording = None;
+                // ours, stopped by somebody else (not by our Stop, which waits for its own reply)
+                if self.phase == Phase::Recording && (self.stats.path.is_empty() || self.stats.path == path) {
+                    self.phase = Phase::Idle;
+                    self.started_at = None;
+                    self.notice = Some(tr("The recording ended outside this app.").to_string());
+                }
+            }
+            Msg::Impostor(why) => {
+                // a start cannot go on; anything else stays as the service says
+                if self.phase == Phase::Starting {
+                    self.fail(why);
+                } else {
+                    self.notice = Some(why);
                 }
             }
             Msg::DismissError => {
@@ -667,9 +965,11 @@ impl Model {
     }
 }
 
-/// The most of the service's approval text the dialog will lay out (the service cuts every field itself; this is the
-/// window not trusting that, for a daemon that is not ours).
-pub const MAX_WHAT_CHARS: usize = 4000;
+/// The most of the service's approval text the dialog will lay out: more than the longest text our service makes (its
+/// folder line alone can take some 8 200 characters, a 4096-character path with every character escaped), so nothing
+/// of it is ever cut; this is the window not trusting a daemon that is not ours. The service puts the folder last, so
+/// whatever is cut is never the source or the sounds.
+pub const MAX_WHAT_CHARS: usize = 12_000;
 
 /// `what`, cut to [`MAX_WHAT_CHARS`] with a mark when it was cut.
 pub fn clip_what(what: &str) -> String {
@@ -703,6 +1003,20 @@ pub fn stopped(v: &serde_json::Value) -> Msg {
 mod tests {
     use super::*;
 
+    /// "Allow" pressed on the request the dialog shows, once it could be pressed.
+    fn allow_shown(m: &mut Model) -> Vec<Effect> {
+        let t = Instant::now();
+        let id = m.consent_dialog().map(|(r, _)| r.request_id.clone()).unwrap_or_default();
+        m.dialog_shown(&id, t);
+        m.update(Msg::Allow { request_id: id, at: t + ALLOW_AFTER })
+    }
+
+    /// "Deny" pressed on the request the dialog shows.
+    fn deny_shown(m: &mut Model) -> Vec<Effect> {
+        let id = m.consent_dialog().map(|(r, _)| r.request_id.clone()).unwrap_or_default();
+        m.update(Msg::Deny(id))
+    }
+
     fn ready() -> Model {
         let mut m = Model::default();
         m.update(Msg::DaemonReady);
@@ -714,6 +1028,7 @@ mod tests {
         ConsentRequest {
             request_id: id.into(),
             what: format!("source: x\nfile: {id:?}"),
+            facts: None,
             token: token.into(),
             received: now,
             ttl: Duration::from_secs(120),
@@ -721,7 +1036,7 @@ mod tests {
     }
 
     fn consent_failed(id: Option<&str>) -> Msg {
-        Msg::StartFailed { code: CONSENT_REQUIRED, message: "consent_required".into(), request_id: id.map(str::to_string) }
+        Msg::StartFailed { code: CONSENT_REQUIRED, message: "consent_required".into(), request_id: id.map(str::to_string), expires_in: None }
     }
 
     #[test]
@@ -739,7 +1054,13 @@ mod tests {
         assert!(own, "the id matches the one the daemon gave our record.start");
         assert_eq!(r.token, "t0k3n");
         assert!(!m.can_start(), "no second start while waiting");
-        assert_eq!(m.update(Msg::Allow), vec![Effect::Approve("t0k3n".into())]);
+        let later = t0 + Duration::from_secs(5);
+        m.dialog_shown("mine", t0);
+        assert!(
+            m.update(Msg::Allow { request_id: "another".into(), at: later }).is_empty(),
+            "a request that was not on the screen is never approved"
+        );
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("t0k3n".into())]);
         assert_eq!(m.update(Msg::Approved), vec![Effect::StartRecording]);
         assert_eq!(m.phase, Phase::Starting);
         assert!(m.consent_dialog().is_none());
@@ -872,7 +1193,7 @@ mod tests {
         assert_eq!(r.request_id, "theirs");
         assert!(!own, "never shown as ours: the person must not approve it believing the app asked");
         // approving it does not start our recording
-        assert_eq!(m.update(Msg::Allow), vec![Effect::Approve("x".into())]);
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("x".into())]);
         assert!(m.update(Msg::Approved).is_empty());
         assert_eq!(m.phase, Phase::AwaitingConsent, "ours is still waiting");
         assert!(m.notice.is_some());
@@ -902,13 +1223,13 @@ mod tests {
         let (r, own) = m.consent_dialog().expect("the dialog is up");
         assert!(!own);
         assert_eq!(r.token, "t0k3n");
-        assert_eq!(m.update(Msg::Allow), vec![Effect::Approve("t0k3n".into())]);
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("t0k3n".into())]);
         assert!(m.update(Msg::Approved).is_empty(), "approving another program's request does not start our recording");
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.consent_dialog().is_none());
         assert!(m.notice.is_some());
         m.update(Msg::ConsentRequested(req("agent2", "t2", t0)));
-        assert_eq!(m.update(Msg::Deny), vec![Effect::Deny("t2".into())]);
+        assert_eq!(deny_shown(&mut m), vec![Effect::Deny("t2".into())]);
         assert!(m.consent_dialog().is_none());
         m.update(Msg::ConsentRequested(req("agent3", "t3", t0)));
         m.update(Msg::Tick(t0 + Duration::from_secs(121)));
@@ -920,12 +1241,114 @@ mod tests {
         assert!(r.consent_dialog().is_none(), "while recording nothing is shown");
     }
 
+    /// "Allow" waits a second once a request is on the screen, whatever the window does with the button: a click or a
+    /// key meant for what was there before never approves. Enter (the default button) and the focus go to "Allow" only
+    /// for our own start; another program's request focuses "Deny" and is allowed by a click only.
+    #[test]
+    fn allow_waits_a_second_and_enter_is_only_for_our_own_start() {
+        assert!(ALLOW_AFTER >= Duration::from_secs(1));
+        let t0 = Instant::now();
+        let second = t0 + ALLOW_AFTER;
+        let just_before = second - Duration::from_millis(1);
+        // another program's request
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("agent", "ta", t0)));
+        assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: false, deny: true, allow_is_default: false }), "not on the screen yet");
+        m.dialog_shown("agent", t0);
+        assert_eq!(m.dialog_keys(t0), Some(DialogKeys { allow: false, deny: true, allow_is_default: false }));
+        assert_eq!(m.dialog_keys(just_before).map(|k| k.allow), Some(false));
+        assert!(m.update(Msg::Allow { request_id: "agent".into(), at: t0 }).is_empty(), "too soon: a click meant for something else");
+        assert!(m.update(Msg::Allow { request_id: "agent".into(), at: just_before }).is_empty());
+        assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: true, deny: true, allow_is_default: false }), "never Enter for another program");
+        assert_eq!(m.dialog_keys(t0 + Duration::from_secs(60)).map(|k| k.allow_is_default), Some(false));
+        assert_eq!(m.update(Msg::Allow { request_id: "agent".into(), at: second }), vec![Effect::Approve("ta".into())]);
+        assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: false, deny: false, allow_is_default: false }), "the answer is on its way");
+        // a request that replaces it waits its own time, from its own showing
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("a", "ta", t0)));
+        m.dialog_shown("a", t0);
+        assert_eq!(m.dialog_keys(second).map(|k| k.allow), Some(true));
+        m.update(Msg::ConsentSuperseded { request_id: "a".into(), at: t0 });
+        m.update(Msg::ConsentRequested(req("b", "tb", t0)));
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "b was never put on the screen");
+        assert!(m.dialog_shown("b", t1), "it came where a was taken away: marked new");
+        assert!(m.update(Msg::Allow { request_id: "b".into(), at: t1 }).is_empty());
+        assert!(m.update(Msg::Allow { request_id: "b".into(), at: t1 + ALLOW_AFTER }).is_empty(), "a new one waits longer");
+        assert_eq!(m.update(Msg::Allow { request_id: "b".into(), at: t1 + ALLOW_AFTER_NEW }), vec![Effect::Approve("tb".into())]);
+        // our own start: after the second, Enter and the focus are on "Allow"
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::ConsentRequested(req("mine", "tm", t0)));
+        m.update(consent_failed(Some("mine")));
+        m.dialog_shown("mine", t0);
+        assert_eq!(m.dialog_keys(t0), Some(DialogKeys { allow: false, deny: true, allow_is_default: false }), "not even ours at once");
+        assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: true, deny: true, allow_is_default: true }));
+        assert!(m.update(Msg::Allow { request_id: "mine".into(), at: just_before }).is_empty());
+        assert_eq!(m.update(Msg::Allow { request_id: "mine".into(), at: second }), vec![Effect::Approve("tm".into())]);
+        assert!(Model::default().dialog_keys(second).is_none(), "no dialog");
+    }
+
+    /// Every opening of the dialog is a new showing: the same request, taken off the screen and shown again (the phase
+    /// hid it, or the window closed and opened it), makes "Allow" wait its second again from the second showing.
+    #[test]
+    fn showing_the_same_request_again_waits_the_second_again() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(10);
+        // the window closes the dialog and opens it again
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("a", "ta", t0)));
+        m.dialog_shown("a", t0);
+        assert_eq!(m.dialog_keys(t0 + ALLOW_AFTER).map(|k| k.allow), Some(true));
+        m.dialog_hidden();
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "off the screen: nothing to press");
+        m.dialog_shown("a", t1);
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "shown again: the second starts again");
+        assert!(m.update(Msg::Allow { request_id: "a".into(), at: t1 + ALLOW_AFTER / 2 }).is_empty());
+        assert_eq!(m.update(Msg::Allow { request_id: "a".into(), at: t1 + ALLOW_AFTER }), vec![Effect::Approve("ta".into())]);
+        // the window presents it again with no closing in between: a new showing all the same
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("a", "ta", t0)));
+        m.dialog_shown("a", t0);
+        m.dialog_shown("a", t1);
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "the second counts from the last showing");
+        assert!(m.update(Msg::Allow { request_id: "a".into(), at: t1 }).is_empty());
+        // the phase hides it (our start in flight) and it comes back: a new showing too, even if the window did not say
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("a", "ta", t0)));
+        m.dialog_shown("a", t0);
+        m.update(Msg::StartClicked);
+        assert!(m.consent_dialog().is_none(), "hidden while our start is in flight");
+        m.update(Msg::StartFailed { code: -32000, message: "no".into(), request_id: None, expires_in: None });
+        assert_eq!(m.consent_dialog().map(|(r, _)| r.request_id.clone()), Some("a".into()), "back on the screen");
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "the first showing's second does not count");
+        assert!(m.update(Msg::Allow { request_id: "a".into(), at: t1 }).is_empty());
+        m.dialog_shown("a", t1);
+        assert_eq!(m.dialog_keys(t1 + ALLOW_AFTER).map(|k| k.allow), Some(true));
+    }
+
+    /// "Deny" (and Esc, and closing the dialog) is for the request that was on the screen, like "Allow": never for one
+    /// that replaced it meanwhile.
+    #[test]
+    fn deny_is_for_the_request_on_the_screen() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("old", "to", t0)));
+        m.dialog_shown("old", t0);
+        m.update(Msg::ConsentSuperseded { request_id: "old".into(), at: t0 });
+        m.update(Msg::ConsentRequested(req("new", "tn", t0)));
+        assert!(m.update(Msg::Deny("old".into())).is_empty(), "the Esc meant for the old one does not deny the new one");
+        assert_eq!(m.consent_dialog().map(|(r, _)| r.request_id.clone()), Some("new".into()));
+        assert_eq!(m.update(Msg::Deny("new".into())), vec![Effect::Deny("tn".into())]);
+        assert!(m.consent_dialog().is_none());
+    }
+
     #[test]
     fn a_replaced_request_disappears_and_ours_going_away_is_said() {
         let t0 = Instant::now();
         let mut m = ready();
         m.update(Msg::ConsentRequested(req("a", "ta", t0)));
-        m.update(Msg::ConsentSuperseded { request_id: "a".into() });
+        m.update(Msg::ConsentSuperseded { request_id: "a".into(), at: t0 });
         assert!(m.consent_dialog().is_none());
         m.update(Msg::ConsentRequested(req("b", "tb", t0)));
         assert_eq!(m.consent_dialog().unwrap().0.token, "tb");
@@ -935,7 +1358,7 @@ mod tests {
         m.update(Msg::ConsentRequested(req("mine", "tm", t0)));
         m.update(consent_failed(Some("mine")));
         assert!(m.consent_dialog().unwrap().1);
-        m.update(Msg::ConsentSuperseded { request_id: "mine".into() });
+        m.update(Msg::ConsentSuperseded { request_id: "mine".into(), at: t0 });
         m.update(Msg::ConsentRequested(req("theirs", "tt", t0)));
         assert_eq!(m.phase, Phase::Idle, "our start is over: it must be asked again");
         assert!(m.notice.is_some());
@@ -952,12 +1375,12 @@ mod tests {
         m.update(Msg::StartClicked);
         m.update(Msg::ConsentRequested(req("mine", "t0k3n", t0)));
         m.update(consent_failed(Some("mine")));
-        assert_eq!(m.update(Msg::Deny), vec![Effect::Deny("t0k3n".into())]);
+        assert_eq!(deny_shown(&mut m), vec![Effect::Deny("t0k3n".into())]);
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.notice.is_some());
         assert!(m.can_start());
-        assert!(m.update(Msg::Allow).is_empty());
-        assert!(m.update(Msg::Deny).is_empty());
+        assert!(allow_shown(&mut m).is_empty());
+        assert!(m.update(Msg::Deny("mine".into())).is_empty());
     }
 
     #[test]
@@ -983,12 +1406,261 @@ mod tests {
         assert_eq!(m.phase, Phase::Idle);
     }
 
+    /// With a daemon the app did not start (we are not its consent handler), our request is asked on the daemon's
+    /// terminal: the app waits as long as the daemon said the request lives (not 5 s), asks again now and then naming
+    /// it, starts when the person allowed it, and says it expired only when it did.
+    #[test]
+    fn without_being_the_handler_we_wait_as_long_as_the_daemon_says_and_ask_again() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let held = |ttl: u64| Msg::StartFailed {
+            code: CONSENT_REQUIRED,
+            message: "consent_required".into(),
+            request_id: Some("mine".into()),
+            expires_in: Some(Duration::from_secs(ttl)),
+        };
+        let waiting = || {
+            let mut m = ready();
+            m.update(Msg::HandlerUnavailable("not ours".into()));
+            m.update(Msg::StartClicked);
+            m.update(held(90));
+            m
+        };
+        let mut m = waiting();
+        assert_eq!(m.phase, Phase::AwaitingConsent);
+        assert!(m.preview().body.contains("kalango-cast approve"), "{}", m.preview().body);
+        assert!(m.consent_dialog().is_none(), "nothing to answer here");
+        assert!(m.update(Msg::Tick(t0)).is_empty(), "the first tick starts the clock");
+        assert!(m.update(Msg::Tick(at(1))).is_empty());
+        assert_eq!(m.update(Msg::Tick(t0 + ASK_AGAIN_EVERY)), vec![Effect::AskAgain("mine".into())]);
+        assert!(m.update(Msg::Tick(t0 + ASK_AGAIN_EVERY + Duration::from_millis(500))).is_empty(), "not more often");
+        // still held: that answer changes nothing
+        assert!(m.update(held(87)).is_empty());
+        assert_eq!(m.phase, Phase::AwaitingConsent);
+        m.update(Msg::Tick(at(6)));
+        assert_eq!(m.phase, Phase::AwaitingConsent, "not expired after 5 s: the code is valid as long as the daemon said");
+        m.update(Msg::Tick(at(89)));
+        assert_eq!(m.phase, Phase::AwaitingConsent);
+        m.update(Msg::Tick(at(90)));
+        assert_eq!(m.phase, Phase::Idle, "expired when the daemon said it would");
+        assert_eq!(m.notice.as_deref(), Some(tr("The request expired without an answer: nothing was recorded.")));
+        // allowed on the terminal: asking again starts it
+        let mut m = waiting();
+        m.update(Msg::Tick(t0));
+        assert_eq!(m.update(Msg::Tick(at(2))), vec![Effect::AskAgain("mine".into())]);
+        m.update(Msg::Started { at: at(2), status: json!({"encoder": "nvenc"}) });
+        assert!(m.is_recording());
+        // denied (or replaced) on the terminal: asking again is told so, and that is said
+        let mut m = waiting();
+        m.update(Msg::Tick(t0));
+        m.update(Msg::Tick(at(2)));
+        let gone = "This request is no longer waiting";
+        m.update(Msg::StartFailed { code: -32000, message: gone.into(), request_id: None, expires_in: None });
+        assert_eq!(m.phase, Phase::Idle);
+        assert_eq!(m.notice.as_deref(), Some(gone));
+        // as its handler, the request comes to us: not here 5 s after the reply, it is gone
+        let mut m = ready();
+        m.update(Msg::HandlerRegistered);
+        m.update(Msg::StartClicked);
+        m.update(held(120));
+        m.update(Msg::Tick(t0));
+        assert!(m.update(Msg::Tick(at(4))).is_empty(), "no asking again: the dialog is the way");
+        m.update(Msg::Tick(at(5)));
+        assert_eq!(m.phase, Phase::Idle);
+    }
+
+    /// The Mixer says what the recording in progress captures, as its status says (another program's included), never
+    /// the window's switches; nothing once nothing records, or while the status says it is not recording.
+    #[test]
+    fn what_the_recording_captures_comes_from_its_status() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        // another program's recording with no sound at all, whatever this window's profile says
+        m.update(Msg::ServiceRecording { path: "/v/theirs.mp4".into(), at: t0 });
+        assert_eq!(m.capture_now, None, "nothing said before its status");
+        m.update(Msg::Status(json!({"recording": true, "captures_desktop": false, "captures_mic": false})));
+        assert_eq!(m.capture_now, Some((false, false)));
+        m.update(Msg::Status(json!({"recording": true, "captures_desktop": false, "captures_mic": true})));
+        assert_eq!(m.capture_now, Some((false, true)));
+        // a status that says nothing records (or starts), or says nothing of it: nothing claimed
+        m.update(Msg::Status(json!({"recording": false, "captures_desktop": true, "captures_mic": true})));
+        assert_eq!(m.capture_now, None);
+        m.update(Msg::Status(json!({"recording": true, "captures_desktop": true, "captures_mic": true})));
+        m.update(Msg::Status(json!({"recording": true})));
+        assert_eq!(m.capture_now, None);
+        // it ends: nothing records, nothing to say
+        m.update(Msg::Status(json!({"recording": true, "captures_desktop": true, "captures_mic": false})));
+        assert_eq!(m.capture_now, Some((true, false)));
+        m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into() });
+        assert_eq!(m.capture_now, None);
+    }
+
+    /// Where the person allows our own request, said truthfully: in the dialog of the other Kalango Cast window that is
+    /// the service's handler, or on the terminal of a service started by hand.
+    #[test]
+    fn the_second_window_says_where_to_allow() {
+        let mut m = ready();
+        m.update(Msg::HandlerElsewhere("taken".into()));
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("mine")));
+        assert_eq!(m.phase, Phase::AwaitingConsent);
+        let body = m.preview().body;
+        assert!(body.contains(tr("Another Kalango Cast window is the one that asks for this recording service: allow the recording in that window's dialog. Nothing is recorded until you allow it.")), "{body}");
+        assert!(!body.contains("kalango-cast approve"), "{body}");
+        // a service started by hand: its terminal
+        let mut m = ready();
+        m.update(Msg::HandlerUnavailable("not ours".into()));
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("mine")));
+        assert!(m.preview().body.contains("kalango-cast approve"));
+    }
+
+    /// "Deny and do not ask again" is for another program's request on the screen only (our own start is the person's:
+    /// plain "Deny"), and goes to the service as such.
+    #[test]
+    fn deny_and_do_not_ask_again_is_for_another_programs_request() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("theirs", "tt", t0)));
+        m.dialog_shown("theirs", t0);
+        let block = |id: &str, at| Msg::DenyAndBlock { request_id: id.into(), at };
+        assert!(m.update(block("theirs", t0)).is_empty(), "not armed yet: a key meant for something else");
+        assert!(m.update(block("other", t0 + ALLOW_AFTER)).is_empty(), "not the one on the screen");
+        assert_eq!(m.update(block("theirs", t0 + ALLOW_AFTER)), vec![Effect::DenyAndBlock("tt".into())]);
+        assert!(m.consent_dialog().is_none());
+        // our own start: never blocked (only plain "Deny")
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("mine")));
+        m.update(Msg::ConsentRequested(req("mine", "tm", t0)));
+        assert!(m.consent_dialog().is_some_and(|(_, own)| own));
+        m.dialog_shown("mine", t0);
+        assert!(m.update(Msg::DenyAndBlock { request_id: "mine".into(), at: t0 + ALLOW_AFTER }).is_empty());
+        assert_eq!(m.update(Msg::Deny("mine".into())), vec![Effect::Deny("tm".into())]);
+    }
+
+    /// A request that comes where another was taken away before the person answered (withdrawn, replaced, expired) is a
+    /// new dialog marked new, whose "Allow" waits [`ALLOW_AFTER_NEW`]: a click meant for the one that was there never
+    /// lands on it. Long after, or after the person's own answer, a request is not marked. "Allow" counts from the
+    /// showing of the very request on the screen.
+    #[test]
+    fn a_request_where_another_was_taken_away_is_marked_new_and_waits_longer() {
+        let t0 = Instant::now();
+        let s = |n: u64| Duration::from_millis(n);
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("q1", "t1", t0)));
+        assert!(!m.dialog_shown("q1", t0), "the first is not new");
+        assert_eq!(m.arming(), ALLOW_AFTER);
+        // its program withdraws it 2 s later and asks again (or another replaces it)
+        m.update(Msg::ConsentSuperseded { request_id: "q1".into(), at: t0 + s(2000) });
+        m.update(Msg::ConsentRequested(req("q2", "t2", t0 + s(2050))));
+        assert!(m.dialog_shown("q2", t0 + s(2100)), "marked new");
+        assert!(ALLOW_AFTER_NEW >= Duration::from_secs(3));
+        let keys = |m: &Model, at| m.dialog_keys(at).unwrap().allow;
+        assert!(!keys(&m, t0 + s(2100) + ALLOW_AFTER), "not after the usual second");
+        assert!(m.update(Msg::Allow { request_id: "q2".into(), at: t0 + s(3900) }).is_empty(), "the click meant for q1");
+        assert!(keys(&m, t0 + s(2100) + ALLOW_AFTER_NEW));
+        // the person answers it: the next one is not new
+        m.update(Msg::Deny("q2".into()));
+        m.update(Msg::ConsentRequested(req("q3", "t3", t0 + s(9000))));
+        m.update(Msg::Tick(t0 + s(9000)));
+        assert!(!m.dialog_shown("q3", t0 + s(9100)), "after the person's own answer");
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("q1", "t1", t0)));
+        m.dialog_shown("q1", t0);
+        m.update(Msg::ConsentSuperseded { request_id: "q1".into(), at: t0 });
+        m.update(Msg::ConsentRequested(req("q2", "t2", t0)));
+        assert!(!m.dialog_shown("q2", t0 + NEW_MARK_WINDOW), "long after: not marked");
+        // expired on the screen: the next is new
+        let mut m = ready();
+        let mut short = req("q1", "t1", t0);
+        short.ttl = s(500);
+        m.update(Msg::ConsentRequested(short));
+        m.dialog_shown("q1", t0);
+        m.update(Msg::Tick(t0 + s(600)));
+        m.update(Msg::ConsentRequested(req("q2", "t2", t0 + s(700))));
+        assert!(m.dialog_shown("q2", t0 + s(700)));
+        // "Allow" counts from the showing of the request on the screen, never of another
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("b", "tb", t0)));
+        m.dialog_shown("a", t0);
+        assert!(!keys(&m, t0 + s(5000)), "b was never shown");
+    }
+
+    /// The indicator follows the service's own word (pushed on the connection checked to be it): a recording it says
+    /// runs shows the red dot and can be stopped here, also when this window did not start it or lost track of its own
+    /// (a reply that could not be trusted); a refused impostor changes nothing but the warning, and never ends ours.
+    #[test]
+    fn the_indicator_follows_the_service_and_an_impostor_changes_nothing() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        assert_eq!(m.indicator(), (tr("Ready"), false));
+        assert!(!m.can_stop());
+        // another program's recording, approved here: the dot shows, with its time, and it can be stopped
+        m.update(Msg::ServiceRecording { path: "/v/theirs.mp4".into(), at: t0 });
+        assert_eq!(m.indicator(), (tr("REC · the service is recording"), true));
+        assert_eq!(m.elapsed_seconds(t0 + Duration::from_secs(7)), 7);
+        assert!(m.can_stop());
+        assert_eq!(m.update(Msg::StopClicked), vec![Effect::StopRecording]);
+        assert_eq!(m.phase, Phase::Stopping);
+        m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into() });
+        m.update(Msg::Stopped { path: "/v/theirs.mp4".into(), duration_s: 7.0, problem: None });
+        assert_eq!(m.indicator(), (tr("Ready"), false));
+        // our own recording: a reply from another program at the socket is refused (Impostor) and changes nothing
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::Started { at: t0, status: json!({"path": "/v/ours.mp4"}) });
+        m.update(Msg::ServiceRecording { path: "/v/ours.mp4".into(), at: t0 });
+        m.update(Msg::Impostor("another program".into()));
+        assert!(m.is_recording(), "still recording");
+        assert_eq!(m.notice.as_deref(), Some("another program"));
+        // the stop failed (no service answered): the dot stays, as the service says, and it can be stopped again
+        m.update(Msg::StopClicked);
+        m.update(Msg::StopFailed("another program".into()));
+        assert!(matches!(m.phase, Phase::Error(_)));
+        assert!(m.indicator().1, "the service still records");
+        assert!(m.can_stop());
+        // the service says it stopped: only then the dot goes
+        m.update(Msg::ServiceStopped { path: "/v/ours.mp4".into() });
+        assert!(!m.indicator().1);
+        // a start refused because another program is at the socket fails, with no request labelled ours
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::Impostor("another program".into()));
+        assert_eq!(m.phase, Phase::Error("another program".into()));
+        assert!(m.own_request.is_none() && m.consent_dialog().is_none());
+        // ours, stopped by somebody else: said so
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::Started { at: t0, status: json!({"path": "/v/ours.mp4"}) });
+        m.update(Msg::ServiceStopped { path: "/v/ours.mp4".into() });
+        assert_eq!(m.phase, Phase::Idle);
+        assert!(m.notice.is_some());
+    }
+
+    /// Whatever a flood sends, the window keeps a few requests (the daemon holds one at a time), never ours among the
+    /// ones it lets go.
+    #[test]
+    fn a_flood_of_requests_keeps_a_few_and_never_drops_ours() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::ConsentRequested(req("mine", "tm", t0)));
+        m.update(consent_failed(Some("mine")));
+        for i in 0..10_000 {
+            m.update(Msg::ConsentRequested(req(&format!("flood{i}"), "t", t0)));
+        }
+        assert!(m.requests.len() <= MAX_REQUESTS, "{}", m.requests.len());
+        assert!(m.requests.iter().any(|r| r.request_id == "mine"));
+        assert_eq!(m.consent_dialog().map(|(r, own)| (r.request_id.clone(), own)), Some(("mine".into(), true)));
+    }
+
     #[test]
     fn errors_are_shown_and_can_be_dismissed() {
         let t0 = Instant::now();
         let mut m = ready();
         m.update(Msg::StartClicked);
-        m.update(Msg::StartFailed { code: -32000, message: "folder not yours".into(), request_id: None });
+        m.update(Msg::StartFailed { code: -32000, message: "folder not yours".into(), request_id: None, expires_in: None });
         assert_eq!(m.phase, Phase::Error("folder not yours".into()));
         assert!(m.can_start(), "trying again is allowed from an error");
         m.update(Msg::DismissError);
@@ -996,7 +1668,7 @@ mod tests {
         m.update(Msg::StartClicked);
         m.update(Msg::ConsentRequested(req("mine", "t", t0)));
         m.update(consent_failed(Some("mine")));
-        m.update(Msg::Allow);
+        allow_shown(&mut m);
         m.update(Msg::ApproveFailed("Invalid or expired approval code".into()));
         assert_eq!(m.phase, Phase::Error("Invalid or expired approval code".into()));
         assert!(m.requests.is_empty());
@@ -1023,6 +1695,10 @@ mod tests {
         let c = clip_what(&huge);
         assert!(c.chars().count() <= MAX_WHAT_CHARS + 1 && c.starts_with("Mode: x"));
         assert_eq!(clip_what("short"), "short");
+        // our service's longest text (a 4096-character folder, escaped, last) is shown whole
+        let folder = format!("Pasta: \"{}\"", "\\\\".repeat(4096));
+        let ours = format!("Modo: x\nArquivo: \"a.mp4\"\nFonte: {}\nSom do computador: y\nMicrofone: z\nVídeo: v\n{folder}", "w".repeat(900));
+        assert_eq!(clip_what(&ours), ours, "nothing cut");
     }
 
     #[test]

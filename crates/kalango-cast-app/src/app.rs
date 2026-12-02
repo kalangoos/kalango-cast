@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::client::{self, CallError, EventLink};
 use crate::daemon::{self, Service};
-use crate::model::{format_timer, CaptureState, DaemonState, Effect, Model, Msg, Phase, Profile, SourceList, StartConfig};
+use crate::model::{format_timer, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, RequestFacts, SourceList, StartConfig};
 use crate::motion::{self, Spring};
 use crate::style;
 
@@ -86,6 +86,15 @@ pub(crate) struct Widgets {
     pub(crate) folder_btn: gtk::Button,
     pub(crate) desktop_switch: gtk::Switch,
     pub(crate) mic_switch: gtk::Switch,
+    /// Under each Mixer row, while a recording runs: whether that recording captures it (from `record.status`; the
+    /// switch above is the choice for the next recording).
+    pub(crate) desktop_now: gtk::Label,
+    pub(crate) mic_now: gtk::Label,
+    /// The Audio page's line of what the recording in progress captures.
+    pub(crate) audio_now: gtk::Label,
+    /// The recording indicator in the window's own header, on every page: a red dot, what records and for how long.
+    pub(crate) header_rec: gtk::Box,
+    pub(crate) header_rec_label: gtk::Label,
     /// "Capture the cursor" (the Add source dialog): sent as `record.start`'s `cursor`.
     pub(crate) cursor_check: gtk::CheckButton,
     /// Each sound also in a file of its own (bound to the Audio page's "Own ISO track").
@@ -109,7 +118,10 @@ struct UiState {
     /// The request the open dialog shows (a different one means a new dialog).
     dialog_request: Option<String>,
     dialog_countdown: Option<gtk::Label>,
-    dialog_buttons: Vec<gtk::Button>,
+    /// The open dialog's "Deny" and "Allow" (see [`allow_widget`]).
+    dialog_buttons: Option<(gtk::Button, allow_now::AllowNow)>,
+    /// Its "Deny and do not ask again" (another program's request only).
+    dialog_deny_block: Option<allow_now::AllowNow>,
     /// A row selection made by the code (a list rebuild) must not count as the person's choice.
     rebuilding: bool,
 }
@@ -124,9 +136,11 @@ struct App {
     link: EventLink,
     socket: PathBuf,
     service: Arc<Mutex<Option<Service>>>,
-    secret: Arc<Mutex<Option<String>>>,
+    secret: client::Credential,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
+    /// Enter allows on the open dialog (our own start, once "Allow" can be pressed: see [`apply_keys`]).
+    dialog_enter: Rc<Cell<bool>>,
 }
 
 fn label(text: &str, classes: &[&str]) -> gtk::Label {
@@ -203,17 +217,11 @@ pub fn run() -> glib::ExitCode {
     app.run()
 }
 
-fn build(application: &gtk::Application) {
-    // decide the theme first (it reads the system's preference), then put GTK's own widgets in the same one: a dark
-    // GTK theme under light tokens leaves the buttons' text white on white
-    let light = crate::ui::style::wants_light();
-    if let Some(settings) = gtk::Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(!light);
-    }
-    let provider = gtk::CssProvider::new();
-    // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
+/// The window's style sheet: the sibling apps' sheet and the Studio's; of the first window's sheet only the consent
+/// dialog's rules stay.
+fn stylesheet(light: bool) -> String {
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
-    provider.load_from_string(&format!(
+    format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(light),
         crate::studio::CSS,
@@ -227,7 +235,18 @@ fn build(application: &gtk::Application) {
         crate::planned::CSS,
         crate::add_source::CSS,
         dialog_rules
-    ));
+    )
+}
+
+fn build(application: &gtk::Application) {
+    // decide the theme first (it reads the system's preference), then put GTK's own widgets in the same one: a dark
+    // GTK theme under light tokens leaves the buttons' text white on white
+    let light = crate::ui::style::wants_light();
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(!light);
+    }
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&stylesheet(light));
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
     }
@@ -238,7 +257,11 @@ fn build(application: &gtk::Application) {
         application.quit();
         return;
     };
-    let secret = Arc::new(Mutex::new(None));
+    // the event connection waits until the service is known, then registers at once with its secret
+    let secret = client::Credential::for_window();
+    // every call of the window, from any part of it, checks that the other end is the service it found or started (and
+    // with none, talks to nobody)
+    client::install(&secret);
     let link = client::spawn_events(socket.clone(), tx.clone(), secret.clone());
     let w = crate::studio::build_widgets(application);
     let app = Rc::new(App {
@@ -252,7 +275,8 @@ fn build(application: &gtk::Application) {
             dialog: None,
             dialog_request: None,
             dialog_countdown: None,
-            dialog_buttons: Vec::new(),
+            dialog_buttons: None,
+            dialog_deny_block: None,
             rebuilding: false,
         }),
         anim: RefCell::new(Anim {
@@ -266,6 +290,7 @@ fn build(application: &gtk::Application) {
         link,
         socket,
         service: Arc::new(Mutex::new(None)),
+        dialog_enter: Rc::new(Cell::new(false)),
         secret,
         sources_busy: Arc::new(AtomicBool::new(false)),
         status_busy: Arc::new(AtomicBool::new(false)),
@@ -276,13 +301,25 @@ fn build(application: &gtk::Application) {
     {
         let app = app.clone();
         glib::spawn_future_local(async move {
-            while let Ok(msg) = rx.recv().await {
-                app.dispatch(msg);
+            // whatever has arrived is taken together and drawn once: a burst of messages (a program flooding the
+            // service with requests) costs one redraw, and the window keeps answering the person
+            while let Ok(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while batch.len() < MAX_BATCH {
+                    match rx.try_recv() {
+                        Ok(m) => batch.push(m),
+                        Err(_) => break,
+                    }
+                }
+                app.dispatch_all(batch);
             }
         });
     }
     app.w.window.present();
 }
+
+/// The most messages taken together before the window draws (a burst is drawn in steps, never all at the end).
+const MAX_BATCH: usize = 512;
 
 impl App {
     fn wire(self: &Rc<Self>) {
@@ -344,7 +381,8 @@ impl App {
         // draw the dot from the spring
         let app = self.clone();
         self.w.dot.set_draw_func(move |_, cr, width, height| {
-            let recording = app.model.borrow().is_recording();
+            // the red dot: whatever records, ours or what the service itself says it records
+            let recording = app.model.borrow().indicator().1;
             let k = app.anim.borrow().dot.value().clamp(0.0, 1.6);
             let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
             let radius = f64::from(width.min(height)) / 2.0 * 0.62;
@@ -415,25 +453,9 @@ impl App {
         self.dispatch_quiet_connecting();
         let (tx, slot, socket, secret) = (self.tx.clone(), self.service.clone(), self.socket.clone(), self.secret.clone());
         let _ = std::thread::Builder::new().name("cast-service".into()).spawn(move || {
-            match Service::ensure_running(&socket, daemon::find_binary().as_deref()) {
-                Ok(svc) => {
-                    crate::say!(
-                        "kalango-cast-app: {}",
-                        if svc.started_by_app() { "started kalango-castd (stopped when the app exits)" } else { "using the running kalango-castd" }
-                    );
-                    // the handler secret is kept in memory only, ready before the first registration attempt
-                    if let Ok(mut s) = secret.lock() {
-                        *s = svc.secret().map(str::to_string);
-                    }
-                    if let Ok(mut s) = slot.lock() {
-                        *s = Some(svc);
-                    }
-                    let _ = tx.send_blocking(Msg::DaemonReady);
-                }
-                Err(e) => {
-                    let _ = tx.send_blocking(Msg::DaemonUnavailable(e));
-                }
-            }
+            // the event connection (already waiting) registers the moment this knows the daemon
+            let msg = Service::bring_up(&socket, daemon::find_binary().as_deref(), &secret, &slot);
+            let _ = tx.send_blocking(msg);
         });
     }
 
@@ -442,9 +464,18 @@ impl App {
     }
 
     fn dispatch(self: &Rc<Self>, msg: Msg) {
-        let daemon_ready = matches!(msg, Msg::DaemonReady);
-        let profile_changed = matches!(msg, Msg::SelectProfile(_));
-        let effects = self.model.borrow_mut().update(msg);
+        self.dispatch_all(vec![msg]);
+    }
+
+    /// Updates the model with every message, then draws once and runs what they asked for.
+    fn dispatch_all(self: &Rc<Self>, msgs: Vec<Msg>) {
+        let (mut daemon_ready, mut profile_changed) = (false, false);
+        let mut effects = Vec::new();
+        for msg in msgs {
+            daemon_ready |= matches!(msg, Msg::DaemonReady);
+            profile_changed |= matches!(msg, Msg::SelectProfile(_));
+            effects.extend(self.model.borrow_mut().update(msg));
+        }
         if daemon_ready {
             self.refresh_sources();
         }
@@ -460,23 +491,30 @@ impl App {
     fn run(self: &Rc<Self>, effect: Effect) {
         let (tx, socket) = (self.tx.clone(), self.socket.clone());
         match effect {
-            Effect::StartRecording => {
+            Effect::StartRecording | Effect::AskAgain(_) => {
                 let Some(cfg) = self.st.borrow().last_config.clone() else { return };
+                let mut params = cfg.to_params();
+                // asking again for our held request names it (sent on the socket only): it never makes a new request
+                if let Effect::AskAgain(id) = &effect {
+                    params["request_id"] = json!(id);
+                }
                 let create = self.st.borrow().last_folder_create;
                 let _ = std::thread::Builder::new().name("cast-start".into()).spawn(move || {
                     // the folder is made and checked here, off the GTK thread (a slow or remote disk never freezes the window)
                     let dir = std::path::Path::new(&cfg.path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
                     if let Err(why) = ready_folder(&dir, create) {
-                        let _ = tx.send_blocking(Msg::StartFailed { code: -32000, message: why, request_id: None });
+                        let _ = tx.send_blocking(Msg::StartFailed { code: -32000, message: why, request_id: None, expires_in: None });
                         return;
                     }
-                    let msg = match client::call(&socket, "record.start", cfg.to_params(), Duration::from_secs(40)) {
+                    let msg = match client::call(&socket, "record.start", params, Duration::from_secs(40)) {
                         Ok(status) => Msg::Started { at: Instant::now(), status },
-                        Err(CallError::Rpc { code, message, request_id }) => Msg::StartFailed { code, message, request_id },
+                        Err(CallError::Rpc { code, message, request_id, expires_in }) => Msg::StartFailed { code, message, request_id, expires_in },
                         Err(CallError::Transport(m)) => {
                             let _ = tx.send_blocking(Msg::DaemonUnavailable(m.clone()));
                             return;
                         }
+                        // another program at the socket: its answer (a request it made, labelled ours) is never read
+                        Err(CallError::Impostor(m)) => Msg::Impostor(m),
                     };
                     let _ = tx.send_blocking(msg);
                 });
@@ -489,7 +527,15 @@ impl App {
             Effect::Deny(token) => {
                 let _ = self.link.deny(&token);
             }
+            Effect::DenyAndBlock(token) => {
+                let _ = self.link.deny_and_block(&token);
+            }
             Effect::StopRecording => {
+                // on the registered connection, checked to be the service when it was made (a program that took the
+                // socket's place since cannot answer it); a new connection, checked too, only without one
+                if self.link.stop().is_ok() {
+                    return;
+                }
                 let _ = std::thread::Builder::new().name("cast-stop".into()).spawn(move || {
                     let msg = match client::call(&socket, "record.stop", json!({}), Duration::from_secs(30)) {
                         Ok(v) => crate::model::stopped(&v),
@@ -516,19 +562,17 @@ impl App {
             return;
         }
         let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.sources_busy.clone());
-        // the daemon this app spawned hands window titles to whoever holds its secret (the app does)
-        let params = match self.secret.lock().ok().and_then(|s| s.clone()) {
-            Some(s) => json!({"secret": s}),
-            None => json!({}),
-        };
+        // the daemon this app spawned hands window titles to whoever holds its secret (the app does: sent to it only)
+        let cred = self.secret.clone();
         let _ = std::thread::Builder::new().name("cast-sources".into()).spawn(move || {
-            let msg = match client::call(&socket, "sources.list", params, Duration::from_secs(10)) {
+            let msg = match client::call_with(&socket, "sources.list", json!({}), &cred, Duration::from_secs(10)) {
                 Ok(v) => Some(Msg::Sources(Ok(SourceList::from_json(&v)))),
                 Err(CallError::Rpc { message, .. }) => Some(Msg::Sources(Err(message))),
                 Err(CallError::Transport(m)) => {
                     let _ = tx.send_blocking(Msg::DaemonUnavailable(m));
                     None
                 }
+                Err(CallError::Impostor(m)) => Some(Msg::Sources(Err(m))),
             };
             busy.store(false, Ordering::Release);
             if let Some(m) = msg {
@@ -539,35 +583,40 @@ impl App {
 
     fn on_second(self: &Rc<Self>) {
         let now = Instant::now();
-        let (recording, awaiting) = {
+        let (shown, awaiting) = {
             let m = self.model.borrow();
-            (m.is_recording(), m.phase == Phase::AwaitingConsent)
+            (m.indicator().1, m.phase == Phase::AwaitingConsent)
         };
         if awaiting {
             self.dispatch(Msg::Tick(now));
         }
-        if recording {
+        // the timer runs for whatever the indicator shows (also a recording only the service told us about)
+        if shown {
             self.render_indicator();
-            if !self.status_busy.swap(true, Ordering::AcqRel) {
-                let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone());
-                let _ = std::thread::Builder::new().name("cast-status".into()).spawn(move || {
-                    let msg = match client::call(&socket, "record.status", json!({}), Duration::from_secs(5)) {
-                        Ok(v) => Msg::Status(v),
-                        // the service answers but says the recording has a problem
-                        Err(CallError::Rpc { message, .. }) => Msg::Status(json!({"recording": true, "error": message})),
-                        Err(CallError::Transport(m)) => Msg::DaemonUnavailable(m),
-                    };
-                    busy.store(false, Ordering::Release);
-                    let _ = tx.send_blocking(msg);
-                });
-            }
+        }
+        // the status of whatever records (ours, or another program's the service told us of): what it captures, for the
+        // Mixer, and our own recording's numbers
+        if shown && !self.status_busy.swap(true, Ordering::AcqRel) {
+            let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone());
+            let _ = std::thread::Builder::new().name("cast-status".into()).spawn(move || {
+                let msg = match client::call(&socket, "record.status", json!({}), Duration::from_secs(5)) {
+                    Ok(v) => Msg::Status(v),
+                    // the service answers but says the recording has a problem
+                    Err(CallError::Rpc { message, .. }) => Msg::Status(json!({"recording": true, "error": message})),
+                    Err(CallError::Transport(m)) => Msg::DaemonUnavailable(m),
+                    // another program at the socket: not believed, and not taken for the end of the recording
+                    Err(CallError::Impostor(m)) => Msg::Impostor(m),
+                };
+                busy.store(false, Ordering::Release);
+                let _ = tx.send_blocking(msg);
+            });
         }
         self.update_countdown(now);
+        self.apply_dialog_keys(now);
     }
 
     fn on_record_clicked(self: &Rc<Self>) {
-        let phase = self.model.borrow().phase.clone();
-        if phase == Phase::Recording {
+        if self.model.borrow().can_stop() {
             self.dispatch(Msg::StopClicked);
             return;
         }
@@ -586,7 +635,7 @@ impl App {
             Err(why) => {
                 // shown as the error banner, like any failed start
                 let _ = self.model.borrow_mut().update(Msg::StartClicked);
-                self.dispatch(Msg::StartFailed { code: -32000, message: why, request_id: None });
+                self.dispatch(Msg::StartFailed { code: -32000, message: why, request_id: None, expires_in: None });
             }
         }
     }
@@ -641,16 +690,37 @@ impl App {
         let m = self.model.borrow();
         let now = Instant::now();
         let w = &self.w;
-        let (state, recording) = match &m.phase {
-            Phase::Recording if m.stats.paused => (tr("PAUSED"), true),
-            Phase::Recording => (tr("REC"), true),
-            Phase::Starting => (tr("Starting…"), false),
-            Phase::AwaitingConsent => (tr("Waiting for your permission"), false),
-            Phase::Stopping => (tr("Finishing the file…"), true),
-            Phase::Error(_) => (tr("Stopped with an error"), false),
-            Phase::Idle => (tr("Ready"), false),
-        };
+        let (state, recording) = m.indicator();
         w.state_label.set_label(state);
+        // the window's header, on every page: the same dot, words and time
+        w.header_rec.set_visible(recording);
+        if recording {
+            w.header_rec_label.set_label(&format!("{state} · {}", format_timer(m.elapsed_seconds(now))));
+        }
+        // the Mixer: what the recording in progress captures (its status) in place of the next recording's switches,
+        // which come back when it ends; the Audio page says the same above its routes
+        for (line, sw, on) in
+            [(&w.desktop_now, &w.desktop_switch, m.capture_now.map(|c| c.0)), (&w.mic_now, &w.mic_switch, m.capture_now.map(|c| c.1))]
+        {
+            line.set_visible(on.is_some());
+            sw.set_visible(on.is_none());
+            if let Some(on) = on {
+                line.set_label(if on { tr("In this recording: ON") } else { tr("In this recording: off") });
+                if on {
+                    line.add_css_class("capture-on");
+                } else {
+                    line.remove_css_class("capture-on");
+                }
+            }
+        }
+        w.audio_now.set_visible(m.capture_now.is_some());
+        if let Some((desktop, mic)) = m.capture_now {
+            let word = |on: bool| String::from(if on { tr("ON") } else { tr("off") });
+            w.audio_now.set_label(&trf(
+                "In the recording in progress, the microphone is {mic} and the computer sound is {desktop}",
+                &[("mic", word(mic)), ("desktop", word(desktop))],
+            ));
+        }
         w.timer_label.set_visible(recording);
         w.timer_label.set_label(&format_timer(m.elapsed_seconds(now)));
         if recording {
@@ -679,6 +749,8 @@ impl App {
         let (text, enabled, stop) = match &m.phase {
             Phase::Recording => (tr("Stop"), true, true),
             Phase::Stopping => (tr("Stopping…"), false, true),
+            // a recording the service says runs, that this window did not start or lost track of: it can be stopped here
+            _ if m.can_stop() => (tr("Stop"), true, true),
             Phase::Starting | Phase::AwaitingConsent => (tr("Record"), false, false),
             _ => (tr("Record"), m.can_start(), false),
         };
@@ -889,7 +961,7 @@ impl App {
     // ---- the consent dialog -----------------------------------------------------------------------------------
 
     fn render_dialog(self: &Rc<Self>) {
-        let want = self.model.borrow().consent_dialog().map(|(r, own)| (r.request_id.clone(), r.what.clone(), own));
+        let want = self.model.borrow().consent_dialog().map(|(r, own)| (r.request_id.clone(), r.what.clone(), r.facts.clone(), own));
         let showing = self.st.borrow().dialog_request.clone();
         // the dialog shows exactly one request: when it changes (answered, replaced, expired) the dialog does too
         if showing.is_some() && showing != want.as_ref().map(|w| w.0.clone()) {
@@ -899,195 +971,61 @@ impl App {
             let mut st = self.st.borrow_mut();
             st.dialog_request = None;
             st.dialog_countdown = None;
-            st.dialog_buttons.clear();
+            st.dialog_buttons = None;
+            st.dialog_deny_block = None;
             self.anim.borrow_mut().dialog_opacity.snap(0.0);
+            // shown again later, the request is a new showing ("Allow" waits its second again)
+            self.model.borrow_mut().dialog_hidden();
         }
-        if let Some((id, what, own)) = want {
+        if let Some((id, what, facts, own)) = want {
             if self.st.borrow().dialog_request.is_none() {
-                self.st.borrow_mut().dialog_request = Some(id);
-                self.open_dialog(&what, own);
+                self.st.borrow_mut().dialog_request = Some(id.clone());
+                self.open_dialog(&id, &what, facts.as_ref(), own);
             }
         }
+        // (an answer on its way turns the buttons off)
+        self.apply_dialog_keys(Instant::now());
     }
 
-    fn open_dialog(self: &Rc<Self>, what: &str, own: bool) {
-        use crate::ui::widgets::{icon, line_height, spacer};
-        // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
-        let dialog = gtk::Window::builder()
-            .transient_for(&self.w.window)
-            .modal(true)
-            .resizable(false)
-            .title(tr("Allow recording?"))
-            .default_width(560)
-            .css_classes(["cast-dialog", "approve-dialog"])
-            .build();
-        let no_titlebar = hbox(0);
-        no_titlebar.set_visible(false);
-        dialog.set_titlebar(Some(&no_titlebar));
-        let root = vbox(0);
-        // header: who asks, when, and the system's seal
-        let head = hbox(12);
-        head.add_css_class("approve-head");
-        let logo = match gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
-            Ok(t) => gtk::Image::from_paintable(Some(&t)),
-            Err(_) => gtk::Image::new(),
-        };
-        logo.set_pixel_size(36);
-        head.append(&logo);
-        let who = vbox(4);
-        who.set_valign(gtk::Align::Center);
-        let t = label(if own { tr("Kalango Cast wants to capture") } else { tr("Another program wants to capture") }, &["approve-title"]);
-        line_height(&t, 18);
-        who.append(&t);
-        who.append(&crate::ui::widgets::label(tr("Asked now · approval of the system"), &["t11", "muted"]));
-        head.append(&who);
-        head.append(&spacer());
-        let seal = hbox(0);
-        seal.add_css_class("approve-seal");
-        seal.set_size_request(28, 28);
-        seal.set_valign(gtk::Align::Center);
-        seal.append(&icon("shield", 28, &["gold-fg"]));
-        head.append(&seal);
-        root.append(&head);
-        let line = hbox(0);
-        line.add_css_class("approve-line");
-        root.append(&line);
-        let body = vbox(12);
-        body.add_css_class("approve-body");
-        if !own {
-            // not ours: the person must not approve it believing this app asked
-            body.append(&label(tr("Request from another program"), &["t12", "semibold", "coral-fg"]));
+    fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, facts: Option<&RequestFacts>, own: bool) {
+        // a new showing (its arming starts now); marked new when it comes where another was just taken away
+        let new = self.model.borrow_mut().dialog_shown(request_id, Instant::now());
+        self.dialog_enter.set(false);
+        let DialogParts { window: dialog, deny, allow, countdown, deny_block, .. } = build_dialog(what, facts, own, new);
+        dialog.set_transient_for(Some(&self.w.window));
+        // what the buttons may do comes from the model ("Allow" off for its first second, the default only for our own
+        // start), applied now, when the second is over, and on every tick; the answers name the request on the screen
+        allow.set_sensitive(false);
+        let shown = request_id.to_string();
+        let (app, id) = (self.clone(), shown.clone());
+        deny.connect_clicked(move |_| app.dispatch(Msg::Deny(id.clone())));
+        if let Some(b) = &deny_block {
+            // like "Allow": real input only (another program must not silence a program of the person for the session)
+            let (app, id) = (self.clone(), shown.clone());
+            on_real_press(b, move || app.dispatch(Msg::DenyAndBlock { request_id: id.clone(), at: Instant::now() }));
         }
-        body.append(&label(tr("What may be captured"), &["t12", "semibold"]));
-        let intro = if own {
-            tr("Kalango Cast asks the recording service to do this. It describes it exactly like this:")
-        } else {
-            tr("Another program asked the recording service to do this. It describes it exactly like this:")
-        };
-        let intro_l = label(intro, &["t11", "muted"]);
-        intro_l.set_wrap(true);
-        intro_l.set_max_width_chars(1);
-        intro_l.set_hexpand(true);
-        body.append(&intro_l);
-        // the service's own words, escaped by the service; shown as plain text (no markup), never edited here
-        let what_label = gtk::Label::builder()
-            .label(crate::model::clip_what(what))
-            .selectable(false)
-            .use_markup(false)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::Char)
-            .xalign(0.0)
-            .halign(gtk::Align::Fill)
-            .css_classes(["what", "mono"])
-            .build();
-        // a tall text scrolls inside its own box: the buttons below stay on the screen whatever the service sent
-        let what_scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vscrollbar_policy(gtk::PolicyType::Automatic)
-            .propagate_natural_height(true)
-            .max_content_height(220)
-            .child(&what_label)
-            .css_classes(["approve-what"])
-            .build();
-        body.append(&what_scroll);
-        let countdown = label("", &["t11", "muted"]);
-        body.append(&countdown);
-        // how long: the engine's approval is for this one request
-        body.append(&label(tr("For how long"), &["t12", "semibold"]));
-        let seg = hbox(2);
-        seg.add_css_class("approve-seg");
-        seg.set_halign(gtk::Align::Start);
-        let mut only_now = None;
-        for (i, name) in [tr("Only now"), tr("This session"), tr("Always for this app")].into_iter().enumerate() {
-            let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
-            if i == 0 {
-                b.add_css_class("on");
-                only_now = Some(b.clone());
-            } else {
-                b.set_sensitive(false);
-                b.set_tooltip_text(Some(tr("The recording service approves one request at a time.")));
-            }
-            seg.append(&b);
-        }
-        body.append(&seg);
-        let warn = hbox(10);
-        warn.add_css_class("approve-warn");
-        let dot = hbox(0);
-        dot.add_css_class("approve-dot");
-        dot.set_size_request(8, 8);
-        dot.set_valign(gtk::Align::Start);
-        warn.append(&dot);
-        let wl =
-            label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
-        wl.set_wrap(true);
-        wl.set_max_width_chars(1);
-        wl.set_hexpand(true);
-        warn.append(&wl);
-        body.append(&warn);
-        root.append(&body);
-        let line2 = hbox(0);
-        line2.add_css_class("approve-line");
-        root.append(&line2);
-        let buttons = hbox(8);
-        buttons.add_css_class("approve-foot");
-        let keys = crate::ui::widgets::label(dialog_keys(own), &["t11", "dim"]);
-        keys.set_valign(gtk::Align::Center);
-        buttons.append(&keys);
-        buttons.append(&spacer());
-        let (deny, allow) = approval_buttons();
-        buttons.append(&deny);
-        buttons.append(&allow);
-        root.append(&buttons);
-        dialog.set_child(Some(&root));
-        // Allow is the default only for our own request; another program's never is
-        if own {
-            dialog.set_default_widget(Some(&allow));
-        }
-        let app = self.clone();
-        deny.connect_clicked(move |_| app.dispatch(Msg::Deny));
-        let app = self.clone();
-        let allow_btn = allow.clone();
-        let deny_btn = deny.clone();
-        allow.connect_clicked(move |_| {
-            allow_btn.set_sensitive(false);
-            deny_btn.set_sensitive(false);
-            app.dispatch(Msg::Allow);
-        });
-        // Esc and closing the window mean no; Enter does what the keys line says (seen before the buttons get it)
+        // "Allow" answers real input only (a click, or Space/Enter on it): never the accessibility bus's "click"
+        let (app, id) = (self.clone(), shown.clone());
+        on_real_press(&allow, move || app.dispatch(Msg::Allow { request_id: id.clone(), at: Instant::now() }));
+        // Esc and closing the window mean no; Enter allows only our own start (the model says when)
         let key = gtk::EventControllerKey::new();
-        key.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let app = self.clone();
-        let (allow_k, deny_k, dialog_k) = (allow.downgrade(), deny.downgrade(), dialog.downgrade());
-        key.connect_key_pressed(move |_, k, _, _| {
+        let (app, id) = (self.clone(), shown.clone());
+        let enter = self.dialog_enter.clone();
+        key.connect_key_pressed(move |c, k, _, _| {
             if k == gdk::Key::Escape {
-                app.dispatch(Msg::Deny);
-                return glib::Propagation::Stop;
-            }
-            if !matches!(k, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter) {
-                return glib::Propagation::Proceed;
-            }
-            let (Some(allow), Some(deny), Some(dialog)) = (allow_k.upgrade(), deny_k.upgrade(), dialog_k.upgrade()) else {
-                return glib::Propagation::Stop;
-            };
-            let focus = match gtk::prelude::GtkWindowExt::focus(&dialog) {
-                Some(w) if w == deny || w.is_ancestor(&deny) => DialogFocus::Deny,
-                Some(w) if w == allow || w.is_ancestor(&allow) => DialogFocus::Allow,
-                _ => DialogFocus::Other,
-            };
-            match enter_does(own, allow.is_sensitive(), focus) {
-                EnterDoes::Press => glib::Propagation::Proceed,
-                EnterDoes::Allow => {
-                    allow.emit_clicked();
-                    glib::Propagation::Stop
-                }
-                EnterDoes::Nothing => glib::Propagation::Stop,
+                app.dispatch(Msg::Deny(id.clone()));
+                glib::Propagation::Stop
+            } else if is_enter(k) && enter.get() && c.current_event().is_some() {
+                app.dispatch(Msg::Allow { request_id: id.clone(), at: Instant::now() });
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
             }
         });
         dialog.add_controller(key);
-        arm(&allow, own);
-        let app = self.clone();
+        let (app, id) = (self.clone(), shown.clone());
         dialog.connect_close_request(move |_| {
-            app.dispatch(Msg::Deny);
+            app.dispatch(Msg::Deny(id.clone()));
             glib::Propagation::Stop
         });
         self.w.scrim.set_visible(true);
@@ -1097,26 +1035,38 @@ impl App {
         }
         dialog.set_opacity(0.0);
         dialog.present();
-        // where the keyboard starts: on our own request, not on a button (Enter does nothing until "Allow now" is armed,
-        // then it is there and Enter allows, as the keys line says); on another program's, on Deny (Enter denies)
-        match (&only_now, own) {
-            (Some(o), true) => {
-                o.grab_focus();
-            }
-            _ => {
-                deny.grab_focus();
-            }
-        }
+        // the focus starts on "Deny" (a stray Enter or Space says no)
+        deny.grab_focus();
         {
             let mut st = self.st.borrow_mut();
             st.dialog = Some(dialog);
             st.dialog_countdown = Some(countdown);
-            st.dialog_buttons = vec![deny, allow];
+            st.dialog_buttons = Some((deny, allow));
+            st.dialog_deny_block = deny_block;
+        }
+        self.apply_dialog_keys(Instant::now());
+        {
+            let app = self.clone();
+            let arming = self.model.borrow().arming();
+            glib::timeout_add_local_once(arming + Duration::from_millis(20), move || app.apply_dialog_keys(Instant::now()));
         }
         self.anim.borrow_mut().dialog_opacity.snap(0.0);
         self.anim.borrow_mut().dialog_opacity.set_target(1.0);
         self.update_countdown(Instant::now());
         self.kick();
+    }
+
+    /// Puts the dialog's buttons in the state the model gives for `now` (see [`apply_keys`]).
+    fn apply_dialog_keys(&self, now: Instant) {
+        let keys = self.model.borrow().dialog_keys(now);
+        let st = self.st.borrow();
+        if let (Some(keys), Some(dialog), Some((deny, allow))) = (keys, st.dialog.as_ref(), st.dialog_buttons.as_ref()) {
+            apply_keys(dialog, deny, allow, keys, &self.dialog_enter);
+            // armed with "Allow": while it waits, Tab from "Deny" never lands on it (a quick Tab+Space blocks nothing)
+            if let Some(b) = &st.dialog_deny_block {
+                b.set_sensitive(keys.allow);
+            }
+        }
     }
 
     fn update_countdown(&self, now: Instant) {
@@ -1173,74 +1123,6 @@ pub(crate) fn tilde(path: &std::path::Path) -> String {
 /// A source row as the design draws it: the drag mark, a 24 px tile with the kind (whole screen or window), the title
 /// (12 px Medium) and what it is (11 px). The design's eye and lock are left out: the engine has no per-source
 /// visibility or lock.
-/// How long the approval's "Allow now" stays off after the dialog shows (or shows another request in its place): a click
-/// or a key already on its way never approves what has just appeared.
-const ARMING: Duration = Duration::from_secs(1);
-
-/// The approval's two buttons: "Deny", and "Allow now" off until [`arm`] turns it on (what lands on it the moment it
-/// shows was meant for what was there before).
-fn approval_buttons() -> (gtk::Button, gtk::Button) {
-    use crate::ui::widgets::icon;
-    let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
-    let allow_inner = hbox(6);
-    allow_inner.append(&icon("check", 14, &["accent-on"]));
-    allow_inner.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
-    let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).sensitive(false).build();
-    (deny, allow)
-}
-
-/// "Allow now" turns on [`ARMING`] after now; then, for our own request, the keyboard is on it (Enter allows, as the keys
-/// line says).
-fn arm(allow: &gtk::Button, own: bool) {
-    let allow_w = allow.downgrade();
-    glib::timeout_add_local_once(ARMING, move || {
-        if let Some(allow) = allow_w.upgrade() {
-            allow.set_sensitive(true);
-            if own {
-                allow.grab_focus();
-            }
-        }
-    });
-}
-
-/// Where the keyboard is in the approval dialog.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum DialogFocus {
-    Deny,
-    Allow,
-    /// Elsewhere (the options, nothing).
-    Other,
-}
-
-/// What Enter does in the approval dialog.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum EnterDoes {
-    /// What the button in focus does (Deny denies; Allow, once armed, allows).
-    Press,
-    Allow,
-    Nothing,
-}
-
-/// Enter allows only our own request, once armed; on another program's request it never allows unless the person moved
-/// to "Allow now" themselves; on Deny it denies.
-fn enter_does(own: bool, armed: bool, focus: DialogFocus) -> EnterDoes {
-    match focus {
-        DialogFocus::Deny => EnterDoes::Press,
-        DialogFocus::Allow if armed => EnterDoes::Press,
-        DialogFocus::Other if own && armed => EnterDoes::Allow,
-        _ => EnterDoes::Nothing,
-    }
-}
-
-/// The keys line at the foot of the approval dialog: what the keys really do there.
-fn dialog_keys(own: bool) -> &'static str {
-    if own {
-        tr("Tab moves · Enter allows · Esc denies")
-    } else {
-        tr("Tab moves · Enter presses the button in focus · Esc denies")
-    }
-}
-
 fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str) {
     use crate::ui::widgets::{icon, line_height};
     let kind = if key.starts_with("m:") { "display" } else { "window" };
@@ -1281,26 +1163,377 @@ fn parse_key(name: &str) -> Option<SourceKey> {
     name.strip_prefix("w:").and_then(|id| id.parse().ok()).map(SourceKey::Window)
 }
 
+/// The consent dialog's widgets, before anything is connected to them.
+struct DialogParts {
+    window: gtk::Window,
+    deny: gtk::Button,
+    allow: allow_now::AllowNow,
+    countdown: gtk::Label,
+    /// The values of the facts kept in view (program, microphone, computer sound, source, file; then the ISO files and the
+    /// replay buffer when asked), in that order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    facts: Vec<gtk::Label>,
+    /// The service's whole description, which scrolls in its own box.
+    #[cfg_attr(not(test), allow(dead_code))]
+    details: gtk::ScrolledWindow,
+    /// The "new request" mark, when the dialog has one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    new_mark: Option<gtk::Label>,
+    /// "Deny and do not ask again": for another program's request only.
+    deny_block: Option<allow_now::AllowNow>,
+}
+
+/// The consent dialog for a request: who asks; what is captured (the microphone, the computer's sound, the source and the
+/// file, each on a line of its own that stays in view whatever the rest says, cut with "…" when long); the service's
+/// whole description in a box of its own that scrolls (its scroll bar always shown); for how long; and the buttons.
+/// `new`: it comes where another request was just taken away (withdrawn, replaced, expired): marked so, at the top.
+fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) -> DialogParts {
+    use crate::ui::widgets::{icon, line_height, spacer};
+    // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
+    let dialog = gtk::Window::builder()
+        .modal(true)
+        .resizable(false)
+        .title(tr("Allow recording?"))
+        .default_width(560)
+        .css_classes(["cast-dialog", "approve-dialog"])
+        .build();
+    let no_titlebar = hbox(0);
+    no_titlebar.set_visible(false);
+    dialog.set_titlebar(Some(&no_titlebar));
+    let root = vbox(0);
+    // header: who asks, when, and the system's seal
+    let head = hbox(12);
+    head.add_css_class("approve-head");
+    let logo = match gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
+        Ok(t) => gtk::Image::from_paintable(Some(&t)),
+        Err(_) => gtk::Image::new(),
+    };
+    logo.set_pixel_size(36);
+    head.append(&logo);
+    let who = vbox(4);
+    who.set_valign(gtk::Align::Center);
+    let t = label(if own { tr("Kalango Cast wants to capture") } else { tr("Another program wants to capture") }, &["approve-title"]);
+    line_height(&t, 18);
+    who.append(&t);
+    who.append(&crate::ui::widgets::label(tr("Asked now · approval of the system"), &["t11", "muted"]));
+    head.append(&who);
+    head.append(&spacer());
+    let seal = hbox(0);
+    seal.add_css_class("approve-seal");
+    seal.set_size_request(28, 28);
+    seal.set_valign(gtk::Align::Center);
+    seal.append(&icon("shield", 28, &["gold-fg"]));
+    head.append(&seal);
+    root.append(&head);
+    let line = hbox(0);
+    line.add_css_class("approve-line");
+    root.append(&line);
+    let body = vbox(12);
+    body.add_css_class("approve-body");
+    // a new request where another was a moment ago: said first, so a click meant for the old one is not given to it
+    let new_mark = new.then(|| {
+        let l = label(
+            tr("NEW REQUEST — the one that was here was withdrawn or replaced. Read this one before you answer."),
+            &["t12", "semibold", "coral-fg", "approve-new"],
+        );
+        l.set_wrap(true);
+        l.set_max_width_chars(1);
+        l.set_hexpand(true);
+        body.append(&l);
+        l
+    });
+    if !own {
+        // not ours: the person must not approve it believing this app asked
+        body.append(&label(tr("Request from another program"), &["t12", "semibold", "coral-fg"]));
+    }
+    body.append(&label(tr("What may be captured"), &["t12", "semibold"]));
+    // what is captured, each on a line of its own, never pushed out of view by a long title or file name (cut with "…";
+    // the whole text is in the description below)
+    let mut fact_values = Vec::new();
+    match facts {
+        Some(f) => {
+            let grid = gtk::Grid::builder().row_spacing(4).column_spacing(10).css_classes(["approve-facts"]).build();
+            // who asks first (the person tells their own terminal from another program), then what is captured
+            // the whole destination (folder and file), and anything more that is captured (the sounds in files of their
+            // own, the last seconds in memory) on lines of their own too
+            let mut rows = vec![
+                (tr("Program"), &f.program, true),
+                // the state first and what may be said of the device last (a virtual output): both stay in view
+                (tr("Microphone"), &f.mic, true),
+                (tr("Desktop sound"), &f.desktop_audio, true),
+                (tr("Source"), &f.source, false),
+                (tr("File"), &f.file, true),
+            ];
+            if !f.iso_audio.is_empty() {
+                rows.push((tr("ISO sound files"), &f.iso_audio, false));
+            }
+            if !f.replay.is_empty() {
+                rows.push((tr("Replay buffer"), &f.replay, false));
+            }
+            for (row, (key, value, middle)) in rows.into_iter().enumerate() {
+                let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();
+                // a long program path or destination is cut in the middle: where it lives (the start) and its name (the
+                // end) stay; the whole is in the description below
+                let cut = if middle { gtk::pango::EllipsizeMode::Middle } else { gtk::pango::EllipsizeMode::End };
+                let v = gtk::Label::builder()
+                    .label(value.as_str())
+                    .use_markup(false)
+                    .selectable(false)
+                    .single_line_mode(true)
+                    .ellipsize(cut)
+                    .max_width_chars(1)
+                    .hexpand(true)
+                    .xalign(0.0)
+                    .css_classes(["t12", "mono"])
+                    .build();
+                grid.attach(&k, 0, row as i32, 1, 1);
+                grid.attach(&v, 1, row as i32, 1, 1);
+                fact_values.push(v);
+            }
+            body.append(&grid);
+        }
+        None => {
+            // a service that is not ours did not say: the person is told to read it all
+            let l = label(
+                tr("This recording service does not say on lines of their own what it captures: read all of it below before you allow it."),
+                &["t12", "coral-fg"],
+            );
+            l.set_wrap(true);
+            l.set_max_width_chars(1);
+            body.append(&l);
+        }
+    }
+    let intro = if own {
+        tr("Kalango Cast asks the recording service to do this. It describes it exactly like this:")
+    } else {
+        tr("Another program asked the recording service to do this. It describes it exactly like this:")
+    };
+    let intro_l = label(intro, &["t11", "muted"]);
+    intro_l.set_wrap(true);
+    intro_l.set_max_width_chars(1);
+    intro_l.set_hexpand(true);
+    body.append(&intro_l);
+    // the service's own words, escaped by the service; shown as plain text (no markup), never edited here
+    let what_label = gtk::Label::builder()
+        .label(crate::model::clip_what(what))
+        .selectable(false)
+        .use_markup(false)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::Char)
+        .xalign(0.0)
+        .halign(gtk::Align::Fill)
+        .css_classes(["what", "mono"])
+        .build();
+    // a tall text scrolls inside its own box, its scroll bar always shown: the facts above and the buttons below stay on
+    // the screen whatever the service sent
+    let what_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .overlay_scrolling(false)
+        .propagate_natural_height(true)
+        .max_content_height(130)
+        .child(&what_label)
+        .css_classes(["approve-what"])
+        .build();
+    body.append(&what_scroll);
+    let countdown = label("", &["t11", "muted"]);
+    body.append(&countdown);
+    // how long: the engine's approval is for this one request
+    body.append(&label(tr("For how long"), &["t12", "semibold"]));
+    let seg = hbox(2);
+    seg.add_css_class("approve-seg");
+    seg.set_halign(gtk::Align::Start);
+    for (i, name) in [tr("Only now"), tr("This session"), tr("Always for this app")].into_iter().enumerate() {
+        let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
+        if i == 0 {
+            b.add_css_class("on");
+        } else {
+            b.set_sensitive(false);
+            b.set_tooltip_text(Some(tr("The recording service approves one request at a time.")));
+        }
+        seg.append(&b);
+    }
+    body.append(&seg);
+    let warn = hbox(10);
+    warn.add_css_class("approve-warn");
+    let dot = hbox(0);
+    dot.add_css_class("approve-dot");
+    dot.set_size_request(8, 8);
+    dot.set_valign(gtk::Align::Start);
+    warn.append(&dot);
+    let wl = label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
+    wl.set_wrap(true);
+    wl.set_max_width_chars(1);
+    wl.set_hexpand(true);
+    warn.append(&wl);
+    body.append(&warn);
+    root.append(&body);
+    let line2 = hbox(0);
+    line2.add_css_class("approve-line");
+    root.append(&line2);
+    let buttons = hbox(8);
+    buttons.add_css_class("approve-foot");
+    // Enter allows only our own start (the person just pressed Record); another program's request is allowed by a click
+    // on the button, never by a key pressed for something else
+    let keys =
+        crate::ui::widgets::label(if own { tr("Tab moves · Enter allows · Esc denies") } else { tr("Tab moves · Esc denies") }, &["t11", "dim"]);
+    keys.set_valign(gtk::Align::Center);
+    buttons.append(&keys);
+    buttons.append(&spacer());
+    let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
+    let allow = allow_widget();
+    buttons.append(&deny);
+    buttons.append(&allow);
+    root.append(&buttons);
+    // another program that asks again and again: the person can say no for the rest of the service's run
+    // last in the Tab order ("Deny" first, where the focus starts), and, like "Allow", real input only
+    let deny_block = (!own).then(|| {
+        let b = real_press_widget(
+            tr("Deny and do not ask again"),
+            tr("This program is not asked again while the recording service runs. Press it with the mouse, or with Space on the keyboard"),
+            "block-now",
+            None,
+        );
+        b.set_sensitive(false);
+        b.set_tooltip_text(Some(tr("This program is not asked again while the recording service runs.")));
+        let row = hbox(0);
+        row.add_css_class("approve-block-row");
+        row.append(&spacer());
+        row.append(&b);
+        root.append(&row);
+        b
+    });
+    dialog.set_child(Some(&root));
+    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll, new_mark, deny_block }
+}
+
+/// "Allow now": not a button. A button can be pressed through the accessibility bus (AT-SPI's "click" action, which
+/// activates it), by any program of the person, with nobody there; this answers only input the windowing system
+/// delivers (see [`on_real_press`]). It can take the focus (Tab), and screen readers read it (its label), but it has no
+/// action to press from outside: a person who needs a tool that presses buttons through accessibility allows on the
+/// terminal of a service started by hand instead (`kalango-cast approve CODE`; see the README).
+fn allow_widget() -> allow_now::AllowNow {
+    real_press_widget(tr("Allow now"), tr("Press it with the mouse, or with Space on the keyboard"), "allow-now", Some("check"))
+}
+
+/// A control that answers real input only (see [`allow_widget`]): `label` (read by screen readers, with `description`),
+/// styled `class`, with an `icon` before the label when given.
+fn real_press_widget(label: &str, description: &str, class: &str, icon: Option<&'static str>) -> allow_now::AllowNow {
+    let w = allow_now::AllowNow::new();
+    w.set_focusable(true);
+    w.set_valign(gtk::Align::Center);
+    w.add_css_class(class);
+    if let Some(name) = icon {
+        w.append(&crate::ui::widgets::icon(name, 14, &["accent-on"]));
+    }
+    w.append(&crate::ui::widgets::label(label, &["t12", "medium"]));
+    w.update_property(&[gtk::accessible::Property::Label(label), gtk::accessible::Property::Description(description)]);
+    w
+}
+
+/// "Allow now"'s own widget: a plain widget, not a button (no "activate" for the accessibility bus to call), that takes
+/// the focus itself (Tab reaches it; a box only passes the focus to its children) and lays its icon and label out in a
+/// row.
+mod allow_now {
+    use gtk::glib;
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+
+    mod imp {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct AllowNow;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for AllowNow {
+            const NAME: &'static str = "KalangoCastAllowNow";
+            type Type = super::AllowNow;
+            type ParentType = gtk::Widget;
+
+            fn class_init(klass: &mut Self::Class) {
+                klass.set_layout_manager_type::<gtk::BoxLayout>();
+                klass.set_accessible_role(gtk::AccessibleRole::Group);
+                klass.set_css_name("allownow");
+            }
+        }
+
+        impl ObjectImpl for AllowNow {
+            fn dispose(&self) {
+                while let Some(child) = self.obj().first_child() {
+                    child.unparent();
+                }
+            }
+        }
+
+        impl WidgetImpl for AllowNow {}
+    }
+
+    glib::wrapper! {
+        pub struct AllowNow(ObjectSubclass<imp::AllowNow>) @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+    }
+
+    impl AllowNow {
+        pub fn new() -> Self {
+            let w: Self = glib::Object::new();
+            if let Some(l) = w.layout_manager().and_downcast::<gtk::BoxLayout>() {
+                l.set_spacing(6);
+            }
+            w
+        }
+
+        /// Puts `child` last in the row.
+        pub fn append(&self, child: &impl IsA<gtk::Widget>) {
+            child.set_parent(self);
+        }
+    }
+}
+
+/// Whether `k` is one of the Enter keys.
+fn is_enter(k: gdk::Key) -> bool {
+    matches!(k, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter)
+}
+
+/// Calls `f` when `w` is pressed by input the windowing system delivered: a primary click released inside it, or Space
+/// or Enter while it has the focus. Nothing else reaches it (it has no "activate" for the accessibility bus to call).
+fn on_real_press(w: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
+    let f = Rc::new(f);
+    let click = gtk::GestureClick::builder().button(gdk::BUTTON_PRIMARY).build();
+    let f2 = f.clone();
+    click.connect_released(move |g, n, x, y| {
+        let inside = g.widget().is_some_and(|w| w.contains(x, y));
+        if n == 1 && inside && g.current_event().is_some() {
+            f2();
+        }
+    });
+    w.add_controller(click);
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |c, k, _, _| {
+        if (k == gdk::Key::space || is_enter(k)) && c.current_event().is_some() {
+            f();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    w.add_controller(keys);
+}
+
+/// Puts the consent dialog's buttons as `keys` says: what can be pressed ("Allow" off for its first second), and Enter
+/// and the focus on "Allow" only for our own start (`enter`), the focus set once when it becomes so.
+fn apply_keys(dialog: &gtk::Window, deny: &gtk::Button, allow: &allow_now::AllowNow, keys: DialogKeys, enter: &Cell<bool>) {
+    allow.set_sensitive(keys.allow);
+    deny.set_sensitive(keys.deny);
+    if keys.allow_is_default && !enter.get() {
+        allow.grab_focus();
+    }
+    let _ = dialog;
+    enter.set(keys.allow_is_default);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Enter allows only our own request and only once armed; on another program's request it allows only when the
-    /// person moved to "Allow now" themselves (armed); on Deny it denies. The keys line says it as it is.
-    #[test]
-    fn enter_in_the_approval_does_what_the_keys_line_says() {
-        use DialogFocus::*;
-        assert_eq!(enter_does(true, true, Other), EnterDoes::Allow);
-        assert_eq!(enter_does(true, false, Other), EnterDoes::Nothing, "not armed yet: nothing");
-        assert_eq!(enter_does(true, true, Deny), EnterDoes::Press, "on Deny it denies");
-        assert_eq!(enter_does(false, true, Other), EnterDoes::Nothing, "another program's: never the default");
-        assert_eq!(enter_does(false, false, Allow), EnterDoes::Nothing);
-        assert_eq!(enter_does(false, true, Allow), EnterDoes::Press, "moved there by the person, armed");
-        assert_eq!(enter_does(false, true, Deny), EnterDoes::Press);
-        assert_eq!(dialog_keys(true), tr("Tab moves · Enter allows · Esc denies"));
-        assert_eq!(dialog_keys(false), tr("Tab moves · Enter presses the button in focus · Esc denies"));
-        assert!(ARMING >= Duration::from_secs(1), "a click on its way never lands on a request that just appeared");
-    }
 
     /// A signal whoever started the app ignores is seen as such (nohup's SIGHUP is not taken over by the app).
     #[test]
@@ -1318,64 +1551,146 @@ mod tests {
         assert!(!ignored(libc::SIGWINCH), "a signal at its default is not");
     }
 
-    /// The real buttons of the approval: "Allow now" is built off, stays off for the arming moment, then turns on (the
-    /// main loop running, as in the app). GTK needs a display: the test starts a private X server (Xvfb, never the
-    /// person's display) and builds the buttons in a child process on it; without Xvfb it says so and is skipped.
+    /// The dialog's buttons follow the model: "Allow" off until the model says, and the default (Enter) only for our
+    /// own start. Needs a display; headless, with no real device: `xvfb-run -a cargo test -p kalango-cast-app --
+    /// --ignored the_dialog_buttons_follow_the_model`.
     #[test]
-    fn allow_now_is_off_until_armed() {
-        if std::env::var_os("KALANGO_CAST_GTK_CHILD").is_some() {
-            return arming_on_a_display();
-        }
-        let Ok(mut xvfb) = std::process::Command::new("Xvfb")
-            .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "640x480x24"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            eprintln!("no Xvfb here: the approval's buttons are not built (skipped)");
-            return;
-        };
-        // Xvfb says its display number once it is ready
-        let mut number = String::new();
-        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(xvfb.stdout.take().unwrap()), &mut number);
-        let scratch = std::env::temp_dir().join(format!("kalango-cast-app-{}-gtk", std::process::id()));
-        std::fs::create_dir_all(&scratch).unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "app::tests::allow_now_is_off_until_armed", "--nocapture", "--test-threads=1"])
-            .env_clear()
-            .env("KALANGO_CAST_GTK_CHILD", "1")
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &scratch)
-            .env("XDG_CACHE_HOME", &scratch)
-            .env("DISPLAY", format!(":{}", number.trim()))
-            .env("GDK_BACKEND", "x11")
-            .env("GSK_RENDERER", "cairo")
-            .env("GTK_A11Y", "none")
-            .env("LANG", "C.UTF-8")
-            .output()
-            .unwrap();
-        let _ = (xvfb.kill(), xvfb.wait());
-        let _ = std::fs::remove_dir_all(&scratch);
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && text.contains("ARMED AFTER"), "{text}");
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_dialog_buttons_follow_the_model() {
+        gtk::init().expect("a display (run it under xvfb-run -a)");
+        let dialog = gtk::Window::new();
+        let (deny, allow) = (gtk::Button::new(), allow_widget());
+        let row = hbox(0);
+        row.append(&deny);
+        row.append(&allow);
+        dialog.set_child(Some(&row));
+        let enter = Cell::new(false);
+        let focus_is_allow = || gtk::prelude::RootExt::focus(&dialog).as_ref() == Some(allow.upcast_ref::<gtk::Widget>());
+        // the first second, whoever asked
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: true, allow_is_default: false }, &enter);
+        assert!(!allow.is_sensitive() && deny.is_sensitive());
+        assert!(!enter.get() && !focus_is_allow());
+        // another program's request after the second: "Allow" can be clicked, Enter never allows
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: false }, &enter);
+        assert!(allow.is_sensitive());
+        assert!(!enter.get() && !focus_is_allow());
+        // our own start after the second: Enter allows, and the focus is on "Allow"
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: true }, &enter);
+        assert!(enter.get() && focus_is_allow());
+        // an answer on its way: nothing can be pressed, and Enter is nobody's
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: false, allow_is_default: false }, &enter);
+        assert!(!allow.is_sensitive() && !deny.is_sensitive());
+        assert!(!enter.get());
+        // "Allow" cannot be pressed from outside: it is not a button, has no button role, and activating it (what the
+        // accessibility bus's "click" does to a button) does nothing
+        let pressed = Rc::new(Cell::new(false));
+        let p2 = pressed.clone();
+        on_real_press(&allow, move || p2.set(true));
+        allow.set_sensitive(true);
+        assert!(!allow.is::<gtk::Button>());
+        assert_ne!(allow.accessible_role(), gtk::AccessibleRole::Button);
+        assert!(!allow.activate(), "nothing to activate");
+        assert!(!pressed.get());
+        assert!(allow.is_focusable(), "Tab reaches it");
+        dialog.destroy();
+        // (one test: GTK is started once per process, on one thread)
+        the_facts_stay_in_view();
     }
 
-    /// The child's side: the buttons built on the private display.
-    fn arming_on_a_display() {
-        gtk::init().expect("the private display");
-        let (deny, allow) = approval_buttons();
-        assert!(deny.is_sensitive(), "Deny works at once");
-        assert!(!allow.is_sensitive(), "Allow now is off when it shows");
-        let shown = Instant::now();
-        arm(&allow, false);
+    /// The real consent dialog, laid out and drawn, with the longest request a program can make (the round-4 critic's:
+    /// a 255-byte file name of backslashes, a window whose app id and title are 200 backslashes each, device names of
+    /// 200 backslashes): the microphone, the computer's sound, the source and the file are each on a single line, outside
+    /// the description's scrolling box, and inside the dialog's visible area; "Allow" and "Deny" are too.
+    fn the_facts_stay_in_view() {
+        let long = |n: usize| format!("\"{}\"", "\\\\".repeat(n));
+        let facts = RequestFacts {
+            program: format!("pid 4194304 · {}", long(200)),
+            source: format!("janela 7 ({}: {})", long(200), long(200)),
+            desktop_audio: long(200),
+            mic: long(200),
+            file: format!("\"/{}/{}.mp4\"", "\\\\".repeat(2000), "\\\\".repeat(251)),
+            iso_audio: "um por som, ao lado do arquivo (substituindo os de mesmo nome)".into(),
+            replay: format!("os últimos 600 s na memória (não no disco), salvos como clipe só quando pedirem {}", long(100)),
+        };
+        let what = format!(
+            "Modo: arquivo novo\nArquivo: {}\nFonte: {}\nSom do computador: {}\nMicrofone: {}\nVídeo: H.264, 60 qps\nPasta: {}",
+            facts.file,
+            facts.source,
+            facts.desktop_audio,
+            facts.mic,
+            long(4000)
+        );
+        // with the window's own style sheet, as the person sees it
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(&stylesheet(false));
+        gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+        let parts = build_dialog(&what, Some(&facts), false, true);
+        parts.window.present();
         let ctx = glib::MainContext::default();
-        while !allow.is_sensitive() && shown.elapsed() < ARMING * 4 {
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && parts.window.height() == 0 {
             ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(allow.is_sensitive(), "armed");
-        assert!(shown.elapsed() >= ARMING, "not before the arming moment: {:?}", shown.elapsed());
-        println!("ARMED AFTER {:?}", shown.elapsed());
+        for _ in 0..50 {
+            ctx.iteration(false);
+        }
+        let (w, h) = (parts.window.width() as f32, parts.window.height() as f32);
+        assert!(w > 0.0 && h > 0.0, "laid out");
+        assert_eq!(parts.facts.len(), 7);
+        let in_view = |widget: &gtk::Widget, what: &str| {
+            let b = widget.compute_bounds(&parts.window).unwrap_or_else(|| panic!("{what}: no bounds"));
+            assert!(b.width() > 0.0 && b.height() > 0.0, "{what} is drawn");
+            assert!(
+                b.x() >= 0.0 && b.y() >= 0.0 && b.x() + b.width() <= w + 0.5 && b.y() + b.height() <= h + 0.5,
+                "{what} {b:?} in the dialog {w}×{h}"
+            );
+            b
+        };
+        for (value, name) in parts.facts.iter().zip(["program", "microphone", "computer sound", "source", "file", "ISO files", "replay"]) {
+            assert!(!value.is_ancestor(&parts.details), "the {name} is not in the scrolling box");
+            let b = in_view(value.upcast_ref(), name);
+            // one line (the rest is cut with "…", the whole is in the description)
+            assert!(b.height() < 40.0, "the {name} takes one line: {b:?}");
+            if name != "ISO files" {
+                assert!(value.layout().is_ellipsized(), "the long {name} is cut to fit");
+            }
+        }
+        // the program and the destination are cut in the middle (where they live and their names stay)
+        assert_eq!(parts.facts[0].ellipsize(), gtk::pango::EllipsizeMode::Middle);
+        assert_eq!(parts.facts[4].ellipsize(), gtk::pango::EllipsizeMode::Middle);
+        // the "new request" mark, in view above the facts
+        let mark = in_view(parts.new_mark.as_ref().expect("marked new").upcast_ref(), "the new request mark");
+        assert!(mark.y() < parts.facts[0].compute_bounds(&parts.window).unwrap().y());
+        // and they come before the description, which is the one that scrolls
+        let details = in_view(parts.details.upcast_ref(), "the description box");
+        let last = parts.facts.last().unwrap().compute_bounds(&parts.window).unwrap();
+        assert!(last.y() + last.height() <= details.y() + 0.5, "the facts are above the description");
+        assert!(parts.details.vadjustment().upper() > parts.details.vadjustment().page_size(), "the description itself scrolls");
+        in_view(parts.allow.upcast_ref(), "Allow");
+        in_view(parts.deny.upcast_ref(), "Deny");
+        let block = parts.deny_block.as_ref().expect("another program's request");
+        in_view(block.upcast_ref(), "Deny and do not ask again");
+        assert!(build_dialog("x", None, true, false).deny_block.is_none(), "our own start: plain Deny only");
+        // the block answers real input only, like "Allow": not a button, nothing to activate from outside
+        assert!(!block.is::<gtk::Button>());
+        assert_ne!(block.accessible_role(), gtk::AccessibleRole::Button);
+        assert!(!block.is_sensitive(), "armed with Allow");
+        assert!(!block.activate());
+        // Tab order: "Deny" (where the focus starts), "Allow", the block last; while they are armed, Tab from "Deny"
+        // never lands on the block (a quick Tab and Space blocks nothing)
+        let focus = || gtk::prelude::RootExt::focus(&parts.window);
+        parts.allow.set_sensitive(false);
+        parts.deny.grab_focus();
+        parts.window.child_focus(gtk::DirectionType::TabForward);
+        assert_ne!(focus().as_ref(), Some(block.upcast_ref::<gtk::Widget>()), "while arming");
+        parts.allow.set_sensitive(true);
+        block.set_sensitive(true);
+        parts.deny.grab_focus();
+        parts.window.child_focus(gtk::DirectionType::TabForward);
+        assert_eq!(focus().as_ref(), Some(parts.allow.upcast_ref::<gtk::Widget>()), "Allow after Deny");
+        parts.window.child_focus(gtk::DirectionType::TabForward);
+        assert_eq!(focus().as_ref(), Some(block.upcast_ref::<gtk::Widget>()), "the block last");
+        parts.window.destroy();
     }
 
     #[test]
