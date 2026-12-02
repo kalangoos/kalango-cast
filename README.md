@@ -134,8 +134,14 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   indicador do sistema (ilha da barra) nem sinal D-Bus ainda.**
 - **Inundação e conexões presas**: cada programa (que não a janela) põe no máximo **uma** pergunta nova à pessoa a cada
   2 s (a vez é de cada programa: um que peça o tempo todo não tira a vez dos outros; o excesso ouve -32005 na hora, antes
-  de o compositor ser consultado). A pergunta de um programa não é trocada pela de outro antes de a pessoa ter 10 s para
-  lê-la (quem chega ouve -32006, "outro pedido espera a pessoa"; o `kalango-cast rpc record.start` pede de novo sozinho).
+  de o compositor ser consultado). **Uma pergunta na tela não é trocada por baixo do clique**: nem por outro programa nem
+  pelo próprio programa que a fez, antes de a pessoa ter 10 s para lê-la (quem chega ouve -32006; o `kalango-cast rpc
+  record.start` pede de novo sozinho). Um programa que muda de ideia retira a pergunta (`consent.cancel` com o
+  `request_id`: o diálogo fecha) e só pergunta de novo quando a pessoa já teve os 10 s da que retirou. Toda pergunta nova
+  é um diálogo novo; o que chega onde outro foi retirado, trocado ou expirou há menos de 30 s vem marcado **"PEDIDO
+  NOVO"** no alto, e o seu Permitir só arma depois de 3 s (o comum é 1 s). As linhas fixas do diálogo dizem o
+  **destino inteiro** (pasta e arquivo, cortado no meio quando longo) e, quando pedidos, os arquivos ISO de som e o
+  buffer de replay; o mesmo nome de arquivo em outra pasta nunca parece o mesmo pedido.
   O pedido da própria janela (a pessoa apertou Gravar) não espera vez nenhuma, troca a pergunta de outro programa e não é
   trocado por ninguém. Um `request_id` inventado (ou de um pedido que já não está retido) é recusado na hora, antes do
   compositor, e nunca vira pergunta nova; pedir de novo o pedido retido não consulta o compositor de novo. A janela junta as mensagens que chegam e desenha uma vez por lote, e guarda

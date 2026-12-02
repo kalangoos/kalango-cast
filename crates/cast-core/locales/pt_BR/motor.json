@@ -72,6 +72,7 @@
   "Too many recording requests: try again in a moment": "Pedidos de gravação demais: tente de novo daqui a pouco",
   "Unknown method": "Método desconhecido",
   "Video": "Vídeo",
+  "Your question is still on the person's screen and is not changed while they read it: withdraw it (consent.cancel) or wait for the answer": "A sua pergunta ainda está na tela da pessoa e não muda enquanto ela lê: retire-a (consent.cancel) ou espere a resposta",
   "an unknown program": "um programa desconhecido",
   "area {width}×{height} at {x},{y} of monitor {name}": "área {width}×{height} em {x},{y} do monitor {name}",
   "automatic": "automático",

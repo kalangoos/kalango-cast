@@ -62,6 +62,13 @@ pub const ASK_AGAIN_EVERY: Duration = Duration::from_secs(2);
 /// How long "Allow" stays off once a request is on the screen.
 pub const ALLOW_AFTER: Duration = Duration::from_secs(1);
 
+/// How long "Allow" stays off for a new request that comes where another one was withdrawn or replaced shortly before
+/// (marked "new request": the person may be about to click on what they were reading).
+pub const ALLOW_AFTER_NEW: Duration = Duration::from_secs(3);
+
+/// A request shown within this time of the one on the screen being withdrawn, replaced or expired is marked new.
+pub const NEW_MARK_WINDOW: Duration = Duration::from_secs(30);
+
 /// What the consent dialog's buttons may do (see [`Model::dialog_keys`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialogKeys {
@@ -82,7 +89,12 @@ pub struct RequestFacts {
     pub source: String,
     pub desktop_audio: String,
     pub mic: String,
+    /// The whole destination (the folder and the file).
     pub file: String,
+    /// The sounds also in files of their own, when asked (empty otherwise).
+    pub iso_audio: String,
+    /// The last seconds kept in memory, when asked (empty otherwise).
+    pub replay: String,
 }
 
 /// Whether the service is there.
@@ -326,6 +338,7 @@ pub enum Msg {
     /// The daemon replaced a held request with a different one before it was answered.
     ConsentSuperseded {
         request_id: String,
+        at: Instant,
     },
     /// We could not register as the consent handler (the code then goes to the daemon's terminal).
     HandlerUnavailable(String),
@@ -409,6 +422,10 @@ pub struct Model {
     pub next_ask: Option<Instant>,
     /// The request the dialog put on the screen, and when (see [`Model::dialog_keys`]).
     pub shown: Option<(String, Instant)>,
+    /// The request on the screen is marked new (it came where another was withdrawn shortly before).
+    pub shown_new: bool,
+    /// When a request on the screen was last taken away before the person answered (withdrawn, replaced, expired).
+    pub withdrawn_at: Option<Instant>,
     pub stats: Stats,
     pub started_at: Option<Instant>,
     /// A one-line result of the last action (saved file, denied, expired...), shown until the next start.
@@ -437,6 +454,8 @@ impl Default for Model {
             own_expires_in: None,
             next_ask: None,
             shown: None,
+            shown_new: false,
+            withdrawn_at: None,
             stats: Stats::default(),
             started_at: None,
             notice: None,
@@ -520,13 +539,27 @@ impl Model {
 
     /// The dialog put request `request_id` on the screen at `at` (the window calls this each time it opens a dialog):
     /// every opening is a new showing, so "Allow" waits its second again, also for a request that was shown before.
-    pub fn dialog_shown(&mut self, request_id: &str, at: Instant) {
+    /// Whether it is marked new: it comes within [`NEW_MARK_WINDOW`] of the request on the screen being taken away before
+    /// the person answered, and then "Allow" waits [`ALLOW_AFTER_NEW`].
+    pub fn dialog_shown(&mut self, request_id: &str, at: Instant) -> bool {
+        self.shown_new = self.withdrawn_at.is_some_and(|t| at.saturating_duration_since(t) < NEW_MARK_WINDOW);
         self.shown = Some((request_id.to_string(), at));
+        self.shown_new
+    }
+
+    /// How long "Allow" stays off for the request on the screen.
+    pub fn arming(&self) -> Duration {
+        if self.shown_new {
+            ALLOW_AFTER_NEW
+        } else {
+            ALLOW_AFTER
+        }
     }
 
     /// The dialog was taken off the screen (the window calls this when it closes one).
     pub fn dialog_hidden(&mut self) {
         self.shown = None;
+        self.shown_new = false;
     }
 
     /// A showing ends when the dialog no longer shows that request (answered, dropped, replaced, or hidden by the
@@ -546,7 +579,7 @@ impl Model {
         let (req, own) = self.consent_dialog()?;
         let answering = self.approving.is_some();
         let on_screen_since = self.shown.as_ref().filter(|(id, _)| *id == req.request_id).map(|(_, at)| *at);
-        let allow = !answering && on_screen_since.is_some_and(|at| now.saturating_duration_since(at) >= ALLOW_AFTER);
+        let allow = !answering && on_screen_since.is_some_and(|at| now.saturating_duration_since(at) >= self.arming());
         Some(DialogKeys { allow, deny: !answering, allow_is_default: allow && own })
     }
 
@@ -677,7 +710,11 @@ impl Model {
                     }
                 }
             }
-            Msg::ConsentSuperseded { request_id } => {
+            Msg::ConsentSuperseded { request_id, at } => {
+                // taken away from under the person's eyes: what comes next where it was is marked new
+                if self.shown.as_ref().is_some_and(|(id, _)| *id == request_id) {
+                    self.withdrawn_at = Some(at);
+                }
                 self.drop_request(&request_id);
                 if self.phase == Phase::AwaitingConsent && self.own_request.as_deref() == Some(request_id.as_str()) {
                     self.phase = Phase::Idle;
@@ -701,6 +738,8 @@ impl Model {
                 if let Some((req, _)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id && pressable) {
                     let req = req.clone();
                     let token = req.token.clone();
+                    // the person answered what they read: nothing was taken from under their click
+                    self.withdrawn_at = None;
                     // our own start: the same record.start is re-sent when the daemon confirms the approval
                     self.approving = Some(req);
                     return vec![Effect::Approve(token)];
@@ -733,6 +772,7 @@ impl Model {
                 if let Some((req, own)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id) {
                     let req = req.clone();
                     self.drop_request(&req.request_id);
+                    self.withdrawn_at = None;
                     if own {
                         self.phase = Phase::Idle;
                         self.own_request = None;
@@ -742,6 +782,11 @@ impl Model {
                 }
             }
             Msg::Tick(now) => {
+                if let Some((id, _)) = &self.shown {
+                    if self.requests.iter().any(|r| r.request_id == *id && r.expired(now)) {
+                        self.withdrawn_at = Some(now);
+                    }
+                }
                 self.requests.retain(|r| !r.expired(now));
                 if self.phase == Phase::AwaitingConsent {
                     let since = *self.awaiting_since.get_or_insert(now);
@@ -1118,18 +1163,19 @@ mod tests {
         assert_eq!(m.dialog_keys(t0 + Duration::from_secs(60)).map(|k| k.allow_is_default), Some(false));
         assert_eq!(m.update(Msg::Allow { request_id: "agent".into(), at: second }), vec![Effect::Approve("ta".into())]);
         assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: false, deny: false, allow_is_default: false }), "the answer is on its way");
-        // a request that replaces it waits its own second
+        // a request that replaces it waits its own time, from its own showing
         let mut m = ready();
         m.update(Msg::ConsentRequested(req("a", "ta", t0)));
         m.dialog_shown("a", t0);
         assert_eq!(m.dialog_keys(second).map(|k| k.allow), Some(true));
-        m.update(Msg::ConsentSuperseded { request_id: "a".into() });
+        m.update(Msg::ConsentSuperseded { request_id: "a".into(), at: t0 });
         m.update(Msg::ConsentRequested(req("b", "tb", t0)));
         let t1 = t0 + Duration::from_secs(10);
         assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "b was never put on the screen");
-        m.dialog_shown("b", t1);
+        assert!(m.dialog_shown("b", t1), "it came where a was taken away: marked new");
         assert!(m.update(Msg::Allow { request_id: "b".into(), at: t1 }).is_empty());
-        assert_eq!(m.update(Msg::Allow { request_id: "b".into(), at: t1 + ALLOW_AFTER }), vec![Effect::Approve("tb".into())]);
+        assert!(m.update(Msg::Allow { request_id: "b".into(), at: t1 + ALLOW_AFTER }).is_empty(), "a new one waits longer");
+        assert_eq!(m.update(Msg::Allow { request_id: "b".into(), at: t1 + ALLOW_AFTER_NEW }), vec![Effect::Approve("tb".into())]);
         // our own start: after the second, Enter and the focus are on "Allow"
         let mut m = ready();
         m.update(Msg::StartClicked);
@@ -1189,7 +1235,7 @@ mod tests {
         let mut m = ready();
         m.update(Msg::ConsentRequested(req("old", "to", t0)));
         m.dialog_shown("old", t0);
-        m.update(Msg::ConsentSuperseded { request_id: "old".into() });
+        m.update(Msg::ConsentSuperseded { request_id: "old".into(), at: t0 });
         m.update(Msg::ConsentRequested(req("new", "tn", t0)));
         assert!(m.update(Msg::Deny("old".into())).is_empty(), "the Esc meant for the old one does not deny the new one");
         assert_eq!(m.consent_dialog().map(|(r, _)| r.request_id.clone()), Some("new".into()));
@@ -1202,7 +1248,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = ready();
         m.update(Msg::ConsentRequested(req("a", "ta", t0)));
-        m.update(Msg::ConsentSuperseded { request_id: "a".into() });
+        m.update(Msg::ConsentSuperseded { request_id: "a".into(), at: t0 });
         assert!(m.consent_dialog().is_none());
         m.update(Msg::ConsentRequested(req("b", "tb", t0)));
         assert_eq!(m.consent_dialog().unwrap().0.token, "tb");
@@ -1212,7 +1258,7 @@ mod tests {
         m.update(Msg::ConsentRequested(req("mine", "tm", t0)));
         m.update(consent_failed(Some("mine")));
         assert!(m.consent_dialog().unwrap().1);
-        m.update(Msg::ConsentSuperseded { request_id: "mine".into() });
+        m.update(Msg::ConsentSuperseded { request_id: "mine".into(), at: t0 });
         m.update(Msg::ConsentRequested(req("theirs", "tt", t0)));
         assert_eq!(m.phase, Phase::Idle, "our start is over: it must be asked again");
         assert!(m.notice.is_some());
@@ -1347,6 +1393,54 @@ mod tests {
         assert_eq!(m.capture_now, Some((true, false)));
         m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into() });
         assert_eq!(m.capture_now, None);
+    }
+
+    /// A request that comes where another was taken away before the person answered (withdrawn, replaced, expired) is a
+    /// new dialog marked new, whose "Allow" waits [`ALLOW_AFTER_NEW`]: a click meant for the one that was there never
+    /// lands on it. Long after, or after the person's own answer, a request is not marked. "Allow" counts from the
+    /// showing of the very request on the screen.
+    #[test]
+    fn a_request_where_another_was_taken_away_is_marked_new_and_waits_longer() {
+        let t0 = Instant::now();
+        let s = |n: u64| Duration::from_millis(n);
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("q1", "t1", t0)));
+        assert!(!m.dialog_shown("q1", t0), "the first is not new");
+        assert_eq!(m.arming(), ALLOW_AFTER);
+        // its program withdraws it 2 s later and asks again (or another replaces it)
+        m.update(Msg::ConsentSuperseded { request_id: "q1".into(), at: t0 + s(2000) });
+        m.update(Msg::ConsentRequested(req("q2", "t2", t0 + s(2050))));
+        assert!(m.dialog_shown("q2", t0 + s(2100)), "marked new");
+        assert!(ALLOW_AFTER_NEW >= Duration::from_secs(3));
+        let keys = |m: &Model, at| m.dialog_keys(at).unwrap().allow;
+        assert!(!keys(&m, t0 + s(2100) + ALLOW_AFTER), "not after the usual second");
+        assert!(m.update(Msg::Allow { request_id: "q2".into(), at: t0 + s(3900) }).is_empty(), "the click meant for q1");
+        assert!(keys(&m, t0 + s(2100) + ALLOW_AFTER_NEW));
+        // the person answers it: the next one is not new
+        m.update(Msg::Deny("q2".into()));
+        m.update(Msg::ConsentRequested(req("q3", "t3", t0 + s(9000))));
+        m.update(Msg::Tick(t0 + s(9000)));
+        assert!(!m.dialog_shown("q3", t0 + s(9100)), "after the person's own answer");
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("q1", "t1", t0)));
+        m.dialog_shown("q1", t0);
+        m.update(Msg::ConsentSuperseded { request_id: "q1".into(), at: t0 });
+        m.update(Msg::ConsentRequested(req("q2", "t2", t0)));
+        assert!(!m.dialog_shown("q2", t0 + NEW_MARK_WINDOW), "long after: not marked");
+        // expired on the screen: the next is new
+        let mut m = ready();
+        let mut short = req("q1", "t1", t0);
+        short.ttl = s(500);
+        m.update(Msg::ConsentRequested(short));
+        m.dialog_shown("q1", t0);
+        m.update(Msg::Tick(t0 + s(600)));
+        m.update(Msg::ConsentRequested(req("q2", "t2", t0 + s(700))));
+        assert!(m.dialog_shown("q2", t0 + s(700)));
+        // "Allow" counts from the showing of the request on the screen, never of another
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("b", "tb", t0)));
+        m.dialog_shown("a", t0);
+        assert!(!keys(&m, t0 + s(5000)), "b was never shown");
     }
 
     /// The indicator follows the service's own word (pushed on the connection checked to be it): a recording it says

@@ -310,6 +310,8 @@ pub fn load_consent() -> Consent {
 /// What the daemon tells its trusted channel (the [`Hook`]): the approval code (never sent to clients), and the
 /// recording's lifecycle, for an indicator.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// a consent request carries its facts inline: events are few (one per question or recording), never stored in bulk
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     /// A request is held for approval. `request_id` names it (not secret): the client whose `record.start` created it
     /// is told the same id in the `consent_required` error's `data`, so a UI can tell its own request from another's.
@@ -348,7 +350,12 @@ pub struct Facts {
     pub source: String,
     pub desktop_audio: String,
     pub mic: String,
+    /// The whole destination: the folder and the file (a file name alone could be in any folder).
     pub file: String,
+    /// The sounds also in files of their own, when asked (empty otherwise).
+    pub iso_audio: String,
+    /// The last seconds kept in memory, when asked (empty otherwise).
+    pub replay: String,
 }
 
 /// A callback for [`Event`]s. `kalango-castd` prints them on its terminal; a shell can show an indicator.
@@ -756,8 +763,8 @@ pub struct Daemon {
     next_conn: AtomicU64,
     /// The secret the app that spawned us passed over a pipe; a handler must present it.
     handler_secret: Option<String>,
-    /// When each program (other than the window) last put a new question to the person.
-    last_prompt: Mutex<std::collections::HashMap<Option<(u32, u64)>, Instant>>,
+    /// When each program (other than the window) may put its next question to the person.
+    next_question: Mutex<std::collections::HashMap<Option<(u32, u64)>, Instant>>,
     /// Held through a start's consent step (the check, the compositor, the holding): two starts never decide at once.
     asking: Mutex<()>,
     /// The places taken (connections).
@@ -892,7 +899,10 @@ impl Daemon {
     /// - A request that names one (`request_id`) is that request or nothing: never a new question, whoever sends it.
     /// - An approved request is not replaced by another program (the window included): it waits for its program.
     /// - The window's own question (the person pressed Record) replaces any other; nothing replaces it but its own.
-    /// - Another program's question is not replaced before the person had `read_time` to read it.
+    /// - A question on the person's screen is not replaced before they had `read_time` to read it: by another program,
+    ///   and by the program that asked it too (it would change what the person is reading under their click). A program
+    ///   that changes its mind withdraws its question (`consent.cancel`: the dialog closes) and asks again later; the new
+    ///   question is a new dialog.
     fn verdict(&self, held: Option<&Pending>, fingerprint: &str, requester: Option<(u32, u64)>, shown_id: Option<&str>) -> Verdict {
         let held = held.filter(|p| p.created.elapsed() <= self.limits.ttl);
         // the request is the one held when it comes from who asked, or shows the id only who asked was given (an unknown
@@ -912,8 +922,14 @@ impl Daemon {
         if p.approved && !theirs(p) {
             return Verdict::Refused((BUSY, tr("Another recording request was allowed and is about to start: try again in a moment").to_string()));
         }
-        if self.is_window(requester) || theirs(p) {
+        if self.is_window(requester) {
             return Verdict::New;
+        }
+        if theirs(p) && !self.is_window(p.requester) && p.created.elapsed() < self.limits.read_time {
+            return Verdict::Refused((
+                BUSY,
+                tr("Your question is still on the person's screen and is not changed while they read it: withdraw it (consent.cancel) or wait for the answer").to_string(),
+            ));
         }
         if self.is_window(p.requester) || p.created.elapsed() < self.limits.read_time {
             return Verdict::Refused((BUSY, tr("Another recording request is waiting for the person's answer: try again in a moment").to_string()));
@@ -938,13 +954,13 @@ impl Daemon {
                 Verdict::New => {}
             }
         }
-        let mut turns = lock(&self.last_prompt);
+        let mut turns = lock(&self.next_question);
         let now = Instant::now();
-        turns.retain(|_, t| now.saturating_duration_since(*t) < self.limits.prompt_gap);
+        turns.retain(|_, next| *next > now);
         if turns.contains_key(&requester) {
             return Err(too_many());
         }
-        turns.insert(requester, now);
+        turns.insert(requester, now + self.limits.prompt_gap);
         Ok(None)
     }
 
@@ -1106,8 +1122,15 @@ fn no_handler() -> RpcError {
 fn event_json(e: &Event) -> Value {
     match e {
         Event::ConsentRequested { what, facts, token, request_id, ttl } => {
-            let facts =
-                json!({"program": facts.program, "source": facts.source, "desktop_audio": facts.desktop_audio, "mic": facts.mic, "file": facts.file});
+            let facts = json!({
+                "program": facts.program,
+                "source": facts.source,
+                "desktop_audio": facts.desktop_audio,
+                "mic": facts.mic,
+                "file": facts.file,
+                "iso_audio": facts.iso_audio,
+                "replay": facts.replay,
+            });
             json!({"type": "consent_requested", "request_id": request_id, "what": what, "facts": facts, "token": token, "ttl_s": ttl.as_secs()})
         }
         Event::ConsentSuperseded { request_id } => json!({"type": "consent_superseded", "request_id": request_id}),
@@ -1317,12 +1340,28 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>) -> Facts {
             ],
         ),
     };
+    // each sound also in a file of its own: more files with the person's sound
+    let iso_audio = match (o.iso_audio, o.overwrite) {
+        (false, _) => String::new(),
+        (true, true) => tr("one per sound, next to the file (replacing the ones of the same name)").to_string(),
+        (true, false) => tr("one per sound, next to the file").to_string(),
+    };
+    // the last seconds kept in memory: they can become a clip without another approval
+    let replay = if o.replay_s > 0 {
+        trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", o.replay_s.to_string())])
+    } else {
+        String::new()
+    };
     Facts {
         program: String::new(),
         source,
         desktop_audio: audio_text(&o.desktop_audio),
         mic: audio_text(&o.mic),
-        file: quote(&o.path.file_name().unwrap_or_default().to_string_lossy()),
+        // the folder and the file: the same file name in another folder is another destination (escaped; at most 4096
+        // characters, the window cuts it in the middle and the description has it whole)
+        file: quote(&o.path.to_string_lossy()),
+        iso_audio,
+        replay,
     }
 }
 
@@ -1339,7 +1378,8 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool) 
         (false, true) => tr("refused: the file already exists"),
         (false, false) => tr("new file"),
     };
-    let Facts { source, desktop_audio, mic, file, .. } = facts_of(o, window);
+    let Facts { source, desktop_audio, mic, iso_audio, replay, .. } = facts_of(o, window);
+    let file = quote(&o.path.file_name().unwrap_or_default().to_string_lossy());
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
         cast_core::VideoCodec::Hevc => "HEVC",
@@ -1368,24 +1408,11 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool) 
         (tr("Microphone"), mic),
         (tr("Video"), video),
     ];
-    if o.iso_audio {
-        // each sound also in a file of its own: said, since it is more files with the person's sound
-        facts.push((
-            tr("ISO sound files"),
-            if o.overwrite {
-                tr("one per sound, next to the file (replacing the ones of the same name)")
-            } else {
-                tr("one per sound, next to the file")
-            }
-            .to_string(),
-        ));
+    if !iso_audio.is_empty() {
+        facts.push((tr("ISO sound files"), iso_audio));
     }
-    if o.replay_s > 0 {
-        // the last seconds kept in memory: said, since they can become a clip without another approval
-        facts.push((
-            tr("Replay buffer"),
-            trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", o.replay_s.to_string())]),
-        ));
+    if !replay.is_empty() {
+        facts.push((tr("Replay buffer"), replay));
     }
     facts.push((tr("Folder"), folder));
     facts.iter().map(|(label, value)| format!("{label}: {value}")).collect::<Vec<_>>().join("\n")
@@ -1611,6 +1638,30 @@ impl Daemon {
         Ok(json!({"approved": true}))
     }
 
+    /// The program that asked withdraws its question (it changed its mind): the dialog closes (the window is told), and
+    /// its next question waits until the person had `read_time` to read this one (a withdrawal is never a quick way to
+    /// change what the person is reading). Only who shows the request's id (which only who asked was given).
+    fn cancel(&self, params: &Value, requester: Option<(u32, u64)>) -> Result<Value, RpcError> {
+        let id = params.get("request_id").and_then(Value::as_str).ok_or((-32602, "request_id".to_string()))?;
+        let gone = || (-32000, tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again").to_string());
+        let mut slot = lock(&self.pending);
+        // the request's id names it, and only who asked was given it
+        let p = slot.as_ref().filter(|p| p.created.elapsed() <= self.limits.ttl && ct_eq(id.as_bytes(), p.id.as_bytes())).ok_or_else(gone)?;
+        let (asker, read_until) = (p.requester, p.created + self.limits.read_time);
+        let request_id = p.id.clone();
+        *slot = None;
+        drop(slot);
+        if !self.is_window(asker) {
+            let mut turns = lock(&self.next_question);
+            for who in [asker, requester] {
+                let next = turns.entry(who).or_insert(read_until);
+                *next = (*next).max(read_until);
+            }
+        }
+        self.emit(Event::ConsentSuperseded { request_id });
+        Ok(json!({"cancelled": true}))
+    }
+
     /// The person said no: the held request is dropped (a new `record.start` asks again, with a new code).
     fn deny(&self, params: &Value) -> Result<Value, RpcError> {
         let token = params.get("token").and_then(|t| t.as_str()).ok_or((-32602, "token".to_string()))?;
@@ -1658,6 +1709,7 @@ impl Daemon {
                 self.deny(params)
             }
             "consent.handler.register" => self.register_handler(ctx, params),
+            "consent.cancel" => self.cancel(params, requester_of(ctx)),
             "record.start" => {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
@@ -3922,7 +3974,8 @@ mod tests {
             })
             .collect();
         assert_eq!(codes.iter().filter(|c| **c == CONSENT_REQUIRED).count(), 1);
-        assert_eq!(codes.iter().filter(|c| **c == TOO_MANY).count(), 299);
+        // its own question is on the screen: never changed while the person reads it
+        assert_eq!(codes.iter().filter(|c| **c == BUSY).count(), 299);
         assert_eq!(asked.load(Ordering::SeqCst), 1, "the compositor was asked once");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4075,6 +4128,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A question on the screen is never changed under the person's click, by the program that asked it either (the
+    /// critic's swap: the same file name in another folder, the microphone on, ten minutes of replay, 2 s later): it is
+    /// refused for `read_time`, from that program's every connection; then it is a new question (the old one withdrawn,
+    /// announced). A program that changes its mind withdraws its question (`consent.cancel`, by its id: the dialog is
+    /// told), and its next one still waits for the person to have read the first. The facts say the whole destination,
+    /// and the ISO files and the replay buffer when asked.
+    #[test]
+    fn a_question_on_the_screen_is_never_swapped_by_its_own_program() {
+        let dir = scratch("swap");
+        let read_time = Duration::from_millis(600);
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_limits(Limits { prompt_gap: Duration::from_millis(100), read_time, ..Limits::default() });
+        let (asker, _a) = conn(1, my_uid());
+        // the same program on another connection (same process)
+        let again = ConnCtx { id: 99, uid: asker.uid, pid: asker.pid, start: asker.start, out: asker.out.clone() };
+        let q1 = start_params(&dir.join("Cast.mp4"));
+        let mut q2 = start_params(&dir.join("Sync-Publico").join("Cast.mp4"));
+        q2["mic"] = json!(true);
+        q2["replay_s"] = json!(600);
+        q2["iso_audio"] = json!(true);
+        let first = call_from(&d, &asker, "record.start", q1.clone());
+        let q1_id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let facts = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().iter().rev().find(|e| matches!(e, Event::ConsentRequested { .. })) {
+            Some(Event::ConsentRequested { facts, .. }) => facts.clone(),
+            _ => panic!("no question"),
+        };
+        let f1 = facts(&log);
+        assert_eq!(f1.file, quote(&dir.join("Cast.mp4").to_string_lossy()), "the whole destination");
+        assert_eq!((f1.iso_audio.as_str(), f1.replay.as_str()), ("", ""));
+        // 2 s later (its turn is back): refused, from either connection, and the question on the screen stays
+        std::thread::sleep(Duration::from_millis(150));
+        let own = tr("Your question is still on the person's screen and is not changed while they read it: withdraw it (consent.cancel) or wait for the answer");
+        for who in [&asker, &again] {
+            let r = call_from(&d, who, "record.start", q2.clone());
+            assert_eq!((r["error"]["code"].clone(), r["error"]["message"].clone()), (json!(BUSY), json!(own)), "{r}");
+        }
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(q1_id.clone()));
+        assert_eq!(log.lock().unwrap().len(), 1, "nothing sent to the window");
+        // read long enough: a new question, the old one withdrawn first (announced), with its own facts
+        std::thread::sleep(read_time);
+        let second = call_from(&d, &asker, "record.start", q2.clone());
+        let q2_id = second["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert_ne!(q2_id, q1_id);
+        assert!(matches!(&log.lock().unwrap()[1], Event::ConsentSuperseded { request_id } if *request_id == q1_id));
+        let f2 = facts(&log);
+        assert_eq!(f2.file, quote(&dir.join("Sync-Publico").join("Cast.mp4").to_string_lossy()));
+        assert_eq!(f2.iso_audio, tr("one per sound, next to the file"));
+        assert_eq!(f2.replay, trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", "600".into())]));
+        // withdrawing: only by the request's id; the dialog is told; the next question waits for the read time
+        let gone = tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again");
+        assert_eq!(call_from(&d, &asker, "consent.cancel", json!({"request_id": q1_id}))["error"]["message"], gone, "an old id");
+        assert_eq!(call_from(&d, &asker, "consent.cancel", json!({}))["error"]["code"], -32602);
+        let (other, _o) = conn(2, my_uid());
+        assert_eq!(call_from(&d, &other, "consent.cancel", json!({"request_id": "0".repeat(16)}))["error"]["message"], gone);
+        assert!(lock(&d.pending).is_some());
+        assert_eq!(call_from(&d, &asker, "consent.cancel", json!({"request_id": q2_id}))["result"]["cancelled"], true);
+        assert!(lock(&d.pending).is_none());
+        assert!(matches!(log.lock().unwrap().last(), Some(Event::ConsentSuperseded { request_id }) if *request_id == q2_id));
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(call_from(&d, &asker, "record.start", q1.clone())["error"]["code"], TOO_MANY, "not before the person read the withdrawn one");
+        std::thread::sleep(read_time);
+        assert_eq!(call_from(&d, &asker, "record.start", q1)["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Each program has its own turn (one new question per `prompt_gap`), so one that asks all the time takes nobody
     /// else's; and a program's question is read before another program's replaces it (`read_time`): the newcomer is told
     /// to try again (-32006), before the compositor is asked.
@@ -4104,8 +4222,8 @@ mod tests {
         assert_eq!(r["error"]["code"], BUSY, "{r}");
         assert_eq!(asked.load(Ordering::SeqCst), 1, "refused before the compositor");
         assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(a_id.clone()));
-        // A asking something else at once: A's own turn is taken
-        assert_eq!(call_from(&d, &a, "record.start", window("a2.mp4"))["error"]["code"], TOO_MANY);
+        // A asking something else at once: its own question is not changed while the person reads it
+        assert_eq!(call_from(&d, &a, "record.start", window("a2.mp4"))["error"]["code"], BUSY);
         // once A's question was there long enough, B's replaces it (announced) and takes B's turn
         std::thread::sleep(read_time);
         let r = call_from(&d, &b, "record.start", window("b.mp4"));
@@ -4592,13 +4710,17 @@ mod tests {
                 "source": trf("monitor {name}", &[("name", "\"DP-1\"".into())]),
                 "desktop_audio": tr("ON — the default device"),
                 "mic": tr("ON — the default device"),
-                "file": "\"a.mp4\""
+                "file": quote(&dir.join("a.mp4").to_string_lossy()),
+                "iso_audio": "",
+                "replay": "",
             })
         );
         let what = ev["what"].as_str().unwrap();
-        for key in ["source", "desktop_audio", "mic", "file"] {
+        for key in ["source", "desktop_audio", "mic"] {
             assert!(what.contains(ev["facts"][key].as_str().unwrap()), "{key} is in the description too");
         }
+        // the destination: the file and the folder, on lines of their own there
+        assert!(what.contains(&quote("a.mp4")) && what.contains(&quote(&dir.to_string_lossy())), "{what}");
         assert!(!r.to_string().contains(ev["token"].as_str().unwrap()), "the id is not the code");
         // asking again for the same thing: same id, no new event
         let again = start(&d, &start_params(&dir.join("a.mp4")));

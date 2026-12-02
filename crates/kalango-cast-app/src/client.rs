@@ -259,7 +259,7 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
     if v["method"] == "event" {
         let p = &v["params"];
         return match p["type"].as_str()? {
-            "consent_superseded" => Some(Msg::ConsentSuperseded { request_id: p["request_id"].as_str()?.to_string() }),
+            "consent_superseded" => Some(Msg::ConsentSuperseded { request_id: p["request_id"].as_str()?.to_string(), at: now }),
             "consent_requested" => Some(Msg::ConsentRequested(ConsentRequest {
                 request_id: p["request_id"].as_str()?.to_string(),
                 what: p["what"].as_str()?.to_string(),
@@ -269,6 +269,8 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
                     desktop_audio: p["facts"]["desktop_audio"].as_str().unwrap_or_default().to_string(),
                     mic: p["facts"]["mic"].as_str().unwrap_or_default().to_string(),
                     file: p["facts"]["file"].as_str().unwrap_or_default().to_string(),
+                    iso_audio: p["facts"]["iso_audio"].as_str().unwrap_or_default().to_string(),
+                    replay: p["facts"]["replay"].as_str().unwrap_or_default().to_string(),
                 }),
                 token: p["token"].as_str()?.to_string(),
                 received: now,

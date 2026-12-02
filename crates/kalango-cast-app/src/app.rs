@@ -937,7 +937,9 @@ impl App {
     }
 
     fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, facts: Option<&RequestFacts>, own: bool) {
-        let DialogParts { window: dialog, deny, allow, countdown, .. } = build_dialog(what, facts, own);
+        // a new showing (its arming starts now); marked new when it comes where another was just taken away
+        let new = self.model.borrow_mut().dialog_shown(request_id, Instant::now());
+        let DialogParts { window: dialog, deny, allow, countdown, .. } = build_dialog(what, facts, own, new);
         dialog.set_transient_for(Some(&self.w.window));
         // what the buttons may do comes from the model ("Allow" off for its first second, the default only for our own
         // start), applied now, when the second is over, and on every tick; the answers name the request on the screen
@@ -979,11 +981,11 @@ impl App {
             st.dialog_countdown = Some(countdown);
             st.dialog_buttons = Some((deny, allow));
         }
-        self.model.borrow_mut().dialog_shown(request_id, Instant::now());
         self.apply_dialog_keys(Instant::now());
         {
             let app = self.clone();
-            glib::timeout_add_local_once(crate::model::ALLOW_AFTER + Duration::from_millis(20), move || app.apply_dialog_keys(Instant::now()));
+            let arming = self.model.borrow().arming();
+            glib::timeout_add_local_once(arming + Duration::from_millis(20), move || app.apply_dialog_keys(Instant::now()));
         }
         self.anim.borrow_mut().dialog_opacity.snap(0.0);
         self.anim.borrow_mut().dialog_opacity.set_target(1.0);
@@ -1100,18 +1102,23 @@ struct DialogParts {
     deny: gtk::Button,
     allow: gtk::Button,
     countdown: gtk::Label,
-    /// The values of the facts kept in view (program, microphone, computer sound, source, file), in that order.
+    /// The values of the facts kept in view (program, microphone, computer sound, source, file; then the ISO files and the
+    /// replay buffer when asked), in that order.
     #[cfg_attr(not(test), allow(dead_code))]
     facts: Vec<gtk::Label>,
     /// The service's whole description, which scrolls in its own box.
     #[cfg_attr(not(test), allow(dead_code))]
     details: gtk::ScrolledWindow,
+    /// The "new request" mark, when the dialog has one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    new_mark: Option<gtk::Label>,
 }
 
 /// The consent dialog for a request: who asks; what is captured (the microphone, the computer's sound, the source and the
 /// file, each on a line of its own that stays in view whatever the rest says, cut with "…" when long); the service's
 /// whole description in a box of its own that scrolls (its scroll bar always shown); for how long; and the buttons.
-fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool) -> DialogParts {
+/// `new`: it comes where another request was just taken away (withdrawn, replaced, expired): marked so, at the top.
+fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) -> DialogParts {
     use crate::ui::widgets::{icon, line_height, spacer};
     // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
     let dialog = gtk::Window::builder()
@@ -1154,6 +1161,18 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool) -> DialogPa
     root.append(&line);
     let body = vbox(12);
     body.add_css_class("approve-body");
+    // a new request where another was a moment ago: said first, so a click meant for the old one is not given to it
+    let new_mark = new.then(|| {
+        let l = label(
+            tr("NEW REQUEST — the one that was here was withdrawn or replaced. Read this one before you answer."),
+            &["t12", "semibold", "coral-fg", "approve-new"],
+        );
+        l.set_wrap(true);
+        l.set_max_width_chars(1);
+        l.set_hexpand(true);
+        body.append(&l);
+        l
+    });
     if !own {
         // not ours: the person must not approve it believing this app asked
         body.append(&label(tr("Request from another program"), &["t12", "semibold", "coral-fg"]));
@@ -1166,18 +1185,26 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool) -> DialogPa
         Some(f) => {
             let grid = gtk::Grid::builder().row_spacing(4).column_spacing(10).css_classes(["approve-facts"]).build();
             // who asks first (the person tells their own terminal from another program), then what is captured
-            let rows = [
-                (tr("Program"), &f.program),
-                (tr("Microphone"), &f.mic),
-                (tr("Desktop sound"), &f.desktop_audio),
-                (tr("Source"), &f.source),
-                (tr("File"), &f.file),
+            // the whole destination (folder and file), and anything more that is captured (the sounds in files of their
+            // own, the last seconds in memory) on lines of their own too
+            let mut rows = vec![
+                (tr("Program"), &f.program, true),
+                (tr("Microphone"), &f.mic, false),
+                (tr("Desktop sound"), &f.desktop_audio, false),
+                (tr("Source"), &f.source, false),
+                (tr("File"), &f.file, true),
             ];
-            for (row, (key, value)) in rows.into_iter().enumerate() {
+            if !f.iso_audio.is_empty() {
+                rows.push((tr("ISO sound files"), &f.iso_audio, false));
+            }
+            if !f.replay.is_empty() {
+                rows.push((tr("Replay buffer"), &f.replay, false));
+            }
+            for (row, (key, value, middle)) in rows.into_iter().enumerate() {
                 let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();
-                // a long program path is cut in the middle: its pid and where it lives (the start) and its name (the
+                // a long program path or destination is cut in the middle: where it lives (the start) and its name (the
                 // end) stay; the whole is in the description below
-                let cut = if row == 0 { gtk::pango::EllipsizeMode::Middle } else { gtk::pango::EllipsizeMode::End };
+                let cut = if middle { gtk::pango::EllipsizeMode::Middle } else { gtk::pango::EllipsizeMode::End };
                 let v = gtk::Label::builder()
                     .label(value.as_str())
                     .use_markup(false)
@@ -1234,7 +1261,7 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool) -> DialogPa
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .overlay_scrolling(false)
         .propagate_natural_height(true)
-        .max_content_height(160)
+        .max_content_height(130)
         .child(&what_label)
         .css_classes(["approve-what"])
         .build();
@@ -1292,7 +1319,7 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool) -> DialogPa
     buttons.append(&allow);
     root.append(&buttons);
     dialog.set_child(Some(&root));
-    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll }
+    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll, new_mark }
 }
 
 /// Puts the consent dialog's buttons as `keys` says: what can be pressed ("Allow" off for its first second), and the
@@ -1358,7 +1385,9 @@ mod tests {
             source: format!("janela 7 ({}: {})", long(200), long(200)),
             desktop_audio: long(200),
             mic: long(200),
-            file: format!("\"{}.mp4\"", "\\\\".repeat(251)),
+            file: format!("\"/{}/{}.mp4\"", "\\\\".repeat(2000), "\\\\".repeat(251)),
+            iso_audio: "um por som, ao lado do arquivo (substituindo os de mesmo nome)".into(),
+            replay: format!("os últimos 600 s na memória (não no disco), salvos como clipe só quando pedirem {}", long(100)),
         };
         let what = format!(
             "Modo: arquivo novo\nArquivo: {}\nFonte: {}\nSom do computador: {}\nMicrofone: {}\nVídeo: H.264, 60 qps\nPasta: {}",
@@ -1372,7 +1401,7 @@ mod tests {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(&stylesheet(false));
         gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
-        let parts = build_dialog(&what, Some(&facts), false);
+        let parts = build_dialog(&what, Some(&facts), false, true);
         parts.window.present();
         let ctx = glib::MainContext::default();
         let end = Instant::now() + Duration::from_secs(3);
@@ -1384,7 +1413,7 @@ mod tests {
         }
         let (w, h) = (parts.window.width() as f32, parts.window.height() as f32);
         assert!(w > 0.0 && h > 0.0, "laid out");
-        assert_eq!(parts.facts.len(), 5);
+        assert_eq!(parts.facts.len(), 7);
         let in_view = |widget: &gtk::Widget, what: &str| {
             let b = widget.compute_bounds(&parts.window).unwrap_or_else(|| panic!("{what}: no bounds"));
             assert!(b.width() > 0.0 && b.height() > 0.0, "{what} is drawn");
@@ -1394,15 +1423,21 @@ mod tests {
             );
             b
         };
-        for (value, name) in parts.facts.iter().zip(["program", "microphone", "computer sound", "source", "file"]) {
+        for (value, name) in parts.facts.iter().zip(["program", "microphone", "computer sound", "source", "file", "ISO files", "replay"]) {
             assert!(!value.is_ancestor(&parts.details), "the {name} is not in the scrolling box");
             let b = in_view(value.upcast_ref(), name);
             // one line (the rest is cut with "…", the whole is in the description)
             assert!(b.height() < 40.0, "the {name} takes one line: {b:?}");
-            assert!(value.layout().is_ellipsized(), "the long {name} is cut to fit");
+            if name != "ISO files" {
+                assert!(value.layout().is_ellipsized(), "the long {name} is cut to fit");
+            }
         }
-        // the program is cut in the middle (its pid, its folder's start and its name stay)
+        // the program and the destination are cut in the middle (where they live and their names stay)
         assert_eq!(parts.facts[0].ellipsize(), gtk::pango::EllipsizeMode::Middle);
+        assert_eq!(parts.facts[4].ellipsize(), gtk::pango::EllipsizeMode::Middle);
+        // the "new request" mark, in view above the facts
+        let mark = in_view(parts.new_mark.as_ref().expect("marked new").upcast_ref(), "the new request mark");
+        assert!(mark.y() < parts.facts[0].compute_bounds(&parts.window).unwrap().y());
         // and they come before the description, which is the one that scrolls
         let details = in_view(parts.details.upcast_ref(), "the description box");
         let last = parts.facts.last().unwrap().compute_bounds(&parts.window).unwrap();
