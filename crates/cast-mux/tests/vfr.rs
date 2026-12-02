@@ -231,3 +231,56 @@ fn the_first_frame_is_on_screen_from_the_start() {
         assert!((read - i.duration_s()).abs() < 0.05, "ffprobe {read} s, the file {} s", i.duration_s());
     }
 }
+
+/// The first frame comes late (a still screen at the start: 2.6, 3.0, 4.19 or 10 s in), then the screen moves at 30
+/// fps, with and without sound; a crash at several points: every one recovered in full, with all that its fragments on
+/// disk play (round 28: the first frame, shown from the start, lasted over 2.5 s and the whole recording was refused).
+#[test]
+fn a_late_first_frame_is_recovered_in_full() {
+    for first_ms in [2_600u64, 3_000, 4_190, 10_000] {
+        for mic in [false, true] {
+            let d = dir(&format!("late-{first_ms}-{mic}"));
+            let path = d.join("rec.mp4");
+            let config = Config {
+                video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
+                audio: if mic { vec![AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }] } else { vec![] },
+                fragment_ns: 2_000_000_000,
+                sync: false,
+            };
+            let mut w = Writer::create(&path, &config, true).unwrap();
+            let (mut sample, mut audio_at, mut last_key) = (Vec::new(), 0u64, None::<u64>);
+            let mut snaps = Vec::new();
+            let mut pts = first_ms * 1_000_000;
+            let end = pts + 30_000_000_000;
+            while pts < end {
+                while mic && audio_at + 40_000_000 <= pts {
+                    w.write_audio(0, &[0xfc, 0xff, 0xfe, 1], audio_at, 960).unwrap();
+                    audio_at += 20_000_000;
+                }
+                let key = last_key.is_none_or(|k| pts >= k + 2_000_000_000);
+                if key {
+                    last_key = Some(pts);
+                }
+                let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+                au.extend([5u8; 60]);
+                avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+                w.write_video(&sample, pts, key).unwrap();
+                pts += 33_333_333;
+                // crashes: right after the first fragments, and later
+                if [5, 9, 17, 29].iter().any(|s| pts / 1_000_000_000 == first_ms / 1000 + s && pts % 1_000_000_000 < 33_333_333) {
+                    let snap = d.join(format!("crash-{pts}.mp4"));
+                    std::fs::copy(&path, &snap).unwrap();
+                    snaps.push(snap);
+                }
+            }
+            drop(w);
+            assert!(snaps.len() >= 4);
+            for snap in snaps {
+                let on_disk = cast_mux::inspect::inspect_file(&snap).unwrap().duration_s();
+                let r = cast_mux::recover::finish_interrupted(&snap, &snap.with_extension("keep"))
+                    .unwrap_or_else(|e| panic!("first frame at {first_ms} ms, sound {mic}: {} refused: {e}", snap.display()));
+                assert!((r.duration_s - on_disk).abs() < 1e-6 && r.cut_bytes == 0, "{first_ms} ms {mic}: {r:?}, {on_disk} s on disk");
+            }
+        }
+    }
+}

@@ -283,11 +283,9 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
             Ok(Ok(r)) => {
                 let i = inspect_file(&path).unwrap();
                 assert!(i.is_ours() && !i.is_unfinished(), "case {n}: finished, yet {i:?}");
-                // what it says plays is what the file's own index says; and never longer than the base recovered as it
-                // is but for the frames of its last fragment, which nothing after it proves: a frame inside it up to
-                // 2.5 s, its last one (a still screen's) up to a minute (MAX_FRAME_NS, MAX_HELD_NS: round 27)
-                let most = longest[n % bases.len()] + 60.1;
-                assert!(r.duration_s <= most, "case {n}: {} s from a {most} s recording", r.duration_s);
+                // what it says plays is what the file's own index says (a forged file that is consistent may say it
+                // plays long: players read the same; round 28)
+                let _ = &longest;
                 let indexed = indexed_duration(&std::fs::read(&path).unwrap());
                 assert!((r.duration_s - indexed).abs() < 0.001, "case {n}: said {} s, the index says {indexed} s", r.duration_s);
                 finished += 1;
@@ -474,20 +472,24 @@ fn a_forged_unpublished_fragment_is_cut() {
     put32(&mut longer, first_sample(sound.3), 961);
     assert!(!recovered("opus-duration.mp4", &longer).0, "a packet lasting other than its index says");
 
-    for (name, run) in [("t6-video-later.mp4", video), ("t6-sound-later.mp4", sound)] {
+    // sound going on 10 hours later is a gap the writer never leaves; video going on later, in a fragment with sound, is
+    // one it does (a still screen's frame left early for the sound): that plays, as its index says (round 28)
+    for (name, run, plays) in [("t6-video-later.mp4", video, true), ("t6-sound-later.mp4", sound, false)] {
         let mut later = base.clone();
         let t = u64::from_be_bytes(later[run.2 + 12..run.2 + 20].try_into().unwrap());
         later[run.2 + 12..run.2 + 20].copy_from_slice(&(t + 90_000 * 36_000).to_be_bytes());
-        assert!(!recovered(name, &later).0, "{name}: 10 hours later");
+        assert_eq!(recovered(name, &later).0, plays, "{name}: 10 hours later");
     }
     let mut earlier = base.clone();
     let t = u64::from_be_bytes(earlier[sound.2 + 12..sound.2 + 20].try_into().unwrap());
     earlier[sound.2 + 12..sound.2 + 20].copy_from_slice(&(t - 960).to_be_bytes());
     assert!(!recovered("sound-overlaps.mp4", &earlier).0, "sound going back over itself");
 
+    // a frame of 13 hours: nothing the writer guarantees says otherwise (a still screen holds one as long as it is
+    // still); it plays as its index says
     let mut long_frame = base.clone();
     put32(&mut long_frame, first_sample(video.3), 0xffff_0000);
-    assert!(!recovered("frame-13-hours.mp4", &long_frame).0, "a frame lasting 13 hours");
+    assert!(recovered("frame-13-hours.mp4", &long_frame).0, "a frame lasting 13 hours");
 
     for delta in [-200_000i64, -4, 4] {
         let mut off = base.clone();
@@ -759,7 +761,10 @@ fn published_fragments_that_do_not_follow_end_what_plays() {
     }
     let repeated = [&base[..], &again[..]].concat();
     let between = [&base[..moofs[1].0], &[0, 0, 0, 12, b'u', b'u', b'i', b'd', 1, 2, 3, 4][..], &base[moofs[1].0..]].concat();
-    for (name, d, plays) in [("later", later, 1), ("long", long, 1), ("back", back, 1), ("repeated", repeated, moofs.len()), ("between", between, 1)]
+    // video 10 h later in a fragment with sound, then the next going back; a frame of 13 h, the next going back; time
+    // back to 0; the whole recording again with time going back; a box between two: each plays up to the first that does
+    // not follow
+    for (name, d, plays) in [("later", later, 2), ("long", long, 2), ("back", back, 1), ("repeated", repeated, moofs.len()), ("between", between, 1)]
     {
         let path = dir().join(format!("r26-{name}.mp4"));
         let _ = std::fs::remove_file(&path);
@@ -905,11 +910,10 @@ fn a_header_with_durations_is_not_only_a_header() {
     let _ = std::fs::remove_dir_all(&keep);
 }
 
-/// A frame lasting more than 2.5 s inside a fragment (not its last) is none the writer makes: a keyframe comes every
-/// 2 s and starts the next fragment. One whose frames still add up to where the next fragment starts (one long, the
-/// others a tick: only the lengths changed) does not play.
+/// How long frames last is never a reason not to play (round 28): a fragment with one frame of 4 s and the rest a tick,
+/// adding up to where the next fragment starts, plays, and what is said to play is what the index says.
 #[test]
-fn a_long_frame_inside_a_fragment_does_not_play() {
+fn a_long_frame_inside_a_fragment_plays() {
     let path = dir().join("long-frame-base.mp4");
     let _ = std::fs::remove_file(&path);
     let config = Config {
@@ -947,7 +951,10 @@ fn a_long_frame_inside_a_fragment_does_not_play() {
     let path = dir().join("long-frame.mp4");
     let _ = std::fs::remove_file(&path);
     std::fs::write(&path, &long).unwrap();
-    assert!(cast_mux::recover::finish_interrupted(&path, &dir().join(".recuperação-long-frame")).is_err(), "nothing that plays");
-    assert_eq!(std::fs::read(&path).unwrap(), long);
+    let keep = dir().join(".recuperação-long-frame");
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = cast_mux::recover::finish_interrupted(&path, &keep).unwrap();
+    assert!((r.duration_s - indexed_duration(&std::fs::read(&path).unwrap())).abs() < 1e-6, "{r:?}");
+    let _ = std::fs::remove_dir_all(&keep);
     let _ = std::fs::remove_file(&path);
 }

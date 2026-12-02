@@ -846,16 +846,18 @@ fn still_frames(name: &str, at_s: &[u64]) -> PathBuf {
     path
 }
 
-/// The last fragment's frame, which nothing after it proves, counts while a still screen could hold it: up to a minute
-/// (MAX_HELD_NS); one held longer goes to the tail (kept), the fragments before it stay.
+/// A still screen holds a frame for as long as it is still: its fragment plays in full however long that is, the last
+/// one too (rounds 27 and 28: never refused nor cut for how long frames last).
 #[test]
-fn a_still_frame_of_up_to_a_minute_ends_what_plays() {
+fn a_still_frame_of_any_length_plays() {
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-held");
     let _ = std::fs::remove_dir_all(&keep);
-    let r = cast_mux::recover::finish_interrupted(&still_then_crash("held-59.mp4", 59), &keep).unwrap();
-    assert!((r.duration_s - 63.0).abs() < 0.01 && r.cut_bytes == 0, "{r:?}");
-    let r = cast_mux::recover::finish_interrupted(&still_then_crash("held-61.mp4", 61), &keep).unwrap();
-    assert!((r.duration_s - 4.0).abs() < 0.01 && r.cut_bytes > 0, "{r:?}");
+    for (hold, plays) in [(59, 63.0), (61, 65.0), (600, 604.0)] {
+        let r = cast_mux::recover::finish_interrupted(&still_then_crash(&format!("held-{hold}.mp4"), hold), &keep).unwrap();
+        assert!((r.duration_s - plays).abs() < 0.01 && r.cut_bytes == 0, "{hold}: {r:?}");
+    }
+    let r = cast_mux::recover::finish_interrupted(&still_frames("held-many.mp4", &[0, 2, 4, 74, 135, 900]), &keep).unwrap();
+    assert!((r.duration_s - 900.0).abs() < 0.01 && r.cut_bytes == 0, "{r:?}");
     let _ = std::fs::remove_dir_all(&keep);
 }
 
@@ -894,10 +896,10 @@ fn at_most_four_unpublished_fragments_are_published() {
     let _ = std::fs::remove_dir_all(&keep);
 }
 
-/// The last fragments that nothing proves all go when unbounded, not only the very last: a sound-only fragment after a
-/// fragment whose last frame lasts 70 s past its sound (forged) leaves neither playing.
+/// A forged frame of 70 s in the last fragment, then a fragment of sound going on: nothing the writer guarantees says
+/// otherwise, so all of it plays, and what is said to play is what the index says (round 28).
 #[test]
-fn every_unproven_last_fragment_goes() {
+fn a_self_consistent_forged_length_plays_as_its_index_says() {
     let path = scratch("unproven-base.mp4");
     drop(record(&path, 6));
     released(&path);
@@ -928,19 +930,9 @@ fn every_unproven_last_fragment_goes() {
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-unproven");
     let _ = std::fs::remove_dir_all(&keep);
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
-    assert!(r.duration_s < before.duration_s(), "{r:?}: neither plays");
-    assert_eq!(inspect_file(&p).unwrap().fragments as usize, moofs.len() - 1);
-    let _ = std::fs::remove_dir_all(&keep);
-}
-
-/// A still screen's frame of 70 s, proven by the next fragment starting exactly where it ends, plays even though the
-/// last fragment (a frame of 61 s, which nothing proves) goes to the tail: only the unproven ones go (round 27).
-#[test]
-fn a_proven_still_frame_stays_when_the_last_goes() {
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-proven");
-    let _ = std::fs::remove_dir_all(&keep);
-    let r = cast_mux::recover::finish_interrupted(&still_frames("proven-70.mp4", &[0, 2, 4, 74, 135]), &keep).unwrap();
-    assert!((r.duration_s - 74.0).abs() < 0.01 && r.cut_bytes > 0, "{r:?}");
+    let i = inspect_file(&p).unwrap();
+    assert_eq!(i.fragments as usize, moofs.len() + 1, "{r:?}");
+    assert!((r.duration_s - i.duration_s()).abs() < 1e-6 && r.duration_s > before.duration_s() + 60.0, "{r:?}");
     let _ = std::fs::remove_dir_all(&keep);
 }
 
@@ -965,4 +957,25 @@ fn every_run_of_a_sparse_tail_is_kept() {
     assert_eq!(kept.len() as u64, 4096 + hole + 4096);
     assert!(kept[..4096].iter().all(|b| *b == 0x11) && kept[kept.len() - 4096..].iter().all(|b| *b == 0x22), "both runs of data");
     let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// A recording whose frames each last 13.25 hours (the longest a frame's length can say), 20 of them: a forged file
+/// can be consistent this way, and then it plays that long in any player. It is finished, saying what its index says,
+/// and nothing is written anywhere but in it (round 28: "906774 s" is not a lie when players read the same).
+#[test]
+fn a_consistent_very_long_recording_plays_as_its_index_says() {
+    let at: Vec<u64> = (0..20).map(|k| k * 47_721).collect();
+    let p = still_frames("very-long.mp4", &at);
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-very-long");
+    let _ = std::fs::remove_dir_all(&keep);
+    let said = cast_mux::recover::check(&p).unwrap().expect("finishable");
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    let i = inspect_file(&p).unwrap();
+    assert_eq!(r.duration_s, said);
+    assert!((r.duration_s - i.duration_s()).abs() < 1e-6 && r.duration_s > 900_000.0, "{r:?}");
+    assert!(r.cut_bytes == 0 && !keep.exists(), "nothing written outside it");
+    if let Some((ok, _, duration)) = ffprobe_packets(&p, "v:0") {
+        assert!(ok);
+        assert!((duration - r.duration_s).abs() < 1.0, "ffprobe {duration} s");
+    }
 }

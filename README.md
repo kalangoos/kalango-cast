@@ -60,14 +60,23 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   A sincronia é medida com uma claquete (um clarão e um bipe) — veja `docs/DESEMPENHO.md`.
 - **MP4 fragmentado e seguro contra quedas**: um fragmento a cada ~2 s; se o computador desligar no meio, o arquivo
   toca até o último fragmento completo. Um arquivo cortado é terminado pela página Gravação (na pasta das gravações)
-  ou por `kalango-cast recover -- ARQUIVO`; um arquivo nosso em que nada foi gravado ou nada toca (só o cabeçalho, ou o
-  primeiro pedaço rasgado: parou antes do primeiro pedaço, vídeo ou som ISO) nunca é apagado nem "terminado" com 0 s: os
-  dois o movem para `.recuperação/NOME.vazio` e dizem para onde; um arquivo vazio (0 bytes: morto antes do cabeçalho) é
-  apontado pela página e movido para lá pelo `recover`. Cada pedaço, publicado ou não, é conferido como o gravador o
-  faz (as caixas, a sequência, os dados, os tempos de cada faixa); o que toca para no primeiro que não segue, e o resto
-  fica em `.recuperação/NOME.cauda` por 7 dias. Um pedaço cujos dados chegaram inteiros ao arquivo mas cujo índice não
-  foi publicado (o processo parou entre os dois) é recuperado, não cortado: conferido também pelos dados (cada quadro
-  inteiro, cada pacote Opus válido).
+  ou por `kalango-cast recover -- ARQUIVO`, com esta regra:
+  - **Uma gravação nossa que um player consegue tocar é sempre recuperada inteira**: nunca é recusada nem cortada por
+    quanto duram os quadros (tela parada, primeiro quadro atrasado, taxa de quadros variável, pausas). Só se confere o
+    que o gravador garante com certeza: o cabeçalho exato do gravador, as caixas e a ordem delas, a sequência dos
+    pedaços, os ids das faixas, cada faixa começando onde terminou (o vídeo pode começar mais tarde num pedaço com
+    som, nunca antes), os offsets e tamanhos dos dados, amostras de pelo menos 1 byte e 1 tique; num pedaço ainda não
+    publicado (o processo parou entre os dados e o índice), também os dados: cada quadro inteiro, cada pacote Opus
+    válido. O que toca para no primeiro pedaço que não segue isso.
+  - **Entrada forjada ou corrompida**: nunca trava nem fica girando (limites de tempo e memória), nunca escreve num
+    arquivo que não seja provadamente nosso, nunca perde dados (tudo o que é cortado fica inteiro em
+    `.recuperação/NOME.cauda`, por 7 dias) e nunca apaga: um arquivo nosso em que nada foi gravado ou nada toca (só o
+    cabeçalho, ou o primeiro pedaço rasgado) é movido para `.recuperação/NOME.vazio`, dizendo para onde; um vazio (0
+    bytes) é apontado pela página e movido para lá pelo `recover`. Uma gravação nossa que não é terminada aparece na
+    página com o motivo; um arquivo que não dá para ler aparece à parte, sem dizer que é nosso.
+  - **A duração dita é a que o índice do arquivo terminado diz, que é a que os players leem.** Um arquivo forjado que
+    seja coerente consigo mesmo pode dizer que toca muito tempo (um quadro pode durar até 13 h no índice): isso não é
+    mentira, os players leem o mesmo; não se promete limitar quanto um arquivo forjado pode dizer.
 - **Serviço `kalango-castd`**: JSON-RPC num socket Unix privado (`$XDG_RUNTIME_DIR/kalango/cast.sock`, 0600, e só
   aceita processos da mesma pessoa), para o shell, o Kalango Audio e o `kalangod`. **Ser da mesma pessoa não é consentimento**: por padrão
   (`consent = "ask"`), `record.start` responde `consent_required` até que a pessoa aprove, no terminal onde o

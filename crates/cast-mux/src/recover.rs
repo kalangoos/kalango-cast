@@ -144,9 +144,9 @@ fn examine(f: &File) -> io::Result<Plan> {
 /// and the tracks its own, else None (no recording of ours to finish). Then, from right after the header, one fragment
 /// after the other: published ones (`moof`) and, after them, whole unpublished ones (`free`) while every check holds
 /// ([`fragment_at`]); anything else there (a box the writer never puts between fragments, a fragment that does not follow)
-/// ends what plays, and from it on is the torn tail. A fragment whose video a later fragment's video continues exactly
-/// is proven (its frames add up to where the next starts); the last ones, which nothing proves, count only when their
-/// last frame is bounded ([`InTime::last_ok`]), else they go to the tail too (round 27: never a proven one).
+/// ends what plays, and from it on is the torn tail (kept). Only what the writer guarantees is checked, never how long
+/// frames last: a recording of ours that plays is always recovered in full (still screens, late first frames, variable
+/// rates, pauses: rounds 26 to 28).
 fn fragments(f: &File) -> io::Result<Option<Plan>> {
     let len = f.metadata()?.len();
     let Some(header) = writer_header_len(f, true) else { return Ok(None) };
@@ -160,7 +160,6 @@ fn fragments(f: &File) -> io::Result<Option<Plan>> {
     let mut kept: Vec<Fragment> = Vec::new();
     let (mut at, mut seq, mut boxes) = (header, 0u32, 0u64);
     let mut ends: Vec<Option<u64>> = vec![None; tracks.len()];
-    let mut last_ok = true;
     // one sample at a time: at most the largest sample in memory, never the whole fragment's data
     let mut sample = Vec::new();
     while let Some((size, kind)) = box_at(f, at, len) {
@@ -171,23 +170,11 @@ fn fragments(f: &File) -> io::Result<Option<Plan>> {
         if boxes > crate::inspect::MAX_BOXES || !in_turn || kept.iter().filter(|k| k.pending).count() >= MAX_PENDING {
             break;
         }
-        let Some(fragment) = fragment_at(f, at, size, len, tracks, &ends, seq, last_ok, pending, &mut sample)? else { break };
-        // the latest fragment with video is proven by this one's: [`in_time`] let it start exactly where that one ends,
-        // or later only after a bounded last frame (and that one's frames then add up to where this starts)
-        if fragment.video.is_some() {
-            if let Some(before) = kept.iter_mut().rev().find(|k| k.video.is_some()) {
-                before.proven = true;
-            }
-        }
+        let Some(fragment) = fragment_at(f, at, size, len, tracks, &ends, seq, pending, &mut sample)? else { break };
         at = fragment.end;
         seq = fragment.seq;
         ends = fragment.ends.clone();
-        last_ok = fragment.last_ok;
         kept.push(fragment);
-    }
-    // the last ones, not followed by a fragment whose start proves them, count only when their last frame is bounded
-    while kept.last().is_some_and(|k| !k.last_ok && !k.proven) {
-        kept.pop();
     }
     let good = kept.last().map_or(header, |k| k.end);
     let ends = kept.last().map_or_else(|| vec![None; tracks.len()], |k| k.ends.clone());
@@ -213,19 +200,12 @@ struct Fragment {
     pending: bool,
     /// Every track's media end after it.
     ends: Vec<Option<u64>>,
-    /// Its last frame is bounded ([`InTime::last_ok`]).
-    last_ok: bool,
-    /// Its video's (start, end), when it has video.
-    video: Option<(u64, u64)>,
-    /// A later fragment's video starts exactly where its video ends: its frames' lengths are what they add up to.
-    proven: bool,
     /// Its video run's decode time, when that run starts on a keyframe.
     keyframe: Option<u64>,
 }
 
 /// The fragment whose index is at `at` (`size` bytes; `free` when `pending`), if it is one the writer made right after
-/// the fragments before it (whose sequence number is `seq`, whose tracks end at `ends`, whose last frame was bounded:
-/// `last_ok`), else None:
+/// the fragments before it (whose sequence number is `seq`, whose tracks end at `ends`), else None:
 /// - its index is the writer's form ([`writer_fragment`]), not larger than [`MAX_INDEX`], with the next sequence number,
 ///   every track it names a track of the file, each once;
 /// - the `mdat` right after it is whole in the file, not larger than [`MAX_FRAGMENT_DATA`], exactly the sizes listed;
@@ -243,7 +223,6 @@ fn fragment_at(
     tracks: &[crate::inspect::TrackInfo],
     ends: &[Option<u64>],
     seq: u32,
-    last_ok: bool,
     pending: bool,
     sample: &mut Vec<u8>,
 ) -> io::Result<Option<Fragment>> {
@@ -264,7 +243,7 @@ fn fragment_at(
     if n != seq.wrapping_add(1) || total + 8 != mdat_size || ids.len() != runs.len() {
         return Ok(None);
     }
-    let Some(step) = in_time(tracks, ends, &runs, last_ok) else { return Ok(None) };
+    let Some(new_ends) = in_time(tracks, ends, &runs) else { return Ok(None) };
     if pending {
         let mut pos = at + size + 8;
         for run in &runs {
@@ -287,18 +266,7 @@ fn fragment_at(
     }
     let video = tracks.iter().find(|t| t.handler == "vide").map(|t| t.id);
     let keyframe = runs.iter().find(|r| Some(r.track) == video).filter(|r| r.samples.first().is_some_and(|s| s.2 == SYNC)).map(|r| r.start);
-    let video_span = runs.iter().find(|r| Some(r.track) == video).map(|r| (r.start, r.start + r.samples.iter().map(|s| u64::from(s.0)).sum::<u64>()));
-    Ok(Some(Fragment {
-        at,
-        end: at + size + mdat_size,
-        seq: n,
-        pending,
-        ends: step.ends,
-        last_ok: step.last_ok,
-        video: video_span,
-        proven: false,
-        keyframe,
-    }))
+    Ok(Some(Fragment { at, end: at + size + mdat_size, seq: n, pending, ends: new_ends, keyframe }))
 }
 
 /// The tracks are the writer's: at most one video track and sound ones, each with an id no other track has and the
@@ -645,95 +613,37 @@ fn whole_access_unit(sample: &[u8], codec: &str, sync: bool) -> bool {
     nals > 0 && at == sample.len() && (!sync || irap)
 }
 
-/// The writer's bounds on time ([`in_time`]). A keyframe is forced every 2 s of media time and a fragment is cut on one,
-/// so a frame lasting longer than [`MAX_FRAME_NS`] is the last of its fragment (the next one, a keyframe, starts the next
-/// fragment); the sound goes to disk at most every 6 s (3 fragments' worth when frames stop) in packets of one length
-/// (the encoder's frame, 2.5 to 120 ms); a track's first media starts within [`FIRST_SLACK_NS`] of what the recording
-/// reached. A fragment's last frame is held until the next frame comes (the screen still, the frames come at a variable
-/// rate): a later fragment's start proves how long; the last fragment's, which nothing proves, is bounded by
-/// [`MAX_HELD_NS`] (a still screen of up to a minute) or by its sound ([`SOUND_LEAD_NS`]).
-const MAX_FRAME_NS: u64 = 2_500_000_000;
-const MAX_SOUND_RUN_NS: u64 = 6_500_000_000;
-const SOUND_PACKET: std::ops::RangeInclusive<u32> = 120..=5760;
-const SOUND_LEAD_NS: u64 = 100_000_000;
-const MAX_HELD_NS: u64 = 60_000_000_000;
-const FIRST_SLACK_NS: u64 = 30_000_000_000;
+/// The lengths an Opus packet can last, at 48 kHz (2.5 to 120 ms: RFC 6716).
+const OPUS_PACKET: std::ops::RangeInclusive<u32> = 120..=5760;
 
-/// The ends after a fragment, and whether its last frame is bounded.
-struct InTime {
-    ends: Vec<Option<u64>>,
-    /// The fragment's last video frame lasts at most [`MAX_HELD_NS`], or ends within [`SOUND_LEAD_NS`] of the fragment's
-    /// sound: only then may it be the last fragment of what plays unproven, or be followed by a gap (a later fragment's
-    /// start proves its length otherwise: it starts exactly where it ends).
-    last_ok: bool,
-}
-
-/// Whether a fragment's `runs` follow the recording, whose `tracks` end at `ends` (None: nothing yet), the last frame
-/// before it bounded or not (`last_ok`): every run names a track of the file and has samples, each lasting at least a
-/// tick;
-/// - sound: packets of one length, 2.5 to 120 ms, at most 6.5 s of it, starting exactly where that track ended (the writer puts its
-///   packets one after the other), or, its first, within 30 s of what the recording reached;
-/// - video: every frame but the last at most 2.5 s; it starts exactly where it ended, or later only when this fragment
-///   has sound going on, the frame before was bounded and it starts within the sound (the writer leaves a still
-///   screen's frame early only for the sound), or, its first, within 30 s of what the recording reached.
-///
-/// A forged decode time ("10 hours later", back to 0), a duration of 13 hours, fragments repeated with time going back:
-/// none follows (round 26).
-fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[Run], last_ok: bool) -> Option<InTime> {
+/// Whether a fragment's `runs` follow the recording, whose `tracks` end at `ends` (None: nothing yet), by what the
+/// writer guarantees, and the ends after it: every run names a track of the file and has samples, each at least one
+/// byte and lasting at least a tick (the writer gives a repeated timestamp one tick, and never writes an empty sample);
+/// a track that has media goes on exactly where it ended (no time going back, no gap), except a video track in a
+/// fragment that has sound, which may go on later, never earlier (the writer leaves a still screen's frame early for the
+/// sound, and the next frame starts at its own time); sound packets last what an Opus packet can. How long frames last
+/// is not checked: a still screen holds one for as long as it is still (round 28).
+fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[Run]) -> Option<Vec<Option<u64>>> {
     let mut new = ends.to_vec();
-    let reach = tracks.iter().zip(ends).filter_map(|(t, e)| e.map(|e| ticks_to_ns(e, t.timescale))).max().unwrap_or(0);
-    let mut sound_end: Option<u64> = None;
-    // (a fragment without frames leaves the last frame as it was)
-    let mut frame_ok = last_ok;
-    // sound first: it says how far the fragment goes
-    let mut order: Vec<&Run> = runs.iter().collect();
-    order.sort_by_key(|r| tracks.iter().find(|t| t.id == r.track).is_none_or(|t| t.handler != "soun"));
-    for run in order {
+    let sound = runs.iter().any(|r| tracks.iter().any(|t| t.id == r.track && t.handler == "soun"));
+    for run in runs {
         let k = tracks.iter().position(|t| t.id == run.track)?;
-        let t = &tracks[k];
-        let ns = |ticks: u64| ticks_to_ns(ticks, t.timescale);
-        if run.samples.is_empty() || run.samples.iter().any(|s| s.0 == 0) {
+        if run.samples.is_empty() || run.samples.iter().any(|s| s.0 == 0 || s.1 == 0) {
             return None;
         }
         let end = run.samples.iter().try_fold(run.start, |at, s| at.checked_add(u64::from(s.0)))?;
-        let first = || ns(run.start) <= reach.saturating_add(FIRST_SLACK_NS);
-        match t.handler.as_str() {
-            "soun" => {
-                let continues = match new[k] {
-                    Some(e) => run.start == e,
-                    None => first(),
-                };
-                let packet = run.samples[0].0;
-                if !continues
-                    || !SOUND_PACKET.contains(&packet)
-                    || run.samples.iter().any(|s| s.0 != packet)
-                    || ns(end) - ns(run.start) > MAX_SOUND_RUN_NS
-                {
-                    return None;
-                }
-                sound_end = Some(sound_end.unwrap_or(0).max(ns(end)));
-            }
-            "vide" => {
-                let (_, rest) = run.samples.split_last()?;
-                if rest.iter().any(|s| ns(u64::from(s.0)) > MAX_FRAME_NS) {
-                    return None;
-                }
-                let continues = match new[k] {
-                    Some(e) if run.start == e => true,
-                    Some(e) => run.start > e && last_ok && sound_end.is_some_and(|s| ns(run.start) <= s),
-                    None => first(),
-                };
-                if !continues {
-                    return None;
-                }
-                let held = ns(u64::from(run.samples[run.samples.len() - 1].0));
-                frame_ok = held <= MAX_HELD_NS || sound_end.is_some_and(|s| ns(end) <= s.saturating_add(SOUND_LEAD_NS));
-            }
-            _ => return None,
+        let continues = match (new[k], tracks[k].handler.as_str()) {
+            (None, _) => true,
+            (Some(e), "vide") if sound => run.start >= e,
+            (Some(e), _) => run.start == e,
+        };
+        let packets_ok = tracks[k].handler != "soun" || run.samples.iter().all(|s| OPUS_PACKET.contains(&s.0));
+        if !continues || !packets_ok {
+            return None;
         }
         new[k] = Some(end);
     }
-    Some(InTime { ends: new, last_ok: frame_ok })
+    Some(new)
 }
 
 /// The data (not the holes of a sparse file) of `f` between `from` and `to`, as runs (start, end).
