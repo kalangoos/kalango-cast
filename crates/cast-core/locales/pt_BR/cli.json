@@ -15,5 +15,6 @@
   "zero-copy": "zero-cópia",
   "{t} s · {fps} fps · {frames} frames · {dropped} dropped · encode {enc} ms · latency {lat} ms · {kbps} kbit/s · CPU {cpu} %": "{t} s · {fps} qps · {frames} quadros · {dropped} perdidos · codificação {enc} ms · latência {lat} ms · {kbps} kbit/s · CPU {cpu} %",
   "Approved: the held recording may start now (ask the program to try again)": "Aprovado: a gravação pedida já pode começar (peça ao programa para tentar de novo)",
-  "The held recording request was replaced by a different one; its code no longer works": "O pedido de gravação em espera foi trocado por outro; o código dele não vale mais"
+  "The held recording request was replaced by a different one; its code no longer works": "O pedido de gravação em espera foi trocado por outro; o código dele não vale mais",
+  "--seconds takes a number of seconds above 0 and up to {max} (7 days)": "--seconds aceita um número de segundos acima de 0 e até {max} (7 dias)"
 }

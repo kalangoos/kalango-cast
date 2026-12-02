@@ -227,6 +227,15 @@ fn wait_for_search(rx: &mpsc::Receiver<Result<String, String>>, set: &libc::sigs
 /// has, as any stop does.
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 
+/// The longest recording `--seconds` asks for (7 days): a larger number (or not a number: inf, NaN) is refused before
+/// anything starts, never a panic in the middle of a recording.
+const MAX_SECONDS: f64 = 7.0 * 24.0 * 3600.0;
+
+/// Whether `--seconds` is a duration the recording can take.
+fn seconds_ok(s: f64) -> bool {
+    s.is_finite() && s > 0.0 && s <= MAX_SECONDS
+}
+
 /// How often the recording's wait looks at its failure (a full disk is said within this, not at the end).
 const TICK: Duration = Duration::from_millis(100);
 
@@ -277,7 +286,8 @@ impl RecordArgs {
                 "--monitor" => a.source = Some(Source::Monitor { connector: val()? }),
                 "--window" => a.source = Some(Source::Window { id: val()?.parse().ok()? }),
                 "--area" => a.source = Some(parse_area(&val()?)?),
-                "--seconds" => a.seconds = val()?.parse().ok().filter(|s: &f64| s.is_finite() && *s > 0.0)?,
+                // any number here; its range is checked after (said in words, before anything starts)
+                "--seconds" => a.seconds = val()?.parse().ok()?,
                 "--out" => a.out = Some(PathBuf::from(val()?)),
                 "--encoder" => a.encoder = Some(EncoderKind::parse(&val()?)?),
                 "--codec" => {
@@ -336,6 +346,13 @@ fn record<W: World>(args: &[String], world: &W, con: &mut Console) -> i32 {
         con.say(usage_line());
         return 2;
     };
+    if !seconds_ok(a.seconds) {
+        con.say(format_args!(
+            "kalango-cast: {}",
+            trf("--seconds takes a number of seconds above 0 and up to {max} (7 days)", &[("max", format!("{MAX_SECONDS:.0}"))])
+        ));
+        return 2;
+    }
     // with no source given, the first monitor: asked on a thread of its own, so a signal ends the wait at once even
     // when the compositor never answers
     let search = a.source.is_none().then(|| spawn_search(world.first_monitor(a.bus.clone())));
@@ -1007,12 +1024,29 @@ mod tests {
         }
     }
 
+    /// A duration out of range (zero, negative, 1e20, inf, NaN) is refused in words before anything starts: exit code 2,
+    /// no start (it used to panic after "Gravando…", with a file left of 0 fragments).
+    #[test]
+    fn a_duration_out_of_range_is_refused_before_anything_starts() {
+        let _one = one_at_a_time();
+        let _default = Dispositions::fresh();
+        for s in ["1e20", "inf", "NaN", "-3", "0", "604801"] {
+            let world = FakeWorld::default();
+            let log = world.log.clone();
+            let (code, _, err) = run(&["--monitor", "FAKE-1", "--seconds", s, "--out", "/x/a.mp4"], world);
+            assert_eq!(code, 2, "{s}: {err}");
+            assert!(err.contains("604800"), "the range is said: {err}");
+            assert!(log.lock().unwrap().is_empty(), "{s}: nothing started");
+        }
+        assert!(seconds_ok(MAX_SECONDS) && seconds_ok(0.5));
+    }
+
     /// A wrong command line is said (exit code 2) and starts nothing.
     #[test]
     fn a_wrong_command_line_starts_nothing() {
         let _one = one_at_a_time();
         let _default = Dispositions::fresh();
-        for args in [&["--seconds", "0"][..], &["--monitor"], &["--fps", "x"], &["--codec", "vp9"], &["--what"]] {
+        for args in [&["--seconds", "x"][..], &["--monitor"], &["--fps", "x"], &["--codec", "vp9"], &["--what"]] {
             let world = FakeWorld::default();
             let log = world.log.clone();
             let (code, _, err) = run(args, world);
