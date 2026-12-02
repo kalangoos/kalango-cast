@@ -131,6 +131,28 @@ fn found_in(short: &[char], long: &[char]) -> f32 {
     1.0 - best as f32 / short.len() as f32
 }
 
+/// One answer of the voice model: its text (None: no speech), the time it took, and how sure it was of it when it says
+/// ([`confidence_of`]).
+type Answer = (Option<String>, Duration, Option<f32>);
+
+/// Below this, an answer the model says it is not sure of is no caption of a piece that is not clearly speech: a mean
+/// token probability of e^-1 (a mean log-probability of -1, the limit Whisper uses for its own fallback). Not measured
+/// here yet: the kalango-agente does not say it yet.
+const MIN_CONFIDENCE: f32 = 0.367_879_44;
+
+/// How sure the model was of its answer, 0 to 1, when its `--json` answer says it: `confianca` (0 to 1), or
+/// `logprob_medio` (the mean log-probability of its tokens, 0 or less: e to it). None when it does not say (an older
+/// kalango-agente): the answer is judged as before.
+pub fn confidence_of(answer: &str) -> Option<f32> {
+    let v: Value = serde_json::from_str(answer.lines().last()?).ok()?;
+    let c = match (v.get("confianca").and_then(Value::as_f64), v.get("logprob_medio").and_then(Value::as_f64)) {
+        (Some(c), _) => c,
+        (None, Some(lp)) if lp <= 0.0 => lp.exp(),
+        _ => return None,
+    };
+    (c.is_finite() && (0.0..=1.0).contains(&c)).then_some(c as f32)
+}
+
 /// A piece's caption (None: none), the time the model took, and its second answer when one was asked for.
 type Captioned = (Option<String>, Duration, Option<Option<String>>);
 
@@ -140,16 +162,16 @@ type Captioned = (Option<String>, Duration, Option<Option<String>>);
 /// out (a TV through a wall, a door) changes from one try to the next; what was said does not. A first answer that is
 /// part of a fuller second one also stands ([`part_of`]). Returns the caption,
 /// the time taken and the second answer when one was asked for.
-fn caption_of(
-    piece: &[f32],
-    heard: Hearing,
-    mut transcribe: impl FnMut(&[f32]) -> Result<(Option<String>, Duration), String>,
-) -> Result<Captioned, String> {
-    let (text, took) = transcribe(piece)?;
-    let text = text.filter(|t| !looks_made_up(t, heard));
+fn caption_of(piece: &[f32], heard: Hearing, mut transcribe: impl FnMut(&[f32]) -> Result<Answer, String>) -> Result<Captioned, String> {
+    let (text, took, sure) = transcribe(piece)?;
+    let clear = heard.is_clearly_speech();
+    // (a model that says how sure it was, and was not: never a caption of a piece that is not clearly speech)
+    let unsure = |c: Option<f32>| !clear && c.is_some_and(|c| c < MIN_CONFIDENCE);
+    let text = text.filter(|t| !looks_made_up(t, heard) && !unsure(sure));
     let skip = (SECOND_CUT_MS as usize * RATE / 1000) * CHANNELS;
-    let (Some(first), false, true) = (&text, heard.is_clearly_speech(), piece.len() >= 4 * skip) else { return Ok((text, took, None)) };
-    let (again, more) = transcribe(&piece[skip..])?;
+    let (Some(first), false, true) = (&text, clear, piece.len() >= 4 * skip) else { return Ok((text, took, None)) };
+    let (again, more, sure_again) = transcribe(&piece[skip..])?;
+    let again = again.filter(|_| !unsure(sure_again));
     let agrees = again.as_deref().is_some_and(|t| agreement(first, t) >= AGREE || part_of(first, t));
     Ok((agrees.then_some(text).flatten(), took + more, Some(again)))
 }
@@ -494,21 +516,21 @@ pub fn locale_for(language: &str) -> &'static str {
 
 /// Transcribes one piece (blocking: for a worker thread). The piece goes to a private file in the runtime folder and is
 /// deleted right after. Returns the text (None: no speech) and how long it took.
-pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
+pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, String> {
     let dir =
         crate::client::runtime_dir().ok_or_else(|| tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set").to_string())?.join("kalango-cast");
     transcribe_in(&dir, bin, pcm, language)
 }
 
 /// [`transcribe`] with the piece's private file in `dir`.
-fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
+fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, String> {
     // one pace for the app: there is one model, whoever asks it
     static PACE: std::sync::Mutex<Pace> = std::sync::Mutex::new(Pace::new());
     transcribe_with(dir, bin, pcm, language, &PACE)
 }
 
 /// [`transcribe_in`] with the model's pace in `pace`.
-fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &std::sync::Mutex<Pace>) -> Result<(Option<String>, Duration), String> {
+fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &std::sync::Mutex<Pace>) -> Result<Answer, String> {
     use std::os::unix::fs::DirBuilderExt;
     if pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).holding() {
         return Err(tr("The voice model is still starting: the next pieces wait for it").to_string());
@@ -563,7 +585,8 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
     if !ok {
         return Err(failure_of(&stderr));
     }
-    Ok((text_of(&String::from_utf8_lossy(&stdout)), t0.elapsed()))
+    let answer = String::from_utf8_lossy(&stdout);
+    Ok((text_of(&answer), t0.elapsed(), confidence_of(&answer)))
 }
 
 /// What a failed kalango-agente said: its last line on the error output that says something (at most 200 characters);
@@ -1014,7 +1037,7 @@ fn process_piece(
     piece: &[f32],
     heard: Hearing,
     kept: Option<Kept>,
-    mut transcribe: impl FnMut(&[f32]) -> Result<(Option<String>, Duration), String>,
+    mut transcribe: impl FnMut(&[f32]) -> Result<Answer, String>,
     write_vtt_on: bool,
 ) -> Option<Heard> {
     if !heard.is_speech() {
@@ -1024,7 +1047,7 @@ fn process_piece(
     let r = caption_of(piece, heard, |p| {
         let r = transcribe(p);
         if first.is_none() {
-            first = Some(r.as_ref().ok().and_then(|(t, _)| t.clone()));
+            first = Some(r.as_ref().ok().and_then(|(t, _, _)| t.clone()));
         }
         r
     });
@@ -1411,7 +1434,7 @@ mod tests {
             None,
             |_| {
                 asked.set(asked.get() + 1);
-                Ok((Some("x".into()), Duration::ZERO))
+                Ok((Some("x".into()), Duration::ZERO, None))
             },
             false,
         );
@@ -1482,8 +1505,33 @@ mod tests {
         // the piece's first answer, through process_piece
         let mut answers = ["Para morrer assim, é uma vergonha, você não acha?", "To die this way, such a shame, and it is not fair."].into_iter();
         let unclear = Hearing { boosted: true, ..SURE };
-        let h = process_piece(&speech(), unclear, None, |_| Ok((answers.next().map(str::to_string), Duration::ZERO)), false).unwrap();
+        let h = process_piece(&speech(), unclear, None, |_| Ok((answers.next().map(str::to_string), Duration::ZERO, None)), false).unwrap();
         assert_eq!((h.text, h.answered_in), (None, Some("pt")));
+    }
+
+    /// A model that says how sure it was: an unsure answer is no caption of a piece that is not clearly speech; of a
+    /// clear one it is, and one that does not say is judged as before.
+    #[test]
+    fn an_answer_the_model_is_not_sure_of_is_no_caption_of_an_unclear_piece() {
+        assert_eq!(confidence_of(r#"{"texto":"oi","confianca":0.82}"#), Some(0.82));
+        assert!((confidence_of(r#"{"texto":"oi","logprob_medio":-1.5}"#).unwrap() - (-1.5f32).exp()).abs() < 1e-6);
+        assert_eq!(confidence_of(r#"{"texto":"oi"}"#), None, "an older kalango-agente");
+        assert_eq!(confidence_of(r#"{"texto":"oi","confianca":"alta"}"#), None);
+        assert_eq!(confidence_of(r#"{"texto":"oi","confianca":3}"#), None, "not a probability");
+        assert_eq!(confidence_of(r#"{"texto":"oi","logprob_medio":0.5}"#), None);
+        let unclear = Hearing { boosted: true, ..SURE };
+        let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false };
+        let says = |c: Option<f32>, h: Hearing| {
+            caption_of(&speech(), h, |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c))).unwrap().0
+        };
+        assert_eq!(says(Some(0.2), unclear), None, "unsure, of an unclear piece");
+        assert!(says(Some(0.9), unclear).is_some() && says(None, unclear).is_some());
+        assert!(says(Some(0.2), clear).is_some(), "a clear piece: one answer, as before");
+        // unsure the second time: no agreement
+        let mut c = [Some(0.9), Some(0.1)].into_iter();
+        let r = caption_of(&speech(), unclear, |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c.next().flatten())))
+            .unwrap();
+        assert_eq!(r.0, None);
     }
 
     /// A failure is never an empty message: the last line that says something, or that it said nothing.
@@ -1556,7 +1604,7 @@ mod tests {
             let mut next = answers.into_iter();
             let r = caption_of(&piece, unclear, |p| {
                 calls.borrow_mut().push(p.len());
-                Ok((next.next().map(str::to_string), Duration::from_millis(10)))
+                Ok((next.next().map(str::to_string), Duration::from_millis(10), None))
             })
             .unwrap();
             (r, calls.into_inner())
@@ -1576,7 +1624,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let (text, _, second) = caption_of(&piece, clear, |_| {
             calls.set(calls.get() + 1);
-            Ok((Some("Obrigado a todos".to_string()), Duration::ZERO))
+            Ok((Some("Obrigado a todos".to_string()), Duration::ZERO, None))
         })
         .unwrap();
         assert_eq!((text.as_deref(), second, calls.get()), (Some("Obrigado a todos"), None, 1));
@@ -1584,7 +1632,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let (text, _, _) = caption_of(&piece, unclear, |_| {
             calls.set(calls.get() + 1);
-            Ok((Some("RKA4JL –".to_string()), Duration::ZERO))
+            Ok((Some("RKA4JL –".to_string()), Duration::ZERO, None))
         })
         .unwrap();
         assert_eq!((text, calls.get()), (None, 1));
@@ -1772,9 +1820,9 @@ mod tests {
         }
         // the model's answer for the piece goes through it: a short one from a piece the detector was not sure of is
         // shown nowhere
-        let h = process_piece(&speech(), UNSURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
+        let h = process_piece(&speech(), UNSURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
         assert_eq!(h.text, None);
-        let h = process_piece(&speech(), SURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
+        let h = process_piece(&speech(), SURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
         assert_eq!(h.text.as_deref(), Some("Obrigado."));
     }
 
@@ -2100,10 +2148,10 @@ mod tests {
             let t0 = Instant::now();
             let r = transcribe_with(&dir, &bin, &speech, "en", &pace);
             most = most.max(audio_servers().len());
-            eprintln!("piece {k}: {:?} in {:?}, servers {:?}", r.as_ref().map(|(t, _)| t.is_some()), t0.elapsed(), audio_servers());
+            eprintln!("piece {k}: {:?} in {:?}, servers {:?}", r.as_ref().map(|(t, _, _)| t.is_some()), t0.elapsed(), audio_servers());
             match r {
-                Ok((Some(_), _)) => written += 1,
-                Ok((None, _)) => {}
+                Ok((Some(_), _, _)) => written += 1,
+                Ok((None, _, _)) => {}
                 Err(e) => {
                     assert!(!e.contains(&within_text()), "cut for taking long: {e}");
                     failed += 1;
@@ -2150,7 +2198,7 @@ mod tests {
         assert!(r.is_err(), "it ran on and was cut: {r:?}");
         assert!(cut < within + Duration::from_secs(1), "at the deadline: {cut:?}");
         let t1 = Instant::now();
-        let (text, took) = transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap();
+        let (text, took, _) = transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap();
         eprintln!("next: {text:?} in {took:?}");
         assert!(text.is_some() && t1.elapsed() < Duration::from_secs(PIECE_S as u64), "the next piece at once: {:?}", t1.elapsed());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no piece of sound left behind");
@@ -2165,7 +2213,7 @@ mod tests {
         let bin = transcriber().expect("kalango-agente");
         // a folder of its own (another test asking the model at the same time never sees this piece)
         let dir = std::env::temp_dir().join(format!("kalango-cast-real-speech-{}", std::process::id()));
-        let (text, took) = transcribe_in(&dir, &bin, &speech(), "pt").unwrap();
+        let (text, took, _) = transcribe_in(&dir, &bin, &speech(), "pt").unwrap();
         eprintln!("texto: {text:?} em {took:?}");
         assert!(text.is_some_and(|t| !looks_made_up(&t, hears(&speech()))), "the model writes it");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
@@ -2227,7 +2275,8 @@ mod tests {
         std::fs::write(&rec, b"rec").unwrap();
         *CUES.lock().unwrap() = None;
         let kept = Kept { id: identity(&rec, 5), path: rec.clone(), at_s: 22.0, len_s: 2.5 };
-        let h = process_piece(&piece[..RATE * CHANNELS * 5 / 2], SURE, Some(kept), |_| Ok((Some("até logo".into()), Duration::ZERO)), true).unwrap();
+        let h = process_piece(&piece[..RATE * CHANNELS * 5 / 2], SURE, Some(kept), |_| Ok((Some("até logo".into()), Duration::ZERO, None)), true)
+            .unwrap();
         assert!(h.unsaved.is_none());
         let (_, cues) = read_vtt(&std::fs::read_to_string(vtt_path(&rec)).unwrap()).unwrap();
         assert_eq!((cues[0].start, cues[0].end), (22.0, 24.5));
@@ -2269,7 +2318,7 @@ mod tests {
         let say = |rec: &Path| {
             let kept = Kept { id: identity(rec, S), path: rec.to_path_buf(), at_s: 3.0, len_s: 4.0 };
             *CUES.lock().unwrap() = None;
-            process_piece(&speech(), SURE, Some(kept), |_| Ok((Some("olá".into()), Duration::ZERO)), true).unwrap()
+            process_piece(&speech(), SURE, Some(kept), |_| Ok((Some("olá".into()), Duration::ZERO, None)), true).unwrap()
         };
         let theirs = dir.join("deles.mp4");
         std::fs::write(&theirs, b"rec").unwrap();
@@ -2381,7 +2430,7 @@ mod tests {
             let l = Look { path: rec.clone(), origin_ns: o, since_ns: o, until_ns: None, media_s: at + 4.0, at_ns: start + 4 * S };
             let piece = speech();
             let (part, kept) = to_hear(&piece, Some(start), Some(l));
-            process_piece(part, SURE, kept, |_| Ok((Some(t.to_string()), Duration::ZERO)), true).unwrap()
+            process_piece(part, SURE, kept, |_| Ok((Some(t.to_string()), Duration::ZERO, None)), true).unwrap()
         };
         std::fs::remove_file(vtt_path(&rec)).ok();
         *CUES.lock().unwrap() = None;
@@ -2560,7 +2609,7 @@ mod tests {
         // a folder of its own: the other tests that ask the model (at the same time, in this process) never count here
         let dir = std::env::temp_dir().join(format!("kalango-cast-local-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (text, took) = transcribe_in(&dir, &bin, &pcm, "pt").unwrap();
+        let (text, took, _) = transcribe_in(&dir, &bin, &pcm, "pt").unwrap();
         println!("texto: {text:?} em {took:?}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2603,7 +2652,7 @@ mod tests {
                     calls += 1;
                     let r = transcribe_in(&dir, &bin, p, lang);
                     if first.is_none() {
-                        first = Some(r.as_ref().ok().and_then(|(t, _)| t.clone()));
+                        first = Some(r.as_ref().ok().and_then(|(t, _, _)| t.clone()));
                     }
                     r
                 });
@@ -2620,7 +2669,7 @@ mod tests {
                 // (KALANGO_CAST_PROBE: the answer on the later cut also where none was asked, to see what it would say)
                 if second.is_empty() && text.is_some() && std::env::var_os("KALANGO_CAST_PROBE").is_some() {
                     let skip = (SECOND_CUT_MS as usize * RATE / 1000) * CHANNELS;
-                    let t = transcribe_in(&dir, &bin, &pcm[skip..], lang).ok().and_then(|(t, _)| t);
+                    let t = transcribe_in(&dir, &bin, &pcm[skip..], lang).ok().and_then(|(t, _, _)| t);
                     second = format!("\tprobe={t:?}");
                 }
                 println!("{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}{error}{second}", took.as_secs_f64());

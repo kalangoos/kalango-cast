@@ -352,6 +352,17 @@ Medido nas respostas dos críticos: com o idioma falado escolhido, 0 de 100 (r14
 respostas vêm em outro; com o outro escolhido, 44 de 94, 58 de 117 e 47 de 154. (As duas respostas de um pedaço em
 idiomas diferentes, o primeiro sinal tentado, eram só 7 de 150 no idioma errado: fraco demais.)
 
+### Rodada 14: a confiança do próprio modelo, quando ele disser
+
+Uma invenção que o modelo repete igual nas duas tentativas passa (9 das 11 falsas do 14º crítico: "O que é isso?",
+"Thank you." de uma voz de vocoder com 2,1 s de certeza…); proibir respostas iguais derrubaria 93 legendas de
+verdade. O sinal certo é a probabilidade dos tokens, e o kalango-agente vai passar a dizê-la no `--json transcrever`.
+O Cast já a lê (`confidence_of`): `confianca` (0 a 1) ou `logprob_medio` (a média do log da probabilidade dos tokens,
+0 ou menos; vira e elevado a ela). Quando vem e fica abaixo de e^−1 (uma média de log-probabilidade de −1, o limite
+que o Whisper usa para a própria segunda tentativa), a resposta não vira legenda de um pedaço que não é claramente
+fala (nem a primeira nem a segunda); um pedaço claramente fala continua com uma resposta só, como antes. Sem o campo
+(o kalango-agente de hoje), tudo é como antes. O limiar ainda não foi medido aqui: será quando o campo existir.
+
 ### Limites conhecidos do detector (medidos na rodada 11)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
