@@ -344,6 +344,8 @@ pub enum Msg {
     HandlerUnavailable(String),
     /// We are the registered consent handler.
     HandlerRegistered,
+    /// Another Kalango Cast window is this service's consent handler: its requests, ours included, go to that window.
+    HandlerElsewhere(String),
     /// "Allow" pressed at `at` on the request whose id this is (the one the dialog showed).
     Allow {
         request_id: String,
@@ -421,6 +423,8 @@ pub struct Model {
     pub handler_problem: Option<String>,
     /// We are the daemon's registered consent handler (its requests come to us).
     pub handler: bool,
+    /// Another Kalango Cast window is (our requests are allowed in its dialog, not on a terminal).
+    pub handler_elsewhere: bool,
     /// How long our held request stays valid, as the daemon said.
     pub own_expires_in: Option<Duration>,
     /// When to ask again for our held request (see [`Effect::AskAgain`]).
@@ -456,6 +460,7 @@ impl Default for Model {
             awaiting_since: None,
             handler_problem: None,
             handler: false,
+            handler_elsewhere: false,
             own_expires_in: None,
             next_ask: None,
             shown: None,
@@ -592,6 +597,11 @@ impl Model {
     /// the window), so this is always text, and it says why capture works or does not.
     pub fn preview(&self) -> Preview {
         let (title, body) = match (&self.daemon, &self.capture, &self.phase) {
+            // another window of Kalango Cast asks for this service: the person allows it there, not on a terminal
+            (_, _, Phase::AwaitingConsent) if !self.handler && self.handler_elsewhere => (
+                tr("Waiting for your permission"),
+                tr("Another Kalango Cast window is the one that asks for this recording service: allow the recording in that window's dialog. Nothing is recorded until you allow it.").to_string(),
+            ),
             (_, _, Phase::AwaitingConsent) if !self.handler => (
                 tr("Waiting for your permission"),
                 tr("This recording service was not started by Kalango Cast, so it asks on its own terminal: allow it there with kalango-cast approve CODE. Nothing is recorded until you allow it.").to_string(),
@@ -731,10 +741,17 @@ impl Model {
             Msg::HandlerUnavailable(why) => {
                 self.handler_problem = Some(why);
                 self.handler = false;
+                self.handler_elsewhere = false;
+            }
+            Msg::HandlerElsewhere(why) => {
+                self.handler_problem = Some(why);
+                self.handler = false;
+                self.handler_elsewhere = true;
             }
             Msg::HandlerRegistered => {
                 self.handler_problem = None;
                 self.handler = true;
+                self.handler_elsewhere = false;
             }
             Msg::Allow { request_id, at } => {
                 // only the request that was on the screen (one that replaced it meanwhile was never seen), and only once
@@ -1410,6 +1427,26 @@ mod tests {
         assert_eq!(m.capture_now, Some((true, false)));
         m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into() });
         assert_eq!(m.capture_now, None);
+    }
+
+    /// Where the person allows our own request, said truthfully: in the dialog of the other Kalango Cast window that is
+    /// the service's handler, or on the terminal of a service started by hand.
+    #[test]
+    fn the_second_window_says_where_to_allow() {
+        let mut m = ready();
+        m.update(Msg::HandlerElsewhere("taken".into()));
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("mine")));
+        assert_eq!(m.phase, Phase::AwaitingConsent);
+        let body = m.preview().body;
+        assert!(body.contains(tr("Another Kalango Cast window is the one that asks for this recording service: allow the recording in that window's dialog. Nothing is recorded until you allow it.")), "{body}");
+        assert!(!body.contains("kalango-cast approve"), "{body}");
+        // a service started by hand: its terminal
+        let mut m = ready();
+        m.update(Msg::HandlerUnavailable("not ours".into()));
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("mine")));
+        assert!(m.preview().body.contains("kalango-cast approve"));
     }
 
     /// "Deny and do not ask again" is for another program's request on the screen only (our own start is the person's:

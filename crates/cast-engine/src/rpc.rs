@@ -1233,13 +1233,18 @@ impl Daemon {
         if !peer_allowed(ctx.uid, my_uid()) {
             return Err((NOT_HANDLER, tr("Only the daemon's own user may handle consent").to_string()));
         }
+        // another window is the handler already (as `capabilities` says to anyone): told so plainly, so that window
+        // can tell the person where the questions go
+        if lock(&self.core.handler).as_ref().is_some_and(|h| h.conn != ctx.id) {
+            return Err((HANDLER_TAKEN, tr("A consent handler is already registered").to_string()));
+        }
         // before anything is handed over or the terminal is silenced
         self.authenticate(params)?;
         {
             let mut slot = lock(&self.core.handler);
             if let Some(h) = slot.as_ref() {
                 if h.conn != ctx.id {
-                    return Err((NOT_HANDLER, tr("A consent handler is already registered").to_string()));
+                    return Err((HANDLER_TAKEN, tr("A consent handler is already registered").to_string()));
                 }
             }
             let _ = lock(&ctx.out).set_write_timeout(Some(PUSH_TIMEOUT));
@@ -1317,6 +1322,8 @@ fn process_start(pid: u32) -> Option<u64> {
 
 /// The error code of a consent decision or registration by a connection that may not make it.
 pub const NOT_HANDLER: i64 = -32003;
+/// The error code of a registration while another connection (another window) is the consent handler.
+pub const HANDLER_TAKEN: i64 = -32007;
 
 /// The error code of `record.start` on a daemon whose consent handler (the app that started it) is not there to ask the
 /// person: the request is refused, and its code was never shown anywhere.
@@ -4026,6 +4033,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A second window (another Kalango Cast) cannot be the handler while the first is, and is told so with its own code,
+    /// with or without a secret, so it can tell the person that the questions go to the other window.
+    #[test]
+    fn a_second_window_is_told_another_one_is_the_handler() {
+        let (d, _log) = spawned_daemon();
+        let (first, _f) = conn(1, my_uid());
+        let (second, _s) = conn(2, my_uid());
+        let (nobody, _n) = conn(3, my_uid());
+        assert_eq!(call_from(&d, &nobody, "consent.handler.register", json!({}))["error"]["code"], NOT_HANDLER, "no handler yet, no secret");
+        assert_eq!(call_from(&d, &first, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        assert_eq!(call_from(&d, &second, "consent.handler.register", json!({}))["error"]["code"], HANDLER_TAKEN);
+        assert_eq!(call_from(&d, &second, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"], HANDLER_TAKEN);
+        assert_eq!(call_from(&d, &first, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true, "again, itself");
+    }
+
     #[test]
     fn denying_drops_the_request_and_the_next_start_asks_again() {
         let dir = scratch("deny");
@@ -4089,7 +4111,7 @@ mod tests {
         assert_eq!(call_from(&d, &first, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
         assert_eq!(
             call_from(&d, &second, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"],
-            NOT_HANDLER,
+            HANDLER_TAKEN,
             "no hijacking a live handler"
         );
         assert_eq!(
@@ -5167,7 +5189,7 @@ mod tests {
         assert_eq!(reg(&d, &rogue, Some("nope"))["error"]["code"], NOT_HANDLER);
         assert_eq!(reg(&d, &app, Some(SECRET))["result"]["registered"], true);
         // a second registration is refused even with the right secret (one handler at a time)
-        assert_eq!(reg(&d, &rogue, Some(SECRET))["error"]["code"], NOT_HANDLER);
+        assert_eq!(reg(&d, &rogue, Some(SECRET))["error"]["code"], HANDLER_TAKEN);
         let dir = scratch("secret-app");
         assert_eq!(start(&d, &start_params(&dir.join("a.mp4")))["error"]["code"], CONSENT_REQUIRED);
         let ev = next_event(&mut app_in);

@@ -103,7 +103,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     `kalango-cast approve CÓDIGO`, como antes. A janela, com um daemon assim, diz que a aprovação está no terminal
     do serviço, espera o pedido dela pelo tempo que o daemon diz (`ttl_s` no erro `consent_required`, 120 s num
     pedido novo; não mais "expirou" depois de 5 s) e pede de novo a cada 2 s, com o `request_id` pelo socket,
-    começando a gravar quando a pessoa aprova lá. (Um desenho com socketpair para um daemon iniciado pelo systemd fica
+    começando a gravar quando a pessoa aprova lá. Uma **segunda janela** do Kalango Cast ligada ao serviço de outra
+    janela (que já é o tratador) ouve -32007 ao tentar se registrar e diz a verdade: a aprovação é no diálogo daquela
+    outra janela, não num terminal. (Um desenho com socketpair para um daemon iniciado pelo systemd fica
     para depois.)
   - **O executável de quem conecta não é credencial** (conectar e depois dar `exec`, ou compartilhar o descritor,
     não se resolve conferindo o pid): serve só para dizer à pessoa quem pede (veja o diálogo abaixo); não há modo de

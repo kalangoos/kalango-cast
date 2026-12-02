@@ -24,6 +24,7 @@
   "Always for this app": "Sempre para este app",
   "An app's sound": "Áudio de um app",
   "An open app": "Um app aberto",
+  "Another Kalango Cast window is the one that asks for this recording service: allow the recording in that window's dialog. Nothing is recorded until you allow it.": "Outra janela do Kalango Cast é quem pergunta por este serviço de gravação: permita a gravação no diálogo daquela janela. Nada é gravado até você permitir.",
   "Another program asked the recording service to do this. It describes it exactly like this:": "Outro programa pediu isto ao serviço de gravação. Ele descreve assim, exatamente:",
   "Another program is at the recording service's socket, not the service Kalango Cast uses: Kalango Cast does not talk to it (close that program, or restart Kalango Cast)": "Outro programa está no socket do serviço de gravação, não o serviço que o Kalango Cast usa: o Kalango Cast não fala com ele (feche esse programa, ou reinicie o Kalango Cast)",
   "Another program wants to capture": "Outro programa quer capturar",

@@ -289,6 +289,8 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
     match v["id"].as_u64()? {
         REGISTER_ID => Some(match parse_reply(line) {
             Ok(_) => Msg::HandlerRegistered,
+            // another window is the service's handler: our requests go to its dialog
+            Err(e @ CallError::Rpc { code: HANDLER_TAKEN, .. }) => Msg::HandlerElsewhere(e.message()),
             Err(e) => Msg::HandlerUnavailable(e.message()),
         }),
         APPROVE_ID => Some(match parse_reply(line) {
@@ -302,6 +304,9 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
         _ => None,
     }
 }
+
+/// The service's error for a registration while another window is its handler (`cast_engine::rpc::HANDLER_TAKEN`).
+const HANDLER_TAKEN: i64 = -32007;
 
 const REGISTER_ID: u64 = 1;
 const APPROVE_ID: u64 = 2;
@@ -400,7 +405,7 @@ fn events_once(socket: &Path, tx: &Sender<Msg>, secret: &Credential, shared: &Mu
             let Ok(line) = line else { break };
             if let Some(m) = event_to_msg(&line, Instant::now()) {
                 // a refused registration ends this connection (it is tried again, with the secret if it came late)
-                let refused = matches!(m, Msg::HandlerUnavailable(_));
+                let refused = matches!(m, Msg::HandlerUnavailable(_) | Msg::HandlerElsewhere(_));
                 if tx.send_blocking(m).is_err() {
                     return;
                 }
@@ -706,6 +711,16 @@ mod tests {
         let other = Credential::known(Trust { daemon: Some((std::process::id() + 1, me().1)), secret: Some(SECRET.into()) });
         assert!(with_secret(&a, &other, json!({})).get("secret").is_none(), "another process at the socket");
         assert!(with_secret(&a, &Credential::default(), json!({"x": 1})).get("secret").is_none());
+    }
+
+    /// Another window is the service's handler: told apart from a service that asks on its terminal (the codes agree).
+    #[test]
+    fn another_window_as_handler_is_told_apart() {
+        assert_eq!(HANDLER_TAKEN, rpc::HANDLER_TAKEN);
+        let now = Instant::now();
+        let line = format!(r#"{{"id":1,"error":{{"code":{HANDLER_TAKEN},"message":"taken"}}}}"#);
+        assert!(matches!(event_to_msg(&line, now), Some(Msg::HandlerElsewhere(m)) if m == "taken"));
+        assert!(matches!(event_to_msg(r#"{"id":1,"error":{"code":-32003,"message":"no"}}"#, now), Some(Msg::HandlerUnavailable(_))));
     }
 
     #[test]
