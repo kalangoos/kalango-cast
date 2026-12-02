@@ -676,3 +676,21 @@ fn a_huge_sparse_tail_is_cut_cheaply() {
     assert_eq!(inspect_file(&p).unwrap().fragments, 2);
     let _ = std::fs::remove_file(r.kept.unwrap());
 }
+
+/// An empty file is removed by `recover` only when it is a recording's name (`.mp4`), this user's, with one name and
+/// not being written: `recover notas.txt` never deletes a note (round 24).
+#[test]
+fn only_an_empty_recording_is_removed() {
+    let mp4 = scratch("empty-zero.mp4");
+    std::fs::write(&mp4, b"").unwrap();
+    assert!(cast_mux::recover::remove_zero_length(&mp4).unwrap());
+    assert!(!mp4.exists());
+    let note = scratch("notas.txt");
+    std::fs::write(&note, b"").unwrap();
+    assert!(!cast_mux::recover::remove_zero_length(&note).unwrap());
+    assert!(note.exists(), "not a recording's name: kept");
+    let full = scratch("cheio.mp4");
+    std::fs::write(&full, b"x").unwrap();
+    assert!(!cast_mux::recover::remove_zero_length(&full).unwrap());
+    assert!(full.exists());
+}

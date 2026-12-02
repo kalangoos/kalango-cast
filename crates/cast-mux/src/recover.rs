@@ -423,10 +423,14 @@ pub fn remove_empty_leftover(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Removes `path` when it is an empty file (0 bytes: a recording killed before its header) of this user with a single
+/// Removes `path` when it is an empty `.mp4` (0 bytes: a recording killed before its header) of this user with a single
 /// name that nobody is writing (unlocked), by that name, still that file. Only when asked for that file (`kalango-cast
-/// recover`): an empty `.mp4` may be anybody's. Returns whether it was removed.
+/// recover`), and only a recording's name: any other empty file is never removed. Returns whether it was removed.
 pub fn remove_zero_length(path: &Path) -> io::Result<bool> {
+    // only a recording's name: `recover notas.txt` never deletes an empty note (round 24)
+    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+        return Ok(false);
+    }
     let f = open_ours(path)?;
     crate::lock_recording(&f)?;
     let (Ok(mine), Ok(there)) = (f.metadata(), std::fs::symlink_metadata(path)) else { return Ok(false) };
