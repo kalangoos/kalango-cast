@@ -165,6 +165,7 @@
   "Kalango Audio is not installed.": "O Kalango Audio não está instalado.",
   "Kalango Cast": "Kalango Cast",
   "Kalango Cast asks the recording service to do this. It describes it exactly like this:": "O Kalango Cast pede isto ao serviço de gravação. Ele descreve assim, exatamente:",
+  "Kalango Cast has no recording service it can trust (it could not start its own): it talks to no program at the socket": "O Kalango Cast não tem um serviço de gravação em que possa confiar (não conseguiu iniciar o seu): não fala com nenhum programa no socket",
   "Kalango Cast wants to capture": "Kalango Cast quer capturar",
   "Keeps the last 2 min in memory (not on disk). F9 or Save replay saves them as a clip next to the recording, without stopping it.": "Guarda os últimos 2 min na memória (não no disco). F9 ou Salvar replay salva como clipe ao lado da gravação, sem parar.",
   "Keyboard shortcuts, the phone and the control by code are not in the engine yet.": "Atalhos de teclado, o celular e o controle por código ainda não estão no motor.",

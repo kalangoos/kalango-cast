@@ -140,7 +140,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   ela não colhe enquanto vive, então o pid dele nunca é de outro), ou o daemon que respondeu quando ela abriu. Um
   programa da mesma pessoa que renomeie o `cast.sock` e escute no lugar dele **não recebe nada** (nenhum pedido é
   escrito, nenhuma resposta dele é lida, a conexão de eventos não se registra com ele): a janela mostra "Outro programa
-  está no socket do serviço de gravação…" e nunca rotula como seu um pedido que não veio do serviço. Parar vai pela
+  está no socket do serviço de gravação…" e nunca rotula como seu um pedido que não veio do serviço. **Sem um serviço
+  em que confie, a janela não fala com ninguém**: se o daemon que ela iniciou não sobe (outro programa ficou no caminho
+  do socket e ele não conseguiu se ligar), ou se quem responde no lugar dele é outro processo (a esse ela nem escreve),
+  ela diz "O Kalango Cast não tem um serviço de gravação em que possa confiar…" e não registra, não pede, não nega
+  nada com quem estiver lá. Parar vai pela
   conexão registrada, feita com o serviço de verdade, então chega a ele mesmo com outro programa no caminho do socket.
 - **`sources.list` e títulos de janela**: o título e o `app_id` das janelas dizem o que a pessoa está fazendo; só
   quem apresenta o segredo do serviço (a janela que o iniciou) os recebe. Qualquer outro programa da mesma pessoa vê

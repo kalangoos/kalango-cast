@@ -25,7 +25,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(35);
 /// encoders, which takes a good part of a second the app would wait before it registers as the consent handler).
 #[cfg(test)]
 pub fn is_running(socket: &Path) -> bool {
-    client::probe(socket, Duration::from_secs(2)).is_some()
+    client::probe(socket, None, Duration::from_secs(2)).is_some()
 }
 
 /// Looks for the daemon's program: `$KALANGO_CASTD`, then next to this program, then the directories of `$PATH`.
@@ -144,7 +144,7 @@ impl Service {
 
     /// Uses the daemon on `socket` if there is one, otherwise starts `binary` on it and waits until it answers.
     pub fn ensure_running(socket: &Path, binary: Option<&Path>) -> Result<Service, String> {
-        if let Some(found) = client::probe(socket, Duration::from_secs(2)) {
+        if let Some(found) = client::probe(socket, None, Duration::from_secs(2)) {
             // a daemon the app did not start: the one that answered now is the one it talks to from now on
             return Ok(Service { child: None, secret: None, owner: None, daemon: Some(found) });
         }
@@ -160,7 +160,7 @@ impl Service {
         let (secret, owner) = handshake.map_or((None, None), |(s, o)| (Some(s), Some(o)));
         let end = Instant::now() + START_TIMEOUT;
         loop {
-            if let Some(answered) = client::probe(socket, Duration::from_secs(2)) {
+            if let Some(answered) = client::probe(socket, Some(child.id()), Duration::from_secs(2)) {
                 // our own child, or somebody else who took the socket's place: never trusted as the service
                 if answered.0 == child.id() && client::process_start(child.id()) == Some(answered.1) {
                     return Ok(Service { child: Some(child), secret, owner, daemon: Some(answered) });
@@ -370,6 +370,37 @@ mod tests {
         let (mut c2, s2) = spawn_with_secret(Command::new("/bin/sleep").arg("30"), Duration::from_millis(100)).unwrap();
         assert!(s2.is_none());
         let _ = (child.kill(), child.wait(), c2.kill(), c2.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon the app just started must be the one that answers at the socket: when another process answers there
+    /// (it took the path while our child did not bind it), the app refuses it as its service, gives it no secret and stops
+    /// its child; the reason is said.
+    #[test]
+    fn a_process_that_answers_in_place_of_the_child_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("not-the-child");
+        let sock = dir.join("kalango").join("cast.sock");
+        // our "daemon": says ready, takes the secret, and stays without ever binding the socket
+        let child = dir.join("castd-stand-in.sh");
+        std::fs::write(&child, "#!/bin/bash\nprintf R >&3\ncat <&3 >/dev/null\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // the other process: a daemon in this test process, which takes the path a moment after the child started
+        let impostor = {
+            let sock = sock.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                let listener = rpc::bind(&sock).unwrap();
+                let d = Arc::new(Daemon::default());
+                std::thread::spawn(move || d.serve(listener));
+            })
+        };
+        let t = Instant::now();
+        let r = Service::ensure_running(&sock, Some(&child));
+        impostor.join().unwrap();
+        let e = r.err().expect("another process at the socket is never the service");
+        assert_eq!(e, client::impostor().message());
+        assert!(t.elapsed() < START_TIMEOUT, "refused as soon as it answered: {:?}", t.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

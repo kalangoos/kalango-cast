@@ -222,8 +222,9 @@ fn build(application: &gtk::Application) {
         return;
     };
     // the event connection waits until the service is known, then registers at once with its secret
-    let secret = client::Credential::default();
-    // every call of the window, from any part of it, checks that the other end is the service it found or started
+    let secret = client::Credential::for_window();
+    // every call of the window, from any part of it, checks that the other end is the service it found or started (and
+    // with none, talks to nobody)
     client::install(&secret);
     let link = client::spawn_events(socket.clone(), tx.clone(), secret.clone());
     let w = crate::studio::build_widgets(application);

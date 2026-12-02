@@ -75,6 +75,8 @@ pub struct Credential(Arc<(Mutex<CredentialState>, Condvar)>);
 
 #[derive(Default)]
 struct CredentialState {
+    /// The window's own: without a service it trusts, it talks to nobody (see [`Credential::for_window`]).
+    strict: bool,
     /// The service was found, started, or could not be: the event connection may go.
     known: bool,
     trust: Trust,
@@ -83,6 +85,20 @@ struct CredentialState {
 }
 
 impl Credential {
+    /// The window's credential: until the window knows its service, and for good if it could not start or find one,
+    /// every connection is refused before anything is sent (a program at the socket is never talked to, nor believed).
+    pub fn for_window() -> Self {
+        let c = Self::default();
+        if let Ok(mut s) = c.0 .0.lock() {
+            s.strict = true;
+        }
+        c
+    }
+
+    fn strict(&self) -> bool {
+        self.0 .0.lock().map(|s| s.strict).unwrap_or(true)
+    }
+
     /// A credential the app already knows.
     #[cfg(test)]
     pub fn known(trust: Trust) -> Self {
@@ -145,10 +161,19 @@ pub fn impostor() -> CallError {
     )
 }
 
-/// Whether `stream`'s other end is the service `cred` knows; while the app does not know its service yet (it is being
-/// found or started), any.
+/// What the window says when it has no service it can trust.
+pub fn untrusted() -> CallError {
+    CallError::Impostor(
+        cast_core::tr("Kalango Cast has no recording service it can trust (it could not start its own): it talks to no program at the socket")
+            .to_string(),
+    )
+}
+
+/// Whether `stream`'s other end is the service `cred` knows. Without one: the window's credential trusts nobody
+/// ([`Credential::for_window`]); any other (a test's, or a one-off tool's) takes whoever is there.
 pub fn verify(stream: &UnixStream, cred: &Credential) -> Result<(), CallError> {
     match cred.trust().daemon {
+        None if cred.strict() => Err(untrusted()),
         None => Ok(()),
         Some(id) if peer_process(stream) == Some(id) => Ok(()),
         Some(_) => Err(impostor()),
@@ -171,6 +196,14 @@ pub fn call_with(socket: &Path, method: &str, params: Value, cred: &Credential, 
     request(socket, method, params, cred, true, timeout)
 }
 
+/// Writes `v` and a newline in one write (a peer that reads a line at a time never sees half of it, and nothing is split
+/// into many small writes).
+fn send_line(out: &mut UnixStream, v: &Value) -> std::io::Result<()> {
+    let mut line = v.to_string();
+    line.push('\n');
+    out.write_all(line.as_bytes())
+}
+
 /// One request on its own connection: refused before anything is sent when the other end is not the service `cred`
 /// knows.
 fn request(socket: &Path, method: &str, params: Value, cred: &Credential, secret: bool, timeout: Duration) -> Result<Value, CallError> {
@@ -180,7 +213,7 @@ fn request(socket: &Path, method: &str, params: Value, cred: &Credential, secret
     let params = if secret { with_secret(&s, cred, params) } else { params };
     s.set_read_timeout(Some(timeout)).map_err(transport)?;
     s.set_write_timeout(Some(timeout)).map_err(transport)?;
-    writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).map_err(transport)?;
+    send_line(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).map_err(transport)?;
     let mut line = String::new();
     let n = BufReader::new(s).read_line(&mut line).map_err(transport)?;
     if n == 0 {
@@ -189,13 +222,17 @@ fn request(socket: &Path, method: &str, params: Value, cred: &Credential, secret
     parse_reply(&line)
 }
 
-/// The service at `socket`, if one answers: the process that answered (pid and start).
-pub fn probe(socket: &Path, timeout: Duration) -> Option<(u32, u64)> {
+/// The service at `socket`, if one answers: the process that answered (pid and start). With `expect` (the pid of the
+/// daemon the app just started), another process at the socket is named without a word sent to it.
+pub fn probe(socket: &Path, expect: Option<u32>, timeout: Duration) -> Option<(u32, u64)> {
     let mut s = UnixStream::connect(socket).ok()?;
     let who = peer_process(&s)?;
+    if expect.is_some_and(|pid| pid != who.0) {
+        return Some(who);
+    }
     s.set_read_timeout(Some(timeout)).ok()?;
     s.set_write_timeout(Some(timeout)).ok()?;
-    writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.status", "params": {}})).ok()?;
+    send_line(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": "record.status", "params": {}})).ok()?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).ok()?;
     parse_reply(&line).ok().map(|_| who)
@@ -279,7 +316,7 @@ impl EventLink {
     fn send(&self, id: u64, method: &str, token: &str) -> Result<(), String> {
         let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
         let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
-        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"token": token}})).map_err(|e| e.to_string())
+        send_line(s, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"token": token}})).map_err(|e| e.to_string())
     }
 
     pub fn approve(&self, token: &str) -> Result<(), String> {
@@ -295,7 +332,7 @@ impl EventLink {
     pub fn stop(&self) -> Result<(), String> {
         let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
         let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
-        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": STOP_ID, "method": "record.stop", "params": {}})).map_err(|e| e.to_string())
+        send_line(s, &json!({"jsonrpc": "2.0", "id": STOP_ID, "method": "record.stop", "params": {}})).map_err(|e| e.to_string())
     }
 
     /// Resumes a paused recording: on this connection, since the daemon takes resuming (capturing again) only from
@@ -303,7 +340,7 @@ impl EventLink {
     pub fn resume(&self) -> Result<(), String> {
         let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
         let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
-        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": RESUME_ID, "method": "record.resume", "params": {}})).map_err(|e| e.to_string())
+        send_line(s, &json!({"jsonrpc": "2.0", "id": RESUME_ID, "method": "record.resume", "params": {}})).map_err(|e| e.to_string())
     }
 }
 
@@ -342,7 +379,7 @@ fn events_once(socket: &Path, tx: &Sender<Msg>, secret: &Credential, shared: &Mu
     // the secret of the daemon this app spawned (memory only), and only to it; none for a daemon someone else started,
     // nor for a program that took the socket's place
     let params = with_secret(&s, secret, json!({}));
-    let registered = writeln!(w, "{}", json!({"jsonrpc": "2.0", "id": REGISTER_ID, "method": "consent.handler.register", "params": params})).is_ok();
+    let registered = send_line(&mut w, &json!({"jsonrpc": "2.0", "id": REGISTER_ID, "method": "consent.handler.register", "params": params})).is_ok();
     if let Ok(mut slot) = shared.lock() {
         *slot = Some(w);
     }
@@ -600,6 +637,50 @@ mod tests {
         let r = call_with(&sock, "record.start", json!({}), &ours, Duration::from_secs(2));
         assert!(matches!(r, Err(CallError::Rpc { code: -32001, .. })), "{r:?}");
         assert!(String::from_utf8_lossy(&got.lock().unwrap()).contains("record.start"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A window that could not start (or find) a service it trusts talks to nobody: not before it knows its service, and
+    /// not after starting one failed (a program that sat at the socket while the window's own daemon could not bind).
+    /// Nothing is written to whoever is there, no registration, no answer read.
+    #[test]
+    fn a_window_without_a_service_it_trusts_talks_to_nobody() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-untrusted", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("cast.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        {
+            let got = got.clone();
+            std::thread::spawn(move || {
+                for c in listener.incoming() {
+                    let Ok(mut c) = c else { continue };
+                    let got = got.clone();
+                    std::thread::spawn(move || {
+                        let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = c.read(&mut buf).unwrap_or(0);
+                        got.lock().unwrap().extend_from_slice(&buf[..n]);
+                    });
+                }
+            });
+        }
+        let window = Credential::for_window();
+        // not known yet
+        assert_eq!(call_with(&sock, "record.status", json!({}), &window, Duration::from_secs(2)), Err(untrusted()));
+        // starting its own failed: known, with no service
+        window.set(Trust::default());
+        assert_eq!(call_with(&sock, "record.start", json!({}), &window, Duration::from_secs(2)), Err(untrusted()));
+        let (tx, rx) = async_channel::unbounded();
+        let _link = spawn_events(sock.clone(), tx, window);
+        match rx.recv_blocking().unwrap() {
+            Msg::HandlerUnavailable(why) => assert_eq!(why, untrusted().message()),
+            m => panic!("{m:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(got.lock().unwrap().is_empty(), "nothing was written: {:?}", String::from_utf8_lossy(&got.lock().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
