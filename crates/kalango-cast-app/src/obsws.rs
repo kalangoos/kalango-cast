@@ -233,7 +233,7 @@ pub struct Ask {
 }
 
 fn engine(method: &str, params: Value) -> Result<Value, String> {
-    let socket = crate::client::default_socket().ok_or_else(|| "no service socket".to_string())?;
+    let socket = crate::client::default_socket().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
     crate::client::call(&socket, method, params, Duration::from_secs(5)).map_err(|e| e.message())
 }
 

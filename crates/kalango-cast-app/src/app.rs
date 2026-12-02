@@ -214,7 +214,7 @@ fn build(application: &gtk::Application) {
 
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let Some(socket) = client::default_socket() else {
-        eprintln!("kalango-cast-app: XDG_RUNTIME_DIR is not set");
+        eprintln!("kalango-cast-app: {}", tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set"));
         application.quit();
         return;
     };

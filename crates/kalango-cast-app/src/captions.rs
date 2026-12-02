@@ -293,7 +293,8 @@ pub fn locale_for(language: &str) -> &'static str {
 /// Transcribes one piece (blocking: for a worker thread). The piece goes to a private file in the runtime folder and is
 /// deleted right after. Returns the text (None: no speech) and how long it took.
 pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).ok_or("XDG_RUNTIME_DIR")?.join("kalango-cast");
+    let dir =
+        crate::client::runtime_dir().ok_or_else(|| tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set").to_string())?.join("kalango-cast");
     transcribe_in(&dir, bin, pcm, language)
 }
 

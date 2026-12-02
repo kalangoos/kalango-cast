@@ -31,10 +31,14 @@ impl CallError {
     }
 }
 
+/// The session's runtime folder (`$XDG_RUNTIME_DIR`; None when it is not set).
+pub fn runtime_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+
 /// The socket's default path (`$XDG_RUNTIME_DIR/kalango/cast.sock`), as the daemon uses.
 pub fn default_socket() -> Option<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?;
-    Some(PathBuf::from(dir).join("kalango").join("cast.sock"))
+    Some(runtime_dir()?.join("kalango").join("cast.sock"))
 }
 
 /// One request on its own connection, with `timeout` for connecting-to-answer.

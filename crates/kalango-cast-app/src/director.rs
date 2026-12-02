@@ -86,7 +86,8 @@ fn clock(s: f64) -> String {
 
 /// Runs `kalango-agente diretor` with `input`, at most 2 minutes (off the GTK thread).
 fn ask(bin: &Path, input: &Value) -> Result<Value, String> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).ok_or("XDG_RUNTIME_DIR")?.join("kalango-cast");
+    let dir =
+        crate::client::runtime_dir().ok_or_else(|| tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set").to_string())?.join("kalango-cast");
     ask_in(&dir, bin, input)
 }
 

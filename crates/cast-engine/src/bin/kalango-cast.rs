@@ -511,7 +511,7 @@ fn main() {
                 .and_then(|i| rest.get(i + 1))
                 .map(PathBuf::from)
                 .or_else(cast_engine::rpc::default_socket)
-                .unwrap_or_else(|| fail("XDG_RUNTIME_DIR"));
+                .unwrap_or_else(|| fail(tr("XDG_RUNTIME_DIR is not set: pass --socket")));
             match cast_engine::rpc::request(&socket, "consent.approve", serde_json::json!({"token": token})) {
                 Ok(v) if v.get("error").is_none() => say!("{}", tr("Approved: the held recording may start now (ask the program to try again)")),
                 Ok(v) => fail(v["error"]["message"].as_str().unwrap_or("error")),
@@ -531,7 +531,7 @@ fn main() {
                 .and_then(|i| rest.get(i + 1))
                 .map(PathBuf::from)
                 .or_else(cast_engine::rpc::default_socket)
-                .unwrap_or_else(|| fail("XDG_RUNTIME_DIR"));
+                .unwrap_or_else(|| fail(tr("XDG_RUNTIME_DIR is not set: pass --socket")));
             match cast_engine::rpc::request(&socket, method, params) {
                 Ok(v) => put!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
                 Err(e) => fail(format!("{}: {e}", socket.display())),
