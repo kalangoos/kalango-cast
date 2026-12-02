@@ -223,6 +223,38 @@ O preço: fala abafada que ainda se entende (as de passa-baixa de 1 kHz, numa sa
 mais legenda; o modelo, com ela, acertava só pedaços ("A memória de uma placa antiga guarda…" virava "O modelo de uma
 plataforma…"). Uma frase cantada que se repete pode cair pela regra de repetição.
 
+### Rodada 12: abafada sobre chiado, ventilador, teclado, ou alta
+
+O teste da rodada 11 (a razão das bandas em todo o pedaço) só funcionava sobre silêncio digital: o chiado de um
+microfone de verdade enche 1,5–4 kHz, e a fala abafada passava como clara. Agora (`muffled`, para todo pedaço, com ou
+sem ganho): os passos de fala (probabilidade 0,5 ou mais) contra o chão de ruído do próprio pedaço (os passos abaixo de
+0,2; com menos de 3, o décimo mais baixo), com medianas (os cliques de um teclado não contam). A fala que se entende
+levanta as duas bandas acima do chão; a abafada levanta a de 100 Hz–1 kHz e quase nada a de 1,5–4 kHz. Abafado: a banda
+alta sobe menos de 3 dB acima do chão enquanto a baixa sobe 20 dB a mais que ela; ou, sobre silêncio, a alta mais de
+35 dB abaixo da baixa.
+
+Medido com o modelo real (pt/en). Antes = os números do 12º crítico no corpus dele; agora = no corpus refeito com o
+gerador dele (as frases de TTS dele não estavam mais no disco: os mesmos efeitos sobre falas reais daqui, em
+português e em inglês; o mesmo número de pedaços por família):
+
+| Conjunto | Antes (crítico) | Agora |
+|---|---|---|
+| abafada (LP 600 Hz/1 kHz, sala 0,6 s, −50 dBFS) + chiado −85/−80/−75/−70 dBFS (8 cada) | 0/0, 1/2, 8/7, 8/8 | 0/0 nas quatro |
+| TV abafada + chiado −68 (32) | 22 pt / 14 en | 2 / 2 |
+| abafada + ventilador/zumbido −47 (16) | 8 / 8 | 0 / 0 |
+| abafada + teclado (32) | 8 / 8 | 0 / 0 |
+| abafada alta, −16 dBFS (16) | 13 / 10 | 0 / 0 |
+| fala limpa, GSM, Opus 6k, codec2, MP3 8k, criança, gritada, balbúrdia, duas vozes (12 cada) | 14/14 cada | 12/12 cada (MP3: 12/11) |
+| fala longe (1 s de sala + chiado) (12) | 14/14 | 10 / 10 |
+| fala dos vídeos (8), longe (8), GSM (8) | — | 6/6, 3/4, 7/7 |
+| r11 abafada (48) | 0 | 0 |
+| r10 fala baixa limpa (54) | 54 / 54 | 54 / 54 |
+| r9 fala (155) | 152 / 119 | 147 / 114 |
+| h9 (183 / 233) | 0/2 falsas; 212/212 | **0/0** falsas; 212/212 |
+
+O preço: no r9, 5 pedaços de fala viram "abafados" (um podcast com música por baixo, uma voz de telefone muito
+estreita: a banda alta não sobe acima do chão) e não viram legenda.
+
 ### Limites conhecidos do detector (medidos na rodada 11)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a

@@ -183,7 +183,7 @@ impl Gate {
         if self.vad.probabilities(&self.mono, &mut self.probabilities).is_err() {
             return Hearing::default();
         }
-        Hearing { boosted: gain_db > 0.0, muffled: gain_db > 0.0 && clarity_db(&self.mono) < MUFFLED_DB, ..Hearing::of(&self.probabilities) }
+        Hearing { boosted: gain_db > 0.0, muffled: muffled(&self.mono, &self.probabilities), ..Hearing::of(&self.probabilities) }
     }
 }
 
@@ -204,11 +204,13 @@ fn level_gain_db(mono: &[f32]) -> f32 {
     (-20.0 - loudest).clamp(0.0, 30.0).min((-50.0 - floor).max(0.0))
 }
 
-/// Below this, a piece's sound has lost what makes speech out: in its loudest 32 ms steps, the energy between 1.5 and
-/// 4 kHz (the consonants) under that of 100 Hz–1 kHz by more than 35 dB. Speech, clear or quiet, in a room, over a
-/// phone, singing, measured −23 dB or more (3 of 233 pieces of h9, voices pitched down, under −35); the same speech
-/// through a 500 Hz or 1 kHz low-pass (a wall, a door), −45 to −99 dB.
+/// Over digital silence, a piece whose speech steps have the energy of 1,5–4 kHz (the consonants) under that of
+/// 100 Hz–1 kHz by more than this (dB) is muffled ([`muffled`]).
 const MUFFLED_DB: f32 = -35.0;
+/// Speech that can be made out lifts the 1,5–4 kHz band over the piece's noise floor at least this much (dB) …
+const HIGH_OVER_FLOOR_DB: f64 = 3.0;
+/// … or, when it does not, the low band does not rise this much more than the high one.
+const LOW_MINUS_HIGH_DB: f64 = 20.0;
 
 /// The power spectrum (bins 0 to 256) of 512 samples, Hann-windowed (an iterative radix-2 FFT).
 fn power_512(frame: &[f32; 512], out: &mut [f32; 257]) {
@@ -237,28 +239,45 @@ fn power_512(frame: &[f32; 512], out: &mut [f32; 257]) {
     }
 }
 
-/// How clear a piece (16 kHz mono) is: in its loudest 40% of 32 ms steps, the energy at 1.5–4 kHz over that at
-/// 100 Hz–1 kHz, in dB.
-fn clarity_db(mono: &[f32]) -> f32 {
+/// Whether a piece (16 kHz mono, with the detector's `probabilities` per 512 samples) has lost what makes speech out:
+/// muffled (through a wall, behind a door, a TV in another room), whatever the noise over it.
+///
+/// Measured on the speech steps (probability 0,5 or more) against the piece's own noise floor (the steps under 0,2;
+/// with fewer than 3 of those, its quietest tenth), with medians (a keyboard's clicks do not count): speech lifts the
+/// energy of 100 Hz–1 kHz over the floor, and, when it can be made out, that of 1,5–4 kHz too (the consonants).
+/// Muffled: the high band rises less than [`HIGH_OVER_FLOOR_DB`] over the floor while the low band rises
+/// [`LOW_MINUS_HIGH_DB`] more than it does (a microphone's hiss, a fan, clicks fill the high band: the ratio of the
+/// bands alone would pass); or, over digital silence, the high band under the low by more than [`MUFFLED_DB`].
+fn muffled(mono: &[f32], probabilities: &[f32]) -> bool {
     let frames = mono.as_chunks::<512>().0;
-    let mut energy: Vec<f32> = frames.iter().map(|f| f.iter().map(|x| x * x).sum()).collect();
-    if energy.is_empty() {
-        return 0.0;
-    }
-    let mut sorted = energy.clone();
-    sorted.sort_by(f32::total_cmp);
-    let cut = sorted[sorted.len() * 6 / 10];
-    let (mut high, mut low, mut spectrum) = (0f64, 0f64, [0f32; 257]);
-    for (f, e) in frames.iter().zip(energy.iter_mut()) {
-        if *e < cut {
-            continue;
-        }
+    let n = frames.len().min(probabilities.len());
+    let (mut high, mut low, mut energy, mut spectrum) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), [0f32; 257]);
+    for f in &frames[..n] {
         power_512(f, &mut spectrum);
         // 31,25 Hz a bin: 1500–4000 Hz is 48..128, 100–1000 Hz is 4..32
-        high += spectrum[48..128].iter().map(|&p| f64::from(p)).sum::<f64>();
-        low += spectrum[4..32].iter().map(|&p| f64::from(p)).sum::<f64>();
+        high.push(spectrum[48..128].iter().map(|&p| f64::from(p)).sum::<f64>());
+        low.push(spectrum[4..32].iter().map(|&p| f64::from(p)).sum::<f64>());
+        energy.push(f.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>());
     }
-    (10.0 * ((high + 1e-30) / (low + 1e-30) + 1e-12).log10()) as f32
+    let speech: Vec<usize> = (0..n).filter(|&i| probabilities[i] >= 0.5).collect();
+    if speech.is_empty() {
+        return false;
+    }
+    let mut floor: Vec<usize> = (0..n).filter(|&i| probabilities[i] < 0.2).collect();
+    if floor.len() < 3 {
+        let mut by_energy: Vec<usize> = (0..n).collect();
+        by_energy.sort_by(|&a, &b| energy[a].total_cmp(&energy[b]));
+        floor = by_energy[..n.div_ceil(10)].to_vec();
+    }
+    let median = |v: &[f64], at: &[usize]| {
+        let mut x: Vec<f64> = at.iter().map(|&i| v[i]).collect();
+        x.sort_by(f64::total_cmp);
+        x[x.len() / 2]
+    };
+    let db = |a: f64, b: f64| 10.0 * ((a + 1e-30) / (b + 1e-30)).log10();
+    let (hs, ls, hf, lf) = (median(&high, &speech), median(&low, &speech), median(&high, &floor), median(&low, &floor));
+    let (high_over, low_over) = (db(hs, hf), db(ls, lf));
+    db(hs, ls) < f64::from(MUFFLED_DB) || (low_over - high_over >= LOW_MINUS_HIGH_DB && high_over < HIGH_OVER_FLOOR_DB)
 }
 
 /// Steps from the first at [`VOICE_THRESHOLD`] or over to the last (0: none).
@@ -315,9 +334,9 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     if words.is_empty() || (words.len() <= 2 && !heard.is_sure()) {
         return true;
     }
-    // a quiet piece brought up for the detector whose sound has lost what makes speech out (through a wall, behind a
-    // door): the model writes its own sentences out of it
-    if heard.boosted && heard.muffled {
+    // a piece whose sound has lost what makes speech out (through a wall, behind a door, a TV in another room), loud or
+    // quiet, over silence or noise: the model writes its own sentences out of it
+    if heard.muffled {
         return true;
     }
     if repeats_a_phrase(&words) {
@@ -1342,11 +1361,11 @@ mod tests {
         assert!(h.is_speech() && h.is_sure(), "{h:?}");
     }
 
-    /// Speech through a wall or a door (low-passed) is muffled; the same speech clear, quiet or over a phone is not.
+    /// Speech through a wall or a door (low-passed) is muffled, loud or quiet, over silence, a microphone's hiss, a
+    /// fan's hum or a keyboard's clicks; the same speech clear, quiet, or over the same noises is not.
     #[test]
-    fn speech_through_a_wall_is_muffled() {
+    fn speech_through_a_wall_is_muffled_whatever_the_noise() {
         let mono: Vec<f32> = speech().as_chunks::<{ 3 * CHANNELS }>().0.iter().map(|f| f[0]).collect();
-        assert!(clarity_db(&mono) > MUFFLED_DB + 10.0, "clear: {}", clarity_db(&mono));
         // a low-pass at 700 Hz, eighth order (four second-order sections)
         let w = std::f32::consts::TAU * 700.0 / 16_000.0;
         let alpha = w.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
@@ -1361,14 +1380,46 @@ mod tests {
                 *v = y;
             }
         }
-        assert!(clarity_db(&wall) < MUFFLED_DB, "through a wall: {}", clarity_db(&wall));
-        // quiet and through a wall, as the gate takes it: brought up, and muffled
-        let quiet_wall: Vec<f32> = wall.iter().flat_map(|x| [x * 0.01; 3 * CHANNELS]).collect();
-        let h = Gate::new().unwrap().hear(&quiet_wall);
-        assert!(h.boosted && h.muffled, "{h:?}");
-        let quiet: Vec<f32> = speech().iter().map(|x| x * 0.01).collect();
-        let h = Gate::new().unwrap().hear(&quiet);
-        assert!(h.boosted && !h.muffled && h.is_speech(), "quiet but clear: {h:?}");
+        let peak = |v: &[f32]| v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let (wall_peak, clear_peak) = (peak(&wall), peak(&mono));
+        // as the capture gives it: 48 kHz stereo, at a level (peak dBFS), with a noise added (16 kHz samples)
+        let piece = |x: &[f32], at_db: f32, noise: &dyn Fn(usize) -> f32| -> Vec<f32> {
+            let k = 10f32.powf(at_db / 20.0) / peak(x);
+            let mut out: Vec<f32> = x.iter().enumerate().flat_map(|(i, v)| [v * k + noise(i); 3 * CHANNELS]).collect();
+            out.resize(RATE * CHANNELS * PIECE_S, 0.0);
+            out
+        };
+        let mut seed = 99u64;
+        let white: Vec<f32> = (0..RATE * PIECE_S)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+            })
+            .collect();
+        let hiss = |db: f32| move |i: usize| white[i % white.len()] * 1.7 * 10f32.powf(db / 20.0);
+        let hum = |i: usize| (i as f32 * 120.0 * std::f32::consts::TAU / 16_000.0).sin() * 10f32.powf(-47.0 / 20.0);
+        let clicks = |i: usize| if i % 2400 < 12 { 10f32.powf(-30.0 / 20.0) * if i.is_multiple_of(2) { 1.0 } else { -1.0 } } else { 0.0 };
+        let silence = |_: usize| 0.0;
+        type Noise<'a> = &'a dyn Fn(usize) -> f32;
+        let cases: [(&str, f32, Noise); 5] = [
+            ("silence", -16.0, &silence),
+            ("quiet", -50.0, &silence),
+            ("hiss", -40.0, &hiss(-68.0)),
+            ("hum", -38.0, &hum),
+            ("clicks", -40.0, &clicks),
+        ];
+        let mut gate = Gate::new().unwrap();
+        for (what, db, noise) in cases {
+            let h = gate.hear(&piece(&wall, db, noise));
+            assert!(!h.is_speech() || h.muffled, "through a wall, {what}: {h:?}");
+            let h = gate.hear(&piece(&mono, db, noise));
+            assert!(h.is_speech() && !h.muffled, "clear, {what}: {h:?}");
+        }
+        assert!(wall_peak > 0.0 && clear_peak > 0.0);
+        let h = gate.hear(&piece(&wall, -16.0, &silence));
+        assert!(h.is_speech() && h.muffled, "loud and through a wall: heard, and muffled: {h:?}");
     }
 
     /// The gain before the detector: a quiet piece is brought to -20 dBFS (at most +30 dB), never past -50 dBFS for

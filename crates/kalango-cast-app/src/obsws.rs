@@ -608,9 +608,16 @@ mod tests {
     /// Stopping frees the port at once: turning the server off and on (a new password, the local network) binds again.
     #[test]
     fn a_restart_on_the_same_port_works() {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
+        // a free port (another test may take the one just freed before this one binds it: then another)
+        let (settings, first) = (0..10)
+            .find_map(|_| {
+                let port = TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
+                let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+                start(&settings, tx.clone()).ok().map(|s| (settings, s))
+            })
+            .expect("a free port");
+        drop(first);
         for _ in 0..3 {
             let server = start(&settings, tx.clone()).expect("the port is free again");
             drop(server);
