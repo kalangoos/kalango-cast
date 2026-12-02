@@ -20,14 +20,22 @@ macro_rules! say {
     }};
 }
 
-/// Blocks SIGINT/SIGTERM in this thread (and the threads it starts afterwards), to wait for them with sigwait.
+/// Blocks SIGINT/SIGTERM in this thread (and the threads it starts afterwards), to wait for them with sigwait. One that
+/// whoever started us ignores (the SIGINT of a service a script put in the background) is left alone and stays ignored:
+/// blocked, the kernel would keep it pending (a blocked signal is never dropped) and the service would end on it.
 fn block_signals() -> libc::sigset_t {
-    // SAFETY: sigset operations on a local set; pthread_sigmask changes this thread's mask only.
+    // SAFETY: sigaction only reads the disposition (no new one is given); sigset operations on local sets;
+    // pthread_sigmask changes this thread's mask only.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::sigaddset(&mut set, libc::SIGTERM);
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            libc::sigaddset(&mut set, sig);
+        }
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         set
     }
@@ -132,5 +140,21 @@ mod tests {
         print_event(&mut lost, &e);
         let line = String::from_utf8(lost).unwrap();
         assert!(line.contains("/a.mp4") && line.contains("w7") && line.contains("gone"), "{line}");
+    }
+
+    /// A signal ignored by whoever started the service is not blocked (it stays ignored); the other one is.
+    #[test]
+    fn a_signal_the_parent_ignores_stays_ignored() {
+        // SAFETY: only SIG_IGN is given (no handler code runs), and the old disposition is put back after
+        unsafe {
+            let mut ign: libc::sigaction = std::mem::zeroed();
+            ign.sa_sigaction = libc::SIG_IGN;
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, &ign, &mut old);
+            let set = std::thread::spawn(block_signals).join().unwrap();
+            libc::sigaction(libc::SIGINT, &old, std::ptr::null_mut());
+            assert_eq!(libc::sigismember(&set, libc::SIGINT), 0, "ignored: not blocked");
+            assert_eq!(libc::sigismember(&set, libc::SIGTERM), 1);
+        }
     }
 }
