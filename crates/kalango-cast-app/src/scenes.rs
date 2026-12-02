@@ -36,19 +36,135 @@ pub enum SceneSource {
     },
 }
 
-/// One layer of a scene.
+/// One layer of a scene. What the engine does with it (the effects) is sent as the engine takes it; the name and
+/// whether it shows are the app's (a hidden layer is not sent at all).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SceneLayer {
     pub source: SceneSource,
+    /// The person's name for it (the source's name when none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default = "yes")]
+    pub visible: bool,
     pub place: Rect,
     #[serde(default)]
     pub crop: Option<Rect>,
+    /// Pixels cut from each side of the source.
+    #[serde(default, skip_serializing_if = "Edges::is_zero")]
+    pub trim: Edges,
     #[serde(default = "opaque")]
     pub opacity: f32,
+    /// Degrees, clockwise, around the layer's centre.
+    #[serde(default)]
+    pub rotation: f32,
+    #[serde(default, skip_serializing_if = "Mask::is_none")]
+    pub mask: Mask,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_key: Option<ChromaKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorFix>,
 }
 
 fn opaque() -> f32 {
     1.0
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Pixels cut from each side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edges {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+impl Edges {
+    pub fn is_zero(&self) -> bool {
+        *self == Edges::default()
+    }
+}
+
+/// The shape a layer is cut to: a rectangle (its corners rounded by `radius` px), an ellipse, or a fade to
+/// transparent (`angle` degrees: 90 fades toward the bottom); `feather` px softens the edge.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "lowercase")]
+pub enum Mask {
+    Rect {
+        #[serde(default)]
+        radius: u32,
+        #[serde(default)]
+        feather: u32,
+    },
+    Ellipse {
+        #[serde(default)]
+        feather: u32,
+    },
+    Gradient {
+        #[serde(default = "down")]
+        angle: f32,
+        #[serde(default)]
+        feather: u32,
+    },
+}
+
+fn down() -> f32 {
+    90.0
+}
+
+impl Default for Mask {
+    fn default() -> Mask {
+        Mask::Rect { radius: 0, feather: 0 }
+    }
+}
+
+impl Mask {
+    /// No cut at all (a square rectangle with a hard edge).
+    pub fn is_none(&self) -> bool {
+        *self == Mask::default()
+    }
+
+    pub fn feather(&self) -> u32 {
+        match *self {
+            Mask::Rect { feather, .. } | Mask::Ellipse { feather } | Mask::Gradient { feather, .. } => feather,
+        }
+    }
+
+    pub fn with_feather(self, f: u32) -> Mask {
+        match self {
+            Mask::Rect { radius, .. } => Mask::Rect { radius, feather: f },
+            Mask::Ellipse { .. } => Mask::Ellipse { feather: f },
+            Mask::Gradient { angle, .. } => Mask::Gradient { angle, feather: f },
+        }
+    }
+}
+
+/// Makes the pixels near `color` transparent (`tolerance` 0–1). Kept while off, so turning it on again keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChromaKey {
+    #[serde(default = "yes")]
+    pub on: bool,
+    pub color: [u8; 3],
+    pub tolerance: f32,
+}
+
+/// Temperature and contrast, each −100 to 100. Kept while off.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColorFix {
+    #[serde(default = "yes")]
+    pub on: bool,
+    pub temperature: f32,
+    pub contrast: f32,
+}
+
+impl SceneLayer {
+    /// What the person reads for it: its name, or its source's.
+    pub fn title(&self) -> String {
+        self.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| source_name(&self.source))
+    }
 }
 
 /// A scene: its name and its layers, bottom to top.
@@ -112,7 +228,19 @@ fn default_ms() -> u32 {
 
 /// A layer that fills the canvas with `source`.
 pub fn full(source: SceneSource) -> SceneLayer {
-    SceneLayer { source, place: Rect { x: 0, y: 0, width: CANVAS.0, height: CANVAS.1 }, crop: None, opacity: 1.0 }
+    SceneLayer {
+        source,
+        name: None,
+        visible: true,
+        place: Rect { x: 0, y: 0, width: CANVAS.0, height: CANVAS.1 },
+        crop: None,
+        trim: Edges::default(),
+        opacity: 1.0,
+        rotation: 0.0,
+        mask: Mask::default(),
+        chroma_key: None,
+        color: None,
+    }
 }
 
 impl Collection {
@@ -134,7 +262,14 @@ impl Collection {
     /// Whether this collection records as a plain single source (one scene, one opaque layer filling the canvas,
     /// nothing cropped): then the recording keeps the source's own size, as before scenes.
     pub fn is_single_source(&self) -> bool {
-        self.scenes.len() == 1 && self.scenes[0].layers.len() == 1 && self.scenes[0].layers[0] == full(self.scenes[0].layers[0].source.clone())
+        // (its name is the app's: a renamed screen still records as itself)
+        match self.scenes.as_slice() {
+            [one] => match one.layers.as_slice() {
+                [l] => SceneLayer { name: None, ..l.clone() } == full(l.source.clone()),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// A name not used yet ("Cena 2", "Cena 3"…).
@@ -184,12 +319,41 @@ pub fn load_from(path: &Path) -> Scenes {
         for sc in &mut c.scenes {
             sc.layers.truncate(MAX_LAYERS);
             for l in &mut sc.layers {
-                l.opacity = if l.opacity.is_finite() { l.opacity.clamp(0.0, 1.0) } else { 1.0 };
+                sanitize(l);
             }
         }
         c.transition_ms = c.transition_ms.min(5000);
     }
     s
+}
+
+/// A layer kept in what the engine takes (a hand-edited file, or a value typed out of range).
+pub fn sanitize(l: &mut SceneLayer) {
+    let finite = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
+    l.opacity = finite(l.opacity, 0.0, 1.0, 1.0);
+    l.rotation = finite(l.rotation, -360.0, 360.0, 0.0);
+    l.place.width = l.place.width.clamp(1, CANVAS.0 * 4);
+    l.place.height = l.place.height.clamp(1, CANVAS.1 * 4);
+    let max = 2000;
+    l.mask = match l.mask {
+        Mask::Rect { radius, feather } => Mask::Rect { radius: radius.min(max), feather: feather.min(max) },
+        Mask::Ellipse { feather } => Mask::Ellipse { feather: feather.min(max) },
+        Mask::Gradient { angle, feather } => Mask::Gradient { angle: finite(angle, -360.0, 360.0, 90.0), feather: feather.min(max) },
+    };
+    if let Some(k) = &mut l.chroma_key {
+        k.tolerance = finite(k.tolerance, 0.0, 1.0, 0.3);
+    }
+    if let Some(c) = &mut l.color {
+        c.temperature = finite(c.temperature, -100.0, 100.0, 0.0);
+        c.contrast = finite(c.contrast, -100.0, 100.0, 0.0);
+    }
+    // a trim never leaves less than a pixel of a 4K source
+    for e in [&mut l.trim.top, &mut l.trim.right, &mut l.trim.bottom, &mut l.trim.left] {
+        *e = (*e).min(4000);
+    }
+    if let Some(n) = &mut l.name {
+        *n = n.chars().take(60).collect();
+    }
 }
 
 /// Keeps the scenes in a private file (written aside, then put in place).
@@ -223,21 +387,40 @@ pub fn resolve_source(s: &SceneSource, list: &SourceList) -> Option<Value> {
 
 /// A scene as the engine takes it, or why it cannot be recorded now (a source that is not on offer).
 pub fn resolve(scene: &SceneDef, list: &SourceList) -> Result<Value, String> {
-    if scene.layers.is_empty() {
+    let mut layers = Vec::new();
+    for l in scene.layers.iter().filter(|l| l.visible) {
+        let source = resolve_source(&l.source, list)
+            .ok_or_else(|| trf("\"{source}\" of the scene \"{name}\" is not on offer now", &[("source", l.title()), ("name", scene.name.clone())]))?;
+        layers.push(layer_json(l, source));
+    }
+    if layers.is_empty() {
         return Err(trf("The scene \"{name}\" has nothing in it", &[("name", scene.name.clone())]));
     }
-    let mut layers = Vec::new();
-    for l in &scene.layers {
-        let source = resolve_source(&l.source, list).ok_or_else(|| {
-            trf("\"{source}\" of the scene \"{name}\" is not on offer now", &[("source", source_name(&l.source)), ("name", scene.name.clone())])
-        })?;
-        let mut v = json!({"source": source, "place": l.place, "opacity": l.opacity});
-        if let Some(c) = l.crop {
-            v["crop"] = json!(c);
-        }
-        layers.push(v);
-    }
     Ok(json!({"width": CANVAS.0, "height": CANVAS.1, "layers": layers}))
+}
+
+/// A layer as the engine takes it (its effects only when they change something).
+pub fn layer_json(l: &SceneLayer, source: Value) -> Value {
+    let mut v = json!({"source": source, "place": l.place, "opacity": l.opacity});
+    if let Some(c) = l.crop {
+        v["crop"] = json!(c);
+    }
+    if !l.trim.is_zero() {
+        v["trim"] = json!(l.trim);
+    }
+    if l.rotation != 0.0 {
+        v["rotation"] = json!(l.rotation);
+    }
+    if !l.mask.is_none() {
+        v["mask"] = json!(l.mask);
+    }
+    if let Some(k) = l.chroma_key.filter(|k| k.on) {
+        v["chroma_key"] = json!({"color": k.color, "tolerance": k.tolerance});
+    }
+    if let Some(c) = l.color.filter(|c| c.on && (c.temperature != 0.0 || c.contrast != 0.0)) {
+        v["color"] = json!({"temperature": c.temperature, "contrast": c.contrast});
+    }
+    v
 }
 
 /// What the person reads for a source.
@@ -321,6 +504,41 @@ impl Placement {
 mod tests {
     use super::*;
     use crate::model::{MonitorInfo, WindowInfo};
+
+    #[test]
+    fn a_layer_with_effects_is_what_the_engine_takes_and_a_hidden_one_is_not_sent() {
+        let mut l = full(SceneSource::Monitor { connector: "DP-1".into() });
+        l.name = Some("Câmera · Marina".into());
+        l.place = Placement::CornerBottomRight.rect();
+        l.trim = Edges { top: 24, ..Edges::default() };
+        l.rotation = 12.0;
+        l.mask = Mask::Rect { radius: 6, feather: 2 };
+        l.chroma_key = Some(ChromaKey { on: true, color: [0, 255, 0], tolerance: 0.32 });
+        l.color = Some(ColorFix { on: false, temperature: -4.0, contrast: 6.0 });
+        let mut hidden = full(SceneSource::Window { app_id: "org.gnome.TextEditor".into(), title: String::new() });
+        hidden.visible = false;
+        let scene = SceneDef { name: "Câmera + tela".into(), layers: vec![hidden, l] };
+        let v = resolve(&scene, &list()).expect("on offer");
+        let layers = v["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 1, "the hidden window is not sent (nor captured)");
+        assert!(layers[0].get("color").is_none(), "a filter turned off is not sent");
+        assert!(layers[0].get("name").is_none() && layers[0].get("visible").is_none(), "the app's own fields stay in the app");
+        assert_eq!(layers[0]["mask"], json!({"shape": "rect", "radius": 6, "feather": 2}));
+        // the engine reads it as it is, and takes it
+        let engine: cast_engine::scene::Scene = serde_json::from_value(v.clone()).expect("the engine reads the app's scene");
+        engine.check().expect("the engine takes it");
+        assert_eq!(serde_json::to_value(engine.layers[0].trim).unwrap()["top"], 24);
+        // only hidden layers: nothing to record
+        let mut none = scene.clone();
+        none.layers.retain(|l| !l.visible);
+        assert!(resolve(&none, &list()).is_err());
+        // what the person typed out of range is brought back in
+        let mut wild = full(SceneSource::Monitor { connector: "DP-1".into() });
+        wild.rotation = f32::NAN;
+        wild.color = Some(ColorFix { on: true, temperature: 500.0, contrast: -500.0 });
+        sanitize(&mut wild);
+        assert_eq!((wild.rotation, wild.color.unwrap().temperature, wild.color.unwrap().contrast), (0.0, 100.0, -100.0));
+    }
 
     fn list() -> SourceList {
         SourceList {

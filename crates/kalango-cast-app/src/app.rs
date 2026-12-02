@@ -250,7 +250,7 @@ fn build(application: &gtk::Application) {
     // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     provider.load_from_string(&format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(light),
         crate::studio::CSS,
         crate::first_use::CSS,
@@ -262,6 +262,7 @@ fn build(application: &gtk::Application) {
         crate::audio::CSS,
         crate::control::CSS,
         crate::planned::CSS,
+        crate::scene_editor::CSS,
         crate::add_source::CSS,
         dialog_rules
     ));

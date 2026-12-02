@@ -1,22 +1,278 @@
-//! "Editor de cena e fonte": the scenes of the profile's collection, edited. The layers column picks the scene (its
-//! name, a new one, removing it) and its layers, top to bottom (adding one from the screens and windows on offer,
-//! moving it up or down, removing it); the stage draws the scene on the 16:9 canvas (each layer a box with its name;
-//! dragging one moves it); the inspector places the layer picked (a quick placement or its x, y, width, height) and
-//! sets its opacity. What is changed is kept at once. A recording uses the scenes as they were when it started.
+//! "Editor de cena e fonte": the scenes of the profile's collection, edited as the design draws it. The layers column
+//! lists the scene's layers top to bottom (dragged to reorder, the eye hides one, the right button renames, moves or
+//! removes it, "+" adds a screen or a window on offer); the stage draws the scene on the 16:9 canvas (a click picks a
+//! layer, dragging moves it with snapping to the edges, the centre, the safe margin and the other layers, the handles
+//! resize it, the keyboard nudges it); the inspector sets the picked layer's place, rotation, crop, mask and filters.
+//! Every change is kept at once and can be undone. A recording uses the scenes as they were when it started; the
+//! 9:16 and 1:1 formats are drawn but not recorded (the engine records 16:9 only), and say so.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use cast_core::{tr, trf, Rect};
 use gtk::prelude::*;
+use gtk::{gdk, glib};
 
 use crate::model::{Profile, SourceList};
-use crate::planned::{caps, header, page_root, wrap};
-use crate::scenes::{full, source_name, Collection, Placement, SceneDef, SceneLayer, SceneSource, Scenes, CANVAS, MAX_LAYERS};
-use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
+use crate::planned::{caps, page_root, wrap};
+use crate::scenes::{full, ChromaKey, Collection, ColorFix, Mask, Placement, SceneLayer, SceneSource, Scenes, CANVAS, MAX_LAYERS};
+use crate::ui::widgets::{hbox, icon, label, line_height, vbox};
 
-/// The stage's size, px (the design's 16:9 screen).
+/// The stage's size, px (the design's 16:9 screen), and the 9:16 and 1:1 ones.
 const STAGE: (f64, f64) = (760.0, 428.0);
+const VERTICAL: (i32, i32) = (241, 428);
+const SQUARE: i32 = 260;
+/// Snapping: within this many stage px of a guide; the safe margin, canvas px.
+const SNAP_PX: f64 = 8.0;
+const MARGIN: f64 = 24.0;
+/// The smallest layer side, canvas px; the undo steps kept.
+const MIN_SIDE: f64 = 16.0;
+const UNDO_MAX: usize = 50;
+
+/// A guide the layer snapped to, canvas px: a vertical line at x or a horizontal one at y.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Guide {
+    V(f64),
+    H(f64),
+}
+
+/// A selection handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handle {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+impl Handle {
+    pub const ALL: [Handle; 8] =
+        [Handle::TopLeft, Handle::Top, Handle::TopRight, Handle::Left, Handle::Right, Handle::BottomLeft, Handle::Bottom, Handle::BottomRight];
+
+    /// Which sides it moves: x (−1 left, 1 right, 0 none) and y (−1 top, 1 bottom, 0 none).
+    fn sides(self) -> (i8, i8) {
+        match self {
+            Handle::TopLeft => (-1, -1),
+            Handle::Top => (0, -1),
+            Handle::TopRight => (1, -1),
+            Handle::Left => (-1, 0),
+            Handle::Right => (1, 0),
+            Handle::BottomLeft => (-1, 1),
+            Handle::Bottom => (0, 1),
+            Handle::BottomRight => (1, 1),
+        }
+    }
+
+    /// Where it is drawn for a box (x, y, w, h).
+    fn at(self, (x, y, w, h): (f64, f64, f64, f64)) -> (f64, f64) {
+        let (sx, sy) = self.sides();
+        (x + w * (f64::from(sx) + 1.0) / 2.0, y + h * (f64::from(sy) + 1.0) / 2.0)
+    }
+}
+
+/// A stage point in canvas pixels.
+pub fn stage_to_canvas(x: f64, y: f64) -> (f64, f64) {
+    (x * f64::from(CANVAS.0) / STAGE.0, y * f64::from(CANVAS.1) / STAGE.1)
+}
+
+/// Whether canvas point (x, y) falls in the layer (turned with it).
+fn hits(l: &SceneLayer, x: f64, y: f64) -> bool {
+    let r = l.place;
+    let (cx, cy) = (f64::from(r.x) + f64::from(r.width) / 2.0, f64::from(r.y) + f64::from(r.height) / 2.0);
+    let a = -f64::from(l.rotation).to_radians();
+    let (dx, dy) = (x - cx, y - cy);
+    let (u, v) = (dx * a.cos() - dy * a.sin(), dx * a.sin() + dy * a.cos());
+    u.abs() <= f64::from(r.width) / 2.0 && v.abs() <= f64::from(r.height) / 2.0
+}
+
+/// The lines a layer snaps to: the canvas' edges, its centre and its safe margin, and the other layers' edges and
+/// centres. (vertical xs, horizontal ys), canvas px.
+pub fn snap_lines(others: &[Rect]) -> (Vec<f64>, Vec<f64>) {
+    let (w, h) = (f64::from(CANVAS.0), f64::from(CANVAS.1));
+    let mut xs = vec![0.0, MARGIN, w / 2.0, w - MARGIN, w];
+    let mut ys = vec![0.0, MARGIN, h / 2.0, h - MARGIN, h];
+    for r in others {
+        let (x, y, rw, rh) = (f64::from(r.x), f64::from(r.y), f64::from(r.width), f64::from(r.height));
+        xs.extend([x, x + rw / 2.0, x + rw]);
+        ys.extend([y, y + rh / 2.0, y + rh]);
+    }
+    (xs, ys)
+}
+
+/// The smallest shift (at most `thr`) that puts one of `edges` on one of `lines`, and that line.
+fn nearest(edges: &[f64], lines: &[f64], thr: f64) -> Option<(f64, f64)> {
+    let mut best: Option<(f64, f64)> = None;
+    for e in edges {
+        for l in lines {
+            let d = l - e;
+            if d.abs() <= thr && best.is_none_or(|(b, _)| d.abs() < b.abs()) {
+                best = Some((d, *l));
+            }
+        }
+    }
+    best
+}
+
+/// `r` moved by (`dx`, `dy`) canvas px: with `lines`, its edges or its centre caught by a line within `thr` canvas
+/// px (the guides it caught come back); kept with at least a quarter of it on the canvas, never left of or above it.
+pub fn move_rect(r: Rect, dx: f64, dy: f64, lines: Option<&(Vec<f64>, Vec<f64>)>, thr: f64) -> (Rect, Vec<Guide>) {
+    let (w, h) = (f64::from(r.width), f64::from(r.height));
+    let (mut x, mut y) = (f64::from(r.x) + dx, f64::from(r.y) + dy);
+    let mut guides = Vec::new();
+    if let Some((xs, ys)) = lines {
+        if let Some((d, l)) = nearest(&[x, x + w / 2.0, x + w], xs, thr) {
+            x += d;
+            guides.push(Guide::V(l));
+        }
+        if let Some((d, l)) = nearest(&[y, y + h / 2.0, y + h], ys, thr) {
+            y += d;
+            guides.push(Guide::H(l));
+        }
+    }
+    let x = x.clamp(0.0, (f64::from(CANVAS.0) - w * 0.25).max(0.0));
+    let y = y.clamp(0.0, (f64::from(CANVAS.1) - h * 0.25).max(0.0));
+    (Rect { x: x.round() as u32, y: y.round() as u32, ..r }, guides)
+}
+
+/// `r` resized by dragging `handle` by (`dx`, `dy`) canvas px: a corner keeps the proportion unless `free`, an edge
+/// changes one side; `centred` grows both sides around the centre; the opposite side stays put otherwise.
+pub fn resize_rect(r: Rect, handle: Handle, dx: f64, dy: f64, free: bool, centred: bool) -> Rect {
+    let (sx, sy) = handle.sides();
+    let (x0, y0, w0, h0) = (f64::from(r.x), f64::from(r.y), f64::from(r.width), f64::from(r.height));
+    let k = if centred { 2.0 } else { 1.0 };
+    let mut w = if sx == 0 { w0 } else { w0 + f64::from(sx) * dx * k };
+    let mut h = if sy == 0 { h0 } else { h0 + f64::from(sy) * dy * k };
+    if sx != 0 && sy != 0 && !free {
+        // the proportion kept, following the side that changed more
+        let a = w0 / h0.max(1.0);
+        if (w / w0.max(1.0) - 1.0).abs() >= (h / h0.max(1.0) - 1.0).abs() {
+            h = w / a;
+        } else {
+            w = h * a;
+        }
+    }
+    let (w, h) = (w.max(MIN_SIDE), h.max(MIN_SIDE));
+    let x = if centred {
+        x0 + (w0 - w) / 2.0
+    } else if sx < 0 {
+        x0 + w0 - w
+    } else {
+        x0
+    };
+    let y = if centred {
+        y0 + (h0 - h) / 2.0
+    } else if sy < 0 {
+        y0 + h0 - h
+    } else {
+        y0
+    };
+    // past the canvas' left or top edge, the layer is cut there (places are not negative)
+    let (w, x) = if x < 0.0 { ((w + x).max(MIN_SIDE), 0.0) } else { (w, x) };
+    let (h, y) = if y < 0.0 { ((h + y).max(MIN_SIDE), 0.0) } else { (h, y) };
+    let max = |v: f64, c: u32| v.min(f64::from(c * 4));
+    Rect { x: x.round() as u32, y: y.round() as u32, width: max(w, CANVAS.0).round() as u32, height: max(h, CANVAS.1).round() as u32 }
+}
+
+/// A number as the design writes it ("1.484").
+pub fn grouped(v: i64) -> String {
+    let digits = v.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    if v < 0 {
+        format!("−{out}")
+    } else {
+        out
+    }
+}
+
+/// The number in a field's text ("1.484 px", "−12°", "24").
+fn parse_number(t: &str) -> Option<f64> {
+    let neg = t.trim_start().starts_with(['-', '−']);
+    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+    let v: f64 = digits.parse().ok()?;
+    Some(if neg { -v } else { v })
+}
+
+/// Text from another app (a window's title), made safe to show.
+fn safe(t: &str) -> String {
+    cast_core::text::escape_unsafe(t)
+}
+
+/// Draws a scene's shown layers in a `width` × `height` box (the canvas scaled): each a tinted box (turned with its
+/// rotation, cut as its mask), the picked one outlined; with `text`, each with its name. Used by the editor's stage,
+/// the Studio's thumbnails and its Prévia.
+pub fn draw_layers(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[SceneLayer], picked: Option<usize>, text: Option<&gdk::RGBA>) {
+    let (sw, sh) = (width / f64::from(CANVAS.0), height / f64::from(CANVAS.1));
+    let palette = [(0.557, 0.824, 0.765), (0.647, 0.631, 0.886), (0.898, 0.788, 0.549), (0.878, 0.424, 0.459)];
+    cr.save().ok();
+    cr.rectangle(0.0, 0.0, width, height);
+    cr.clip();
+    let line = if text.is_some() { 1.0 } else { 0.75 };
+    for (i, l) in layers.iter().enumerate().filter(|(_, l)| l.visible) {
+        let (r, g, b) = palette[i % palette.len()];
+        let (w, h) = (f64::from(l.place.width) * sw, f64::from(l.place.height) * sh);
+        cr.save().ok();
+        cr.translate(f64::from(l.place.x) * sw + w / 2.0, f64::from(l.place.y) * sh + h / 2.0);
+        cr.rotate(f64::from(l.rotation).to_radians());
+        outline(cr, -w / 2.0, -h / 2.0, w, h, l.mask, sw);
+        cr.set_source_rgba(r, g, b, 0.18 + 0.2 * f64::from(l.opacity));
+        let _ = cr.fill();
+        let on = picked == Some(i);
+        cr.set_source_rgba(r, g, b, if on { 1.0 } else { 0.7 });
+        cr.set_line_width(if on { 2.0 } else { line });
+        outline(cr, -w / 2.0 + line / 2.0, -h / 2.0 + line / 2.0, w - line, h - line, l.mask, sw);
+        let _ = cr.stroke();
+        if let Some(t) = text {
+            cr.set_source_rgba(f64::from(t.red()), f64::from(t.green()), f64::from(t.blue()), 0.9);
+            cr.set_font_size(12.0);
+            cr.move_to(-w / 2.0 + 8.0, -h / 2.0 + 18.0);
+            let _ = cr.show_text(&l.title());
+        }
+        cr.restore().ok();
+    }
+    cr.restore().ok();
+}
+
+/// The path of a layer's box as its mask cuts it (rounded corners, an ellipse; a fade is drawn square).
+fn outline(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, mask: Mask, scale: f64) {
+    match mask {
+        Mask::Ellipse { .. } => {
+            cr.save().ok();
+            cr.translate(x + w / 2.0, y + h / 2.0);
+            cr.scale(w.max(1.0) / 2.0, h.max(1.0) / 2.0);
+            cr.new_sub_path();
+            cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+            cr.restore().ok();
+        }
+        Mask::Rect { radius, .. } if radius > 0 => {
+            let r = (f64::from(radius) * scale).min(w / 2.0).min(h / 2.0);
+            let pi = std::f64::consts::PI;
+            cr.new_sub_path();
+            cr.arc(x + w - r, y + r, r, -pi / 2.0, 0.0);
+            cr.arc(x + w - r, y + h - r, r, 0.0, pi / 2.0);
+            cr.arc(x + r, y + h - r, r, pi / 2.0, pi);
+            cr.arc(x + r, y + r, r, pi, 1.5 * pi);
+            cr.close_path();
+        }
+        _ => cr.rectangle(x, y, w, h),
+    }
+}
+
+/// What the layers column shows: each layer's name and whether it shows, and whether it may change.
+type RowsKey = (Vec<(String, bool)>, bool);
+/// What an action of the page runs.
+type OnAction = Box<dyn Fn(Option<&glib::Variant>)>;
+/// What a drag on the stage holds: the layer, its place when it began, the handle (None: moving).
+type DragStart = Option<(usize, Rect, Option<Handle>)>;
 
 /// The editor's state, shared by its widgets and the app.
 pub struct Editor {
@@ -31,26 +287,39 @@ pub struct Editor {
     changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Set while the widgets are filled from the state (their signals are not the person's).
     filling: Cell<bool>,
+    /// A refresh asked for after a change (done once the signal that changed it is over).
+    refresh_pending: Cell<bool>,
+    /// What the layers column shows (rebuilt only when it changes: a click must not destroy its own row).
+    rows_key: RefCell<Option<RowsKey>>,
+    /// The collections as they were before each change (Desfazer).
+    undo: RefCell<Vec<(Profile, Collection)>>,
+    snap: Cell<bool>,
+    /// While dragging on the stage: the guides caught.
+    guides: RefCell<Vec<Guide>>,
     w: Widgets,
 }
 
 struct Widgets {
     title: gtk::Label,
-    scene_dd: gtk::DropDown,
-    name: gtk::Entry,
-    remove_scene: gtk::Button,
+    subtitle: gtk::Label,
+    scene_menu: gtk::MenuButton,
+    undo: gtk::Button,
     layers: gtk::Box,
     add_menu: gtk::MenuButton,
     stage: gtk::DrawingArea,
+    vertical: gtk::DrawingArea,
+    square: gtk::DrawingArea,
     inspector: gtk::Box,
-    source: gtk::Label,
-    placement: gtk::DropDown,
-    fields: [gtk::SpinButton; 4],
-    opacity: gtk::Scale,
-    up: gtk::Button,
-    down: gtk::Button,
-    remove: gtk::Button,
-    note: gtk::Label,
+    name: gtk::Label,
+    details: gtk::Label,
+    fields: [NumField; 4],
+    rotation: NumField,
+    anchor: gtk::DropDown,
+    trim: [NumField; 4],
+    masks: Vec<gtk::ToggleButton>,
+    feather: gtk::Scale,
+    filters: gtk::Box,
+    add_filter: gtk::MenuButton,
 }
 
 impl Editor {
@@ -60,26 +329,89 @@ impl Editor {
         f(c)
     }
 
-    /// Keeps a change and tells the app.
-    fn commit(self: &Rc<Self>) {
+    /// The layers of the scene shown.
+    fn layers(&self) -> Vec<SceneLayer> {
+        let si = self.scene.get();
+        self.with(|c| c.scenes.get(si).map(|s| s.layers.clone()).unwrap_or_default())
+    }
+
+    /// Changes the collection with `f` (true: it changed), kept as an undo step, saved, shown.
+    fn change(self: &Rc<Self>, f: impl FnOnce(&mut Collection) -> bool) {
+        if self.filling.get() || !self.editable.get() {
+            return;
+        }
+        let before = self.with(|c| c.clone());
+        if !self.with(f) {
+            return;
+        }
+        self.push_undo(before);
+        self.keep();
+    }
+
+    fn push_undo(&self, before: Collection) {
+        let mut u = self.undo.borrow_mut();
+        u.push((self.profile.get(), before));
+        if u.len() > UNDO_MAX {
+            u.remove(0);
+        }
+    }
+
+    /// Saves, then (once the current signal is over) shows it and tells the app.
+    fn keep(self: &Rc<Self>) {
         if let Err(e) = crate::scenes::save_to(&crate::scenes::store_path(), &self.scenes.borrow()) {
             eprintln!("{}: {e}", tr("The scenes could not be saved"));
         }
-        self.refresh();
-        let cb = self.changed.borrow().clone();
-        if let Some(cb) = cb {
-            cb();
+        self.w.stage.queue_draw();
+        if self.refresh_pending.replace(true) {
+            return;
         }
+        let me = self.clone();
+        glib::idle_add_local_once(move || {
+            me.refresh_pending.set(false);
+            me.refresh();
+            let cb = me.changed.borrow().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        });
+    }
+
+    /// Back to the collection before the last change of this profile's.
+    fn undo(self: &Rc<Self>) {
+        if !self.editable.get() {
+            return;
+        }
+        let p = self.profile.get();
+        let last = {
+            let mut u = self.undo.borrow_mut();
+            let i = u.iter().rposition(|(q, _)| *q == p);
+            i.map(|i| u.remove(i).1)
+        };
+        if let Some(c) = last {
+            self.with(|now| *now = c);
+            self.keep();
+        }
+    }
+
+    /// Changes the picked layer.
+    fn edit_layer(self: &Rc<Self>, f: impl FnOnce(&mut SceneLayer)) {
+        let (si, Some(li)) = (self.scene.get(), self.layer.get()) else { return };
+        self.change(|c| {
+            let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(li)) else { return false };
+            let before = l.clone();
+            f(l);
+            crate::scenes::sanitize(l);
+            *l != before
+        });
     }
 
     /// The app's context: the profile (its collection), the sources on offer, and whether scenes may change now.
     pub fn set_context(self: &Rc<Self>, profile: Profile, sources: &SourceList, editable: bool) {
-        let changed = self.profile.get() != profile || *self.sources.borrow() != *sources || self.editable.get() != editable;
-        if !changed {
+        if self.profile.get() == profile && *self.sources.borrow() == *sources && self.editable.get() == editable {
             return;
         }
         if self.profile.get() != profile {
-            self.scene.set(0);
+            self.scene.set(self.scenes.borrow_mut().collection(profile, || None).selected);
             self.layer.set(None);
         }
         self.profile.set(profile);
@@ -92,11 +424,39 @@ impl Editor {
         *self.changed.borrow_mut() = Some(Rc::new(f));
     }
 
-    /// Shows the scene `i` of the collection (the Studio's "+" opens the new one).
+    /// Shows the scene `i` of the collection (the Studio's scenes open theirs).
     pub fn show_scene(self: &Rc<Self>, i: usize) {
-        self.scene.set(i);
-        self.layer.set(None);
+        if self.scene.get() != i {
+            self.scene.set(i);
+            self.layer.set(None);
+        }
         self.refresh();
+    }
+
+    /// Picks the layer `i` (None: none).
+    fn pick(self: &Rc<Self>, i: Option<usize>) {
+        self.layer.set(i);
+        self.refresh();
+    }
+
+    /// The topmost shown layer under a stage point.
+    fn layer_at(&self, x: f64, y: f64) -> Option<usize> {
+        let (cx, cy) = stage_to_canvas(x, y);
+        self.layers().iter().enumerate().rev().find(|(_, l)| l.visible && hits(l, cx, cy)).map(|(i, _)| i)
+    }
+
+    /// The picked layer's handle under a stage point.
+    fn handle_at(&self, x: f64, y: f64) -> Option<Handle> {
+        let l = self.layer.get().and_then(|i| self.layers().get(i).cloned())?;
+        if l.rotation != 0.0 || !l.visible {
+            return None;
+        }
+        let k = STAGE.0 / f64::from(CANVAS.0);
+        let b = (f64::from(l.place.x) * k, f64::from(l.place.y) * k, f64::from(l.place.width) * k, f64::from(l.place.height) * k);
+        Handle::ALL.into_iter().find(|h| {
+            let (hx, hy) = h.at(b);
+            (x - hx).abs() <= 7.0 && (y - hy).abs() <= 7.0
+        })
     }
 
     /// Fills every widget from the state.
@@ -109,54 +469,57 @@ impl Editor {
         let si = self.scene.get().min(names.len().saturating_sub(1));
         self.scene.set(si);
         let w = &self.w;
-        let model = gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
-        w.scene_dd.set_model(Some(&model));
-        w.scene_dd.set_selected(si as u32);
         let editable = self.editable.get();
         let name = scene.as_ref().map(|s| s.name.clone()).unwrap_or_default();
-        w.title.set_label(&trf("Scene editor · {name}", &[("name", name.clone())]));
-        if w.name.text() != name {
-            w.name.set_text(&name);
+        w.title.set_label(&trf("Scene editor · {name}", &[("name", name)]));
+        w.subtitle.set_label(if editable {
+            tr("What the scene shows and where · it records in 16:9")
+        } else {
+            tr("While recording, the scenes are the ones the recording started with: change them after it.")
+        });
+        // the scene menu: the collection's scenes, renaming and removing this one
+        let menu = gtk::gio::Menu::new();
+        let list = gtk::gio::Menu::new();
+        for (i, n) in names.iter().enumerate() {
+            list.append(Some(&safe(n)), Some(&format!("ed.scene({i})")));
         }
-        w.name.set_sensitive(editable);
-        w.remove_scene.set_sensitive(editable && names.len() > 1);
-        // the layers, top to bottom
-        while let Some(c) = w.layers.first_child() {
-            w.layers.remove(&c);
+        menu.append_section(None, &list);
+        if editable {
+            let actions = gtk::gio::Menu::new();
+            actions.append(Some(tr("Rename the scene…")), Some("ed.rename-scene"));
+            if names.len() > 1 {
+                actions.append(Some(tr("Remove the scene")), Some("ed.remove-scene"));
+            }
+            menu.append_section(None, &actions);
         }
+        w.scene_menu.set_menu_model(Some(&menu));
+        let has_undo = self.undo.borrow().iter().any(|(p, _)| *p == self.profile.get());
+        w.undo.set_sensitive(editable && has_undo);
+        // the layers, top to bottom (rebuilt only when they changed)
         let layers = scene.map(|s| s.layers).unwrap_or_default();
         if self.layer.get().is_some_and(|l| l >= layers.len()) {
             self.layer.set(None);
         }
-        let mut group: Option<gtk::ToggleButton> = None;
-        for (i, l) in layers.iter().enumerate().rev() {
-            let row = hbox(8);
-            row.add_css_class("ed-layer");
-            row.set_size_request(-1, 36);
-            row.append(&icon(if matches!(l.source, SceneSource::Monitor { .. }) { "display" } else { "window" }, 14, &["text2"]));
-            let t = label(&source_name(&l.source), &["t12", "text2"]);
-            t.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            t.set_max_width_chars(1);
-            t.set_hexpand(true);
-            row.append(&t);
-            if l.opacity < 1.0 {
-                row.append(&label(&format!("{} %", (l.opacity * 100.0).round() as i32), &["t11", "muted"]));
-            }
-            let b = gtk::ToggleButton::builder().child(&row).css_classes(["ed-layer-btn"]).build();
-            if let Some(g) = &group {
-                b.set_group(Some(g));
-            } else {
-                group = Some(b.clone());
-            }
-            b.set_active(self.layer.get() == Some(i));
-            let me = self.clone();
-            b.connect_toggled(move |b| {
-                if b.is_active() && !me.filling.get() {
-                    me.layer.set(Some(i));
-                    me.refresh();
+        let key = (layers.iter().map(|l| (l.title(), l.visible)).collect::<Vec<_>>(), editable);
+        if self.rows_key.borrow().as_ref() == Some(&key) {
+            let n = layers.len();
+            let mut row = w.layers.first_child();
+            let mut pos = 0;
+            while let Some(r) = row {
+                if self.layer.get() == Some(n.saturating_sub(pos + 1)) {
+                    r.add_css_class("on");
+                } else {
+                    r.remove_css_class("on");
                 }
-            });
-            w.layers.append(&b);
+                row = r.next_sibling();
+                pos += 1;
+            }
+        } else {
+            crate::ui::widgets::clear(&w.layers);
+            for (i, l) in layers.iter().enumerate().rev() {
+                w.layers.append(&self.layer_row(i, l, editable));
+            }
+            *self.rows_key.borrow_mut() = Some(key);
         }
         // the sources that can be added
         let menu = gtk::gio::Menu::new();
@@ -166,127 +529,504 @@ impl Editor {
         }
         for win in &sources.windows {
             let t = if win.title.is_empty() { win.app_id.clone() } else { format!("{} · {}", win.app_id, win.title) };
-            menu.append(Some(&cast_core::text::escape_unsafe(&t)), Some(&format!("ed.add::w:{}", win.id)));
+            menu.append(Some(&safe(&t)), Some(&format!("ed.add::w:{}", win.id)));
         }
         w.add_menu.set_menu_model(Some(&menu));
         w.add_menu.set_sensitive(editable && layers.len() < MAX_LAYERS && !(sources.monitors.is_empty() && sources.windows.is_empty()));
         // the inspector
         let picked = self.layer.get().and_then(|i| layers.get(i).cloned());
         w.inspector.set_sensitive(editable && picked.is_some());
-        if let Some(l) = &picked {
-            w.source.set_label(&source_name(&l.source));
-            let p = Placement::ALL.iter().position(|p| p.rect() == l.place).unwrap_or(Placement::ALL.len());
-            w.placement.set_selected(p as u32);
-            for (f, v) in w.fields.iter().zip([l.place.x, l.place.y, l.place.width, l.place.height]) {
-                f.set_value(f64::from(v));
+        match &picked {
+            Some(l) => {
+                w.name.set_label(&l.title());
+                w.details.set_label(&self.details(&l.source));
+                let p = Placement::ALL.iter().position(|p| p.rect() == l.place).unwrap_or(Placement::ALL.len());
+                w.anchor.set_selected(p as u32);
+                for (f, v) in w.fields.iter().zip([l.place.x, l.place.y, l.place.width, l.place.height]) {
+                    f.set(f64::from(v));
+                }
+                w.rotation.set(f64::from(l.rotation));
+                for (f, v) in w.trim.iter().zip([l.trim.top, l.trim.right, l.trim.bottom, l.trim.left]) {
+                    f.set(f64::from(v));
+                }
+                let (on, radius, angle) = match l.mask {
+                    Mask::Rect { radius, .. } => (0, radius, 90.0),
+                    Mask::Ellipse { .. } => (1, 0, 90.0),
+                    Mask::Gradient { angle, .. } => (2, 0, angle),
+                };
+                w.masks[0].set_label(&if radius > 0 { trf("Rectangle {n} px", &[("n", radius.to_string())]) } else { tr("Rectangle").to_string() });
+                w.masks[2].set_label(&trf("Gradient {arrow}", &[("arrow", arrow(angle).to_string())]));
+                w.masks[on].set_active(true);
+                w.feather.set_value(f64::from(l.mask.feather()));
             }
-            w.opacity.set_value(f64::from(l.opacity) * 100.0);
-            let i = self.layer.get().unwrap_or(0);
-            w.up.set_sensitive(i + 1 < layers.len());
-            w.down.set_sensitive(i > 0);
-        } else {
-            w.source.set_label(tr("Pick a layer on the left, or add one"));
+            None => {
+                w.name.set_label(tr("No layer picked"));
+                w.details.set_label(tr("Pick a layer in the list or on the stage"));
+            }
         }
-        w.note.set_label(if editable {
-            tr("A recording uses the scenes as they are when it starts. Drag a layer on the stage to move it.")
-        } else {
-            tr("While recording, the scenes are the ones the recording started with: change them after it.")
-        });
+        self.fill_filters(picked.as_ref(), editable);
         w.stage.queue_draw();
+        w.vertical.queue_draw();
+        w.square.queue_draw();
         self.filling.set(false);
     }
 
-    /// Changes the layer picked and keeps it.
-    fn edit_layer(self: &Rc<Self>, f: impl FnOnce(&mut SceneLayer)) {
-        if self.filling.get() || !self.editable.get() {
-            return;
-        }
-        let (si, li) = (self.scene.get(), self.layer.get());
-        let Some(li) = li else { return };
-        let done = self.with(|c| c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(li)).map(f).is_some());
-        if done {
-            self.commit();
+    /// What the inspector says of a source (a screen: its size and rate).
+    fn details(&self, s: &SceneSource) -> String {
+        match s {
+            SceneSource::Monitor { connector } => match self.sources.borrow().monitors.iter().find(|m| &m.connector == connector) {
+                Some(m) => trf(
+                    "Whole screen · {w}×{h} · {hz} Hz",
+                    &[("w", m.width.to_string()), ("h", m.height.to_string()), ("hz", format!("{:.0}", m.refresh_hz))],
+                ),
+                None => tr("Not connected now").to_string(),
+            },
+            SceneSource::Window { app_id, .. } => trf("A window of {app}", &[("app", safe(app_id))]),
         }
     }
 
-    fn edit_scene(self: &Rc<Self>, f: impl FnOnce(&mut SceneDef)) {
-        if self.filling.get() || !self.editable.get() {
+    /// A row of the layers column: drag handle, kind, name, eye.
+    fn layer_row(self: &Rc<Self>, i: usize, l: &SceneLayer, editable: bool) -> gtk::Box {
+        let row = hbox(0);
+        row.add_css_class("ed-row");
+        if self.layer.get() == Some(i) {
+            row.add_css_class("on");
+        }
+        if !l.visible {
+            row.add_css_class("hidden");
+        }
+        row.set_size_request(252, 36);
+        let drag = icon("drag", 14, &["muted"]);
+        drag.set_margin_start(5);
+        row.append(&drag);
+        let kind = icon(if matches!(l.source, SceneSource::Monitor { .. }) { "display" } else { "window" }, 14, &["ok-fg"]);
+        kind.set_margin_start(7);
+        row.append(&kind);
+        let t = label(&l.title(), &["t12", "medium"]);
+        line_height(&t, 15);
+        t.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        t.set_max_width_chars(1);
+        t.set_hexpand(true);
+        t.set_margin_start(8);
+        row.append(&t);
+        let eye = gtk::Button::builder().child(&icon(if l.visible { "eye" } else { "eyeoff" }, 14, &["muted"])).css_classes(["ed-eye"]).build();
+        eye.set_tooltip_text(Some(if l.visible { tr("Hide: a hidden layer is not recorded") } else { tr("Show") }));
+        eye.set_sensitive(editable);
+        eye.set_margin_end(8);
+        eye.set_valign(gtk::Align::Center);
+        let me = self.clone();
+        eye.connect_clicked(move |_| {
+            me.layer.set(Some(i));
+            me.edit_layer(|l| l.visible = !l.visible);
+        });
+        row.append(&eye);
+        // a click picks it; the right button offers renaming, moving and removing
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        let me = self.clone();
+        let r2 = row.clone();
+        click.connect_pressed(move |g, _, x, y| {
+            me.pick(Some(i));
+            if g.current_button() == 3 && me.editable.get() {
+                let menu = gtk::gio::Menu::new();
+                menu.append(Some(tr("Rename…")), Some("ed.rename-layer"));
+                menu.append(Some(tr("Move up")), Some("ed.layer-up"));
+                menu.append(Some(tr("Move down")), Some("ed.layer-down"));
+                menu.append(Some(tr("Remove")), Some("ed.remove-layer"));
+                popup_at(&gtk::PopoverMenu::from_model(Some(&menu)), &r2, x, y);
+            }
+        });
+        row.add_controller(click);
+        if editable {
+            let src = gtk::DragSource::new();
+            src.set_actions(gdk::DragAction::MOVE);
+            src.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&(i as u32).to_value())));
+            row.add_controller(src);
+            let target = gtk::DropTarget::new(glib::Type::U32, gdk::DragAction::MOVE);
+            let me = self.clone();
+            target.connect_drop(move |_, v, _, _| {
+                let Ok(from) = v.get::<u32>() else { return false };
+                me.move_layer(from as usize, i);
+                true
+            });
+            row.add_controller(target);
+        }
+        row
+    }
+
+    /// Moves layer `from` to where `to` is (the others shift).
+    fn move_layer(self: &Rc<Self>, from: usize, to: usize) {
+        if from == to {
             return;
         }
         let si = self.scene.get();
-        if self.with(|c| c.scenes.get_mut(si).map(f).is_some()) {
-            self.commit();
+        let mut moved = false;
+        self.change(|c| {
+            let Some(s) = c.scenes.get_mut(si) else { return false };
+            if from >= s.layers.len() || to >= s.layers.len() {
+                return false;
+            }
+            let l = s.layers.remove(from);
+            s.layers.insert(to, l);
+            moved = true;
+            true
+        });
+        if moved {
+            self.layer.set(Some(to));
         }
     }
 
-    /// The layer of the scene shown under a point of the stage (the topmost one).
-    fn layer_at(&self, x: f64, y: f64) -> Option<usize> {
-        let (cx, cy) = stage_to_canvas(x, y);
-        let si = self.scene.get();
-        self.with(|c| {
-            let layers = c.scenes.get(si).map(|s| s.layers.clone()).unwrap_or_default();
-            layers.iter().enumerate().rev().find(|(_, l)| contains(l.place, cx, cy)).map(|(i, _)| i)
-        })
+    /// The filters' cards of the picked layer, and what "Add a filter" offers.
+    fn fill_filters(self: &Rc<Self>, l: Option<&SceneLayer>, editable: bool) {
+        let w = &self.w;
+        crate::ui::widgets::clear(&w.filters);
+        let menu = gtk::gio::Menu::new();
+        if let Some(l) = l {
+            match l.chroma_key {
+                Some(k) => {
+                    let sub = trf(
+                        "{color} · tolerance {n} %",
+                        &[("color", color_name(k.color)), ("n", ((k.tolerance * 100.0).round() as i32).to_string())],
+                    );
+                    w.filters.append(&self.filter_card(tr("Chroma key"), &sub, k.on, Filter::Chroma));
+                }
+                None => menu.append(Some(tr("Chroma key")), Some("ed.add-filter::chroma")),
+            }
+            match l.color {
+                Some(c) => {
+                    let sub = trf("Temperature {t} · contrast {c}", &[("t", signed(c.temperature)), ("c", signed(c.contrast))]);
+                    w.filters.append(&self.filter_card(tr("Colour correction"), &sub, c.on, Filter::Color));
+                }
+                None => menu.append(Some(tr("Colour correction")), Some("ed.add-filter::color")),
+            }
+        }
+        w.add_filter.set_menu_model(Some(&menu));
+        w.add_filter.set_sensitive(editable && menu.n_items() > 0);
+    }
+
+    /// A filter's card: its name, its settings, its switch; a click on it opens its settings.
+    fn filter_card(self: &Rc<Self>, title: &str, sub: &str, on: bool, which: Filter) -> gtk::Box {
+        let card = hbox(10);
+        card.add_css_class("ed-filter");
+        card.set_size_request(308, 44);
+        let texts = vbox(2);
+        texts.set_hexpand(true);
+        texts.set_valign(gtk::Align::Center);
+        let t = label(title, &["t12", "medium"]);
+        line_height(&t, 15);
+        texts.append(&t);
+        let s = label(sub, &["t11", "muted"]);
+        line_height(&s, 13);
+        texts.append(&s);
+        card.append(&texts);
+        let sw = gtk::Switch::builder().active(on).css_classes(["toggle30"]).valign(gtk::Align::Center).build();
+        let me = self.clone();
+        sw.connect_active_notify(move |sw| {
+            let v = sw.is_active();
+            me.edit_layer(|l| match which {
+                Filter::Chroma => {
+                    if let Some(k) = &mut l.chroma_key {
+                        k.on = v;
+                    }
+                }
+                Filter::Color => {
+                    if let Some(c) = &mut l.color {
+                        c.on = v;
+                    }
+                }
+            });
+        });
+        card.append(&sw);
+        // the settings hang from the inspector (the cards are rebuilt as they change)
+        let click = gtk::GestureClick::new();
+        let me = self.clone();
+        let t2 = texts.clone();
+        click.connect_released(move |_, _, x, y| {
+            if !me.editable.get() {
+                return;
+            }
+            let at = t2.compute_point(&me.w.inspector, &gtk::graphene::Point::new(x as f32, y as f32));
+            if let Some(p) = at {
+                popup_at(&me.filter_settings(which), &me.w.inspector, f64::from(p.x()), f64::from(p.y()));
+            }
+        });
+        texts.add_controller(click);
+        card
+    }
+
+    /// A filter's settings, in a popover.
+    fn filter_settings(self: &Rc<Self>, which: Filter) -> gtk::Popover {
+        let pop = gtk::Popover::new();
+        let b = vbox(8);
+        b.set_margin_top(8);
+        b.set_margin_bottom(8);
+        b.set_margin_start(8);
+        b.set_margin_end(8);
+        b.set_size_request(240, -1);
+        let l = self.layer.get().and_then(|i| self.layers().get(i).cloned());
+        let scale = |name: &str, lo: f64, hi: f64, v: f64, f: Box<dyn Fn(f64)>| {
+            b.append(&label(name, &["t11", "muted"]));
+            let s = gtk::Scale::with_range(gtk::Orientation::Horizontal, lo, hi, 1.0);
+            s.set_value(v);
+            s.set_draw_value(true);
+            s.connect_value_changed(move |s| f(s.value()));
+            b.append(&s);
+        };
+        match which {
+            Filter::Chroma => {
+                let k = l.and_then(|l| l.chroma_key).unwrap_or(ChromaKey { on: true, color: [0, 255, 0], tolerance: 0.32 });
+                let me = self.clone();
+                let (seg, btns) = crate::ui::widgets::segmented(&[tr("Green"), tr("Blue")], move |i| {
+                    let c = if i == 0 { [0, 255, 0] } else { [0, 0, 255] };
+                    me.edit_layer(|l| {
+                        if let Some(k) = &mut l.chroma_key {
+                            k.color = c;
+                        }
+                    });
+                });
+                if k.color == [0, 0, 255] {
+                    btns[1].set_active(true);
+                }
+                b.append(&seg);
+                let me = self.clone();
+                scale(
+                    tr("Tolerance (%)"),
+                    0.0,
+                    100.0,
+                    f64::from(k.tolerance) * 100.0,
+                    Box::new(move |v| {
+                        me.edit_layer(|l| {
+                            if let Some(k) = &mut l.chroma_key {
+                                k.tolerance = (v / 100.0) as f32;
+                            }
+                        })
+                    }),
+                );
+            }
+            Filter::Color => {
+                let c = l.and_then(|l| l.color).unwrap_or(ColorFix { on: true, temperature: 0.0, contrast: 0.0 });
+                let me = self.clone();
+                scale(
+                    tr("Temperature"),
+                    -100.0,
+                    100.0,
+                    f64::from(c.temperature),
+                    Box::new(move |v| {
+                        me.edit_layer(|l| {
+                            if let Some(c) = &mut l.color {
+                                c.temperature = v as f32;
+                            }
+                        })
+                    }),
+                );
+                let me = self.clone();
+                scale(
+                    tr("Contrast"),
+                    -100.0,
+                    100.0,
+                    f64::from(c.contrast),
+                    Box::new(move |v| {
+                        me.edit_layer(|l| {
+                            if let Some(c) = &mut l.color {
+                                c.contrast = v as f32;
+                            }
+                        })
+                    }),
+                );
+            }
+        }
+        let remove = gtk::Button::builder().label(tr("Remove the filter")).css_classes(["studio-btn"]).halign(gtk::Align::Start).build();
+        let me = self.clone();
+        let p2 = pop.clone();
+        remove.connect_clicked(move |_| {
+            p2.popdown();
+            me.edit_layer(|l| match which {
+                Filter::Chroma => l.chroma_key = None,
+                Filter::Color => l.color = None,
+            });
+        });
+        b.append(&remove);
+        pop.set_child(Some(&b));
+        pop
     }
 }
 
-/// Draws a scene's layers in a `width` × `height` box (the canvas scaled): each a tinted box, the picked one outlined;
-/// with `text`, each with its source's name. Used by the editor's stage, the Studio's thumbnails and its Prévia.
-pub fn draw_layers(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[SceneLayer], picked: Option<usize>, text: Option<&gtk::gdk::RGBA>) {
-    let (sw, sh) = (width / f64::from(CANVAS.0), height / f64::from(CANVAS.1));
-    let palette = [(0.557, 0.824, 0.765), (0.647, 0.631, 0.886), (0.898, 0.788, 0.549), (0.878, 0.424, 0.459)];
-    cr.save().ok();
-    cr.rectangle(0.0, 0.0, width, height);
-    cr.clip();
-    let line = if text.is_some() { 1.0 } else { 0.75 };
-    for (i, l) in layers.iter().enumerate() {
-        let (r, g, b) = palette[i % palette.len()];
-        let (x, y, w, h) = (f64::from(l.place.x) * sw, f64::from(l.place.y) * sh, f64::from(l.place.width) * sw, f64::from(l.place.height) * sh);
-        cr.set_source_rgba(r, g, b, 0.18 + 0.2 * f64::from(l.opacity));
-        cr.rectangle(x, y, w, h);
-        let _ = cr.fill();
-        let on = picked == Some(i);
-        cr.set_source_rgba(r, g, b, if on { 1.0 } else { 0.7 });
-        cr.set_line_width(if on { 2.5 } else { line });
-        cr.rectangle(x + line / 2.0, y + line / 2.0, w - line, h - line);
-        let _ = cr.stroke();
-        if let Some(t) = text {
-            cr.set_source_rgba(f64::from(t.red()), f64::from(t.green()), f64::from(t.blue()), 0.9);
-            cr.set_font_size(12.0);
-            cr.move_to(x + 8.0, y + 18.0);
-            let _ = cr.show_text(&source_name(&l.source));
+#[derive(Clone, Copy)]
+enum Filter {
+    Chroma,
+    Color,
+}
+
+/// A colour as the person reads it.
+fn color_name(c: [u8; 3]) -> String {
+    match c {
+        [0, 255, 0] => tr("Green").to_string(),
+        [0, 0, 255] => tr("Blue").to_string(),
+        [r, g, b] => format!("#{r:02x}{g:02x}{b:02x}"),
+    }
+}
+
+/// "+6", "−4", "0".
+fn signed(v: f32) -> String {
+    let n = v.round() as i64;
+    if n > 0 {
+        format!("+{n}")
+    } else {
+        grouped(n)
+    }
+}
+
+/// Where a gradient fades to.
+fn arrow(angle: f32) -> &'static str {
+    match (angle.rem_euclid(360.0) / 90.0).round() as i32 % 4 {
+        0 => "→",
+        1 => "↓",
+        2 => "←",
+        _ => "↑",
+    }
+}
+
+/// Opens `pop` at (x, y) of `w`, and lets it go when it closes.
+fn popup_at(pop: &impl IsA<gtk::Popover>, w: &impl IsA<gtk::Widget>, x: f64, y: f64) {
+    let pop: gtk::Popover = pop.as_ref().clone();
+    pop.set_parent(w);
+    pop.set_has_arrow(false);
+    pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    pop.connect_closed(|p| {
+        let p = p.clone();
+        glib::idle_add_local_once(move || p.unparent());
+    });
+    pop.popup();
+}
+
+/// An inspector field (150 × 30, or 70 × 30 for the crop): a number written as the design writes it ("1.484 px"),
+/// kept on Enter or when the field is left; ↑/↓ step it by 1 (Shift: 10).
+#[derive(Clone)]
+struct NumField {
+    entry: gtk::Entry,
+    value: Rc<Cell<f64>>,
+    editing: Rc<Cell<bool>>,
+    min: f64,
+    max: f64,
+    unit: &'static str,
+}
+
+impl NumField {
+    fn text(&self, v: f64) -> String {
+        format!("{}{}", grouped(v.round() as i64), self.unit)
+    }
+
+    /// Shows `v` (not while the person types in it).
+    fn set(&self, v: f64) {
+        self.value.set(v);
+        if !self.editing.get() {
+            self.entry.set_text(&self.text(v));
         }
     }
-    cr.restore().ok();
+
+    /// `f` gets each value the person keeps (in range).
+    fn connect(&self, f: impl Fn(f64) + 'static) {
+        let f = Rc::new(f);
+        let keep = {
+            let me = self.clone();
+            let f = f.clone();
+            Rc::new(move |v: Option<f64>| {
+                let v = v.map(|v| v.round().clamp(me.min, me.max));
+                if let Some(v) = v.filter(|v| *v != me.value.get()) {
+                    me.value.set(v);
+                    f(v);
+                }
+                me.entry.set_text(&me.text(me.value.get()));
+            })
+        };
+        let k = keep.clone();
+        self.entry.connect_activate(move |e| k(parse_number(&e.text())));
+        let focus = gtk::EventControllerFocus::new();
+        let (k, me) = (keep.clone(), self.clone());
+        focus.connect_enter(move |_| me.editing.set(true));
+        let me = self.clone();
+        focus.connect_leave(move |_| {
+            me.editing.set(false);
+            k(parse_number(&me.entry.text()));
+        });
+        self.entry.add_controller(focus);
+        let keys = gtk::EventControllerKey::new();
+        let me = self.clone();
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let step = if state.contains(gdk::ModifierType::SHIFT_MASK) { 10.0 } else { 1.0 };
+            match key {
+                gdk::Key::Up => keep(Some(me.value.get() + step)),
+                gdk::Key::Down => keep(Some(me.value.get() - step)),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        self.entry.add_controller(keys);
+    }
 }
 
-/// A stage point in canvas pixels.
-pub fn stage_to_canvas(x: f64, y: f64) -> (f64, f64) {
-    (x * f64::from(CANVAS.0) / STAGE.0, y * f64::from(CANVAS.1) / STAGE.1)
+fn field(max: f64, min: f64, unit: &'static str, width: i32) -> NumField {
+    // the field's width is the design's, never its text's
+    let entry = gtk::Entry::builder().css_classes(["ed-field"]).width_chars(1).max_width_chars(1).build();
+    entry.set_size_request(width, 30);
+    NumField { entry, value: Rc::new(Cell::new(0.0)), editing: Rc::new(Cell::new(false)), min, max, unit }
 }
 
-fn contains(r: Rect, x: f64, y: f64) -> bool {
-    x >= f64::from(r.x) && y >= f64::from(r.y) && x < f64::from(r.x + r.width) && y < f64::from(r.y + r.height)
-}
-
-/// `r` moved by (`dx`, `dy`) canvas pixels, kept with at least a quarter of it on the canvas.
-pub fn moved(r: Rect, dx: f64, dy: f64) -> Rect {
-    let (w, h) = (f64::from(CANVAS.0), f64::from(CANVAS.1));
-    let x = (f64::from(r.x) + dx).clamp(-f64::from(r.width) * 0.75, w - f64::from(r.width) * 0.25).max(0.0);
-    let y = (f64::from(r.y) + dy).clamp(-f64::from(r.height) * 0.75, h - f64::from(r.height) * 0.25).max(0.0);
-    Rect { x: x.round() as u32, y: y.round() as u32, ..r }
+/// A caption over a field, and the field.
+fn labelled(text: &str, w: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let c = vbox(4);
+    let l = label(text, &["t11", "muted"]);
+    line_height(&l, 13);
+    c.append(&l);
+    c.append(w);
+    c
 }
 
 /// The page, and its state for the app.
-pub fn page(scenes: Rc<RefCell<Scenes>>, cursor: gtk::CheckButton) -> (gtk::Box, Rc<Editor>) {
-    let root = page_root(header(tr("Scene editor"), tr("The profile's scenes: what each shows and where"), &[]));
-    // the header's title follows the scene
-    let title = root
-        .first_child()
-        .and_then(|h| h.first_child())
-        .and_then(|t| t.first_child())
-        .and_then(|l| l.downcast::<gtk::Label>().ok())
-        .unwrap_or_else(|| label("", &[]));
+pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
+    // ---- the header: the scene's name (its menu), the formats, snapping, the scale, undo
+    let (formats, fbtns) = crate::ui::widgets::segmented(&["16:9 · 1920×1080", tr("9:16 · vertical"), tr("1:1 · square")], |_| {});
+    formats.add_css_class("ed-seg");
+    for b in &fbtns[1..] {
+        b.set_sensitive(false);
+        b.set_tooltip_text(Some(tr("Other formats at the same time are not in the engine yet: the recording is 16:9")));
+    }
+    let snap_box = hbox(6);
+    snap_box.add_css_class("ed-tool");
+    snap_box.append(&icon("magnet", 14, &["text2"]));
+    snap_box.append(&label(tr("Snapping"), &["t12", "text2"]));
+    let snap = gtk::Switch::builder().active(true).css_classes(["toggle30"]).valign(gtk::Align::Center).build();
+    snap_box.append(&snap);
+    let zoom_chip = hbox(0);
+    zoom_chip.add_css_class("ed-chip");
+    zoom_chip.append(&label(&format!("{} %", (STAGE.0 / f64::from(CANVAS.0) * 100.0).round()), &["t11", "text2"]));
+    zoom_chip.set_tooltip_text(Some(tr("The stage's scale of the 1920 × 1080 canvas")));
+    let undo = {
+        let r = hbox(6);
+        r.append(&icon("undo", 14, &["text2"]));
+        r.append(&label(tr("Undo"), &["t12", "text2"]));
+        gtk::Button::builder().child(&r).css_classes(["flat", "ed-undo"]).build()
+    };
+    let tools = hbox(8);
+    tools.append(&formats);
+    tools.append(&snap_box);
+    tools.append(&zoom_chip);
+    tools.append(&undo);
+    let head = crate::planned::header(tr("Scene editor"), tr("What the scene shows and where · it records in 16:9"), &[tools.upcast()]);
+    // the title (the first label of the header's titles) gets the scenes' menu next to it
+    let titles = head.first_child().and_then(|t| t.downcast::<gtk::Box>().ok());
+    let title = titles.as_ref().and_then(|t| t.first_child()).and_then(|l| l.downcast::<gtk::Label>().ok()).unwrap_or_else(|| label("", &[]));
+    let subtitle = title.next_sibling().and_then(|l| l.downcast::<gtk::Label>().ok()).unwrap_or_else(|| label("", &[]));
+    let scene_menu = gtk::MenuButton::builder().child(&icon("chevdown", 14, &["text2"])).css_classes(["flat", "ed-scene-menu"]).build();
+    scene_menu.set_tooltip_text(Some(tr("The profile's scenes")));
+    if let Some(t) = &titles {
+        let row = hbox(4);
+        t.remove(&title);
+        row.append(&title);
+        row.append(&scene_menu);
+        t.prepend(&row);
+    }
+    let root = page_root(head);
     let main = hbox(0);
     main.set_vexpand(true);
 
@@ -295,73 +1035,98 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, cursor: gtk::CheckButton) -> (gtk::Box,
     col.add_css_class("ed-layers");
     col.set_size_request(268, -1);
     col.set_hexpand(false);
-    let sc = caps(tr("Scene"));
-    sc.set_margin_start(8);
-    col.append(&sc);
-    let scene_row = hbox(6);
-    scene_row.set_margin_top(8);
-    scene_row.set_margin_start(8);
-    scene_row.set_margin_end(8);
-    let scene_dd = gtk::DropDown::from_strings(&[]);
-    scene_dd.set_hexpand(true);
-    scene_dd.add_css_class("studio-dd");
-    scene_row.append(&scene_dd);
-    let remove_scene = gtk::Button::builder().child(&icon("close", 14, &["text2"])).css_classes(["studio-btn", "square32"]).build();
-    remove_scene.set_tooltip_text(Some(tr("Remove this scene")));
-    scene_row.append(&remove_scene);
-    col.append(&scene_row);
-    let name = gtk::Entry::builder().placeholder_text(tr("Scene name")).css_classes(["ed-field"]).build();
-    name.set_margin_top(6);
-    name.set_margin_start(8);
-    name.set_margin_end(8);
-    col.append(&name);
+    // the "+" floats at the caption's end (the caption keeps the design's height)
+    let ch = gtk::Overlay::new();
+    ch.set_margin_start(8);
     let lc = caps(tr("Layers (top to bottom)"));
-    lc.set_margin_start(8);
-    lc.set_margin_top(16);
-    col.append(&lc);
+    lc.set_xalign(0.0);
+    ch.set_child(Some(&lc));
+    let add_menu = gtk::MenuButton::builder().child(&icon("plus", 14, &["text2"])).css_classes(["flat", "ed-add"]).build();
+    add_menu.set_tooltip_text(Some(tr("Add a screen or a window")));
+    add_menu.set_halign(gtk::Align::End);
+    add_menu.set_valign(gtk::Align::Center);
+    ch.add_overlay(&add_menu);
+    col.append(&ch);
     let layers = vbox(2);
-    layers.set_margin_top(8);
+    layers.set_margin_top(12);
     col.append(&layers);
-    let add_menu = gtk::MenuButton::builder().css_classes(["studio-btn"]).build();
-    {
-        let r = hbox(6);
-        r.append(&icon("plus", 14, &["text2"]));
-        r.append(&label(tr("Add a layer"), &["t12"]));
-        add_menu.set_child(Some(&r));
-    }
-    add_menu.set_margin_top(8);
-    add_menu.set_margin_start(8);
-    add_menu.set_halign(gtk::Align::Start);
-    col.append(&add_menu);
-    let cursor_row = hbox(8);
-    cursor_row.set_margin_top(16);
-    cursor_row.set_margin_start(8);
-    let cursor_box = gtk::CheckButton::with_label(tr("Capture the cursor"));
-    cursor.bind_property("active", &cursor_box, "active").bidirectional().sync_create().build();
-    cursor_row.append(&cursor_box);
-    col.append(&cursor_row);
+    let note = wrap(tr("Drag to reorder · Ctrl ↑/↓ moves a layer"), &["t11", "muted"]);
+    note.set_margin_top(10);
+    note.set_margin_start(8);
+    note.set_margin_end(8);
+    col.append(&note);
     main.append(&col);
 
-    // ---- the stage
+    // ---- the stage, the other formats and the rules
     let body = vbox(0);
-    body.add_css_class("perf-body");
     body.add_css_class("ed-stage");
     body.set_hexpand(true);
+    let top = hbox(24);
+    let program = vbox(9);
     let st = label(tr("16:9 · Program"), &["t12", "medium", "text2"]);
     line_height(&st, 15);
-    body.append(&st);
-    let stage = gtk::DrawingArea::new();
-    stage.add_css_class("plan-canvas");
+    program.append(&st);
+    let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Fill).can_shrink(true).build();
+    picture.set_size_request(STAGE.0 as i32, STAGE.1 as i32);
+    let stage = gtk::DrawingArea::builder().focusable(true).build();
     stage.set_content_width(STAGE.0 as i32);
     stage.set_content_height(STAGE.1 as i32);
-    stage.set_halign(gtk::Align::Start);
-    stage.set_margin_top(9);
-    body.append(&stage);
-    let note = wrap("", &["t11", "muted"]);
-    note.set_margin_top(10);
-    note.set_size_request(STAGE.0 as i32, -1);
-    note.set_hexpand(false);
-    body.append(&note);
+    let stage_box = gtk::Overlay::new();
+    stage_box.add_css_class("plan-canvas");
+    stage_box.set_halign(gtk::Align::Start);
+    stage_box.set_valign(gtk::Align::Start);
+    stage_box.set_child(Some(&picture));
+    stage_box.add_overlay(&stage);
+    program.append(&stage_box);
+    top.append(&program);
+    let other = |title: &str, w: i32, h: i32| {
+        let b = vbox(9);
+        let t = label(title, &["t12", "medium", "text2"]);
+        line_height(&t, 15);
+        b.append(&t);
+        let area = gtk::DrawingArea::builder().content_width(w).content_height(h).build();
+        let ov = gtk::Overlay::new();
+        ov.add_css_class("plan-canvas");
+        ov.set_halign(gtk::Align::Start);
+        ov.set_valign(gtk::Align::Start);
+        ov.set_child(Some(&area));
+        let veil = wrap(tr("Not recorded yet: the engine records 16:9 only"), &["t11", "ed-veil"]);
+        veil.set_justify(gtk::Justification::Center);
+        veil.set_halign(gtk::Align::Center);
+        veil.set_valign(gtk::Align::Center);
+        veil.set_size_request(w - 32, -1);
+        ov.add_overlay(&veil);
+        b.append(&ov);
+        (b, area)
+    };
+    let (box_916, vertical) = other(tr("9:16 · Vertical (Shorts, Reels)"), VERTICAL.0, VERTICAL.1);
+    top.append(&box_916);
+    body.append(&top);
+    let bottom = hbox(24);
+    bottom.set_margin_top(24);
+    let (box_11, square) = other(tr("1:1 · Square (feed)"), SQUARE, SQUARE);
+    bottom.append(&box_11);
+    let spec = vbox(0);
+    spec.add_css_class("ed-spec");
+    spec.set_size_request(480, -1);
+    spec.set_hexpand(false);
+    spec.set_valign(gtk::Align::Start);
+    spec.set_margin_top(24);
+    let st = label(tr("Snapping and guides"), &["t12", "medium", "ok-fg"]);
+    line_height(&st, 15);
+    spec.append(&st);
+    for t in [
+        tr("Edges and centres snap within 8 px; coral guides show the safe margin (24 px) and the centre."),
+        tr("Dragging: the source follows the pointer 1:1 and snaps when it comes near a guide (Snapping on)."),
+        tr("Resizing keeps the proportion; Shift frees it, Alt resizes from the centre."),
+        tr("Keyboard: arrows move 1 px, Shift+arrows 10 px; Tab goes through the layers in the list's order."),
+    ] {
+        let l = wrap(t, &["t12", "text2"]);
+        l.set_margin_top(6);
+        spec.append(&l);
+    }
+    bottom.append(&spec);
+    body.append(&bottom);
     main.append(&body);
 
     // ---- inspector (340)
@@ -369,67 +1134,104 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, cursor: gtk::CheckButton) -> (gtk::Box,
     side.add_css_class("dir-side");
     side.set_size_request(340, -1);
     side.set_hexpand(false);
-    let it = label(tr("Layer"), &["t14", "semibold"]);
-    line_height(&it, 17);
-    side.append(&it);
-    let source = label("", &["t11", "muted"]);
-    source.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    source.set_max_width_chars(1);
-    source.set_hexpand(true);
-    source.set_margin_top(3);
-    side.append(&source);
+    let name = label("", &["t14", "semibold"]);
+    line_height(&name, 17);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    name.set_max_width_chars(1);
+    name.set_hexpand(true);
+    side.append(&name);
+    let details = label("", &["t11", "muted"]);
+    line_height(&details, 13);
+    details.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    details.set_max_width_chars(1);
+    details.set_margin_top(3);
+    side.append(&details);
     let inspector = vbox(0);
+    let sections: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
+    let s2 = sections.clone();
+    let (tabs, _) = crate::ui::widgets::segmented(&[tr("Transform"), tr("Crop"), tr("Mask"), tr("Filters")], move |i| {
+        if let Some(w) = s2.borrow().get(i) {
+            w.grab_focus();
+        }
+    });
+    tabs.add_css_class("ed-seg");
+    tabs.set_halign(gtk::Align::Start);
+    tabs.set_margin_top(11);
+    inspector.append(&tabs);
+    let grid2 = |a: (&str, gtk::Widget), b: (&str, gtk::Widget), top: i32| {
+        let r = hbox(8);
+        r.set_margin_top(top);
+        r.append(&labelled(a.0, &a.1));
+        r.append(&labelled(b.0, &b.1));
+        r
+    };
     let tc = caps(tr("Transform"));
     tc.set_margin_top(14);
     inspector.append(&tc);
-    let mut names: Vec<&str> = Placement::ALL.iter().map(|p| tr(p.title())).collect();
-    names.push(tr("Custom"));
-    let placement = gtk::DropDown::from_strings(&names);
-    placement.add_css_class("studio-dd");
-    placement.set_margin_top(8);
-    inspector.append(&placement);
-    let grid = gtk::Grid::builder().row_spacing(5).column_spacing(8).column_homogeneous(true).margin_top(8).build();
-    let make = |max: u32| {
-        let s = gtk::SpinButton::with_range(0.0, f64::from(max), 1.0);
-        s.add_css_class("ed-field");
-        s.set_width_chars(4);
-        s
-    };
-    let fields = [make(CANVAS.0 - 1), make(CANVAS.1 - 1), make(CANVAS.0 * 4), make(CANVAS.1 * 4)];
-    for (i, (t, f)) in ["X", "Y", tr("Width"), tr("Height")].iter().zip(&fields).enumerate() {
-        let c = vbox(4);
-        let l = label(t, &["t11", "muted"]);
-        line_height(&l, 13);
-        c.append(&l);
-        c.append(f);
-        grid.attach(&c, (i % 2) as i32, (i / 2) as i32, 1, 1);
+    let fields = [
+        field(f64::from(CANVAS.0 - 1), 0.0, " px", 150),
+        field(f64::from(CANVAS.1 - 1), 0.0, " px", 150),
+        field(f64::from(CANVAS.0 * 4), MIN_SIDE, " px", 150),
+        field(f64::from(CANVAS.1 * 4), MIN_SIDE, " px", 150),
+    ];
+    inspector.append(&grid2(("X", fields[0].entry.clone().upcast()), ("Y", fields[1].entry.clone().upcast()), 8));
+    inspector.append(&grid2((tr("Width"), fields[2].entry.clone().upcast()), (tr("Height"), fields[3].entry.clone().upcast()), 5));
+    let rotation = field(360.0, -360.0, "°", 150);
+    let mut anchors: Vec<&str> = Placement::ALL.iter().map(|p| tr(p.title())).collect();
+    anchors.push(tr("Custom"));
+    let anchor = gtk::DropDown::from_strings(&anchors);
+    anchor.add_css_class("studio-dd");
+    anchor.set_size_request(150, 30);
+    inspector.append(&grid2((tr("Rotation"), rotation.entry.clone().upcast()), (tr("Anchor"), anchor.clone().upcast()), 5));
+    let cc = caps(tr("Crop"));
+    cc.set_margin_top(17);
+    inspector.append(&cc);
+    let trim = [field(4000.0, 0.0, "", 70), field(4000.0, 0.0, "", 70), field(4000.0, 0.0, "", 70), field(4000.0, 0.0, "", 70)];
+    let trow = hbox(8);
+    trow.set_margin_top(8);
+    for (t, f) in [tr("Top"), tr("Right"), tr("Bottom"), tr("Left")].iter().zip(&trim) {
+        trow.append(&labelled(t, &f.entry));
     }
-    inspector.append(&grid);
-    let oc = caps(tr("Opacity"));
-    oc.set_margin_top(14);
-    inspector.append(&oc);
-    let opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
-    opacity.set_draw_value(true);
-    opacity.set_margin_top(4);
-    inspector.append(&opacity);
-    let actions = hbox(6);
-    actions.set_margin_top(16);
-    let btn = |t: &str, ic: Option<&'static str>| {
+    inspector.append(&trow);
+    let mc = caps(tr("Mask"));
+    mc.set_margin_top(17);
+    inspector.append(&mc);
+    let (mask_seg, masks) = crate::ui::widgets::segmented(&[tr("Rectangle"), tr("Ellipse"), tr("Gradient")], |_| {});
+    mask_seg.add_css_class("ed-seg");
+    mask_seg.set_halign(gtk::Align::Start);
+    mask_seg.set_margin_top(8);
+    masks[0].set_tooltip_text(Some(tr("Click again to round the corners: 0, 6, 12, 24 px")));
+    masks[2].set_tooltip_text(Some(tr("Click again to turn the fade a quarter")));
+    inspector.append(&mask_seg);
+    let frow = hbox(8);
+    frow.set_margin_top(8);
+    let fl = label(tr("Soften the edge"), &["t11", "muted"]);
+    fl.set_size_request(96, -1);
+    fl.set_xalign(0.0);
+    frow.append(&fl);
+    let feather = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
+    feather.set_draw_value(false);
+    feather.set_hexpand(true);
+    frow.append(&feather);
+    inspector.append(&frow);
+    let fc = caps(tr("Filters"));
+    fc.set_margin_top(9);
+    inspector.append(&fc);
+    let filters = vbox(6);
+    filters.set_margin_top(8);
+    inspector.append(&filters);
+    let add_filter = gtk::MenuButton::builder().css_classes(["flat", "ed-add-filter"]).build();
+    {
         let r = hbox(6);
-        if let Some(i) = ic {
-            r.append(&icon(i, 14, &["text2"]));
-        }
-        r.append(&label(t, &["t12"]));
-        gtk::Button::builder().child(&r).css_classes(["studio-btn"]).build()
-    };
-    let up = btn(tr("Up"), None);
-    let down = btn(tr("Down"), None);
-    let remove = btn(tr("Remove"), Some("close"));
-    actions.append(&up);
-    actions.append(&down);
-    actions.append(&spacer());
-    actions.append(&remove);
-    inspector.append(&actions);
+        r.append(&icon("plus", 14, &["text2"]));
+        r.append(&label(tr("Add a filter"), &["t12", "text2"]));
+        add_filter.set_child(Some(&r));
+    }
+    add_filter.set_halign(gtk::Align::Start);
+    add_filter.set_margin_top(6);
+    inspector.append(&add_filter);
+    *sections.borrow_mut() =
+        vec![fields[0].entry.clone().upcast(), trim[0].entry.clone().upcast(), masks[0].clone().upcast(), add_filter.clone().upcast()];
     side.append(&inspector);
     main.append(&side);
     crate::ui::widgets::reflow(&main, 1300, vec![(col.clone().upcast(), 268), (side.clone().upcast(), 340)]);
@@ -444,39 +1246,58 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, cursor: gtk::CheckButton) -> (gtk::Box,
         layer: Cell::new(None),
         changed: RefCell::new(None),
         filling: Cell::new(false),
+        refresh_pending: Cell::new(false),
+        rows_key: RefCell::new(None),
+        undo: RefCell::new(Vec::new()),
+        snap: Cell::new(true),
+        guides: RefCell::new(Vec::new()),
         w: Widgets {
             title,
-            scene_dd,
-            name,
-            remove_scene,
+            subtitle,
+            scene_menu,
+            undo,
             layers,
             add_menu,
             stage,
+            vertical,
+            square,
             inspector,
-            source,
-            placement,
+            name,
+            details,
             fields,
-            opacity,
-            up,
-            down,
-            remove,
-            note,
+            rotation,
+            anchor,
+            trim,
+            masks,
+            feather,
+            filters,
+            add_filter,
         },
     });
+    {
+        let ed = ed.clone();
+        snap.connect_active_notify(move |s| ed.snap.set(s.is_active()));
+    }
     wire(&ed, &root);
     (root, ed)
 }
 
 fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
     let w = &ed.w;
-    // adding a layer: the source picked from the menu, whole canvas for the first, a corner for the next ones
     let group = gtk::gio::SimpleActionGroup::new();
-    let add = gtk::gio::SimpleAction::new("add", Some(glib_str()));
-    {
-        let ed = ed.clone();
-        add.connect_activate(move |_, v| {
+    let action = |name: &str, ty: Option<&glib::VariantTy>, f: OnAction| {
+        let a = gtk::gio::SimpleAction::new(name, ty);
+        a.connect_activate(move |_, v| f(v));
+        group.add_action(&a);
+    };
+    // adding a layer: the source picked; the whole canvas for the first, a corner for the next ones
+    let e = ed.clone();
+    action(
+        "add",
+        Some(glib::VariantTy::STRING),
+        Box::new(move |v| {
             let Some(key) = v.and_then(|v| v.get::<String>()) else { return };
-            let sources = ed.sources.borrow().clone();
+            let sources = e.sources.borrow().clone();
             let source = if let Some(c) = key.strip_prefix("m:") {
                 SceneSource::Monitor { connector: c.to_string() }
             } else if let Some(win) =
@@ -486,49 +1307,53 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             } else {
                 return;
             };
-            let si = ed.scene.get();
-            let added = ed.with(|c| {
-                let s = c.scenes.get_mut(si)?;
+            let si = e.scene.get();
+            let mut added = None;
+            e.change(|c| {
+                let Some(s) = c.scenes.get_mut(si) else { return false };
                 if s.layers.len() >= MAX_LAYERS {
-                    return None;
+                    return false;
                 }
                 let place = if s.layers.is_empty() { Placement::Full.rect() } else { Placement::CornerBottomRight.rect() };
                 s.layers.push(SceneLayer { place, ..full(source) });
-                Some(s.layers.len() - 1)
+                added = Some(s.layers.len() - 1);
+                true
             });
-            if let Some(i) = added {
-                ed.layer.set(Some(i));
-                ed.commit();
+            if added.is_some() {
+                e.layer.set(added);
             }
-        });
-    }
-    group.add_action(&add);
-    root.insert_action_group("ed", Some(&group));
-    {
-        let ed = ed.clone();
-        w.scene_dd.connect_selected_notify(move |dd| {
-            if !ed.filling.get() {
-                ed.show_scene(dd.selected() as usize);
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "scene",
+        Some(glib::VariantTy::INT32),
+        Box::new(move |v| {
+            if let Some(i) = v.and_then(|v| v.get::<i32>()) {
+                e.show_scene(i.max(0) as usize);
             }
-        });
-    }
-    {
-        let ed = ed.clone();
-        w.name.connect_changed(move |e| {
-            let t = e.text().trim().chars().take(60).collect::<String>();
-            if !t.is_empty() {
-                ed.edit_scene(|s| s.name = t);
-            }
-        });
-    }
-    {
-        let ed = ed.clone();
-        w.remove_scene.connect_clicked(move |_| {
-            if !ed.editable.get() {
-                return;
-            }
-            let si = ed.scene.get();
-            let removed = ed.with(|c| {
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "rename-scene",
+        None,
+        Box::new(move |_| {
+            let si = e.scene.get();
+            let now = e.with(|c| c.scenes.get(si).map(|s| s.name.clone())).unwrap_or_default();
+            let e2 = e.clone();
+            let pop = rename_popover(&now, move |t| e2.change(|c| c.scenes.get_mut(si).map(|s| s.name = t).is_some()));
+            let anchor = e.w.title.clone();
+            popup_at(&pop, &anchor, f64::from(anchor.width()) / 2.0, f64::from(anchor.height()));
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "remove-scene",
+        None,
+        Box::new(move |_| {
+            let si = e.scene.get();
+            e.change(|c| {
                 if c.scenes.len() <= 1 || si >= c.scenes.len() {
                     return false;
                 }
@@ -540,27 +1365,76 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
                 }
                 true
             });
-            if removed {
-                ed.scene.set(si.saturating_sub(1));
-                ed.layer.set(None);
-                ed.commit();
+            e.scene.set(si.saturating_sub(1));
+            e.layer.set(None);
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "rename-layer",
+        None,
+        Box::new(move |_| {
+            let Some(li) = e.layer.get() else { return };
+            let n = e.layers().len();
+            let now = e.layers().get(li).map(|l| l.title()).unwrap_or_default();
+            let e2 = e.clone();
+            let pop = rename_popover(&now, move |t| e2.edit_layer(|l| l.name = Some(t)));
+            // the row of layer li (the list runs top to bottom)
+            let mut r = e.w.layers.first_child();
+            for _ in 0..n.saturating_sub(li + 1) {
+                r = r.and_then(|r| r.next_sibling());
             }
-        });
+            if let Some(r) = r {
+                popup_at(&pop, &r, 120.0, 30.0);
+            }
+        }),
+    );
+    for (name, delta) in [("layer-up", 1isize), ("layer-down", -1)] {
+        let e = ed.clone();
+        action(
+            name,
+            None,
+            Box::new(move |_| {
+                if let Some(li) = e.layer.get() {
+                    let to = li as isize + delta;
+                    if to >= 0 && (to as usize) < e.layers().len() {
+                        e.move_layer(li, to as usize);
+                    }
+                }
+            }),
+        );
     }
+    let e = ed.clone();
+    action(
+        "remove-layer",
+        None,
+        Box::new(move |_| {
+            let (si, Some(li)) = (e.scene.get(), e.layer.get()) else { return };
+            e.change(|c| c.scenes.get_mut(si).filter(|s| li < s.layers.len()).map(|s| s.layers.remove(li)).is_some());
+            e.layer.set(None);
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "add-filter",
+        Some(glib::VariantTy::STRING),
+        Box::new(move |v| match v.and_then(|v| v.get::<String>()).as_deref() {
+            Some("chroma") => e.edit_layer(|l| l.chroma_key = Some(ChromaKey { on: true, color: [0, 255, 0], tolerance: 0.32 })),
+            Some("color") => e.edit_layer(|l| l.color = Some(ColorFix { on: true, temperature: 0.0, contrast: 0.0 })),
+            _ => {}
+        }),
+    );
+    root.insert_action_group("ed", Some(&group));
     {
-        let ed = ed.clone();
-        w.placement.connect_selected_notify(move |dd| {
-            if let Some(p) = Placement::ALL.get(dd.selected() as usize) {
-                let r = p.rect();
-                ed.edit_layer(|l| l.place = r);
-            }
-        });
+        let e = ed.clone();
+        w.undo.connect_clicked(move |_| e.undo());
     }
+    // the inspector's fields
     for (i, f) in w.fields.iter().enumerate() {
-        let ed = ed.clone();
-        f.connect_value_changed(move |s| {
-            let v = s.value().max(if i >= 2 { 1.0 } else { 0.0 }) as u32;
-            ed.edit_layer(|l| match i {
+        let e = ed.clone();
+        f.connect(move |v| {
+            let v = v.max(0.0) as u32;
+            e.edit_layer(|l| match i {
                 0 => l.place.x = v,
                 1 => l.place.y = v,
                 2 => l.place.width = v,
@@ -569,97 +1443,306 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         });
     }
     {
-        let ed = ed.clone();
-        w.opacity.connect_value_changed(move |s| {
-            let v = (s.value() / 100.0).clamp(0.0, 1.0) as f32;
-            ed.edit_layer(|l| l.opacity = v);
+        let e = ed.clone();
+        w.rotation.connect(move |v| {
+            let v = v as f32;
+            e.edit_layer(|l| l.rotation = v);
         });
     }
-    // up = towards the top (later in the stack)
-    for (b, delta) in [(&w.up, 1isize), (&w.down, -1)] {
-        let ed = ed.clone();
+    {
+        let e = ed.clone();
+        w.anchor.connect_selected_notify(move |dd| {
+            if let Some(p) = Placement::ALL.get(dd.selected() as usize) {
+                let r = p.rect();
+                e.edit_layer(|l| l.place = r);
+            }
+        });
+    }
+    for (i, f) in w.trim.iter().enumerate() {
+        let e = ed.clone();
+        f.connect(move |v| {
+            let v = v.max(0.0) as u32;
+            e.edit_layer(|l| match i {
+                0 => l.trim.top = v,
+                1 => l.trim.right = v,
+                2 => l.trim.bottom = v,
+                _ => l.trim.left = v,
+            });
+        });
+    }
+    // the mask: a shape picked; the rectangle again rounds its corners, the gradient again turns
+    for (i, b) in w.masks.iter().enumerate() {
+        let e = ed.clone();
         b.connect_clicked(move |_| {
-            let (si, Some(li)) = (ed.scene.get(), ed.layer.get()) else { return };
-            let to = li as isize + delta;
-            let moved = ed.with(|c| {
-                let s = c.scenes.get_mut(si)?;
-                (to >= 0 && (to as usize) < s.layers.len()).then(|| s.layers.swap(li, to as usize))
-            });
-            if moved.is_some() {
-                ed.layer.set(Some(to as usize));
-                ed.commit();
+            if e.filling.get() {
+                return;
             }
-        });
-    }
-    {
-        let ed = ed.clone();
-        w.remove.connect_clicked(move |_| {
-            let (si, Some(li)) = (ed.scene.get(), ed.layer.get()) else { return };
-            if ed.with(|c| c.scenes.get_mut(si).filter(|s| li < s.layers.len()).map(|s| s.layers.remove(li)).is_some()) {
-                ed.layer.set(None);
-                ed.commit();
-            }
-        });
-    }
-    // the stage: the layers as boxes, the picked one outlined; dragging one moves it
-    {
-        let ed2 = ed.clone();
-        w.stage.set_draw_func(move |area, cr, width, height| {
-            let si = ed2.scene.get();
-            let layers = ed2.with(|c| c.scenes.get(si).map(|s| s.layers.clone()).unwrap_or_default());
-            draw_layers(cr, f64::from(width), f64::from(height), &layers, ed2.layer.get(), Some(&area.color()));
-            if layers.is_empty() {
-                let text = area.color();
-                cr.set_source_rgba(f64::from(text.red()), f64::from(text.green()), f64::from(text.blue()), 0.6);
-                cr.set_font_size(13.0);
-                cr.move_to(24.0, f64::from(height) / 2.0);
-                let _ = cr.show_text(tr("This scene is empty: add a layer on the left"));
-            }
-        });
-        let drag = gtk::GestureDrag::new();
-        let start: Rc<Cell<Option<(usize, Rect)>>> = Rc::new(Cell::new(None));
-        {
-            let (ed, start) = (ed.clone(), start.clone());
-            drag.connect_drag_begin(move |_, x, y| {
-                let hit = ed.layer_at(x, y);
-                ed.layer.set(hit);
-                let si = ed.scene.get();
-                start.set(hit.and_then(|i| ed.with(|c| c.scenes.get(si).and_then(|s| s.layers.get(i)).map(|l| (i, l.place)))));
-                ed.refresh();
-            });
-        }
-        {
-            let (ed, start) = (ed.clone(), start.clone());
-            drag.connect_drag_update(move |_, dx, dy| {
-                let Some((i, r)) = start.get() else { return };
-                if !ed.editable.get() {
-                    return;
-                }
-                let (cx, cy) = stage_to_canvas(dx, dy);
-                let si = ed.scene.get();
-                ed.with(|c| {
-                    if let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(i)) {
-                        l.place = moved(r, cx, cy);
+            e.edit_layer(|l| {
+                let f = l.mask.feather();
+                l.mask = match (i, l.mask) {
+                    (0, Mask::Rect { radius, .. }) => {
+                        Mask::Rect { radius: [0, 6, 12, 24].into_iter().find(|r| *r > radius).unwrap_or(0), feather: f }
                     }
-                });
-                ed.w.stage.queue_draw();
+                    (0, _) => Mask::Rect { radius: 0, feather: f },
+                    (1, _) => Mask::Ellipse { feather: f },
+                    (_, Mask::Gradient { angle, .. }) => Mask::Gradient { angle: (angle + 90.0).rem_euclid(360.0), feather: f },
+                    (_, _) => Mask::Gradient { angle: 90.0, feather: f },
+                };
             });
-        }
-        {
-            let ed = ed.clone();
-            drag.connect_drag_end(move |_, _, _| {
-                if start.take().is_some() {
-                    ed.commit();
-                }
-            });
-        }
-        w.stage.add_controller(drag);
+        });
     }
+    {
+        let e = ed.clone();
+        w.feather.connect_value_changed(move |s| {
+            let v = s.value().round() as u32;
+            e.edit_layer(|l| l.mask = l.mask.with_feather(v));
+        });
+    }
+    // the other formats: the scene's middle part in them, under a veil
+    for (area, aspect) in [(&w.vertical, 9.0 / 16.0), (&w.square, 1.0)] {
+        let e = ed.clone();
+        area.set_draw_func(move |_, cr, width, height| {
+            let (wd, ht) = (f64::from(width), f64::from(height));
+            let cw = f64::from(CANVAS.1) * aspect;
+            let k = ht / f64::from(CANVAS.1);
+            cr.save().ok();
+            cr.translate(-(f64::from(CANVAS.0) - cw) / 2.0 * k, 0.0);
+            draw_layers(cr, f64::from(CANVAS.0) * k, ht, &e.layers(), None, None);
+            cr.restore().ok();
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
+            cr.rectangle(0.0, 0.0, wd, ht);
+            let _ = cr.fill();
+        });
+    }
+    wire_stage(ed);
+    // the keyboard: arrows nudge, Tab goes through the layers, Delete removes, Ctrl+Z undoes, Ctrl+↑/↓ reorders
+    let keys = gtk::EventControllerKey::new();
+    let e = ed.clone();
+    keys.connect_key_pressed(move |_, key, _, state| {
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        let step = if shift { 10.0 } else { 1.0 };
+        let n = e.layers().len();
+        match key {
+            gdk::Key::z if ctrl => e.undo(),
+            gdk::Key::Up if ctrl => {
+                let _ = e.w.layers.activate_action("ed.layer-up", None);
+            }
+            gdk::Key::Down if ctrl => {
+                let _ = e.w.layers.activate_action("ed.layer-down", None);
+            }
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab if n > 0 => {
+                // the list's order is top to bottom: the last layer first
+                let at = e.layer.get().map(|i| n - 1 - i);
+                let back = key == gdk::Key::ISO_Left_Tab || shift;
+                let next = match at {
+                    None => 0,
+                    Some(a) if back => (a + n - 1) % n,
+                    Some(a) => (a + 1) % n,
+                };
+                e.pick(Some(n - 1 - next));
+            }
+            gdk::Key::Delete | gdk::Key::BackSpace => {
+                let _ = e.w.layers.activate_action("ed.remove-layer", None);
+            }
+            gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down => {
+                let (dx, dy) = match key {
+                    gdk::Key::Left => (-step, 0.0),
+                    gdk::Key::Right => (step, 0.0),
+                    gdk::Key::Up => (0.0, -step),
+                    _ => (0.0, step),
+                };
+                e.edit_layer(|l| l.place = move_rect(l.place, dx, dy, None, 0.0).0);
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    w.stage.add_controller(keys);
 }
 
-fn glib_str() -> &'static gtk::glib::VariantTy {
-    gtk::glib::VariantTy::STRING
+/// A popover asking for a new name; `done` gets it (trimmed, at most 60 characters, not empty).
+fn rename_popover(now: &str, done: impl Fn(String) + 'static) -> gtk::Popover {
+    let pop = gtk::Popover::new();
+    let entry = gtk::Entry::builder().text(now).css_classes(["ed-field"]).width_chars(24).build();
+    let p2 = pop.clone();
+    entry.connect_activate(move |en| {
+        let t: String = en.text().trim().chars().take(60).collect();
+        if !t.is_empty() {
+            done(t);
+        }
+        p2.popdown();
+    });
+    pop.set_child(Some(&entry));
+    pop
 }
+
+/// The stage: the layers drawn (the picked one with its handles and its size), the guides caught while dragging; a
+/// click picks, dragging moves or resizes.
+fn wire_stage(ed: &Rc<Editor>) {
+    let w = &ed.w;
+    let e = ed.clone();
+    w.stage.set_draw_func(move |area, cr, width, height| {
+        let (wd, ht) = (f64::from(width), f64::from(height));
+        let layers = e.layers();
+        let picked = e.layer.get();
+        let text = area.color();
+        draw_layers(cr, wd, ht, &layers, picked, Some(&text));
+        if layers.is_empty() {
+            cr.set_source_rgba(f64::from(text.red()), f64::from(text.green()), f64::from(text.blue()), 0.6);
+            cr.set_font_size(13.0);
+            cr.move_to(24.0, ht / 2.0);
+            let _ = cr.show_text(tr("This scene is empty: add a screen or a window with + in the layers"));
+        }
+        let k = wd / f64::from(CANVAS.0);
+        // the guides caught while dragging (coral)
+        cr.set_source_rgb(0.937, 0.635, 0.651);
+        cr.set_line_width(1.0);
+        for g in e.guides.borrow().iter() {
+            match *g {
+                Guide::V(x) => {
+                    let x = (x * k).round() - 0.5;
+                    cr.move_to(x, 0.0);
+                    cr.line_to(x, ht);
+                }
+                Guide::H(y) => {
+                    let y = (y * k).round() - 0.5;
+                    cr.move_to(0.0, y);
+                    cr.line_to(wd, y);
+                }
+            }
+            let _ = cr.stroke();
+        }
+        // the picked layer: its handles and its size
+        let Some(l) = picked.and_then(|i| layers.get(i)) else { return };
+        let b = (f64::from(l.place.x) * k, f64::from(l.place.y) * k, f64::from(l.place.width) * k, f64::from(l.place.height) * k);
+        if !l.visible {
+            cr.set_source_rgb(0.647, 0.631, 0.886);
+            cr.set_dash(&[4.0, 3.0], 0.0);
+            cr.rectangle(b.0 + 0.5, b.1 + 0.5, b.2 - 1.0, b.3 - 1.0);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+            return;
+        }
+        if l.rotation == 0.0 {
+            for h in Handle::ALL {
+                let (hx, hy) = h.at(b);
+                cr.rectangle((hx - 4.0).round(), (hy - 4.0).round(), 8.0, 8.0);
+                cr.set_source_rgb(0.863, 0.827, 0.827);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgb(0.647, 0.631, 0.886);
+                cr.set_line_width(1.0);
+                let _ = cr.stroke();
+            }
+        }
+        let snapped = !e.guides.borrow().is_empty();
+        let size = if snapped {
+            trf("{w} × {h} · snapped", &[("w", l.place.width.to_string()), ("h", l.place.height.to_string())])
+        } else {
+            format!("{} × {}", l.place.width, l.place.height)
+        };
+        cr.set_font_size(11.0);
+        let tw = cr.text_extents(&size).map(|t| t.x_advance()).unwrap_or(80.0);
+        let (bw, bh) = (tw + 12.0, 17.0);
+        let bx = (b.0 + b.2 - bw).clamp(0.0, (wd - bw).max(0.0));
+        let by = if b.1 - bh - 9.0 >= 0.0 { b.1 - bh - 9.0 } else { (b.1 + b.3 + 9.0).min(ht - bh) };
+        cr.set_source_rgb(0.937, 0.635, 0.651);
+        cr.rectangle(bx, by, bw, bh);
+        let _ = cr.fill();
+        cr.set_source_rgb(0.110, 0.114, 0.141);
+        cr.move_to(bx + 6.0, by + 12.5);
+        let _ = cr.show_text(&size);
+    });
+    // what a drag holds: the layer, its place when it began, the handle (None: moving); the collection before it
+    let start: Rc<Cell<DragStart>> = Rc::new(Cell::new(None));
+    let before: Rc<RefCell<Option<Collection>>> = Rc::new(RefCell::new(None));
+    let drag = gtk::GestureDrag::new();
+    {
+        let (e, start, before) = (ed.clone(), start.clone(), before.clone());
+        drag.connect_drag_begin(move |_, x, y| {
+            e.w.stage.grab_focus();
+            let handle = e.handle_at(x, y);
+            let hit = if handle.is_some() { e.layer.get() } else { e.layer_at(x, y) };
+            if e.layer.get() != hit {
+                e.pick(hit);
+            }
+            let si = e.scene.get();
+            start.set(hit.and_then(|i| e.with(|c| c.scenes.get(si).and_then(|s| s.layers.get(i)).map(|l| (i, l.place, handle)))));
+            *before.borrow_mut() = Some(e.with(|c| c.clone()));
+        });
+    }
+    {
+        let (e, start) = (ed.clone(), start.clone());
+        drag.connect_drag_update(move |g, dx, dy| {
+            let Some((i, r, handle)) = start.get() else { return };
+            if !e.editable.get() {
+                return;
+            }
+            let state = g.current_event_state();
+            let (cx, cy) = stage_to_canvas(dx, dy);
+            let si = e.scene.get();
+            let others: Vec<Rect> = e.layers().iter().enumerate().filter(|(j, l)| *j != i && l.visible).map(|(_, l)| l.place).collect();
+            let (place, guides) = match handle {
+                Some(h) => {
+                    let free = state.contains(gdk::ModifierType::SHIFT_MASK);
+                    let centred = state.contains(gdk::ModifierType::ALT_MASK);
+                    (resize_rect(r, h, cx, cy, free, centred), Vec::new())
+                }
+                None => {
+                    let lines = snap_lines(&others);
+                    let thr = SNAP_PX * f64::from(CANVAS.0) / STAGE.0;
+                    move_rect(r, cx, cy, e.snap.get().then_some(&lines), thr)
+                }
+            };
+            e.with(|c| {
+                if let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(i)) {
+                    l.place = place;
+                }
+            });
+            *e.guides.borrow_mut() = guides;
+            e.w.stage.queue_draw();
+        });
+    }
+    {
+        let e = ed.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            e.guides.borrow_mut().clear();
+            let was = before.borrow_mut().take();
+            if let (Some((i, r, _)), Some(was)) = (start.take(), was) {
+                let now = e.layers().get(i).map(|l| l.place);
+                if now.is_some_and(|p| p != r) && e.editable.get() {
+                    e.push_undo(was);
+                    e.keep();
+                    return;
+                }
+            }
+            e.w.stage.queue_draw();
+        });
+    }
+    w.stage.add_controller(drag);
+}
+
+/// The page's rules.
+pub const CSS: &str = r#"
+.ed-row { border-radius: 4px; }
+.ed-stage { padding-top: 16px; }
+.ed-row:hover { background: alpha(@k_raised, 0.5); }
+.ed-row.on { background: alpha(@k_accent, 0.16); }
+.ed-row.hidden label { color: @k_muted; }
+button.ed-eye { padding: 0; min-width: 14px; min-height: 14px; background: transparent; border: none; box-shadow: none; }
+.segmented.ed-seg { padding: 1px 2px; background: @k_sunken; }
+.segmented.ed-seg button { min-height: 24px; padding: 0 10px; font-size: 11px; }
+.ed-tool { min-height: 30px; padding: 0 10px; background: @k_surface; border: 1px solid @k_border; border-radius: 4px; }
+.ed-chip { min-height: 32px; padding: 0 8px; background: @k_control2; border-radius: 4px; }
+button.ed-undo { min-height: 32px; padding: 0 10px; }
+menubutton.ed-scene-menu > button, menubutton.ed-add > button { padding: 2px; min-height: 0; min-width: 0; }
+menubutton.ed-add-filter > button { min-height: 28px; padding: 0 10px; }
+.dir-side entry.ed-field { min-height: 28px; padding: 0 10px; background: @k_field; border: 1px solid @k_border; border-radius: 4px; box-shadow: none; }
+menubutton.ed-add-filter > button { background: transparent; border: none; box-shadow: none; }
+.ed-filter { padding: 0 12px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
+.ed-spec { padding: 15px; background: @k_surface; border: 1px solid @k_border; border-radius: 6px; }
+.ed-veil { color: #ffffff; }
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -670,11 +1753,75 @@ mod tests {
         assert_eq!(stage_to_canvas(760.0, 428.0), (1920.0, 1080.0));
         assert_eq!(stage_to_canvas(380.0, 214.0), (960.0, 540.0));
         let r = Rect { x: 100, y: 100, width: 480, height: 270 };
-        assert_eq!(moved(r, 50.0, -20.0), Rect { x: 150, y: 80, ..r });
+        assert_eq!(move_rect(r, 50.0, -20.0, None, 0.0).0, Rect { x: 150, y: 80, ..r });
         // far to the left or up: kept at the edge (no negative place)
-        assert_eq!(moved(r, -5000.0, -5000.0), Rect { x: 0, y: 0, ..r });
+        assert_eq!(move_rect(r, -5000.0, -5000.0, None, 0.0).0, Rect { x: 0, y: 0, ..r });
         // far to the right: a quarter of it stays on the canvas
-        assert_eq!(moved(r, 5000.0, 5000.0), Rect { x: 1920 - 120, y: (1080.0f64 - 270.0 * 0.25).round() as u32, ..r });
-        assert!(contains(r, 100.0, 100.0) && !contains(r, 580.0, 100.0));
+        assert_eq!(move_rect(r, 5000.0, 5000.0, None, 0.0).0, Rect { x: 1920 - 120, y: (1080.0f64 - 270.0 * 0.25).round() as u32, ..r });
+    }
+
+    #[test]
+    fn a_moved_layer_snaps_to_the_margin_the_centre_and_the_other_layers() {
+        let r = Rect { x: 100, y: 100, width: 480, height: 270 };
+        let lines = snap_lines(&[Rect { x: 1000, y: 600, width: 200, height: 100 }]);
+        // its right edge 10 px short of the safe margin (1920 − 24): caught there
+        let (m, g) = move_rect(r, 1896.0 - 580.0 - 10.0, 0.0, Some(&lines), 20.0);
+        assert_eq!(m.x + m.width, 1896);
+        assert_eq!(g, vec![Guide::V(1896.0)]);
+        // its centre near the canvas' centre: caught there, both ways
+        let (m, g) = move_rect(r, 960.0 - 340.0 + 5.0, 540.0 - 235.0 - 6.0, Some(&lines), 20.0);
+        assert_eq!((m.x + m.width / 2, m.y + m.height / 2), (960, 540));
+        assert_eq!(g, vec![Guide::V(960.0), Guide::H(540.0)]);
+        // its top near another layer's bottom (700)
+        let (m, _) = move_rect(r, 0.0, 700.0 - 100.0 + 4.0, Some(&lines), 20.0);
+        assert_eq!(m.y, 700);
+        // far from everything: no guide; snapping off: none either
+        assert!(move_rect(r, 37.0, 0.0, Some(&lines), 20.0).1.is_empty());
+        assert!(move_rect(r, 1896.0 - 580.0 - 10.0, 0.0, None, 20.0).1.is_empty());
+    }
+
+    #[test]
+    fn resizing_keeps_the_proportion_frees_it_and_grows_from_the_centre() {
+        let r = Rect { x: 100, y: 100, width: 400, height: 200 };
+        // bottom-right corner: wider by 100, the proportion kept (2:1)
+        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, false, false), Rect { x: 100, y: 100, width: 500, height: 250 });
+        // with Shift: only what was dragged
+        assert_eq!(resize_rect(r, Handle::BottomRight, 100.0, 0.0, true, false), Rect { x: 100, y: 100, width: 500, height: 200 });
+        // the top-left corner: the bottom-right one stays
+        assert_eq!(resize_rect(r, Handle::TopLeft, -40.0, 0.0, false, false), Rect { x: 60, y: 80, width: 440, height: 220 });
+        // an edge: one side only
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 30.0, false, false), Rect { x: 100, y: 100, width: 450, height: 200 });
+        // Alt: both sides, around the centre
+        assert_eq!(resize_rect(r, Handle::Right, 50.0, 0.0, false, true), Rect { x: 50, y: 100, width: 500, height: 200 });
+        // never smaller than 16 px, never left of the canvas
+        assert_eq!(resize_rect(r, Handle::Right, -1000.0, 0.0, true, false).width, 16);
+        let l = resize_rect(r, Handle::Left, -500.0, 0.0, true, false);
+        assert_eq!((l.x, l.x + l.width), (0, 500));
+    }
+
+    #[test]
+    fn a_turned_layer_is_hit_where_it_is_drawn() {
+        let mut l = full(SceneSource::Monitor { connector: "DP-1".into() });
+        l.place = Rect { x: 800, y: 440, width: 320, height: 200 };
+        assert!(hits(&l, 960.0, 540.0) && hits(&l, 1110.0, 540.0));
+        l.rotation = 90.0;
+        // turned a quarter: 200 wide and 320 tall around the same centre
+        assert!(!hits(&l, 1110.0, 540.0));
+        assert!(hits(&l, 960.0, 690.0));
+    }
+
+    #[test]
+    fn numbers_read_and_write_as_the_design_writes_them() {
+        assert_eq!(grouped(1484), "1.484");
+        assert_eq!(grouped(812), "812");
+        assert_eq!(grouped(1_234_567), "1.234.567");
+        assert_eq!(grouped(-4), "−4");
+        assert_eq!(parse_number("1.484 px"), Some(1484.0));
+        assert_eq!(parse_number("−12°"), Some(-12.0));
+        assert_eq!(parse_number("px"), None);
+        assert_eq!(signed(6.0), "+6");
+        assert_eq!(signed(-4.0), "−4");
+        assert_eq!(arrow(90.0), "↓");
+        assert_eq!(arrow(0.0), "→");
     }
 }

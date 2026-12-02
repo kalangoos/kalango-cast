@@ -1151,7 +1151,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         } else if s == Section::Director {
             stack.add_named(&page_scroll(&crate::director::page()), Some(s.key()));
         } else if s == Section::SceneEditor {
-            let (page, ed) = crate::scene_editor::page(scenes_state.clone(), cursor_check.clone());
+            let (page, ed) = crate::scene_editor::page(scenes_state.clone());
             stack.add_named(&page_scroll(&page), Some(s.key()));
             scene_editor = Some(ed);
         } else if s == Section::Captions {
@@ -1361,8 +1361,6 @@ button.studio-btn.swap:not(:disabled) { background: @k_accent; color: @k_accent_
 .scenes dropdown { margin: 0 8px; }
 .scenes dropdown > button { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; box-shadow: none; }
 .scene-air { font-size: 10px; font-weight: 700; color: @k_coral; }
-togglebutton.ed-layer-btn, button.ed-layer-btn { padding: 0; margin: 0; border-radius: 4px; background: transparent; border: none; box-shadow: none; }
-togglebutton.ed-layer-btn:checked { background: @k_control2; }
 .ed-layers dropdown > button, .dir-side dropdown > button { min-height: 28px; padding: 0 10px; border-radius: 4px; background: @k_field; border: 1px solid @k_border; box-shadow: none; }
 .studio-chip { min-height: 22px; padding: 0 8px; border-radius: 4px; background: @k_control; }
 button.studio-btn.square32 { min-width: 32px; min-height: 32px; padding: 0; background: transparent; border: none; }
