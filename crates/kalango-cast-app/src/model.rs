@@ -77,6 +77,8 @@ pub struct DialogKeys {
 /// view, whatever the length of the full description below.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestFacts {
+    /// Who asks (the executable and pid the service sees at the other end of the connection).
+    pub program: String,
     pub source: String,
     pub desktop_audio: String,
     pub mic: String,

@@ -1060,7 +1060,7 @@ struct DialogParts {
     deny: gtk::Button,
     allow: gtk::Button,
     countdown: gtk::Label,
-    /// The values of the facts kept in view (microphone, computer sound, source, file), in that order.
+    /// The values of the facts kept in view (program, microphone, computer sound, source, file), in that order.
     #[cfg_attr(not(test), allow(dead_code))]
     facts: Vec<gtk::Label>,
     /// The service's whole description, which scrolls in its own box.
@@ -1125,7 +1125,14 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool) -> DialogPa
     match facts {
         Some(f) => {
             let grid = gtk::Grid::builder().row_spacing(4).column_spacing(10).css_classes(["approve-facts"]).build();
-            let rows = [(tr("Microphone"), &f.mic), (tr("Desktop sound"), &f.desktop_audio), (tr("Source"), &f.source), (tr("File"), &f.file)];
+            // who asks first (the person tells their own terminal from another program), then what is captured
+            let rows = [
+                (tr("Program"), &f.program),
+                (tr("Microphone"), &f.mic),
+                (tr("Desktop sound"), &f.desktop_audio),
+                (tr("Source"), &f.source),
+                (tr("File"), &f.file),
+            ];
             for (row, (key, value)) in rows.into_iter().enumerate() {
                 let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();
                 let v = gtk::Label::builder()
@@ -1304,6 +1311,7 @@ mod tests {
     fn the_facts_stay_in_view() {
         let long = |n: usize| format!("\"{}\"", "\\\\".repeat(n));
         let facts = RequestFacts {
+            program: format!("{} (pid 4194304)", long(200)),
             source: format!("janela 7 ({}: {})", long(200), long(200)),
             desktop_audio: long(200),
             mic: long(200),
@@ -1333,7 +1341,7 @@ mod tests {
         }
         let (w, h) = (parts.window.width() as f32, parts.window.height() as f32);
         assert!(w > 0.0 && h > 0.0, "laid out");
-        assert_eq!(parts.facts.len(), 4);
+        assert_eq!(parts.facts.len(), 5);
         let in_view = |widget: &gtk::Widget, what: &str| {
             let b = widget.compute_bounds(&parts.window).unwrap_or_else(|| panic!("{what}: no bounds"));
             assert!(b.width() > 0.0 && b.height() > 0.0, "{what} is drawn");
@@ -1343,7 +1351,7 @@ mod tests {
             );
             b
         };
-        for (value, name) in parts.facts.iter().zip(["microphone", "computer sound", "source", "file"]) {
+        for (value, name) in parts.facts.iter().zip(["program", "microphone", "computer sound", "source", "file"]) {
             assert!(!value.is_ancestor(&parts.details), "the {name} is not in the scrolling box");
             let b = in_view(value.upcast_ref(), name);
             // one line (the rest is cut with "…", the whole is in the description)

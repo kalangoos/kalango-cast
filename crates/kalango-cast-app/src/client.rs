@@ -264,6 +264,7 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
                 request_id: p["request_id"].as_str()?.to_string(),
                 what: p["what"].as_str()?.to_string(),
                 facts: p["facts"].is_object().then(|| RequestFacts {
+                    program: p["facts"]["program"].as_str().unwrap_or_default().to_string(),
                     source: p["facts"]["source"].as_str().unwrap_or_default().to_string(),
                     desktop_audio: p["facts"]["desktop_audio"].as_str().unwrap_or_default().to_string(),
                     mic: p["facts"]["mic"].as_str().unwrap_or_default().to_string(),

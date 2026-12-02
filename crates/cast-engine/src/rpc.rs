@@ -342,6 +342,9 @@ pub enum Event {
 /// what is captured (the source, the computer's sound, the microphone) and the file. Escaped like the description.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
+    /// Who asks: the program at the other end of the connection, by its executable as the kernel says
+    /// (`/proc/<pid>/exe`, never a name the program set) and pid; the window says it is Kalango Cast.
+    pub program: String,
     pub source: String,
     pub desktop_audio: String,
     pub mic: String,
@@ -1049,6 +1052,21 @@ fn requester_of(ctx: Option<&ConnCtx>) -> Option<(u32, u64)> {
     }
 }
 
+/// Who `requester` is, for the person: the executable the kernel says it runs (`/proc/<pid>/exe`, quoted; never its
+/// `comm` or arguments, which it sets itself) and its pid, kept only if the process is still that one after the read
+/// (same start); the window, "Kalango Cast"; a process that cannot be told, "an unknown program".
+fn program_of(requester: Option<(u32, u64)>, window: bool) -> String {
+    let Some((pid, start)) = requester.filter(|(pid, _)| *pid > 0) else { return tr("an unknown program").to_string() };
+    if window {
+        return trf("Kalango Cast (pid {pid})", &[("pid", pid.to_string())]);
+    }
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().filter(|_| process_start(pid) == Some(start));
+    match exe {
+        Some(exe) => trf("{exe} (pid {pid})", &[("exe", quote_short(&exe.to_string_lossy())), ("pid", pid.to_string())]),
+        None => trf("an unknown program (pid {pid})", &[("pid", pid.to_string())]),
+    }
+}
+
 /// When process `pid` started (clock ticks since boot, `/proc/<pid>/stat`'s 22nd field).
 fn process_start(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -1087,7 +1105,8 @@ fn no_handler() -> RpcError {
 fn event_json(e: &Event) -> Value {
     match e {
         Event::ConsentRequested { what, facts, token, request_id, ttl } => {
-            let facts = json!({"source": facts.source, "desktop_audio": facts.desktop_audio, "mic": facts.mic, "file": facts.file});
+            let facts =
+                json!({"program": facts.program, "source": facts.source, "desktop_audio": facts.desktop_audio, "mic": facts.mic, "file": facts.file});
             json!({"type": "consent_requested", "request_id": request_id, "what": what, "facts": facts, "token": token, "ttl_s": ttl.as_secs()})
         }
         Event::ConsentSuperseded { request_id } => json!({"type": "consent_superseded", "request_id": request_id}),
@@ -1298,6 +1317,7 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>) -> Facts {
         ),
     };
     Facts {
+        program: String::new(),
         source,
         desktop_audio: audio_text(&o.desktop_audio),
         mic: audio_text(&o.mic),
@@ -1313,7 +1333,7 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool) 
         (false, true) => tr("refused: the file already exists"),
         (false, false) => tr("new file"),
     };
-    let Facts { source, desktop_audio, mic, file } = facts_of(o, window);
+    let Facts { source, desktop_audio, mic, file, .. } = facts_of(o, window);
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
         cast_core::VideoCodec::Hevc => "HEVC",
@@ -1636,7 +1656,12 @@ impl Daemon {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
                 let requester = requester_of(ctx);
-                let shown_id = params.get("request_id").and_then(Value::as_str);
+                // a request_id is text or nothing at all (anything else is refused, never taken for "none")
+                let shown_id = match params.get("request_id") {
+                    None => None,
+                    Some(Value::String(id)) => Some(id.as_str()),
+                    Some(_) => return Err((-32602, format!("request_id: {}", tr("expected text")))),
+                };
                 // a flood, a made-up request_id, a request that may not replace the held one: refused here, cheaply,
                 // before the compositor is asked anything (two starts never decide at once; the lock is held only
                 // while deciding, never while the compositor, PipeWire or the file system are asked)
@@ -1667,7 +1692,9 @@ impl Daemon {
                         let shown = window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
                         // whether it would replace a recording: asked of the file system with a deadline
                         let exists = self.exists_within(&o.path, self.is_window(requester))?;
-                        (describe_with(&o, shown, exists), facts_of(&o, shown))
+                        let mut facts = facts_of(&o, shown);
+                        facts.program = program_of(requester, self.is_window(requester));
+                        (describe_with(&o, shown, exists), facts)
                     }
                 };
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
@@ -3954,6 +3981,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The dialog says who asks, from what the kernel says of the process at the other end: its executable
+    /// (`/proc/<pid>/exe`, never a name it set) and pid; the window is "Kalango Cast"; a process that cannot be told is
+    /// "an unknown program". A `request_id` that is not text is refused, never taken for none.
+    #[test]
+    fn the_dialog_says_which_program_asks_and_a_request_id_is_text() {
+        let dir = scratch("who-asks");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let (d, log) = daemon(Consent::Ask);
+        let d = Arc::new(d);
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        assert_eq!(request(&sock, "record.start", start_params(&dir.join("a.mp4"))).unwrap()["error"]["code"], CONSENT_REQUIRED);
+        let program = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { facts, .. }) => facts.program.clone(),
+            other => panic!("{other:?}"),
+        };
+        let me = std::process::id();
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        assert_eq!(program(&log), trf("{exe} (pid {pid})", &[("exe", quote_short(&exe.to_string_lossy())), ("pid", me.to_string())]));
+        // a process that cannot be told (no such pid now)
+        let (ghost, _g) = conn(1, my_uid());
+        call_from(&d, &ghost, "record.start", start_params(&dir.join("b.mp4")));
+        assert_eq!(program(&log), trf("an unknown program (pid {pid})", &[("pid", "10001".into())]));
+        assert_eq!(program_of(None, false), tr("an unknown program"));
+        assert_eq!(program_of(Some((42, 1)), true), trf("Kalango Cast (pid {pid})", &[("pid", "42".into())]));
+        // a pid given to another process since (another start) is not told as the one that asked
+        let start = process_start(me).unwrap();
+        assert_eq!(program_of(Some((me, start + 1)), false), trf("an unknown program (pid {pid})", &[("pid", me.to_string())]));
+        // request_id: text or nothing
+        for bad in [json!(7), json!(null), json!(["x"]), json!({"id": "x"}), json!(true)] {
+            let mut p = start_params(&dir.join("c.mp4"));
+            p["request_id"] = bad.clone();
+            let r = call_from(&d, &ghost, "record.start", p);
+            assert_eq!(r["error"]["code"], -32602, "{bad}: {r}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A request that names a `request_id` is that request or nothing: a made-up id (or one of a request that is gone) is
     /// refused at once, before the compositor is asked, and is never a new question; asking again for the held request
     /// does not ask the compositor again either (it was described when it was asked).
@@ -4506,7 +4572,13 @@ mod tests {
         // what is captured, apart, for the window to keep in view (the same words as the description)
         assert_eq!(
             ev["facts"],
-            json!({"source": trf("monitor {name}", &[("name", "\"DP-1\"".into())]), "desktop_audio": tr("ON — the default device"), "mic": tr("ON — the default device"), "file": "\"a.mp4\""})
+            json!({
+                "program": tr("an unknown program"),
+                "source": trf("monitor {name}", &[("name", "\"DP-1\"".into())]),
+                "desktop_audio": tr("ON — the default device"),
+                "mic": tr("ON — the default device"),
+                "file": "\"a.mp4\""
+            })
         );
         let what = ev["what"].as_str().unwrap();
         for key in ["source", "desktop_audio", "mic", "file"] {
