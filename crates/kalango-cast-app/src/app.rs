@@ -267,7 +267,7 @@ fn build(application: &gtk::Application) {
     let link = client::spawn_events(socket.clone(), tx.clone(), secret.clone());
     let w = crate::studio::build_widgets(application);
     let app = Rc::new(App {
-        model: RefCell::new(Model::default()),
+        model: RefCell::new(Model { profile: crate::first_use::saved_profile().unwrap_or(Profile::Work), ..Model::default() }),
         w,
         st: RefCell::new(UiState {
             selected: None,
@@ -497,6 +497,8 @@ impl App {
         }
         if profile_changed {
             self.apply_profile_switches();
+            // kept for the next time the window opens (the first use's choice too)
+            crate::first_use::save_profile(self.model.borrow().profile);
         }
         self.render();
         for e in effects {

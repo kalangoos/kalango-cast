@@ -12,13 +12,59 @@ use gtk::prelude::*;
 use crate::model::Profile;
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
-/// The file that says the first use is done (`$XDG_CONFIG_HOME/kalango/cast/primeiro-uso.feito`).
-fn done_marker() -> Option<PathBuf> {
+/// The app's settings folder (`$XDG_CONFIG_HOME/kalango/cast`).
+fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("kalango").join("cast").join("primeiro-uso.feito"))
+    Some(base.join("kalango").join("cast"))
+}
+
+/// The file that says the first use is done (`$XDG_CONFIG_HOME/kalango/cast/primeiro-uso.feito`).
+fn done_marker() -> Option<PathBuf> {
+    Some(config_dir()?.join("primeiro-uso.feito"))
+}
+
+/// The file that keeps the profile the person chose (`$XDG_CONFIG_HOME/kalango/cast/perfil`: its key).
+fn profile_file() -> Option<PathBuf> {
+    Some(config_dir()?.join("perfil"))
+}
+
+fn profile_key(p: Profile) -> &'static str {
+    match p {
+        Profile::Gamer => "gamer",
+        Profile::Work => "trabalho",
+        Profile::Podcast => "podcast",
+    }
+}
+
+/// The profile kept in `path`, if it holds one.
+fn read_profile(path: &std::path::Path) -> Option<Profile> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Profile::ALL.into_iter().find(|p| profile_key(*p) == text.trim())
+}
+
+/// Keeps `p` in `path` (the folder made when missing).
+fn write_profile(path: &std::path::Path, p: Profile) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, format!("{}\n", profile_key(p)))
+}
+
+/// The profile the person chose last (on first use or since), if any.
+pub fn saved_profile() -> Option<Profile> {
+    read_profile(&profile_file()?)
+}
+
+/// Keeps the profile the person chose, for the next time the window opens.
+pub fn save_profile(p: Profile) {
+    if let Some(f) = profile_file() {
+        if let Err(e) = write_profile(&f, p) {
+            crate::say!("kalango-cast-app: {}: {e}", f.display());
+        }
+    }
 }
 
 /// Whether the window opens on the first use (`$KALANGO_CAST_PRIMEIRO_USO=1` forces it, for captures).
@@ -512,3 +558,24 @@ button.first-secondary { min-height: 36px; padding: 0 12px 0 10px; border-radius
 .first-measure { padding: 12px 16px; border-radius: 8px; background: @k_sunken; border: 1px solid @k_border; }
 .first-measure-value { font-size: 18px; font-weight: 600; color: @k_text; }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The profile chosen (on first use or later) is kept and read back; anything else in the file is no profile.
+    #[test]
+    fn the_chosen_profile_is_kept() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-profile", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("kalango").join("cast").join("perfil");
+        assert_eq!(read_profile(&f), None, "nothing chosen yet");
+        for p in Profile::ALL {
+            write_profile(&f, p).unwrap();
+            assert_eq!(read_profile(&f), Some(p));
+        }
+        std::fs::write(&f, "cinema\n").unwrap();
+        assert_eq!(read_profile(&f), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
