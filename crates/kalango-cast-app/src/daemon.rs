@@ -120,6 +120,10 @@ impl Service {
         let binary = binary.ok_or_else(|| tr("kalango-castd was not found: install it next to this app or set KALANGO_CASTD").to_string())?;
         let mut cmd = Command::new(binary);
         cmd.arg("--socket").arg(socket).stdout(Stdio::null());
+        // a process group of its own: the terminal the app was started from closing (SIGHUP to the app's group) or a
+        // Ctrl+C there reaches the app, which finishes the recording and then stops this service; never the service
+        // alone, mid-recording
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         // its messages go to a file the person owns, next to the socket's folder (never to a terminal we do not own)
         match log_file(socket) {
             Some(f) => cmd.stderr(Stdio::from(f)),

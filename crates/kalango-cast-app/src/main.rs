@@ -1,5 +1,15 @@
 //! Kalango Cast's app: the studio window of the recording engine (`kalango-castd`).
 
+/// Writes a line on stderr and ignores a failure: the terminal the app was started from may be gone (EIO), and that
+/// must never panic the app (a recording is being finished).
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+pub(crate) use say;
+
 mod add_source;
 mod after_recording;
 mod app;

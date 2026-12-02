@@ -263,7 +263,7 @@ fn install_shortcuts(st: &Rc<Studio>) {
                 if ok {
                     std::thread::spawn(|| {
                         if let Err(e) = crate::iso::save_replay() {
-                            eprintln!("{e}");
+                            crate::say!("{e}");
                         }
                     });
                 }

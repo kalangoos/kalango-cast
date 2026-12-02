@@ -20,16 +20,18 @@ macro_rules! say {
     }};
 }
 
-/// Blocks SIGINT/SIGTERM in this thread (and the threads it starts afterwards), to wait for them with sigwait. One that
-/// whoever started us ignores (the SIGINT of a service a script put in the background) is left alone and stays ignored:
-/// blocked, the kernel would keep it pending (a blocked signal is never dropped) and the service would end on it.
+/// Blocks SIGINT, SIGTERM and SIGHUP (the terminal it runs in closing) in this thread (and the threads it starts
+/// afterwards), to wait for them with sigwait: each one ends the service cleanly (the recording finished, the socket
+/// removed), where SIGHUP used to kill it mid-recording. One that whoever started us ignores (nohup's SIGHUP, the SIGINT of
+/// a service a script put in the background) is left alone and stays ignored: blocked, the kernel would keep it pending
+/// (a blocked signal is never dropped) and the service would end on it.
 fn block_signals() -> libc::sigset_t {
     // SAFETY: sigaction only reads the disposition (no new one is given); sigset operations on local sets;
     // pthread_sigmask changes this thread's mask only.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        for sig in [libc::SIGINT, libc::SIGTERM] {
+        for sig in ENDING {
             let mut now: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(sig, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN {
                 continue;
@@ -40,6 +42,9 @@ fn block_signals() -> libc::sigset_t {
         set
     }
 }
+
+/// The signals that end the service.
+const ENDING: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
 /// What the trusted channel says about an event, one line.
 fn event_line(e: &Event) -> String {
@@ -133,19 +138,23 @@ mod tests {
         assert!(String::from_utf8(ok).unwrap().contains("/a.mp4"));
     }
 
-    /// A signal ignored by whoever started the service is not blocked (it stays ignored); the other one is.
+    /// A signal ignored by whoever started the service is not blocked (it stays ignored: nohup's SIGHUP too); the
+    /// others are, SIGHUP included (the terminal closing ends the service cleanly, as SIGTERM).
     #[test]
     fn a_signal_the_parent_ignores_stays_ignored() {
-        // SAFETY: only SIG_IGN is given (no handler code runs), and the old disposition is put back after
-        unsafe {
-            let mut ign: libc::sigaction = std::mem::zeroed();
-            ign.sa_sigaction = libc::SIG_IGN;
-            let mut old: libc::sigaction = std::mem::zeroed();
-            libc::sigaction(libc::SIGINT, &ign, &mut old);
-            let set = std::thread::spawn(block_signals).join().unwrap();
-            libc::sigaction(libc::SIGINT, &old, std::ptr::null_mut());
-            assert_eq!(libc::sigismember(&set, libc::SIGINT), 0, "ignored: not blocked");
-            assert_eq!(libc::sigismember(&set, libc::SIGTERM), 1);
+        for ignored in [libc::SIGINT, libc::SIGHUP] {
+            // SAFETY: only SIG_IGN is given (no handler code runs), and the old disposition is put back after
+            unsafe {
+                let mut ign: libc::sigaction = std::mem::zeroed();
+                ign.sa_sigaction = libc::SIG_IGN;
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(ignored, &ign, &mut old);
+                let set = std::thread::spawn(block_signals).join().unwrap();
+                libc::sigaction(ignored, &old, std::ptr::null_mut());
+                for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    assert_eq!(libc::sigismember(&set, sig) == 1, sig != ignored, "signal {sig} with {ignored} ignored");
+                }
+            }
         }
     }
 }

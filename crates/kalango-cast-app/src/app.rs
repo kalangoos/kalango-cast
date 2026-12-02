@@ -154,6 +154,15 @@ pub fn default_folder() -> PathBuf {
     glib::user_special_dir(glib::UserDirectory::Videos).unwrap_or_else(|| glib::home_dir().join("Videos"))
 }
 
+/// Whether the process was started with `sig` ignored (SIG_IGN kept across exec).
+fn ignored(sig: libc::c_int) -> bool {
+    // SAFETY: sigaction only reads the disposition into a local (no new one is given)
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// Makes the folder when it is the default one and missing (`create`), then checks it ([`check_folder`]). Touches the
 /// disk: never on the GTK thread.
 pub fn ready_folder(dir: &std::path::Path, create: bool) -> Result<(), String> {
@@ -225,7 +234,7 @@ fn build(application: &gtk::Application) {
 
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let Some(socket) = client::default_socket() else {
-        eprintln!("kalango-cast-app: XDG_RUNTIME_DIR is not set");
+        crate::say!("kalango-cast-app: XDG_RUNTIME_DIR is not set");
         application.quit();
         return;
     };
@@ -307,7 +316,7 @@ impl App {
         self.w.pause_btn.connect_clicked(move |b| {
             if b.has_css_class("paused") {
                 if let Err(e) = app.link.resume() {
-                    eprintln!("{e}");
+                    crate::say!("{e}");
                 }
                 return;
             }
@@ -367,8 +376,12 @@ impl App {
             app.shutdown();
             glib::Propagation::Proceed
         });
-        // a signal (the script stopping us) does the same
-        for sig in [libc::SIGTERM, libc::SIGINT] {
+        // a signal (the script stopping us, the terminal it runs in closing: SIGHUP) does the same; one that whoever started
+        // us ignores (nohup's SIGHUP, the SIGINT of a job a script put in the background) stays ignored
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            if ignored(sig) {
+                continue;
+            }
             let app = self.clone();
             glib::unix_signal_add_local(sig, move || {
                 app.shutdown();
@@ -404,7 +417,7 @@ impl App {
         let _ = std::thread::Builder::new().name("cast-service".into()).spawn(move || {
             match Service::ensure_running(&socket, daemon::find_binary().as_deref()) {
                 Ok(svc) => {
-                    eprintln!(
+                    crate::say!(
                         "kalango-cast-app: {}",
                         if svc.started_by_app() { "started kalango-castd (stopped when the app exits)" } else { "using the running kalango-castd" }
                     );
@@ -1277,6 +1290,22 @@ mod tests {
         assert_eq!(dialog_keys(true), tr("Tab moves · Enter allows · Esc denies"));
         assert_eq!(dialog_keys(false), tr("Tab moves · Enter presses the button in focus · Esc denies"));
         assert!(ARMING >= Duration::from_secs(1), "a click on its way never lands on a request that just appeared");
+    }
+
+    /// A signal whoever started the app ignores is seen as such (nohup's SIGHUP is not taken over by the app).
+    #[test]
+    fn an_ignored_signal_is_seen() {
+        // SAFETY: only SIG_IGN is given (no handler code runs), and the old disposition is put back right after
+        unsafe {
+            let mut ign: libc::sigaction = std::mem::zeroed();
+            ign.sa_sigaction = libc::SIG_IGN;
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGUSR2, &ign, &mut old);
+            let seen = ignored(libc::SIGUSR2);
+            libc::sigaction(libc::SIGUSR2, &old, std::ptr::null_mut());
+            assert!(seen);
+        }
+        assert!(!ignored(libc::SIGWINCH), "a signal at its default is not");
     }
 
     #[test]
