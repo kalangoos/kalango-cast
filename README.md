@@ -83,11 +83,14 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   notificações JSON-RPC (`method` "event"); **não são mais impressos no terminal**, e só a conexão registrada aprova
   (`consent.approve`) ou nega (`consent.deny`); outro cliente, mesmo com o código, recebe -32003.
   - **Só quem prova o segredo é tratador.** Quando a janela inicia o `kalango-castd`, os dois ficam com as pontas de
-    um **socketpair** (`--secret-fd 3`; não é o ambiente, nem os argumentos, nem um arquivo). O daemon faz
-    `prctl(PR_SET_DUMPABLE, 0)` como **a primeira coisa do `main`** (antes de ler argumentos), escreve um byte
-    "pronto" no socketpair e **só depois de a janela ler esse byte** ela gera o segredo (256 bits) e o envia; o
-    daemon o lê, zera os buffers e fecha o descritor. A janela também faz `PR_SET_DUMPABLE=0` no início, antes de o
-    segredo existir na memória dela, e o guarda só na memória. Se o daemon não diz "pronto" em 5 s, nenhum segredo é
+    um **socketpair**: a ponta do daemon é a entrada padrão dele (`--secret-fd 0`; não é o ambiente, nem os
+    argumentos, nem um arquivo), posta ali pelo próprio `posix_spawn`, sem `fork` (um `fork` roda os tratadores que as
+    bibliotecas registraram para ele, e um deles derrubou a janela; nenhum código nosso roda entre o início do processo
+    e o `exec`). O daemon faz `prctl(PR_SET_DUMPABLE, 0)` como **a primeira coisa do `main`** (antes de ler
+    argumentos), escreve um byte "pronto" no socketpair e **só depois de a janela ler esse byte** ela gera o segredo
+    (256 bits) e o envia; o daemon o lê, zera os buffers e guarda o descritor como a ponta do dono (veja "Serviço"). A
+    janela também faz `PR_SET_DUMPABLE=0` no início, antes de o segredo existir na memória dela, e o guarda só na
+    memória. Se o daemon não diz "pronto" em 5 s, nenhum segredo é
     criado nem enviado e a janela segue sem tratador (consentimento no terminal). O registro precisa apresentar o
     segredo (comparação em tempo constante); ausente ou errado: -32003. Nada (código, descrição, silêncio do terminal)
     é entregue antes disso.
@@ -257,9 +260,12 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   codificador. Nada é simulado.
 - **Serviço**: se o `kalango-castd` não responde no socket da pessoa, a janela o inicia como processo filho (sem
   shell, o socket é o do `$XDG_RUNTIME_DIR`, a saída vai para `castd.log` na mesma pasta) e o encerra ao sair, só se
-  ela mesma o iniciou. Fechar a janela durante uma gravação a termina antes. **O daemon que a janela iniciou é dela**:
-  a janela mantém aberta a sua ponta do socketpair do segredo enquanto vive, e se ela some sem fechar (trava, é morta
-  com SIGKILL) o daemon vê a ponta fechar e para sozinho, como num SIGTERM: tira o socket do lugar (só o seu), recusa
+  ela mesma o iniciou. Ele roda num grupo de processos próprio: o terminal de onde a janela foi aberta fechando (SIGHUP
+  ao grupo dela) ou um Ctrl+C ali chegam à janela, que termina a gravação e então para o serviço, nunca ao serviço
+  sozinho no meio da gravação. Fechar a janela durante uma gravação a termina antes. **O daemon que a janela iniciou
+  é dela**: a janela mantém aberta a sua ponta do socketpair do segredo enquanto vive, e se ela some sem fechar (trava,
+  é morta com SIGKILL) o daemon vê a ponta fechar e para sozinho, como num SIGTERM (que ele sempre espera, mesmo
+  herdado como ignorado): tira o socket do lugar (só o seu), recusa
   inícios novos, termina e guarda a gravação em andamento e sai; a próxima janela inicia o seu próprio daemon. Sem
   isso, o daemon órfão recusaria todo pedido (sem tratador) e uma janela nova não poderia se registrar (sem o
   segredo). Não é `PR_SET_PDEATHSIG`: esse segue a thread que criou o daemon, que na janela acaba logo depois.
