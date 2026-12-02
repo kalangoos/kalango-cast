@@ -956,10 +956,12 @@ impl App {
         let seg = hbox(2);
         seg.add_css_class("approve-seg");
         seg.set_halign(gtk::Align::Start);
+        let mut only_now = None;
         for (i, name) in [tr("Only now"), tr("This session"), tr("Always for this app")].into_iter().enumerate() {
             let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
             if i == 0 {
                 b.add_css_class("on");
+                only_now = Some(b.clone());
             } else {
                 b.set_sensitive(false);
                 b.set_tooltip_text(Some(tr("The recording service approves one request at a time.")));
@@ -1070,8 +1072,16 @@ impl App {
         }
         dialog.set_opacity(0.0);
         dialog.present();
-        // the keyboard starts on Deny (Enter there denies, as anywhere a no is safe)
-        deny.grab_focus();
+        // where the keyboard starts: on our own request, not on a button (Enter does nothing until "Allow now" is armed,
+        // then it is there and Enter allows, as the keys line says); on another program's, on Deny (Enter denies)
+        match (&only_now, own) {
+            (Some(o), true) => {
+                o.grab_focus();
+            }
+            _ => {
+                deny.grab_focus();
+            }
+        }
         {
             let mut st = self.st.borrow_mut();
             st.dialog = Some(dialog);

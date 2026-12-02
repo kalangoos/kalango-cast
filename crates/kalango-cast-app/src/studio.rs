@@ -1306,6 +1306,8 @@ button.approve-opt.on { background: @k_raised; color: @k_text; }
 .approve-warn { padding: 12px; border-radius: 6px; background: @k_surface2; }
 .approve-dot { min-width: 8px; min-height: 8px; border-radius: 99px; background: @k_red; margin-top: 3px; }
 .approve-foot { padding: 14px 20px; }
+.approve-foot button.first-primary:disabled { opacity: 0.45; }
+.approve-foot button:focus-visible { outline: 2px solid @k_accent_text; outline-offset: 2px; }
 .scrim { background: alpha(@k_scrim, 0.62); }
 .banner { margin: 12px 16px 0 16px; padding: 12px 14px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_gold; }
 .banner.error { border-color: @k_coral; }
