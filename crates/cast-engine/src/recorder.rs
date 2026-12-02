@@ -301,8 +301,14 @@ fn unfinished_at_its_name(why: &str, f: &std::fs::File, path: &std::path::Path) 
     let (m, there) = (f.metadata().ok()?, std::fs::symlink_metadata(path).ok()?);
     (there.is_file() && there.ino() == m.ino() && there.dev() == m.dev()).then(|| {
         trf(
-            "{why}: what was recorded is in {path}, unfinished; kalango-cast recover {path} finishes it (the app also does, when the file is in its recordings folder)",
-            &[("why", why.to_string()), ("path", path.display().to_string())],
+            "{why}: what was recorded is in {path}, unfinished; finish it with: kalango-cast recover -- {quoted} (the app also does, when the file is in its recordings folder)",
+            // the name as shown, escaped; and as one inert shell word in the command the person may paste (a name with
+            // $(…), quotes, `;` or a newline never runs anything nor breaks the command onto a second line)
+            &[
+                ("why", why.to_string()),
+                ("path", cast_core::text::escape_unsafe(&path.display().to_string())),
+                ("quoted", cast_core::text::shell_quote(&path.to_string_lossy())),
+            ],
         )
     })
 }
@@ -2661,8 +2667,27 @@ mod tests {
         let said = unfinished_at_its_name("Disco cheio", &f, &path).expect("it is there");
         assert!(said.contains("Disco cheio") && said.contains(&path.display().to_string()), "{said}");
         // what finishes it, wherever the file is (the app's recovery looks only in its recordings folder)
-        assert!(said.contains(&format!("kalango-cast recover {}", path.display())), "{said}");
+        assert!(said.contains(&format!("kalango-cast recover -- '{}'", path.display())), "{said}");
         assert!(unfinished_at_its_name("x", &f, &kept).is_none(), "another file at the name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The command the message suggests is safe to paste whatever the file is called: a name with a quote, `$(touch x)`,
+    /// spaces and a newline is one inert shell word in it, on the message's one line (the newline shown escaped), and
+    /// a real bash gives back the name as it is and runs nothing.
+    #[test]
+    fn the_suggested_command_quotes_any_name() {
+        let dir = scratch("quoted-name");
+        let path = dir.join("it's $(touch x) aula\nlinha 2; touch y.mp4");
+        std::fs::write(&path, b"").unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let said = unfinished_at_its_name("Disco cheio", &f, &path).expect("it is there");
+        let quoted = cast_core::text::shell_quote(&path.to_string_lossy());
+        assert!(said.contains(&format!("kalango-cast recover -- {quoted}")), "{said}");
+        assert!(!said.contains('\n'), "one line: {said:?}");
+        let out = std::process::Command::new("bash").arg("-c").arg(format!("printf %s {quoted}")).current_dir(&dir).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), path.to_string_lossy(), "the name, as it is");
+        assert!(!dir.join("x").exists() && !dir.join("y.mp4").exists(), "nothing ran");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

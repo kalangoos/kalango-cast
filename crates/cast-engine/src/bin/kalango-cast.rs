@@ -366,15 +366,23 @@ impl RecordArgs {
 fn recover_file(path: &Path) -> Result<String, String> {
     let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
     let keep = path.parent().unwrap_or(Path::new("/")).join(".recuperação");
-    let r = cast_mux::recover::finish_interrupted(&path, &keep).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut said = trf("Finished: {path} · {dur} s playable", &[("path", path.display().to_string()), ("dur", format!("{:.2}", r.duration_s))]);
+    // names as shown: escaped (a newline in a name never splits what is said)
+    let shown = |p: &Path| cast_core::text::escape_unsafe(&p.display().to_string());
+    let r = cast_mux::recover::finish_interrupted(&path, &keep).map_err(|e| format!("{}: {e}", shown(&path)))?;
+    let mut said = trf("Finished: {path} · {dur} s playable", &[("path", shown(&path)), ("dur", format!("{:.2}", r.duration_s))]);
     if let Some(k) = &r.kept {
-        said.push_str(&trf(
-            " · its torn end ({bytes} bytes) kept in {kept}",
-            &[("bytes", r.cut_bytes.to_string()), ("kept", k.display().to_string())],
-        ));
+        said.push_str(&trf(" · its torn end ({bytes} bytes) kept in {kept}", &[("bytes", r.cut_bytes.to_string()), ("kept", shown(k))]));
     }
     Ok(said)
+}
+
+/// A command's one operand, after an optional `--` (the suggested commands put one before a quoted name, so a name that
+/// starts with `-` is never read as an option).
+fn operand(rest: &[String]) -> Option<&String> {
+    match rest.first().map(String::as_str) {
+        Some("--") => rest.get(1),
+        _ => rest.first(),
+    }
 }
 
 fn usage_line() -> &'static str {
@@ -617,7 +625,7 @@ fn main() {
         }
         "caps" => put!("{}", serde_json::to_string_pretty(&cast_encode::probe()).unwrap_or_default()),
         "recover" => {
-            let path = rest.first().unwrap_or_else(|| usage());
+            let path = operand(rest).unwrap_or_else(|| usage());
             match recover_file(std::path::Path::new(path)) {
                 Ok(said) => say!("{said}"),
                 Err(e) => fail(e),
@@ -640,7 +648,7 @@ fn main() {
             }
         }
         "approve" => {
-            let token = rest.first().unwrap_or_else(|| usage());
+            let token = operand(rest).unwrap_or_else(|| usage());
             let socket = rest
                 .iter()
                 .position(|a| a == "--socket")
@@ -1221,6 +1229,16 @@ mod tests {
         std::fs::write(dir.join("other.mp4"), b"\0\0\0\x08ftyp").unwrap();
         assert!(recover_file(&dir.join("other.mp4")).is_err(), "another program's file is refused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The suggested commands put `--` before the quoted name: it is skipped, and a name after it is taken as it is.
+    #[test]
+    fn an_operand_comes_after_an_optional_double_dash() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(operand(&v(&["--", "-a.mp4"])).map(String::as_str), Some("-a.mp4"));
+        assert_eq!(operand(&v(&["a.mp4"])).map(String::as_str), Some("a.mp4"));
+        assert_eq!(operand(&v(&["--"])), None);
+        assert_eq!(operand(&v(&[])), None);
     }
 
     /// A wrong command line is said (exit code 2) and starts nothing.

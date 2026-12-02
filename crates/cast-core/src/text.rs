@@ -82,9 +82,57 @@ pub fn escape_unsafe(s: &str) -> String {
     out
 }
 
+/// `s` as one shell word for a command the person may copy and paste (`kalango-cast recover -- <path>`): never more than
+/// one word, never a second line, nothing in it run. Single quotes when it is plain text (`'` as `'\''`); when it has a
+/// control or an unsafe character (a newline, a bidi control), ANSI-C quotes (`$'…'`, bash and zsh) with those shown
+/// escaped, so the command stays on one line and reads as it is.
+pub fn shell_quote(s: &str) -> String {
+    if !s.chars().any(is_unsafe_char) {
+        return format!("'{}'", s.replace('\'', "'\\''"));
+    }
+    let mut out = String::from("$'");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if is_unsafe_char(c) => out.push_str(&format!("\\U{:08x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quoted name is one shell word that gives back the name as it is, runs nothing, and stays on one line: tried in
+    /// a real bash with a quote, `$(touch x)`, backticks, `;`, spaces and a newline.
+    #[test]
+    fn a_quoted_name_is_one_inert_word_on_one_line() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-quote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "/v/aula de hoje.mp4",
+            "/v/it's $(touch x) `touch y`; touch z.mp4",
+            "/v/linha 1\nlinha 2; touch w.mp4",
+            "/v/a\\b\t\u{202e}c.mp4",
+            "/v/plain.mp4",
+        ] {
+            let q = shell_quote(name);
+            assert!(!q.contains('\n') && !q.contains('\t') && !q.chars().any(is_unsafe_char), "one line, nothing hidden: {q:?}");
+            let out = std::process::Command::new("bash").arg("-c").arg(format!("printf %s {q}")).current_dir(&dir).output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), name, "{q}");
+        }
+        let made: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(made.is_empty(), "nothing ran: {made:?}");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn what_hides_text_is_unsafe() {

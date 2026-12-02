@@ -50,7 +50,11 @@ const ENDING: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 fn event_line(e: &Event) -> String {
     match e {
         Event::ConsentRequested { what, token, .. } => {
-            trf("Recording requested: {what}. To allow it, run: kalango-cast approve {token}", &[("what", what.clone()), ("token", token.clone())])
+            // the code as one inert shell word in the command the person pastes
+            trf(
+                "Recording requested: {what}. To allow it, run: kalango-cast approve -- {token}",
+                &[("what", what.clone()), ("token", cast_core::text::shell_quote(token))],
+            )
         }
         Event::ConsentSuperseded { .. } => tr("The held recording request was replaced by a different one; its code no longer works").to_string(),
         Event::RecordingStarted { path } => trf("RECORDING STARTED: {path}", &[("path", path.clone())]),
@@ -136,6 +140,13 @@ mod tests {
         let mut ok = Vec::new();
         print_event(&mut ok, &Event::RecordingStopped { path: "/a.mp4".into() });
         assert!(String::from_utf8(ok).unwrap().contains("/a.mp4"));
+    }
+
+    /// The approval code in the command the terminal suggests is one inert shell word (quoted, after `--`).
+    #[test]
+    fn the_approve_command_quotes_its_code() {
+        let line = event_line(&Event::ConsentRequested { request_id: "r".into(), what: "monitor".into(), token: "12'34 $(touch x)".into() });
+        assert!(line.contains("kalango-cast approve -- '12'\\''34 $(touch x)'"), "{line}");
     }
 
     /// A signal ignored by whoever started the service is not blocked (it stays ignored: nohup's SIGHUP too); the
