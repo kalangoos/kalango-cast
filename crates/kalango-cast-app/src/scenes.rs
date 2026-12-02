@@ -58,6 +58,12 @@ impl SceneSource {
     pub fn is_screen(&self) -> bool {
         matches!(self, SceneSource::Monitor { .. } | SceneSource::Window { .. })
     }
+
+    /// Whether it is video (a camera, a screen or a window): what a background blur is for (a picture or a name tag
+    /// has no person to find).
+    pub fn is_video(&self) -> bool {
+        matches!(self, SceneSource::Monitor { .. } | SceneSource::Window { .. } | SceneSource::Camera { .. })
+    }
 }
 
 /// One layer of a scene. What the engine does with it (the effects) is sent as the engine takes it; the name and
@@ -87,6 +93,9 @@ pub struct SceneLayer {
     pub chroma_key: Option<ChromaKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<ColorFix>,
+    /// The background blurred around the person (a camera's, a screen's or a window's layer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_blur: Option<BackgroundBlur>,
 }
 
 fn opaque() -> f32 {
@@ -182,6 +191,23 @@ pub struct ColorFix {
     pub on: bool,
     pub temperature: f32,
     pub contrast: f32,
+}
+
+/// Blurs the background around the person (found by a model that runs on this computer), `strength` 0–1. Kept while
+/// off.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundBlur {
+    #[serde(default = "yes")]
+    pub on: bool,
+    #[serde(default = "blur_strength")]
+    pub strength: f32,
+}
+
+/// How strong a background blur is when it is added.
+pub const BLUR_STRENGTH: f32 = 0.6;
+
+fn blur_strength() -> f32 {
+    BLUR_STRENGTH
 }
 
 impl SceneLayer {
@@ -294,6 +320,7 @@ pub fn full(source: SceneSource) -> SceneLayer {
         mask: Mask::default(),
         chroma_key: None,
         color: None,
+        background_blur: None,
     }
 }
 
@@ -549,6 +576,13 @@ pub fn sanitize(l: &mut SceneLayer) {
         c.temperature = finite(c.temperature, -100.0, 100.0, 0.0);
         c.contrast = finite(c.contrast, -100.0, 100.0, 0.0);
     }
+    // a picture or a name tag has no person to find: the engine would refuse it
+    if !l.source.is_video() {
+        l.background_blur = None;
+    }
+    if let Some(b) = &mut l.background_blur {
+        b.strength = finite(b.strength, 0.0, 1.0, BLUR_STRENGTH);
+    }
     // a trim never leaves less than a pixel of a 4K source
     for e in [&mut l.trim.top, &mut l.trim.right, &mut l.trim.bottom, &mut l.trim.left] {
         *e = (*e).min(4000);
@@ -729,6 +763,9 @@ pub fn layer_json(l: &SceneLayer, source: Value) -> Value {
     if let Some(c) = l.color.filter(|c| c.on && (c.temperature != 0.0 || c.contrast != 0.0)) {
         v["color"] = json!({"temperature": c.temperature, "contrast": c.contrast});
     }
+    if let Some(b) = l.background_blur.filter(|b| b.on && b.strength > 0.0 && l.source.is_video()) {
+        v["background_blur"] = json!({"strength": b.strength});
+    }
     v
 }
 
@@ -827,6 +864,7 @@ mod tests {
         l.mask = Mask::Rect { radius: 6, feather: 2 };
         l.chroma_key = Some(ChromaKey { on: true, color: [0, 255, 0], tolerance: 0.32 });
         l.color = Some(ColorFix { on: false, temperature: -4.0, contrast: 6.0 });
+        l.background_blur = Some(BackgroundBlur { on: true, strength: 0.45 });
         let mut hidden = full(SceneSource::Window { app_id: "org.gnome.TextEditor".into(), title: String::new() });
         hidden.visible = false;
         let scene = SceneDef { name: "Câmera + tela".into(), layers: vec![hidden, l] };
@@ -836,10 +874,32 @@ mod tests {
         assert!(layers[0].get("color").is_none(), "a filter turned off is not sent");
         assert!(layers[0].get("name").is_none() && layers[0].get("visible").is_none(), "the app's own fields stay in the app");
         assert_eq!(layers[0]["mask"], json!({"shape": "rect", "radius": 6, "feather": 2}));
+        assert_eq!(layers[0]["background_blur"], json!({"strength": 0.45f32}), "only its strength: it is on");
         // the engine reads it as it is, and takes it
         let engine: cast_engine::scene::Scene = serde_json::from_value(v.clone()).expect("the engine reads the app's scene");
         engine.check().expect("the engine takes it");
         assert_eq!(serde_json::to_value(engine.layers[0].trim).unwrap()["top"], 24);
+        assert_eq!(engine.layers[0].blur_strength(), Some(0.45), "the blur reaches the engine with its strength");
+        // a blur turned off, or of no strength, is not sent (nothing is segmented)
+        for b in [BackgroundBlur { on: false, strength: 0.45 }, BackgroundBlur { on: true, strength: 0.0 }] {
+            let off = SceneLayer { background_blur: Some(b), ..scene.layers[1].clone() };
+            assert!(layer_json(&off, json!({"kind": "monitor", "connector": "DP-1"})).get("background_blur").is_none(), "{b:?}");
+        }
+        // a camera's blur goes too; a picture's never (the engine refuses one), and loading drops it
+        let mut cam = full(SceneSource::Camera { node: "kalango-test-cam".into(), name: "Câmera de teste".into() });
+        cam.background_blur = Some(BackgroundBlur { on: true, strength: 1.0 });
+        let v = resolve(&SceneDef { name: "c".into(), layers: vec![cam] }, &list()).unwrap();
+        let engine: cast_engine::scene::Scene = serde_json::from_value(v.clone()).unwrap();
+        engine.check().expect("the engine takes a camera's blur");
+        assert_eq!(engine.layers[0].blur_strength(), Some(1.0));
+        let mut pic = full(SceneSource::Picture { file: "/home/me/fundo.png".into() });
+        pic.background_blur = Some(BackgroundBlur { on: true, strength: 0.5 });
+        assert!(layer_json(&pic, json!({"kind": "image", "path": "/x.kci"})).get("background_blur").is_none());
+        sanitize(&mut pic);
+        assert_eq!(pic.background_blur, None);
+        // the file keeps it whole (on, strength), and reads it back
+        let kept: SceneLayer = serde_json::from_value(serde_json::to_value(&scene.layers[1]).unwrap()).unwrap();
+        assert_eq!(kept.background_blur, Some(BackgroundBlur { on: true, strength: 0.45 }));
         // only hidden layers: nothing to record
         let mut none = scene.clone();
         none.layers.retain(|l| !l.visible);
@@ -848,8 +908,13 @@ mod tests {
         let mut wild = full(SceneSource::Monitor { connector: "DP-1".into() });
         wild.rotation = f32::NAN;
         wild.color = Some(ColorFix { on: true, temperature: 500.0, contrast: -500.0 });
+        wild.background_blur = Some(BackgroundBlur { on: true, strength: 7.0 });
         sanitize(&mut wild);
         assert_eq!((wild.rotation, wild.color.unwrap().temperature, wild.color.unwrap().contrast), (0.0, 100.0, -100.0));
+        assert_eq!(wild.background_blur.map(|b| b.strength), Some(1.0));
+        wild.background_blur = Some(BackgroundBlur { on: true, strength: f32::NAN });
+        sanitize(&mut wild);
+        assert_eq!(wild.background_blur.map(|b| b.strength), Some(BLUR_STRENGTH));
     }
 
     fn list() -> SourceList {

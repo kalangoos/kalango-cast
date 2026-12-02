@@ -15,7 +15,9 @@ use gtk::{gdk, glib};
 
 use crate::model::{Profile, SourceList};
 use crate::planned::{caps, page_root, wrap};
-use crate::scenes::{full, ChromaKey, Collection, ColorFix, Mask, Placement, SceneLayer, SceneSource, Scenes, CANVAS, MAX_LAYERS};
+use crate::scenes::{
+    full, BackgroundBlur, ChromaKey, Collection, ColorFix, Mask, Placement, SceneLayer, SceneSource, Scenes, BLUR_STRENGTH, CANVAS, MAX_LAYERS,
+};
 use crate::ui::widgets::{hbox, icon, label, line_height, vbox};
 
 /// The stage's size, px, and the 9:16 and 1:1 ones: inside their 1 px border, so the boxes are the design's screens
@@ -54,6 +56,7 @@ enum Gesture {
     Tolerance,
     Temperature,
     Contrast,
+    BlurStrength,
 }
 
 /// A guide the layer snapped to, canvas px: a vertical line at x or a horizontal one at y.
@@ -911,6 +914,15 @@ impl Editor {
                 }
                 None => menu.append(Some(tr("Colour correction")), Some("ed.add-filter::color")),
             }
+            // a camera's, a screen's or a window's layer: a picture has no person to find
+            match l.background_blur {
+                Some(b) => {
+                    let sub = trf("Local model · strength {n} %", &[("n", ((b.strength * 100.0).round() as i32).to_string())]);
+                    w.filters.append(&self.filter_card(tr("Background blur"), &sub, b.on, Filter::Blur));
+                }
+                None if l.source.is_video() => menu.append(Some(tr("Background blur")), Some("ed.add-filter::blur")),
+                None => {}
+            }
         }
         w.add_filter.set_menu_model(Some(&menu));
         w.add_filter.set_sensitive(editable && menu.n_items() > 0);
@@ -944,6 +956,11 @@ impl Editor {
                 Filter::Color => {
                     if let Some(c) = &mut l.color {
                         c.on = v;
+                    }
+                }
+                Filter::Blur => {
+                    if let Some(b) = &mut l.background_blur {
+                        b.on = v;
                     }
                 }
             });
@@ -1046,6 +1063,23 @@ impl Editor {
                     }),
                 );
             }
+            Filter::Blur => {
+                let bl = l.and_then(|l| l.background_blur).unwrap_or(BackgroundBlur { on: true, strength: BLUR_STRENGTH });
+                let me = self.clone();
+                scale(
+                    tr("Strength (%)"),
+                    0.0,
+                    100.0,
+                    f64::from(bl.strength) * 100.0,
+                    Box::new(move |v| {
+                        me.edit_layer_in(Some(Gesture::BlurStrength), |l| {
+                            if let Some(b) = &mut l.background_blur {
+                                b.strength = (v / 100.0) as f32;
+                            }
+                        })
+                    }),
+                );
+            }
         }
         let remove = gtk::Button::builder().label(tr("Remove the filter")).css_classes(["studio-btn"]).halign(gtk::Align::Start).build();
         let me = self.clone();
@@ -1055,6 +1089,7 @@ impl Editor {
             me.edit_layer(|l| match which {
                 Filter::Chroma => l.chroma_key = None,
                 Filter::Color => l.color = None,
+                Filter::Blur => l.background_blur = None,
             });
         });
         b.append(&remove);
@@ -1067,6 +1102,7 @@ impl Editor {
 enum Filter {
     Chroma,
     Color,
+    Blur,
 }
 
 /// The icon of a layer's kind.
@@ -1811,6 +1847,11 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         Box::new(move |v| match v.and_then(|v| v.get::<String>()).as_deref() {
             Some("chroma") => e.edit_layer(|l| l.chroma_key = Some(ChromaKey { on: true, color: [0, 255, 0], tolerance: 0.32 })),
             Some("color") => e.edit_layer(|l| l.color = Some(ColorFix { on: true, temperature: 0.0, contrast: 0.0 })),
+            Some("blur") => e.edit_layer(|l| {
+                if l.source.is_video() {
+                    l.background_blur = Some(BackgroundBlur { on: true, strength: BLUR_STRENGTH });
+                }
+            }),
             _ => {}
         }),
     );
