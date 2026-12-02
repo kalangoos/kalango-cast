@@ -2606,10 +2606,20 @@ mod tests {
         writeln!(c, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.start", "params": start_params(&dir.join("a.mp4"))})).unwrap();
         let mut rest = String::new();
         let _ = c.read_to_string(&mut rest);
-        // the connection died with the panic; its slot is free for the next one
-        let mut c = UnixStream::connect(&sock).unwrap();
-        writeln!(c, r#"{{"jsonrpc":"2.0","id":1,"method":"record.status"}}"#).unwrap();
-        assert_eq!(read_reply(&c)["result"]["recording"], false);
+        // the connection died with the panic; its slot is free for the next one (once the dying thread let go of it:
+        // a moment after the socket closed)
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut c = UnixStream::connect(&sock).unwrap();
+            let _ = writeln!(c, r#"{{"jsonrpc":"2.0","id":1,"method":"record.status"}}"#);
+            let r = read_reply(&c);
+            if r.get("result").is_some() {
+                assert_eq!(r["result"]["recording"], false);
+                break;
+            }
+            assert!(Instant::now() < end, "the slot was never freed: {r}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
