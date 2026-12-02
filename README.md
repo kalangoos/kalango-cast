@@ -12,11 +12,15 @@
 O estúdio de gravação e transmissão do [KalangoOS](https://github.com/kalangoos/kalangoos): nativo, em Rust, feito
 para gastar o mínimo da máquina — a captura, a composição e a codificação ficam na GPU, sem cópias pela CPU.
 
-Este repositório tem o **motor** (fase 1): grava um monitor, uma janela ou uma área da tela, com o som do computador
-e o microfone, num MP4 que sobrevive a quedas, e **transmite a gravação ao vivo** (RTMP/RTMPS, até 8 destinos); e a
-**janela** (`kalango-cast-app`, GTK4) que fala com o serviço, com a Transmissão, as **Legendas ao vivo** (o modelo de
-voz local, LFM3-Audio) e o **Diretor IA** (capítulos pelo assunto, com o modelo local). A janela é o começo do estúdio
-desenhado no Design System do KalangoOS (página "34 · Kalango Cast"): não há cenas com várias fontes nem mixer ainda.
+Este repositório tem o **motor**: grava um monitor, uma janela, uma área da tela, uma câmera ou uma **cena** (várias
+fontes compostas na GPU, com efeitos, em 16:9 e também 9:16 e 1:1, cada formato no seu arquivo), com o som do
+computador e o microfone, num MP4 que sobrevive a quedas, e **transmite a gravação ao vivo** (RTMP/RTMPS, até 8
+destinos); e a **janela** (`kalango-cast-app`, GTK4) que fala com o serviço: o **Estúdio** (as cenas da coleção, a
+Prévia e o Programa ao vivo, as transições, os marcadores, as fontes, o mixer e a saúde da saída), o **editor de cena**
+(camadas, grupos, efeitos e o lugar de cada camada em cada formato), a Transmissão, as **Legendas ao vivo** (o modelo de
+voz local, LFM3-Audio, também queimadas no vídeo) e o **Diretor IA** (capítulos pelo assunto, com o modelo local). É o
+estúdio desenhado no Design System do KalangoOS (página "34 · Kalango Cast"); o que as cenas fazem, e os limites delas,
+está em "Cenas" abaixo.
 
 ## Estado real (leia primeiro)
 
@@ -136,15 +140,19 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 
 ## A janela (`kalango-cast-app`)
 
-- **O que mostra**: no alto, o indicador (ponto, estado, cronômetro quando grava), o estado do serviço e o botão
-  Gravar/Parar; à esquerda, as **cenas** (perfis Gamer, Trabalho e Podcast: só mudam a configuração do motor,
-  quadros/s, taxa de bits e quais sons) e as **fontes** (monitores e janelas que o niri oferece); à direita, cartões
-  que se arrumam em quantas colunas couberem (prévia, saúde da gravação com quadros/s, perdidos, codificador, taxa
-  de bits, tamanho, CPU e GPU, e a saída com a pasta, `~/Vídeos` por padrão, que precisa ser sua). Em janela estreita
-  a barra lateral vai para cima dos cartões.
-- **A prévia não é uma imagem**: o motor ainda não manda quadros para a janela. A área diz, com o motivo real, se a
-  captura está disponível, se faltam fontes ou se o serviço não está lá; durante a gravação diz o tamanho e o
-  codificador. Nada é simulado.
+- **O que mostra** (o Estúdio): no alto, o indicador (ponto, estado, cronômetro quando grava), Gravar/Parar, a
+  Transmissão, pausa e marcador, e o estado do serviço; à esquerda, as **cenas** da coleção (uma coleção por perfil:
+  Gamer, Trabalho, Podcast) com atalhos Alt+1…, e a transição padrão; no meio, a **Prévia** (a cena que vai ao ar a
+  seguir) com Corte/Fundir/Deslizar e **Trocar**, os **Marcadores**, e o **Programa** (o que vai para o arquivo); embaixo,
+  as **Fontes** (monitores, janelas e câmeras que o compositor e o PipeWire oferecem), o **Mixer** (o som do computador
+  e o microfone, com medidores e chaves; o volume se ajusta no Kalango Audio) e a **Saúde da saída** (quadros/s,
+  perdidos, codificador, taxa de bits, tamanho, CPU, GPU, cada formato, e a pasta, `~/Vídeos` por padrão, que precisa
+  ser sua). Os avisos (fonte perdida, "Salvo em…", arquivo das cenas ilegível) aparecem no alto e cabem sem empurrar a
+  última linha para fora. Abaixo de 1600 px os painéis estreitam, abaixo de 1280 as cenas viram uma faixa, abaixo de
+  1100 a primeira linha empilha e rola, abaixo de 1024 a segunda vira abas.
+- **A imagem ao vivo**: a Prévia e o Programa mostram a imagem de verdade, escalada na GPU para uma região de memória
+  compartilhada (até 20 imagens/s, só enquanto a janela olha); durante a gravação, o Programa é o que vai para o
+  arquivo, e com vários formatos eles aparecem lado a lado. Sem serviço ou sem captura, a área diz o motivo real.
 - **Serviço**: se o `kalango-castd` não responde no socket da pessoa, a janela o inicia como processo filho (sem
   shell, o socket é o do `$XDG_RUNTIME_DIR`, a saída vai para `castd.log` na mesma pasta) e o encerra ao sair, só se
   ela mesma o iniciou. Fechar a janela durante uma gravação a termina antes.
@@ -155,9 +163,40 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Ver agora**: `cargo run -p kalango-cast-app` no desktop do computador, ou `scripts/ver-no-niri.sh` para abrir
   na sessão niri aninhada do KalangoOS que já está rodando (descobre o socket Wayland e o barramento D-Bus dela; não
   reinicia nada). `.desktop` e ícone: `crates/kalango-cast-app/dist/` e `assets/logo-kalango-cast.png`.
-- **O que não faz**: várias fontes e cenas compostas, mixer, gravação ISO separada; não
-  mostra a imagem ao vivo; não queima a legenda no vídeo nem a manda como faixa da transmissão; não escolhe codificador nem codec (H.264 e o melhor disponível); a escolha de fonte
-  só tem monitor inteiro ou janela (a área está no serviço, não na janela).
+- **O que não faz**: o "Modo estúdio" e a faixa do Diretor no Estúdio ainda não funcionam (estão desligados e dizem
+  isso); não manda a legenda como faixa da transmissão (ela vai queimada na imagem); não escolhe codificador nem
+  codec (H.264 e o melhor disponível); a área da tela está no serviço, não na janela; só o tema escuro.
+
+## Cenas
+
+Uma **cena** é uma lista de camadas desenhadas de baixo para cima na GPU (o compositor do motor, `scene.rs`), num
+canvas de 1920 × 1080; uma **coleção** é o conjunto de cenas entre as quais a gravação troca (`scene.switch`).
+
+- **Fontes de uma camada**: um monitor, uma janela (presa ao app aprovado), uma área de um monitor (pelo serviço; no
+  mínimo 16 × 16 px e inteira no monitor, senão é recusada, nunca gravada como o monitor inteiro), uma câmera (o nó
+  exato que a pessoa aprovou), uma **imagem** (PNG, JPEG…, até 7680 × 4320; o tamanho é lido do cabeçalho e a imagem é
+  decodificada fora da janela), um **rodapé com nome** desenhado pelo app e as **legendas ao vivo** queimadas.
+- **Efeitos** (inspetor do editor): lugar, tamanho e rotação; recorte e aparar; opacidade; máscara (retângulo com
+  raio e esfumado, elipse, degradê); chroma key; cor (temperatura e contraste); **desfoque do fundo** (o modelo de
+  segmentação local, na CPU, acha a pessoa: 15 a 30 máscaras/s divididas entre as fontes desfocadas; até a primeira
+  máscara a camada sai toda desfocada, nunca o fundo nítido; fora do ar o modelo fica carregado e parado).
+- **Grupos**: camadas vizinhas que se movem, escalam, escondem e reordenam juntas (Ctrl+G).
+- **Formatos**: 16:9 sempre; 9:16 e 1:1 quando a coleção pede, cada um no seu arquivo, das mesmas capturas, no mesmo
+  instante; cada camada tem o seu lugar em cada formato (ou o 16:9 encaixado e centrado).
+- **Trocar de cena** (Corte, Fundir, Deslizar, até 5 s): as fontes de **todas** as cenas da coleção são capturadas
+  desde o começo da gravação, no ar ou não (como num estúdio): uma troca nunca reabre uma câmera nem pede o
+  screencast de novo, e a cena que entra aparece inteira desde o primeiro quadro. Quadros que o compositor não
+  desenhou a tempo contam como perdidos (`dropped`), nunca como salto calado.
+- **Fonte perdida** (janela fechada, câmera desligada, nó do PipeWire sumido): a gravação continua sem ela e a janela
+  avisa. Quando a mesma fonte volta (o mesmo monitor, a mesma janela do mesmo app) ela volta sozinha à gravação em até
+  ~2 s, ou na hora pelo botão **Religar** (`scene.relink`); uma câmera ligada de novo é outro dispositivo e precisa de
+  nova aprovação (a janela diz isso).
+- **Legendas queimadas**: o texto vai para a tela e para o vídeo pouco depois de dito — com o modelo respondendo em até
+  ~1 s, a cada 1 ou 2 s o app olha os últimos 4 s de fala, e o atraso fica no passo mais o tempo do modelo (o editor
+  diz o atraso de agora na camada); com o modelo mais lento, a cada pedaço de 4 s. O `.vtt` guarda cada fala no seu
+  momento.
+- **Limites**: até 8 camadas desenhadas por formato, 16 cenas por coleção, 16 fontes diferentes por gravação; uma
+  camada tem no mínimo 16 px de lado e no máximo 4 canvases; o arquivo das cenas (`cenas.json`, privado) até 4 MiB.
 
 ## Transmissão, legendas e Diretor
 
@@ -168,7 +207,8 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   diz por quê (`live.status` traz `ended`, o terminal do `kalango-castd` e a janela mostram). A chave nunca vai para
   registros nem mensagens.
 - **Legendas ao vivo** (página Legendas): só com a chave ligada o microfone é lido; cada 4 s de fala vira uma legenda
-  na tela e, durante uma gravação, uma deixa de `<arquivo>.vtt` ao lado dela (nunca troca um `.vtt` de outro programa;
+  (na tela e queimada no vídeo antes disso, quando o modelo acompanha: veja "Cenas") e, durante uma gravação, uma
+  deixa de `<arquivo>.vtt` ao lado dela (nunca troca um `.vtt` de outro programa;
   se não puder salvar, a página diz por quê). Antes do modelo, o pedaço passa por um portão de voz no próprio sinal
   (`voice.rs`): ruído, música e sons de jogo não viram legenda. Precisa do `kalango-agente` do KalangoOS com o modelo
   de voz (`kalango-agente transcrever`); nada sai do computador.
@@ -202,9 +242,12 @@ target/release/kalango-cast rpc record.status
 target/release/kalango-cast rpc record.stop
 ```
 
-Métodos do serviço: `capabilities`, `sources.list`, `record.start` (`source`, `path`, e opcionais `encoder`,
-`codec`, `fps`, `bitrate_kbps`, `desktop_audio`, `mic`, `cursor`, `overwrite`, `iso_audio`, `replay_s`; um campo de tipo
-errado é recusado), `record.status` (durante um início lento responde `starting: true`, e `record.stop` cancela esse
+Métodos do serviço: `capabilities`, `sources.list`, `record.start` (`source` ou `scene`, `path`, e opcionais
+`collection` — as cenas para onde a gravação pode trocar —, `formats`, `encoder`, `codec`, `fps`, `bitrate_kbps`,
+`desktop_audio`, `mic`, `cursor`, `overwrite`, `iso_audio`, `replay_s`; um campo de tipo errado é recusado),
+`scene.switch` (`index`, `transition`) e `scene.relink` (só a janela registrada, sob `ask`), `scene.picture` (uma
+imagem da cena mudou: as legendas), `preview.start`/`preview.status`/`preview.stop` (a imagem ao vivo antes de gravar,
+só para a janela), `record.status` (durante um início lento responde `starting: true`, e `record.stop` cancela esse
 início; fora isso: quadros por segundo, perdidos, codificador, latência, taxa de bits, CPU, GPU, marcadores, `paused`,
 `origin_ns` — o começo desta gravação, um por gravação — e `running_since_ns` — desde quando grava sem pausa),
 `record.stop`, `record.pause` e `record.resume` (retomar só pela janela registrada, sob `ask`), `record.mark` (`label`,
