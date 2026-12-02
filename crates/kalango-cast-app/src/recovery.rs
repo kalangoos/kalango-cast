@@ -46,6 +46,16 @@ pub struct Found {
     /// When it was last written (seconds since the epoch).
     pub when: i64,
     pub result: Result<Recovered, String>,
+    /// Nothing was recorded in it: `Removed` (only its header, ours: it goes), or `Empty` (0 bytes: said, left there:
+    /// an empty `.mp4` may be anybody's; `kalango-cast recover` removes it when asked).
+    pub nothing: Option<Nothing>,
+}
+
+/// A recording in which nothing was recorded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Nothing {
+    Removed,
+    Empty,
 }
 
 /// Whether the engine may be writing a file right now.
@@ -94,15 +104,23 @@ pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
         if !is_mp4 || !meta.is_file() || now.duration_since(modified).unwrap_or_default() < QUIET_FOR {
             continue;
         }
-        if !matches!(recover::check(&path), Ok(Some(_))) {
-            // a file of ours where nothing was recorded (only its header: an ISO sound track whose sound never came,
-            // a crash before the first fragment) is a leftover: it goes (checked and locked on the open file)
-            let _ = recover::remove_empty_leftover(&path);
+        let when = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        // a file of ours where nothing was recorded (only its header: a video or an ISO sound track stopped before its
+        // first piece) is a leftover: it goes (checked and locked on the open file), and that is said
+        if recover::remove_empty_leftover(&path).unwrap_or(false) {
+            found.push(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::Removed) });
             continue;
         }
-        let when = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        // an empty file (killed before its header): said, never "finished"
+        if meta.len() == 0 {
+            found.push(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::Empty) });
+            continue;
+        }
+        if !matches!(recover::check(&path), Ok(Some(_))) {
+            continue;
+        }
         let result = recover::finish_interrupted(&path, &keep).map_err(|e| e.to_string());
-        found.push(Found { path, when, result });
+        found.push(Found { path, when, result, nothing: None });
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.when));
     found
@@ -156,22 +174,26 @@ fn row(f: &Found) -> gtk::Box {
     name.set_max_width_chars(1);
     name.set_hexpand(true);
     col.append(&name);
-    let (sub, ok) = match &f.result {
-        Ok(r) if r.cut_bytes > 0 => (
-            trf(
-                "{time} recovered · the incomplete last piece ({size}) was kept",
-                &[("time", clock(r.duration_s)), ("size", crate::after_recording::human_size(r.cut_bytes))],
+    let (sub, ok) = match (&f.nothing, &f.result) {
+        (Some(Nothing::Removed), _) => (tr("Nothing was recorded in it (it stopped before its first piece): removed").to_string(), true),
+        (Some(Nothing::Empty), _) => (tr("Empty: nothing was recorded in it (left there; kalango-cast recover removes it)").to_string(), false),
+        (None, r) => match r {
+            Ok(r) if r.cut_bytes > 0 => (
+                trf(
+                    "{time} recovered · the incomplete last piece ({size}) was kept",
+                    &[("time", clock(r.duration_s)), ("size", crate::after_recording::human_size(r.cut_bytes))],
+                ),
+                true,
             ),
-            true,
-        ),
-        Ok(r) => (
-            trf(
-                "{time} recovered, up to the last piece saved (what came after it, at most about 2 s, was not on the disk)",
-                &[("time", clock(r.duration_s))],
+            Ok(r) => (
+                trf(
+                    "{time} recovered, up to the last piece saved (what came after it, at most about 2 s, was not on the disk)",
+                    &[("time", clock(r.duration_s))],
+                ),
+                true,
             ),
-            true,
-        ),
-        Err(e) => (trf("Could not be finished: {why}", &[("why", cast_core::text::escape_unsafe(e))]), false),
+            Err(e) => (trf("Could not be finished: {why}", &[("why", cast_core::text::escape_unsafe(e))]), false),
+        },
     };
     col.append(&label(&sub, &["t11", "muted"]));
     r.append(&col);
@@ -182,7 +204,13 @@ fn row(f: &Found) -> gtk::Box {
     dot.set_size_request(6, 6);
     dot.set_valign(gtk::Align::Center);
     badge.append(&dot);
-    badge.append(&label(if ok { tr("Recovered") } else { tr("Not recovered") }, &["t11", "medium", if ok { "teal-fg" } else { "coral-fg" }]));
+    let word = match (f.nothing, ok) {
+        (Some(Nothing::Removed), _) => tr("Removed"),
+        (Some(Nothing::Empty), _) => tr("Empty"),
+        (None, true) => tr("Recovered"),
+        (None, false) => tr("Not recovered"),
+    };
+    badge.append(&label(word, &["t11", "medium", if ok { "teal-fg" } else { "coral-fg" }]));
     r.append(&badge);
     r
 }
@@ -575,11 +603,43 @@ mod tests {
         quiet(&live);
         std::fs::write(d.join("outro.mp4"), b"\0\0\0\x08ftyp").unwrap();
         let found = scan_and_finish(&d, Engine::Idle);
-        assert!(found.is_empty(), "nothing to recover: {found:?}");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].path.clone(), found[0].nothing), (empty.clone(), Some(Nothing::Removed)), "said as removed");
         assert!(!empty.exists(), "the leftover went");
         assert!(live.exists(), "the one being written stays");
         assert!(d.join("outro.mp4").exists(), "another program's file stays");
         drop(w);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A video of ours with only its header (stopped before its first piece, round 23) is removed and said so, never
+    /// "finished" to 0 s; an empty file (killed before its header) is said and left there.
+    #[test]
+    fn a_header_only_video_goes_and_an_empty_file_is_said() {
+        let d = folder("header-only");
+        let config = cast_mux::Config {
+            video: Some(cast_mux::VideoTrack {
+                codec: cast_core::VideoCodec::H264,
+                width: 640,
+                height: 360,
+                config: cast_mux::avc::avcc(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0, 0, 0, 1, 0x68, 0xeb]).unwrap(),
+            }),
+            audio: vec![],
+            fragment_ns: 2_000_000_000,
+            sync: false,
+        };
+        let header = d.join("header.mp4");
+        drop(cast_mux::Writer::create(&header, &config, false).unwrap());
+        released(&header);
+        quiet(&header);
+        let zero = d.join("zero.mp4");
+        std::fs::write(&zero, b"").unwrap();
+        quiet(&zero);
+        let mut found = scan_and_finish(&d, Engine::Idle);
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        let said: Vec<_> = found.iter().map(|f| (f.path.file_name().unwrap().to_string_lossy().to_string(), f.nothing)).collect();
+        assert_eq!(said, vec![("header.mp4".to_string(), Some(Nothing::Removed)), ("zero.mp4".to_string(), Some(Nothing::Empty))]);
+        assert!(!header.exists() && zero.exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -372,7 +372,7 @@ fn recover_file(path: &Path) -> Result<String, String> {
     let shown = |p: &Path| cast_core::text::escape_unsafe(&p.display().to_string());
     // a recording of ours in which nothing was recorded (only its header: stopped before its first piece) is no file to
     // finish: it goes, and that is said
-    if cast_mux::recover::remove_empty_leftover(&path).unwrap_or(false) {
+    if cast_mux::recover::remove_empty_leftover(&path).unwrap_or(false) || cast_mux::recover::remove_zero_length(&path).unwrap_or(false) {
         return Ok(trf("Nothing was recorded in {path} (it stopped before its first piece): removed", &[("path", shown(&path))]));
     }
     let r = cast_mux::recover::finish_interrupted(&path, &keep).map_err(|e| format!("{}: {e}", shown(&path)))?;

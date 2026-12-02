@@ -129,7 +129,7 @@ pub fn lock_recording(f: &File) -> io::Result<()> {
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = io::Error::last_os_error();
         if e.kind() == io::ErrorKind::WouldBlock {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "the file is being recorded by another program"));
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, cast_core::tr("the file is being recorded by another program")));
         }
         return Err(e);
     }
@@ -154,18 +154,18 @@ pub fn being_recorded(f: &File) -> bool {
 /// checked on the open file (no check-then-open race), so `.bashrc` or a planted symlink are never truncated.
 pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| bad("the path has no folder"))?;
-    let name = path.file_name().ok_or_else(|| bad("the path has no file name"))?;
-    let cname = CString::new(name.as_bytes()).map_err(|_| bad("NUL in the file name"))?;
-    let cparent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| bad("NUL in the folder name"))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| bad(cast_core::tr("the path has no folder")))?;
+    let name = path.file_name().ok_or_else(|| bad(cast_core::tr("the path has no file name")))?;
+    let cname = CString::new(name.as_bytes()).map_err(|_| bad(cast_core::tr("NUL in the file name")))?;
+    let cparent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| bad(cast_core::tr("NUL in the folder name")))?;
     // SAFETY: cparent is a NUL-terminated path; the returned fd (if any) is owned below.
     let raw = unsafe { libc::open(cparent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     if raw < 0 {
         let e = io::Error::last_os_error();
         let why = match e.raw_os_error() {
-            Some(libc::ELOOP) => "the folder is a symbolic link (use the real folder)".to_string(),
-            Some(libc::ENOTDIR) => "the folder is not a folder".to_string(),
-            _ => format!("the folder cannot be opened: {e}"),
+            Some(libc::ELOOP) => cast_core::tr("the folder is a symbolic link (use the real folder)").to_string(),
+            Some(libc::ENOTDIR) => cast_core::tr("the folder is not a folder").to_string(),
+            _ => cast_core::trf("the folder cannot be opened: {why}", &[("why", e.to_string())]),
         };
         return Err(io::Error::new(e.kind(), why));
     }
@@ -176,7 +176,10 @@ pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
     if dir.metadata()?.uid() != me {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("the folder {} is not yours: record into a folder you own (for example ~/Videos)", parent.display()),
+            cast_core::trf(
+                "the folder {path} is not yours: record into a folder you own (for example ~/Videos)",
+                &[("path", parent.display().to_string())],
+            ),
         ));
     }
     let openat = |flags: libc::c_int| -> io::Result<File> {
@@ -199,14 +202,14 @@ pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
     let mut f = openat(libc::O_RDWR)?;
     let meta = f.metadata()?;
     if !meta.is_file() || meta.uid() != me || meta.nlink() != 1 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not a regular file of yours with a single name"));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, cast_core::tr("not a regular file of yours with a single name")));
     }
     // a recording another process is writing (or a recovery is finishing) is never taken over: locked before any change
     lock_recording(&f)?;
     let mut head = [0u8; 8];
     let n = f.read(&mut head)?;
     if n != 0 && !(n == 8 && &head[4..8] == b"ftyp") {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the existing file is not an MP4 recording"));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, cast_core::tr("the existing file is not an MP4 recording")));
     }
     f.set_len(0)?;
     // the read above moved the offset: the new recording starts at byte 0, with no hole
@@ -217,10 +220,10 @@ pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
 /// The folder of `path`, opened as a directory that is not a link and belongs to this user (as [`open_output`] does).
 fn our_folder(path: &Path) -> io::Result<(File, CString)> {
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| bad("the path has no folder"))?;
-    let name = path.file_name().ok_or_else(|| bad("the path has no file name"))?;
-    let cname = CString::new(name.as_bytes()).map_err(|_| bad("NUL in the file name"))?;
-    let cparent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| bad("NUL in the folder name"))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| bad(cast_core::tr("the path has no folder")))?;
+    let name = path.file_name().ok_or_else(|| bad(cast_core::tr("the path has no file name")))?;
+    let cname = CString::new(name.as_bytes()).map_err(|_| bad(cast_core::tr("NUL in the file name")))?;
+    let cparent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| bad(cast_core::tr("NUL in the folder name")))?;
     // SAFETY: cparent is a NUL-terminated path; the returned fd (if any) is owned below.
     let raw = unsafe { libc::open(cparent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     if raw < 0 {
@@ -230,7 +233,10 @@ fn our_folder(path: &Path) -> io::Result<(File, CString)> {
     let dir = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
     // SAFETY: geteuid has no preconditions.
     if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("the folder {} is not yours", parent.display())));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            cast_core::trf("the folder {path} is not yours", &[("path", parent.display().to_string())]),
+        ));
     }
     Ok((dir, cname))
 }
@@ -252,15 +258,15 @@ fn replaceable(f: &File) -> io::Result<()> {
     let meta = f.metadata()?;
     // SAFETY: geteuid has no preconditions.
     if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not a regular file of yours with a single name"));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, cast_core::tr("not a regular file of yours with a single name")));
     }
     if being_recorded(f) {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "the file is being recorded by another program"));
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, cast_core::tr("the file is being recorded by another program")));
     }
     let mut head = [0u8; 8];
     let n = f.read_at(&mut head, 0)?;
     if n != 0 && !(n == 8 && &head[4..8] == b"ftyp") {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the existing file is not an MP4 recording"));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, cast_core::tr("the existing file is not an MP4 recording")));
     }
     Ok(())
 }
@@ -272,7 +278,7 @@ pub fn open_replacement(path: &Path) -> io::Result<(File, std::path::PathBuf)> {
     let (dir, cname) = our_folder(path)?;
     replaceable(&open_in(&dir, &cname, libc::O_RDONLY)?)?;
     let tmp_name = format!(".{}.nova-{}.mp4", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id());
-    let ctmp = CString::new(tmp_name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in the file name"))?;
+    let ctmp = CString::new(tmp_name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, cast_core::tr("NUL in the file name")))?;
     let f = open_in(&dir, &ctmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
     lock_recording(&f)?;
     Ok((f, path.with_file_name(tmp_name)))

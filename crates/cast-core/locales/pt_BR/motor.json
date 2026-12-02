@@ -122,5 +122,22 @@
   "{why}: what was recorded is in {path}, unfinished; finish it with: kalango-cast recover -- {quoted} (the app also does, when the file is in its recordings folder)": "{why}: o que foi gravado está em {path}, inacabado; termine com: kalango-cast recover -- {quoted} (o app também termina, quando o arquivo está na pasta de gravações dele)",
   "{why}: what was recorded was kept in {path}": "{why}: o que foi gravado ficou em {path}",
   "{why}: what was recorded was kept in {path}; unfinished data (nothing playable) in {rest}": "{why}: o que foi gravado ficou em {path}; dados inacabados (nada tocável) em {rest}",
-  "This recording was started by another program: only it, or Kalango Cast, may pause, resume, mark, save a replay of or stop it": "Esta gravação foi iniciada por outro programa: só ele, ou o Kalango Cast, pode pausar, retomar, marcar, salvar um replay ou parar"
+  "This recording was started by another program: only it, or Kalango Cast, may pause, resume, mark, save a replay of or stop it": "Esta gravação foi iniciada por outro programa: só ele, ou o Kalango Cast, pode pausar, retomar, marcar, salvar um replay ou parar",
+  "the file is being recorded by another program": "o arquivo está sendo gravado por outro programa",
+  "not a regular file of yours with a single name": "não é um arquivo comum seu com um nome só",
+  "the existing file is not an MP4 recording": "o arquivo que existe não é uma gravação MP4",
+  "NUL in the file name": "NUL no nome do arquivo",
+  "NUL in the folder name": "NUL no nome da pasta",
+  "the recovery folder is not yours": "a pasta de recuperação não é sua",
+  "too many kept tails with this name": "pedaços guardados demais com este nome",
+  "the recording is still being written": "a gravação ainda está sendo escrita",
+  "the recording is already finished": "a gravação já está terminada",
+  "not an unfinished Kalango Cast recording": "não é uma gravação do Kalango Cast interrompida",
+  "the folder {path} is not yours": "a pasta {path} não é sua",
+  "the path has no folder": "o caminho não tem pasta",
+  "the path has no file name": "o caminho não tem nome de arquivo",
+  "the folder is a symbolic link (use the real folder)": "a pasta é um link simbólico (use a pasta de verdade)",
+  "the folder is not a folder": "a pasta não é uma pasta",
+  "the folder cannot be opened: {why}": "a pasta não pode ser aberta: {why}",
+  "the folder {path} is not yours: record into a folder you own (for example ~/Videos)": "a pasta {path} não é sua: grave numa pasta sua (por exemplo ~/Vídeos)"
 }

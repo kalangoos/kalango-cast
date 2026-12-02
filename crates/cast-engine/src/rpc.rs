@@ -4021,7 +4021,8 @@ mod tests {
         let r = start(&d, &start_params(Path::new("/usr/kalango-cast-test.mp4")));
         assert_eq!(r["error"]["code"], -32000, "{r}");
         let msg = r["error"]["message"].as_str().unwrap();
-        assert!(msg.contains("/usr") && msg.contains("not yours"), "{msg}");
+        let why = trf("the folder {path} is not yours: record into a folder you own (for example ~/Videos)", &[("path", "/usr".into())]);
+        assert!(msg.ends_with(&why), "{msg}");
         assert!(!Path::new("/usr/kalango-cast-test.mp4").exists());
     }
 

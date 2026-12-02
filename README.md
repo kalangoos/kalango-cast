@@ -61,7 +61,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **MP4 fragmentado e seguro contra quedas**: um fragmento a cada ~2 s; se o computador desligar no meio, o arquivo
   toca até o último fragmento completo. Um arquivo cortado é terminado pela página Gravação (na pasta das gravações)
   ou por `kalango-cast recover -- ARQUIVO`; um arquivo nosso em que nada foi gravado (só o cabeçalho: parou antes do
-  primeiro pedaço, vídeo ou som ISO) é removido pelos dois, e isso é dito.
+  primeiro pedaço, vídeo ou som ISO) é removido pelos dois, e isso é dito; um arquivo vazio (0 bytes: morto antes do
+  cabeçalho) é apontado pela página e removido pelo `recover`. Um pedaço cujos dados chegaram inteiros ao arquivo mas
+  cujo índice não foi publicado (o processo parou entre os dois) é recuperado, não cortado: conferido pela forma do
+  índice do gravador, pelos tamanhos que batem com os dados e pelo início de cada quadro.
 - **Serviço `kalango-castd`**: JSON-RPC num socket Unix privado (`$XDG_RUNTIME_DIR/kalango/cast.sock`, 0600, e só
   aceita processos da mesma pessoa), para o shell, o Kalango Audio e o `kalangod`. **Ser da mesma pessoa não é consentimento**: por padrão
   (`consent = "ask"`), `record.start` responde `consent_required` até que a pessoa aprove, no terminal onde o
@@ -294,7 +297,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   shell, o socket é o do `$XDG_RUNTIME_DIR`, a saída vai para `castd.log` na mesma pasta) e o encerra ao sair, só se
   ela mesma o iniciou. Ele roda num grupo de processos próprio: o terminal de onde a janela foi aberta fechando (SIGHUP
   ao grupo dela) ou um Ctrl+C ali chegam à janela, que termina a gravação e então para o serviço, nunca ao serviço
-  sozinho no meio da gravação. Fechar a janela durante uma gravação a termina antes. **O daemon que a janela iniciou
+  sozinho no meio da gravação. Fechar a janela durante uma gravação a termina antes: a janela some na hora e, fora
+  da linha da interface, o serviço que ela iniciou recebe SIGTERM e SIGCONT (mesmo congelado, termina o arquivo),
+  com espera limitada (35 s; depois, SIGKILL e o arquivo fica para a recuperação); um serviço que ela não iniciou
+  recebe `record.stop` (15 s no máximo). **O daemon que a janela iniciou
   é dela**: a janela mantém aberta a sua ponta do socketpair do segredo enquanto vive, e se ela some sem fechar (trava,
   é morta com SIGKILL) o daemon vê a ponta fechar e para sozinho, como num SIGTERM (que ele sempre espera, mesmo
   herdado como ignorado): tira o socket do lugar (só o seu), recusa

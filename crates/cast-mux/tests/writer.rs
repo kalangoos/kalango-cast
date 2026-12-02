@@ -167,7 +167,8 @@ fn the_folder_must_be_a_real_folder_of_ours() {
     if unsafe { libc::geteuid() } != 0 {
         let e = open_output(Path::new("/usr/kalango-cast-test.mp4"), false).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::PermissionDenied);
-        assert!(e.to_string().contains("not yours"), "{e}");
+        let why = cast_core::trf("the folder {path} is not yours: record into a folder you own (for example ~/Videos)", &[("path", "/usr".into())]);
+        assert_eq!(e.to_string(), why);
         assert!(!Path::new("/usr/kalango-cast-test.mp4").exists());
     }
 }

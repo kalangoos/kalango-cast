@@ -268,6 +268,59 @@ fn an_interrupted_recording_is_finished_and_its_torn_tail_kept() {
     assert_eq!(cast_mux::recover::clean_kept(&keep, std::time::Duration::ZERO), 1);
 }
 
+/// The file up to the end of the n-th fragment, its index left unpublished (`free`): the process stopped after the
+/// fragment's data and before its index was published.
+fn whole_unpublished(data: &[u8], nth: usize) -> Vec<u8> {
+    let mut moofs = Vec::new();
+    let mut i = 0;
+    while i + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+        if &data[i + 4..i + 8] == b"moof" {
+            moofs.push((i, size));
+        }
+        i += size;
+    }
+    let (at, size) = moofs[nth];
+    let mdat_size = u32::from_be_bytes(data[at + size..at + size + 4].try_into().unwrap()) as usize;
+    let mut out = data[..at + size + mdat_size].to_vec();
+    out[at + 4..at + 8].copy_from_slice(b"free");
+    out
+}
+
+/// A fragment whole in the file but not yet published (round 23: a frozen service killed between the data and its
+/// index lost 4 s, "recovered" to 0 s): recovery publishes it and keeps its seconds; a whole one whose data is not
+/// really there (zeros) is not, and stays the tail.
+#[test]
+fn a_whole_unpublished_fragment_is_recovered() {
+    let path = scratch("whole-for-unpublished.mp4");
+    record(&path, 9).finish().unwrap();
+    let data = std::fs::read(&path).unwrap();
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-unpublished");
+    for nth in [0, 2] {
+        let p = scratch(&format!("unpublished-{nth}.mp4"));
+        std::fs::write(&p, whole_unpublished(&data, nth)).unwrap();
+        let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+        assert_eq!(r.cut_bytes, 0, "nothing torn: {r:?}");
+        assert!((r.duration_s - 2.0 * (nth + 1) as f64).abs() < 0.05, "{nth}: {r:?}");
+        let i = inspect(&std::fs::read(&p).unwrap());
+        assert!(i.has_mfra && !i.is_unfinished() && i.fragments as usize == nth + 1, "{nth}: {} fragments", i.fragments);
+        if let Some((ok, packets, _)) = ffprobe_packets(&p, "v:0") {
+            assert!(ok);
+            assert_eq!(packets, 120 * (nth as u64 + 1));
+        }
+    }
+    // the data is not there (zeros where the samples are): not published, a torn tail as before
+    let mut zeros = whole_unpublished(&data, 1);
+    let mdat_at = zeros.windows(4).rposition(|w| w == b"mdat").unwrap() + 4;
+    for b in &mut zeros[mdat_at..] {
+        *b = 0;
+    }
+    let p = scratch("unpublished-zeros.mp4");
+    std::fs::write(&p, &zeros).unwrap();
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    assert!(r.cut_bytes > 0 && (r.duration_s - 2.0).abs() < 0.05, "{r:?}");
+}
+
 /// The process died on a fragment boundary: nothing to cut, only the index and durations are written.
 #[test]
 fn an_unfinished_recording_without_a_torn_tail_is_only_indexed() {

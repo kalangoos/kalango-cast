@@ -47,7 +47,7 @@ fn open_ours(path: &Path) -> io::Result<File> {
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
     if !meta.is_file() || meta.uid() != me || meta.nlink() != 1 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not a regular file of yours with a single name"));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, cast_core::tr("not a regular file of yours with a single name")));
     }
     Ok(f)
 }
@@ -70,7 +70,7 @@ fn keep_folder(dir: &Path) -> io::Result<File> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    let c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| refuse("NUL in the folder name"))?;
+    let c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| refuse(cast_core::tr("NUL in the folder name")))?;
     // SAFETY: c is NUL-terminated; the fd returned (if any) is owned right away.
     let raw = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     if raw < 0 {
@@ -80,7 +80,7 @@ fn keep_folder(dir: &Path) -> io::Result<File> {
     let d = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
     // SAFETY: geteuid has no preconditions.
     if d.metadata()?.uid() != unsafe { libc::geteuid() } {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the recovery folder is not yours"));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, cast_core::tr("the recovery folder is not yours")));
     }
     Ok(d)
 }
@@ -89,7 +89,7 @@ fn keep_folder(dir: &Path) -> io::Result<File> {
 fn create_kept(dir: &File, dir_path: &Path, name: &str) -> io::Result<(File, PathBuf)> {
     for n in 1..100 {
         let candidate = if n == 1 { name.to_string() } else { format!("{name}.{n}") };
-        let c = CString::new(candidate.as_bytes()).map_err(|_| refuse("NUL in the file name"))?;
+        let c = CString::new(candidate.as_bytes()).map_err(|_| refuse(cast_core::tr("NUL in the file name")))?;
         // SAFETY: dir is an open directory fd, c a NUL-terminated name; the fd returned is owned right away.
         let fd = unsafe {
             libc::openat(
@@ -108,7 +108,7 @@ fn create_kept(dir: &File, dir_path: &Path, name: &str) -> io::Result<(File, Pat
             return Err(e);
         }
     }
-    Err(refuse("too many kept tails with this name"))
+    Err(refuse(cast_core::tr("too many kept tails with this name")))
 }
 
 /// Finishes the unfinished recording at `path`, keeping its torn tail (if any) in `keep_dir`. Refuses anything that is
@@ -119,15 +119,18 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
     // a recording another process is writing holds the lock: never written to here; held from now on, so no recorder
     // takes the file over while it is finished
     crate::lock_recording(&f).map_err(|e| match e.kind() {
-        io::ErrorKind::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "the recording is still being written"),
+        io::ErrorKind::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, cast_core::tr("the recording is still being written")),
         _ => e,
     })?;
     if ends_finished(&f) {
-        return Err(refuse("the recording is already finished"));
+        return Err(refuse(cast_core::tr("the recording is already finished")));
     }
+    // fragments whole in the file but not yet published (the process stopped between its data and its index) count
+    let video = inspect_open(&f, true)?.video().map(|v| v.id);
+    publish_whole_pending(&f, video)?;
     let i = inspect_open(&f, true)?;
     if !i.is_unfinished() {
-        return Err(refuse("not an unfinished Kalango Cast recording"));
+        return Err(refuse(cast_core::tr("not an unfinished Kalango Cast recording")));
     }
     let len = f.metadata()?.len();
     let good = len - i.tail_bytes;
@@ -161,6 +164,140 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
     Ok(Recovered { duration_s: i.duration_s(), cut_bytes: i.tail_bytes, kept })
 }
 
+/// A box header at `at`: its size and type (the 64-bit size form is not one the writer uses).
+fn box_at(f: &File, at: u64, len: u64) -> Option<(u64, [u8; 4])> {
+    if at + 8 > len {
+        return None;
+    }
+    let mut h = [0u8; 8];
+    f.read_exact_at(&mut h, at).ok()?;
+    let size = u64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]));
+    (size >= 8 && at + size <= len).then_some((size, [h[4], h[5], h[6], h[7]]))
+}
+
+fn be32(b: &[u8], at: usize) -> Option<u32> {
+    b.get(at..at + 4).map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]))
+}
+
+/// The children of a box's payload `b` (from `from`): (type, start, end) of each.
+fn children(b: &[u8], from: usize) -> Option<Vec<([u8; 4], usize, usize)>> {
+    let mut out = Vec::new();
+    let mut at = from;
+    while at < b.len() {
+        let size = be32(b, at)? as usize;
+        if size < 8 || at + size > b.len() {
+            return None;
+        }
+        out.push(([b[at + 4], b[at + 5], b[at + 6], b[at + 7]], at + 8, at + size));
+        at += size;
+    }
+    Some(out)
+}
+
+/// The sample sizes of a fragment index as the writer makes it (`mfhd` then `traf`s of `tfhd`, `tfdt` and one `trun`
+/// with duration, size and flags per sample), each with its track; with its sequence number. None when it is not one.
+/// A fragment index read back: its sequence number, and per track its id and its samples' sizes.
+type FragmentSizes = (u32, Vec<(u32, Vec<u32>)>);
+
+fn writer_fragment(b: &[u8]) -> Option<FragmentSizes> {
+    let kids = children(b, 8)?;
+    let (mut seq, mut trafs) = (None, Vec::new());
+    for (t, start, end) in kids {
+        match &t {
+            b"mfhd" => seq = be32(&b[..end], start + 4),
+            b"traf" => {
+                let (mut track, mut sizes) = (None, None);
+                for (k, s, e) in children(&b[..end], start)? {
+                    match &k {
+                        b"tfhd" => track = be32(&b[..e], s + 4),
+                        b"trun" => {
+                            let flags = be32(&b[..e], s)? & 0x00ff_ffff;
+                            if flags != 0x0001 | 0x0100 | 0x0200 | 0x0400 {
+                                return None;
+                            }
+                            let n = be32(&b[..e], s + 4)? as usize;
+                            let first = s + 12;
+                            if first + n * 12 != e {
+                                return None;
+                            }
+                            sizes = Some((0..n).map(|k| be32(&b[..e], first + k * 12 + 4)).collect::<Option<Vec<u32>>>()?);
+                        }
+                        _ => {}
+                    }
+                }
+                trafs.push((track?, sizes?));
+            }
+            _ => return None,
+        }
+    }
+    Some((seq?, trafs)).filter(|(_, t)| !t.is_empty())
+}
+
+/// Publishes the fragments whose data reached the file whole but whose index did not get published: the writer puts
+/// a fragment's index out as `free`, then its data, syncs, and only then renames it `moof`; a process stopped and
+/// killed in between (a frozen service) left a whole fragment unpublished, and a recovery that cut it as a "torn tail"
+/// lost real seconds (round 23: 4 s down to 0). A `free` right after the published fragments is published here only
+/// when it is such an index (the writer's form, the next sequence number) whose `mdat` follows at once and is whole in
+/// the file with exactly the sizes it lists, and whose video samples each start with a NAL length that fits (data
+/// that is really there, not zeros). Returns how many were published. The rest stays the tail.
+fn publish_whole_pending(f: &File, video: Option<u32>) -> io::Result<u32> {
+    let len = f.metadata()?.len();
+    let (mut at, mut seq, mut published) = (0u64, 0u32, 0u32);
+    // past the header boxes and the published fragments, to the first one that is not
+    while let Some((size, t)) = box_at(f, at, len) {
+        match &t {
+            b"moof" => {
+                let mut b = vec![0u8; size as usize];
+                f.read_exact_at(&mut b, at)?;
+                match writer_fragment(&b) {
+                    Some((n, _)) => seq = n,
+                    None => return Ok(published),
+                }
+            }
+            b"free" => {
+                let Some((mdat_size, kind)) = box_at(f, at + size, len) else { return Ok(published) };
+                if &kind != b"mdat" {
+                    return Ok(published);
+                }
+                if size > 1 << 20 {
+                    return Ok(published);
+                }
+                let mut b = vec![0u8; size as usize];
+                f.read_exact_at(&mut b, at)?;
+                let Some((n, trafs)) = writer_fragment(&b) else { return Ok(published) };
+                let total: u64 = trafs.iter().flat_map(|(_, s)| s.iter()).map(|x| u64::from(*x)).sum();
+                if n != seq + 1 || total + 8 != mdat_size {
+                    return Ok(published);
+                }
+                // the video samples (laid out after the tracks before them) each start with a NAL length that fits
+                let mut data_at = at + size + 8;
+                for (track, sizes) in &trafs {
+                    for sz in sizes {
+                        if Some(*track) == video {
+                            let mut l = [0u8; 4];
+                            f.read_exact_at(&mut l, data_at)?;
+                            let nal = u64::from(u32::from_be_bytes(l));
+                            if *sz < 5 || nal == 0 || nal + 4 > u64::from(*sz) {
+                                return Ok(published);
+                            }
+                        }
+                        data_at += u64::from(*sz);
+                    }
+                }
+                f.write_all_at(b"moof", at + 4)?;
+                f.sync_data()?;
+                seq = n;
+                published += 1;
+                at += size + mdat_size;
+                continue;
+            }
+            _ => {}
+        }
+        at += size;
+    }
+    Ok(published)
+}
+
 /// Whether `i` is a recording of ours in which nothing was recorded and that was never finished: only its header (a
 /// crash before its first fragment, an ISO sound track whose sound never came). Nothing to recover: a leftover.
 pub fn is_empty_leftover(i: &Inspection) -> bool {
@@ -178,6 +315,20 @@ pub fn remove_empty_leftover(path: &Path) -> io::Result<bool> {
     }
     let (Ok(mine), Ok(there)) = (f.metadata(), std::fs::symlink_metadata(path)) else { return Ok(false) };
     if !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
+/// Removes `path` when it is an empty file (0 bytes: a recording killed before its header) of this user with a single
+/// name that nobody is writing (unlocked), by that name, still that file. Only when asked for that file (`kalango-cast
+/// recover`): an empty `.mp4` may be anybody's. Returns whether it was removed.
+pub fn remove_zero_length(path: &Path) -> io::Result<bool> {
+    let f = open_ours(path)?;
+    crate::lock_recording(&f)?;
+    let (Ok(mine), Ok(there)) = (f.metadata(), std::fs::symlink_metadata(path)) else { return Ok(false) };
+    if mine.len() != 0 || !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() {
         return Ok(false);
     }
     std::fs::remove_file(path)?;
