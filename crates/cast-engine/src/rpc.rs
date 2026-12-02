@@ -619,6 +619,9 @@ struct Core {
     live_seen: Mutex<Option<Instant>>,
     /// A watcher of the live is running.
     watching: AtomicBool,
+    /// What a test runs as the watcher is ending (the moment a live.start could slip in).
+    #[cfg(test)]
+    watch_exit: Mutex<Option<Box<dyn Fn() + Send>>>,
     handler: Mutex<Option<HandlerSlot>>,
     hook: Option<Hook>,
     ttl: Duration,
@@ -653,6 +656,8 @@ impl Default for Core {
             preview: std::sync::OnceLock::new(),
             live_seen: Mutex::new(None),
             watching: AtomicBool::new(false),
+            #[cfg(test)]
+            watch_exit: Mutex::new(None),
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
@@ -682,16 +687,13 @@ impl Core {
         let mut slot = lock(&self.handler);
         let Some(h) = slot.as_ref() else { return false };
         let note = json!({"jsonrpc": "2.0", "method": "event", "params": event_json(e, self.ttl)});
-        let sent = writeln!(lock(&h.out), "{note}").is_ok();
+        let sent = send_line(&mut *lock(&h.out), &note).is_ok();
         if !sent {
             *slot = None;
         }
         sent
     }
 
-    /// Recording `id` failed for good (its writer thread says so): it is finished now (its capture stopped, what it
-    /// recorded closed and kept), and the person is told why and where what was recorded is (a replacement that could
-    /// not take the old one's place keeps it under a name of its own: never just the old file's name).
     /// Watches a live while the person's app is registered: when the app stops asking about it (it froze with its
     /// connection still open), nothing shows the live any more, and it ends. One watcher at a time; it ends with the
     /// live.
@@ -700,21 +702,31 @@ impl Core {
             return;
         }
         let me = self.clone();
-        let spawned = std::thread::Builder::new().name("cast-live-watch".into()).spawn(move || {
-            loop {
-                std::thread::sleep(LIVE_WATCH_EVERY);
-                let slot = lock(&me.slot);
-                let Slot::Running { rec, .. } = &*slot else { break };
-                if !rec.live_status().iter().any(|d| d.state != "stopped") {
-                    break;
+        let spawned = std::thread::Builder::new().name("cast-live-watch".into()).spawn(move || loop {
+            std::thread::sleep(LIVE_WATCH_EVERY);
+            let slot = lock(&me.slot);
+            let done = match &*slot {
+                Slot::Running { rec, .. } if rec.live_status().iter().any(|d| d.state != "stopped") => {
+                    let unseen = lock(&me.live_seen).is_none_or(|t| t.elapsed() > LIVE_UNSEEN);
+                    // without the person's app (the terminal, a script under Allow) nothing is expected to ask
+                    let ended = unseen && lock(&me.handler).is_some();
+                    if ended {
+                        let _ = rec.live_stop();
+                    }
+                    ended
                 }
-                let unseen = lock(&me.live_seen).is_none_or(|t| t.elapsed() > LIVE_UNSEEN);
-                if unseen && lock(&me.handler).is_some() {
-                    let _ = rec.live_stop();
-                    break;
+                _ => true,
+            };
+            if done {
+                #[cfg(test)]
+                if let Some(f) = lock(&me.watch_exit).as_ref() {
+                    f();
                 }
+                // off while the slot is still held: a live.start (which holds it to start the live) either comes
+                // before (and this watcher, still on, sees its live at the next look) or after (and starts another)
+                me.watching.store(false, Ordering::Release);
+                return;
             }
-            me.watching.store(false, Ordering::Release);
         });
         if spawned.is_err() {
             self.watching.store(false, Ordering::Release);
@@ -759,6 +771,9 @@ impl Core {
         });
     }
 
+    /// Recording `id` failed for good (its writer thread says so): it is finished now (its capture stopped, what it
+    /// recorded closed and kept), and the person is told why and where what was recorded is (a replacement that could
+    /// not take the old one's place keeps it under a name of its own: never just the old file's name).
     fn recording_failed(self: &Arc<Self>, id: u64, error: String) {
         let rec = {
             let mut slot = lock(&self.slot);
@@ -811,6 +826,9 @@ pub struct Daemon {
     core: Arc<Core>,
     starter: Option<Starter>,
     previewer: Option<Previewer>,
+    /// Test seam: a wait between handling a call and writing its answer (a slow write).
+    #[cfg(test)]
+    answer_delay: Duration,
     /// Where the list of sources comes from (the compositor by default; tests plug a fixed list in).
     sources: Option<SourceList>,
     pending: Mutex<Option<Pending>>,
@@ -916,6 +934,11 @@ impl Daemon {
         }
     }
 
+    /// Whether `ctx` is the registered handler's connection (the app the person uses).
+    fn is_handler(&self, ctx: Option<&ConnCtx>) -> bool {
+        matches!((lock(&self.core.handler).as_ref(), ctx), (Some(h), Some(c)) if h.conn == c.id)
+    }
+
     /// Whether `ctx` may approve or deny: with a handler registered, only its connection; otherwise anyone who
     /// holds the code (the terminal flow).
     fn may_decide(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
@@ -993,11 +1016,12 @@ impl Daemon {
     }
 }
 
-/// How often the live's watcher looks, and how long the person's app may go without asking about the live.
+/// How often the live's watcher looks.
 #[cfg(not(test))]
 const LIVE_WATCH_EVERY: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const LIVE_WATCH_EVERY: Duration = Duration::from_millis(50);
+/// How long the person's app may go without asking about the live.
 #[cfg(not(test))]
 const LIVE_UNSEEN: Duration = Duration::from_secs(15);
 #[cfg(test)]
@@ -1022,6 +1046,15 @@ fn event_json(e: &Event, ttl: Duration) -> Value {
 }
 
 type RpcError = (i64, String);
+
+/// Writes one JSON-RPC message and its newline in a single write: formatted straight onto a socket it would be one tiny
+/// write per token, hundreds of them, each counted in the socket's buffer at far more than its size (a reader that is
+/// slow for a moment blocks the writer with half a message on the wire).
+fn send_line(out: &mut impl Write, v: &Value) -> std::io::Result<()> {
+    let mut line = v.to_string();
+    line.push('\n');
+    out.write_all(line.as_bytes())
+}
 
 fn error(id: &Value, code: i64, message: impl Into<String>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
@@ -2263,7 +2296,10 @@ impl Daemon {
             }
             "live.status" => {
                 // the app the person uses asks every second while it shows a live: that it asks is that it is alive
-                *lock(&self.core.live_seen) = Some(Instant::now());
+                // (another program asking says nothing of whether the person still sees the live)
+                if self.is_handler(ctx) {
+                    *lock(&self.core.live_seen) = Some(Instant::now());
+                }
                 let slot = lock(&self.core.slot);
                 match &*slot {
                     Slot::Running { rec, .. } => Ok(json!({"live": rec.live_status()})),
@@ -2388,7 +2424,7 @@ impl Daemon {
             }
             if self.active.fetch_add(1, Ordering::AcqRel) >= self.limits.connections {
                 self.active.fetch_sub(1, Ordering::AcqRel);
-                let _ = writeln!(conn, "{}", error(&Value::Null, -32000, tr("Too many connections")));
+                let _ = send_line(&mut conn, &error(&Value::Null, -32000, tr("Too many connections")));
                 continue;
             }
             let d = self.clone();
@@ -2425,7 +2461,7 @@ impl Daemon {
             }
             let ends = buf.last() == Some(&b'\n');
             if buf.len() - usize::from(ends) > self.limits.line {
-                let _ = writeln!(lock(&ctx.out), "{}", error(&Value::Null, -32600, tr("Request too long")));
+                let _ = send_line(&mut *lock(&ctx.out), &error(&Value::Null, -32600, tr("Request too long")));
                 break;
             }
             let line = String::from_utf8_lossy(&buf);
@@ -2446,7 +2482,9 @@ impl Daemon {
                 continue;
             }
             if let Some(reply) = self.handle_from(Some(ctx), &line) {
-                let ok = writeln!(lock(&ctx.out), "{reply}").is_ok();
+                #[cfg(test)]
+                std::thread::sleep(self.answer_delay);
+                let ok = send_line(&mut *lock(&ctx.out), &reply).is_ok();
                 if !ok {
                     break;
                 }
@@ -2579,7 +2617,7 @@ pub const SHUTDOWN_WAIT: Duration = FINISH_WAIT;
 /// A one-shot client: sends one request, returns the reply.
 pub fn request(socket: &Path, method: &str, params: Value) -> std::io::Result<Value> {
     let mut s = UnixStream::connect(socket)?;
-    writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))?;
+    send_line(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line)?;
     serde_json::from_str(&line).map_err(std::io::Error::other)
@@ -3745,6 +3783,44 @@ mod tests {
         let _ = t.join();
     }
 
+    /// The daemon's end waits for an answer being written over a real connection: the stop's caller hears how it ended
+    /// before the process goes. Nothing is timed: the end is asked for once the stop is under way, and when it returns
+    /// the answer is in the caller's socket already (read without waiting).
+    #[test]
+    fn the_end_waits_for_the_answer_on_the_wire() {
+        use std::io::Write as _;
+        let dir = scratch("answer-on-the-wire");
+        let sock = dir.join("cast.sock");
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), stop_takes: Duration::from_millis(100), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let mut d = Arc::try_unwrap(d).ok().expect("one owner");
+        // the answer goes out well after the stop ended (a slow write): the end waits for it all the same
+        d.answer_delay = Duration::from_millis(300);
+        let d = Arc::new(d);
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let mut c = UnixStream::connect(&sock).unwrap();
+        writeln!(c, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.stop", "params": {}})).unwrap();
+        // the stop is under way (being stopped, or stopped with its answer still owed) before the end is asked for
+        let until = Instant::now() + Duration::from_secs(20);
+        while call(&d, "record.status", json!({}))["result"]["stopping"] != json!(true) && stopped.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until, "the stop began");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        d.shutdown();
+        c.set_nonblocking(true).unwrap();
+        let mut got = Vec::new();
+        // what is in the socket now (then WouldBlock: the connection stays open)
+        let _ = c.read_to_end(&mut got);
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.ends_with('\n') && got.contains(r#""id":1"#), "the answer was out when the end returned: {got:?}");
+        assert_eq!(d.core.answering.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A panic while a failed recording is finished gives the place back and still tells the person.
     #[test]
     fn a_panic_while_finishing_gives_the_place_back() {
@@ -4712,10 +4788,57 @@ mod tests {
         assert_eq!(live_stops.load(Ordering::SeqCst), 1, "the person's app is gone: the live ends");
     }
 
-    /// A live the person's app stops asking about (it froze, its connection still open) ends; one it keeps asking about
-    /// goes on; without the app (the terminal), it goes on.
+    /// A live the person's app stops asking about (it froze, its connection still open) ends, even while another
+    /// program keeps asking (that says nothing of what the person sees); one the app keeps asking about goes on.
     #[test]
     fn a_live_nothing_shows_ends() {
+        let live_stops = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let d = Arc::new(Arc::try_unwrap(d).ok().expect("one owner").with_handler_secret(SECRET.into()));
+        let (ui, _ui_in) = conn(1, my_uid());
+        let (other, _other_in) = conn(2, my_uid());
+        assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
+        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
+        // the app asks every 100 ms: it goes on
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(100));
+            call_from(&d, &ui, "live.status", json!({}));
+        }
+        assert_eq!(live_stops.load(Ordering::SeqCst), 0, "the app is alive: the live goes on");
+        // the app stops asking; another program (and a call with no connection) asks every 100 ms: it ends
+        let end = Instant::now() + Duration::from_secs(3);
+        while live_stops.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+            call_from(&d, &other, "live.status", json!({}));
+            call(&d, "live.status", json!({}));
+        }
+        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "nothing shows it: it ended");
+    }
+
+    /// Without the person's app (the terminal, or a script the person allowed), nothing is expected to ask about the
+    /// live: it goes on however long nobody asks.
+    #[test]
+    fn without_the_persons_app_a_live_goes_on() {
+        let live_stops = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
+        assert!(call(&d, "live.start", dest).get("error").is_none());
+        assert!(d.core.watching.load(Ordering::Acquire), "watched all the same");
+        // three times as long as the app may go without asking, many looks of the watcher
+        std::thread::sleep(LIVE_UNSEEN * 3);
+        assert_eq!(live_stops.load(Ordering::SeqCst), 0, "no app: the live goes on");
+        assert_eq!(call(&d, "live.status", json!({}))["result"]["live"][0]["state"], "live");
+    }
+
+    /// A live started just as the watcher of the one before ends (it saw that live over) is watched all the same: the
+    /// watcher is off before a start can find it on, or the start comes first and the watcher sees the new live.
+    #[test]
+    fn a_live_started_as_the_last_watcher_ends_is_watched() {
         let live_stops = Arc::new(AtomicUsize::new(0));
         let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
         let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
@@ -4724,19 +4847,27 @@ mod tests {
         assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
         assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
         let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
-        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
-        // asked about every 100 ms: it goes on
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(100));
-            call(&d, "live.status", json!({}));
-        }
-        assert_eq!(live_stops.load(Ordering::SeqCst), 0, "the app is alive: the live goes on");
-        // no more asking: it ends
+        assert!(call_from(&d, &ui, "live.start", dest.clone()).get("error").is_none());
+        // the first watcher, ending, says so and lingers there: the new live's start comes right then
+        let (ending_tx, ending_rx) = std::sync::mpsc::channel();
+        let first = AtomicBool::new(true);
+        *lock(&d.core.watch_exit) = Some(Box::new(move || {
+            if first.swap(false, Ordering::SeqCst) {
+                let _ = ending_tx.send(());
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }));
+        assert!(call_from(&d, &ui, "live.stop", json!({})).get("error").is_none());
+        ending_rx.recv_timeout(Duration::from_secs(3)).expect("the first watcher saw its live over");
+        let (d2, ui2) = (d.clone(), conn(1, my_uid()).0);
+        let started = std::thread::spawn(move || call_from(&d2, &ui2, "live.start", dest));
+        assert!(started.join().unwrap().get("error").is_none());
+        // the app no longer asks: the new live, watched, ends
         let end = Instant::now() + Duration::from_secs(3);
-        while live_stops.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+        while live_stops.load(Ordering::SeqCst) < 2 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "nothing shows it: it ended");
+        assert_eq!(live_stops.load(Ordering::SeqCst), 2, "the first stopped by hand, the second by its watcher");
     }
 
     /// A mark that names the recording's start is refused for a new recording at the same name.

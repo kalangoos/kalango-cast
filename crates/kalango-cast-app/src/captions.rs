@@ -58,73 +58,11 @@ pub fn wav_16k_mono(pcm: &[f32]) -> Vec<u8> {
     data
 }
 
-/// Whether a piece is too quiet to hold speech (RMS under about -46 dBFS): it is not sent to the model, which would
-/// otherwise make up words out of silence and noise ("Obrigado.") and spend the GPU for nothing.
-pub fn is_quiet(pcm: &[f32]) -> bool {
-    if pcm.is_empty() {
-        return true;
-    }
-    let sum: f64 = pcm.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
-    (sum / pcm.len() as f64).sqrt() < 0.005
-}
-
-/// Whether a piece sounds like speech: loud enough and with the ups and downs of syllables. Its 20 ms frames are measured
-/// against the piece's own floor and top, so speech over a fan, noise or music in the background still counts: speech
-/// falls back to that floor between syllables, several times a second; a steady tone, a hum or a fan barely move, and
-/// a chord that swells and fades does it slowly. The model would otherwise write words out of them (a pure tone became
-/// "Obrigado.").
+/// Whether a piece sounds like someone speaking ([`crate::voice`]): only then it goes to the voice model, which would
+/// otherwise write words out of silence, a notification, a melody or a drum ("Obrigado.", "Okay, okay.") and spend the
+/// GPU for nothing.
 pub fn is_speech_like(pcm: &[f32]) -> bool {
-    if is_quiet(pcm) {
-        return false;
-    }
-    let frame = RATE / 50 * CHANNELS;
-    let rms: Vec<f64> = pcm
-        .chunks(frame)
-        .filter(|c| c.len() == frame)
-        .map(|c| (c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / c.len() as f64).sqrt())
-        .collect();
-    if rms.len() < 10 {
-        return false;
-    }
-    let mut sorted = rms.clone();
-    sorted.sort_by(f64::total_cmp);
-    let (floor, top) = (sorted[sorted.len() / 10], sorted[sorted.len() * 9 / 10]);
-    // at least 6 dB between the quiet and the loud frames (a steady sound, however loud, has no syllables)
-    if top <= 0.0 || top < 2.0 * floor {
-        return false;
-    }
-    // speech falls back near its floor between syllables and words: a good share of its frames, and often (each run
-    // of quiet frames is one fall; syllables come 3 to 8 a second, a swelling chord less than one)
-    let quiet = floor + 0.25 * (top - floor);
-    if !timbre_changes(pcm, &rms, quiet) {
-        return false;
-    }
-    let gaps = rms.iter().filter(|r| **r < quiet).count() as f64 / rms.len() as f64;
-    // a fall is a loud frame then at least two quiet ones (40 ms: a gap between syllables, not a flicker)
-    let falls = rms.windows(3).filter(|w| w[0] >= quiet && w[1] < quiet && w[2] < quiet).count() as f64;
-    // the rhythm is counted over the time something is heard (one short sentence and then silence is speech too)
-    let heard_s = rms.iter().filter(|r| **r >= quiet).count() as f64 / 50.0;
-    gaps >= 0.15 && falls >= 2.0 && falls >= 1.5 * heard_s
-}
-
-/// Whether the timbre of the loud frames changes, as speech's does (vowels and consonants: how often the wave crosses
-/// zero goes up and down by much). A tremolo, two notes beating or a swelling chord change only their loudness. `rms`
-/// are the frame levels (one per 20 ms frame), `quiet` the level under which a frame is a gap.
-fn timbre_changes(pcm: &[f32], rms: &[f64], quiet: f64) -> bool {
-    let frame = RATE / 50 * CHANNELS;
-    let zcr: Vec<f64> = pcm
-        .chunks(frame)
-        .filter(|c| c.len() == frame)
-        .map(|c| c.chunks(CHANNELS).map(|s| s[0]).collect::<Vec<f32>>().windows(2).filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0)).count() as f64)
-        .collect();
-    // the frames heard (level over the gap level)
-    let loud: Vec<f64> = rms.iter().enumerate().filter(|(_, r)| **r >= quiet).filter_map(|(i, _)| zcr.get(i).copied()).collect();
-    if loud.len() < 10 {
-        return false;
-    }
-    let mean = loud.iter().sum::<f64>() / loud.len() as f64;
-    let sd = (loud.iter().map(|z| (z - mean) * (z - mean)).sum::<f64>() / loud.len() as f64).sqrt();
-    mean > 0.0 && sd / mean >= 0.15
+    crate::voice::is_speech(pcm)
 }
 
 /// Words the voice model makes up out of noise or music, never kept as a caption: the closing words of videos it learnt
@@ -303,6 +241,13 @@ pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<Str
 
 /// [`transcribe`] with the piece's private file in `dir`.
 fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
+    // one pace for the app: there is one model, whoever asks it
+    static PACE: std::sync::Mutex<Pace> = std::sync::Mutex::new(Pace::new());
+    transcribe_with(dir, bin, pcm, language, &PACE)
+}
+
+/// [`transcribe_in`] with the model's pace in `pace`.
+fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &std::sync::Mutex<Pace>) -> Result<(Option<String>, Duration), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
     // one file per piece (a worker that ended late never removes the next one's)
@@ -321,9 +266,7 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
         f.write_all(&wav_16k_mono(pcm)).map_err(|e| e.to_string())?;
     }
     let t0 = Instant::now();
-    // until the model answered once, it may still be loading (up to two minutes, cold): never killed while it does
-    static WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let within = if WARM.load(std::sync::atomic::Ordering::Acquire) { TRANSCRIBE_WITHIN } else { COLD_WITHIN };
+    let within = pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).within();
     let out = run_within(
         std::process::Command::new(bin)
             .args(["--json", "transcrever"])
@@ -334,7 +277,7 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
         within,
     );
     if out.as_ref().is_ok_and(|(ok, _, _)| *ok) {
-        WARM.store(true, std::sync::atomic::Ordering::Release);
+        pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answered(t0.elapsed());
     }
     let _ = std::fs::remove_file(&file);
     let (ok, stdout, stderr) = out?;
@@ -344,11 +287,52 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
     Ok((text_of(&String::from_utf8_lossy(&stdout)), t0.elapsed()))
 }
 
-/// How long the voice model may take for one piece: a piece it cannot do in that time is given up (the worker goes on
-/// with the next one, instead of losing everything said meanwhile).
+/// The longest the voice model may take for one piece, however slow it has been: a piece it cannot do in that time is
+/// given up (the worker goes on with the next one).
 const TRANSCRIBE_WITHIN: Duration = Duration::from_secs(20);
-/// The same for the first piece, while the model may still be loading.
+/// The first piece's, while the model may still be loading (up to two minutes, cold).
 const COLD_WITHIN: Duration = Duration::from_secs(150);
+/// The shortest: a piece and a half. A piece's answer given up by then leaves the worker free before the second piece
+/// after it comes (the one right after waits for it): what was said meanwhile is not lost behind an answer that runs on.
+const RUNAWAY_WITHIN: Duration = Duration::from_millis(PIECE_S as u64 * 1500);
+
+/// How long the voice model has been taking, and so how long the next piece may take. An answer that runs on (the
+/// model repeating one sound until it fills its context, over a minute) is cut at three times the slowest of the last
+/// answers, at least [`RUNAWAY_WITHIN`]: on a GPU (answers under 2 s) that is 6 s, and no piece after it is dropped; a
+/// slower computer gets the room its answers need.
+#[derive(Debug)]
+struct Pace {
+    /// It answered once: it is loaded.
+    warm: bool,
+    /// The last answers' times (not the first one's, which may include loading the model).
+    recent: std::collections::VecDeque<Duration>,
+}
+
+impl Pace {
+    const fn new() -> Self {
+        Pace { warm: false, recent: std::collections::VecDeque::new() }
+    }
+
+    /// How long the next piece may take.
+    fn within(&self) -> Duration {
+        if !self.warm {
+            return COLD_WITHIN;
+        }
+        let slowest = self.recent.iter().max().copied().unwrap_or_default();
+        (slowest * 3).clamp(RUNAWAY_WITHIN, TRANSCRIBE_WITHIN)
+    }
+
+    /// The model answered a piece in `took`.
+    fn answered(&mut self, took: Duration) {
+        if self.warm {
+            self.recent.push_back(took);
+            if self.recent.len() > 8 {
+                self.recent.pop_front();
+            }
+        }
+        self.warm = true;
+    }
+}
 
 /// Runs `cmd` for at most `within` (killed past it), reading at most 64 KiB of each of its outputs as it goes (a model
 /// that writes on and on never fills a pipe and holds it). (success, stdout, stderr).
@@ -418,7 +402,6 @@ impl cast_capture::audio::AudioSink for PieceSink {
     }
 }
 
-/// The engine's recording now: (its file, its media seconds), or None.
 /// The engine's recording now, when it is capturing: (its file, its media seconds). None with no recording, or a paused
 /// one: what is said in a pause is not the recording's and is never kept.
 pub fn recording_now() -> Option<Look> {
@@ -986,31 +969,10 @@ mod tests {
             .collect()
     }
 
-    /// Something like speech: a voice-like tone whose loudness goes up and down 4 times a second (syllables).
-    /// Four syllables a second, like speech: a vowel (a voice's harmonics), a consonant (a burst of noise), a gap.
+    /// Something like speech ([`crate::voice::tests::voice`]): 4 s of syllables, each a consonant and a vowel whose
+    /// pitch moves as intonation does, with a voice's harmonics.
     fn syllables() -> Vec<f32> {
-        let mut seed = 99u64;
-        (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                let at = t % 0.25;
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
-                let v = if at < 0.12 {
-                    let tau = std::f32::consts::TAU;
-                    ((t * 150.0 * tau).sin() + 0.5 * (t * 300.0 * tau).sin() + 0.3 * (t * 900.0 * tau).sin())
-                        * 0.15
-                        * (at / 0.12 * std::f32::consts::PI).sin()
-                } else if at < 0.17 {
-                    hiss * 0.12
-                } else {
-                    0.0
-                };
-                [v, v]
-            })
-            .collect()
+        crate::voice::tests::voice(0.0, 16, 0.3)
     }
 
     #[test]
@@ -1036,7 +998,7 @@ mod tests {
     /// Music and steady sounds never go to the model; what the model makes up out of noise is never a caption.
     #[test]
     fn music_and_made_up_words_are_not_captions() {
-        // a chord whose loudness swells and fades slowly (no gaps between syllables)
+        // a chord whose loudness swells and fades slowly (its pitch held on its notes)
         let chord: Vec<f32> = (0..RATE * PIECE_S)
             .flat_map(|i| {
                 let t = i as f32 / RATE as f32;
@@ -1057,8 +1019,8 @@ mod tests {
         assert_eq!(text_of(&json!({"texto": "Obrigado a todos que vieram hoje"}).to_string()).as_deref(), Some("Obrigado a todos que vieram hoje"));
     }
 
-    /// Music whose loudness goes up and down as fast as syllables (a tremolo, two notes beating) is not speech: its timbre
-    /// does not change. A piece with a dropout (a moment of silence) is measured against its usual floor, not the silence.
+    /// Music whose loudness goes up and down as fast as syllables (a tremolo, two notes beating) is not speech: its pitch
+    /// sits on its notes. Speech with a dropout (a moment of silence) is still speech.
     #[test]
     fn a_tremolo_or_a_beat_is_not_speech() {
         let tau = std::f32::consts::TAU;
@@ -1083,7 +1045,7 @@ mod tests {
             })
             .collect();
         assert!(!is_speech_like(&beat), "two notes beating at 5 Hz");
-        // syllables with 100 ms of dropout in the middle (the floor is the usual one, not the silence)
+        // syllables 6 dB over noise, with 100 ms of dropout in the middle
         let mut speech = syllables();
         let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
         let mut seed = 5u64;
@@ -1099,9 +1061,9 @@ mod tests {
         assert!(is_speech_like(&speech), "speech 6 dB over noise with a dropout");
     }
 
-    /// One short sentence and then silence, or a narration with pauses, is speech (the rhythm is counted over the time
-    /// something is heard); a few long sounds with a pause between them are not; speech-like sounds with almost no
-    /// gaps are not either.
+    /// One short sentence and then silence, or a narration with pauses, is speech (the measures are taken over the
+    /// frames that sound); a few long sounds with a pause between them are not; a tone and a hiss in turn, to a
+    /// voice's rhythm, are not either.
     #[test]
     fn a_short_sentence_or_a_narration_with_pauses_is_speech() {
         let full = syllables();
@@ -1115,7 +1077,7 @@ mod tests {
         narration[..4 * quarter].copy_from_slice(&full[..4 * quarter]);
         narration[10 * quarter..14 * quarter].copy_from_slice(&full[..4 * quarter]);
         assert!(is_speech_like(&narration), "a narration with pauses");
-        // three long sounds (a tone, a hiss, a tone) with pauses: a few falls over much time heard
+        // three long sounds (a tone, a hiss, a tone) with pauses: one pure, steady pitch
         let tau = std::f32::consts::TAU;
         let mut seed = 21u64;
         let long: Vec<f32> = (0..RATE * PIECE_S)
@@ -1137,7 +1099,7 @@ mod tests {
             })
             .collect();
         assert!(!is_speech_like(&long), "a few long sounds");
-        // sounds that change their timbre with only short dips between them (no real gaps)
+        // a tone and a hiss in turn, a quarter of a second each, with short dips between them
         let dips: Vec<f32> = (0..RATE * PIECE_S)
             .flat_map(|i| {
                 let t = i as f32 / RATE as f32;
@@ -1227,8 +1189,117 @@ mod tests {
         assert!(r.0 && r.1.len() == 64 << 10, "at most 64 KiB kept, and it ended: {}", r.1.len());
     }
 
-    /// Steady noise (a fan, white or pink) is never speech; syllables over it, 10 dB above, are; a swelling chord under
-    /// syllables at -12 dB does not hide them.
+    /// The first piece may wait for the model to load; after it, a piece may take three times the slowest recent
+    /// answer (the first, loading, not counted), never less than a piece and a half nor more than 20 s.
+    #[test]
+    fn the_deadline_follows_the_models_pace() {
+        let s = Duration::from_secs;
+        let mut pace = Pace::new();
+        assert_eq!(pace.within(), COLD_WITHIN, "loading: never cut short");
+        pace.answered(s(70));
+        assert_eq!(pace.within(), RUNAWAY_WITHIN, "the first answer (it loaded meanwhile) says nothing of its pace");
+        assert_eq!(RUNAWAY_WITHIN, Duration::from_secs(6));
+        pace.answered(Duration::from_millis(800));
+        assert_eq!(pace.within(), s(6), "a GPU: a piece and a half");
+        pace.answered(s(3));
+        assert_eq!(pace.within(), s(9), "a slow computer: three times its slowest");
+        pace.answered(s(10));
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "never over 20 s");
+        for _ in 0..8 {
+            pace.answered(s(1));
+        }
+        assert_eq!(pace.within(), s(6), "only the last 8 answers count");
+    }
+
+    /// Pieces come every 4 s and the worker holds one more while it is busy (the rest are dropped). An answer that
+    /// runs on is cut at the pace's deadline: no piece after it is dropped (at 20 s, three were: 16 s of speech lost
+    /// with its own). `answers`: each piece's answer time, None for one that runs on.
+    fn dropped_behind(answers: &[Option<f64>]) -> usize {
+        let mut pace = Pace::new();
+        pace.answered(Duration::from_secs(30));
+        let (mut free_at, mut held, mut dropped) = (0.0f64, None::<usize>, 0);
+        let answer = |k: usize, pace: &mut Pace| match answers[k] {
+            Some(a) => {
+                pace.answered(Duration::from_secs_f64(a));
+                a
+            }
+            None => pace.within().as_secs_f64(),
+        };
+        for k in 0..answers.len() {
+            let at = (k * PIECE_S) as f64;
+            // the worker, free before this piece came, took the one it held
+            if let Some(h) = held.filter(|_| free_at <= at) {
+                free_at += answer(h, &mut pace);
+                held = None;
+            }
+            if free_at <= at && held.is_none() {
+                free_at = at + answer(k, &mut pace);
+            } else if held.is_none() {
+                held = Some(k);
+            } else {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    #[test]
+    fn an_answer_that_runs_on_loses_no_piece_after_it() {
+        let speech = Some(1.0);
+        assert_eq!(dropped_behind(&[speech, None, speech, speech, speech, speech, speech, speech]), 0);
+        assert_eq!(dropped_behind(&[speech, None, None, speech, speech, speech, speech]), 0, "two in a row");
+        assert_eq!(dropped_behind(&[speech; 8]), 0);
+    }
+
+    /// The pace learns from the model's answers, and only from them: a failure says nothing of it.
+    #[test]
+    fn the_pace_learns_from_answers_only() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-pace-{}", std::process::id()));
+        let pace = std::sync::Mutex::new(Pace::new());
+        assert!(transcribe_with(&dir, Path::new("/bin/false"), &syllables(), "pt", &pace).is_err());
+        assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "failed: it may still be loading");
+        transcribe_with(&dir, Path::new("/bin/true"), &syllables(), "pt", &pace).unwrap();
+        assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "answered: loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real model running on (KALANGO_CAST_RUNAWAY: a piece that makes it repeat one sound, e.g. a cello melody,
+    /// in KALANGO_CAST_LANG, pt when unset) is cut at the pace's deadline, and it writes the next piece (KALANGO_CAST_FALA,
+    /// speech in English) at once: it was not left working on the cut one. Both raw float stereo 48 kHz, 4 s.
+    #[test]
+    #[ignore = "needs kalango-agente, the LFM3-Audio model, KALANGO_CAST_RUNAWAY and KALANGO_CAST_FALA"]
+    fn the_real_model_running_on_is_cut_and_the_next_piece_is_written() {
+        let _alone = model_alone();
+        let bin = transcriber().expect("kalango-agente");
+        let read = |var: &str| -> Vec<f32> {
+            let raw = std::fs::read(std::env::var(var).expect(var)).unwrap();
+            raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+        };
+        let (runaway, speech) = (read("KALANGO_CAST_RUNAWAY"), read("KALANGO_CAST_FALA"));
+        let lang = std::env::var("KALANGO_CAST_LANG").unwrap_or_else(|_| "pt".into());
+        let dir = std::env::temp_dir().join(format!("kalango-cast-runaway-{}", std::process::id()));
+        let pace = std::sync::Mutex::new(Pace::new());
+        // the model loaded and its pace known
+        for _ in 0..2 {
+            assert!(transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap().0.is_some(), "the speech is written");
+        }
+        let within = pace.lock().unwrap().within();
+        let t0 = Instant::now();
+        let r = transcribe_with(&dir, &bin, &runaway, &lang, &pace);
+        let cut = t0.elapsed();
+        eprintln!("running on: {r:?} after {cut:?} (deadline {within:?})");
+        assert!(r.is_err(), "it ran on and was cut: {r:?}");
+        assert!(cut < within + Duration::from_secs(1), "at the deadline: {cut:?}");
+        let t1 = Instant::now();
+        let (text, took) = transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap();
+        eprintln!("next: {text:?} in {took:?}");
+        assert!(text.is_some() && t1.elapsed() < Duration::from_secs(PIECE_S as u64), "the next piece at once: {:?}", t1.elapsed());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no piece of sound left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Steady noise (a fan, white or pink) is never speech; syllables over it, 10 or 6 dB above, are; a swelling chord
+    /// under syllables at -12 dB does not hide them.
     #[test]
     fn speech_over_noise_or_music_is_speech() {
         let mut seed = 7u64;
@@ -1249,7 +1320,7 @@ mod tests {
         assert!(!is_speech_like(&scale(&white, 0.05)), "noise alone");
         let mix: Vec<f32> = speech.iter().zip(&white).map(|(a, b)| a + b).collect();
         assert!(is_speech_like(&mix), "syllables 10 dB over white noise");
-        // louder noise, 6 dB below: the gaps are measured against the piece's own floor, not against its loudness
+        // louder noise, 6 dB below
         let loud = scale(&white, rms(&speech) / 10f32.powf(6.0 / 20.0));
         let mix: Vec<f32> = speech.iter().zip(&loud).map(|(a, b)| a + b).collect();
         assert!(is_speech_like(&mix), "syllables 6 dB over white noise");
@@ -1272,6 +1343,7 @@ mod tests {
     #[test]
     #[ignore = "needs a recording of speech: KALANGO_CAST_FALA (and KALANGO_AGENTE for the model)"]
     fn real_speech_is_taken_and_written() {
+        let _alone = model_alone();
         let raw = std::fs::read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA")).unwrap();
         let pcm: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         assert!(is_speech_like(&pcm), "real speech is speech");
@@ -1319,13 +1391,24 @@ mod tests {
         assert!(!is_speech_like(&chord.iter().map(|c| c * k).collect::<Vec<_>>()), "the music alone");
         assert!(!is_speech_like(&pink.iter().map(|c| c * k).collect::<Vec<_>>()), "the noise alone");
         if let Some(bin) = transcriber() {
-            let (text, took) = transcribe(&bin, &pcm, "en").unwrap();
+            // a folder of its own (another test asking the model at the same time never sees this piece)
+            let dir = std::env::temp_dir().join(format!("kalango-cast-real-speech-{}", std::process::id()));
+            let (text, took) = transcribe_in(&dir, &bin, &pcm, "en").unwrap();
             eprintln!("texto: {text:?} em {took:?}");
             assert!(text.is_some(), "the model writes it");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
     const S: u64 = 1_000_000_000;
+
+    /// The tests that ask the real model take it one at a time: it answers one request at a time, so one test's piece
+    /// would wait behind another's (and the times a test checks would be the other's).
+    fn model_alone() -> std::sync::MutexGuard<'static, ()> {
+        static MODEL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// A look at "/v/a.mp4": recording since `since` s (its start or last resume), `media` s in, taken at `at` s.
     fn look(since: f64, media: f64, at: f64) -> Look {
@@ -1510,14 +1593,6 @@ mod tests {
     }
 
     #[test]
-    fn quiet_pieces_are_not_transcribed() {
-        assert!(is_quiet(&[]));
-        assert!(is_quiet(&vec![0.0f32; 48_000]));
-        assert!(is_quiet(&vec![0.002f32; 48_000]), "a fan, a hum");
-        assert!(!is_quiet(&vec![0.05f32; 48_000]), "speech is louder");
-    }
-
-    #[test]
     fn the_sink_hands_over_whole_pieces() {
         use cast_capture::audio::AudioSink;
         let (tx, rx) = async_channel::bounded(2);
@@ -1549,10 +1624,12 @@ mod tests {
     }
 
     /// The real local voice model (LFM3-Audio through kalango-agente), when it is installed: a piece is transcribed and
-    /// its file does not stay behind. `KALANGO_AGENTE=… cargo test -p kalango-cast-app captions -- --ignored`.
+    /// its file does not stay behind. All the tests with the real model: `KALANGO_AGENTE=… KALANGO_CAST_FALA=…
+    /// KALANGO_CAST_RUNAWAY=… KALANGO_CAST_CORPUS=… cargo test -p kalango-cast-app captions -- --ignored`.
     #[test]
     #[ignore = "needs kalango-agente and the LFM3-Audio model"]
     fn the_local_model_transcribes_a_piece() {
+        let _alone = model_alone();
         let bin = transcriber().expect("kalango-agente");
         let pcm: Vec<f32> = (0..RATE * PIECE_S)
             .flat_map(|i| {
@@ -1560,11 +1637,50 @@ mod tests {
                 [v, v]
             })
             .collect();
-        let (text, took) = transcribe(&bin, &pcm, "pt").unwrap();
+        // a folder of its own: the other tests that ask the model (at the same time, in this process) never count here
+        let dir = std::env::temp_dir().join(format!("kalango-cast-local-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (text, took) = transcribe_in(&dir, &bin, &pcm, "pt").unwrap();
         println!("texto: {text:?} em {took:?}");
-        let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("kalango-cast");
-        let mine = format!("legenda-{}-", std::process::id());
-        let left = std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&mine)).count()).unwrap_or(0);
-        assert_eq!(left, 0, "the piece of sound is deleted");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each piece (raw float stereo 48 kHz, `*.f32`) in the folders of KALANGO_CAST_CORPUS (separated by `:`) through
+    /// what makes a caption: the gate ([`is_speech_like`]) and, when it passes, the real voice model in each language
+    /// of KALANGO_CAST_LANGS (`pt,en,es`; pt when unset). One line per piece and language: the caption, or none.
+    /// `KALANGO_CAST_CORPUS=… KALANGO_AGENTE=… cargo test -p kalango-cast-app corpus -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a corpus (KALANGO_CAST_CORPUS), kalango-agente and the LFM3-Audio model"]
+    fn a_corpus_through_the_gate_and_the_model() {
+        let _alone = model_alone();
+        let bin = transcriber().expect("kalango-agente");
+        let dirs = std::env::var("KALANGO_CAST_CORPUS").expect("KALANGO_CAST_CORPUS");
+        let langs = std::env::var("KALANGO_CAST_LANGS").unwrap_or_else(|_| "pt".into());
+        let mut files: Vec<PathBuf> = dirs
+            .split(':')
+            .flat_map(|d| std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "f32"))
+            .collect();
+        files.sort();
+        let dir = std::env::temp_dir().join(format!("kalango-cast-corpus-{}", std::process::id()));
+        let (mut passed, mut captions) = (0, 0);
+        for p in &files {
+            let name = p.file_stem().unwrap().to_string_lossy().to_string();
+            let raw = std::fs::read(p).unwrap();
+            let pcm: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            if !is_speech_like(&pcm) {
+                println!("{name}\tgate=false");
+                continue;
+            }
+            passed += 1;
+            for lang in langs.split(',') {
+                let (text, took) = transcribe_in(&dir, &bin, &pcm, lang).unwrap_or_else(|e| (Some(format!("ERRO {e}")), Duration::ZERO));
+                captions += usize::from(text.is_some());
+                println!("{name}\tgate=true\t{lang}\t{:.1}s\t{text:?}", took.as_secs_f64());
+            }
+        }
+        println!("pieces: {}, through the gate: {passed}, captions: {captions}", files.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
