@@ -97,36 +97,50 @@ pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io:
     Ok((child, Some((secret, parent))))
 }
 
-/// When the app starts its own service again after it went away: at once (1 s), then, while starting fails, twice as
-/// long each time up to 30 s, until it answers.
+/// When the app starts (or looks for) its service again after it went away: in 1 s, then, while starting fails or the
+/// new one goes away again soon, twice as long each time up to 30 s. The wait goes back to 1 s only once a service has
+/// stayed up for [`Restarts::HEALTHY`] (one that dies right after it answers never makes a loop of starts every second).
 #[derive(Debug, Default)]
 pub struct Restarts {
     next: Option<Instant>,
     wait: Duration,
+    /// Starting again (until a service answers).
+    restarting: bool,
+    /// Since when the last service answers.
+    healthy_since: Option<Instant>,
 }
 
 impl Restarts {
     pub const FIRST: Duration = Duration::from_secs(1);
     pub const MOST: Duration = Duration::from_secs(30);
+    pub const HEALTHY: Duration = Duration::from_secs(30);
 
-    /// The service went away at `now`: started again in [`Self::FIRST`].
+    fn longer(&mut self, now: Instant) {
+        let healthy = self.healthy_since.is_some_and(|h| now.saturating_duration_since(h) >= Self::HEALTHY);
+        self.wait = if self.wait.is_zero() || healthy { Self::FIRST } else { (self.wait * 2).min(Self::MOST) };
+        self.next = Some(now + self.wait);
+        self.healthy_since = None;
+        self.restarting = true;
+    }
+
+    /// The service went away (or cannot be reached) at `now`: looked for or started again after the wait.
     pub fn gone(&mut self, now: Instant) {
-        self.wait = Self::FIRST;
-        self.next = Some(now + self.wait);
+        self.longer(now);
     }
 
-    /// A start again failed at `now` (only while restarting): the next one waits twice as long.
+    /// A start, or a look for the service, failed at `now`: the next one waits twice as long (once per try: more
+    /// failures told while one is already waited for change nothing).
     pub fn failed(&mut self, now: Instant) {
-        if self.wait.is_zero() {
-            return;
+        if self.next.is_none() {
+            self.longer(now);
         }
-        self.wait = (self.wait * 2).min(Self::MOST);
-        self.next = Some(now + self.wait);
     }
 
-    /// It answers: nothing more to do.
-    pub fn ready(&mut self) {
-        *self = Restarts::default();
+    /// A service answers at `now`; whether the app was starting it again (it then checks what the old one left).
+    pub fn ready(&mut self, now: Instant) -> bool {
+        self.next = None;
+        self.healthy_since = Some(now);
+        std::mem::take(&mut self.restarting)
     }
 
     /// Whether a start is due at `now` (it is then taken: one start per due time).
@@ -138,9 +152,10 @@ impl Restarts {
         false
     }
 
-    /// Whether the app is starting its service again (after it went away).
+    /// Whether the app is starting its service again.
+    #[cfg(test)]
     pub fn active(&self) -> bool {
-        !self.wait.is_zero()
+        self.restarting
     }
 }
 
@@ -257,6 +272,29 @@ impl Service {
             (None, Some(s)) => trf("kalango-castd was ended by signal {signal}", &[("signal", s.to_string())]),
             _ => tr("kalango-castd ended").to_string(),
         })
+    }
+
+    /// The app's own service, frozen (it stopped answering): asked to stop as on SIGTERM, and let run again (SIGCONT)
+    /// so it can (a stopped process takes no signal but SIGKILL): it finishes the recording and goes. False when the
+    /// app did not start it (not its to stop).
+    pub fn terminate(&self) -> bool {
+        let Some(child) = &self.child else { return false };
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: kill(2) of our own child (not reaped: its pid is still its own) with plain signal numbers
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+            libc::kill(pid, libc::SIGCONT);
+        }
+        true
+    }
+
+    /// The app's own service, still there after [`Service::terminate`]: killed.
+    pub fn kill_now(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
+        }
     }
 
     /// Stops the daemon if the app started it: SIGTERM (it finishes the recording and removes its socket), then a
@@ -558,30 +596,43 @@ mod tests {
         };
         assert_eq!(why, trf("kalango-castd was ended by signal {signal}", &[("signal", libc::SIGKILL.to_string())]));
         assert!(!svc.started_by_app() && svc.credential().daemon.is_none(), "forgotten");
+        assert!(svc.owner.is_none(), "the owner's end of the pair let go (a daemon of it left would stop)");
         assert_eq!(svc.exited(), None, "said once");
         drop(svc);
         let t = Instant::now();
         let mut r = Restarts::default();
         assert!(!r.active() && !r.due(t + Duration::from_secs(99)));
-        r.failed(t);
-        assert!(!r.active(), "a failure that is not a restart schedules nothing");
         r.gone(t);
         assert!(r.active() && !r.due(t) && r.due(t + Restarts::FIRST));
         assert!(!r.due(t + Restarts::FIRST), "taken");
         let mut at = t + Restarts::FIRST;
         let mut waits = Vec::new();
-        for _ in 0..7 {
-            r.failed(at);
+        let next_wait = |r: &mut Restarts, at: Instant| {
             let mut w = Duration::ZERO;
             while !r.due(at + w) {
                 w += Duration::from_millis(250);
             }
+            w
+        };
+        for _ in 0..6 {
+            r.failed(at);
+            r.failed(at + Duration::from_millis(100));
+            let w = next_wait(&mut r, at);
             waits.push(w.as_secs());
             at += w;
         }
-        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30]);
-        r.ready();
-        assert!(!r.active() && !r.due(at + Restarts::MOST));
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30]);
+        // a service that answers, then dies 5 s later (a crash loop): the wait does not go back to 1 s
+        assert!(r.ready(at), "it was restarting");
+        assert!(!r.active());
+        r.gone(at + Duration::from_secs(5));
+        assert_eq!(next_wait(&mut r, at + Duration::from_secs(5)), Restarts::MOST);
+        // one that stays up 30 s: back to 1 s
+        at += Duration::from_secs(40);
+        assert!(r.ready(at));
+        assert!(!r.ready(at), "said once");
+        r.gone(at + Restarts::HEALTHY);
+        assert_eq!(next_wait(&mut r, at + Restarts::HEALTHY), Restarts::FIRST);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

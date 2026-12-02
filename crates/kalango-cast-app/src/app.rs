@@ -141,6 +141,8 @@ struct App {
     secret: client::Credential,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
+    /// When the status may be asked next (later and later while the service does not answer).
+    next_status: Cell<Instant>,
     /// Enter allows on the open dialog (our own start, once "Allow" can be pressed: see [`apply_keys`]).
     dialog_enter: Rc<Cell<bool>>,
 }
@@ -297,6 +299,7 @@ fn build(application: &gtk::Application) {
         secret,
         sources_busy: Arc::new(AtomicBool::new(false)),
         status_busy: Arc::new(AtomicBool::new(false)),
+        next_status: Cell::new(Instant::now()),
     });
     app.wire();
     app.render();
@@ -329,7 +332,7 @@ impl App {
         let app = self.clone();
         self.w.record_btn.connect_clicked(move |_| app.on_record_clicked());
         let app = self.clone();
-        self.w.banner_dismiss.connect_clicked(move |_| app.dispatch(Msg::DismissError));
+        self.w.banner_dismiss.connect_clicked(move |_| app.dispatch(Msg::BannerAction(Instant::now())));
         for (p, b) in &self.w.profile_btns {
             let (app, p) = (self.clone(), *p);
             b.connect_toggled(move |b| {
@@ -478,14 +481,16 @@ impl App {
             daemon_ready |= matches!(msg, Msg::DaemonReady);
             match &msg {
                 Msg::DaemonReady => {
-                    let mut r = self.restarts.borrow_mut();
-                    if r.active() {
+                    if self.restarts.borrow_mut().ready(Instant::now()) {
                         // the service is back: what the one that went away left unfinished is finished (once no one can
                         // be writing it any more)
                         glib::timeout_add_local_once(crate::recovery::QUIET_FOR + Duration::from_secs(1), crate::recovery::rescan);
                     }
-                    r.ready();
+                    let ours = self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::started_by_app));
+                    self.model.borrow_mut().service_is_ours = ours;
                 }
+                // not there (a service the app did not start died too, or none was ever found): looked for again, and the
+                // app's own started if none answers, with a growing wait
                 Msg::DaemonUnavailable(_) => self.restarts.borrow_mut().failed(Instant::now()),
                 _ => {}
             }
@@ -531,6 +536,11 @@ impl App {
                             let _ = tx.send_blocking(Msg::DaemonUnavailable(m.clone()));
                             return;
                         }
+                        // the service did not answer the start in time: said so (it is not taken for gone)
+                        Err(CallError::Silent(m)) => {
+                            let _ = tx.send_blocking(Msg::ServiceSilent { why: m.clone(), at: Instant::now() });
+                            Msg::StartFailed { code: -32000, message: m, request_id: None, expires_in: None }
+                        }
                         // another program at the socket: its answer (a request it made, labelled ours) is never read
                         Err(CallError::Impostor(m)) => Msg::Impostor(m),
                     };
@@ -547,6 +557,21 @@ impl App {
             }
             Effect::DenyAndBlock(token) => {
                 let _ = self.link.deny_and_block(&token);
+            }
+            Effect::KillService => {
+                // asked to stop (it finishes the recording), then killed if still there in 5 s; its end is seen by the
+                // watch on the next tick (ServiceExited: said, and started again)
+                let asked = self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::terminate));
+                if asked {
+                    let slot = self.service.clone();
+                    glib::timeout_add_local_once(Duration::from_secs(5), move || {
+                        if let Ok(mut s) = slot.lock() {
+                            if let Some(svc) = s.as_mut() {
+                                svc.kill_now();
+                            }
+                        }
+                    });
+                }
             }
             Effect::StopRecording => {
                 // on the registered connection, checked to be the service when it was made (a program that took the
@@ -590,7 +615,12 @@ impl App {
                     let _ = tx.send_blocking(Msg::DaemonUnavailable(m));
                     None
                 }
+                // the service the window used is gone and another answers there: looked for again (never believed as is)
+                Err(CallError::Impostor(_)) if trusted_gone(&cred) => {
+                    Some(Msg::DaemonUnavailable(tr("the recording service it used is gone").into()))
+                }
                 Err(CallError::Impostor(m)) => Some(Msg::Sources(Err(m))),
+                Err(CallError::Silent(m)) => Some(Msg::ServiceSilent { why: m, at: Instant::now() }),
             };
             busy.store(false, Ordering::Release);
             if let Some(m) = msg {
@@ -613,7 +643,9 @@ impl App {
             self.restarts.borrow_mut().gone(now);
             self.dispatch(Msg::ServiceExited(why));
         }
-        if self.restarts.borrow_mut().due(now) {
+        // (never a second service while the app's own is still there, even frozen: it is waited for, or stopped)
+        let own_alive = self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::started_by_app));
+        if self.restarts.borrow_mut().due(now) && !own_alive {
             self.start_service();
         }
         let (shown, awaiting) = {
@@ -623,20 +655,35 @@ impl App {
         if awaiting {
             self.dispatch(Msg::Tick(now));
         }
-        // the timer runs for whatever the indicator shows (also a recording only the service told us about)
+        // the timer runs for whatever the indicator shows (also a recording only the service told us about); the banner
+        // counts a silence's seconds
         if shown {
             self.render_indicator();
+            if self.model.borrow().silent.is_some() {
+                self.render_banner();
+            }
         }
         // the status of whatever records (ours, or another program's the service told us of): what it captures, for the
         // Mixer, and our own recording's numbers
-        if shown && !self.status_busy.swap(true, Ordering::AcqRel) {
-            let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone());
+        // (while the service does not answer, asked again after 1, 2, 4, then 8 s; Stop stays: a frozen service is not a
+        // stopped recording)
+        if shown && now >= self.next_status.get() && !self.status_busy.swap(true, Ordering::AcqRel) {
+            self.next_status.set(now + self.model.borrow().status_wait());
+            let (tx, socket, busy, cred) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone(), self.secret.clone());
             let _ = std::thread::Builder::new().name("cast-status".into()).spawn(move || {
+                // (a question not answered counts from when it was asked)
+                let asked = Instant::now();
                 let msg = match client::call(&socket, "record.status", json!({}), Duration::from_secs(5)) {
                     Ok(v) => Msg::Status(v),
                     // the service answers but says the recording has a problem
                     Err(CallError::Rpc { message, .. }) => Msg::Status(json!({"recording": true, "error": message})),
+                    // nothing at the socket: gone
                     Err(CallError::Transport(m)) => Msg::DaemonUnavailable(m),
+                    // there, but not answering: the recording is not taken for stopped
+                    Err(CallError::Silent(m)) => Msg::ServiceSilent { why: m, at: asked },
+                    // the service the window used is gone (its process ended) and another answers at the socket: the
+                    // recording went with it; the one there now is looked for and checked again
+                    Err(CallError::Impostor(_)) if trusted_gone(&cred) => Msg::DaemonUnavailable(tr("the recording service it used is gone").into()),
                     // another program at the socket: not believed, and not taken for the end of the recording
                     Err(CallError::Impostor(m)) => Msg::Impostor(m),
                 };
@@ -819,7 +866,11 @@ impl App {
         let m = self.model.borrow();
         let w = &self.w;
         // coral: an error; gold: something that asks for attention; teal with a check: what went well (saved)
+        let now = Instant::now();
+        let silence = m.silence_text(now);
+        let offer = m.offers_kill(now);
         let (text, error, done) = match (&m.phase, &m.notice, &m.saved) {
+            _ if silence.is_some() => (silence.clone(), offer, false),
             (Phase::Error(why), _, _) => (Some(why.clone()), true, false),
             (_, Some(n), _) => (Some(n.clone()), false, false),
             (_, None, Some(s)) => (Some(s.clone()), false, true),
@@ -838,6 +889,7 @@ impl App {
         w.banner_icons[0].set_visible(!done);
         w.banner_icons[1].set_visible(done);
         w.banner_dismiss.set_visible(error);
+        w.banner_dismiss.set_label(if offer { tr("Stop the service") } else { tr("Got it") });
         w.banner.set_reveal_child(text.is_some());
     }
 
@@ -1147,6 +1199,11 @@ impl App {
         }
         moving
     }
+}
+
+/// The service the window trusts is gone: its process ended (a pid now another's has another start).
+fn trusted_gone(cred: &client::Credential) -> bool {
+    cred.trust().daemon.is_some_and(|(pid, start)| client::process_start(pid) != Some(start))
 }
 
 /// A path for display: the home folder shown as `~`.

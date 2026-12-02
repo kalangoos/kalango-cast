@@ -16,8 +16,11 @@ use crate::model::{ConsentRequest, Msg, RequestFacts};
 /// Why a call failed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CallError {
-    /// The socket could not be reached or did not answer in time (the service is not there).
+    /// The socket could not be reached, or the connection broke (the service is not there).
     Transport(String),
+    /// The service is there (it took the connection) but did not answer in time: frozen or very slow, never taken for
+    /// a service that stopped (a recording it holds goes on).
+    Silent(String),
     /// The service answered with a JSON-RPC error (a request held for the person names itself and says how long it
     /// stays valid).
     Rpc { code: i64, message: String, request_id: Option<String>, expires_in: Option<Duration> },
@@ -29,7 +32,7 @@ pub enum CallError {
 impl CallError {
     pub fn message(&self) -> String {
         match self {
-            CallError::Transport(m) | CallError::Impostor(m) => m.clone(),
+            CallError::Transport(m) | CallError::Silent(m) | CallError::Impostor(m) => m.clone(),
             CallError::Rpc { message, .. } => message.clone(),
         }
     }
@@ -204,11 +207,29 @@ fn send_line(out: &mut UnixStream, v: &Value) -> std::io::Result<()> {
     out.write_all(line.as_bytes())
 }
 
+/// What went wrong reaching the service, in plain words (never the system's "os error N").
+pub fn plain_io(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        ConnectionRefused | NotFound => cast_core::tr("the recording service is not running"),
+        PermissionDenied => cast_core::tr("the recording service's socket cannot be opened (no permission)"),
+        WouldBlock | TimedOut => cast_core::tr("the recording service did not answer in time"),
+        BrokenPipe | ConnectionReset | ConnectionAborted | UnexpectedEof => cast_core::tr("the connection to the recording service was cut"),
+        _ => cast_core::tr("the connection to the recording service failed"),
+    }
+    .to_string()
+}
+
 /// One request on its own connection: refused before anything is sent when the other end is not the service `cred`
 /// knows.
 fn request(socket: &Path, method: &str, params: Value, cred: &Credential, secret: bool, timeout: Duration) -> Result<Value, CallError> {
-    let transport = |e: std::io::Error| CallError::Transport(e.to_string());
-    let mut s = UnixStream::connect(socket).map_err(transport)?;
+    let transport = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            CallError::Silent(cast_core::tr("the recording service did not answer in time").into())
+        }
+        _ => CallError::Transport(plain_io(&e)),
+    };
+    let mut s = UnixStream::connect(socket).map_err(|e| CallError::Transport(plain_io(&e)))?;
     verify(&s, cred)?;
     let params = if secret { with_secret(&s, cred, params) } else { params };
     s.set_read_timeout(Some(timeout)).map_err(transport)?;
@@ -217,7 +238,7 @@ fn request(socket: &Path, method: &str, params: Value, cred: &Credential, secret
     let mut line = String::new();
     let n = BufReader::new(s).read_line(&mut line).map_err(transport)?;
     if n == 0 {
-        return Err(CallError::Transport("the service closed the connection".into()));
+        return Err(CallError::Transport(cast_core::tr("the connection to the recording service was cut").into()));
     }
     parse_reply(&line)
 }

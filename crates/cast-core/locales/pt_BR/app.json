@@ -580,5 +580,18 @@
   "Paused": "Em pausa",
   "The recording is paused: nothing is captured or written until you resume it.": "A gravação está em pausa: nada é captado nem escrito até você retomar.",
   "In this recording: ON · paused, nothing is captured now": "Nesta gravação: LIGADO · em pausa, nada é captado agora",
-  "paused: nothing is captured now": "em pausa: nada é captado agora"
+  "paused: nothing is captured now": "em pausa: nada é captado agora",
+  "REC · the service is not answering…": "REC · o serviço não responde…",
+  "The recording service has not answered for {s} s ({why}). The recording may still be going on. You can stop the service: what was recorded up to its last saved piece is kept and finished on the Recording page.": "O serviço de gravação não responde há {s} s ({why}). A gravação pode estar continuando. Você pode parar o serviço: o que foi gravado até o último pedaço salvo fica guardado e a página Gravação o termina.",
+  "The recording service has not answered for {s} s ({why}). The recording is not taken for stopped: it is asked again.": "O serviço de gravação não responde há {s} s ({why}). A gravação não é dada como parada: ele é perguntado de novo.",
+  "Stop the service": "Parar o serviço",
+  "the recording service did not answer in time": "o serviço de gravação não respondeu a tempo",
+  "the recording service is not running": "o serviço de gravação não está rodando",
+  "the recording service's socket cannot be opened (no permission)": "o socket do serviço de gravação não pode ser aberto (sem permissão)",
+  "the connection to the recording service was cut": "a conexão com o serviço de gravação caiu",
+  "the connection to the recording service failed": "a conexão com o serviço de gravação falhou",
+  "Stopping the recording service that does not answer…": "Parando o serviço de gravação que não responde…",
+  "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed). It is being started again.": "O serviço de gravação que não respondia foi parado. O que ele gravou está em {path} (a página Gravação o termina, se preciso). Ele está sendo iniciado de novo.",
+  "The recording service that did not answer was stopped. It is being started again.": "O serviço de gravação que não respondia foi parado. Ele está sendo iniciado de novo.",
+  "the recording service it used is gone": "o serviço de gravação que ela usava não existe mais"
 }

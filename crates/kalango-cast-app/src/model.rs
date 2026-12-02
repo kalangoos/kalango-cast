@@ -378,7 +378,14 @@ pub enum Msg {
         path: String,
         error: String,
     },
-    DismissError,
+    /// The banner's button: "Entendi" for an error, "Parar o serviço" for a service that stopped answering long ago.
+    BannerAction(Instant),
+    /// The service is there (it took the connection) but did not answer in time, at that moment: nothing is taken for
+    /// stopped.
+    ServiceSilent {
+        why: String,
+        at: Instant,
+    },
     /// The service said on the connection checked to be it that a recording started (ours or another program's).
     ServiceRecording {
         path: String,
@@ -405,7 +412,12 @@ pub enum Effect {
     /// Deny, and the program that asked is not asked again while the service runs.
     DenyAndBlock(String),
     StopRecording,
+    /// Stops the app's own service by force (it stopped answering for long): SIGTERM, then SIGKILL.
+    KillService,
 }
+
+/// After how long without an answer the window offers to stop the app's own service.
+pub const KILL_OFFER_AFTER: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -451,6 +463,14 @@ pub struct Model {
     /// What the service itself says it is recording (on the connection checked to be it): the indicator follows it,
     /// whatever any other reply said.
     pub service_recording: Option<(String, Instant)>,
+    /// Since when the service has not answered (it is there: a recording it holds goes on), and why.
+    pub silent: Option<(Instant, String)>,
+    /// How many status questions in a row went unanswered (the next waits longer).
+    pub silent_polls: u32,
+    /// The window started this service (it may stop it by force).
+    pub service_is_ours: bool,
+    /// The person asked to stop the service that did not answer: its end is that, not a failure.
+    pub stopping_service: bool,
     /// What the recording in progress captures, as its status says: (the computer's sound, the microphone).
     pub capture_now: Option<(bool, bool)>,
 }
@@ -480,6 +500,10 @@ impl Default for Model {
             notice: None,
             saved: None,
             service_recording: None,
+            silent: None,
+            silent_polls: 0,
+            service_is_ours: false,
+            stopping_service: false,
             capture_now: None,
         }
     }
@@ -524,6 +548,10 @@ impl Model {
     /// What the indicator says, and whether its red dot and timer show: whenever something records, ours, or anything
     /// the service itself says it is recording.
     pub fn indicator(&self) -> (&'static str, bool) {
+        let recording = matches!(self.phase, Phase::Recording | Phase::Stopping) || self.service_recording.is_some();
+        if self.silent.is_some() && recording {
+            return (tr("REC · the service is not answering…"), true);
+        }
         match &self.phase {
             Phase::Recording if self.stats.paused => (tr("PAUSED"), true),
             Phase::Recording => (tr("REC"), true),
@@ -543,7 +571,42 @@ impl Model {
 
     /// The Stop button can be pressed: our recording, or one the service says runs (the person may always stop it).
     pub fn can_stop(&self) -> bool {
-        self.phase == Phase::Recording || (self.service_recording.is_some() && !matches!(self.phase, Phase::Stopping | Phase::Starting))
+        self.phase == Phase::Recording
+            || (self.service_recording.is_some() && !matches!(self.phase, Phase::Stopping | Phase::Starting))
+            // a stop the silent service has not answered yet: pressed again, asked again
+            || (self.phase == Phase::Stopping && self.silent.is_some())
+    }
+
+    /// How long until the status is asked again: at once while the service answers; while it does not, 1, 2, 4, then
+    /// 8 s between questions.
+    pub fn status_wait(&self) -> Duration {
+        if self.silent.is_none() {
+            return Duration::ZERO;
+        }
+        Duration::from_secs(1 << self.silent_polls.saturating_sub(1).min(3))
+    }
+
+    /// The window offers to stop its own service by force: it has not answered for [`KILL_OFFER_AFTER`] while
+    /// something records.
+    pub fn offers_kill(&self, now: Instant) -> bool {
+        self.service_is_ours && self.indicator().1 && self.silent.as_ref().is_some_and(|(t, _)| now.saturating_duration_since(*t) >= KILL_OFFER_AFTER)
+    }
+
+    /// What the banner says of a service that stopped answering (none while it answers).
+    pub fn silence_text(&self, now: Instant) -> Option<String> {
+        let (since, why) = self.silent.as_ref().filter(|_| self.indicator().1)?;
+        let secs = now.saturating_duration_since(*since).as_secs().to_string();
+        Some(if self.offers_kill(now) {
+            trf(
+                "The recording service has not answered for {s} s ({why}). The recording may still be going on. You can stop the service: what was recorded up to its last saved piece is kept and finished on the Recording page.",
+                &[("s", secs), ("why", why.clone())],
+            )
+        } else {
+            trf(
+                "The recording service has not answered for {s} s ({why}). The recording is not taken for stopped: it is asked again.",
+                &[("s", secs), ("why", why.clone())],
+            )
+        })
     }
 
     /// The request the dialog shows, and whether it is our own start (true) or another program's (false). Ours only
@@ -658,6 +721,20 @@ impl Model {
     }
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        // the service answered (or is known gone): it is not "silent" any more
+        if matches!(
+            msg,
+            Msg::Status(_)
+                | Msg::Sources(Ok(_))
+                | Msg::DaemonReady
+                | Msg::Stopped { .. }
+                | Msg::Started { .. }
+                | Msg::ServiceExited(_)
+                | Msg::DaemonUnavailable(_)
+        ) {
+            self.silent = None;
+            self.silent_polls = 0;
+        }
         let effects = self.apply(msg);
         self.forget_hidden_dialog();
         // nothing records: nothing to say of what it captures
@@ -670,6 +747,29 @@ impl Model {
     fn apply(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::DaemonReady => self.daemon = DaemonState::Ready,
+            Msg::DaemonUnavailable(why) | Msg::ServiceExited(why) if self.stopping_service => {
+                // the service the person asked to stop is gone: that is what was asked
+                self.stopping_service = false;
+                self.daemon = DaemonState::Unavailable(why);
+                self.handler = false;
+                self.requests.clear();
+                let path = self.recording_path();
+                self.service_recording = None;
+                self.capture_now = None;
+                if matches!(self.phase, Phase::Recording | Phase::Starting | Phase::AwaitingConsent | Phase::Stopping) {
+                    self.phase = Phase::Idle;
+                    self.started_at = None;
+                    self.own_request = None;
+                    self.approving = None;
+                }
+                self.notice = Some(match path {
+                    Some(path) => trf(
+                        "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed). It is being started again.",
+                        &[("path", path)],
+                    ),
+                    None => tr("The recording service that did not answer was stopped. It is being started again.").to_string(),
+                });
+            }
             Msg::DaemonUnavailable(why) => {
                 self.daemon = DaemonState::Unavailable(why.clone());
                 // nothing answers: nothing is said to be recording any more (the indicator never says REC for a service
@@ -914,6 +1014,22 @@ impl Model {
                     }
                 }
             }
+            Msg::ServiceSilent { why, at } => {
+                if self.silent.is_none() {
+                    self.silent = Some((at, why));
+                }
+                self.silent_polls = self.silent_polls.saturating_add(1);
+            }
+            Msg::BannerAction(now) => {
+                if self.offers_kill(now) {
+                    self.stopping_service = true;
+                    self.notice = Some(tr("Stopping the recording service that does not answer…").to_string());
+                    return vec![Effect::KillService];
+                }
+                if matches!(self.phase, Phase::Error(_)) {
+                    self.phase = Phase::Idle;
+                }
+            }
             Msg::StopClicked => {
                 if self.can_stop() {
                     self.phase = Phase::Stopping;
@@ -992,11 +1108,6 @@ impl Model {
                     self.fail(why);
                 } else {
                     self.notice = Some(why);
-                }
-            }
-            Msg::DismissError => {
-                if matches!(self.phase, Phase::Error(_)) {
-                    self.phase = Phase::Idle;
                 }
             }
         }
@@ -1209,6 +1320,57 @@ mod tests {
         assert!(!m.consent_dialog().unwrap().1, "not waiting: another program's");
         m.phase = Phase::AwaitingConsent;
         assert!(m.consent_dialog().unwrap().1, "waiting: ours");
+    }
+
+    /// A service that stops answering (frozen, stalled) is not a stopped recording (round 21): REC stays, marked as not
+    /// answering; Stop stays and can be pressed again; the status is asked again later and later; when it answers,
+    /// everything is as before; after 20 s the window offers to stop its own service.
+    #[test]
+    fn a_silent_service_keeps_the_recording_and_stop() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.phase = Phase::Recording;
+        m.stats.path = "/v/aula.mp4".into();
+        m.service_is_ours = true;
+        m.update(Msg::ServiceRecording { path: "/v/aula.mp4".into(), at: t0 });
+        assert_eq!(m.status_wait(), Duration::ZERO);
+        let mut waits = Vec::new();
+        for k in 0..5 {
+            m.update(Msg::ServiceSilent { why: "no answer".into(), at: t0 + Duration::from_secs(k) });
+            waits.push(m.status_wait().as_secs());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 8]);
+        assert_eq!(m.indicator(), (tr("REC · the service is not answering…"), true));
+        assert_eq!(m.phase, Phase::Recording);
+        assert!(m.service_recording.is_some() && m.daemon == DaemonState::Ready, "nothing taken for stopped");
+        assert!(m.can_stop());
+        assert!(m.silence_text(t0 + Duration::from_secs(5)).is_some_and(|t| t.contains("5")));
+        assert!(!m.offers_kill(t0 + Duration::from_secs(19)));
+        // Stop, unanswered: it can be pressed again, and is asked again
+        assert_eq!(m.update(Msg::StopClicked), vec![Effect::StopRecording]);
+        assert_eq!(m.phase, Phase::Stopping);
+        assert!(m.can_stop());
+        assert_eq!(m.update(Msg::StopClicked), vec![Effect::StopRecording]);
+        // long silent: the window offers to stop its own service, and the banner's button does it
+        let later = t0 + KILL_OFFER_AFTER;
+        assert!(m.offers_kill(later));
+        assert_eq!(m.update(Msg::BannerAction(later)), vec![Effect::KillService]);
+        assert!(m.stopping_service);
+        // not the window's service: never offered
+        m.service_is_ours = false;
+        assert!(!m.offers_kill(later));
+        assert!(m.update(Msg::BannerAction(later)).is_empty());
+        // the stopped service's end is what was asked: said, no error, nothing recording
+        let mut k = m.clone();
+        k.update(Msg::ServiceExited("signal 15".into()));
+        assert!(!k.indicator().1 && !matches!(k.phase, Phase::Error(_)), "{:?}", k.phase);
+        assert!(k.notice.as_deref().is_some_and(|n| n.contains("/v/aula.mp4")), "{:?}", k.notice);
+        m.stopping_service = false;
+        // it answers again: as before
+        m.update(Msg::Status(json!({"recording": true, "path": "/v/aula.mp4"})));
+        assert!(m.silent.is_none() && m.status_wait().is_zero());
+        assert_ne!(m.indicator().0, tr("REC · the service is not answering…"));
+        assert!(m.indicator().1);
     }
 
     /// A paused recording is said to be paused: the preview, and (in the window) the Mixer.
@@ -1772,7 +1934,7 @@ mod tests {
         m.update(Msg::StartFailed { code: -32000, message: "folder not yours".into(), request_id: None, expires_in: None });
         assert_eq!(m.phase, Phase::Error("folder not yours".into()));
         assert!(m.can_start(), "trying again is allowed from an error");
-        m.update(Msg::DismissError);
+        m.update(Msg::BannerAction(Instant::now()));
         assert_eq!(m.phase, Phase::Idle);
         m.update(Msg::StartClicked);
         m.update(Msg::ConsentRequested(req("mine", "t", t0)));
