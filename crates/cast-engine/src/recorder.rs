@@ -393,14 +393,17 @@ fn end_live(live: &Mutex<Option<crate::live::Live>>, sound: &LiveSound, mux: &Sy
 }
 
 /// The end of a recording once its capture halted: the live ends with it (bounded: it never holds the file's end), then
-/// the writer finishes the file.
-fn wind_down(
+/// the writer finishes the file at the time it stopped (now, or the start of its pause). That time is taken first:
+/// ending the live may take a moment, and the last picture never lasts through it.
+fn finish_recording(
     live: &Mutex<Option<crate::live::Live>>,
     sound: &LiveSound,
+    pauses: &Pauses,
+    clock: &MediaClock,
     mux_tx: &SyncSender<MuxMsg>,
     mux: Option<JoinHandle<Result<Summary, String>>>,
-    end_ns: u64,
 ) -> Result<Summary, String> {
+    let end_ns = stop_time(pauses, clock);
     let _ = end_live(live, sound, mux_tx);
     finish_at(mux_tx, end_ns, mux)
 }
@@ -1640,8 +1643,7 @@ impl Recorder {
     pub fn stop(mut self) -> Result<(Summary, Status), String> {
         self.capture.halt();
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
-        let end = stop_time(&self.pauses, &self.clock);
-        let summary = wind_down(&self.live, &self.live_sound, &self.mux_tx, self.mux.take(), end);
+        let summary = finish_recording(&self.live, &self.live_sound, &self.pauses, &self.clock, &self.mux_tx, self.mux.take());
         // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
         let status = Status { recording: false, ..self.status() };
         if summary.is_err() {
@@ -2624,6 +2626,32 @@ mod tests {
         assert!((4 * S - S / 100..=4 * S).contains(&t), "paused at 4 s: {t}");
     }
 
+    /// A recording stopped while paused ends at the pause: its still picture lasts until then, not until now.
+    #[test]
+    fn a_recording_stopped_while_paused_ends_at_the_pause() {
+        const S: u64 = 1_000_000_000;
+        let dir = scratch("stopped-paused");
+        let path = dir.join("p.mp4");
+        let file = cast_mux::open_output(&path, false).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(16);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras::default())
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(video(0, true)).unwrap();
+        let clock = MediaClock::with_origin(monotonic_ns().saturating_sub(6 * S));
+        let pauses = Pauses::default();
+        pauses.pause(clock.origin_ns() + 2 * S);
+        let no_live = Mutex::new(None);
+        assert!(finish_recording(&no_live, &LiveSound::default(), &pauses, &clock, &tx, Some(mux)).is_ok());
+        let end = cast_mux::inspect::inspect_file(&path).unwrap().video().map(|v| v.end_s()).unwrap_or(0.0);
+        assert!((end - 2.0).abs() < 0.05, "it ends at the pause (2 s), not now (6 s): {end}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Not published: neither the sound (a still screen) nor the end puts a replacement in the old one's place; ended
     /// anyway, it is kept beside it under a name that says it never started.
     #[test]
@@ -3009,7 +3037,8 @@ mod tests {
             }
         });
         let t0 = Instant::now();
-        assert!(wind_down(&slot, &sound, &mux_tx, Some(writer), 0).is_ok(), "the live ended, then the file");
+        let clock = MediaClock::with_origin(monotonic_ns());
+        assert!(finish_recording(&slot, &sound, &Pauses::default(), &clock, &mux_tx, Some(writer)).is_ok(), "the live ended, then the file");
         assert!(t0.elapsed() < Duration::from_secs(4), "bounded");
         let mut b = [0u8; 4096];
         let closed = (0..20).any(|_| matches!(platform.read(&mut b), Ok(0) | Err(_)));

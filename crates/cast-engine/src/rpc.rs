@@ -514,7 +514,7 @@ impl Core {
         let mut slot = lock(&self.handler);
         let Some(h) = slot.as_ref() else { return false };
         let note = json!({"jsonrpc": "2.0", "method": "event", "params": event_json(e, self.ttl)});
-        let sent = writeln!(lock(&h.out), "{note}").is_ok();
+        let sent = send_line(&mut *lock(&h.out), &note).is_ok();
         if !sent {
             *slot = None;
         }
@@ -604,6 +604,9 @@ const MAX_DESTINATIONS: usize = 8;
 pub struct Daemon {
     core: Arc<Core>,
     starter: Option<Starter>,
+    /// Test seam: a wait between handling a call and writing its answer (a slow write).
+    #[cfg(test)]
+    answer_delay: Duration,
     /// Where the list of sources comes from (the compositor by default; tests plug a fixed list in).
     sources: Option<SourceList>,
     pending: Mutex<Option<Pending>>,
@@ -784,6 +787,15 @@ fn event_json(e: &Event, ttl: Duration) -> Value {
 }
 
 type RpcError = (i64, String);
+
+/// Writes one JSON-RPC message and its newline in a single write: formatted straight onto a socket it would be one tiny
+/// write per token, hundreds of them, each counted in the socket's buffer at far more than its size (a reader that is
+/// slow for a moment blocks the writer with half a message on the wire).
+fn send_line(out: &mut impl Write, v: &Value) -> std::io::Result<()> {
+    let mut line = v.to_string();
+    line.push('\n');
+    out.write_all(line.as_bytes())
+}
 
 fn error(id: &Value, code: i64, message: impl Into<String>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
@@ -1525,7 +1537,7 @@ impl Daemon {
             }
             if self.active.fetch_add(1, Ordering::AcqRel) >= self.limits.connections {
                 self.active.fetch_sub(1, Ordering::AcqRel);
-                let _ = writeln!(conn, "{}", error(&Value::Null, -32000, tr("Too many connections")));
+                let _ = send_line(&mut conn, &error(&Value::Null, -32000, tr("Too many connections")));
                 continue;
             }
             let d = self.clone();
@@ -1562,7 +1574,7 @@ impl Daemon {
             }
             let ends = buf.last() == Some(&b'\n');
             if buf.len() - usize::from(ends) > self.limits.line {
-                let _ = writeln!(lock(&ctx.out), "{}", error(&Value::Null, -32600, tr("Request too long")));
+                let _ = send_line(&mut *lock(&ctx.out), &error(&Value::Null, -32600, tr("Request too long")));
                 break;
             }
             let line = String::from_utf8_lossy(&buf);
@@ -1572,7 +1584,9 @@ impl Daemon {
             // counted until its answer is written: the daemon's end waits for it (a stop's answer reaches its caller)
             let _answering = Answering::new(&self.core.answering);
             if let Some(reply) = self.handle_from(Some(ctx), &line) {
-                let ok = writeln!(lock(&ctx.out), "{reply}").is_ok();
+                #[cfg(test)]
+                std::thread::sleep(self.answer_delay);
+                let ok = send_line(&mut *lock(&ctx.out), &reply).is_ok();
                 if !ok {
                     break;
                 }
@@ -1648,7 +1662,7 @@ pub const SHUTDOWN_WAIT: Duration = FINISH_WAIT;
 /// A one-shot client: sends one request, returns the reply.
 pub fn request(socket: &Path, method: &str, params: Value) -> std::io::Result<Value> {
     let mut s = UnixStream::connect(socket)?;
-    writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))?;
+    send_line(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line)?;
     serde_json::from_str(&line).map_err(std::io::Error::other)
@@ -2108,6 +2122,44 @@ mod tests {
         d.shutdown();
         assert!(t0.elapsed() >= Duration::from_millis(250), "it waited for the answer");
         let _ = t.join();
+    }
+
+    /// The daemon's end waits for an answer being written over a real connection: the stop's caller hears how it ended
+    /// before the process goes. Nothing is timed: the end is asked for once the stop is under way, and when it returns
+    /// the answer is in the caller's socket already (read without waiting).
+    #[test]
+    fn the_end_waits_for_the_answer_on_the_wire() {
+        use std::io::Write as _;
+        let dir = scratch("answer-on-the-wire");
+        let sock = dir.join("cast.sock");
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), stop_takes: Duration::from_millis(100), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let mut d = Arc::try_unwrap(d).ok().expect("one owner");
+        // the answer goes out well after the stop ended (a slow write): the end waits for it all the same
+        d.answer_delay = Duration::from_millis(300);
+        let d = Arc::new(d);
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let mut c = UnixStream::connect(&sock).unwrap();
+        writeln!(c, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.stop", "params": {}})).unwrap();
+        // the stop is under way (being stopped, or stopped with its answer still owed) before the end is asked for
+        let until = Instant::now() + Duration::from_secs(20);
+        while call(&d, "record.status", json!({}))["result"]["stopping"] != json!(true) && stopped.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until, "the stop began");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        d.shutdown();
+        c.set_nonblocking(true).unwrap();
+        let mut got = Vec::new();
+        // what is in the socket now (then WouldBlock: the connection stays open)
+        let _ = c.read_to_end(&mut got);
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.ends_with('\n') && got.contains(r#""id":1"#), "the answer was out when the end returned: {got:?}");
+        assert_eq!(d.core.answering.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A panic while a failed recording is finished gives the place back and still tells the person.
