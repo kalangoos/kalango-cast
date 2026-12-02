@@ -447,9 +447,11 @@ struct PreviewRun {
 
 impl PreviewRun {
     /// Whether it already captures every one of `sources` as asked (the same cursor, each window still the same app's):
-    /// showing them in another arrangement captures nothing new.
+    /// showing them in another arrangement captures nothing new. Pictures do not count: they are the person's own files.
     fn covers(&self, sources: &[Source], cursor: bool, windows: &[(u64, String)]) -> bool {
-        self.cursor == cursor && sources.iter().all(|s| self.shows.contains(s)) && windows.iter().all(|w| self.windows.iter().any(|mine| mine == w))
+        self.cursor == cursor
+            && sources.iter().filter(|s| s.needs_consent()).all(|s| self.shows.contains(s))
+            && windows.iter().all(|w| self.windows.iter().any(|mine| mine == w))
     }
 }
 
@@ -995,6 +997,15 @@ fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// Rejects a source whose names (a monitor's, a picture's path) hold control or invisible characters, or are too long.
+fn plain_source(source: &Source) -> Result<(), RpcError> {
+    match source {
+        Source::Monitor { connector } | Source::Area { connector, .. } => plain("source", connector),
+        Source::Image { path } => plain_max("path", &path.to_string_lossy(), MAX_PATH_CHARS),
+        Source::Window { .. } => Ok(()),
+    }
+}
+
 /// Validates `record.start`'s parameters into options.
 pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     let bad = |m: String| (-32602, m);
@@ -1006,9 +1017,7 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     if let Some(sc) = &scene {
         sc.check().map_err(bad)?;
         for l in &sc.layers {
-            if let Source::Monitor { connector } | Source::Area { connector, .. } = &l.source {
-                plain("source", connector)?;
-            }
+            plain_source(&l.source)?;
         }
     }
     let source: Source = match (&scene, params.get("source").filter(|v| !v.is_null())) {
@@ -1016,11 +1025,13 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
         (Some(sc), None) => sc.layers[0].source.clone(),
         (_, v) => serde_json::from_value(v.cloned().unwrap_or(Value::Null)).map_err(|e| bad(format!("source: {e}")))?,
     };
+    // a picture is a layer of a scene, never a recording of its own
+    if scene.is_none() && matches!(source, Source::Image { .. }) {
+        return Err(bad(tr("A picture is shown only as a layer of a scene").into()));
+    }
     let path_text = params.get("path").and_then(|p| p.as_str()).ok_or_else(|| bad("path".into()))?;
     plain_max("path", path_text, MAX_PATH_CHARS)?;
-    if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
-        plain("source", connector)?;
-    }
+    plain_source(&source)?;
     // one form of the path, used both for the recording and in the text the person approves (no `./`, no `//`)
     let path: PathBuf = Path::new(path_text).components().collect();
     if !path.is_absolute() {
@@ -1048,9 +1059,7 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
                 return Err(bad(tr("Every scene of a recording has its size").into()));
             }
             for l in &c.layers {
-                if let Source::Monitor { connector } | Source::Area { connector, .. } = &l.source {
-                    plain("source", connector)?;
-                }
+                plain_source(&l.source)?;
             }
         }
     }
@@ -1200,6 +1209,9 @@ fn describe_source(source: &Source, window: Option<(&str, &str)>) -> String {
                 ("name", quote_short(connector)),
             ],
         ),
+        Source::Image { path } => {
+            trf("image {name}", &[("name", quote_short(&path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())))])
+        }
     }
 }
 
@@ -1360,9 +1372,10 @@ impl Daemon {
         }
         let source: Source =
             serde_json::from_value(params.get("source").cloned().unwrap_or(Value::Null)).map_err(|e| (-32602, format!("source: {e}")))?;
-        if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
-            plain("source", connector)?;
+        if matches!(source, Source::Image { .. }) {
+            return Err((-32602, tr("A picture is shown only as a layer of a scene").into()));
         }
+        plain_source(&source)?;
         let cursor = params.get("cursor").and_then(Value::as_bool).unwrap_or(true);
         let _one = lock(&self.core.preview_starting);
         if !matches!(*lock(&self.core.slot), Slot::Idle) {
@@ -1417,9 +1430,7 @@ impl Daemon {
         let scene: Scene = serde_json::from_value(scene.clone()).map_err(|e| (-32602, format!("scene: {e}")))?;
         scene.check().map_err(|e| (-32602, e))?;
         for l in &scene.layers {
-            if let Source::Monitor { connector } | Source::Area { connector, .. } = &l.source {
-                plain("source", connector)?;
-            }
+            plain_source(&l.source)?;
         }
         let cursor = params.get("cursor").and_then(Value::as_bool).unwrap_or(true);
         let _one = lock(&self.core.preview_starting);
@@ -1450,7 +1461,9 @@ impl Daemon {
             }
         };
         let what = describe_scene_preview(&scene, cursor, &found);
-        let used = if covered { None } else { self.check_consent(key.clone(), what.clone())? };
+        // pictures alone are the person's own files: nothing to approve
+        let private = scene.layers.iter().any(|l| l.source.needs_consent());
+        let used = if covered || !private { None } else { self.check_consent(key.clone(), what.clone())? };
         let region = self.core.preview_region().ok_or_else(|| app(tr("The live picture's region could not be made").into()))?;
         self.core.stop_preview();
         let started = match &self.previewer {
@@ -1476,10 +1489,21 @@ impl Daemon {
     /// apps and titles, by id, as the compositor tells them (what the person approves, and the apps their captures
     /// are held to).
     fn scene_sources_now<'s>(&self, scenes: impl Iterator<Item = &'s Scene>) -> Result<SceneWindows, String> {
-        let now = self.listed()?;
+        // the compositor is asked only when the scenes show the screen
+        let mut listed: Option<cast_capture::Sources> = None;
         let mut found = Vec::new();
         for l in scenes.flat_map(|sc| sc.layers.iter()) {
+            if let Source::Image { path } = &l.source {
+                // a bad picture fails here, before anybody is asked to approve it
+                cast_core::picture::check(path)?;
+                continue;
+            }
+            let now = match &mut listed {
+                Some(n) => n,
+                None => listed.insert(self.listed()?),
+            };
             match &l.source {
+                Source::Image { .. } => {}
                 Source::Window { id } => match now.windows.iter().find(|w| w.id == *id) {
                     Some(w) => {
                         if !found.iter().any(|(i, _)| i == id) {
@@ -2689,6 +2713,75 @@ mod tests {
         ] {
             assert_eq!(parse_start(&bad).unwrap_err().0, -32602, "{bad}");
         }
+    }
+
+    /// A picture file of the test's own (private, as the app writes them).
+    fn picture_file(dir: &Path, name: &str, len_ok: bool) -> PathBuf {
+        let p = dir.join(name);
+        let mut bytes = cast_core::picture::encode(2, 2, &[90; 16]);
+        if !len_ok {
+            bytes.pop();
+        }
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_picture_is_a_layer_named_in_the_approval_and_needs_no_approval_of_its_own() {
+        let dir = scratch("pictures");
+        let (tag, background) = (picture_file(&dir, "nome.kci", true), picture_file(&dir, "fundo.kci", true));
+        let image = |p: &Path| json!({"kind": "image", "path": p});
+        let dp1 = json!({"kind": "monitor", "connector": "DP-1"});
+        let alone = tr("A picture is shown only as a layer of a scene").to_string();
+        // never a recording of its own
+        assert_eq!(parse_start(&json!({"path": "/home/me/Videos/i.mp4", "source": image(&tag)})).unwrap_err(), (-32602, alone.clone()));
+        // a layer of a scene: the approval names it by its file
+        let o = parse_start(&json!({"path": "/home/me/Videos/i.mp4", "scene": scene_of(&[(dp1.clone(), 0), (image(&tag), 640)])})).unwrap();
+        let what = describe_with(&o, None, &[]);
+        assert!(what.contains(&trf("image {name}", &[("name", quote_short("nome.kci"))])) && what.contains("DP-1"), "{what}");
+        assert_eq!(describe_source(&Source::Image { path: "/x/a\"b.kci".into() }, None), trf("image {name}", &[("name", quote(r#"a"b.kci"#))]));
+        // its path: absolute, no hidden characters
+        for bad in ["nome.kci", "/home/me/a\u{202e}b.kci"] {
+            let r = parse_start(
+                &json!({"path": "/home/me/Videos/i.mp4", "scene": scene_of(&[(dp1.clone(), 0), (json!({"kind": "image", "path": bad}), 640)])}),
+            );
+            assert_eq!(r.unwrap_err().0, -32602, "{bad}");
+        }
+        let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops.clone()));
+        // a preview of pictures alone: shown, nobody asked (no screen, no camera, no sound in it)
+        let only = scene_of(&[(image(&background), 0), (image(&tag), 640)]);
+        assert_eq!(call(&d, "preview.start", json!({"scene": only, "secret": SECRET}))["result"]["previewing"], true);
+        assert_eq!(consent_asks(&log), 0);
+        assert_eq!(call(&d, "preview.start", json!({"source": image(&tag), "secret": SECRET}))["error"]["message"], alone);
+        // with a screen: asked, and the approval names the picture
+        let mixed = scene_of(&[(dp1.clone(), 0), (image(&tag), 640)]);
+        assert_eq!(call(&d, "preview.start", json!({"scene": mixed, "secret": SECRET}))["error"]["code"], CONSENT_REQUIRED);
+        match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => assert!(what.contains("nome.kci") && what.contains("DP-1"), "{what}"),
+            other => panic!("no consent request: {other:?}"),
+        }
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        assert_eq!(call(&d, "preview.start", json!({"scene": mixed, "secret": SECRET}))["result"]["previewing"], true);
+        // another picture over the same screen: shown in place, not asked again (it is the person's own file)
+        let other = scene_of(&[(dp1.clone(), 0), (image(&background), 640)]);
+        assert_eq!(call(&d, "preview.start", json!({"scene": other, "secret": SECRET}))["result"]["previewing"], true);
+        assert_eq!(consent_asks(&log), 1);
+        assert_eq!(shown.lock().unwrap().last(), Some(&format!("in place: {}", key_of(&other, true))));
+        // a bad picture fails the start with its reason, before anybody is asked
+        let bad = picture_file(&dir, "curta.kci", false);
+        let rec = json!({"path": "/home/me/Videos/i.mp4", "scene": scene_of(&[(dp1.clone(), 0), (image(&bad), 640)])});
+        let r = call(&d, "record.start", rec);
+        assert_eq!(r["error"]["message"], trf("The picture {name} is not as long as its size says", &[("name", "curta.kci".into())]), "{r}");
+        let r = call(&d, "preview.start", json!({"scene": scene_of(&[(dp1, 0), (image(&dir.join("nada.kci")), 640)]), "secret": SECRET}));
+        assert!(
+            r["error"]["message"].as_str().unwrap().starts_with(&trf("The picture {name} could not be opened", &[("name", "nada.kci".into())])),
+            "{r}"
+        );
+        assert_eq!(consent_asks(&log), 1, "nobody was asked about a bad picture");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

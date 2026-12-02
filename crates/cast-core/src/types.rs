@@ -1,6 +1,7 @@
 //! Types shared by the capture, encode, mux and engine crates.
 
 use std::os::fd::RawFd;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,9 +16,18 @@ pub enum Source {
     /// A rectangle of a monitor (in the monitor's physical pixels); recorded as the monitor's stream, cropped on the
     /// GPU before encoding.
     Area { connector: String, x: u32, y: u32, width: u32, height: u32 },
+    /// A still picture the app made (a background, a name tag): a [`crate::picture`] file at an absolute path, read
+    /// once when the scene starts (a changed picture is a new file). Only a scene's layer: it is the person's own
+    /// file, so it needs no approval of its own, and the approval of the scene names it.
+    Image { path: PathBuf },
 }
 
 impl Source {
+    /// Whether showing it needs the person's approval: everything but a picture of their own (the screen, a window).
+    pub fn needs_consent(&self) -> bool {
+        !matches!(self, Source::Image { .. })
+    }
+
     pub fn crop(&self) -> Option<Rect> {
         match self {
             Source::Area { x, y, width, height, .. } => Some(Rect { x: *x, y: *y, width: *width, height: *height }),
@@ -202,6 +212,14 @@ mod tests {
         assert_eq!(j, r#"{"kind":"area","connector":"DP-1","x":1,"y":2,"width":3,"height":4}"#);
         assert_eq!(serde_json::from_str::<Source>(&j).unwrap(), s);
         assert_eq!(serde_json::from_str::<Source>(r#"{"kind":"window","id":7}"#).unwrap(), Source::Window { id: 7 });
+        // a picture: its path as it came
+        let image = Source::Image { path: "/home/me/.cache/kalango-cast/tag.kci".into() };
+        let j = serde_json::to_string(&image).unwrap();
+        assert_eq!(j, r#"{"kind":"image","path":"/home/me/.cache/kalango-cast/tag.kci"}"#);
+        assert_eq!(serde_json::from_str::<Source>(&j).unwrap(), image);
+        assert!(serde_json::from_str::<Source>(r#"{"kind":"image"}"#).is_err(), "a picture needs its path");
+        assert!(!image.needs_consent() && Source::Window { id: 7 }.needs_consent() && s.needs_consent());
+        assert_eq!(image.crop(), None);
     }
 
     #[test]

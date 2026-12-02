@@ -4,6 +4,10 @@
 //! in, waits for those fences on the GPU, draws every layer onto the canvas (placed, cropped and trimmed, turned,
 //! masked, chroma keyed, colour adjusted, with an opacity; bottom to top, one draw each) and hands the canvas to the
 //! encoder as a frame. No frame goes through the CPU.
+//!
+//! A picture (a background, a name tag) is no capture: its file is read once when the layer first appears, and the
+//! compositor uploads it once as a texture of its own, drawn with its transparency over the layers under it (frames of
+//! the screen are opaque).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
@@ -148,6 +152,7 @@ impl Layer {
             chroma_key: self.chroma_key.map(|k| (k.color, k.tolerance)),
             temperature: self.color.map_or(0.0, |c| c.temperature),
             contrast: self.color.map_or(0.0, |c| c.contrast),
+            picture_alpha: matches!(self.source, Source::Image { .. }),
         }
     }
 
@@ -217,6 +222,9 @@ impl Scene {
             if !(0.0..=1.0).contains(&l.opacity) {
                 return Err(tr("A layer's opacity goes from 0 to 1").into());
             }
+            if matches!(&l.source, Source::Image { path } if !path.is_absolute()) {
+                return Err(tr("A picture's path must be absolute").into());
+            }
             l.check_effects()?;
         }
         Ok(())
@@ -255,6 +263,10 @@ struct LayerShared {
     reading: Option<usize>,
     released: [Option<Fence>; 3],
     frames: u64,
+    /// A picture's pixels, until the compositor uploads them (into `bufs[0]`, then its `front` for good).
+    picture: Option<cast_core::picture::Picture>,
+    /// A picture no scene on the air shows any more: its texture goes (the compositor deletes it).
+    retired: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -422,10 +434,29 @@ struct Program {
     generation: u64,
 }
 
-/// One source's capture, shared by every scene that shows it.
+/// What feeds a layer's textures.
+enum Feed {
+    /// A source's capture (a screen's, with the compositor's stream).
+    Capture(VideoCapture, Option<cast_capture::Stream>),
+    /// A picture: read once, its texture uploaded by the compositor.
+    Picture,
+}
+
+impl Feed {
+    fn stop(self) {
+        if let Feed::Capture(v, stream) = self {
+            let _ = v.stop();
+            if let Some(s) = stream {
+                s.stop();
+            }
+        }
+    }
+}
+
+/// One source's capture, shared by every scene that shows it (None once it stopped).
 struct Slot {
     key: String,
-    capture: Option<(VideoCapture, cast_capture::Stream)>,
+    feed: Option<Feed>,
 }
 
 /// A scene's capture: a capture per source and the compositor that draws the scene on the air (and, while it comes
@@ -434,6 +465,8 @@ pub struct SceneCapture {
     slots: Vec<Slot>,
     /// The layers' textures, by slot, for the compositor (only grows during a recording).
     shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>>,
+    /// Pictures' textures no scene shows any more, for the compositor to delete (in its context).
+    retired: Arc<Mutex<Vec<u32>>>,
     program: Arc<Mutex<Program>>,
     root: ShareRoot,
     node: String,
@@ -468,11 +501,12 @@ impl SceneCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>> = Arc::default();
+        let retired: Arc<Mutex<Vec<u32>>> = Arc::default();
         let program: Arc<Mutex<Program>> = Arc::default();
         let (root_tx, root_rx) = mpsc::channel::<Result<(ShareRoot, String), String>>();
         let (w, h) = (scene.width, scene.height);
         let compositor = {
-            let (stop, frames, shared, program) = (stop.clone(), frames.clone(), shared.clone(), program.clone());
+            let (stop, frames, shared, program, retired) = (stop.clone(), frames.clone(), shared.clone(), program.clone(), retired.clone());
             std::thread::Builder::new()
                 .name("cast-scene".into())
                 .spawn(move || {
@@ -491,7 +525,7 @@ impl SceneCapture {
                             return;
                         }
                     };
-                    compose(w, h, &shared, &program, &mut *sink, fps, &stop, &frames);
+                    compose(w, h, &shared, &retired, &program, &mut *sink, fps, &stop, &frames);
                 })
                 .map_err(|e| e.to_string())?
         };
@@ -509,6 +543,7 @@ impl SceneCapture {
         let mut out = SceneCapture {
             slots: Vec::new(),
             shared,
+            retired,
             program,
             root,
             node,
@@ -543,8 +578,17 @@ impl SceneCapture {
             s => s.clone(),
         };
         let key = format!("{captured:?}");
-        if let Some(i) = self.slots.iter().position(|s| s.key == key && s.capture.is_some()) {
+        if let Some(i) = self.slots.iter().position(|s| s.key == key && s.feed.is_some()) {
             return Ok(i);
+        }
+        // a picture: read now, once (the compositor uploads it when it first draws it)
+        if let Source::Image { path } = &captured {
+            let picture = cast_core::picture::load(path)?;
+            let sh = Arc::new(Mutex::new(LayerShared { picture: Some(picture), ..LayerShared::default() }));
+            let mut shared = lock(&self.shared);
+            shared.push(sh);
+            self.slots.push(Slot { key, feed: Some(Feed::Picture) });
+            return Ok(self.slots.len() - 1);
         }
         let cast = ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
         // a window is captured only while it is still the window the person approved (its app): an id the
@@ -555,6 +599,7 @@ impl SceneCapture {
         let stream = match &captured {
             Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, self.cursor),
             Source::Window { id } => cast.record_window(*id, self.cursor),
+            Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
         }
         .map_err(|e| e.0)?;
         let sh = Arc::new(Mutex::new(LayerShared::default()));
@@ -570,7 +615,7 @@ impl SceneCapture {
                 // the compositor's list and ours keep the same indexes
                 let mut shared = lock(&self.shared);
                 shared.push(sh);
-                self.slots.push(Slot { key, capture: Some((v, stream)) });
+                self.slots.push(Slot { key, feed: Some(Feed::Capture(v, Some(stream))) });
                 Ok(self.slots.len() - 1)
             }
             Err(e) => {
@@ -603,18 +648,32 @@ impl SceneCapture {
         Ok(())
     }
 
-    /// Stops the captures no scene on the air draws from (their textures stay: the compositor may have read them).
+    /// Stops the captures no scene on the air draws from (their textures stay: the compositor may have read them) and
+    /// lets go of the pictures none shows (the compositor deletes their textures before its next canvas).
     pub(crate) fn prune(&mut self) {
         let used: Vec<usize> = {
             let p = lock(&self.program);
             p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i).collect()
         };
+        let shared = lock(&self.shared).clone();
         for (i, s) in self.slots.iter_mut().enumerate() {
-            if !used.contains(&i) {
-                if let Some((v, stream)) = s.capture.take() {
-                    let _ = v.stop();
-                    stream.stop();
+            if used.contains(&i) {
+                continue;
+            }
+            match s.feed.take() {
+                Some(Feed::Picture) => {
+                    let Some(sh) = shared.get(i) else { continue };
+                    let mut l = lock(sh);
+                    l.retired = true;
+                    l.picture = None;
+                    l.front = None;
+                    l.reading = None;
+                    if let Some(b) = l.bufs[0].take() {
+                        lock(&self.retired).push(b.tex);
+                    }
                 }
+                Some(f) => f.stop(),
+                None => {}
             }
         }
     }
@@ -627,9 +686,8 @@ impl SceneCapture {
     /// Stops the captures (their contexts go first: they share the compositor's), then the compositor. Safe to repeat.
     pub fn stop(&mut self) {
         for s in &mut self.slots {
-            if let Some((v, stream)) = s.capture.take() {
-                let _ = v.stop();
-                stream.stop();
+            if let Some(f) = s.feed.take() {
+                f.stop();
             }
         }
         self.stop.store(true, Ordering::Release);
@@ -687,6 +745,7 @@ fn compose(
     w: u32,
     h: u32,
     shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>,
+    retired: &Mutex<Vec<u32>>,
     program: &Mutex<Program>,
     sink: &mut dyn SceneSink,
     fps: u32,
@@ -716,6 +775,10 @@ fn compose(
             sink.failed(tr("The scene has no GPU context"));
             return;
         };
+        // pictures no scene shows any more (the draws that read them ran before this tick)
+        for t in lock(retired).drain(..) {
+            gl.delete_texture(t);
+        }
         let mut tex = [0u32; 3];
         for (t, c) in tex.iter_mut().zip(canvases.iter_mut()) {
             *t = *c.get_or_insert_with(|| gl.create_texture(w, h));
@@ -728,6 +791,22 @@ fn compose(
         let mut released = Vec::new();
         for i in used {
             let Some(sh) = slots.get(i) else { continue };
+            // a picture shown for the first time: uploaded now, once (its texture is then its frame for good)
+            let picture = lock(sh).picture.take();
+            if let Some(pic) = picture {
+                match gl.picture_texture(pic.width, pic.height, &pic.rgba) {
+                    Ok(t) => {
+                        let mut l = lock(sh);
+                        if l.retired {
+                            gl.delete_texture(t);
+                        } else {
+                            l.bufs[0] = Some(Buf { tex: t, width: pic.width, height: pic.height });
+                            l.front = Some(0);
+                        }
+                    }
+                    Err(e) => eprintln!("{}: {e}", tr("scene")),
+                }
+            }
             let (buf, ready, prev) = take_frame(sh);
             if let Some(f) = ready {
                 gl.wait(f);
@@ -952,6 +1031,117 @@ mod tests {
         assert!(check_window(7, &approved, &[open(7, "org.mozilla.firefox")]).is_err(), "another app under the same id");
         assert!(check_window(7, &approved, &[]).is_err(), "gone");
         assert!(check_window(8, &approved, &[open(8, "org.gnome.TextEditor")]).is_err(), "never approved");
+    }
+
+    #[test]
+    fn a_picture_layer_comes_as_the_app_sends_it_and_its_path_is_absolute() {
+        let l: Layer = serde_json::from_value(json!({
+            "source": {"kind": "image", "path": "/home/me/.cache/kalango-cast/tag.kci"},
+            "place": {"x": 40, "y": 600, "width": 480, "height": 96},
+            "opacity": 0.9
+        }))
+        .unwrap();
+        assert_eq!(l.source, Source::Image { path: "/home/me/.cache/kalango-cast/tag.kci".into() });
+        assert!(l.effects().picture_alpha, "a picture is drawn with its own transparency");
+        assert!(!layer(0, 0, 10, 10).effects().picture_alpha, "a screen is opaque");
+        let scene = |path: &str| Scene { width: 1280, height: 720, layers: vec![Layer { source: Source::Image { path: path.into() }, ..l.clone() }] };
+        assert_eq!(scene("/home/me/tag.kci").check(), Ok(()));
+        assert_eq!(scene("tag.kci").check(), Err(tr("A picture's path must be absolute").to_string()));
+        assert_eq!(scene("").check(), Err(tr("A picture's path must be absolute").to_string()));
+    }
+
+    /// The compositor's side of a test: each canvas read back into memory.
+    struct ReadBack {
+        gl: GlContext,
+        buf: Vec<u8>,
+        out: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl VideoSink for ReadBack {
+        fn format(&mut self, _f: &StreamFormat) {}
+
+        fn frame(&mut self, frame: &VideoFrame, _received_ns: u64) {
+            if let VideoFrame::Texture(t) = frame {
+                self.gl.read_bgra(t.id, t.width, t.height, &mut self.buf);
+                lock(&self.out).clone_from(&self.buf);
+            }
+        }
+    }
+
+    impl SceneSink for ReadBack {
+        fn gl(&mut self) -> Option<&mut GlContext> {
+            Some(&mut self.gl)
+        }
+    }
+
+    /// A canvas drawn after `since` canvases (waits up to 5 s).
+    fn canvas_after(capture: &SceneCapture, out: &Mutex<Vec<u8>>, since: u64) -> Vec<u8> {
+        let t = std::time::Instant::now();
+        while capture.frames.load(Ordering::Relaxed) < since + 2 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        lock(out).clone()
+    }
+
+    /// On the GPU (skipped where there is none), with no screen at all: two pictures read from their files and composed,
+    /// the half-transparent one over the opaque one, then a scene without the second (its texture let go), and a bad
+    /// file refused with its reason.
+    #[test]
+    fn pictures_are_read_once_and_composed_with_their_transparency() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-pictures", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, w: u32, h: u32, rgba: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, cast_core::picture::encode(w, h, rgba)).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            p
+        };
+        let red = write("red.kci", 4, 4, &[255, 0, 0, 255].repeat(16));
+        // the left half blue at half alpha, the right half transparent
+        let tag: Vec<u8> = (0..16).flat_map(|i| if i % 4 < 2 { [0, 0, 255, 128] } else { [0, 255, 0, 0] }).collect();
+        let tag = write("tag.kci", 4, 4, &tag);
+        let whole = Rect { x: 0, y: 0, width: 64, height: 32 };
+        let picture = |p: &std::path::Path| Layer::plain(Source::Image { path: p.to_path_buf() }, whole);
+        let both = Scene { width: 64, height: 32, layers: vec![picture(&red), picture(&tag)] };
+        let out: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let o2 = out.clone();
+        let mut capture = match SceneCapture::start(both, None, Vec::new(), 0, 60, move |gl| {
+            Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let px = |buf: &[u8], x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            (buf[i], buf[i + 1], buf[i + 2])
+        };
+        let canvas = canvas_after(&capture, &out, 0);
+        assert_eq!(canvas.len(), 64 * 32 * 4, "a canvas came");
+        let (b, g, r) = px(&canvas, 8, 16);
+        assert!(b.abs_diff(128) <= 2 && g == 0 && r.abs_diff(127) <= 2, "blue at half over red: ({b}, {g}, {r})");
+        assert_eq!(px(&canvas, 56, 16), (0, 0, 255), "the transparent half shows the red under it");
+        assert_eq!(capture.slots.len(), 2, "one feed per picture");
+        // a scene of the red one alone: the tag's feed stops and its texture goes
+        capture.switch(&Scene { width: 64, height: 32, layers: vec![picture(&red)] }, Transition::Cut).unwrap();
+        capture.prune();
+        assert!(capture.slots[1].feed.is_none(), "the tag is let go");
+        let since = capture.frames.load(Ordering::Relaxed);
+        let canvas = canvas_after(&capture, &out, since);
+        assert_eq!(px(&canvas, 8, 16), (0, 0, 255), "only the red one now");
+        assert!(lock(&capture.retired).is_empty(), "the tag's texture was deleted");
+        // the red one was not read again: its feed is the same
+        assert_eq!(capture.slots.len(), 2);
+        // a bad file: refused with its reason, the scene on the air stays
+        let bad = write("bad.kci", 4, 4, &[0; 8]);
+        let e = capture.switch(&Scene { width: 64, height: 32, layers: vec![picture(&bad)] }, Transition::Cut).unwrap_err();
+        assert_eq!(e, trf("The picture {name} is not as long as its size says", &[("name", "bad.kci".into())]));
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

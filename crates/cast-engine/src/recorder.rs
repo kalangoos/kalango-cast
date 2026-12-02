@@ -656,11 +656,15 @@ impl VideoSink for PreviewOnly {
 impl Preview {
     /// Starts showing `source` (with the cursor or not) in `shared`, through the compositor at `dbus_address`.
     pub fn start(source: &Source, cursor: bool, dbus_address: Option<&str>, shared: Arc<cast_core::preview::Shared>) -> Result<Preview, String> {
+        if let Source::Image { .. } = source {
+            return Err(tr("A picture is shown only as a layer of a scene").into());
+        }
         let cast = ScreenCast::connect(dbus_address).map_err(|e| e.0)?;
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         let stream = match source {
             Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, cursor),
             Source::Window { id } => cast.record_window(*id, cursor),
+            Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
         }
         .map_err(|e| e.0)?;
         let crop = source.crop();
@@ -1542,19 +1546,22 @@ impl Recorder {
             let why: Vec<String> = caps.iter().filter_map(|c| c.reason.as_ref().map(|r| format!("{}: {r}", c.kind.name()))).collect();
             format!("{} ({})", tr("No encoder available for this codec"), why.join("; "))
         })?;
-        let cast = ScreenCast::connect(options.dbus_address.as_deref()).map_err(|e| e.0)?;
         let cursor = if options.cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         // a scene opens a stream per layer (its compositor's job); one source opens its own here
-        let stream = if options.scene.is_some() {
-            None
-        } else {
-            Some(
-                match &options.source {
-                    Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, cursor),
-                    Source::Window { id } => cast.record_window(*id, cursor),
-                }
-                .map_err(|e| e.0)?,
-            )
+        let stream = match (&options.scene, &options.source) {
+            (Some(_), _) => None,
+            (None, Source::Image { .. }) => return Err(tr("A picture is shown only as a layer of a scene").into()),
+            (None, source) => {
+                let cast = ScreenCast::connect(options.dbus_address.as_deref()).map_err(|e| e.0)?;
+                Some(
+                    match source {
+                        Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, cursor),
+                        Source::Window { id } => cast.record_window(*id, cursor),
+                        Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
+                    }
+                    .map_err(|e| e.0)?,
+                )
+            }
         };
 
         let clock = MediaClock::starting_now();
