@@ -1417,9 +1417,9 @@ impl App {
             },
             if live { format!("{:.0} kbit/s", s.bitrate_kbps) } else { dash.clone() },
             if live && s.width > 0 { format!("{}×{}", s.width, s.height) } else { dash.clone() },
-            if live { format!("{:.0} %", s.cpu_percent) } else { dash.clone() },
+            if live { trf("{n} %", &[("n", format!("{:.0}", s.cpu_percent))]) } else { dash.clone() },
             match (live, s.gpu_percent) {
-                (true, Some(g)) => format!("{g} %"),
+                (true, Some(g)) => trf("{n} %", &[("n", g.to_string())]),
                 (true, None) => tr("not available").to_string(),
                 _ => dash.clone(),
             },

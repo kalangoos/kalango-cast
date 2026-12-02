@@ -1286,7 +1286,7 @@ fn labelled(text: &str, w: &impl IsA<gtk::Widget>) -> gtk::Box {
 /// The page, and its state for the app.
 pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gtk::Box, Rc<Editor>) {
     // ---- the header: the scene's name (its menu), the formats, snapping, the scale, undo
-    let (formats, fbtns) = crate::ui::widgets::segmented(&["16:9 · 1920×1080", tr("9:16 · vertical"), tr("1:1 · square")], |_| {});
+    let (formats, fbtns) = crate::ui::widgets::segmented(&[tr("16:9 · 1920×1080"), tr("9:16 · vertical"), tr("1:1 · square")], |_| {});
     formats.add_css_class("ed-seg");
     for b in &fbtns[1..] {
         b.set_sensitive(false);
@@ -1300,7 +1300,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     snap_box.append(&snap);
     let zoom_chip = hbox(0);
     zoom_chip.add_css_class("ed-chip");
-    zoom_chip.append(&label(&format!("{} %", (STAGE.0 / f64::from(CANVAS.0) * 100.0).round()), &["t11", "text2"]));
+    zoom_chip.append(&label(&trf("{n} %", &[("n", (STAGE.0 / f64::from(CANVAS.0) * 100.0).round().to_string())]), &["t11", "text2"]));
     zoom_chip.set_tooltip_text(Some(tr("The stage's scale of the 1920 × 1080 canvas")));
     let undo = {
         let r = hbox(6);
@@ -1501,7 +1501,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         field(f64::from(CANVAS.0 * 4), MIN_SIDE, " px", 150),
         field(f64::from(CANVAS.1 * 4), MIN_SIDE, " px", 150),
     ];
-    transform_s.append(&grid2(("X", fields[0].entry.clone().upcast()), ("Y", fields[1].entry.clone().upcast()), 8));
+    transform_s.append(&grid2((tr("X"), fields[0].entry.clone().upcast()), (tr("Y"), fields[1].entry.clone().upcast()), 8));
     transform_s.append(&grid2((tr("Width"), fields[2].entry.clone().upcast()), (tr("Height"), fields[3].entry.clone().upcast()), 5));
     let rotation = field(360.0, -360.0, "°", 150);
     let mut anchors: Vec<&str> = Placement::ALL.iter().map(|p| tr(p.title())).collect();
@@ -2061,7 +2061,7 @@ fn wire_stage(ed: &Rc<Editor>) {
         let size = if snapped {
             trf("{w} × {h} · snapped", &[("w", l.place.width.to_string()), ("h", l.place.height.to_string())])
         } else {
-            format!("{} × {}", l.place.width, l.place.height)
+            trf("{w} × {h}", &[("w", l.place.width.to_string()), ("h", l.place.height.to_string())])
         };
         cr.set_font_size(11.0);
         let tw = cr.text_extents(&size).map(|t| t.x_advance()).unwrap_or(80.0);

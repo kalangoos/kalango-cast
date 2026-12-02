@@ -946,13 +946,13 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                 while let Ok(sm) = rx.recv().await {
                     match sm.gpu {
                         Some(g) => {
-                            gpu_v.set_label(&format!("{g} %"));
+                            gpu_v.set_label(&trf("{n} %", &[("n", g.to_string())]));
                             push(&gpu_data, f64::from(g));
                         }
                         None => gpu_v.set_label(tr("no reading")),
                     }
                     if let Some(c) = sm.cpu {
-                        cpu_v.set_label(&format!("{} %", c.round()));
+                        cpu_v.set_label(&trf("{n} %", &[("n", c.round().to_string())]));
                         push(&cpu_data, c);
                     }
                     match sm.vram {
