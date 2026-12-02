@@ -806,3 +806,45 @@ fn said_duration_is_what_ffprobe_reads() {
     eprintln!("{checked} finished files compared with ffprobe");
     assert!(checked > 100 && off.is_empty(), "{off:?}");
 }
+
+/// A crash at any point of finishing leaves a file that is still recovered to the same end: the writes go unpublished
+/// fragments, the tail moved aside, the durations, the seek index last (round 26: with the seek index first, a crash
+/// before the durations left a "finished" video of 0 s that recovery refused). For a video recording and an ISO sound
+/// track (finished once its durations are written), each with an unpublished fragment and a torn tail.
+#[test]
+fn a_crash_at_any_point_of_finishing_is_still_recovered() {
+    for (name, video) in [("video", true), ("iso", false)] {
+        let mut base = with_pending(&recording(&format!("steps-{name}.mp4"), video, 6, true));
+        base.extend_from_slice(&[0, 0, 0, 40, b'f', b'r', b'e', b'e', 7, 7, 7]);
+        let run = |steps: Option<usize>| {
+            let path = dir().join(format!("steps-{name}-{steps:?}.mp4"));
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, &base).unwrap();
+            let keep = dir().join(format!(".recuperação-steps-{name}-{steps:?}"));
+            let _ = std::fs::remove_dir_all(&keep);
+            let first = match steps {
+                Some(k) => cast_mux::recover::finish_interrupted_until(&path, &keep, k).unwrap(),
+                None => cast_mux::recover::finish_interrupted(&path, &keep).unwrap(),
+            };
+            // after the "crash", recovery runs again: the same end, or (a sound track already finished) refused
+            let again = cast_mux::recover::finish_interrupted(&path, &keep);
+            let bytes = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_dir_all(&keep);
+            let _ = std::fs::remove_file(&path);
+            (first.duration_s, again.map(|r| r.duration_s), bytes)
+        };
+        let (whole, _, done) = run(None);
+        assert!(whole > 5.0, "{name}: {whole}");
+        for k in 1..=3 {
+            let (said, again, bytes) = run(Some(k));
+            assert_eq!(said, whole, "{name}: step {k}");
+            match again {
+                Ok(d) => assert_eq!(d, whole, "{name}: after step {k}"),
+                // only a sound track whose durations are written is finished already
+                Err(e) => assert!(!video && k == 3, "{name}: after step {k}: {e}"),
+            }
+            assert!(bytes == done, "{name}: after a crash at step {k} and recovery, not the same file");
+            assert!(!inspect(&bytes).is_unfinished(), "{name}: step {k}");
+        }
+    }
+}
