@@ -199,7 +199,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   não tenha: o publicado (0.1.2) toma uma palavra que não conhece como um pedido ao agente geral do sistema, com as
   ferramentas dele. Por isso, ao ligar o Diretor, procura no próprio arquivo do programa (sem rodá-lo, uma vez por
   sessão) a marca `kalango-agente:comando:diretor` ou a pergunta do Diretor da integração; sem elas o Diretor não liga
-  e a página diz por quê. Um script que embrulha o `kalango-agente` pode trazer a marca num comentário.
+  e a página diz por quê. Um script que embrulha o `kalango-agente` pode trazer a marca num comentário. O que roda é uma cópia selada
+  em memória dos bytes verificados; um programa a recebe fechada para tudo o que ele inicia, mas um script não (o
+  interpretador a abre pelo nome), então o descritor da cópia fica aberto para o script e para o que ele iniciar.
 - **Testado**: testes de unidade e de integração com o serviço de verdade num socket (inclusive pelo caminho real da
   janela: registro, `live.start` pela conexão registrada, perguntas pelo `call()`); os testes `#[ignore]` das legendas
   usam o modelo de voz real (`KALANGO_AGENTE=… KALANGO_CAST_FALA=… KALANGO_CAST_RUNAWAY=… KALANGO_CAST_CORPUS=… cargo
