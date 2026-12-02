@@ -129,6 +129,12 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   `failed`): uma gravação que o serviço diz estar rodando aparece ("REC · o serviço está gravando") e pode ser parada
   ali, também a de outro programa ou a nossa depois de uma resposta em que não dá para confiar. **Não há indicador do
   sistema (ilha da barra) nem sinal D-Bus ainda.**
+- **Inundação e conexões presas**: um programa que mande `record.start` sem parar (cada um um pedido novo) põe **uma**
+  pergunta à pessoa a cada 2 s, no máximo; os outros pedidos de programas que não são a janela são recusados na hora
+  (-32005), antes de o compositor ser consultado. O pedido da própria janela (a pessoa apertou Gravar) não espera essa
+  vez e não é trocado pelo de outro programa. A janela junta as mensagens que chegam e desenha uma vez por lote, e guarda
+  no máximo 4 pedidos (nunca larga o seu). Cada programa (pid) tem no máximo 8 conexões ao mesmo tempo (a janela não
+  conta), e uma conexão que não pede nada por 30 s é fechada (a registrada da janela fica).
 - **A janela só fala com o serviço que ela encontrou ou iniciou.** Quem está do outro lado de cada conexão é
   conferido (`SO_PEERCRED` e o início do processo em `/proc`) contra o processo do serviço: o filho que ela iniciou (que
   ela não colhe enquanto vive, então o pid dele nunca é de outro), ou o daemon que respondeu quando ela abriu. Um

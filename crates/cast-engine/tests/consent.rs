@@ -196,6 +196,8 @@ fn a_daemon_the_app_started_never_writes_a_code_to_its_log() {
         assert!(Instant::now() < end, "the daemon never saw the app go");
         std::thread::sleep(Duration::from_millis(10));
     }
+    // (past the least time between two questions from programs other than the window)
+    std::thread::sleep(Duration::from_millis(2100));
     let t = Instant::now();
     let r = call(&dir, "record.start", record_params(&dir, "b.mp4"));
     assert_eq!(r["error"]["code"], -32004, "{r}");

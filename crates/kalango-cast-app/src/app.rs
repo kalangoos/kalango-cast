@@ -256,13 +256,25 @@ fn build(application: &gtk::Application) {
     {
         let app = app.clone();
         glib::spawn_future_local(async move {
-            while let Ok(msg) = rx.recv().await {
-                app.dispatch(msg);
+            // whatever has arrived is taken together and drawn once: a burst of messages (a program flooding the
+            // service with requests) costs one redraw, and the window keeps answering the person
+            while let Ok(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while batch.len() < MAX_BATCH {
+                    match rx.try_recv() {
+                        Ok(m) => batch.push(m),
+                        Err(_) => break,
+                    }
+                }
+                app.dispatch_all(batch);
             }
         });
     }
     app.w.window.present();
 }
+
+/// The most messages taken together before the window draws (a burst is drawn in steps, never all at the end).
+const MAX_BATCH: usize = 512;
 
 impl App {
     fn wire(self: &Rc<Self>) {
@@ -403,9 +415,18 @@ impl App {
     }
 
     fn dispatch(self: &Rc<Self>, msg: Msg) {
-        let daemon_ready = matches!(msg, Msg::DaemonReady);
-        let profile_changed = matches!(msg, Msg::SelectProfile(_));
-        let effects = self.model.borrow_mut().update(msg);
+        self.dispatch_all(vec![msg]);
+    }
+
+    /// Updates the model with every message, then draws once and runs what they asked for.
+    fn dispatch_all(self: &Rc<Self>, msgs: Vec<Msg>) {
+        let (mut daemon_ready, mut profile_changed) = (false, false);
+        let mut effects = Vec::new();
+        for msg in msgs {
+            daemon_ready |= matches!(msg, Msg::DaemonReady);
+            profile_changed |= matches!(msg, Msg::SelectProfile(_));
+            effects.extend(self.model.borrow_mut().update(msg));
+        }
         if daemon_ready {
             self.refresh_sources();
         }

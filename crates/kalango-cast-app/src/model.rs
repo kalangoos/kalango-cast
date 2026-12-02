@@ -48,6 +48,9 @@ impl ConsentRequest {
     }
 }
 
+/// The most requests the window keeps for the person (the daemon holds one at a time).
+pub const MAX_REQUESTS: usize = 4;
+
 /// How long the daemon keeps a request for the person when it does not say (`cast_engine::rpc`'s default).
 const DEFAULT_TTL: Duration = Duration::from_secs(120);
 
@@ -644,6 +647,13 @@ impl Model {
                 if !matches!(self.phase, Phase::Recording | Phase::Stopping) {
                     self.drop_request(&req.request_id);
                     self.requests.push(req);
+                    // the daemon holds one request at a time: a few kept here is plenty, whatever a flood sends (ours,
+                    // if held, is never the one let go)
+                    while self.requests.len() > MAX_REQUESTS {
+                        let own = self.own_request.clone();
+                        let Some(i) = self.requests.iter().position(|r| Some(&r.request_id) != own.as_ref()) else { break };
+                        self.requests.remove(i);
+                    }
                 }
             }
             Msg::ConsentSuperseded { request_id } => {
@@ -1334,6 +1344,23 @@ mod tests {
         m.update(Msg::ServiceStopped { path: "/v/ours.mp4".into() });
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.notice.is_some());
+    }
+
+    /// Whatever a flood sends, the window keeps a few requests (the daemon holds one at a time), never ours among the
+    /// ones it lets go.
+    #[test]
+    fn a_flood_of_requests_keeps_a_few_and_never_drops_ours() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::ConsentRequested(req("mine", "tm", t0)));
+        m.update(consent_failed(Some("mine")));
+        for i in 0..10_000 {
+            m.update(Msg::ConsentRequested(req(&format!("flood{i}"), "t", t0)));
+        }
+        assert!(m.requests.len() <= MAX_REQUESTS, "{}", m.requests.len());
+        assert!(m.requests.iter().any(|r| r.request_id == "mine"));
+        assert_eq!(m.consent_dialog().map(|(r, own)| (r.request_id.clone(), own)), Some(("mine".into(), true)));
     }
 
     #[test]

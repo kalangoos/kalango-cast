@@ -60,6 +60,13 @@ const MAX_WRONG_CODES: u32 = 5;
 /// How long a new request waits for the consent handler to register on a daemon that has one (the app registers within
 /// milliseconds of the daemon answering).
 const HANDLER_WAIT: Duration = Duration::from_secs(5);
+/// The least time between two new questions to the person from programs other than the window (a flood of requests
+/// puts one question to the person, not thousands).
+const PROMPT_GAP: Duration = Duration::from_secs(2);
+/// How long a connection may stay without a request before it is closed (the window's registered one excepted).
+const IDLE: Duration = Duration::from_secs(30);
+/// The most connections one program (by pid) may hold at once (the window's own process excepted).
+const PER_PEER: usize = 8;
 
 /// Separates the message, the request id and its seconds left inside a `consent_required` error until `handle_from`
 /// moves them into the error's `data`.
@@ -332,11 +339,25 @@ pub struct Limits {
     pub ttl: Duration,
     /// How long a new request waits for the consent handler to register, on a daemon that has a handler secret.
     pub handler_wait: Duration,
+    /// The least time between two new questions to the person from programs other than the window.
+    pub prompt_gap: Duration,
+    /// How long a connection may stay without a request (the window's registered one excepted).
+    pub idle: Duration,
+    /// The most connections one program may hold at once (the window's own process excepted).
+    pub per_peer: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { line: MAX_LINE, connections: MAX_CONNECTIONS, ttl: CONSENT_TTL, handler_wait: HANDLER_WAIT }
+        Limits {
+            line: MAX_LINE,
+            connections: MAX_CONNECTIONS,
+            ttl: CONSENT_TTL,
+            handler_wait: HANDLER_WAIT,
+            prompt_gap: PROMPT_GAP,
+            idle: IDLE,
+            per_peer: PER_PEER,
+        }
     }
 }
 
@@ -388,6 +409,9 @@ pub struct ConnCtx {
 struct HandlerSlot {
     conn: u64,
     out: SharedOut,
+    /// Its process (pid and start): the window. Its own requests are the person's (they pressed Record): never held
+    /// back by the flood limits, and never replaced by another program's.
+    who: Option<(u32, u64)>,
 }
 
 /// How long a pushed event may block on a handler that does not read before it is dropped as dead.
@@ -628,6 +652,10 @@ pub struct Daemon {
     next_conn: AtomicU64,
     /// The secret the app that spawned us passed over a pipe; a handler must present it.
     handler_secret: Option<String>,
+    /// When the last new question from a program other than the window was put to the person.
+    last_prompt: Mutex<Option<Instant>>,
+    /// Open connections per program (pid).
+    peers: Mutex<std::collections::HashMap<u32, usize>>,
 }
 
 impl Daemon {
@@ -683,6 +711,31 @@ impl Daemon {
 
     fn has_handler(&self) -> bool {
         lock(&self.core.handler).is_some()
+    }
+
+    /// Whether `requester` is the window: the registered handler's own process.
+    fn is_window(&self, requester: Option<(u32, u64)>) -> bool {
+        requester.is_some() && lock(&self.core.handler).as_ref().is_some_and(|h| h.who == requester)
+    }
+
+    /// Refuses, before anything costly (the compositor is not asked), a request that may put a new question to the
+    /// person too soon after the last one from a program other than the window (see [`Limits::prompt_gap`]); one let
+    /// through takes the turn (checked and taken under one lock). Asking again for the request held for this program,
+    /// or one that names its request, is not a new question.
+    fn prompt_gate(&self, fingerprint: &str, requester: Option<(u32, u64)>, shown_id: Option<&str>) -> Result<(), RpcError> {
+        if self.consent == Consent::Allow || shown_id.is_some() || self.is_window(requester) {
+            return Ok(());
+        }
+        let held = lock(&self.pending).as_ref().is_some_and(|p| p.requester.is_some() && p.requester == requester && p.fingerprint == fingerprint);
+        if held {
+            return Ok(());
+        }
+        let mut last = lock(&self.last_prompt);
+        if last.is_some_and(|t| t.elapsed() < self.limits.prompt_gap) {
+            return Err(too_many());
+        }
+        *last = Some(Instant::now());
+        Ok(())
     }
 
     /// Waits up to `wait` for a consent handler to register; whether one is registered.
@@ -750,7 +803,7 @@ impl Daemon {
                 }
             }
             let _ = lock(&ctx.out).set_write_timeout(Some(PUSH_TIMEOUT));
-            *slot = Some(HandlerSlot { conn: ctx.id, out: ctx.out.clone() });
+            *slot = Some(HandlerSlot { conn: ctx.id, out: ctx.out.clone(), who: requester_of(Some(ctx)) });
         }
         // a request waiting for a handler goes on now
         self.core.handler_set.notify_all();
@@ -801,6 +854,13 @@ pub const NOT_HANDLER: i64 = -32003;
 /// The error code of `record.start` on a daemon whose consent handler (the app that started it) is not there to ask the
 /// person: the request is refused, and its code was never shown anywhere.
 pub const NO_HANDLER: i64 = -32004;
+
+/// The error code of a request refused because programs ask the person too often (a flood).
+pub const TOO_MANY: i64 = -32005;
+
+fn too_many() -> RpcError {
+    (TOO_MANY, tr("Too many recording requests: try again in a moment").to_string())
+}
 
 fn no_handler() -> RpcError {
     (NO_HANDLER, tr("Kalango Cast, which asks the person, is not connected to the recording service: nothing will be recorded").to_string())
@@ -1144,6 +1204,10 @@ impl Daemon {
                 Some(p) if p.approved && !theirs(p) => {
                     return Err((-32000, tr("Another recording request was allowed and is about to start: try again in a moment").to_string()));
                 }
+                // the window's own question (the person pressed Record) is not replaced by another program's
+                Some(p) if !p.approved && self.is_window(p.requester) && !self.is_window(requester) => {
+                    return Err((-32000, tr("Another recording request is waiting for the person's answer: try again in a moment").to_string()));
+                }
                 // a new request, on a daemon whose handler is not registered (yet): it waits for one, once
                 _ if handler_only && !self.has_handler() => {
                     drop(slot);
@@ -1315,6 +1379,10 @@ impl Daemon {
             "record.start" => {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
+                let requester = requester_of(ctx);
+                let shown_id = params.get("request_id").and_then(Value::as_str);
+                // a flood is refused here, cheaply, before the compositor is asked anything
+                self.prompt_gate(&fingerprint(&o), requester, shown_id)?;
                 // only a window that is open now: never "window N" for one that does not exist yet (ids are handed out in
                 // order, so a program could otherwise ask for the next window the person opens)
                 let window = match &o.source {
@@ -1357,8 +1425,7 @@ impl Daemon {
                     }
                     let _ = rec.stop();
                 }
-                let requester = requester_of(ctx);
-                let used = self.check_consent(fp.clone(), what.clone(), requester, params.get("request_id").and_then(Value::as_str))?;
+                let used = self.check_consent(fp.clone(), what.clone(), requester, shown_id)?;
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
                     let mut slot = lock(&self.core.slot);
@@ -1561,14 +1628,40 @@ impl Daemon {
                 let _ = writeln!(conn, "{}", error(&Value::Null, -32000, tr("Too many connections")));
                 continue;
             }
+            // one program does not take every place (the window's own process may hold more: its calls overlap)
+            let pid = peer_cred(&conn).map(|c| c.0).unwrap_or(0);
+            let window = lock(&self.core.handler).as_ref().and_then(|h| h.who).is_some_and(|w| w.0 == pid && pid > 0);
+            {
+                let mut peers = lock(&self.peers);
+                let n = peers.entry(pid).or_insert(0);
+                if *n >= self.limits.per_peer && !window {
+                    drop(peers);
+                    self.active.fetch_sub(1, Ordering::AcqRel);
+                    let _ = writeln!(conn, "{}", error(&Value::Null, -32000, tr("Too many connections from one program")));
+                    continue;
+                }
+                *n += 1;
+            }
             let d = self.clone();
             let spawned = std::thread::Builder::new().name("cast-rpc".into()).spawn(move || {
                 // the connection's end is counted whatever happens in it (a panic must not leak the slot)
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.client(conn)));
-                d.active.fetch_sub(1, Ordering::AcqRel);
+                d.connection_left(pid);
             });
             if spawned.is_err() {
-                self.active.fetch_sub(1, Ordering::AcqRel);
+                self.connection_left(pid);
+            }
+        }
+    }
+
+    /// A connection of program `pid` ended: its place is given back.
+    fn connection_left(&self, pid: u32) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        let mut peers = lock(&self.peers);
+        if let Some(n) = peers.get_mut(&pid) {
+            *n -= 1;
+            if *n == 0 {
+                peers.remove(&pid);
             }
         }
     }
@@ -1591,21 +1684,33 @@ impl Daemon {
     }
 
     fn serve_connection(&self, conn: UnixStream, ctx: &ConnCtx) {
+        // a connection that asks nothing for this long is closed (somebody holding places); the window's registered one
+        // waits for the daemon's own messages, so it stays
+        let _ = conn.set_read_timeout(Some(self.limits.idle));
         let mut reader = BufReader::new(conn);
         let mut buf = Vec::new();
         loop {
-            buf.clear();
             // at most one byte past the limit is read: a longer line is refused without being buffered
-            match (&mut reader).take(self.limits.line as u64 + 1).read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
+            let room = (self.limits.line as u64 + 1).saturating_sub(buf.len() as u64);
+            match (&mut reader).take(room).read_until(b'\n', &mut buf) {
+                Ok(0) => break,
                 Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if lock(&self.core.handler).as_ref().is_some_and(|h| h.conn == ctx.id) {
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => break,
             }
             let ends = buf.last() == Some(&b'\n');
             if buf.len() - usize::from(ends) > self.limits.line {
                 let _ = writeln!(lock(&ctx.out), "{}", error(&Value::Null, -32600, tr("Request too long")));
                 break;
             }
-            let line = String::from_utf8_lossy(&buf);
+            // (a line cut by the end of the stream is served as it is; the next read sees the end)
+            let line = String::from_utf8_lossy(&buf).into_owned();
+            buf.clear();
             if line.trim().is_empty() {
                 continue;
             }
@@ -1697,6 +1802,7 @@ mod tests {
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_consent(consent)
+            .with_limits(Limits { prompt_gap: Duration::ZERO, ..Limits::default() })
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
     }
@@ -2053,7 +2159,7 @@ mod tests {
     /// An approved request whose start fails with `error` after `delay`; returns the daemon and its params.
     fn approved_start(ttl: Duration, delay: Duration, error: StartError, name: &str) -> (Daemon, Value) {
         let (d, log) = daemon(Consent::Ask);
-        let d = d.with_limits(Limits { ttl, ..Limits::default() }).with_starter(Arc::new(move |_, _| {
+        let d = d.with_limits(Limits { ttl, prompt_gap: Duration::ZERO, ..Limits::default() }).with_starter(Arc::new(move |_, _| {
             std::thread::sleep(delay);
             Err(error.clone())
         }));
@@ -2724,7 +2830,7 @@ mod tests {
     fn an_expired_code_cannot_approve_and_an_expired_approval_is_not_used() {
         let dir = scratch("ttl");
         let params = start_params(&dir.join("a.mp4"));
-        let limits = Limits { ttl: Duration::from_millis(150), ..Limits::default() };
+        let limits = Limits { ttl: Duration::from_millis(150), prompt_gap: Duration::ZERO, ..Limits::default() };
         // the code expires before it is used
         let (d, log) = daemon(Consent::Ask);
         let d = d.with_limits(limits);
@@ -2900,6 +3006,61 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A connection that asks nothing for `idle` is closed (it frees its place); the window's registered one stays.
+    /// One program holds at most `per_peer` connections; the next is told why and closed.
+    #[test]
+    fn idle_connections_are_closed_and_one_program_does_not_take_every_place() {
+        let dir = scratch("idle");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let idle = Duration::from_millis(300);
+        let (d, _log) = spawned_daemon();
+        let d = Arc::new(d.with_limits(Limits { idle, per_peer: 3, prompt_gap: Duration::ZERO, ..Limits::default() }));
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let mut ui = UnixStream::connect(&sock).unwrap();
+        writeln!(ui, "{}", json!({"jsonrpc":"2.0","id":1,"method":"consent.handler.register","params":{"secret": SECRET}})).unwrap();
+        assert_eq!(read_reply(&ui)["result"]["registered"], true);
+        // an idle one (another place of this same process, before it is known as the window's)
+        let quiet = UnixStream::connect(&sock).unwrap();
+        let t = Instant::now();
+        let mut rest = Vec::new();
+        quiet.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = (&quiet).read_to_end(&mut rest);
+        assert!(t.elapsed() >= idle && t.elapsed() < idle * 5, "closed after {:?}", t.elapsed());
+        // the registered one is still served after being idle
+        std::thread::sleep(idle * 2);
+        writeln!(ui, "{}", json!({"jsonrpc":"2.0","id":2,"method":"record.status"})).unwrap();
+        assert_eq!(read_reply(&ui)["result"]["recording"], false);
+        // per program: the window's process is not limited, another's is (here a stand-in: this process is the window's,
+        // so the limit is checked on a daemon with no window registered)
+        let dir2 = scratch("per-peer");
+        let sock2 = dir2.join("kalango").join("cast.sock");
+        let listener2 = bind(&sock2).unwrap();
+        let d3 = Arc::new(daemon(Consent::Ask).0.with_limits(Limits { per_peer: 3, ..Limits::default() }));
+        std::thread::spawn(move || d3.serve(listener2));
+        let held: Vec<_> = (0..3).map(|_| UnixStream::connect(&sock2).unwrap()).collect();
+        for c in &held {
+            writeln!(&*c, "{}", json!({"jsonrpc":"2.0","id":1,"method":"record.status"})).unwrap();
+            assert_eq!(read_reply(c)["result"]["recording"], false);
+        }
+        let fourth = UnixStream::connect(&sock2).unwrap();
+        let r = read_reply(&fourth);
+        assert_eq!(r["error"]["message"], tr("Too many connections from one program"), "{r}");
+        drop(held);
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let c = UnixStream::connect(&sock2).unwrap();
+            writeln!(&c, "{}", json!({"jsonrpc":"2.0","id":1,"method":"record.status"})).unwrap();
+            if read_reply(&c).get("result").is_some() {
+                break;
+            }
+            assert!(Instant::now() < end, "the places were never given back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&dir2));
     }
 
     /// A fake connection: its context and the peer end where pushed events can be read.
@@ -3130,6 +3291,88 @@ mod tests {
         assert_eq!(start(&d, &params)["error"]["data"]["ttl_s"], 2);
         std::thread::sleep(Duration::from_millis(1100));
         assert_eq!(start(&d, &params)["error"]["data"]["ttl_s"], 1, "the same request, a second later");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A flood of requests (each a new one) puts one question to the person, not thousands: after a new question from a
+    /// program other than the window, the next new one within `prompt_gap` is refused at once (-32005, nothing pushed,
+    /// nothing held). The window's own request (the person pressed Record) is never held back, and no program replaces
+    /// it; asking again for a held request, or naming it, is not a new question.
+    #[test]
+    fn a_flood_puts_one_question_to_the_person_and_the_window_still_asks() {
+        let dir = scratch("flood");
+        let (d, log) = spawned_daemon();
+        let gap = Duration::from_millis(600);
+        let d = d.with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, prompt_gap: gap, ..Limits::default() });
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        let (flooder, _f) = conn(2, my_uid());
+        let t = Instant::now();
+        let mut held = 0;
+        let mut refused = 0;
+        for i in 0..2000 {
+            let r = call_from(&d, &flooder, "record.start", start_params(&dir.join(format!("f{i}.mp4"))));
+            match r["error"]["code"].as_i64() {
+                Some(CONSENT_REQUIRED) => held += 1,
+                Some(TOO_MANY) => refused += 1,
+                other => panic!("{other:?}: {r}"),
+            }
+            if t.elapsed() >= gap / 2 {
+                break;
+            }
+        }
+        assert_eq!(held, 1, "one question");
+        assert!(refused > 10, "{refused}");
+        let first = next_event(&mut ui_in);
+        assert_eq!(first["type"], "consent_requested");
+        ui_in.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut more = String::new();
+        assert!(ui_in.read_line(&mut more).is_err() || more.is_empty(), "nothing else pushed: {more}");
+        ui_in.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // asking again for the held one is not a new question
+        assert_eq!(call_from(&d, &flooder, "record.start", start_params(&dir.join("f0.mp4")))["error"]["code"], CONSENT_REQUIRED);
+        // the window asks: at once, whatever the flood did
+        let window = ConnCtx { id: 9, uid: Some(my_uid()), pid: ui.pid, start: ui.start, out: conn(9, my_uid()).0.out };
+        let mine = call_from(&d, &window, "record.start", start_params(&dir.join("mine.mp4")));
+        assert_eq!(mine["error"]["code"], CONSENT_REQUIRED, "{mine}");
+        assert_eq!(next_event(&mut ui_in)["type"], "consent_superseded");
+        assert_eq!(next_event(&mut ui_in)["request_id"], mine["error"]["data"]["request_id"]);
+        // and no program replaces it, even after the gap
+        std::thread::sleep(gap);
+        let r = call_from(&d, &flooder, "record.start", start_params(&dir.join("late.mp4")));
+        assert_eq!(r["error"]["message"], tr("Another recording request is waiting for the person's answer: try again in a moment"), "{r}");
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| Some(p.id.as_str()) == mine["error"]["data"]["request_id"].as_str()));
+        assert!(log.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A flood is refused before the compositor is asked anything: of a burst of requests for a window, only the one
+    /// that becomes the person's question looks the window up.
+    #[test]
+    fn a_flood_never_reaches_the_compositor() {
+        let dir = scratch("flood-compositor");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a2 = asked.clone();
+        let list: SourceList = Arc::new(move || {
+            a2.fetch_add(1, Ordering::SeqCst);
+            Ok(cast_capture::Sources {
+                monitors: vec![],
+                windows: vec![cast_capture::Window { id: 7, title: "Notes".into(), app_id: "editor".into() }],
+            })
+        });
+        let (d, _log) = daemon(Consent::Ask);
+        let d = d.with_sources(list).with_limits(Limits { prompt_gap: Duration::from_secs(60), ..Limits::default() });
+        let (flooder, _f) = conn(2, my_uid());
+        let codes: Vec<_> = (0..300)
+            .map(|i| {
+                call_from(&d, &flooder, "record.start", json!({"source": {"kind": "window", "id": 7}, "path": dir.join(format!("w{i}.mp4"))}))
+                    ["error"]["code"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(codes.iter().filter(|c| **c == CONSENT_REQUIRED).count(), 1);
+        assert_eq!(codes.iter().filter(|c| **c == TOO_MANY).count(), 299);
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the compositor was asked once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3441,7 +3684,7 @@ mod tests {
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_handler_secret(SECRET.into())
-            .with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, ..Limits::default() })
+            .with_limits(Limits { handler_wait: TEST_HANDLER_WAIT, prompt_gap: Duration::ZERO, ..Limits::default() })
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
     }
