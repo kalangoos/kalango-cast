@@ -526,9 +526,6 @@ impl Core {
         sent
     }
 
-    /// Recording `id` failed for good (its writer thread says so): it is finished now (its capture stopped, what it
-    /// recorded closed and kept), and the person is told why and where what was recorded is (a replacement that could
-    /// not take the old one's place keeps it under a name of its own: never just the old file's name).
     /// Watches a live while the person's app is registered: when the app stops asking about it (it froze with its
     /// connection still open), nothing shows the live any more, and it ends. One watcher at a time; it ends with the
     /// live.
@@ -568,6 +565,9 @@ impl Core {
         }
     }
 
+    /// Recording `id` failed for good (its writer thread says so): it is finished now (its capture stopped, what it
+    /// recorded closed and kept), and the person is told why and where what was recorded is (a replacement that could
+    /// not take the old one's place keeps it under a name of its own: never just the old file's name).
     fn recording_failed(self: &Arc<Self>, id: u64, error: String) {
         let rec = {
             let mut slot = lock(&self.slot);
@@ -781,11 +781,12 @@ impl Daemon {
     }
 }
 
-/// How often the live's watcher looks, and how long the person's app may go without asking about the live.
+/// How often the live's watcher looks.
 #[cfg(not(test))]
 const LIVE_WATCH_EVERY: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const LIVE_WATCH_EVERY: Duration = Duration::from_millis(50);
+/// How long the person's app may go without asking about the live.
 #[cfg(not(test))]
 const LIVE_UNSEEN: Duration = Duration::from_secs(15);
 #[cfg(test)]

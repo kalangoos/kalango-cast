@@ -402,7 +402,6 @@ impl cast_capture::audio::AudioSink for PieceSink {
     }
 }
 
-/// The engine's recording now: (its file, its media seconds), or None.
 /// The engine's recording now, when it is capturing: (its file, its media seconds). None with no recording, or a paused
 /// one: what is said in a pause is not the recording's and is never kept.
 pub fn recording_now() -> Option<Look> {
