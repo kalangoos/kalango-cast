@@ -198,6 +198,8 @@ pub struct Publisher {
     in_chunk: usize,
     streams: std::collections::HashMap<u32, InState>,
     stream_id: u32,
+    /// The chunks of the message being sent (reused: a frame costs no allocation).
+    out: Vec<u8>,
 }
 
 impl Publisher {
@@ -213,6 +215,31 @@ impl Publisher {
             }
         }
         Ok(())
+    }
+}
+
+/// The chunks of one message, into `out` (cleared first; reused, it costs no allocation per frame).
+fn chunks_into(out: &mut Vec<u8>, csid: u8, stream: u32, kind: u8, ts: u32, payload: &[u8]) {
+    let size = if kind == 1 { 128 } else { CHUNK };
+    let ext = ts >= 0x00ff_ffff;
+    out.clear();
+    out.reserve(payload.len() + 16 + payload.len() / size * 5);
+    out.push(csid & 0x3f);
+    out.extend_from_slice(&(if ext { 0x00ff_ffff } else { ts }).to_be_bytes()[1..]);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    out.push(kind);
+    out.extend_from_slice(&stream.to_le_bytes());
+    if ext {
+        out.extend_from_slice(&ts.to_be_bytes());
+    }
+    for (i, part) in payload.chunks(size).enumerate() {
+        if i > 0 {
+            out.push(0xc0 | (csid & 0x3f));
+            if ext {
+                out.extend_from_slice(&ts.to_be_bytes());
+            }
+        }
+        out.extend_from_slice(part);
     }
 }
 
@@ -291,7 +318,7 @@ impl Publisher {
             }
             (true, None) => return Err(bad(cast_core::tr("rtmps:// needs TLS"))),
         };
-        let mut p = Publisher { sock, in_chunk: 128, streams: Default::default(), stream_id: 0 };
+        let mut p = Publisher { sock, in_chunk: 128, streams: Default::default(), stream_id: 0, out: Vec::new() };
         p.handshake()?;
         // our chunk size first
         p.send(2, 0, 1, 0, &(CHUNK as u32).to_be_bytes())?;
@@ -357,27 +384,8 @@ impl Publisher {
     /// One message on chunk stream `csid`: a type-0 header, then type-3 continuations every [`CHUNK`] bytes (128 for
     /// the very first message, before the server knows our size).
     fn send(&mut self, csid: u8, stream: u32, kind: u8, ts: u32, payload: &[u8]) -> io::Result<()> {
-        let size = if kind == 1 { 128 } else { CHUNK };
-        let ext = ts >= 0x00ff_ffff;
-        let mut out = Vec::with_capacity(payload.len() + 16 + payload.len() / size * 5);
-        out.push(csid & 0x3f);
-        out.extend_from_slice(&(if ext { 0x00ff_ffff } else { ts }).to_be_bytes()[1..]);
-        out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
-        out.push(kind);
-        out.extend_from_slice(&stream.to_le_bytes());
-        if ext {
-            out.extend_from_slice(&ts.to_be_bytes());
-        }
-        for (i, part) in payload.chunks(size).enumerate() {
-            if i > 0 {
-                out.push(0xc0 | (csid & 0x3f));
-                if ext {
-                    out.extend_from_slice(&ts.to_be_bytes());
-                }
-            }
-            out.extend_from_slice(part);
-        }
-        self.sock.write_all(&out)
+        chunks_into(&mut self.out, csid, stream, kind, ts, payload);
+        self.sock.write_all(&self.out)
     }
 
     fn command(&mut self, csid: u8, stream: u32, values: &[Value]) -> io::Result<()> {
@@ -543,6 +551,28 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message's chunks go into a reused buffer: once it grew, a frame costs no allocation; the chunks are right (a
+    /// basic header between each 4096 bytes, the extended time when it is past 24 bits).
+    #[test]
+    fn a_message_is_chunked_into_a_reused_buffer() {
+        let mut out = Vec::new();
+        let payload = vec![7u8; 30_000];
+        chunks_into(&mut out, 6, 1, 9, 1000, &payload);
+        let before = crate::counting::allocations();
+        for k in 0..1000u32 {
+            chunks_into(&mut out, 6, 1, 9, k * 16, &payload[..20_000 + (k as usize % 10_000)]);
+        }
+        assert_eq!(crate::counting::allocations() - before, 0, "allocations in 1000 messages");
+        chunks_into(&mut out, 6, 1, 9, 1000, &[1, 2, 3]);
+        assert_eq!(out, [6, 0, 0x03, 0xe8, 0, 0, 3, 9, 1, 0, 0, 0, 1, 2, 3]);
+        chunks_into(&mut out, 4, 1, 8, 0x0100_0000, &vec![5u8; CHUNK + 1]);
+        assert_eq!(&out[1..4], &[0xff, 0xff, 0xff], "the extended time");
+        assert_eq!(&out[12..16], &0x0100_0000u32.to_be_bytes());
+        assert_eq!(out[16 + CHUNK], 0xc0 | 4, "the next chunk's header");
+        assert_eq!(&out[17 + CHUNK..21 + CHUNK], &0x0100_0000u32.to_be_bytes());
+        assert_eq!(out.len(), 16 + CHUNK + 5 + 1);
+    }
 
     /// A server that shakes hands and then sends `evil`: the publisher refuses with an error, never panics or grows.
     fn against(evil: Vec<u8>) -> String {

@@ -230,10 +230,14 @@ struct Pool<T = u8> {
     capacity: usize,
 }
 
+/// The buffers a pool keeps for use again (more coming back at once are freed). A bounded channel: giving one back
+/// never allocates (an unbounded one allocates a block of slots every 31 messages).
+const POOL_KEEP: usize = 64;
+
 impl<T> Pool<T> {
-    /// A pool and the sender that gives buffers back to it.
-    fn new(capacity: usize) -> (Pool<T>, Sender<Vec<T>>) {
-        let (tx, rx) = mpsc::channel();
+    /// A pool and the sender that gives buffers back to it (`try_send`: a full pool frees the buffer).
+    fn new(capacity: usize) -> (Pool<T>, SyncSender<Vec<T>>) {
+        let (tx, rx) = mpsc::sync_channel(POOL_KEEP);
         (Pool { take: rx, capacity }, tx)
     }
 
@@ -314,7 +318,7 @@ struct LiveTap {
     tx: SyncSender<crate::live::LiveIn>,
     pool: Pool<u8>,
     /// Gives a body the live had no room for back to the pool (never a new allocation per frame).
-    recycle: Sender<Vec<u8>>,
+    recycle: SyncSender<Vec<u8>>,
     fps: u32,
     kbps: u32,
 }
@@ -333,20 +337,27 @@ type LiveSound = Arc<Mutex<Option<LiveSoundTap>>>;
 struct LiveSoundTap {
     tx: SyncSender<crate::live::LiveIn>,
     pool: Pool<f32>,
-    recycle: Sender<Vec<f32>>,
+    recycle: SyncSender<Vec<f32>>,
 }
 
 /// Hands `msg` to the live without waiting; a buffer it had no room for goes back to its pool.
-fn offer_live(tx: &SyncSender<crate::live::LiveIn>, msg: crate::live::LiveIn, video: &Sender<Vec<u8>>, sound: Option<&Sender<Vec<f32>>>) {
+fn offer_live(
+    tx: &SyncSender<crate::live::LiveIn>,
+    msg: crate::live::LiveIn,
+    video: Option<&SyncSender<Vec<u8>>>,
+    sound: Option<&SyncSender<Vec<f32>>>,
+) {
     use crate::live::LiveIn;
     if let Err(mpsc::TrySendError::Full(m) | mpsc::TrySendError::Disconnected(m)) = tx.try_send(msg) {
         match m {
             LiveIn::Video { body, .. } => {
-                let _ = video.send(body);
+                if let Some(v) = video {
+                    let _ = v.try_send(body);
+                }
             }
             LiveIn::Pcm { pcm, .. } => {
                 if let Some(s) = sound {
-                    let _ = s.send(pcm);
+                    let _ = s.try_send(pcm);
                 }
             }
             LiveIn::Header { .. } => {}
@@ -642,8 +653,7 @@ impl AudioState {
                     let mut v = tap.pool.get();
                     v.clear();
                     v.extend_from_slice(&t.pending);
-                    let (dead, _) = mpsc::channel();
-                    offer_live(&tap.tx, crate::live::LiveIn::Pcm { track: index, pts_ns: pts, pcm: v }, &dead, Some(&tap.recycle));
+                    offer_live(&tap.tx, crate::live::LiveIn::Pcm { track: index, pts_ns: pts, pcm: v }, None, Some(&tap.recycle));
                 }
                 let mut data = self.pool.get();
                 if t.encoder.encode_frame(&t.pending, &mut data).is_ok() {
@@ -770,8 +780,8 @@ fn mux_thread(
     open: Opener,
     audio: Vec<AudioTrack>,
     rx: Receiver<MuxMsg>,
-    recycle_video: Sender<Vec<u8>>,
-    recycle_audio: Sender<Vec<u8>>,
+    recycle_video: SyncSender<Vec<u8>>,
+    recycle_audio: SyncSender<Vec<u8>>,
     counters: Arc<Counters>,
     error: Arc<Mutex<Option<String>>>,
     notify: FailNotify,
@@ -814,10 +824,10 @@ fn mux_thread(
                 }
                 MuxMsg::EndAt(_) => {}
                 MuxMsg::Video { data, .. } => {
-                    let _ = recycle_video.send(data);
+                    let _ = recycle_video.try_send(data);
                 }
                 MuxMsg::Audio { data, .. } => {
-                    let _ = recycle_audio.send(data);
+                    let _ = recycle_audio.try_send(data);
                 }
                 MuxMsg::Start(_) | MuxMsg::Live(_) => {}
                 MuxMsg::Replay(reply) => {
@@ -876,7 +886,7 @@ fn mux_thread(
                                 result = w.write_audio(track, &data, pts, FRAME_SAMPLES as u32);
                                 wrote_audio |= result.is_ok();
                             }
-                            let _ = recycle_audio.send(data);
+                            let _ = recycle_audio.try_send(data);
                         }
                         match result {
                             Ok(()) => writer = Some(w),
@@ -924,9 +934,9 @@ fn mux_thread(
                     // waits for the next keyframe on its side)
                     let mut body = t.pool.get();
                     crate::live::video_body_into(&data, key, &mut body);
-                    offer_live(&t.tx, crate::live::LiveIn::Video { body, pts_ns, key }, &t.recycle, None);
+                    offer_live(&t.tx, crate::live::LiveIn::Video { body, pts_ns, key }, Some(&t.recycle), None);
                 }
-                let _ = recycle_video.send(data);
+                let _ = recycle_video.try_send(data);
             }
             MuxMsg::Audio { track, data, pts_ns } => match writer.as_mut() {
                 Some(w) => {
@@ -958,13 +968,13 @@ fn mux_thread(
                             }
                         }
                     }
-                    let _ = recycle_audio.send(data);
+                    let _ = recycle_audio.try_send(data);
                 }
                 None if early.len() < EARLY_AUDIO_MAX => early.push_back((track, data, pts_ns)),
                 None => {
                     // the video track never came: the packet is lost, and it is counted like any other drop
                     counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
-                    let _ = recycle_audio.send(data);
+                    let _ = recycle_audio.try_send(data);
                 }
             },
             MuxMsg::Replay(reply) => {
@@ -1891,8 +1901,8 @@ mod tests {
     #[test]
     fn the_writer_keeps_a_replay_and_hands_out_a_copy() {
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(|config| {
             // SAFETY: memfd_create with a static NUL-terminated name; the fd is owned by the File made from it.
             let fd = unsafe { libc::memfd_create(c"cast-replay".as_ptr(), 0) };
@@ -1928,8 +1938,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let iso = dir.join("a · ISO microphone.mp4");
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(|config| {
             // SAFETY: memfd_create with a static NUL-terminated name; the fd is owned by the File made from it.
             let fd = unsafe { libc::memfd_create(c"cast-iso".as_ptr(), 0) };
@@ -1985,8 +1995,8 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let swap = Some((tmp.clone(), path.clone()));
         let mux = std::thread::spawn(move || {
@@ -2068,8 +2078,8 @@ mod tests {
             }
             let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
             let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
-            let (rv, _) = mpsc::channel();
-            let (ra, _) = mpsc::channel();
+            let (rv, _) = mpsc::sync_channel(1);
+            let (ra, _) = mpsc::sync_channel(1);
             let open: Opener = Box::new(move |config| Writer::from_file(file, config));
             let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
             let extras = MuxExtras { swap: Some((tmp, path.clone())), iso_paths: vec![iso.clone()], ..MuxExtras::default() };
@@ -2105,8 +2115,8 @@ mod tests {
         let iso = dir.join("s · ISO microphone.mp4");
         let file = cast_mux::open_output(&path, false).unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
         let extras = MuxExtras { iso_paths: vec![iso.clone()], ..MuxExtras::default() };
@@ -2170,8 +2180,8 @@ mod tests {
             let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
             let book = Arc::new(MarkerBook::new(path.clone(), Some(file.metadata().unwrap().ino()), false));
             let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
-            let (rv, _) = mpsc::channel();
-            let (ra, _) = mpsc::channel();
+            let (rv, _) = mpsc::sync_channel(1);
+            let (ra, _) = mpsc::sync_channel(1);
             let open: Opener = Box::new(move |config| Writer::from_file(file, config));
             let extras = MuxExtras { swap: Some((tmp.clone(), path.clone())), markers: Some(book.clone()), ..MuxExtras::default() };
             let mux = std::thread::spawn(move || {
@@ -2209,8 +2219,8 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let extras = MuxExtras { swap: Some((tmp.clone(), path.clone())), fail_after_frames: Some(3), ..MuxExtras::default() };
         let mux = std::thread::spawn(move || {
@@ -2255,8 +2265,8 @@ mod tests {
         std::fs::write(&iso, &old_iso).unwrap();
         let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
         let extras = MuxExtras {
@@ -2583,8 +2593,8 @@ mod tests {
             let held = file.try_clone().unwrap();
             let placeable = Arc::new(AtomicBool::new(false));
             let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
-            let (rv, _) = mpsc::channel();
-            let (ra, _) = mpsc::channel();
+            let (rv, _) = mpsc::sync_channel(1);
+            let (ra, _) = mpsc::sync_channel(1);
             let open: Opener = Box::new(move |config| Writer::from_file(file, config));
             let extras = MuxExtras { swap: Some((tmp.clone(), path.clone())), placeable: Some(placeable.clone()), ..MuxExtras::default() };
             let mux = std::thread::spawn(move || {
@@ -2634,8 +2644,8 @@ mod tests {
         let path = dir.join("p.mp4");
         let file = cast_mux::open_output(&path, false).unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(16);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let mux = std::thread::spawn(move || {
             mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras::default())
@@ -2663,8 +2673,8 @@ mod tests {
             std::fs::write(&path, &old).unwrap();
             let (file, tmp) = cast_mux::open_replacement(&path).unwrap();
             let (tx, rx) = mpsc::sync_channel::<MuxMsg>(1024);
-            let (rv, _) = mpsc::channel();
-            let (ra, _) = mpsc::channel();
+            let (rv, _) = mpsc::sync_channel(1);
+            let (ra, _) = mpsc::sync_channel(1);
             let open: Opener = Box::new(move |config| Writer::from_file(file, config));
             let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
             let extras = MuxExtras { swap: Some((tmp.clone(), path.clone())), placeable: Some(closed_gate()), ..MuxExtras::default() };
@@ -2717,8 +2727,8 @@ mod tests {
         let path = dir.join("still.mp4");
         let file = cast_mux::open_output(&path, false).unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(16);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let mux = std::thread::spawn(move || {
             mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras::default())
@@ -2762,8 +2772,8 @@ mod tests {
         let path = dir.join("e.mp4");
         let file = cast_mux::open_output(&path, false).unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
         let mux = std::thread::spawn(move || {
@@ -2812,8 +2822,8 @@ mod tests {
         let dir = scratch("live-tap");
         let file = cast_mux::open_output(&dir.join("l.mp4"), false).unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let mux = std::thread::spawn(move || {
             mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras::default())
@@ -2854,8 +2864,8 @@ mod tests {
         let dir = scratch("live-full");
         let file = cast_mux::open_output(&dir.join("f.mp4"), false).unwrap();
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(256);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
         let mux = std::thread::spawn(move || {
             mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras::default())
@@ -2863,7 +2873,7 @@ mod tests {
         // room for the header and one frame, never drained
         let (live_tx, live_rx) = mpsc::sync_channel(2);
         let (pool, recycle) = Pool::new(1 << 10);
-        recycle.send(Vec::with_capacity(777_777)).unwrap();
+        recycle.try_send(Vec::with_capacity(777_777)).unwrap();
         tx.send(MuxMsg::Live(Some(LiveTap { tx: live_tx, pool, recycle, fps: 30, kbps: 6000 }))).unwrap();
         tx.send(MuxMsg::Start(track())).unwrap();
         for i in 0..60 {
@@ -2890,7 +2900,7 @@ mod tests {
         let (pool, _recycle) = Pool::new(1 << 10);
         let (live_tx, live_rx) = mpsc::sync_channel(1);
         let (pcm_pool, pcm_recycle) = Pool::new(FRAME_SAMPLES * 2);
-        pcm_recycle.send(Vec::with_capacity(55_555)).unwrap();
+        pcm_recycle.try_send(Vec::with_capacity(55_555)).unwrap();
         let mut st = AudioState {
             live: Arc::new(Mutex::new(Some(LiveSoundTap { tx: live_tx, pool: pcm_pool, recycle: pcm_recycle }))),
             clock: MediaClock::with_origin(0),
@@ -2928,20 +2938,20 @@ mod tests {
     fn a_refused_buffer_goes_back_to_its_pool() {
         use crate::live::LiveIn;
         let (tx, _rx) = mpsc::sync_channel::<LiveIn>(1);
-        let (video_back, video_pool) = mpsc::channel::<Vec<u8>>();
-        let (sound_back, sound_pool) = mpsc::channel::<Vec<f32>>();
-        offer_live(&tx, LiveIn::Video { body: vec![1], pts_ns: 0, key: true }, &video_back, Some(&sound_back));
-        offer_live(&tx, LiveIn::Video { body: Vec::with_capacity(4321), pts_ns: 1, key: false }, &video_back, Some(&sound_back));
+        let (video_back, video_pool) = mpsc::sync_channel::<Vec<u8>>(4);
+        let (sound_back, sound_pool) = mpsc::sync_channel::<Vec<f32>>(4);
+        offer_live(&tx, LiveIn::Video { body: vec![1], pts_ns: 0, key: true }, Some(&video_back), Some(&sound_back));
+        offer_live(&tx, LiveIn::Video { body: Vec::with_capacity(4321), pts_ns: 1, key: false }, Some(&video_back), Some(&sound_back));
         assert!(video_pool.try_recv().is_ok_and(|b| b.capacity() >= 4321), "the refused frame's buffer came back");
-        offer_live(&tx, LiveIn::Pcm { track: 0, pts_ns: 0, pcm: Vec::with_capacity(777) }, &video_back, Some(&sound_back));
+        offer_live(&tx, LiveIn::Pcm { track: 0, pts_ns: 0, pcm: Vec::with_capacity(777) }, Some(&video_back), Some(&sound_back));
         assert!(sound_pool.try_recv().is_ok_and(|b| b.capacity() >= 777), "and the sound's");
     }
 
     /// Ending the live stops the sound tap, tells the writer, and ends the connections; only once.
     #[test]
     fn ending_the_live_stops_its_taps() {
-        let (rv, _) = mpsc::channel();
-        let (rp, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (rp, _) = mpsc::sync_channel(1);
         let dest = crate::live::Destination { name: "Nada".into(), url: "rtmp://127.0.0.1:1/live".into(), key: "k".into() };
         let live = crate::live::Live::start(vec![dest], 1, rv, rp).unwrap();
         let (pcm_pool, pcm_recycle) = Pool::new(16);
@@ -2974,8 +2984,8 @@ mod tests {
         use std::io::Read as _;
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = server.local_addr().unwrap().port();
-        let (rv, _) = mpsc::channel();
-        let (rp, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (rp, _) = mpsc::sync_channel(1);
         let dest = crate::live::Destination { name: "Teste".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() };
         let live = crate::live::Live::start(vec![dest], 1, rv, rp).unwrap();
         let (mut platform, _) = server.accept().expect("the live connects");
@@ -3011,8 +3021,8 @@ mod tests {
         use std::io::Read as _;
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = server.local_addr().unwrap().port();
-        let (rv, _) = mpsc::channel();
-        let (rp, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (rp, _) = mpsc::sync_channel(1);
         let dest = crate::live::Destination { name: "Teste".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() };
         let live = crate::live::Live::start(vec![dest], 1, rv, rp).unwrap();
         server.set_nonblocking(false).unwrap();
@@ -3117,8 +3127,8 @@ mod tests {
 
     fn rig(open_dev_full: bool) -> Rig {
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(2);
-        let (rv, _) = mpsc::channel();
-        let (ra, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
         let counters = Arc::new(Counters::default());
         let error = Arc::new(Mutex::new(None));
         let file = Arc::new(Mutex::new(None));

@@ -77,8 +77,8 @@ fn the_live_reaches_its_destination_and_reconnects_when_the_server_comes_late() 
     let out = dir.join("received.flv");
     let _ = std::fs::remove_file(&out);
     let port = free_port();
-    let (rv, recycled_video) = mpsc::channel();
-    let (rp, _) = mpsc::channel();
+    let (rv, recycled_video) = mpsc::sync_channel(64);
+    let (rp, _) = mpsc::sync_channel(64);
     let dest = Destination { name: "Local".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "test-key".into() };
     let live = Live::start(vec![dest], 2, rv, rp).unwrap();
     // nobody listens yet: the destination says so and keeps trying
@@ -177,8 +177,8 @@ fn a_slow_server_never_holds_the_end_of_the_live() {
             std::thread::sleep(Duration::from_millis(500));
         }
     });
-    let (rv, _keep_v) = mpsc::channel();
-    let (rp, _keep_p) = mpsc::channel();
+    let (rv, _keep_v) = mpsc::sync_channel(64);
+    let (rp, _keep_p) = mpsc::sync_channel(64);
     let dest = Destination { name: "Lenta".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k-123".into() };
     let live = Live::start(vec![dest], 0, rv, rp).unwrap();
     wait_for(&live, "live", 10);
@@ -214,8 +214,8 @@ fn a_server_that_never_answers_is_given_up_on() {
     let e = cast_engine::rtmp::Publisher::connect(&target, "k", Duration::from_secs(1)).err().expect("given up on");
     assert!(t0.elapsed() < Duration::from_secs(5), "{:?}: {e}", t0.elapsed());
     let port = fake_server(spam);
-    let (rv, _keep_v) = mpsc::channel();
-    let (rp, _keep_p) = mpsc::channel();
+    let (rv, _keep_v) = mpsc::sync_channel(64);
+    let (rp, _keep_p) = mpsc::sync_channel(64);
     let live =
         Live::start(vec![Destination { name: "Muda".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
     std::thread::sleep(Duration::from_secs(1));
@@ -256,8 +256,8 @@ fn a_dripping_handshake_is_given_up_on() {
     assert!(cast_engine::rtmp::Publisher::connect(&target, "k", Duration::from_secs(1)).is_err());
     assert!(t0.elapsed() < Duration::from_secs(5), "the connect took {:?}", t0.elapsed());
     let port = drip();
-    let (rv, _keep_v) = mpsc::channel();
-    let (rp, _keep_p) = mpsc::channel();
+    let (rv, _keep_v) = mpsc::sync_channel(64);
+    let (rp, _keep_p) = mpsc::sync_channel(64);
     let live =
         Live::start(vec![Destination { name: "Gotas".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
     std::thread::sleep(Duration::from_millis(800));
@@ -270,8 +270,8 @@ fn a_dripping_handshake_is_given_up_on() {
 #[test]
 fn reconnections_wait_longer_each_time() {
     let port = free_port();
-    let (rv, _keep_v) = mpsc::channel();
-    let (rp, _keep_p) = mpsc::channel();
+    let (rv, _keep_v) = mpsc::sync_channel(64);
+    let (rp, _keep_p) = mpsc::sync_channel(64);
     let live =
         Live::start(vec![Destination { name: "Fechado".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
     std::thread::sleep(Duration::from_millis(4500));
@@ -307,8 +307,8 @@ fn the_key_never_reaches_the_status() {
         let _ = c.write_all(&b);
         std::thread::sleep(Duration::from_secs(2));
     });
-    let (rv, _keep_v) = mpsc::channel();
-    let (rp, _keep_p) = mpsc::channel();
+    let (rv, _keep_v) = mpsc::sync_channel(64);
+    let (rp, _keep_p) = mpsc::sync_channel(64);
     let live =
         Live::start(vec![Destination { name: "Eco".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: key.into() }], 0, rv, rp).unwrap();
     let t0 = Instant::now();
@@ -365,8 +365,8 @@ fn a_failed_attempt_lets_go_of_its_socket_at_once() {
         let closed = matches!(c.read(&mut [0u8; 16]), Ok(0) | Err(_));
         let _ = tx.send((closed, t0.elapsed()));
     });
-    let (rv, _keep_v) = mpsc::channel();
-    let (rp, _keep_p) = mpsc::channel();
+    let (rv, _keep_v) = mpsc::sync_channel(64);
+    let (rp, _keep_p) = mpsc::sync_channel(64);
     let live =
         Live::start(vec![Destination { name: "Errada".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "k".into() }], 0, rv, rp).unwrap();
     let (closed, after) = rx.recv_timeout(Duration::from_secs(8)).expect("the server saw the end");

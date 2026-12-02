@@ -42,9 +42,15 @@ pub fn audio_header(asc: &[u8]) -> Vec<u8> {
 /// A raw AAC frame.
 pub fn audio_frame(aac: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(2 + aac.len());
-    b.extend_from_slice(&[AAC_FLAGS, 0x01]);
-    b.extend_from_slice(aac);
+    audio_frame_into(aac, &mut b);
     b
+}
+
+/// [`audio_frame`] into `out` (cleared first; reused, it costs no allocation per frame).
+pub fn audio_frame_into(aac: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(&[AAC_FLAGS, 0x01]);
+    out.extend_from_slice(aac);
 }
 
 /// The AudioSpecificConfig of AAC-LC at `rate` Hz with `channels`.
@@ -247,6 +253,9 @@ mod tests {
         assert_eq!(&f[..5], &[0x17, 0x01, 0x00, 0x00, 40]);
         assert_eq!(video_header(&[1, 2])[..5], [0x17, 0, 0, 0, 0]);
         assert_eq!(&audio_frame(&[9])[..], &[0xAF, 0x01, 9]);
+        let mut reused = vec![1, 2, 3, 4, 5];
+        audio_frame_into(&[7, 8], &mut reused);
+        assert_eq!(reused, [0xAF, 0x01, 7, 8], "cleared first");
         let mut file = FlvFile::new(Vec::new(), false).unwrap();
         file.tag(TAG_VIDEO, 0x0102_0304, &[7, 7]).unwrap();
         let b = file.into_inner();

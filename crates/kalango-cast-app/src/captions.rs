@@ -384,6 +384,8 @@ pub struct PieceSink {
     /// When the first sample of the piece being filled was captured (CLOCK_MONOTONIC ns; None: not known).
     pub start_ns: Option<u64>,
     pub tx: async_channel::Sender<(Vec<f32>, Option<u64>)>,
+    /// The pieces the worker is done with, filled again (a piece is 1,5 MB: never allocated anew in steady state).
+    pub back: std::sync::mpsc::Receiver<Vec<f32>>,
 }
 
 impl cast_capture::audio::AudioSink for PieceSink {
@@ -396,8 +398,14 @@ impl cast_capture::audio::AudioSink for PieceSink {
         let take = (want - self.buf.len()).min(pcm.len());
         self.buf.extend_from_slice(&pcm[..take]);
         if self.buf.len() >= want {
-            let full = std::mem::replace(&mut self.buf, Vec::with_capacity(want));
-            let _ = self.tx.try_send((full, self.start_ns));
+            let full = std::mem::take(&mut self.buf);
+            self.buf = match self.tx.try_send((full, self.start_ns)) {
+                // the next piece goes into one the worker gave back (a new one only while none came back yet)
+                Ok(()) => self.back.try_recv().unwrap_or_else(|_| Vec::with_capacity(want)),
+                // the worker is still busy: this piece is dropped and its buffer filled again
+                Err(e) => e.into_inner().0,
+            };
+            self.buf.clear();
             self.buf.extend_from_slice(&pcm[take..]);
             // what is left starts the next piece, that much later than this buffer's first sample
             self.start_ns = known.filter(|_| !self.buf.is_empty()).map(|n| n + (take / CHANNELS) as u64 * 1_000_000_000 / RATE as u64);
@@ -680,7 +688,9 @@ pub fn page() -> gtk::Box {
                 return;
             };
             let (piece_tx, piece_rx) = async_channel::bounded::<(Vec<f32>, Option<u64>)>(1);
-            let sink = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx: piece_tx };
+            // the pieces come back to the capture to be filled again (two circulate)
+            let (back_tx, back) = std::sync::mpsc::sync_channel::<Vec<f32>>(2);
+            let sink = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx: piece_tx, back };
             match cast_capture::audio::AudioCapture::start(vec![cast_capture::audio::AudioTarget::Mic { source: None }], Box::new(sink)) {
                 Ok(c) => *capture.borrow_mut() = Some(c),
                 Err(e) => {
@@ -694,9 +704,9 @@ pub fn page() -> gtk::Box {
             let (lang, write_vtt_on) = (language.borrow().clone(), vtt_check.is_active());
             std::thread::spawn(move || {
                 while let Ok((piece, start_ns)) = piece_rx.recv_blocking() {
-                    let Some(heard) = process_piece(&piece, start_ns, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on) else {
-                        continue;
-                    };
+                    let heard = process_piece(&piece, start_ns, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on);
+                    let _ = back_tx.try_send(piece);
+                    let Some(heard) = heard else { continue };
                     if heard_tx.send_blocking(heard).is_err() {
                         return;
                     }
@@ -1440,11 +1450,43 @@ mod tests {
         assert_eq!(read_vtt(&vtt_of(&cues, Some("1-2"))).unwrap().1, cues);
     }
 
+    /// Once two pieces went round, the capture thread allocates nothing per piece: the worker gives each piece back
+    /// to be filled again (a piece is 1,5 MB).
+    #[test]
+    fn a_piece_is_filled_again_never_allocated() {
+        use cast_capture::audio::AudioSink;
+        let (tx, rx) = async_channel::bounded(1);
+        let (back_tx, back) = std::sync::mpsc::sync_channel(2);
+        let mut s = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx, back };
+        let chunk = vec![0.1f32; 960 * 2];
+        let mut pieces = 0;
+        let mut at = 0i64;
+        // 4 s of 20 ms buffers; the worker takes each piece and gives it back
+        let mut four_seconds = |s: &mut PieceSink| {
+            for _ in 0..200 {
+                at += 20_000_000;
+                s.samples(0, &chunk, 960, at);
+                if let Ok((p, _)) = rx.try_recv() {
+                    pieces += 1;
+                    back_tx.try_send(p).unwrap();
+                }
+            }
+        };
+        four_seconds(&mut s);
+        four_seconds(&mut s);
+        let before = crate::counting::allocations();
+        for _ in 0..10 {
+            four_seconds(&mut s);
+        }
+        assert_eq!(crate::counting::allocations() - before, 0, "allocations in 40 s of microphone");
+        assert_eq!(pieces, 12, "every piece handed over");
+    }
+
     #[test]
     fn the_sink_hands_over_whole_pieces() {
         use cast_capture::audio::AudioSink;
         let (tx, rx) = async_channel::bounded(2);
-        let mut s = PieceSink { buf: Vec::new(), start_ns: None, tx };
+        let mut s = PieceSink { buf: Vec::new(), start_ns: None, tx, back: std::sync::mpsc::sync_channel(1).1 };
         let chunk = vec![0.1f32; 960 * 2];
         // 20 ms buffers, the first captured at 5 s
         let at = |k: u64| (5 * S + k * 20_000_000) as i64;
@@ -1466,7 +1508,7 @@ mod tests {
         assert_eq!(start, Some(9 * S));
         assert_eq!(s.start_ns, Some(9 * S + 4 * S), "the rest of the last buffer begins the next piece");
         // an unknown moment stays unknown (that piece is never placed in a recording)
-        let mut u = PieceSink { buf: Vec::new(), start_ns: Some(1), tx: async_channel::bounded(1).0 };
+        let mut u = PieceSink { buf: Vec::new(), start_ns: Some(1), tx: async_channel::bounded(1).0, back: std::sync::mpsc::sync_channel(1).1 };
         u.samples(0, &chunk, 960, 0);
         assert_eq!(u.start_ns, None);
     }
