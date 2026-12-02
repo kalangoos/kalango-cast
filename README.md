@@ -60,11 +60,14 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   A sincronia é medida com uma claquete (um clarão e um bipe) — veja `docs/DESEMPENHO.md`.
 - **MP4 fragmentado e seguro contra quedas**: um fragmento a cada ~2 s; se o computador desligar no meio, o arquivo
   toca até o último fragmento completo. Um arquivo cortado é terminado pela página Gravação (na pasta das gravações)
-  ou por `kalango-cast recover -- ARQUIVO`; um arquivo nosso em que nada foi gravado (só o cabeçalho: parou antes do
-  primeiro pedaço, vídeo ou som ISO) é removido pelos dois, e isso é dito; um arquivo vazio (0 bytes: morto antes do
-  cabeçalho) é apontado pela página e removido pelo `recover`. Um pedaço cujos dados chegaram inteiros ao arquivo mas
-  cujo índice não foi publicado (o processo parou entre os dois) é recuperado, não cortado: conferido pela forma do
-  índice do gravador, pelos tamanhos que batem com os dados e pelo início de cada quadro.
+  ou por `kalango-cast recover -- ARQUIVO`; um arquivo nosso em que nada foi gravado ou nada toca (só o cabeçalho, ou o
+  primeiro pedaço rasgado: parou antes do primeiro pedaço, vídeo ou som ISO) nunca é apagado nem "terminado" com 0 s: os
+  dois o movem para `.recuperação/NOME.vazio` e dizem para onde; um arquivo vazio (0 bytes: morto antes do cabeçalho) é
+  apontado pela página e movido para lá pelo `recover`. Cada pedaço, publicado ou não, é conferido como o gravador o
+  faz (as caixas, a sequência, os dados, os tempos de cada faixa); o que toca para no primeiro que não segue, e o resto
+  fica em `.recuperação/NOME.cauda` por 7 dias. Um pedaço cujos dados chegaram inteiros ao arquivo mas cujo índice não
+  foi publicado (o processo parou entre os dois) é recuperado, não cortado: conferido também pelos dados (cada quadro
+  inteiro, cada pacote Opus válido).
 - **Serviço `kalango-castd`**: JSON-RPC num socket Unix privado (`$XDG_RUNTIME_DIR/kalango/cast.sock`, 0600, e só
   aceita processos da mesma pessoa), para o shell, o Kalango Audio e o `kalangod`. **Ser da mesma pessoa não é consentimento**: por padrão
   (`consent = "ask"`), `record.start` responde `consent_required` até que a pessoa aprove, no terminal onde o
