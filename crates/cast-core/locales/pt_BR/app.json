@@ -597,5 +597,6 @@
   "…the captions appear here, over the picture.": "…as legendas aparecem aqui, sobre a imagem.",
   "← → choose · Enter continues": "← → escolhem · Enter continua",
   "The live ended with the recording.": "A transmissão acabou junto com a gravação.",
-  "The live ended: no destination is on the air any more.": "A transmissão acabou: nenhum destino está mais no ar."
+  "The live ended: no destination is on the air any more.": "A transmissão acabou: nenhum destino está mais no ar.",
+  "The captions are not being saved in {file}: {why}": "As legendas não estão sendo salvas em {file}: {why}"
 }

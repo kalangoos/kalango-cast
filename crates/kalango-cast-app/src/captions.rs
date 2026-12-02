@@ -525,12 +525,20 @@ fn process_piece(
     let kept = recording().and_then(|look| place(&look, start_ns).map(|at| (identity(&look.path, look.origin_ns), look.path, at)));
     Some(match transcribe(piece) {
         Ok((text, took)) => {
+            let mut unsaved = None;
             if let (Some(t), Some((id, path, at)), true) = (&text, &kept, write_vtt_on) {
-                let _ = add_cue(path, id, Cue { start: *at, end: at + PIECE_S as f64, text: t.clone() });
+                // the person is told when the captions are not being kept (another program's .vtt there, a folder that
+                // cannot be written): never a recording that ends without the captions they counted on
+                if let Err(e) = add_cue(path, id, Cue { start: *at, end: at + PIECE_S as f64, text: t.clone() }) {
+                    unsaved = Some(trf(
+                        "The captions are not being saved in {file}: {why}",
+                        &[("file", vtt_path(path).display().to_string()), ("why", e.to_string())],
+                    ));
+                }
             }
-            Heard { kept, text, took, error: None }
+            Heard { kept, text, took, error: None, unsaved }
         }
-        Err(e) => Heard { kept: None, text: None, took: Duration::ZERO, error: Some(e) },
+        Err(e) => Heard { kept: None, text: None, took: Duration::ZERO, error: Some(e), unsaved: None },
     })
 }
 
@@ -541,6 +549,8 @@ struct Heard {
     text: Option<String>,
     took: Duration,
     error: Option<String>,
+    /// Why its caption could not be written to the recording's `.vtt`.
+    unsaved: Option<String>,
 }
 
 /// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on), shows and writes.
@@ -702,6 +712,10 @@ pub fn page() -> gtk::Box {
                     if let Some(e) = h.error {
                         note.set_label(&trf("The voice model did not answer: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
                         continue;
+                    }
+                    match &h.unsaved {
+                        Some(why) => note.set_label(&cast_core::text::escape_unsafe(why)),
+                        None => note.set_label(tr("Listening: each 4 s of speech becomes a caption.")),
                     }
                     delay.set_label(&delay_text(h.took));
                     if let (Some(t), Some((id, path, at))) = (&h.text, &h.kept) {
@@ -1222,6 +1236,43 @@ mod tests {
         let h = process_piece(&syllables(), Some(26 * S), || None, |_| Ok((Some("segredo".into()), Duration::ZERO)), true).unwrap();
         assert!(h.kept.is_none());
         assert_eq!(h.text.as_deref(), Some("segredo"), "shown on the page, never kept");
+    }
+
+    /// When the captions cannot be kept next to the recording (another program's .vtt is there, or the folder cannot
+    /// be written), the page is told why; the caption still shows.
+    #[test]
+    fn captions_that_cannot_be_saved_are_told() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-vtt-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let say = |rec: &Path| {
+            let l = Look { path: rec.to_path_buf(), media_s: 8.0, running_since_ns: S, origin_ns: S, at_ns: 9 * S };
+            *CUES.lock().unwrap() = None;
+            process_piece(&syllables(), Some(4 * S), || Some(l), |_| Ok((Some("olá".into()), Duration::ZERO)), true).unwrap()
+        };
+        let theirs = dir.join("deles.mp4");
+        std::fs::write(&theirs, b"rec").unwrap();
+        std::fs::write(vtt_path(&theirs), b"WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\nde outro programa\n").unwrap();
+        let h = say(&theirs);
+        assert_eq!(h.text.as_deref(), Some("olá"), "shown all the same");
+        let why = h.unsaved.expect("told");
+        assert!(
+            why.contains(&vtt_path(&theirs).display().to_string()) && why.contains(tr("A .vtt that is not this recording's is already there")),
+            "{why}"
+        );
+        let locked = dir.join("travada");
+        std::fs::create_dir_all(&locked).unwrap();
+        let rec = locked.join("aula.mp4");
+        std::fs::write(&rec, b"rec").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let h = say(&rec);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(h.unsaved.is_some(), "a folder that cannot be written");
+        let ours = dir.join("nossa.mp4");
+        std::fs::write(&ours, b"rec").unwrap();
+        assert_eq!(say(&ours).unsaved, None, "saved: nothing to tell");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The app restarted while the recording went on: its .vtt goes on (it says which file it belongs to).
