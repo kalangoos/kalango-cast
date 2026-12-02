@@ -689,7 +689,7 @@ impl Editor {
         }
         let cams = gtk::gio::Menu::new();
         for c in &sources.cameras {
-            cams.append(Some(&trf("Camera {name}", &[("name", safe(&c.name))])), Some(&format!("ed.add::c:{}", c.node)));
+            cams.append(Some(&c.label()), Some(&format!("ed.add::c:{}", c.node)));
         }
         let others = gtk::gio::Menu::new();
         others.append(Some(tr("Picture…")), Some("ed.add-picture"));
@@ -758,7 +758,11 @@ impl Editor {
             },
             SceneSource::Window { app_id, .. } => trf("A window of {app}", &[("app", safe(app_id))]),
             SceneSource::Camera { node, .. } => match self.sources.borrow().cameras.iter().find(|c| &c.node == node) {
+                Some(c) if c.width > 0 && c.program => {
+                    trf("Camera from a program · {w}×{h}", &[("w", c.width.to_string()), ("h", c.height.to_string())])
+                }
                 Some(c) if c.width > 0 => trf("Camera · {w}×{h}", &[("w", c.width.to_string()), ("h", c.height.to_string())]),
+                Some(c) if c.program => tr("Camera from a program").to_string(),
                 Some(_) => tr("Camera").to_string(),
                 None => tr("Not connected now").to_string(),
             },

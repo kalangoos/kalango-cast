@@ -95,6 +95,20 @@ pub struct CameraInfo {
     pub name: String,
     pub width: i64,
     pub height: i64,
+    /// A program's camera (a virtual one, not a device's): the person is told so.
+    pub program: bool,
+}
+
+impl CameraInfo {
+    /// What the person reads for it in a list ("Câmera X", "Câmera X (de um programa)").
+    pub fn label(&self) -> String {
+        let name = cast_core::text::escape_unsafe(&self.name);
+        if self.program {
+            trf("Camera {name} (from a program)", &[("name", name)])
+        } else {
+            trf("Camera {name}", &[("name", name)])
+        }
+    }
 }
 
 impl SourceList {
@@ -141,6 +155,7 @@ impl SourceList {
                             node,
                             width: c["width"].as_i64().unwrap_or(0),
                             height: c["height"].as_i64().unwrap_or(0),
+                            program: c["program"].as_bool().unwrap_or(false),
                         })
                     })
                     .collect()
@@ -1245,6 +1260,22 @@ mod tests {
         m.update(Msg::Tick(t0));
         m.update(Msg::Tick(t0 + Duration::from_secs(131)));
         assert_eq!(m.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn a_programs_camera_is_said_to_be_one() {
+        let v = json!({"cameras": [
+            {"node": "v4l2-cam", "name": "EMEET", "width": 1920, "height": 1080, "program": false},
+            {"node": "obs-cam", "name": "OBS Virtual Camera", "width": 1280, "height": 720, "program": true},
+            {"node": "old", "name": "Old engine"}
+        ]});
+        let l = SourceList::from_json(&v);
+        assert_eq!(l.cameras.iter().map(|c| c.program).collect::<Vec<_>>(), [false, true, false], "absent: a device's");
+        assert_eq!(l.cameras[0].label(), trf("Camera {name}", &[("name", "EMEET".into())]));
+        assert_eq!(l.cameras[1].label(), trf("Camera {name} (from a program)", &[("name", "OBS Virtual Camera".into())]));
+        // a name is shown made safe
+        let odd = CameraInfo { node: "x".into(), name: "a\u{202e}b".into(), width: 0, height: 0, program: true };
+        assert!(!odd.label().contains('\u{202e}'));
     }
 
     #[test]

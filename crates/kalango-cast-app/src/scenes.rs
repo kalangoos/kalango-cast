@@ -924,7 +924,13 @@ mod tests {
                 WindowInfo { id: 7, title: "notes".into(), app_id: "org.gnome.TextEditor".into() },
                 WindowInfo { id: 9, title: "main.rs".into(), app_id: "org.gnome.TextEditor".into() },
             ],
-            cameras: vec![crate::model::CameraInfo { node: "kalango-test-cam".into(), name: "Câmera de teste".into(), width: 640, height: 480 }],
+            cameras: vec![crate::model::CameraInfo {
+                node: "kalango-test-cam".into(),
+                name: "Câmera de teste".into(),
+                width: 640,
+                height: 480,
+                program: true,
+            }],
         }
     }
 
