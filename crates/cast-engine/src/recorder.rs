@@ -534,8 +534,9 @@ struct PreviewTap {
     /// The scaled texture (and its size) in the GL context of this thread.
     tex: Option<(u32, u32, u32)>,
     out: Vec<u8>,
-    last_ns: u64,
-    /// The least time between two pictures (none when what feeds it already paces them).
+    /// When the next picture is due.
+    next_ns: u64,
+    /// The time between two pictures, on average (none when what feeds it already paces them).
     every_ns: u64,
     /// The GPU path failed once: the CPU one from then on (or none for DMA-BUF frames).
     gpu_off: bool,
@@ -543,12 +544,14 @@ struct PreviewTap {
 
 /// At most 20 pictures a second.
 const PREVIEW_EVERY_NS: u64 = 50_000_000;
+/// How early for its slot a frame may come and still be shown (frames arrive with some jitter).
+const PREVIEW_EARLY_NS: u64 = 5_000_000;
 /// The pace a scene preview's compositor draws at (the live picture's own).
 const PREVIEW_FPS: u32 = 20;
 
 impl PreviewTap {
     fn new(shared: Arc<cast_core::preview::Shared>) -> PreviewTap {
-        PreviewTap { shared, tex: None, out: Vec::new(), last_ns: 0, every_ns: PREVIEW_EVERY_NS, gpu_off: false }
+        PreviewTap { shared, tex: None, out: Vec::new(), next_ns: 0, every_ns: PREVIEW_EVERY_NS, gpu_off: false }
     }
 
     /// For frames that already come at the live picture's pace (a scene preview's compositor draws [`PREVIEW_FPS`]).
@@ -556,11 +559,22 @@ impl PreviewTap {
         PreviewTap { every_ns: 0, ..PreviewTap::new(shared) }
     }
 
+    /// Whether a frame arriving at `now_ns` is shown (then the next one is due [`PREVIEW_EVERY_NS`] after its slot).
+    /// Paced by slots, not by the gap since the last picture: a 30 fps source gives 20 pictures a second (two frames
+    /// of three), not 15 (one of two); a frame a little early for its slot still takes it, and a late one never brings
+    /// a burst (the next slot is at least half a step away).
+    fn due(&mut self, now_ns: u64) -> bool {
+        if now_ns + PREVIEW_EARLY_NS < self.next_ns {
+            return false;
+        }
+        self.next_ns = (self.next_ns + self.every_ns).max(now_ns + self.every_ns / 2);
+        true
+    }
+
     fn frame(&mut self, frame: &VideoFrame, now_ns: u64, crop: Option<Rect>, gl: Option<&mut GlContext>) {
-        if !self.shared.wanted(now_ns) || now_ns.saturating_sub(self.last_ns) < self.every_ns {
+        if !self.shared.wanted(now_ns) || !self.due(now_ns) {
             return;
         }
-        self.last_ns = now_ns;
         let (fw, fh) = frame.size();
         let (cw, ch) = crop.and_then(|c| c.clipped(fw, fh)).map_or((fw, fh), |c| (c.width, c.height));
         let (w, h) = cast_core::preview::fit(cw, ch);
@@ -2097,6 +2111,34 @@ mod tests {
 
     /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
     /// status has the error, and the daemon is told (it sends recording_failed).
+    /// The live picture of a single source comes at 20 pictures a second when the source sends more (two frames of
+    /// three at 30 fps: the old gap rule took one of two, 15), every frame when it sends fewer, with jitter, and never
+    /// in a burst; a paced feed (a scene preview's compositor) is shown whole.
+    #[test]
+    fn the_live_picture_is_paced_by_slots() {
+        let shared = Arc::new(cast_core::preview::Shared::create().unwrap());
+        for (fps, want) in [(10u64, 10.0), (25, 20.0), (30, 20.0), (60, 20.0), (144, 20.0)] {
+            let mut tap = PreviewTap::new(shared.clone());
+            let (mut shown, mut last, mut least) = (0u32, None::<u64>, u64::MAX);
+            for i in 0..fps * 10 {
+                // ±2 ms of jitter on every frame
+                let now = 1_000_000_000 + i * 1_000_000_000 / fps + (i % 3) * 2_000_000 - 2_000_000;
+                if tap.due(now) {
+                    shown += 1;
+                    if let Some(l) = last {
+                        least = least.min(now - l);
+                    }
+                    last = Some(now);
+                }
+            }
+            let per_s = f64::from(shown) / 10.0;
+            assert!((per_s - want).abs() <= 1.0, "{fps} fps: {per_s} pictures a second, want {want}");
+            assert!(least >= 20_000_000 || fps <= 20, "{fps} fps: no burst ({} ms)", least / 1_000_000);
+        }
+        let mut paced = PreviewTap::paced(shared);
+        assert!((0..100u64).all(|i| paced.due(1_000_000_000 + i * 50_000_000)), "every canvas of a paced feed");
+    }
+
     #[test]
     fn a_failing_video_sink_ends_the_recording_visibly() {
         let told = Arc::new(Mutex::new(Vec::new()));

@@ -682,7 +682,7 @@ impl GlContext {
             (gl.GenFramebuffers)(1, &mut read_fbo);
             (gl.GenFramebuffers)(1, &mut draw_fbo);
         }
-        Ok(GlContext {
+        let mut g = GlContext {
             egl,
             gl,
             display,
@@ -695,7 +695,9 @@ impl GlContext {
             draw_fbo,
             layer: None,
             owns_display: true,
-        })
+        };
+        g.prime_readback();
+        Ok(g)
     }
 
     /// What another thread needs to make a context sharing this one's textures ([`GlContext::new_shared`]).
@@ -740,7 +742,7 @@ impl GlContext {
             (gl.GenFramebuffers)(1, &mut read_fbo);
             (gl.GenFramebuffers)(1, &mut draw_fbo);
         }
-        Ok(GlContext {
+        let mut g = GlContext {
             egl,
             gl,
             display: root.display,
@@ -753,7 +755,22 @@ impl GlContext {
             draw_fbo,
             layer: None,
             owns_display: false,
-        })
+        };
+        g.prime_readback();
+        Ok(g)
+    }
+
+    /// Reads one pixel back before anything else is done in the context. Measured on the NVIDIA driver: in a context
+    /// whose first read back comes after an upload from memory (a shared-memory frame), every read back afterwards
+    /// crawls (640 × 360 BGRA: 48–160 ms, about 19 MB/s; the live picture of one source fell to a few pictures a second
+    /// and stalled the stream); read once first, they take 0.1–2 ms. Costs well under a millisecond, once.
+    fn prime_readback(&mut self) {
+        let one = self.create_texture(1, 1);
+        if self.clear(one, 1, 1, [0.0, 0.0, 0.0, 1.0]).is_ok() {
+            let mut px = Vec::with_capacity(4);
+            self.read_bgra(one, 1, 1, &mut px);
+        }
+        self.delete_texture(one);
     }
 
     /// Marks the work submitted so far, for another context of the share group to wait on ([`GlContext::wait`]); the
@@ -1599,6 +1616,32 @@ mod tests {
             }
             g.finish();
             eprintln!("8 layers, 1080p, {what}: {:.3} ms per frame", t.elapsed().as_secs_f64() * 1e3 / f64::from(n));
+        }
+    }
+
+    /// On the GPU, by hand (`cargo test --release -p cast-encode readback_cost -- --ignored --nocapture`): reading a
+    /// 640 × 360 picture back after a shared-memory frame was uploaded, in a fresh context (the single-source live
+    /// picture's path). Without [`GlContext::prime_readback`] this took 48–160 ms per read on the NVIDIA driver.
+    #[test]
+    #[ignore]
+    fn readback_cost() {
+        let (w, h) = (640u32, 360u32);
+        let px: Vec<u8> = vec![7; (w * h * 4) as usize];
+        for _ in 0..3 {
+            let Some(mut g) = gpu() else { return };
+            let tex = g.create_texture(w, h);
+            let mut out = Vec::new();
+            let mut times = Vec::new();
+            for _ in 0..6 {
+                let src = g.upload(&px, w, h, w * 4, fourcc::XRGB8888).unwrap();
+                g.blit(src, w, h, None, tex, w, h).unwrap();
+                g.finish();
+                let t = std::time::Instant::now();
+                g.read_bgra(tex, w, h, &mut out);
+                times.push(t.elapsed().as_micros());
+            }
+            eprintln!("read back 640 × 360 after an upload, fresh context: {times:?} µs");
+            g.delete_texture(tex);
         }
     }
 }
