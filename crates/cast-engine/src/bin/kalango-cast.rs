@@ -20,7 +20,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cast_core::{tr, trf, EncoderKind, Source, VideoCodec};
-use cast_engine::recorder::{AudioChoice, FailNotify, RecordOptions, Recorder};
+use cast_engine::recorder::{AudioChoice, FailNotify, RecordOptions, Recorder, Starting};
 use cast_engine::Status;
 use cast_mux::inspect::Inspection;
 use cast_mux::Summary;
@@ -69,11 +69,32 @@ type Search = Box<dyn FnOnce() -> Result<String, String> + Send>;
 /// What `record` asks of the world (the tests stand in for it): the compositor's first monitor, the start of a
 /// recording, and what a finished file holds.
 trait World {
-    type Rec: Recording;
+    type Rec: Recording + Send + 'static;
+    type Starting: Begin<Rec = Self::Rec> + Send + 'static;
     fn first_monitor(&self, bus: Option<String>) -> Search;
-    /// `failed` is called when the recording fails later (the disk: full, or a file too large).
-    fn start(&self, o: RecordOptions, failed: FailNotify) -> Result<Self::Rec, String>;
+    /// The quick part of a start, on this thread: the checks and the file opened.
+    fn prepare(&self, o: RecordOptions) -> Result<Self::Starting, String>;
     fn inspect(&self, path: &Path) -> Option<Inspection>;
+}
+
+/// A start whose file is open; its slow part (the encoder, the compositor, which may never answer) runs on a thread of
+/// its own while the signals are watched.
+trait Begin {
+    type Rec;
+    /// What undoes the start's file (a start abandoned midway: a signal came while the compositor did not answer).
+    fn undoer(&self) -> Box<dyn FnOnce() + Send>;
+    /// `failed` is called when the recording fails later (the disk: full, or a file too large).
+    fn start(self, failed: FailNotify) -> Result<Self::Rec, String>;
+}
+
+impl Begin for Starting {
+    type Rec = Recorder;
+    fn undoer(&self) -> Box<dyn FnOnce() + Send> {
+        Box::new(Starting::undoer(self))
+    }
+    fn start(self, failed: FailNotify) -> Result<Recorder, String> {
+        Starting::start(self, failed).map_err(|e| e.message)
+    }
 }
 
 /// The real world: the compositor on the session bus (or `--bus`) and the engine.
@@ -81,6 +102,7 @@ struct Engine;
 
 impl World for Engine {
     type Rec = Recorder;
+    type Starting = Starting;
     fn first_monitor(&self, bus: Option<String>) -> Search {
         Box::new(move || {
             let cast = cast_capture::ScreenCast::connect(bus.as_deref()).map_err(|e| e.to_string())?;
@@ -88,8 +110,8 @@ impl World for Engine {
             sources.monitors.into_iter().next().map(|m| m.connector).ok_or_else(|| tr("No monitor to record").to_string())
         })
     }
-    fn start(&self, o: RecordOptions, failed: FailNotify) -> Result<Recorder, String> {
-        Recorder::start_notify(o, failed).map_err(|e| e.message)
+    fn prepare(&self, o: RecordOptions) -> Result<Starting, String> {
+        Recorder::prepare(o).map_err(|e| e.message)
     }
     fn inspect(&self, path: &Path) -> Option<Inspection> {
         cast_mux::inspect::inspect_file(path).ok()
@@ -197,28 +219,51 @@ enum Found {
     Interrupted,
 }
 
-/// Starts `search` on a thread of its own (it holds the signals too: started after them).
-fn spawn_search(search: Search) -> mpsc::Receiver<Result<String, String>> {
+/// Starts `work` on a thread of its own (it holds the signals too: started after them); its answer comes on the channel.
+fn spawn_work<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(search());
+        let _ = tx.send(work());
     });
     rx
 }
 
-/// Waits for the search while watching the held signals: one of them ends the wait at once, even when the compositor
-/// never answers.
-fn wait_for_search(rx: &mpsc::Receiver<Result<String, String>>, set: &libc::sigset_t) -> Found {
+/// Starts `search` on a thread of its own.
+fn spawn_search(search: Search) -> mpsc::Receiver<Result<String, String>> {
+    spawn_work(search)
+}
+
+/// How a wait on another thread's work ended.
+enum Waited<T> {
+    Done(T),
+    /// One of the held signals came first.
+    Interrupted,
+    /// The thread ended without an answer (a panic).
+    Gone,
+}
+
+/// Waits for another thread's work while watching the held signals: one of them ends the wait at once, even when the
+/// compositor never answers.
+fn wait_watching<T>(rx: &mpsc::Receiver<T>, set: &libc::sigset_t) -> Waited<T> {
     loop {
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Ok(connector)) => return Found::Monitor(connector),
-            Ok(Err(e)) => return Found::Failed(e),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Found::Failed(tr("No monitor to record").to_string()),
+            Ok(v) => return Waited::Done(v),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Waited::Gone,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if take_signal(set, Duration::ZERO).is_some() {
-            return Found::Interrupted;
+            return Waited::Interrupted;
         }
+    }
+}
+
+/// Waits for the search while watching the held signals.
+fn wait_for_search(rx: &mpsc::Receiver<Result<String, String>>, set: &libc::sigset_t) -> Found {
+    match wait_watching(rx, set) {
+        Waited::Done(Ok(connector)) => Found::Monitor(connector),
+        Waited::Done(Err(e)) => Found::Failed(e),
+        Waited::Gone => Found::Failed(tr("No monitor to record").to_string()),
+        Waited::Interrupted => Found::Interrupted,
     }
 }
 
@@ -391,9 +436,27 @@ fn record<W: World>(args: &[String], world: &W, con: &mut Console) -> i32 {
             failure.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
         })
     };
-    let rec = match world.start(o, notify) {
-        Ok(r) => r,
+    // the file is opened here; the slow rest of the start (the encoder, the compositor, which may never answer) runs on
+    // a thread of its own while the signals are watched: one cancels the start at once, its file undone
+    let starting = match world.prepare(o) {
+        Ok(s) => s,
         Err(e) => return con.failed(e),
+    };
+    let undo = starting.undoer();
+    let started = spawn_work(move || starting.start(notify));
+    let rec = match wait_watching(&started, &set) {
+        Waited::Done(Ok(r)) => r,
+        Waited::Done(Err(e)) => return con.failed(e),
+        Waited::Gone => return con.failed(tr("The start failed unexpectedly")),
+        Waited::Interrupted => {
+            // the start may have ended just now: undone as one (its capture stopped); otherwise its file goes and the
+            // process leaves the compositor's call behind
+            match started.try_recv() {
+                Ok(Ok(rec)) => rec.cancel(),
+                _ => undo(),
+            }
+            return con.cancelled(a.json);
+        }
     };
     // Ctrl+C, SIGTERM or the terminal closing while it was starting (the signals are held meanwhile): the start is
     // undone, never in the old recording's place; otherwise the person's, and its replacement (if any) may take the old
@@ -709,21 +772,39 @@ mod tests {
         search: Mutex<Option<FakeSearch>>,
         /// The recording fails this long after its start (the disk), as the engine tells it: from another thread.
         fails_after: Option<Duration>,
+        /// The start never ends (the compositor never answers CreateSession).
+        hang: bool,
     }
 
-    impl World for FakeWorld {
+    /// A start under way in the fake world: its slow part on the start's thread, as the engine's.
+    struct FakeStarting {
+        log: Log,
+        frames: u64,
+        /// Raised at the recording's thread (as a terminal's signal reaches the process) during the slow part.
+        on_start: Option<libc::c_int>,
+        on_publish: Option<libc::c_int>,
+        fails_after: Option<Duration>,
+        hang: bool,
+        caller: libc::pthread_t,
+    }
+
+    impl Begin for FakeStarting {
         type Rec = FakeRec;
-        fn first_monitor(&self, _bus: Option<String>) -> Search {
-            self.log.lock().unwrap().push("search");
-            // SAFETY: the calling thread's id (the recording's), alive while it waits for the search
-            let caller = unsafe { libc::pthread_self() };
-            let search = self.search.lock().unwrap().take();
-            Box::new(move || search.map_or_else(|| Ok("FAKE-1".to_string()), |f| f(caller)))
+        fn undoer(&self) -> Box<dyn FnOnce() + Send> {
+            let log = self.log.clone();
+            Box::new(move || log.lock().unwrap().push("undo"))
         }
-        fn start(&self, _o: RecordOptions, failed: FailNotify) -> Result<FakeRec, String> {
+        fn start(self, failed: FailNotify) -> Result<FakeRec, String> {
             self.log.lock().unwrap().push("start");
             if let Some(sig) = self.on_start {
-                raise(sig);
+                // SAFETY: the recording's thread is alive: it waits for this start
+                unsafe { libc::pthread_kill(self.caller, sig) };
+            }
+            if self.hang {
+                // the compositor never answers
+                loop {
+                    std::thread::park();
+                }
             }
             if let Some(after) = self.fails_after {
                 std::thread::spawn(move || {
@@ -733,6 +814,30 @@ mod tests {
             }
             let stop_error = self.fails_after.map(|_| "File too large (os error 27): what was recorded is in /x/a.mp4, unfinished".to_string());
             Ok(FakeRec { log: self.log.clone(), frames: self.frames, on_publish: self.on_publish, stop_error })
+        }
+    }
+
+    impl World for FakeWorld {
+        type Rec = FakeRec;
+        type Starting = FakeStarting;
+        fn first_monitor(&self, _bus: Option<String>) -> Search {
+            self.log.lock().unwrap().push("search");
+            // SAFETY: the calling thread's id (the recording's), alive while it waits for the search
+            let caller = unsafe { libc::pthread_self() };
+            let search = self.search.lock().unwrap().take();
+            Box::new(move || search.map_or_else(|| Ok("FAKE-1".to_string()), |f| f(caller)))
+        }
+        fn prepare(&self, _o: RecordOptions) -> Result<FakeStarting, String> {
+            Ok(FakeStarting {
+                log: self.log.clone(),
+                frames: self.frames,
+                on_start: self.on_start,
+                on_publish: self.on_publish,
+                fails_after: self.fails_after,
+                hang: self.hang,
+                // SAFETY: the calling thread's id (the recording's), alive while it waits for the start
+                caller: unsafe { libc::pthread_self() },
+            })
         }
         fn inspect(&self, _path: &Path) -> Option<Inspection> {
             None
@@ -889,7 +994,10 @@ mod tests {
             assert_eq!(code, 1, "signal {sig}: {err}");
             assert_eq!(out.trim(), CANCELLED_JSON, "signal {sig}");
             assert!(err.contains(tr("The start was cancelled")), "{err}");
-            assert_eq!(*log.lock().unwrap(), ["start", "cancel"], "signal {sig}");
+            // undone as a start (its capture stopped), or, when the signal is taken in the instant the start ends, its
+            // file undone
+            let log = log.lock().unwrap().clone();
+            assert!(log == ["start", "cancel"] || log == ["start", "undo"], "signal {sig}: {log:?}");
         }
     }
 
@@ -949,6 +1057,25 @@ mod tests {
             assert_eq!(code, 1, "signal {sig}: {err}");
             assert_eq!(out.trim(), CANCELLED_JSON, "signal {sig}: {err}");
             assert_eq!(*log.lock().unwrap(), ["search"], "nothing started");
+        }
+    }
+
+    /// A start stuck on the compositor (CreateSession never answers) ends at the first signal, at once: said cancelled,
+    /// its file undone, nothing waits for the compositor.
+    #[test]
+    fn a_signal_ends_a_start_stuck_on_the_compositor() {
+        let _one = one_at_a_time();
+        let _default = Dispositions::fresh();
+        for sig in ALL {
+            let world = FakeWorld { on_start: Some(sig), hang: true, ..FakeWorld::default() };
+            let log = world.log.clone();
+            let began = Instant::now();
+            let (code, out, err) = run(&["--monitor", "FAKE-1", "--seconds", "600", "--out", "/x/a.mp4", "--json"], world);
+            assert!(began.elapsed() < Duration::from_secs(5), "at once: {:?}", began.elapsed());
+            assert_eq!(code, 1, "signal {sig}: {err}");
+            assert_eq!(out.trim(), CANCELLED_JSON, "signal {sig}");
+            assert!(err.contains(tr("The start was cancelled")), "{err}");
+            assert_eq!(*log.lock().unwrap(), ["start", "undo"], "signal {sig}: its file undone");
         }
     }
 

@@ -635,6 +635,44 @@ fn fail_mux(
     notify(e);
 }
 
+/// A start whose file is open ([`Recorder::prepare`]) and whose slow part ([`Starting::start`]) is still to come.
+pub struct Starting {
+    options: RecordOptions,
+    file: std::fs::File,
+    /// The hidden replacement's path, when this start replaces a recording.
+    tmp: Option<PathBuf>,
+    ours: Option<std::fs::File>,
+    /// What this start opened: the new file, or the hidden replacement.
+    path: PathBuf,
+}
+
+impl Starting {
+    /// The slow part of the start: the encoder, the compositor, the capture. A panic in it (an encoder, a driver) is an
+    /// error of the environment, and nothing is left behind.
+    pub fn start(self, notify: FailNotify) -> Result<Recorder, StartError> {
+        let Starting { options, file, tmp, ours, path } = self;
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Recorder::start_with_file(options, file, notify, ours.as_ref(), tmp)))
+            .unwrap_or_else(|p| Err(format!("{}: {}", tr("The start failed unexpectedly"), cast_capture::guard::panic_text(&*p))));
+        started.map_err(StartError::environment).inspect_err(|_| {
+            // nothing was recorded: do not leave an empty file behind (ours, by identity: never another file of that name)
+            if let Some(f) = &ours {
+                cast_mux::remove_if_ours_and_unrecorded(f, &path);
+            }
+        })
+    }
+
+    /// Undoes what this start opened (the new file, or the hidden replacement; the old recording is never touched), by
+    /// identity: never another file of that name. For a start abandoned while its slow part is still under way.
+    pub fn undoer(&self) -> impl FnOnce() + Send + 'static {
+        let (ours, path) = (self.ours.as_ref().and_then(|f| f.try_clone().ok()), self.path.clone());
+        move || {
+            if let Some(f) = ours {
+                cast_mux::remove_if_ours(&f, &path);
+            }
+        }
+    }
+}
+
 /// What the writer does besides the recording: the replay buffer, the ISO sound files, and the old recording the new
 /// one replaces once it has frames (temporary path, final path).
 #[derive(Default)]
@@ -1084,6 +1122,13 @@ impl Recorder {
 
     /// Like [`Recorder::start`]; `notify` is called when the recording fails later (a full disk).
     pub fn start_notify(options: RecordOptions, notify: FailNotify) -> Result<Recorder, StartError> {
+        Self::prepare(options)?.start(notify)
+    }
+
+    /// The quick first part of a start: the checks and the file opened (see below). The slow rest (the encoder, the
+    /// compositor, which may never answer) is [`Starting::start`], on any thread; what this opened can be undone meanwhile
+    /// from another one ([`Starting::undoer`]): the command line cancels a start stuck on the compositor at once.
+    pub fn prepare(options: RecordOptions) -> Result<Starting, StartError> {
         if !options.path.is_absolute() {
             return Err(StartError::request(tr("The path must be absolute")));
         }
@@ -1117,15 +1162,7 @@ impl Recorder {
             cast_core::markers::forget(&options.path);
         }
         let ours = file.try_clone().ok();
-        // a panic in the start (an encoder, a driver) is an error of the environment, and nothing is left behind
-        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::start_with_file(options, file, notify, ours.as_ref(), tmp)))
-            .unwrap_or_else(|p| Err(format!("{}: {}", tr("The start failed unexpectedly"), cast_capture::guard::panic_text(&*p))));
-        started.map_err(StartError::environment).inspect_err(|_| {
-            // nothing was recorded: do not leave an empty file behind (ours, by identity: never another file of that name)
-            if let Some(f) = &ours {
-                cast_mux::remove_if_ours_and_unrecorded(f, &path);
-            }
-        })
+        Ok(Starting { options, file, tmp, ours, path })
     }
 
     fn start_with_file(
@@ -2421,6 +2458,29 @@ mod tests {
         pauses.pause(clock.origin_ns() + 4 * S);
         let t = stop_time(&pauses, &clock);
         assert!((4 * S - S / 100..=4 * S).contains(&t), "paused at 4 s: {t}");
+    }
+
+    /// A start abandoned while its slow part is still under way (the compositor not answering) is undone from another
+    /// thread: the new file it opened goes; a replacement's hidden file goes and the old recording stays as it was.
+    #[test]
+    fn a_start_abandoned_midway_is_undone() {
+        let dir = scratch("abandoned");
+        let path = dir.join("a.mp4");
+        let starting = Recorder::prepare(RecordOptions::new(Source::Window { id: 1 }, path.clone())).unwrap();
+        assert!(path.exists(), "the file is opened first");
+        std::thread::spawn(starting.undoer()).join().unwrap();
+        assert!(!path.exists(), "undone: the new file goes");
+        drop(starting);
+        let old = [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old"].concat();
+        std::fs::write(&path, &old).unwrap();
+        let mut o = RecordOptions::new(Source::Window { id: 1 }, path.clone());
+        o.overwrite = true;
+        let starting = Recorder::prepare(o).unwrap();
+        assert_eq!(hidden_in(&dir).len(), 1, "the replacement's hidden file");
+        (starting.undoer())();
+        assert_eq!(std::fs::read(&path).unwrap(), old, "the old recording stays");
+        assert!(hidden_in(&dir).is_empty(), "{:?}", hidden_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A recording stopped while paused ends at the pause: its still picture lasts until then, not until now.
