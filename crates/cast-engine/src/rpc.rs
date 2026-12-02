@@ -3742,7 +3742,11 @@ mod tests {
             let r = start(&d, &ask(json!(false), json!(empty), "e.mp4"));
             assert_eq!((r["error"]["code"].as_i64(), r["error"]["message"].as_str()), (Some(-32602), Some("mic")), "mic {empty:?}: {r}");
             let r = start(&d, &ask(json!(empty), json!(false), "e.mp4"));
-            assert_eq!((r["error"]["code"].as_i64(), r["error"]["message"].as_str()), (Some(-32602), Some("desktop_audio")), "desktop {empty:?}: {r}");
+            assert_eq!(
+                (r["error"]["code"].as_i64(), r["error"]["message"].as_str()),
+                (Some(-32602), Some("desktop_audio")),
+                "desktop {empty:?}: {r}"
+            );
         }
         // names that are no device, look-alikes of "off" included: refused before anyone is asked
         for name in ["Desligado", "desligado ", "off", "nao-existe", "desliga\u{200b}do", "lab-sink"] {
