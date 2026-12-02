@@ -123,8 +123,8 @@ fn stamp(m: &std::fs::Metadata) -> Stamp {
     (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
 }
 
-/// A program looked at: its file, kept open (what runs is this very file, by its descriptor), its stamp then, and
-/// whether it has the command.
+/// A program looked at: a sealed copy in memory of the bytes that were checked (what runs is this copy, whatever happens
+/// to the file afterwards), the file's stamp then, and whether it has the command.
 struct Looked {
     path: PathBuf,
     file: std::sync::Arc<std::fs::File>,
@@ -132,15 +132,40 @@ struct Looked {
     yes: bool,
 }
 
-/// Opens the program at `bin` and looks for the marks in what was opened (never running it).
+/// Reads the program at `bin` (at most [`PROBE_MAX`]: a bigger one is not taken) and looks for the marks in those
+/// bytes (never running it); the bytes go to a sealed in-memory file, the one that will run.
 fn look(bin: &Path) -> Option<Looked> {
     use std::io::Read as _;
     let file = std::fs::File::open(bin).ok()?;
     let stamp = stamp(&file.metadata().ok()?);
     let mut data = Vec::new();
-    (&file).take(PROBE_MAX).read_to_end(&mut data).ok()?;
+    (&file).take(PROBE_MAX + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > PROBE_MAX {
+        return None;
+    }
     let yes = DIRECTOR_MARKS.iter().any(|m| contains(&data, m));
-    Some(Looked { path: bin.to_path_buf(), file: std::sync::Arc::new(file), stamp, yes })
+    let copy = if yes { sealed_copy(&data).ok()? } else { file };
+    Some(Looked { path: bin.to_path_buf(), file: std::sync::Arc::new(copy), stamp, yes })
+}
+
+/// `bytes` in an anonymous in-memory file sealed against any change (write, shrink, grow, new seals): run through
+/// `/proc/self/fd/N`, it is exactly these bytes.
+fn sealed_copy(bytes: &[u8]) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    // SAFETY: memfd_create with a static NUL-terminated name.
+    let fd = unsafe { libc::memfd_create(c"kalango-agente".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh valid descriptor that nothing else owns.
+    let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    f.write_all(bytes)?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: fcntl on our own valid descriptor with an integer argument.
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(f)
 }
 
 /// Whether the kalango-agente at `bin` has the `diretor` command, from its file alone: it is never run to find out (an
@@ -172,7 +197,7 @@ static FOUND: std::sync::Mutex<Vec<Looked>> = std::sync::Mutex::new(Vec::new());
 fn director_program(bin: &Path) -> Option<std::sync::Arc<std::fs::File>> {
     let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::fs::metadata(bin).ok().map(|m| stamp(&m));
-    let same = |l: &Looked| now == Some(l.stamp) && l.file.metadata().ok().map(|m| stamp(&m)) == Some(l.stamp);
+    let same = |l: &Looked| now == Some(l.stamp);
     if let Some(l) = found.iter().find(|l| l.path == bin).filter(|l| same(l)) {
         return l.yes.then(|| l.file.clone());
     }
@@ -241,8 +266,15 @@ fn ask_in(dir: &Path, bin: &Path, program: &std::fs::File, input: &Value) -> Res
     unsafe {
         cmd.pre_exec(move || if libc::fcntl(fd, libc::F_SETFD, 0) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
     }
-    let (_, stdout, _) =
-        crate::captions::run_within(&mut cmd, Duration::from_secs(120)).map_err(|_| tr("The local model took too long").to_string())?;
+    let (t0, within) = (Instant::now(), Duration::from_secs(120));
+    let (_, stdout, _) = crate::captions::run_within(&mut cmd, within).map_err(|e| {
+        if t0.elapsed() >= within {
+            tr("The local model took too long").to_string()
+        } else {
+            // it could not even start (a busy or not executable file, a folder mounted noexec…): the real cause
+            trf("The local model could not be started: {why}", &[("why", e)])
+        }
+    })?;
     // the real command always answers one JSON object (even when the model is missing); anything else (nothing, a
     // failure, text) is a kalango-agente without it
     serde_json::from_slice::<Value>(&stdout).ok().filter(Value::is_object).ok_or_else(|| no_director().to_string())
@@ -938,12 +970,61 @@ mod tests {
         std::fs::rename(&other, &looked).unwrap();
         assert_eq!(ask_in(&questions, &looked, &opened, &q), Ok(json!({"gerado": true, "novo": false})));
         assert_eq!((calls(&looked_log), calls(&other_log)), (1, 0), "the file looked at ran, not the one now at the path");
+        // an exec that fails says why, never that the model took too long
+        let not_a_program = dir.join("nao-programa");
+        std::fs::write(&not_a_program, b"\x00\x01 nada").unwrap();
+        let e = ask_in(&questions, &not_a_program, &std::fs::File::open(&not_a_program).unwrap(), &q).unwrap_err();
+        assert!(e.starts_with(tr("The local model could not be started: {why}").split('{').next().unwrap()), "{e}");
         // the mark 1 MB into the program
         let big = dir.join("grande");
         let mut data = vec![b'x'; 1 << 20];
         data.extend_from_slice(b"kalango-agente:comando:diretor");
         std::fs::write(&big, data).unwrap();
         assert!(answers_director(&big));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The program rewritten in place over and over while the Director asks (a marked and an unmarked version, the same
+    /// size): what runs is always a copy of bytes that had the mark, never the unmarked version.
+    #[test]
+    fn a_program_rewritten_while_it_is_asked_never_runs_unchecked() {
+        use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, log) = (dir.join("agente"), dir.join("log"));
+        let version = |mark: &str, who: &str| {
+            // (who it is and the mark on one line: a version is all of it or none of it)
+            format!("#!/bin/sh\nW={who} # {mark}\necho $W >> '{}'\ncat > /dev/null\necho '{{\"novo\": false}}'\n", log.display()).into_bytes()
+        };
+        let (marked, unmarked) = (version("kalango-agente:comando:diretor", "A"), version("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "B"));
+        assert_eq!(marked.len(), unmarked.len());
+        std::fs::write(&bin, &marked).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (bin, stop, marked, unmarked) = (bin.clone(), stop.clone(), marked.clone(), unmarked.clone());
+            std::thread::spawn(move || {
+                let f = std::fs::OpenOptions::new().write(true).open(&bin).unwrap();
+                let mut flip = false;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    f.write_all_at(if flip { &marked } else { &unmarked }, 0).unwrap();
+                    flip = !flip;
+                }
+            })
+        };
+        let questions = dir.join("perguntas");
+        let q = json!({"antes": [{"at_s": 0.0, "texto": "a"}], "agora": [{"at_s": 4.0, "texto": "b"}]});
+        for _ in 0..300 {
+            let _ = ask_at(&questions, &bin, &q);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        let ran = std::fs::read_to_string(&log).unwrap_or_default();
+        let (a, b) = (ran.lines().filter(|l| *l == "A").count(), ran.lines().filter(|l| *l == "B").count());
+        eprintln!("ran the marked version {a} times, the unmarked {b}");
+        assert_eq!(b, 0, "the unmarked version never ran");
+        assert!(a > 0, "the marked one did");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
