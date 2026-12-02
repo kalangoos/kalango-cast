@@ -174,9 +174,115 @@ impl VideoSink for LayerSink {
     }
 }
 
-/// A scene's capture: a capture per layer and the compositor that draws them for the encoder.
+/// How one scene gives way to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Transition {
+    /// At once.
+    Cut,
+    /// The new scene fades in over the old one.
+    Fade { ms: u32 },
+    /// The new scene comes in from the right, pushing the old one out.
+    Slide { ms: u32 },
+}
+
+/// The longest transition, ms.
+pub const MAX_TRANSITION_MS: u32 = 5000;
+
+impl Transition {
+    fn ms(self) -> u32 {
+        match self {
+            Transition::Cut => 0,
+            Transition::Fade { ms } | Transition::Slide { ms } => ms,
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.ms() > MAX_TRANSITION_MS {
+            return Err(trf("A transition lasts at most {ms} ms", &[("ms", MAX_TRANSITION_MS.to_string())]));
+        }
+        Ok(())
+    }
+}
+
+/// How far a transition is, 0…1, eased (slow at both ends), `elapsed_ns` after it began.
+pub fn transition_progress(t: Transition, elapsed_ns: u64) -> f64 {
+    let ms = t.ms();
+    if ms == 0 {
+        return 1.0;
+    }
+    let a = (elapsed_ns as f64 / (f64::from(ms) * 1e6)).clamp(0.0, 1.0);
+    a * a * (3.0 - 2.0 * a)
+}
+
+/// What a transition draws at progress `a` on a `w` × `h` canvas, in order: (the old scene's canvas or the new
+/// one's, the part of it, where it goes, its opacity).
+pub fn transition_draws(t: Transition, a: f64, w: u32, h: u32) -> Vec<(bool, Rect, Rect, f32)> {
+    let whole = Rect { x: 0, y: 0, width: w, height: h };
+    match t {
+        Transition::Cut => vec![(true, whole, whole, 1.0)],
+        Transition::Fade { .. } => vec![(false, whole, whole, 1.0), (true, whole, whole, a as f32)],
+        Transition::Slide { .. } => {
+            // the new one's left `off` columns come in at the right; the old one's right part slides to the left
+            let off = ((a * f64::from(w)).round() as u32).min(w);
+            let mut d = Vec::new();
+            if off < w {
+                d.push((false, Rect { x: off, y: 0, width: w - off, height: h }, Rect { x: 0, y: 0, width: w - off, height: h }, 1.0));
+            }
+            if off > 0 {
+                d.push((true, Rect { x: 0, y: 0, width: off, height: h }, Rect { x: w - off, y: 0, width: off, height: h }, 1.0));
+            }
+            d
+        }
+    }
+}
+
+/// The part of a layer's capture it shows. An area of a monitor is captured as the whole monitor, so the area is
+/// always its crop (what the person approved), and a crop given on top of it stays inside it. None: nothing to show.
+pub fn layer_crop(source: &Source, crop: Option<Rect>) -> Option<Option<Rect>> {
+    let Some(area) = source.crop() else { return Some(crop) };
+    match crop {
+        None => Some(Some(area)),
+        Some(c) => {
+            if c.x >= area.width || c.y >= area.height {
+                return None;
+            }
+            Some(Some(Rect { x: area.x + c.x, y: area.y + c.y, width: c.width.min(area.width - c.x), height: c.height.min(area.height - c.y) }))
+        }
+    }
+}
+
+/// A scene's layers, each with the capture (slot) it draws from.
+type Drawn = Vec<(Layer, usize)>;
+
+/// What is on the air: the scene's layers with the capture each draws from, and the scene coming in (its layers, the
+/// transition, when it began).
+#[derive(Clone, Default)]
+struct Program {
+    current: Drawn,
+    next: Option<(Drawn, Transition, u64)>,
+    /// Counts the switches: a transition the compositor ends is the one still asked for.
+    generation: u64,
+}
+
+/// One source's capture, shared by every scene that shows it.
+struct Slot {
+    key: String,
+    capture: Option<(VideoCapture, cast_capture::Stream)>,
+}
+
+/// A scene's capture: a capture per source and the compositor that draws the scene on the air (and, while it comes
+/// in, the next one) for the encoder.
 pub struct SceneCapture {
-    layers: Vec<(VideoCapture, cast_capture::Stream)>,
+    slots: Vec<Slot>,
+    /// The layers' textures, by slot, for the compositor (only grows during a recording).
+    shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>>,
+    program: Arc<Mutex<Program>>,
+    root: ShareRoot,
+    node: String,
+    cursor: u32,
+    dbus_address: Option<String>,
+    canvas: (u32, u32),
     stop: Arc<AtomicBool>,
     compositor: Option<JoinHandle<()>>,
     dmabuf: Arc<AtomicBool>,
@@ -186,18 +292,21 @@ pub struct SceneCapture {
 
 impl SceneCapture {
     /// Starts the compositor (its context; `make_sink` builds the encoder's side on its thread with it), then a
-    /// capture of every layer's source through `cast` (with the cursor when `cursor` says so), drawn at `fps`.
-    pub fn start<F>(scene: Scene, cast: &ScreenCast, cursor: u32, fps: u32, make_sink: F) -> Result<SceneCapture, String>
+    /// capture of every layer's source through the compositor at `dbus_address` (with the cursor when `cursor` says
+    /// so), drawn at `fps`.
+    pub fn start<F>(scene: Scene, dbus_address: Option<String>, cursor: u32, fps: u32, make_sink: F) -> Result<SceneCapture, String>
     where
         F: FnOnce(GlContext) -> Result<Box<dyn SceneSink>, String> + Send + 'static,
     {
         scene.check()?;
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
-        let shared: Vec<Arc<Mutex<LayerShared>>> = scene.layers.iter().map(|_| Arc::new(Mutex::new(LayerShared::default()))).collect();
+        let shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>> = Arc::default();
+        let program: Arc<Mutex<Program>> = Arc::default();
         let (root_tx, root_rx) = mpsc::channel::<Result<(ShareRoot, String), String>>();
+        let (w, h) = (scene.width, scene.height);
         let compositor = {
-            let (stop, frames, shared, scene) = (stop.clone(), frames.clone(), shared.clone(), scene.clone());
+            let (stop, frames, shared, program) = (stop.clone(), frames.clone(), shared.clone(), program.clone());
             std::thread::Builder::new()
                 .name("cast-scene".into())
                 .spawn(move || {
@@ -216,7 +325,7 @@ impl SceneCapture {
                             return;
                         }
                     };
-                    compose(&scene, &shared, &mut *sink, fps, &stop, &frames);
+                    compose(w, h, &shared, &program, &mut *sink, fps, &stop, &frames);
                 })
                 .map_err(|e| e.to_string())?
         };
@@ -231,37 +340,111 @@ impl SceneCapture {
                 return Err(tr("The scene's compositor did not start").into());
             }
         };
-        let dmabuf = Arc::new(AtomicBool::new(false));
-        let mut out = SceneCapture { layers: Vec::new(), stop, compositor: Some(compositor), dmabuf: dmabuf.clone(), frames };
-        for (layer, sh) in scene.layers.iter().zip(&shared) {
-            let stream = match &layer.source {
-                Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, cursor),
-                Source::Window { id } => cast.record_window(*id, cursor),
-            };
-            let stream = match stream {
-                Ok(s) => s,
-                Err(e) => {
-                    out.stop();
-                    return Err(e.0);
-                }
-            };
-            let (sh, node, dmabuf) = (sh.clone(), node.clone(), dmabuf.clone());
-            let started = VideoCapture::start(stream.node_id, move || {
-                let gl = GlContext::new_shared(root, node).map_err(|e| e.0)?;
-                let mut modifiers = gl.dmabuf_modifiers(fourcc::XRGB8888);
-                modifiers.dedup();
-                Ok((Box::new(LayerSink { gl, shared: sh, dmabuf }) as Box<dyn VideoSink>, modifiers))
-            });
-            match started {
-                Ok(v) => out.layers.push((v, stream)),
-                Err(e) => {
+        let mut out = SceneCapture {
+            slots: Vec::new(),
+            shared,
+            program,
+            root,
+            node,
+            cursor,
+            dbus_address,
+            canvas: (w, h),
+            stop,
+            compositor: Some(compositor),
+            dmabuf: Arc::new(AtomicBool::new(false)),
+            frames,
+        };
+        let layers = out.layers_of(&scene)?;
+        lock(&out.program).current = layers;
+        Ok(out)
+    }
+
+    /// The scene's layers, each with the capture of its source (a running one when the source is already captured).
+    fn layers_of(&mut self, scene: &Scene) -> Result<Vec<(Layer, usize)>, String> {
+        let mut out = Vec::new();
+        for l in &scene.layers {
+            out.push((l.clone(), self.slot_for(&l.source)?));
+        }
+        Ok(out)
+    }
+
+    /// The capture of `source`: the running one, or a new one (its own context, sharing the compositor's textures).
+    fn slot_for(&mut self, source: &Source) -> Result<usize, String> {
+        // an area is captured as its whole monitor: one capture serves the monitor and its areas
+        let captured = match source {
+            Source::Area { connector, .. } => Source::Monitor { connector: connector.clone() },
+            s => s.clone(),
+        };
+        let key = format!("{captured:?}");
+        if let Some(i) = self.slots.iter().position(|s| s.key == key && s.capture.is_some()) {
+            return Ok(i);
+        }
+        let cast = ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
+        let stream = match &captured {
+            Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, self.cursor),
+            Source::Window { id } => cast.record_window(*id, self.cursor),
+        }
+        .map_err(|e| e.0)?;
+        let sh = Arc::new(Mutex::new(LayerShared::default()));
+        let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
+        let started = VideoCapture::start(stream.node_id, move || {
+            let gl = GlContext::new_shared(root, node).map_err(|e| e.0)?;
+            let mut modifiers = gl.dmabuf_modifiers(fourcc::XRGB8888);
+            modifiers.dedup();
+            Ok((Box::new(LayerSink { gl, shared: sink_shared, dmabuf }) as Box<dyn VideoSink>, modifiers))
+        });
+        match started {
+            Ok(v) => {
+                // the compositor's list and ours keep the same indexes
+                let mut shared = lock(&self.shared);
+                shared.push(sh);
+                self.slots.push(Slot { key, capture: Some((v, stream)) });
+                Ok(self.slots.len() - 1)
+            }
+            Err(e) => {
+                stream.stop();
+                Err(e.0)
+            }
+        }
+    }
+
+    /// Puts `scene` on the air with `transition` (its sources' captures start now; the ones no scene on the air
+    /// uses any more stop). One transition at a time.
+    pub fn switch(&mut self, scene: &Scene, transition: Transition) -> Result<(), String> {
+        scene.check()?;
+        transition.check()?;
+        if (scene.width, scene.height) != self.canvas {
+            return Err(tr("The scene's size must be the recording's").into());
+        }
+        if lock(&self.program).next.is_some() {
+            return Err(tr("A transition is under way").into());
+        }
+        self.prune();
+        let layers = self.layers_of(scene)?;
+        let mut p = lock(&self.program);
+        p.generation += 1;
+        if transition == Transition::Cut {
+            p.current = layers;
+        } else {
+            p.next = Some((layers, transition, monotonic_ns()));
+        }
+        Ok(())
+    }
+
+    /// Stops the captures no scene on the air draws from (their textures stay: the compositor may have read them).
+    fn prune(&mut self) {
+        let used: Vec<usize> = {
+            let p = lock(&self.program);
+            p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i).collect()
+        };
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if !used.contains(&i) {
+                if let Some((v, stream)) = s.capture.take() {
+                    let _ = v.stop();
                     stream.stop();
-                    out.stop();
-                    return Err(e.0);
                 }
             }
         }
-        Ok(out)
     }
 
     /// Whether a layer's capture hands DMA-BUF frames.
@@ -271,9 +454,11 @@ impl SceneCapture {
 
     /// Stops the captures (their contexts go first: they share the compositor's), then the compositor. Safe to repeat.
     pub fn stop(&mut self) {
-        for (v, stream) in self.layers.drain(..) {
-            let _ = v.stop();
-            stream.stop();
+        for s in &mut self.slots {
+            if let Some((v, stream)) = s.capture.take() {
+                let _ = v.stop();
+                stream.stop();
+            }
         }
         self.stop.store(true, Ordering::Release);
         if let Some(c) = self.compositor.take() {
@@ -288,12 +473,46 @@ impl Drop for SceneCapture {
     }
 }
 
-/// The compositor's loop: the encoder's side learns the canvas's format, then gets a canvas every frame until `stop`.
-fn compose(scene: &Scene, shared: &[Arc<Mutex<LayerShared>>], sink: &mut dyn SceneSink, fps: u32, stop: &AtomicBool, frames: &AtomicU64) {
-    let (w, h) = (scene.width, scene.height);
+/// Takes a layer's newest frame for this tick: (the texture to draw, the fence to wait on first, the texture it
+/// stops reading).
+fn take_frame(sh: &Mutex<LayerShared>) -> (Option<Buf>, Option<Fence>, Option<usize>) {
+    let mut s = lock(sh);
+    let ready = s.ready.take();
+    let front = s.front;
+    let prev = if front != s.reading { std::mem::replace(&mut s.reading, front) } else { None };
+    (s.reading.and_then(|i| s.bufs[i]), ready, prev)
+}
+
+/// Draws `layers` onto `target` (cleared first) from the frames of this tick.
+fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[(usize, Option<Buf>)], target: u32, w: u32, h: u32) -> Result<(), String> {
+    gl.clear(target, w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
+    for (layer, slot) in layers {
+        let Some(Some(b)) = frames.iter().find(|(i, _)| i == slot).map(|(_, b)| *b) else { continue };
+        let Some(crop) = layer_crop(&layer.source, layer.crop) else { continue };
+        if let Err(e) = gl.draw_layer(b.tex, b.width, b.height, crop, target, w, h, layer.place, layer.opacity) {
+            eprintln!("{}: {e}", tr("scene"));
+        }
+    }
+    Ok(())
+}
+
+/// The compositor's loop: the encoder's side learns the canvas's format, then gets a canvas every frame until `stop`
+/// (the scene on the air; during a transition, the two scenes mixed).
+#[allow(clippy::too_many_arguments)]
+fn compose(
+    w: u32,
+    h: u32,
+    shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>,
+    program: &Mutex<Program>,
+    sink: &mut dyn SceneSink,
+    fps: u32,
+    stop: &AtomicBool,
+    frames: &AtomicU64,
+) {
     sink.format(&StreamFormat { width: w, height: h, fourcc: fourcc::XRGB8888, modifier: None });
     let step = 1_000_000_000 / u64::from(fps.clamp(1, 240));
-    let mut canvas: Option<u32> = None;
+    // the canvas handed to the encoder, and the two scenes' own during a transition
+    let mut canvases: [Option<u32>; 3] = [None; 3];
     let mut next = monotonic_ns();
     while !stop.load(Ordering::Acquire) {
         let now = monotonic_ns();
@@ -303,45 +522,73 @@ fn compose(scene: &Scene, shared: &[Arc<Mutex<LayerShared>>], sink: &mut dyn Sce
         }
         // a late tick goes on from now (no burst of frames to catch up)
         next = (next + step).max(now.saturating_sub(step) + step);
+        let p = lock(program).clone();
+        let slots = lock(shared).clone();
         let Some(gl) = sink.gl() else {
             sink.failed(tr("The scene has no GPU context"));
             return;
         };
-        let tex = *canvas.get_or_insert_with(|| gl.create_texture(w, h));
-        if let Err(e) = gl.clear(tex, w, h, [0.0, 0.0, 0.0, 1.0]) {
-            sink.failed(&e.0);
-            return;
+        let mut tex = [0u32; 3];
+        for (t, c) in tex.iter_mut().zip(canvases.iter_mut()) {
+            *t = *c.get_or_insert_with(|| gl.create_texture(w, h));
         }
+        // every capture used now gives its newest frame once (a source in both scenes is read once)
+        let mut used: Vec<usize> = p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i).collect();
+        used.sort_unstable();
+        used.dedup();
+        let mut this_tick = Vec::new();
         let mut released = Vec::new();
-        for (layer, sh) in scene.layers.iter().zip(shared) {
-            let (buf, ready, prev) = {
-                let mut s = lock(sh);
-                let ready = s.ready.take();
-                let front = s.front;
-                let prev = if front != s.reading { std::mem::replace(&mut s.reading, front) } else { None };
-                (s.reading.and_then(|i| s.bufs[i]), ready, prev)
-            };
+        for i in used {
+            let Some(sh) = slots.get(i) else { continue };
+            let (buf, ready, prev) = take_frame(sh);
             if let Some(f) = ready {
                 gl.wait(f);
             }
-            if let Some(p) = prev {
-                released.push((sh, p));
+            if let Some(pv) = prev {
+                released.push((sh.clone(), pv));
             }
-            if let Some(b) = buf {
-                if let Err(e) = gl.draw_layer(b.tex, b.width, b.height, layer.crop, tex, w, h, layer.place, layer.opacity) {
-                    eprintln!("{}: {e}", tr("scene"));
+            this_tick.push((i, buf));
+        }
+        let drawn = match &p.next {
+            None => render(gl, &p.current, &this_tick, tex[0], w, h),
+            Some((incoming, t, began)) => {
+                let a = transition_progress(*t, now.saturating_sub(*began));
+                if a >= 1.0 {
+                    // the transition is over: the new scene is on the air (unless another switch came meanwhile)
+                    let mut g = lock(program);
+                    if g.generation == p.generation {
+                        g.current = incoming.clone();
+                        g.next = None;
+                    }
+                    drop(g);
+                    render(gl, incoming, &this_tick, tex[0], w, h)
+                } else {
+                    render(gl, &p.current, &this_tick, tex[1], w, h)
+                        .and_then(|_| render(gl, incoming, &this_tick, tex[2], w, h))
+                        .and_then(|_| gl.clear(tex[0], w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0))
+                        .and_then(|_| {
+                            for (new, part, place, alpha) in transition_draws(*t, a, w, h) {
+                                let src = if new { tex[2] } else { tex[1] };
+                                gl.draw_layer(src, w, h, Some(part), tex[0], w, h, place, alpha).map_err(|e| e.0)?;
+                            }
+                            Ok(())
+                        })
                 }
             }
+        };
+        if let Err(e) = drawn {
+            sink.failed(&e);
+            return;
         }
         // what the draws read is free once they ran: each texture let go carries a fence for its capture
-        for (sh, p) in released {
+        for (sh, pv) in released {
             let f = gl.fence();
-            let old = lock(sh).released[p].replace(f);
+            let old = lock(&sh).released[pv].replace(f);
             if let Some(o) = old {
                 gl.drop_fence(o);
             }
         }
-        sink.frame(&VideoFrame::Texture(TextureFrame { id: tex, width: w, height: h }), now);
+        sink.frame(&VideoFrame::Texture(TextureFrame { id: tex[0], width: w, height: h }), now);
         frames.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -385,5 +632,47 @@ mod tests {
         .unwrap();
         assert_eq!(s.layers[0].opacity, 1.0);
         assert!(s.layers[0].crop.is_none());
+    }
+
+    #[test]
+    fn an_area_is_always_its_layers_crop() {
+        let monitor = Source::Monitor { connector: "DP-1".into() };
+        let area = Source::Area { connector: "DP-1".into(), x: 100, y: 50, width: 800, height: 600 };
+        let c = |x, y, w, h| Rect { x, y, width: w, height: h };
+        assert_eq!(layer_crop(&monitor, None), Some(None), "a monitor: the whole capture");
+        assert_eq!(layer_crop(&monitor, Some(c(1, 2, 3, 4))), Some(Some(c(1, 2, 3, 4))));
+        // an area is captured as its monitor: only the area shows (what the person approved)
+        assert_eq!(layer_crop(&area, None), Some(Some(c(100, 50, 800, 600))));
+        // a crop on an area stays inside it
+        assert_eq!(layer_crop(&area, Some(c(10, 20, 5000, 5000))), Some(Some(c(110, 70, 790, 580))));
+        assert_eq!(layer_crop(&area, Some(c(900, 0, 10, 10))), None, "a crop off the area shows nothing");
+    }
+
+    #[test]
+    fn transitions_ease_and_draw_where_they_should() {
+        let fade = Transition::Fade { ms: 400 };
+        assert_eq!(transition_progress(Transition::Cut, 0), 1.0);
+        assert_eq!(transition_progress(fade, 0), 0.0);
+        assert!((transition_progress(fade, 200_000_000) - 0.5).abs() < 1e-9, "halfway is half");
+        assert!(transition_progress(fade, 100_000_000) < 0.25, "slow at the start");
+        assert_eq!(transition_progress(fade, 900_000_000), 1.0);
+        let whole = Rect { x: 0, y: 0, width: 1280, height: 720 };
+        // a fade: the old scene, then the new one over it at the progress
+        assert_eq!(transition_draws(fade, 0.25, 1280, 720), vec![(false, whole, whole, 1.0), (true, whole, whole, 0.25)]);
+        // a slide at a quarter: the old one's right three quarters on the left, the new one's left quarter on the right
+        let d = transition_draws(Transition::Slide { ms: 300 }, 0.25, 1280, 720);
+        assert_eq!(
+            d,
+            vec![
+                (false, Rect { x: 320, y: 0, width: 960, height: 720 }, Rect { x: 0, y: 0, width: 960, height: 720 }, 1.0),
+                (true, Rect { x: 0, y: 0, width: 320, height: 720 }, Rect { x: 960, y: 0, width: 320, height: 720 }, 1.0),
+            ]
+        );
+        assert_eq!(transition_draws(Transition::Slide { ms: 300 }, 1.0, 1280, 720).len(), 1, "at the end, only the new one");
+        assert!(Transition::Fade { ms: MAX_TRANSITION_MS + 1 }.check().is_err());
+        assert!(Transition::Slide { ms: 320 }.check().is_ok());
+        // as the app sends them
+        assert_eq!(serde_json::from_value::<Transition>(serde_json::json!({"kind": "slide", "ms": 320})).unwrap(), Transition::Slide { ms: 320 });
+        assert_eq!(serde_json::from_value::<Transition>(serde_json::json!({"kind": "cut"})).unwrap(), Transition::Cut);
     }
 }

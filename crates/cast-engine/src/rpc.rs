@@ -340,11 +340,18 @@ pub trait Running: Send {
     fn live_status(&self) -> Vec<crate::live::DestStatus> {
         Vec::new()
     }
+    /// Puts scene `index` of the recording's collection on the air.
+    fn switch_scene(&self, _index: usize, _transition: crate::scene::Transition) -> Result<(), String> {
+        Err(tr("This recording has no scenes").into())
+    }
 }
 
 impl Running for Recorder {
     fn status(&self) -> Status {
         Recorder::status(self)
+    }
+    fn switch_scene(&self, index: usize, transition: crate::scene::Transition) -> Result<(), String> {
+        Recorder::switch_scene(self, index, transition)
     }
     fn halt_handle(&self) -> Box<dyn FnOnce() + Send> {
         let capture = self.capture();
@@ -770,13 +777,25 @@ impl Daemon {
     /// connection gone) means no program can resume, not that every program can. With `Allow` the person chose that
     /// any client of theirs may record, so any may resume.
     fn may_resume(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
+        self.only_the_handler(ctx, tr("Only Kalango Cast, open, can resume a paused recording (the person decides)"))
+    }
+
+    /// Whether `ctx` may change what a running recording captures (another scene of what was approved): the same rule
+    /// as resuming.
+    fn may_switch(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
+        self.only_the_handler(ctx, tr("Only Kalango Cast, open, can switch the scene of a recording (the person decides)"))
+    }
+
+    /// With consent asked for, only the registered handler's connection (the app the person uses); a daemon told to
+    /// allow everything lets anyone.
+    fn only_the_handler(&self, ctx: Option<&ConnCtx>, why: &str) -> Result<(), RpcError> {
         if self.consent == Consent::Allow {
             return Ok(());
         }
         let slot = lock(&self.core.handler);
         match (slot.as_ref(), ctx) {
             (Some(h), Some(c)) if h.conn == c.id => Ok(()),
-            _ => Err((NOT_HANDLER, tr("Only Kalango Cast, open, can resume a paused recording (the person decides)").to_string())),
+            _ => Err((NOT_HANDLER, why.to_string())),
         }
     }
 
@@ -960,8 +979,31 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
         return Err(bad(tr("The path must end in .mp4").into()));
     }
+    // the other scenes the recording may switch to: approved with it, the same size as its scene
+    let collection: Vec<crate::scene::Scene> = match params.get("collection").filter(|v| !v.is_null()) {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| bad(format!("collection: {e}")))?,
+        None => Vec::new(),
+    };
+    if !collection.is_empty() {
+        let Some(sc) = &scene else { return Err(bad(tr("A collection of scenes needs the scene that starts on the air").into())) };
+        if collection.len() > MAX_SCENES {
+            return Err(bad(trf("At most {n} scenes in a recording", &[("n", MAX_SCENES.to_string())])));
+        }
+        for c in &collection {
+            c.check().map_err(bad)?;
+            if (c.width, c.height) != (sc.width, sc.height) {
+                return Err(bad(tr("Every scene of a recording has its size").into()));
+            }
+            for l in &c.layers {
+                if let Source::Monitor { connector } | Source::Area { connector, .. } = &l.source {
+                    plain("source", connector)?;
+                }
+            }
+        }
+    }
     let mut o = RecordOptions::new(source, path);
     o.scene = scene;
+    o.collection = collection;
     // a field of the wrong type is an error, never silently the default: what the person approves is what runs
     let typed = |name: &str, want: &str| bad(format!("{name}: {want}"));
     if let Some(v) = params.get("overwrite").filter(|v| !v.is_null()) {
@@ -1000,6 +1042,9 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     }
     Ok(o)
 }
+
+/// At most this many scenes a recording may switch between.
+const MAX_SCENES: usize = 16;
 
 /// A random one-time code from the kernel (128 bits, hex).
 fn new_token() -> Result<String, RpcError> {
@@ -1066,7 +1111,7 @@ fn audio_text(c: &Option<AudioChoice>) -> String {
 /// What the person is asked to approve, in words, built from the parsed request (what is shown is what runs).
 #[cfg(test)]
 fn describe(o: &RecordOptions) -> String {
-    describe_with(o, None)
+    describe_with(o, None, &[])
 }
 
 /// [`describe`], naming the window (its app and title, as the compositor says) when they are known.
@@ -1101,7 +1146,9 @@ fn describe_preview(source: &Source, cursor: bool, window: Option<(&str, &str)>)
     )
 }
 
-fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
+/// `window`: the app and title of the one window recorded; `scene_windows`: those of a scene's windows, by id (what
+/// the compositor told; a window it did not tell about shows its id only).
+fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, scene_windows: &[(u64, (String, String))]) -> String {
     let exists = std::fs::symlink_metadata(&o.path).is_ok();
     let mode = match (o.overwrite, exists) {
         (true, true) => tr("REPLACES an existing recording"),
@@ -1116,7 +1163,21 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
             &[
                 ("width", sc.width.to_string()),
                 ("height", sc.height.to_string()),
-                ("sources", sc.layers.iter().map(|l| describe_source(&l.source, None)).collect::<Vec<_>>().join("; ")),
+                ("sources", {
+                    // every source the recording may show (its scene and the ones it may switch to), once each
+                    let mut seen: Vec<String> = Vec::new();
+                    for l in sc.layers.iter().chain(o.collection.iter().flat_map(|c| c.layers.iter())) {
+                        let w = match &l.source {
+                            Source::Window { id } => scene_windows.iter().find(|(i, _)| i == id).map(|(_, (a, t))| (a.as_str(), t.as_str())),
+                            _ => None,
+                        };
+                        let d = describe_source(&l.source, w);
+                        if !seen.contains(&d) {
+                            seen.push(d);
+                        }
+                    }
+                    seen.join("; ")
+                }),
             ],
         ),
         None => describe_source(&o.source, window),
@@ -1421,7 +1482,18 @@ impl Daemon {
                     Source::Window { id } => self.window_info(*id),
                     _ => None,
                 };
-                let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()))));
+                // a scene's windows are named in the approval like a single window is (app and title)
+                let scene_windows: Vec<(u64, (String, String))> = o
+                    .scene
+                    .iter()
+                    .chain(o.collection.iter())
+                    .flat_map(|sc| sc.layers.iter())
+                    .filter_map(|l| match &l.source {
+                        Source::Window { id } => self.window_info(*id).map(|w| (*id, w)),
+                        _ => None,
+                    })
+                    .collect();
+                let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str())), &scene_windows));
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
                 let failed = {
                     let mut slot = lock(&self.core.slot);
@@ -1457,7 +1529,9 @@ impl Daemon {
                 }
                 // the person approved a preview of exactly this source and it is showing in their app: recording it from
                 // their app (which holds the daemon's secret) does not ask again; any other source, or program, asks
-                let previewed = self.authenticate(params).is_ok()
+                // (one source only: a scene captures more than the preview showed, so it is always asked about)
+                let previewed = o.scene.is_none()
+                    && self.authenticate(params).is_ok()
                     && lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == preview_key(&o.source, o.cursor));
                 let used = if previewed { None } else { self.check_consent(fp.clone(), what.clone())? };
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
@@ -1627,6 +1701,24 @@ impl Daemon {
                 match &*slot {
                     Slot::Running { rec, .. } => Ok(json!({"live": rec.live_status()})),
                     _ => Ok(json!({"live": []})),
+                }
+            }
+            "scene.switch" => {
+                // what is captured changes (within what the person approved): like resuming, only the registered
+                // handler (the app the person uses) decides it
+                self.may_switch(ctx)?;
+                let index = params.get("index").and_then(Value::as_u64).ok_or_else(|| (-32602, "index".to_string()))? as usize;
+                let transition: crate::scene::Transition = match params.get("transition").filter(|v| !v.is_null()) {
+                    Some(t) => serde_json::from_value(t.clone()).map_err(|e| (-32602, format!("transition: {e}")))?,
+                    None => crate::scene::Transition::Cut,
+                };
+                let slot = lock(&self.core.slot);
+                match &*slot {
+                    Slot::Running { rec, .. } => {
+                        rec.switch_scene(index, transition).map_err(app)?;
+                        Ok(json!({"scene": index}))
+                    }
+                    _ => Err(app(tr("No recording is running").into())),
                 }
             }
             "record.pause" | "record.resume" => {
@@ -1990,9 +2082,18 @@ mod tests {
         live_stops: Arc<AtomicUsize>,
         live_on: Arc<AtomicBool>,
         unmarks: Arc<Mutex<Vec<(f64, String)>>>,
+        /// The scenes switched to, and how.
+        switches: Arc<Mutex<Vec<(usize, crate::scene::Transition)>>>,
     }
 
     impl Running for Fake {
+        fn switch_scene(&self, index: usize, transition: crate::scene::Transition) -> Result<(), String> {
+            if index > 2 {
+                return Err("no such scene".into());
+            }
+            self.switches.lock().unwrap().push((index, transition));
+            Ok(())
+        }
         fn status(&self) -> Status {
             Status { recording: true, path: self.path.clone(), error: self.error.lock().unwrap().clone(), ..Status::default() }
         }
@@ -2206,7 +2307,7 @@ mod tests {
         let sc = o.scene.as_ref().expect("the scene");
         assert_eq!(sc.layers.len(), 2);
         assert_eq!(o.source, Source::Monitor { connector: "DP-1".into() }, "the first layer stands for the scene");
-        let what = describe_with(&o, None);
+        let what = describe_with(&o, None, &[]);
         assert!(what.contains("DP-1") && what.contains("HDMI-1"), "every source is approved: {what}");
         assert!(what.contains("1280×720"), "{what}");
         assert_ne!(
@@ -2219,6 +2320,55 @@ mod tests {
             json!({"path": "/home/me/Videos/s.mp4", "scene": {"width": 1280, "height": 720, "layers": []}}),
             json!({"path": "/home/me/Videos/s.mp4", "scene": {"width": 1280, "height": 720, "layers": [layer("a\u{202e}b", 0)]}}),
             json!({"path": "/home/me/Videos/s.mp4", "scene": {"width": 1280, "height": 720, "layers": "x"}}),
+        ] {
+            assert_eq!(parse_start(&bad).unwrap_err().0, -32602, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_handler_switches_scenes_within_the_approved_collection() {
+        let switches = Arc::new(Mutex::new(Vec::new()));
+        let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
+        let (ui, _ui_in) = conn(1, my_uid());
+        let (other, _other_in) = conn(2, my_uid());
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        assert_eq!(call_from(&d, &ui, "scene.switch", json!({"index": 1}))["error"]["message"], tr("No recording is running"));
+        let rec = Box::new(Fake { path: "/home/me/Videos/c.mp4".into(), switches: switches.clone(), ..Fake::default() }) as Box<dyn Running>;
+        *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
+        let fade = json!({"index": 1, "transition": {"kind": "fade", "ms": 300}});
+        assert_eq!(
+            call_from(&d, &other, "scene.switch", fade.clone())["error"]["code"],
+            NOT_HANDLER,
+            "another program may not change what is captured"
+        );
+        assert_eq!(call(&d, "scene.switch", fade.clone())["error"]["code"], NOT_HANDLER, "nor without a connection");
+        assert!(switches.lock().unwrap().is_empty());
+        assert_eq!(call_from(&d, &ui, "scene.switch", fade)["result"]["scene"], 1);
+        assert_eq!(call_from(&d, &ui, "scene.switch", json!({"index": 0}))["result"]["scene"], 0, "a cut when no transition is said");
+        assert_eq!(*switches.lock().unwrap(), vec![(1, crate::scene::Transition::Fade { ms: 300 }), (0, crate::scene::Transition::Cut)]);
+        // out of the collection, or malformed: refused
+        assert!(call_from(&d, &ui, "scene.switch", json!({"index": 7}))["error"].is_object());
+        assert_eq!(call_from(&d, &ui, "scene.switch", json!({}))["error"]["code"], -32602);
+        assert_eq!(call_from(&d, &ui, "scene.switch", json!({"index": 1, "transition": {"kind": "spin"}}))["error"]["code"], -32602);
+        assert_eq!(switches.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_collection_is_checked_and_all_its_sources_are_approved() {
+        let full = |c: &str| json!({"width": 1280, "height": 720, "layers": [{"source": {"kind": "monitor", "connector": c}, "place": {"x": 0, "y": 0, "width": 1280, "height": 720}}]});
+        let ok = json!({"path": "/home/me/Videos/c.mp4", "scene": full("DP-1"), "collection": [full("DP-1"), full("HDMI-1"), {"width": 1280, "height": 720, "layers": [{"source": {"kind": "window", "id": 7}, "place": {"x": 0, "y": 0, "width": 640, "height": 360}}]}]});
+        let o = parse_start(&ok).unwrap();
+        assert_eq!(o.collection.len(), 3);
+        let what = describe_with(&o, None, &[(7, ("org.gnome.TextEditor".into(), "notes".into()))]);
+        assert!(what.contains("DP-1") && what.contains("HDMI-1"), "every scene's sources: {what}");
+        assert!(what.contains("org.gnome.TextEditor") && what.contains("notes"), "a scene's window is named: {what}");
+        assert_eq!(what.matches("DP-1").count(), 1, "each source once: {what}");
+        assert_ne!(fingerprint(&o), fingerprint(&parse_start(&json!({"path": "/home/me/Videos/c.mp4", "scene": full("DP-1")})).unwrap()));
+        for bad in [
+            json!({"path": "/home/me/Videos/c.mp4", "collection": [full("DP-1")]}),
+            json!({"path": "/home/me/Videos/c.mp4", "scene": full("DP-1"), "collection": [{"width": 640, "height": 360, "layers": [{"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 640, "height": 360}}]}]}),
+            json!({"path": "/home/me/Videos/c.mp4", "scene": full("DP-1"), "collection": vec![full("DP-1"); 17]}),
+            json!({"path": "/home/me/Videos/c.mp4", "scene": full("DP-1"), "collection": [full("a\u{202e}b")]}),
         ] {
             assert_eq!(parse_start(&bad).unwrap_err().0, -32602, "{bad}");
         }
@@ -2290,6 +2440,13 @@ mod tests {
         assert_eq!(call(&d, "record.start", with("DP-1", false, true))["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(recs.load(Ordering::SeqCst), 0, "none of them started");
         assert_eq!(stops.load(Ordering::SeqCst), 0, "the preview goes on");
+        // a scene that starts with the previewed monitor captures more than the preview showed: asked
+        let scene = json!({"source": src, "path": "/home/me/Videos/p.mp4", "cursor": true, "secret": SECRET,
+            "scene": {"width": 1280, "height": 720, "layers": [
+                {"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 1280, "height": 720}},
+                {"source": {"kind": "monitor", "connector": "HDMI-1"}, "place": {"x": 640, "y": 360, "width": 640, "height": 360}}]}});
+        assert_eq!(call(&d, "record.start", scene)["error"]["code"], CONSENT_REQUIRED, "a scene is never covered by a preview's approval");
+        assert_eq!(recs.load(Ordering::SeqCst), 0);
         // the app recording exactly what the preview shows: no question, and the preview's capture stops first
         let r = call(&d, "record.start", with("DP-1", true, true));
         assert!(r.get("result").is_some(), "{r}");
@@ -2750,7 +2907,7 @@ mod tests {
     #[test]
     fn the_description_names_the_window_and_quotes_names_without_debug() {
         let o = opts(json!({"source": {"kind": "window", "id": 3}}));
-        let t = describe_with(&o, Some(("org.mozilla.firefox", "Bank \"login\"\u{202e}")));
+        let t = describe_with(&o, Some(("org.mozilla.firefox", "Bank \"login\"\u{202e}")), &[]);
         assert!(t.contains("org.mozilla.firefox") && t.contains("Bank \\\"login\\\"\\u{202e}"), "{t}");
         assert!(!t.contains('\u{202e}'));
         let mut o = opts(json!({}));
@@ -2923,7 +3080,7 @@ mod tests {
         // and whatever got past (a title from the compositor) is cut to a few lines of bounded length
         let mut o = opts(json!({"source": {"kind": "window", "id": 3}}));
         o.mic = Some(AudioChoice::Named(huge.clone()));
-        let text = describe_with(&o, Some((&huge, &huge)));
+        let text = describe_with(&o, Some((&huge, &huge)), &[]);
         assert!(text.len() < 4096, "{} bytes", text.len());
         let mode = text.lines().next().unwrap();
         assert!(mode.starts_with(&format!("{}: ", tr("Mode"))));

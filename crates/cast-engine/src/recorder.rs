@@ -88,6 +88,9 @@ pub struct RecordOptions {
     /// Several sources at once, composed on the GPU (`source` alone when none).
     #[serde(default)]
     pub scene: Option<crate::scene::Scene>,
+    /// The scenes this recording may switch to (`scene.switch`): their sources are approved with it.
+    #[serde(default)]
+    pub collection: Vec<crate::scene::Scene>,
 }
 
 /// The longest replay buffer, seconds.
@@ -127,6 +130,7 @@ impl RecordOptions {
             iso_audio: false,
             preview: None,
             scene: None,
+            collection: Vec::new(),
         }
     }
 
@@ -1583,7 +1587,7 @@ impl Recorder {
             after_pause: false,
         };
         let video = match (options.scene.clone(), stream.as_ref()) {
-            (Some(scene), _) => VideoInput::Scene(crate::scene::SceneCapture::start(scene, &cast, cursor, fps, move |gl| {
+            (Some(scene), _) => VideoInput::Scene(crate::scene::SceneCapture::start(scene, options.dbus_address.clone(), cursor, fps, move |gl| {
                 Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>)
             })?),
             (None, Some(stream)) => VideoInput::Single(
@@ -1704,6 +1708,15 @@ impl Recorder {
     }
 
     /// Pauses: frames and sound are left out until [`Recorder::resume`]; the file has no gap.
+    /// Puts scene `index` of the collection on the air with `transition` (a scene recording only).
+    pub fn switch_scene(&self, index: usize, transition: crate::scene::Transition) -> Result<(), String> {
+        let scene = self.options.collection.get(index).ok_or_else(|| tr("No such scene in this recording").to_string())?;
+        match lock(&self.capture.video).as_mut() {
+            Some(VideoInput::Scene(s)) => s.switch(scene, transition),
+            _ => Err(tr("This recording has no scenes").into()),
+        }
+    }
+
     pub fn pause(&self) -> Result<(), String> {
         if self.pauses.pause(monotonic_ns()) {
             Ok(())
