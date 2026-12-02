@@ -414,6 +414,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A recording for the daemon that only keeps whether its live is on (what is tested is the app's way of asking).
+    struct LiveOnly(Arc<std::sync::atomic::AtomicBool>);
+
+    impl rpc::Running for LiveOnly {
+        fn status(&self) -> cast_engine::stats::Status {
+            cast_engine::stats::Status { recording: true, ..Default::default() }
+        }
+        fn halt_handle(&self) -> Box<dyn FnOnce() + Send> {
+            Box::new(|| {})
+        }
+        fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, cast_engine::stats::Status), String> {
+            Ok((cast_mux::Summary::default(), self.status()))
+        }
+        fn live_start(&self, _dests: Vec<cast_engine::live::Destination>) -> Result<(), String> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn live_stop(&self) -> Result<Vec<cast_engine::live::DestStatus>, String> {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn live_status(&self) -> Vec<cast_engine::live::DestStatus> {
+            if !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                return Vec::new();
+            }
+            vec![cast_engine::live::DestStatus {
+                name: "Local".into(),
+                state: "live",
+                error: None,
+                sent_bytes: 0,
+                kbps: 0,
+                dropped: 0,
+                reconnects: 0,
+                live_s: 0.0,
+                warning: None,
+            }]
+        }
+    }
+
+    /// The live stays on while the page asks about it the way it does (`call`: each question on a new connection of
+    /// this process, not on the registered one), and ends, saying why, when the asking stops (the app froze).
+    #[test]
+    fn the_live_stays_on_while_the_page_asks_and_ends_when_it_stops() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-live-asked", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = rpc::bind(&sock).unwrap();
+        let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let live = on.clone();
+        let d = Arc::new(
+            Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-app-bus".into()))
+                .with_live_watch(Duration::from_millis(50), Duration::from_millis(600))
+                .with_consent(Consent::Allow)
+                .with_handler_secret(SECRET.into())
+                .with_starter(Arc::new(move |_, _| Ok(Box::new(LiveOnly(live.clone())) as Box<dyn rpc::Running>))),
+        );
+        std::thread::spawn(move || d.serve(listener));
+        let (tx, rx) = async_channel::unbounded();
+        let link = spawn_events(sock.clone(), tx, Arc::new(Mutex::new(Some(SECRET.to_string()))));
+        assert!(matches!(rx.recv_blocking().unwrap(), Msg::HandlerRegistered));
+        call(&sock, "record.start", start_params(&dir), Duration::from_secs(5)).unwrap();
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
+        link.live_start(json!([{"name": "Local", "url": "rtmp://127.0.0.1:1/live", "key": "k"}]), reply_tx).unwrap();
+        reply_rx.recv_blocking().unwrap().unwrap();
+        // the page asks every 100 ms for three times as long as the daemon waits for it: the live goes on
+        let until = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < until {
+            let v = call(&sock, "live.status", json!({}), Duration::from_secs(2)).unwrap();
+            assert_eq!(v["live"][0]["state"], "live", "it went off while the page asked: {v}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // the page stops asking (the app froze): the live ends, and the status says why
+        let end = Instant::now() + Duration::from_secs(5);
+        while on.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(Instant::now() < end, "the live did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let v = call(&sock, "live.status", json!({}), Duration::from_secs(2)).unwrap();
+        assert!(v["ended"].as_str().is_some_and(|w| !w.is_empty()), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_daemon_with_a_secret_only_accepts_the_app_that_holds_it() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-secret", std::process::id()));

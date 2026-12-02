@@ -55,6 +55,7 @@ fn event_line(e: &Event) -> String {
             "SOURCE LOST, the recording goes on without it: {path}: {what}: {error}",
             &[("path", path.clone()), ("what", what.clone()), ("error", error.clone())],
         ),
+        Event::LiveEnded { why } => why.clone(),
     }
 }
 

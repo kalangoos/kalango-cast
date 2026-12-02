@@ -75,10 +75,16 @@ impl AacEncoder {
 
     /// The next encoded frame if one is ready: (raw AAC, pts in ns from the first sample pushed).
     pub fn pull(&mut self) -> Option<(Vec<u8>, u64)> {
-        self.take(gst::ClockTime::ZERO)
+        let mut data = Vec::new();
+        self.pull_into(&mut data).map(|pts| (data, pts))
     }
 
-    fn take(&mut self, wait: gst::ClockTime) -> Option<(Vec<u8>, u64)> {
+    /// [`pull`](Self::pull) into `out` (cleared first; reused, it costs no allocation per frame): the pts.
+    pub fn pull_into(&mut self, out: &mut Vec<u8>) -> Option<u64> {
+        self.take_into(gst::ClockTime::ZERO, out)
+    }
+
+    fn take_into(&mut self, wait: gst::ClockTime, out: &mut Vec<u8>) -> Option<u64> {
         let sample = self.sink.try_pull_sample(wait)?;
         if self.config.is_none() {
             self.config = sample
@@ -89,8 +95,9 @@ impl AacEncoder {
         }
         let buf = sample.buffer()?;
         let pts = buf.pts().map(|t| t.nseconds()).unwrap_or(0);
-        let data = buf.map_readable().ok()?.to_vec();
-        Some((data, pts))
+        out.clear();
+        out.extend_from_slice(&buf.map_readable().ok()?);
+        Some(pts)
     }
 
     /// The AudioSpecificConfig, known once the first frame came out.
@@ -102,8 +109,9 @@ impl AacEncoder {
     pub fn finish(&mut self) -> Vec<(Vec<u8>, u64)> {
         let _ = self.src.end_of_stream();
         let mut out = Vec::new();
-        while let Some(f) = self.take(gst::ClockTime::from_mseconds(500)) {
-            out.push(f);
+        let mut data = Vec::new();
+        while let Some(pts) = self.take_into(gst::ClockTime::from_mseconds(500), &mut data) {
+            out.push((std::mem::take(&mut data), pts));
         }
         let _ = self.pipeline.set_state(gst::State::Null);
         out

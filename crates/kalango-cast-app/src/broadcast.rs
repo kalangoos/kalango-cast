@@ -188,6 +188,16 @@ pub fn is_on(v: &serde_json::Value) -> bool {
     v["live"].as_array().is_some_and(|a| a.iter().any(|d| d["state"].as_str().is_some_and(|s| s != "stopped")))
 }
 
+/// What the page says when a live it showed is off and the person did not end it: why the engine ended it (the app
+/// froze or closed), or that it ended with the recording (or with its destinations, each row saying why).
+pub fn ended_note(v: &serde_json::Value) -> String {
+    match v["ended"].as_str().filter(|w| !w.is_empty()) {
+        Some(why) => cast_core::text::escape_unsafe(why),
+        None if v["live"].as_array().is_none_or(|a| a.is_empty()) => tr("The live ended with the recording.").to_string(),
+        None => tr("The live ended: no destination is on the air any more.").to_string(),
+    }
+}
+
 pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
     let chip = label(tr("Off the air"), &["t11", "medium", "perf-chip"]);
     let go = gtk::Button::builder().css_classes(["after-btn", "primary"]).build();
@@ -456,7 +466,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
     };
     // a live may be on already (the app opened again during one): the engine says, at once
     {
-        let (set_live, show) = (set_live.clone(), show.clone());
+        let (set_live, show, note) = (set_live.clone(), show.clone(), note.clone());
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send_blocking(call("live.status", Duration::from_secs(2)));
@@ -466,27 +476,34 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
                 if is_on(&v) {
                     set_live(true);
                     show(&v);
+                } else if v["ended"].is_string() {
+                    // ended by the engine while the app was away (it closed or froze): said so
+                    note.set_label(&ended_note(&v));
                 }
             }
         });
     }
     {
-        let (live_on, show, set_live) = (live_on.clone(), show.clone(), set_live.clone());
+        let (live_on, show, set_live, note) = (live_on.clone(), show.clone(), set_live.clone(), note.clone());
         let busy = Rc::new(Cell::new(false));
         glib::timeout_add_seconds_local(1, move || {
             if live_on.get() && !busy.get() {
                 busy.set(true);
-                let (show, busy, set_live) = (show.clone(), busy.clone(), set_live.clone());
+                let (show, busy, set_live, note, live_on) = (show.clone(), busy.clone(), set_live.clone(), note.clone(), live_on.clone());
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
                     let _ = tx.send_blocking(call("live.status", Duration::from_secs(2)));
                 });
                 glib::spawn_future_local(async move {
                     if let Ok(Ok(v)) = rx.recv().await {
+                        let was_on = live_on.get();
                         show(&v);
-                        // it ended elsewhere (the recording stopped, the engine ended it): said so
+                        // it ended elsewhere (the recording stopped, the engine ended it): said so, and why
                         if !is_on(&v) {
                             set_live(false);
+                            if was_on {
+                                note.set_label(&ended_note(&v));
+                            }
                         }
                     }
                     busy.set(false);
@@ -565,6 +582,20 @@ mod tests {
         assert!(is_on(&serde_json::json!({"live": [{"state": "stopped"}, {"state": "live"}]})));
         assert!(!is_on(&serde_json::json!({"live": [{"state": "stopped"}]})));
         assert!(!is_on(&serde_json::json!({"live": []})));
+    }
+
+    /// A live the person did not end says why it ended: the engine's reason, or the recording's end, or its
+    /// destinations'.
+    #[test]
+    fn a_live_that_ended_by_itself_says_why() {
+        let why = "A transmissão acabou: o Kalango Cast fechou";
+        assert_eq!(ended_note(&json!({"live": [], "ended": why})), why);
+        assert_eq!(ended_note(&json!({"live": [], "ended": "<b>x</b>"})), cast_core::text::escape_unsafe("<b>x</b>"), "shown as text");
+        assert_eq!(ended_note(&json!({"live": [], "ended": null})), tr("The live ended with the recording."));
+        assert_eq!(
+            ended_note(&json!({"live": [{"state": "stopped", "error": "refused"}]})),
+            tr("The live ended: no destination is on the air any more.")
+        );
     }
     use super::*;
 

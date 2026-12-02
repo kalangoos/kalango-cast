@@ -768,5 +768,9 @@
   "{w} × {h} · snapped": "{w} × {h} · encaixado",
   "{w}×{h} · {dropped} dropped · {kbps} kbit/s": "{w}×{h} · {dropped} perdidos · {kbps} kbit/s",
   "…the captions appear here, over the picture.": "…as legendas aparecem aqui, sobre a imagem.",
-  "← → choose · Enter continues": "← → escolhem · Enter continua"
+  "← → choose · Enter continues": "← → escolhem · Enter continua",
+  "The live ended with the recording.": "A transmissão acabou junto com a gravação.",
+  "The live ended: no destination is on the air any more.": "A transmissão acabou: nenhum destino está mais no ar.",
+  "The captions are not being saved in {file}: {why}": "As legendas não estão sendo salvas em {file}: {why}",
+  "This kalango-agente does not answer the Director: it needs the `diretor` command, which comes with KalangoOS's Kalango Cast integration.": "Este kalango-agente não atende o Diretor: falta o comando `diretor`, que vem com a integração do Kalango Cast no KalangoOS."
 }

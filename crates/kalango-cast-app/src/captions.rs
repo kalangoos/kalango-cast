@@ -92,6 +92,11 @@ pub fn looks_made_up(text: &str) -> bool {
     if MADE_UP.contains(&joined.as_str()) {
         return true;
     }
+    // the name of a sound instead of words said (the model describing music, a song, applause…)
+    const SOUND_NAMES: [&str; 10] = ["música", "musica", "music", "singing", "sighs", "applause", "aplausos", "laughter", "risos", "instrumental"];
+    if SOUND_NAMES.contains(&joined.as_str()) {
+        return true;
+    }
     // more words than anyone says in one piece
     if words.len() > 12 * PIECE_S {
         return true;
@@ -163,8 +168,10 @@ fn vtt_of(cues: &[Cue], id: Option<&str>) -> String {
         out.push_str(&format!("NOTE kalango-id {i}\n\n"));
     }
     for (i, c) in cues.iter().enumerate() {
-        // a cue's text never ends it early: no blank lines and no "-->" inside
+        // a cue's text never ends it early (no blank lines, no "-->"), and is text, never markup: "&" and "<" (and ">")
+        // escaped as WebVTT asks ("P&D" and "<3" would otherwise be broken tags and entities)
         let text = c.text.replace("-->", "→").lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+        let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         out.push_str(&format!("{}\n{} --> {}\n{}\n\n", i + 1, vtt_time(c.start), vtt_time(c.end), text));
     }
     out
@@ -186,7 +193,8 @@ pub fn read_vtt(text: &str) -> Option<(String, Vec<Cue>)> {
         let Some(times) = lines.next() else { continue };
         let Some((a, b)) = times.split_once(" --> ") else { continue };
         let (Some(start), Some(end)) = (vtt_seconds(a), vtt_seconds(b)) else { continue };
-        let text = lines.collect::<Vec<_>>().join("\n");
+        // the text as it was said (what was escaped on writing, back)
+        let text = lines.collect::<Vec<_>>().join("\n").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
         if !text.is_empty() {
             cues.push(Cue { start, end, text });
         }
@@ -285,8 +293,12 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
             .stdin(std::process::Stdio::null()),
         within,
     );
-    if out.as_ref().is_ok_and(|(ok, _, _)| *ok) {
-        pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answered(t0.elapsed());
+    match &out {
+        Ok((true, _, _)) => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answered(t0.elapsed()),
+        // it failed (its server crashed, or could not start): it may be starting again, so the next piece waits as a
+        // cold one does (a model cut for running on is still loaded: that stays warm)
+        Ok((false, _, _)) => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed(),
+        Err(_) => {}
     }
     let _ = std::fs::remove_file(&file);
     let (ok, stdout, stderr) = out?;
@@ -331,6 +343,12 @@ impl Pace {
         (slowest * 3).clamp(RUNAWAY_WITHIN, TRANSCRIBE_WITHIN)
     }
 
+    /// The model failed: back to cold (it may be loading again).
+    fn failed(&mut self) {
+        self.warm = false;
+        self.recent.clear();
+    }
+
     /// The model answered a piece in `took`.
     fn answered(&mut self, took: Duration) {
         if self.warm {
@@ -346,29 +364,59 @@ impl Pace {
 /// Runs `cmd` for at most `within` (killed past it), reading at most 64 KiB of each of its outputs as it goes (a model
 /// that writes on and on never fills a pipe and holds it). (success, stdout, stderr).
 pub(crate) fn run_within(cmd: &mut std::process::Command, within: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    run_watched(cmd, within, COLD_WITHIN)
+}
+
+/// Whether a program's error output says it is starting something: kalango-agente writes a status line ("· starting
+/// the voice model…", in the person's language) only when the model it needs is not running and it starts it.
+fn says_starting(err: &[u8]) -> bool {
+    const STATUS: &[u8] = "· ".as_bytes();
+    err.starts_with(STATUS) || err.windows(STATUS.len() + 1).any(|w| w[0] == b'\n' && &w[1..] == STATUS)
+}
+
+/// [`run_within`], given `starting` instead of `within` once the program says it is starting the model ([`says_starting`]):
+/// a model that loads is never killed halfway (that left its server running with nobody to stop it, and the next piece
+/// started another).
+fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     use std::io::Read as _;
     use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
     // (the input is the caller's to set: none for the voice model, the question for the Director)
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    let read = |r: Option<Box<dyn std::io::Read + Send>>| {
+    let read = |r: Option<Box<dyn std::io::Read + Send>>, status: Option<std::sync::Arc<AtomicBool>>| {
         std::thread::spawn(move || {
             let mut out = Vec::new();
             if let Some(r) = r {
                 let mut r = r.take(64 << 10);
-                let _ = r.read_to_end(&mut out);
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match r.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            out.extend_from_slice(&chunk[..n]);
+                            if let Some(s) = status.as_ref().filter(|_| says_starting(&out)) {
+                                s.store(true, Ordering::Release);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
                 // the rest is read and dropped, so the program never blocks on a full pipe
                 let _ = std::io::copy(&mut r.into_inner(), &mut std::io::sink());
             }
             out
         })
     };
-    let out = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>));
-    let err = read(child.stderr.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>));
-    let end = Instant::now() + within;
+    let loading = std::sync::Arc::new(AtomicBool::new(false));
+    let out = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), None);
+    let err = read(child.stderr.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), Some(loading.clone()));
+    let t0 = Instant::now();
+    let limit = || if loading.load(Ordering::Acquire) { within.max(starting) } else { within };
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if t0.elapsed() < limit() => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -379,7 +427,38 @@ pub(crate) fn run_within(cmd: &mut std::process::Command, within: Duration) -> R
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     match status {
         Some(s) => Ok((s.success(), out, err)),
-        None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", within.as_secs().to_string())])),
+        None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", limit().as_secs().to_string())])),
+    }
+}
+
+/// The worker's rest: pieces the model wasted one after another (an answer cut for running on, nothing usable, a
+/// failure) mean a sound the gate let through that is not speech (a game's engine, a siren): the GPU is not kept busy
+/// on it. After two in a row the next piece is skipped, after three the next two, then four (16 s) at most; a caption
+/// ends the rest.
+#[derive(Debug, Default)]
+struct Rest {
+    wasted: u32,
+    skip: u32,
+}
+
+impl Rest {
+    /// Whether this piece is skipped.
+    fn skips(&mut self) -> bool {
+        let skip = self.skip > 0;
+        self.skip = self.skip.saturating_sub(1);
+        skip
+    }
+
+    /// What the model made of a piece.
+    fn heard(&mut self, h: &Heard) {
+        if h.text.is_some() {
+            *self = Rest::default();
+            return;
+        }
+        self.wasted += 1;
+        if self.wasted >= 2 {
+            self.skip = (1u32 << (self.wasted - 2).min(2)).min(4);
+        }
     }
 }
 
@@ -390,6 +469,8 @@ pub struct PieceSink {
     /// When the first sample of the piece being filled was captured (CLOCK_MONOTONIC ns; None: not known).
     pub start_ns: Option<u64>,
     pub tx: async_channel::Sender<(Vec<f32>, Option<u64>)>,
+    /// The pieces the worker is done with, filled again (a piece is 1,5 MB: never allocated anew in steady state).
+    pub back: std::sync::mpsc::Receiver<Vec<f32>>,
 }
 
 impl cast_capture::audio::AudioSink for PieceSink {
@@ -402,8 +483,14 @@ impl cast_capture::audio::AudioSink for PieceSink {
         let take = (want - self.buf.len()).min(pcm.len());
         self.buf.extend_from_slice(&pcm[..take]);
         if self.buf.len() >= want {
-            let full = std::mem::replace(&mut self.buf, Vec::with_capacity(want));
-            let _ = self.tx.try_send((full, self.start_ns));
+            let full = std::mem::take(&mut self.buf);
+            self.buf = match self.tx.try_send((full, self.start_ns)) {
+                // the next piece goes into one the worker gave back (a new one only while none came back yet)
+                Ok(()) => self.back.try_recv().unwrap_or_else(|_| Vec::with_capacity(want)),
+                // the worker is still busy: this piece is dropped and its buffer filled again
+                Err(e) => e.into_inner().0,
+            };
+            self.buf.clear();
             self.buf.extend_from_slice(&pcm[take..]);
             // what is left starts the next piece, that much later than this buffer's first sample
             self.start_ns = known.filter(|_| !self.buf.is_empty()).map(|n| n + (take / CHANNELS) as u64 * 1_000_000_000 / RATE as u64);
@@ -531,12 +618,20 @@ fn process_piece(
     let kept = recording().and_then(|look| place(&look, start_ns).map(|at| (identity(&look.path, look.origin_ns), look.path, at)));
     Some(match transcribe(piece) {
         Ok((text, took)) => {
+            let mut unsaved = None;
             if let (Some(t), Some((id, path, at)), true) = (&text, &kept, write_vtt_on) {
-                let _ = add_cue(path, id, Cue { start: *at, end: at + PIECE_S as f64, text: t.clone() });
+                // the person is told when the captions are not being kept (another program's .vtt there, a folder that
+                // cannot be written): never a recording that ends without the captions they counted on
+                if let Err(e) = add_cue(path, id, Cue { start: *at, end: at + PIECE_S as f64, text: t.clone() }) {
+                    unsaved = Some(trf(
+                        "The captions are not being saved in {file}: {why}",
+                        &[("file", vtt_path(path).display().to_string()), ("why", e.to_string())],
+                    ));
+                }
             }
-            Heard { kept, text, took, error: None }
+            Heard { kept, text, took, error: None, unsaved }
         }
-        Err(e) => Heard { kept: None, text: None, took: Duration::ZERO, error: Some(e) },
+        Err(e) => Heard { kept: None, text: None, took: Duration::ZERO, error: Some(e), unsaved: None },
     })
 }
 
@@ -547,6 +642,8 @@ struct Heard {
     text: Option<String>,
     took: Duration,
     error: Option<String>,
+    /// Why its caption could not be written to the recording's `.vtt`.
+    unsaved: Option<String>,
 }
 
 /// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on), shows and writes.
@@ -899,7 +996,9 @@ pub fn page() -> gtk::Box {
                 return;
             };
             let (piece_tx, piece_rx) = async_channel::bounded::<(Vec<f32>, Option<u64>)>(1);
-            let sink = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx: piece_tx };
+            // the pieces come back to the capture to be filled again (two circulate)
+            let (back_tx, back) = std::sync::mpsc::sync_channel::<Vec<f32>>(2);
+            let sink = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx: piece_tx, back };
             match cast_capture::audio::AudioCapture::start(vec![cast_capture::audio::AudioTarget::Mic { source: captions_source() }], Box::new(sink))
             {
                 Ok(c) => *capture.borrow_mut() = Some(c),
@@ -913,10 +1012,16 @@ pub fn page() -> gtk::Box {
             let (heard_tx, heard_rx) = async_channel::unbounded::<Heard>();
             let (lang, write_vtt_on) = (language.borrow().clone(), vtt_check.is_active());
             std::thread::spawn(move || {
+                let mut rest = Rest::default();
                 while let Ok((piece, start_ns)) = piece_rx.recv_blocking() {
-                    let Some(heard) = process_piece(&piece, start_ns, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on) else {
+                    if rest.skips() {
+                        let _ = back_tx.try_send(piece);
                         continue;
-                    };
+                    }
+                    let heard = process_piece(&piece, start_ns, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on);
+                    let _ = back_tx.try_send(piece);
+                    let Some(heard) = heard else { continue };
+                    rest.heard(&heard);
                     if heard_tx.send_blocking(heard).is_err() {
                         return;
                     }
@@ -933,6 +1038,10 @@ pub fn page() -> gtk::Box {
                     if let Some(e) = h.error {
                         note.set_label(&trf("The voice model did not answer: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
                         continue;
+                    }
+                    match &h.unsaved {
+                        Some(why) => note.set_label(&cast_core::text::escape_unsafe(why)),
+                        None => note.set_label(tr("Listening: each 4 s of speech becomes a caption.")),
                     }
                     // the voice model's time, as the design shows it (0 … 1,25 s; the marker on its place)
                     let ms = h.took.as_millis();
@@ -1182,6 +1291,10 @@ mod tests {
     /// in one piece. Real short answers stay.
     #[test]
     fn hesitations_and_repeats_are_made_up() {
+        for t in ["Música", "[Música]", "(music)", "Singing", "Aplausos."] {
+            assert!(looks_made_up(t), "the name of a sound, not words said: {t}");
+        }
+        assert!(!looks_made_up("A música de hoje é minha"));
         for t in ["So uhm, uh, uh…", "Hehehehehehe", "hahaha hahaha", "la la la la"] {
             assert!(looks_made_up(t), "{t}");
         }
@@ -1268,6 +1381,52 @@ mod tests {
         assert_eq!(dropped_behind(&[speech; 8]), 0);
     }
 
+    /// A model that says it is starting (a status line on its error output, as kalango-agente's "· starting the voice
+    /// model…") is given the time a cold one gets, never killed halfway; one that says nothing is cut at the deadline.
+    #[test]
+    fn a_model_that_is_starting_is_never_cut_halfway() {
+        let t0 = Instant::now();
+        let r = run_watched(
+            std::process::Command::new("sh").args(["-c", "echo '· iniciando o modelo de voz…' >&2; sleep 1; echo pronto"]),
+            Duration::from_millis(300),
+            Duration::from_secs(10),
+        );
+        assert!(r.as_ref().is_ok_and(|(ok, out, _)| *ok && out == b"pronto\n"), "{r:?}");
+        assert!(t0.elapsed() >= Duration::from_secs(1));
+        let r = run_watched(
+            std::process::Command::new("sh").args(["-c", "echo outra coisa >&2; sleep 1"]),
+            Duration::from_millis(300),
+            Duration::from_secs(10),
+        );
+        assert!(r.is_err(), "no status line: cut at the deadline");
+        assert!(says_starting("· a\n".as_bytes()) && says_starting("x\n· a".as_bytes()));
+        assert!(!says_starting(b"error: x") && !says_starting("a · b".as_bytes()));
+    }
+
+    /// Pieces the model wastes one after another make the worker rest (1, 2, then 4 pieces skipped at most); a caption
+    /// ends the rest.
+    #[test]
+    fn wasted_pieces_make_the_worker_rest() {
+        let heard = |text: Option<&str>| Heard { kept: None, text: text.map(str::to_string), took: Duration::ZERO, error: None, unsaved: None };
+        let run = |answers: &[Option<&str>]| -> String {
+            let mut rest = Rest::default();
+            let mut seen = String::new();
+            for a in answers {
+                if rest.skips() {
+                    seen.push('-');
+                    continue;
+                }
+                rest.heard(&heard(*a));
+                seen.push(if a.is_some() { 'C' } else { 'x' });
+            }
+            seen
+        };
+        let junk: Vec<Option<&str>> = vec![None; 16];
+        assert_eq!(run(&junk), "xx-x--x----x----", "a game's engine: the model sees 1 piece in 5 at most");
+        assert_eq!(run(&[None, None, Some("olá"), Some("tudo bem"), None, None, None]), "xx-Cxx-", "a caption ends the rest");
+        assert_eq!(run(&[None, Some("olá"), None, Some("sim")]), "xCxC", "speech with a pause: never skipped");
+    }
+
     /// The pace learns from the model's answers, and only from them: a failure says nothing of it.
     #[test]
     fn the_pace_learns_from_answers_only() {
@@ -1277,7 +1436,87 @@ mod tests {
         assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "failed: it may still be loading");
         transcribe_with(&dir, Path::new("/bin/true"), &syllables(), "pt", &pace).unwrap();
         assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "answered: loaded");
+        // its server crashed: the next piece may wait for it to start again
+        assert!(transcribe_with(&dir, Path::new("/bin/false"), &syllables(), "pt", &pace).is_err());
+        assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "a failure: cold again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The model's servers on this runtime folder's audio socket (pids), read from /proc.
+    fn audio_servers() -> Vec<u32> {
+        let sock = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("kalango").join("modelo-audio.sock");
+        let sock = sock.display().to_string();
+        let mut found: Vec<u32> = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| {
+                let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+                cmd.contains("llama-server") && cmd.contains(&format!("--host {sock} "))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The real model's server crashes (killed) between pieces: the next pieces wait for it to start again, once (one
+    /// server, never one per piece), and are written; none is cut for taking long. With KALANGO_LLAMA_SERVER pointing
+    /// at a server that starts slowly (a slower computer), the start takes longer than a warm piece's deadline. Only on
+    /// a test runtime folder (XDG_RUNTIME_DIR not the person's own): it kills the server there.
+    #[test]
+    #[ignore = "needs kalango-agente, the LFM3-Audio model, KALANGO_CAST_FALA and a test XDG_RUNTIME_DIR"]
+    fn the_real_model_crashing_is_waited_for_once() {
+        let _alone = model_alone();
+        let run = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let own = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+        if run == own {
+            eprintln!("skipped: XDG_RUNTIME_DIR is the person's own (the test kills the model's server there)");
+            return;
+        }
+        let bin = transcriber().expect("kalango-agente");
+        let raw = std::fs::read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA")).unwrap();
+        let speech: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let dir = std::env::temp_dir().join(format!("kalango-cast-crash-{}", std::process::id()));
+        let pace = std::sync::Mutex::new(Pace::new());
+        for _ in 0..3 {
+            assert!(transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap().0.is_some());
+        }
+        assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "warm");
+        let before = audio_servers();
+        assert_eq!(before.len(), 1, "one server: {before:?}");
+        // SAFETY: kill with a pid read from /proc a moment ago, the test runtime folder's own model server.
+        assert_eq!(unsafe { libc::kill(before[0] as i32, libc::SIGKILL) }, 0);
+        let gone = Instant::now() + Duration::from_secs(5);
+        while audio_servers().contains(&before[0]) && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (mut written, mut failed, mut most) = (0, 0, 0);
+        for k in 0..6 {
+            let t0 = Instant::now();
+            let r = transcribe_with(&dir, &bin, &speech, "en", &pace);
+            most = most.max(audio_servers().len());
+            eprintln!("piece {k}: {:?} in {:?}, servers {:?}", r.as_ref().map(|(t, _)| t.is_some()), t0.elapsed(), audio_servers());
+            match r {
+                Ok((Some(_), _)) => written += 1,
+                Ok((None, _)) => {}
+                Err(e) => {
+                    assert!(!e.contains(&within_text()), "cut for taking long: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        assert!(failed <= 1, "at most the piece that met the crash fails: {failed}");
+        assert!(written >= 5, "the others are written: {written}");
+        assert_eq!(most, 1, "one server started again, never one per piece");
+        assert_eq!(audio_servers().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The start of the "took longer than" message, in the language the tests run in.
+    fn within_text() -> String {
+        trf("The voice model took longer than {s} s for one piece", &[("s", String::new())]).split(' ').take(3).collect::<Vec<_>>().join(" ")
     }
 
     /// The real model running on (KALANGO_CAST_RUNAWAY: a piece that makes it repeat one sound, e.g. a cello melody,
@@ -1465,6 +1704,43 @@ mod tests {
         assert_eq!(h.text.as_deref(), Some("segredo"), "shown on the page, never kept");
     }
 
+    /// When the captions cannot be kept next to the recording (another program's .vtt is there, or the folder cannot
+    /// be written), the page is told why; the caption still shows.
+    #[test]
+    fn captions_that_cannot_be_saved_are_told() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-vtt-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let say = |rec: &Path| {
+            let l = Look { path: rec.to_path_buf(), media_s: 8.0, running_since_ns: S, origin_ns: S, at_ns: 9 * S };
+            *CUES.lock().unwrap() = None;
+            process_piece(&syllables(), Some(4 * S), || Some(l), |_| Ok((Some("olá".into()), Duration::ZERO)), true).unwrap()
+        };
+        let theirs = dir.join("deles.mp4");
+        std::fs::write(&theirs, b"rec").unwrap();
+        std::fs::write(vtt_path(&theirs), b"WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\nde outro programa\n").unwrap();
+        let h = say(&theirs);
+        assert_eq!(h.text.as_deref(), Some("olá"), "shown all the same");
+        let why = h.unsaved.expect("told");
+        assert!(
+            why.contains(&vtt_path(&theirs).display().to_string()) && why.contains(tr("A .vtt that is not this recording's is already there")),
+            "{why}"
+        );
+        let locked = dir.join("travada");
+        std::fs::create_dir_all(&locked).unwrap();
+        let rec = locked.join("aula.mp4");
+        std::fs::write(&rec, b"rec").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let h = say(&rec);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(h.unsaved.is_some(), "a folder that cannot be written");
+        let ours = dir.join("nossa.mp4");
+        std::fs::write(&ours, b"rec").unwrap();
+        assert_eq!(say(&ours).unsaved, None, "saved: nothing to tell");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The app restarted while the recording went on: its .vtt goes on (it says which file it belongs to).
     #[test]
     fn the_captions_go_on_after_the_app_restarts() {
@@ -1546,6 +1822,8 @@ mod tests {
         *CUES.lock().unwrap() = None;
         let h = say("primeira", 4.0);
         assert_eq!(h.kept.map(|(_, p, at)| (p, at)), Some((rec.clone(), 4.0)), "the first piece is kept (no earlier look needed)");
+        let (_, cues) = read_vtt(&std::fs::read_to_string(vtt_path(&rec)).unwrap()).unwrap();
+        assert_eq!((cues[0].start, cues[0].end), (4.0, 4.0 + PIECE_S as f64), "the cue lasts the piece: from its start, 4 s");
         // the captions turned off and on again (a new worker): the file goes on
         say("segunda", 8.0);
         let text = std::fs::read_to_string(vtt_path(&rec)).unwrap();
@@ -1607,13 +1885,64 @@ mod tests {
         assert_eq!(vtt_path(Path::new("/x/Aula 42.mp4")), PathBuf::from("/x/Aula 42.vtt"));
         assert_eq!(locale_for("en"), "en_US.UTF-8");
         assert_eq!(locale_for("pt"), "pt_BR.UTF-8");
+        // a long answer is cut at 400 characters (a caption, not a page)
+        let long: String = (0..40u8).map(|i| format!("palavra{}{}extensa ", (b'a' + i / 26) as char, (b'a' + i % 26) as char)).collect();
+        assert!(long.chars().count() > 600 && !looks_made_up(&long));
+        let t = text_of(&json!({"texto": long}).to_string()).unwrap();
+        assert_eq!(t.chars().count(), 400, "{t}");
+        assert!(long.starts_with(&t));
+    }
+
+    /// A caption is text, never markup: "&", "<" and ">" are escaped in the .vtt as WebVTT asks, and read back as said.
+    #[test]
+    fn a_caption_with_ampersands_and_angle_brackets_is_valid_webvtt() {
+        let said = "P&D <3 e a>b";
+        let v = vtt_of(&[Cue { start: 0.0, end: 4.0, text: said.into() }], Some("1-2"));
+        assert!(v.contains("\nP&amp;D &lt;3 e a&gt;b\n"), "{v}");
+        let body = v.split("\n\n").filter(|b| b.contains(" --> ")).collect::<String>();
+        assert!(!body.contains('<') && !body.replace("&amp;", "").replace("&lt;", "").replace("&gt;", "").contains('&'), "{body}");
+        let (_, cues) = read_vtt(&v).unwrap();
+        assert_eq!(cues[0].text, said, "read back as said (going on after a restart never escapes twice)");
+        assert_eq!(read_vtt(&vtt_of(&cues, Some("1-2"))).unwrap().1, cues);
+    }
+
+    /// Once two pieces went round, the capture thread allocates nothing per piece: the worker gives each piece back
+    /// to be filled again (a piece is 1,5 MB).
+    #[test]
+    fn a_piece_is_filled_again_never_allocated() {
+        use cast_capture::audio::AudioSink;
+        let (tx, rx) = async_channel::bounded(1);
+        let (back_tx, back) = std::sync::mpsc::sync_channel(2);
+        let mut s = PieceSink { buf: Vec::with_capacity(RATE * CHANNELS * PIECE_S), start_ns: None, tx, back };
+        let chunk = vec![0.1f32; 960 * 2];
+        let mut pieces = 0;
+        let mut at = 0i64;
+        // 4 s of 20 ms buffers; the worker takes each piece and gives it back
+        let mut four_seconds = |s: &mut PieceSink| {
+            for _ in 0..200 {
+                at += 20_000_000;
+                s.samples(0, &chunk, 960, at);
+                if let Ok((p, _)) = rx.try_recv() {
+                    pieces += 1;
+                    back_tx.try_send(p).unwrap();
+                }
+            }
+        };
+        four_seconds(&mut s);
+        four_seconds(&mut s);
+        let before = crate::counting::allocations();
+        for _ in 0..10 {
+            four_seconds(&mut s);
+        }
+        assert_eq!(crate::counting::allocations() - before, 0, "allocations in 40 s of microphone");
+        assert_eq!(pieces, 12, "every piece handed over");
     }
 
     #[test]
     fn the_sink_hands_over_whole_pieces() {
         use cast_capture::audio::AudioSink;
         let (tx, rx) = async_channel::bounded(2);
-        let mut s = PieceSink { buf: Vec::new(), start_ns: None, tx };
+        let mut s = PieceSink { buf: Vec::new(), start_ns: None, tx, back: std::sync::mpsc::sync_channel(1).1 };
         let chunk = vec![0.1f32; 960 * 2];
         // 20 ms buffers, the first captured at 5 s
         let at = |k: u64| (5 * S + k * 20_000_000) as i64;
@@ -1635,7 +1964,7 @@ mod tests {
         assert_eq!(start, Some(9 * S));
         assert_eq!(s.start_ns, Some(9 * S + 4 * S), "the rest of the last buffer begins the next piece");
         // an unknown moment stays unknown (that piece is never placed in a recording)
-        let mut u = PieceSink { buf: Vec::new(), start_ns: Some(1), tx: async_channel::bounded(1).0 };
+        let mut u = PieceSink { buf: Vec::new(), start_ns: Some(1), tx: async_channel::bounded(1).0, back: std::sync::mpsc::sync_channel(1).1 };
         u.samples(0, &chunk, 960, 0);
         assert_eq!(u.start_ns, None);
     }

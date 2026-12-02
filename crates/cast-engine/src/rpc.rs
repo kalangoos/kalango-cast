@@ -83,6 +83,22 @@ pub fn peer_cred(stream: &UnixStream) -> Option<(u32, u32)> {
     (r == 0).then_some((cred.pid as u32, cred.uid))
 }
 
+/// Who a process is: its pid and when it started (the 22nd field of `/proc/<pid>/stat`, in clock ticks since boot), so a
+/// pid used again by another process later is never taken for it. None when it cannot be read.
+pub fn process_identity(pid: u32) -> Option<(u32, u64)> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some((pid, start_of(&stat)?))
+}
+
+/// The start time in a `/proc/<pid>/stat` line. The command name (2nd field) may hold spaces and parentheses: the
+/// fields after it start past its last ')'.
+fn start_of(stat: &str) -> Option<u64> {
+    stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()
+}
+
 /// Compares two secrets without stopping at the first different byte (the length is not secret).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -245,6 +261,10 @@ pub enum Event {
         what: String,
         error: String,
     },
+    /// The live was ended here, not by the person (the app that showed it froze or closed): why.
+    LiveEnded {
+        why: String,
+    },
 }
 
 /// A callback for [`Event`]s. `kalango-castd` prints them on its terminal; a shell can show an indicator.
@@ -295,12 +315,15 @@ type SharedOut = Arc<Mutex<UnixStream>>;
 pub struct ConnCtx {
     id: u64,
     uid: Option<u32>,
+    /// The process at the other end ([`process_identity`]), when known.
+    process: Option<(u32, u64)>,
     out: SharedOut,
 }
 
-/// The connection registered as the consent handler.
+/// The connection registered as the consent handler, and its process (the app the person uses).
 struct HandlerSlot {
     conn: u64,
+    process: Option<(u32, u64)>,
     out: SharedOut,
 }
 
@@ -664,6 +687,10 @@ struct Core {
     preview: std::sync::OnceLock<Option<Arc<cast_core::preview::Shared>>>,
     /// When the person's app last asked about the live (it does every second while it shows one).
     live_seen: Mutex<Option<Instant>>,
+    /// How often the live's watcher looks, and how long the person's app may go without asking about the live.
+    live_watch: (Duration, Duration),
+    /// Why the last live was ended here (not by the person), to tell them: the live's status says it.
+    live_ended: Mutex<Option<String>>,
     /// A watcher of the live is running.
     watching: AtomicBool,
     /// What a test runs as the watcher is ending (the moment a live.start could slip in).
@@ -702,6 +729,8 @@ impl Default for Core {
             shutting_down: AtomicBool::new(false),
             preview: std::sync::OnceLock::new(),
             live_seen: Mutex::new(None),
+            live_watch: (LIVE_WATCH_EVERY, LIVE_UNSEEN),
+            live_ended: Mutex::new(None),
             watching: AtomicBool::new(false),
             #[cfg(test)]
             watch_exit: Mutex::new(None),
@@ -749,20 +778,27 @@ impl Core {
             return;
         }
         let me = self.clone();
+        let (every, unseen_after) = self.live_watch;
         let spawned = std::thread::Builder::new().name("cast-live-watch".into()).spawn(move || loop {
-            std::thread::sleep(LIVE_WATCH_EVERY);
+            std::thread::sleep(every);
             let slot = lock(&me.slot);
-            let done = match &*slot {
+            let (done, ended) = match &*slot {
                 Slot::Running { rec, .. } if rec.live_status().iter().any(|d| d.state != "stopped") => {
-                    let unseen = lock(&me.live_seen).is_none_or(|t| t.elapsed() > LIVE_UNSEEN);
+                    let unseen = lock(&me.live_seen).is_none_or(|t| t.elapsed() > unseen_after);
                     // without the person's app (the terminal, a script under Allow) nothing is expected to ask
-                    let ended = unseen && lock(&me.handler).is_some();
-                    if ended {
+                    if unseen && lock(&me.handler).is_some() {
                         let _ = rec.live_stop();
+                        let why = trf(
+                            "The live ended: Kalango Cast stopped showing it (it did not ask about it for {s} s; it may have frozen)",
+                            &[("s", unseen_after.as_secs().to_string())],
+                        );
+                        *lock(&me.live_ended) = Some(why.clone());
+                        (true, Some(why))
+                    } else {
+                        (false, None)
                     }
-                    ended
                 }
-                _ => true,
+                _ => (true, None),
             };
             if done {
                 #[cfg(test)]
@@ -772,6 +808,10 @@ impl Core {
                 // off while the slot is still held: a live.start (which holds it to start the live) either comes
                 // before (and this watcher, still on, sees its live at the next look) or after (and starts another)
                 me.watching.store(false, Ordering::Release);
+                drop(slot);
+                if let Some(why) = ended {
+                    me.emit(Event::LiveEnded { why });
+                }
                 return;
             }
         });
@@ -901,6 +941,15 @@ impl Daemon {
         self
     }
 
+    /// How often the live's watcher looks, and how long the person's app may go without asking about the live before it
+    /// ends (2 s and 15 s unless changed).
+    pub fn with_live_watch(mut self, every: Duration, unseen: Duration) -> Self {
+        if let Some(core) = Arc::get_mut(&mut self.core) {
+            core.live_watch = (every, unseen);
+        }
+        self
+    }
+
     pub fn with_hook(mut self, hook: Hook) -> Self {
         if let Some(core) = Arc::get_mut(&mut self.core) {
             core.hook = Some(hook);
@@ -983,9 +1032,14 @@ impl Daemon {
         }
     }
 
-    /// Whether `ctx` is the registered handler's connection (the app the person uses).
-    fn is_handler(&self, ctx: Option<&ConnCtx>) -> bool {
-        matches!((lock(&self.core.handler).as_ref(), ctx), (Some(h), Some(c)) if h.conn == c.id)
+    /// Whether `ctx` comes from the app the person uses: the registered handler's connection, or another connection of
+    /// the very same process (the app asks its questions each on a connection of its own; its pid and start time are
+    /// the kernel's word, never the caller's).
+    fn is_the_persons_app(&self, ctx: Option<&ConnCtx>) -> bool {
+        match (lock(&self.core.handler).as_ref(), ctx) {
+            (Some(h), Some(c)) => h.conn == c.id || (h.process.is_some() && h.process == c.process),
+            _ => false,
+        }
     }
 
     /// Whether `ctx` may approve or deny: with a handler registered, only its connection; otherwise anyone who
@@ -1027,7 +1081,7 @@ impl Daemon {
                 }
             }
             let _ = lock(&ctx.out).set_write_timeout(Some(PUSH_TIMEOUT));
-            *slot = Some(HandlerSlot { conn: ctx.id, out: ctx.out.clone() });
+            *slot = Some(HandlerSlot { conn: ctx.id, process: ctx.process, out: ctx.out.clone() });
         }
         // a request that was held before the UI registered is handed over now (the terminal's notice stands too)
         let waiting = Some(lock(&self.pending)).and_then(|p| {
@@ -1056,8 +1110,20 @@ impl Daemon {
         if was_handler {
             // the app the person uses is gone (closed, crashed, killed): nothing shows the live any more, so it ends now
             // (the recording goes on, and the app finds it when it opens again; sending the screen out does not)
-            if let Slot::Running { rec, .. } = &*lock(&self.core.slot) {
-                let _ = rec.live_stop();
+            let ended = match &*lock(&self.core.slot) {
+                Slot::Running { rec, .. } => {
+                    let was_on = rec.live_status().iter().any(|d| d.state != "stopped");
+                    let _ = rec.live_stop();
+                    was_on.then(|| {
+                        let why = tr("The live ended: Kalango Cast closed, so nothing showed it any more").to_string();
+                        *lock(&self.core.live_ended) = Some(why.clone());
+                        why
+                    })
+                }
+                _ => None,
+            };
+            if let Some(why) = ended {
+                self.core.emit(Event::LiveEnded { why });
             }
             // nobody is left to see the preview either
             self.core.stop_preview();
@@ -1065,16 +1131,10 @@ impl Daemon {
     }
 }
 
-/// How often the live's watcher looks.
-#[cfg(not(test))]
+/// How often the live's watcher looks ([`Daemon::with_live_watch`] changes it).
 const LIVE_WATCH_EVERY: Duration = Duration::from_secs(2);
-#[cfg(test)]
-const LIVE_WATCH_EVERY: Duration = Duration::from_millis(50);
 /// How long the person's app may go without asking about the live.
-#[cfg(not(test))]
 const LIVE_UNSEEN: Duration = Duration::from_secs(15);
-#[cfg(test)]
-const LIVE_UNSEEN: Duration = Duration::from_millis(400);
 
 /// The error code of a consent decision or registration by a connection that may not make it.
 pub const NOT_HANDLER: i64 = -32003;
@@ -1091,6 +1151,7 @@ fn event_json(e: &Event, ttl: Duration) -> Value {
         Event::SourceLost { path, source, what, error } => {
             json!({"type": "source_lost", "path": path, "source": source, "what": what, "error": error})
         }
+        Event::LiveEnded { why } => json!({"type": "live_ended", "why": why}),
     }
 }
 
@@ -2386,6 +2447,7 @@ impl Daemon {
                     Slot::Running { rec, .. } => {
                         rec.live_start(dests).map_err(app)?;
                         *lock(&self.core.live_seen) = Some(Instant::now());
+                        *lock(&self.core.live_ended) = None;
                         self.core.watch_live();
                         Ok(json!({"live": rec.live_status()}))
                     }
@@ -2402,13 +2464,14 @@ impl Daemon {
             "live.status" => {
                 // the app the person uses asks every second while it shows a live: that it asks is that it is alive
                 // (another program asking says nothing of whether the person still sees the live)
-                if self.is_handler(ctx) {
+                if self.is_the_persons_app(ctx) {
                     *lock(&self.core.live_seen) = Some(Instant::now());
                 }
+                let ended = lock(&self.core.live_ended).clone();
                 let slot = lock(&self.core.slot);
                 match &*slot {
-                    Slot::Running { rec, .. } => Ok(json!({"live": rec.live_status()})),
-                    _ => Ok(json!({"live": []})),
+                    Slot::Running { rec, .. } => Ok(json!({"live": rec.live_status(), "ended": ended})),
+                    _ => Ok(json!({"live": [], "ended": ended})),
                 }
             }
             "scene.switch" => {
@@ -2548,7 +2611,12 @@ impl Daemon {
     fn client(&self, conn: UnixStream, cred: Option<(u32, u32)>) {
         let Ok(clone) = conn.try_clone() else { return };
         let out: SharedOut = Arc::new(Mutex::new(clone));
-        let ctx = ConnCtx { id: self.next_conn.fetch_add(1, Ordering::Relaxed), uid: cred.map(|c| c.1), out: out.clone() };
+        let ctx = ConnCtx {
+            id: self.next_conn.fetch_add(1, Ordering::Relaxed),
+            uid: cred.map(|c| c.1),
+            process: cred.and_then(|c| process_identity(c.0)),
+            out: out.clone(),
+        };
         // a panic while serving ends this connection only, and it stops being the handler
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.serve_connection(conn, &ctx)));
         self.connection_closed(ctx.id);
@@ -3809,13 +3877,15 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
         let fake = Arc::new(Mutex::new(Some(fake)));
-        let d = Daemon::default().with_consent(Consent::Allow).with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone()))).with_starter(
-            Arc::new(move |_, notify| {
+        let d = Daemon::default()
+            .with_live_watch(Duration::from_millis(50), TEST_UNSEEN)
+            .with_consent(Consent::Allow)
+            .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())))
+            .with_starter(Arc::new(move |_, notify| {
                 std::thread::sleep(delay);
                 *notify_out.lock().unwrap() = Some(notify);
                 fake.lock().unwrap().take().map(|f| Box::new(f) as Box<dyn Running>).ok_or_else(|| StartError::environment("no encoder"))
-            }),
-        );
+            }));
         (Arc::new(d), log)
     }
 
@@ -4903,11 +4973,34 @@ mod tests {
     }
 
     /// A fake connection: its context and the peer end where pushed events can be read.
+    /// A process is its pid and its start time, read from the kernel; a name with spaces and parentheses does not
+    /// confuse the reading.
+    #[test]
+    fn a_process_is_its_pid_and_start_time() {
+        let me = process_identity(std::process::id()).expect("this process");
+        assert_eq!(me.0, std::process::id());
+        assert!(me.1 > 0);
+        assert_eq!(process_identity(std::process::id()), Some(me), "the same every time");
+        assert_eq!(process_identity(0), None);
+        assert_eq!(process_identity(u32::MAX), None, "no such process");
+        let stat = "4242 (a (b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 19 20";
+        assert_eq!(start_of(stat), Some(777));
+        assert_eq!(start_of("4242 (x) S 1"), None, "cut short");
+    }
+
+    /// A connection `id` from a process of its own (pid 1000 + id).
     fn conn(id: u64, uid: u32) -> (ConnCtx, BufReader<UnixStream>) {
+        conn_of(id, uid, Some((1000 + id as u32, 7)))
+    }
+
+    fn conn_of(id: u64, uid: u32, process: Option<(u32, u64)>) -> (ConnCtx, BufReader<UnixStream>) {
         let (a, b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        (ConnCtx { id, uid: Some(uid), out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
+        (ConnCtx { id, uid: Some(uid), process, out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
     }
+
+    /// The live's watcher in tests: it looks every 50 ms, and the app may go 400 ms without asking.
+    const TEST_UNSEEN: Duration = Duration::from_millis(400);
 
     fn call_from(d: &Daemon, c: &ConnCtx, method: &str, params: Value) -> Value {
         d.handle_from(Some(c), &json!({"jsonrpc": "2.0", "id": 9, "method": method, "params": params}).to_string()).unwrap()
@@ -5005,40 +5098,66 @@ mod tests {
         let (ui, _ui_in) = conn(1, my_uid());
         assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
         assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
+        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
         d.connection_closed(9);
         assert_eq!(live_stops.load(Ordering::SeqCst), 0, "another connection");
+        assert!(call(&d, "live.status", json!({}))["result"]["ended"].is_null());
         d.connection_closed(1);
         assert_eq!(live_stops.load(Ordering::SeqCst), 1, "the person's app is gone: the live ends");
+        assert_eq!(
+            call(&d, "live.status", json!({}))["result"]["ended"],
+            tr("The live ended: Kalango Cast closed, so nothing showed it any more"),
+            "and says why"
+        );
     }
 
-    /// A live the person's app stops asking about (it froze, its connection still open) ends, even while another
-    /// program keeps asking (that says nothing of what the person sees); one the app keeps asking about goes on.
+    /// A live the person's app stops asking about (it froze, its connections still open) ends and its status says why,
+    /// even while another program keeps asking (that says nothing of what the person sees). The app asks each question
+    /// on a connection of its own: any connection of its process (the kernel's pid and the process's start time)
+    /// keeps the live on; the same pid in another process (used again later) does not.
     #[test]
     fn a_live_nothing_shows_ends() {
         let live_stops = Arc::new(AtomicUsize::new(0));
         let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
-        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let (d, log) = slow_daemon(Duration::ZERO, fake, Arc::default());
         let d = Arc::new(Arc::try_unwrap(d).ok().expect("one owner").with_handler_secret(SECRET.into()));
-        let (ui, _ui_in) = conn(1, my_uid());
+        let app = Some((4242, 99));
+        let (ui, _ui_in) = conn_of(1, my_uid(), app);
+        let (question, _q) = conn_of(5, my_uid(), app);
         let (other, _other_in) = conn(2, my_uid());
+        let (same_pid_later, _l) = conn_of(6, my_uid(), Some((4242, 100)));
         assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
         assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
         let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
-        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
-        // the app asks every 100 ms: it goes on
+        assert!(call_from(&d, &ui, "live.start", dest.clone()).get("error").is_none());
+        // the app asks every 100 ms, each time on a new connection: it goes on
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(100));
-            call_from(&d, &ui, "live.status", json!({}));
+            call_from(&d, &question, "live.status", json!({}));
         }
         assert_eq!(live_stops.load(Ordering::SeqCst), 0, "the app is alive: the live goes on");
-        // the app stops asking; another program (and a call with no connection) asks every 100 ms: it ends
+        assert!(call_from(&d, &question, "live.status", json!({}))["result"]["ended"].is_null());
+        // the app stops asking; another program, a call with no connection and the same pid in another process ask
+        // every 100 ms: it ends
         let end = Instant::now() + Duration::from_secs(3);
         while live_stops.load(Ordering::SeqCst) == 0 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100));
             call_from(&d, &other, "live.status", json!({}));
+            call_from(&d, &same_pid_later, "live.status", json!({}));
             call(&d, "live.status", json!({}));
         }
         assert_eq!(live_stops.load(Ordering::SeqCst), 1, "nothing shows it: it ended");
+        let why = trf(
+            "The live ended: Kalango Cast stopped showing it (it did not ask about it for {s} s; it may have frozen)",
+            &[("s", TEST_UNSEEN.as_secs().to_string())],
+        );
+        assert_eq!(call(&d, "live.status", json!({}))["result"]["ended"], why, "its status says why");
+        let told = log.lock().unwrap().iter().any(|e| matches!(e, Event::LiveEnded { why: w } if *w == why));
+        assert!(told, "and the terminal and the app are told");
+        // a new live is not explained by the last one's end
+        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
+        assert!(call(&d, "live.status", json!({}))["result"]["ended"].is_null());
     }
 
     /// Without the person's app (the terminal, or a script the person allowed), nothing is expected to ask about the
@@ -5053,7 +5172,7 @@ mod tests {
         assert!(call(&d, "live.start", dest).get("error").is_none());
         assert!(d.core.watching.load(Ordering::Acquire), "watched all the same");
         // three times as long as the app may go without asking, many looks of the watcher
-        std::thread::sleep(LIVE_UNSEEN * 3);
+        std::thread::sleep(TEST_UNSEEN * 3);
         assert_eq!(live_stops.load(Ordering::SeqCst), 0, "no app: the live goes on");
         assert_eq!(call(&d, "live.status", json!({}))["result"]["live"][0]["state"], "live");
     }

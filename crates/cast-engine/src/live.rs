@@ -5,9 +5,9 @@
 //! drops video up to the next keyframe; one that loses its connection reconnects (1, 2, 4… up to 30 s). Neither ever
 //! slows the recording: everything here is fed with `try_send`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -109,30 +109,36 @@ impl DestShared {
     }
 }
 
-/// A body shared by the destinations; whoever drops it last gives the buffer back.
-struct Body {
-    data: Option<Vec<u8>>,
-    recycle: Option<Sender<Vec<u8>>>,
+/// The bodies the destinations share, used again once no destination holds one any more: once the pool holds as many
+/// as the queues do, a frame costs no allocation (the oldest are free first: the destinations send in order).
+#[derive(Default)]
+struct Bodies {
+    all: VecDeque<Arc<Vec<u8>>>,
 }
 
-impl Drop for Body {
-    fn drop(&mut self) {
-        if let (Some(d), Some(r)) = (self.data.take(), self.recycle.as_ref()) {
-            let _ = r.send(d);
-        }
+impl Bodies {
+    /// A pool with `n` bodies of `capacity` bytes ready (the encoder may hand several sound frames at once).
+    fn with(n: usize, capacity: usize) -> Bodies {
+        Bodies { all: (0..n).map(|_| Arc::new(Vec::with_capacity(capacity))).collect() }
     }
-}
 
-impl Body {
-    fn bytes(&self) -> &[u8] {
-        self.data.as_deref().unwrap_or(&[])
+    /// A body filled by `fill`: one only the pool holds (no destination can see it change), or a new one.
+    fn take(&mut self, fill: impl FnOnce(&mut Vec<u8>)) -> Arc<Vec<u8>> {
+        let free = self.all.iter().position(|b| Arc::strong_count(b) == 1);
+        let mut body = free.and_then(|i| self.all.remove(i)).unwrap_or_default();
+        if let Some(v) = Arc::get_mut(&mut body) {
+            v.clear();
+            fill(v);
+        }
+        self.all.push_back(body.clone());
+        body
     }
 }
 
 enum Out {
     Header { meta: Arc<Vec<u8>>, video: Arc<Vec<u8>>, audio: Option<Arc<Vec<u8>>> },
-    Video { ms: u32, key: bool, body: Arc<Body> },
-    Audio { ms: u32, body: Arc<Body> },
+    Video { ms: u32, key: bool, body: Arc<Vec<u8>> },
+    Audio { ms: u32, body: Arc<Vec<u8>> },
 }
 
 /// Messages a destination may hold (about 4 s at 60 frames and 47 AAC frames a second).
@@ -155,7 +161,12 @@ pub struct Live {
 impl Live {
     /// Starts the hub and one thread per destination. `tracks`: the recording's sound tracks (0: no sound in the live).
     /// `recycle_video`/`recycle_pcm` give the buffers back to the recorder's pools.
-    pub fn start(dests: Vec<Destination>, tracks: usize, recycle_video: Sender<Vec<u8>>, recycle_pcm: Sender<Vec<f32>>) -> Result<Live, String> {
+    pub fn start(
+        dests: Vec<Destination>,
+        tracks: usize,
+        recycle_video: SyncSender<Vec<u8>>,
+        recycle_pcm: SyncSender<Vec<f32>>,
+    ) -> Result<Live, String> {
         if dests.is_empty() {
             return Err(cast_core::tr("No destination").into());
         }
@@ -353,41 +364,105 @@ impl Mixer {
     }
 }
 
-fn hub(
-    rx: Receiver<LiveIn>,
-    mut outs: Vec<DestOut>,
+/// The live's hub: every frame and every 20 ms of sound go to each destination. Per frame it allocates nothing: the
+/// bodies come from [`Bodies`], the sound's AAC from a reused buffer, the recorder's buffers go back at once.
+struct Hub {
+    outs: Vec<DestOut>,
     tracks: usize,
-    recycle_video: Sender<Vec<u8>>,
-    recycle_pcm: Sender<Vec<f32>>,
-    stop: Arc<AtomicBool>,
-) {
-    let mut mixer = Mixer::new(tracks);
-    let mut aac = if tracks > 0 {
-        match cast_encode::aac::AacEncoder::new(128_000) {
-            Ok(a) => Some(a),
-            Err(e) => {
-                for o in &outs {
-                    *lock(&o.shared.warning) = Some(e.0.clone());
+    recycle_video: SyncSender<Vec<u8>>,
+    recycle_pcm: SyncSender<Vec<f32>>,
+    mixer: Mixer,
+    aac: Option<cast_encode::aac::AacEncoder>,
+    /// Media time of the AAC encoder's first sample.
+    audio_base_ns: Option<u64>,
+    /// Video bodies and sound bodies apart (one of each size: a reused body never has to grow).
+    video_bodies: Bodies,
+    audio_bodies: Bodies,
+    aac_frame: Vec<u8>,
+}
+
+impl Hub {
+    fn new(outs: Vec<DestOut>, tracks: usize, recycle_video: SyncSender<Vec<u8>>, recycle_pcm: SyncSender<Vec<f32>>) -> Hub {
+        let aac = if tracks > 0 {
+            match cast_encode::aac::AacEncoder::new(128_000) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    for o in &outs {
+                        *lock(&o.shared.warning) = Some(e.0.clone());
+                    }
+                    None
                 }
-                None
             }
-        }
-    } else {
-        None
-    };
-    // media time of the AAC encoder's first sample
-    let mut audio_base_ns: Option<u64> = None;
-    let mut audio_frames: Vec<(u64, Vec<u8>)> = Vec::new();
-    fn pcm_in(mixer: &mut Mixer, aac: &mut Option<cast_encode::aac::AacEncoder>, base: &mut Option<u64>, frames: &mut Vec<(u64, Vec<u8>)>) {
-        let Some(enc) = aac.as_mut() else { return };
-        mixer.ready(&mut |pts, pcm| {
-            base.get_or_insert(pts);
-            let _ = enc.push(pcm);
-        });
-        while let Some((frame, pts)) = enc.pull() {
-            frames.push((base.unwrap_or(0) + pts, frame));
+        } else {
+            None
+        };
+        Hub {
+            outs,
+            tracks,
+            recycle_video,
+            recycle_pcm,
+            mixer: Mixer::new(tracks),
+            aac,
+            audio_base_ns: None,
+            video_bodies: Bodies::default(),
+            // AAC frames are at most 1536 bytes (6144 bits a channel) and come a few at a time
+            audio_bodies: Bodies::with(32, 1600),
+            aac_frame: Vec::with_capacity(1600),
         }
     }
+
+    fn handle(&mut self, msg: LiveIn) {
+        match msg {
+            LiveIn::Header { avcc, width, height, fps, kbps } => {
+                let meta = Arc::new(flv::metadata(width, height, f64::from(fps), f64::from(kbps), self.aac.is_some()));
+                let video = Arc::new(flv::video_header(&avcc));
+                let audio = self.aac.as_ref().map(|_| Arc::new(flv::audio_header(&flv::aac_lc_config(48_000, 2))));
+                for o in &mut self.outs {
+                    o.offer(Out::Header { meta: meta.clone(), video: video.clone(), audio: audio.clone() });
+                }
+            }
+            LiveIn::Video { body, pts_ns, key } => {
+                let shared = self.video_bodies.take(|v| v.extend_from_slice(&body));
+                // the recorder's buffer goes back at once (a bounded channel: no allocation)
+                let _ = self.recycle_video.try_send(body);
+                let ms = (pts_ns / 1_000_000) as u32;
+                for o in &mut self.outs {
+                    o.offer(Out::Video { ms, key, body: shared.clone() });
+                }
+            }
+            LiveIn::Pcm { track, pts_ns, pcm } => {
+                if track < self.tracks {
+                    self.mixer.add(pts_ns, &pcm);
+                }
+                let _ = self.recycle_pcm.try_send(pcm);
+                let Some(enc) = self.aac.as_mut() else { return };
+                let base = &mut self.audio_base_ns;
+                self.mixer.ready(&mut |pts, pcm| {
+                    base.get_or_insert(pts);
+                    let _ = enc.push(pcm);
+                });
+                while let Some(pts) = enc.pull_into(&mut self.aac_frame) {
+                    let frame = &self.aac_frame;
+                    let body = self.audio_bodies.take(|v| flv::audio_frame_into(frame, v));
+                    let ms = ((self.audio_base_ns.unwrap_or(0) + pts) / 1_000_000) as u32;
+                    for o in &mut self.outs {
+                        o.offer(Out::Audio { ms, body: body.clone() });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hub(
+    rx: Receiver<LiveIn>,
+    outs: Vec<DestOut>,
+    tracks: usize,
+    recycle_video: SyncSender<Vec<u8>>,
+    recycle_pcm: SyncSender<Vec<f32>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut hub = Hub::new(outs, tracks, recycle_video, recycle_pcm);
     loop {
         // the end is seen at once, also while frames keep coming (a writer's last message can be lost on a full queue)
         if stop.load(Ordering::Acquire) {
@@ -398,40 +473,10 @@ fn hub(
             Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) => continue,
             Err(_) => break,
         };
-        match msg {
-            LiveIn::Header { avcc, width, height, fps, kbps } => {
-                let meta = Arc::new(flv::metadata(width, height, f64::from(fps), f64::from(kbps), aac.is_some()));
-                let video = Arc::new(flv::video_header(&avcc));
-                let audio = aac.as_ref().map(|_| Arc::new(flv::audio_header(&flv::aac_lc_config(48_000, 2))));
-                for o in &mut outs {
-                    o.offer(Out::Header { meta: meta.clone(), video: video.clone(), audio: audio.clone() });
-                }
-            }
-            LiveIn::Video { body, pts_ns, key } => {
-                let body = Arc::new(Body { data: Some(body), recycle: Some(recycle_video.clone()) });
-                let ms = (pts_ns / 1_000_000) as u32;
-                for o in &mut outs {
-                    o.offer(Out::Video { ms, key, body: body.clone() });
-                }
-            }
-            LiveIn::Pcm { track, pts_ns, pcm } => {
-                if track < tracks {
-                    mixer.add(pts_ns, &pcm);
-                }
-                let _ = recycle_pcm.send(pcm);
-                pcm_in(&mut mixer, &mut aac, &mut audio_base_ns, &mut audio_frames);
-                for (pts, frame) in audio_frames.drain(..) {
-                    let body = Arc::new(Body { data: Some(flv::audio_frame(&frame)), recycle: None });
-                    let ms = (pts / 1_000_000) as u32;
-                    for o in &mut outs {
-                        o.offer(Out::Audio { ms, body: body.clone() });
-                    }
-                }
-            }
-        }
+        hub.handle(msg);
     }
     // the destinations see their queues close and say goodbye
-    drop(outs);
+    drop(hub);
 }
 
 /// The metadata, the video header and the audio header (sent first on every connection).
@@ -553,12 +598,12 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                         // the live starts at a keyframe, at time 0 on this connection
                         Out::Video { ms, key, body } if sent_headers && (base_ms.is_some() || key) => {
                             let base = *base_ms.get_or_insert(ms);
-                            p.video(ms.saturating_sub(base), body.bytes())?;
-                            body.bytes().len()
+                            p.video(ms.saturating_sub(base), body.as_slice())?;
+                            body.as_slice().len()
                         }
                         Out::Audio { ms, body } if base_ms.is_some_and(|b| ms >= b) => {
-                            p.audio(ms - base_ms.unwrap_or(0), body.bytes())?;
-                            body.bytes().len()
+                            p.audio(ms - base_ms.unwrap_or(0), body.as_slice())?;
+                            body.as_slice().len()
                         }
                         _ => 0,
                     };
@@ -609,8 +654,8 @@ mod tests {
     /// queue).
     #[test]
     fn the_hub_ends_while_frames_keep_coming() {
-        let (rv, _) = mpsc::channel();
-        let (rp, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (rp, _) = mpsc::sync_channel(1);
         let dest = Destination { name: "Nada".into(), url: "rtmp://127.0.0.1:1/live".into(), key: "k".into() };
         let live = Live::start(vec![dest], 0, rv, rp).unwrap();
         let tap = live.tap();
@@ -729,8 +774,8 @@ mod tests {
 
     #[test]
     fn keys_and_addresses_are_checked_and_the_key_is_never_shown() {
-        let (rv, _) = mpsc::channel();
-        let (rp, _) = mpsc::channel();
+        let (rv, _) = mpsc::sync_channel(1);
+        let (rp, _) = mpsc::sync_channel(1);
         let d = |url: &str, key: &str| Destination { name: "YouTube".into(), url: url.into(), key: key.into() };
         assert!(Live::start(vec![d("rtmp://a/live", "")], 0, rv.clone(), rp.clone()).is_err());
         assert!(Live::start(vec![d("rtmp://a/live", "a b")], 0, rv.clone(), rp.clone()).is_err());
@@ -739,12 +784,61 @@ mod tests {
         assert!(!format!("{:?}", d("rtmp://a/live", "secret-key")).contains("secret-key"));
     }
 
+    /// Per frame of video and 20 ms of sound, once warm, the hub allocates nothing (the AAC encoder's own buffers are
+    /// GStreamer's, out of this count).
+    #[test]
+    fn the_hub_allocates_nothing_per_frame() {
+        for tracks in [0, 1] {
+            let (made, got, aac) = hub_allocations(tracks);
+            assert!(got >= 2000, "every frame reached both destinations: {got}");
+            assert_eq!(made, 0, "allocations in 1000 frames of video and {tracks} sound tracks (AAC encoder there: {aac})");
+        }
+    }
+
+    /// The allocations the hub makes in 1000 frames once warm, the messages the destinations got, and whether the AAC
+    /// encoder was there.
+    fn hub_allocations(tracks: usize) -> (u64, usize, bool) {
+        let (rv, back_v) = mpsc::sync_channel(64);
+        let (rp, back_p) = mpsc::sync_channel(64);
+        let (mut queues, mut outs) = (Vec::new(), Vec::new());
+        for _ in 0..2 {
+            let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
+            outs.push(DestOut { tx, skip_to_key: false, shared: Arc::new(DestShared::default()) });
+            queues.push(rx);
+        }
+        let mut hub = Hub::new(outs, tracks, rv, rp);
+        let aac = hub.aac.is_some();
+        let (mut video, mut pcm) = (vec![0x27u8; 30_000], vec![0.1f32; SLOT_SAMPLES]);
+        // a frame of video and 20 ms of sound; the recorder takes its buffers back (its pools), and each destination
+        // sends what it got (dropping it): how many messages the destinations got
+        let mut frame = |hub: &mut Hub, k: u64| {
+            hub.handle(LiveIn::Video { body: std::mem::take(&mut video), pts_ns: k * 20_000_000, key: k.is_multiple_of(50) });
+            hub.handle(LiveIn::Pcm { track: 0, pts_ns: k * 20_000_000, pcm: std::mem::take(&mut pcm) });
+            video = back_v.try_recv().expect("the video buffer came back");
+            pcm = back_p.try_recv().expect("the sound buffer came back");
+            queues.iter().map(|q| q.try_iter().count()).sum::<usize>()
+        };
+        // warm: 300 frames, and the encoder's first frames out (it runs on its own thread)
+        let mut k = 0;
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while k < 300 || (aac && hub.aac.as_ref().is_some_and(|a| a.config().is_none()) && std::time::Instant::now() < until) {
+            frame(&mut hub, k);
+            k += 1;
+            if k >= 300 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let before = crate::counting::allocations();
+        let got: usize = (k..k + 1000).map(|k| frame(&mut hub, k)).sum();
+        (crate::counting::allocations() - before, got, aac)
+    }
+
     #[test]
     fn a_full_destination_waits_for_the_next_keyframe() {
         let (tx, rx) = mpsc::sync_channel::<Out>(2);
         let shared = Arc::new(DestShared::default());
         let mut o = DestOut { tx, skip_to_key: false, shared: shared.clone() };
-        let body = || Arc::new(Body { data: Some(vec![1]), recycle: None });
+        let body = || Arc::new(vec![1u8]);
         o.offer(Out::Video { ms: 0, key: true, body: body() });
         o.offer(Out::Video { ms: 16, key: false, body: body() });
         o.offer(Out::Video { ms: 33, key: false, body: body() });
@@ -760,12 +854,16 @@ mod tests {
 
     #[test]
     fn a_shared_body_comes_back_once_everyone_is_done() {
-        let (tx, rx) = mpsc::channel();
-        let b = Arc::new(Body { data: Some(vec![7; 100]), recycle: Some(tx) });
-        let b2 = b.clone();
-        drop(b);
-        assert!(rx.try_recv().is_err());
-        drop(b2);
-        assert_eq!(rx.try_recv().unwrap().len(), 100);
+        let mut bodies = Bodies::default();
+        let first = bodies.take(|v| v.extend_from_slice(&[7; 100]));
+        let held = first.clone();
+        drop(first);
+        let second = bodies.take(|v| v.extend_from_slice(&[8; 10]));
+        assert_eq!(held.as_slice(), &[7; 100][..], "a body a destination still holds never changes");
+        assert!(!Arc::ptr_eq(&held, &second));
+        drop((held, second));
+        let third = bodies.take(|v| v.push(9));
+        assert_eq!(third.as_slice(), &[9]);
+        assert_eq!(bodies.all.len(), 2, "the free one was used again, not a new one");
     }
 }
