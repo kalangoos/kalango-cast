@@ -7,7 +7,7 @@
 
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
@@ -125,9 +125,21 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
     if ends_finished(&f) {
         return Err(refuse(cast_core::tr("the recording is already finished")));
     }
-    // fragments whole in the file but not yet published (the process stopped between its data and its index) count
-    let video = inspect_open(&f, true)?.video().map(|v| v.id);
-    publish_whole_pending(&f, video)?;
+    // nothing is written before the file is known to be a recording of ours that did not finish
+    let first = inspect_open(&f, true)?;
+    let ours_unfinished = first.is_ours() && !first.has_mfra && (first.is_unfinished() || first.tail_bytes > 0);
+    if !ours_unfinished {
+        return Err(refuse(cast_core::tr("not an unfinished Kalango Cast recording")));
+    }
+    // fragments whole and real in the file but not yet published (the process stopped between its data and its index)
+    // are published (checked first, read-only; anything that does not fit stays the tail and is cut)
+    let pending = whole_pending(&f, &first)?;
+    for at in &pending {
+        f.write_all_at(b"moof", at + 4)?;
+    }
+    if !pending.is_empty() {
+        f.sync_data()?;
+    }
     let i = inspect_open(&f, true)?;
     if !i.is_unfinished() {
         return Err(refuse(cast_core::tr("not an unfinished Kalango Cast recording")));
@@ -138,15 +150,8 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
     if i.tail_bytes > 0 {
         let d = keep_folder(keep_dir)?;
         let name = format!("{}.cauda", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-        let (mut out, at) = create_kept(&d, keep_dir, &name)?;
-        let mut buf = vec![0u8; 4 << 20];
-        let mut pos = good;
-        while pos < len {
-            let n = ((len - pos) as usize).min(buf.len());
-            f.read_exact_at(&mut buf[..n], pos)?;
-            out.write_all(&buf[..n])?;
-            pos += n as u64;
-        }
+        let (out, at) = create_kept(&d, keep_dir, &name)?;
+        copy_tail(&f, good, len, &out)?;
         out.sync_all()?;
         kept = Some(at);
         f.set_len(good)?;
@@ -196,17 +201,19 @@ fn children(b: &[u8], from: usize) -> Option<Vec<([u8; 4], usize, usize)>> {
 
 /// The sample sizes of a fragment index as the writer makes it (`mfhd` then `traf`s of `tfhd`, `tfdt` and one `trun`
 /// with duration, size and flags per sample), each with its track; with its sequence number. None when it is not one.
-/// A fragment index read back: its sequence number, and per track its id and its samples' sizes.
-type FragmentSizes = (u32, Vec<(u32, Vec<u32>)>);
+/// A fragment index read back: its sequence number, and per track its id and its samples' (size, flags).
+type FragmentSamples = (u32, Vec<(u32, Vec<(u32, u32)>)>);
 
-fn writer_fragment(b: &[u8]) -> Option<FragmentSizes> {
+/// The samples of a fragment index as the writer makes it (`mfhd` then `traf`s of `tfhd`, `tfdt` and one `trun` with
+/// duration, size and flags per sample), each with its track; with its sequence number. None when it is not one.
+fn writer_fragment(b: &[u8]) -> Option<FragmentSamples> {
     let kids = children(b, 8)?;
     let (mut seq, mut trafs) = (None, Vec::new());
     for (t, start, end) in kids {
         match &t {
             b"mfhd" => seq = be32(&b[..end], start + 4),
             b"traf" => {
-                let (mut track, mut sizes) = (None, None);
+                let (mut track, mut samples) = (None, None);
                 for (k, s, e) in children(&b[..end], start)? {
                     match &k {
                         b"tfhd" => track = be32(&b[..e], s + 4),
@@ -220,12 +227,17 @@ fn writer_fragment(b: &[u8]) -> Option<FragmentSizes> {
                             if first + n * 12 != e {
                                 return None;
                             }
-                            sizes = Some((0..n).map(|k| be32(&b[..e], first + k * 12 + 4)).collect::<Option<Vec<u32>>>()?);
+                            samples = Some(
+                                (0..n)
+                                    .map(|k| Some((be32(&b[..e], first + k * 12 + 4)?, be32(&b[..e], first + k * 12 + 8)?)))
+                                    .collect::<Option<Vec<(u32, u32)>>>()?,
+                            );
                         }
-                        _ => {}
+                        b"tfdt" => {}
+                        _ => return None,
                     }
                 }
-                trafs.push((track?, sizes?));
+                trafs.push((track?, samples?));
             }
             _ => return None,
         }
@@ -233,69 +245,159 @@ fn writer_fragment(b: &[u8]) -> Option<FragmentSizes> {
     Some((seq?, trafs)).filter(|(_, t)| !t.is_empty())
 }
 
-/// Publishes the fragments whose data reached the file whole but whose index did not get published: the writer puts
-/// a fragment's index out as `free`, then its data, syncs, and only then renames it `moof`; a process stopped and
-/// killed in between (a frozen service) left a whole fragment unpublished, and a recovery that cut it as a "torn tail"
-/// lost real seconds (round 23: 4 s down to 0). A `free` right after the published fragments is published here only
-/// when it is such an index (the writer's form, the next sequence number) whose `mdat` follows at once and is whole in
-/// the file with exactly the sizes it lists, and whose video samples each start with a NAL length that fits (data
-/// that is really there, not zeros). Returns how many were published. The rest stays the tail.
-fn publish_whole_pending(f: &File, video: Option<u32>) -> io::Result<u32> {
+/// The largest fragment index looked at (the writer's are a few kB), and the largest media data of one fragment (the
+/// writer flushes before 48 MB): anything larger is no fragment of ours and is never read whole.
+const MAX_INDEX: u64 = 1 << 20;
+const MAX_FRAGMENT_DATA: u64 = 64 << 20;
+/// At most this many unpublished fragments are looked at (the writer leaves one at most; a few are tolerated).
+const MAX_PENDING: usize = 4;
+
+/// The writer's sample flags.
+const SYNC: u32 = 0x0200_0000;
+const NON_SYNC: u32 = 0x0101_0000;
+
+/// Whether `sample` is a whole video access unit as the writer stores it for `codec`: NAL units each with a 4-byte
+/// length, the lengths covering the sample exactly, every NAL header valid (forbidden bit clear, a type the encoder
+/// makes, HEVC layer 0), and a sync sample holds an IDR/IRAP picture.
+fn whole_access_unit(sample: &[u8], codec: &str, sync: bool) -> bool {
+    let hevc = matches!(codec, "hvc1" | "hev1");
+    let mut at = 0usize;
+    let (mut nals, mut irap) = (0, false);
+    while at < sample.len() {
+        let Some(len) = sample.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize) else { return false };
+        let Some(nal) = sample.get(at + 4..at + 4 + len).filter(|n| !n.is_empty()) else { return false };
+        if nal[0] & 0x80 != 0 {
+            return false;
+        }
+        if hevc {
+            let t = (nal[0] >> 1) & 0x3f;
+            let layer = ((nal[0] & 1) << 5) | (nal.get(1).copied().unwrap_or(0) >> 3);
+            let tid = nal.get(1).map_or(0, |b| b & 7);
+            if t > 40 || layer != 0 || tid == 0 {
+                return false;
+            }
+            irap |= (16..=21).contains(&t);
+        } else {
+            let t = nal[0] & 0x1f;
+            if t == 0 || t > 20 {
+                return false;
+            }
+            irap |= t == 5;
+        }
+        nals += 1;
+        at += 4 + len;
+    }
+    nals > 0 && at == sample.len() && (!sync || irap)
+}
+
+/// The unpublished fragments of a recording of ours that are whole and real, by the offset of their index: the writer
+/// puts a fragment's index out as `free`, then its data, syncs, and only then renames it `moof`; a process stopped and
+/// killed in between leaves a whole fragment that would be cut as a "torn tail" (round 23: 4 s lost). Read-only: nothing
+/// is written here. A `free` right after the published fragments counts only when every check holds:
+/// - its index is the writer's form, not larger than [`MAX_INDEX`], with the next sequence number;
+/// - every track it names is a track of the file, each once, with the writer's sample flags;
+/// - the `mdat` right after it is whole in the file, not larger than [`MAX_FRAGMENT_DATA`], and exactly the sizes listed;
+/// - every video sample is a whole access unit ([`whole_access_unit`]: holes of a sparse file and random data fail) and
+///   every sound sample is at least one byte.
+///
+/// The first one that does not stops the look: it and what follows stay the tail.
+fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
     let len = f.metadata()?.len();
-    let (mut at, mut seq, mut published) = (0u64, 0u32, 0u32);
-    // past the header boxes and the published fragments, to the first one that is not
+    let (mut at, mut seq, mut found) = (0u64, 0u32, Vec::new());
     while let Some((size, t)) = box_at(f, at, len) {
         match &t {
-            b"moof" => {
+            b"moof" if found.is_empty() => {
+                if size > MAX_INDEX {
+                    return Ok(found);
+                }
                 let mut b = vec![0u8; size as usize];
                 f.read_exact_at(&mut b, at)?;
                 match writer_fragment(&b) {
                     Some((n, _)) => seq = n,
-                    None => return Ok(published),
+                    None => return Ok(found),
                 }
             }
             b"free" => {
-                let Some((mdat_size, kind)) = box_at(f, at + size, len) else { return Ok(published) };
-                if &kind != b"mdat" {
-                    return Ok(published);
+                if size > MAX_INDEX || found.len() >= MAX_PENDING {
+                    return Ok(found);
                 }
-                if size > 1 << 20 {
-                    return Ok(published);
+                let Some((mdat_size, kind)) = box_at(f, at + size, len) else { return Ok(found) };
+                if &kind != b"mdat" || mdat_size - 8 > MAX_FRAGMENT_DATA {
+                    return Ok(found);
                 }
                 let mut b = vec![0u8; size as usize];
                 f.read_exact_at(&mut b, at)?;
-                let Some((n, trafs)) = writer_fragment(&b) else { return Ok(published) };
-                let total: u64 = trafs.iter().flat_map(|(_, s)| s.iter()).map(|x| u64::from(*x)).sum();
-                if n != seq + 1 || total + 8 != mdat_size {
-                    return Ok(published);
+                let Some((n, trafs)) = writer_fragment(&b) else { return Ok(found) };
+                let total: u64 = trafs.iter().flat_map(|(_, s)| s.iter()).map(|(sz, _)| u64::from(*sz)).sum();
+                let mut ids: Vec<u32> = trafs.iter().map(|(t, _)| *t).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                if n != seq + 1 || total + 8 != mdat_size || ids.len() != trafs.len() {
+                    return Ok(found);
                 }
-                // the video samples (laid out after the tracks before them) each start with a NAL length that fits
-                let mut data_at = at + size + 8;
-                for (track, sizes) in &trafs {
-                    for sz in sizes {
-                        if Some(*track) == video {
-                            let mut l = [0u8; 4];
-                            f.read_exact_at(&mut l, data_at)?;
-                            let nal = u64::from(u32::from_be_bytes(l));
-                            if *sz < 5 || nal == 0 || nal + 4 > u64::from(*sz) {
-                                return Ok(published);
-                            }
+                let mut data = vec![0u8; total as usize];
+                f.read_exact_at(&mut data, at + size + 8)?;
+                let mut pos = 0usize;
+                for (track, samples) in &trafs {
+                    let Some(info) = i.tracks.iter().find(|t| t.id == *track) else { return Ok(found) };
+                    for (sz, flags) in samples {
+                        let sample = &data[pos..pos + *sz as usize];
+                        pos += *sz as usize;
+                        let ok = match info.handler.as_str() {
+                            "vide" => matches!(*flags, SYNC | NON_SYNC) && whole_access_unit(sample, &info.codec, *flags == SYNC),
+                            "soun" => *flags == SYNC && !sample.is_empty(),
+                            _ => false,
+                        };
+                        if !ok {
+                            return Ok(found);
                         }
-                        data_at += u64::from(*sz);
                     }
                 }
-                f.write_all_at(b"moof", at + 4)?;
-                f.sync_data()?;
+                found.push(at);
                 seq = n;
-                published += 1;
                 at += size + mdat_size;
                 continue;
             }
+            b"moof" => return Ok(found),
             _ => {}
         }
         at += size;
     }
-    Ok(published)
+    Ok(found)
+}
+
+/// The most of a torn tail kept, in bytes actually stored (a real tail is one fragment at most: the writer flushes before
+/// 48 MB).
+const MAX_KEPT: u64 = 64 << 20;
+
+/// Copies `f`'s bytes from `from` to `to` into `out` (at the same offsets from `from`), its holes left holes (a sparse
+/// file's 4 GB of nothing is not 4 GB written: round 24) and at most [`MAX_KEPT`] bytes of data; `out` has the tail's
+/// length (holes after what was kept).
+fn copy_tail(f: &File, from: u64, to: u64, out: &File) -> io::Result<()> {
+    let mut buf = vec![0u8; 4 << 20];
+    let (mut pos, mut kept) = (from, 0u64);
+    while pos < to && kept < MAX_KEPT {
+        // SAFETY: lseek on a descriptor we own; SEEK_DATA/SEEK_HOLE only move its offset (reads here are positional)
+        let data = unsafe { libc::lseek(f.as_raw_fd(), pos as libc::off_t, libc::SEEK_DATA) };
+        if data < 0 {
+            // ENXIO: no data after `pos` (the rest is a hole)
+            break;
+        }
+        let data = data as u64;
+        // SAFETY: as above
+        let hole = unsafe { libc::lseek(f.as_raw_fd(), data as libc::off_t, libc::SEEK_HOLE) };
+        let end = if hole < 0 { to } else { (hole as u64).min(to) };
+        let mut at = data;
+        while at < end && kept < MAX_KEPT {
+            let n = ((end - at) as usize).min(buf.len()).min((MAX_KEPT - kept) as usize);
+            f.read_exact_at(&mut buf[..n], at)?;
+            out.write_all_at(&buf[..n], at - from)?;
+            at += n as u64;
+            kept += n as u64;
+        }
+        pos = end;
+    }
+    out.set_len(to - from)
 }
 
 /// Whether `i` is a recording of ours in which nothing was recorded and that was never finished: only its header (a
