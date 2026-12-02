@@ -71,8 +71,11 @@ não foram olhados durante o ajuste:
 - **Fala** (o pedaço vai ao modelo de voz): um trecho de pelo menos 250 ms que começa em probabilidade 0,5 e acaba
   abaixo de 0,35 — o `get_speech_timestamps` do pacote com `threshold = 0.5` e `min_speech_duration_ms = 250`.
 - **Certeza**: um trecho de 250 ms em 0,95 ou mais.
-- **Voz**: o tempo em que a probabilidade fica em 0,3 ou mais (fala num salão, ou longe, fica entre 0,3 e 0,5; um bipe
-  quase nunca chega lá).
+- **Voz**: do primeiro passo de 32 ms em 0,3 ou mais ao último (fala num salão, ou longe, fica entre 0,3 e 0,5 e
+  mergulha abaixo entre as palavras; um bipe quase nunca chega lá).
+- **Ganho antes do detector**: o Silero ouve níveis; um pedaço baixo (longe do microfone, ganho baixo) é levado com
+  seus 32 ms mais altos a −20 dBFS, no máximo +30 dB, e nunca tanto que o décimo mais baixo (o ruído da sala) passe de
+  −50 dBFS. O modelo de voz recebe o pedaço como veio.
 - **Silêncio** (pré-filtro barato): se os 32 ms mais altos do pedaço ficam abaixo de −70 dBFS (microfone mudo), o
   detector nem roda. Nos 2 269 pedaços medidos nenhum que o detector deixaria passar estava abaixo disso.
 
@@ -162,6 +165,30 @@ texto inventado: o detector a ouve como fala e o modelo escreve palavras numa l�
 
 De ponta a ponta (o mkmic.py do crítico: o som de carregador do KDE 4 vezes no microfone, entre falas), duas vezes:
 nenhuma deixa durante os sons (antes: "Obrigado." ×2, e "Obrigado." ×2 + "RKA4JL –").
+
+### Rodada 10: fala baixa e fala de sala
+
+O 10º crítico mediu que a fala baixa se perdia no portão (de 18 pedaços que o modelo legenda limpos: −40 dBFS 16,
+−45 dBFS 14, −50 dBFS 13, −55 dBFS 2 de 6; o "−50 dBFS 27 de 28" acima vale para o h8b, de fala mais cheia) e que o
+limite de palavras derrubava frases certas quando o detector subestimava a voz (sala, fala baixa). Com o ganho e a voz
+medida de ponta a ponta (modelo real, pt/en; antes = rodada 9):
+
+| Conjunto | Antes | Agora |
+|---|---|---|
+| r10, os 18 trechos a −40, −45 e −50 dBFS (54) | legendas 42 / 43 | **54 / 54** |
+| r10, sala RT60 0,8 e 1,5 s, música, ruído (126) | 82 / 81 | 83 / 82 |
+| r10, condições extremas (69) | 27 / 26 | 33 / 34 |
+| r10, não fala nova (36) | 0 / 0 falsas | 0 / 0 |
+| r9, não fala (239) | 0 / 0 falsas | 0 / 0 (passam o portão 43 → 51) |
+| r9, fala (227) | 223 / 174 | 224 / 175 |
+| h9 (183 / 233) | 0 / 2 falsas; 211 / 211 | 0 / 2 falsas; 212 / 212 |
+| h8b (155 / 235) | 0 / 0 falsas; 229 / 230 | 0 / 0 falsas; 230 / 231 |
+| r8 (385 / 349) | 0 / 4 falsas; 339 / 328 | 0 / 5 falsas; 339 / 328 |
+
+O que ainda se perde (as condições extremas do r10): sala enorme (RT60 2,5 s) 1 de 7 passa o portão e dá 1 legenda;
+sussurro LPC 5 de 11 passam e dão 4 (pt) / 5 (en); "Próximo." numa sala grande vem certo, mas, com uma ou duas
+palavras e o detector sem certeza, não vira legenda (abrir isso traria de volta o "Obrigado." dos sons). A fala abaixo
+de −55 dBFS não foi medida de novo nesta rodada.
 
 ## 4. Custo
 

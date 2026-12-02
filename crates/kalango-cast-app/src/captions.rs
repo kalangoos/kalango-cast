@@ -110,7 +110,8 @@ pub struct Hearing {
     pub speech_ms: u32,
     /// Milliseconds of speech the detector is sure of ([`SURE_THRESHOLD`]).
     pub sure_ms: u32,
-    /// Milliseconds of a voice at all ([`VOICE_THRESHOLD`], every 32 ms step at it or over).
+    /// Milliseconds of a voice at all: from the first 32 ms step at [`VOICE_THRESHOLD`] or over to the last (in a big
+    /// room, or quiet, the steps in between dip under it while the person goes on speaking).
     pub voice_ms: u32,
 }
 
@@ -166,11 +167,43 @@ impl Gate {
             return Hearing::default();
         }
         self.runs += 1;
+        // quiet speech (far from the microphone, a low gain) is brought up for the detector, which hears levels: the
+        // loudest 32 ms to -20 dBFS, at most +30 dB, and never so much that the quietest tenth (the room's noise)
+        // passes -50 dBFS
+        let gain_db = level_gain_db(&self.mono);
+        if gain_db > 0.0 {
+            let k = 10f32.powf(gain_db / 20.0);
+            self.mono.iter_mut().for_each(|x| *x = (*x * k).clamp(-1.0, 1.0));
+        }
         if self.vad.probabilities(&self.mono, &mut self.probabilities).is_err() {
             return Hearing::default();
         }
         Hearing::of(&self.probabilities)
     }
+}
+
+/// The gain (dB) that brings a quiet piece (16 kHz mono) up for the detector: its loudest 32 ms to -20 dBFS, at most
+/// +30 dB, and never past -50 dBFS for its quietest tenth (the room's noise is not made loud). 0 for loud pieces.
+fn level_gain_db(mono: &[f32]) -> f32 {
+    let mut db: Vec<f32> = mono
+        .as_chunks::<{ cast_vad::FRAME }>()
+        .0
+        .iter()
+        .map(|f| 10.0 * (f.iter().map(|x| x * x).sum::<f32>() / f.len() as f32).max(1e-20).log10())
+        .collect();
+    if db.is_empty() {
+        return 0.0;
+    }
+    db.sort_by(f32::total_cmp);
+    let (floor, loudest) = (db[db.len() / 10], db[db.len() - 1]);
+    (-20.0 - loudest).clamp(0.0, 30.0).min((-50.0 - floor).max(0.0))
+}
+
+/// Steps from the first at [`VOICE_THRESHOLD`] or over to the last (0: none).
+fn voice_span(probabilities: &[f32]) -> u32 {
+    let first = probabilities.iter().position(|p| *p >= VOICE_THRESHOLD);
+    let last = probabilities.iter().rposition(|p| *p >= VOICE_THRESHOLD);
+    first.zip(last).map_or(0, |(a, b)| (b - a + 1) as u32)
 }
 
 impl Hearing {
@@ -179,7 +212,7 @@ impl Hearing {
         Hearing {
             speech_ms: cast_vad::speech_ms(probabilities, SPEECH_THRESHOLD, SPEECH_MIN_MS),
             sure_ms: cast_vad::speech_ms(probabilities, SURE_THRESHOLD, SURE_MIN_MS),
-            voice_ms: probabilities.iter().filter(|p| **p >= VOICE_THRESHOLD).count() as u32 * cast_vad::FRAME_MS,
+            voice_ms: voice_span(probabilities) * cast_vad::FRAME_MS,
         }
     }
 }
@@ -1195,6 +1228,11 @@ mod tests {
         assert_eq!(Hearing::of(&steps(0.94, 20)).sure_ms, 0, "under 0,95: not sure");
         assert_eq!(Hearing::of(&steps(0.29, 20)).voice_ms, 0);
         assert_eq!(Hearing::of(&steps(0.3, 20)).voice_ms, 640);
+        // a voice that dips in a big room: from its first step to its last
+        let mut dips = steps(0.1, 30);
+        dips[3] = 0.9;
+        dips[14] = 0.35;
+        assert_eq!(Hearing::of(&dips).voice_ms, 12 * 32);
     }
 
     /// A silent piece (a muted microphone) is not even given to the detector; one channel of speech is speech.
@@ -1211,6 +1249,21 @@ mod tests {
         let right: Vec<f32> = speech().as_chunks::<2>().0.iter().flat_map(|c| [0.0, c[1]]).collect();
         let h = gate.hear(&right);
         assert!(h.is_speech() && h.is_sure(), "{h:?}");
+    }
+
+    /// The gain before the detector: a quiet piece is brought to -20 dBFS (at most +30 dB), never past -50 dBFS for
+    /// its quietest tenth; a loud one is left as it is; quiet noise made louder is still not speech.
+    #[test]
+    fn quiet_pieces_are_brought_up_for_the_detector() {
+        let frames = |db: &[f32]| -> Vec<f32> { db.iter().flat_map(|d| vec![10f32.powf(d / 20.0); cast_vad::FRAME]).collect() };
+        assert_eq!(level_gain_db(&frames(&[-20.0; 10])), 0.0, "loud already");
+        assert!((level_gain_db(&frames(&[-90.0, -90.0, -90.0, -90.0, -90.0, -90.0, -90.0, -90.0, -90.0, -45.0])) - 25.0).abs() < 0.01);
+        assert!((level_gain_db(&frames(&[-90.0; 9].iter().copied().chain([-60.0]).collect::<Vec<_>>())) - 30.0).abs() < 0.01, "at most +30 dB");
+        assert!((level_gain_db(&frames(&[-62.0; 10].iter().copied().chain([-45.0]).collect::<Vec<_>>())) - 12.0).abs() < 0.01, "the noise floor");
+        assert_eq!(level_gain_db(&[]), 0.0);
+        let mut gate = Gate::new().unwrap();
+        let quiet_noise: Vec<f32> = noise(3, true).iter().map(|x| x * 0.003).collect();
+        assert!(!gate.hear(&quiet_noise).is_speech(), "quiet pink noise, brought up: still not speech");
     }
 
     /// Music, noise, a tremolo, two notes beating, long sounds or a tone and a hiss in turn are not speech.
@@ -1275,6 +1328,17 @@ mod tests {
         let peak = sp.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         let quiet: Vec<f32> = sp.iter().map(|x| x / peak * 10f32.powf(-55.0 / 20.0) * 4.0).collect();
         says(&quiet, "quiet");
+        // quieter still: its loudest at -50 to -66 dBFS (far from the microphone), brought up for the detector
+        for db in [-50.0f32, -55.0, -62.0, -66.0] {
+            let rms = sp
+                .as_chunks::<{ 3 * CHANNELS * cast_vad::FRAME }>()
+                .0
+                .iter()
+                .map(|f| (f.iter().map(|x| x * x).sum::<f32>() / f.len() as f32).sqrt())
+                .fold(0.0f32, f32::max);
+            let low: Vec<f32> = sp.iter().map(|x| x / rms * 10f32.powf(db / 20.0)).collect();
+            says(&low, &format!("loudest at {db} dBFS"));
+        }
     }
 
     /// The .vtt of a recording never replaces one Kalango Cast did not write (the person's, another program's).
