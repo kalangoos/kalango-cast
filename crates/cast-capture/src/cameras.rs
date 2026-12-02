@@ -4,15 +4,19 @@
 //!
 //! A node is a device's only on what its program cannot forge, all set by the PipeWire server: the node and the V4L2
 //! or libcamera video device it names (`device.id`) were made by the same client (`client.id`), and that client is
-//! the session manager: its process (`pipewire.sec.pid`) runs the `wireplumber` or `pipewire-media-session` binary,
-//! it is not sandboxed (`pipewire.access` "unrestricted") and, when several such clients exist (WirePlumber has more
-//! than one), it is the one that also made the other devices (the sound cards). A program that names a real device in
-//! its own node, or exports a video device of its own and a node on it, is a program's camera, and the person is told
-//! so.
+//! the session manager: its process (`pipewire.sec.pid`) runs the system's `/usr/bin/wireplumber` or
+//! `/usr/bin/pipewire-media-session` (the whole resolved path of `/proc/<pid>/exe`, " (deleted)" after an upgrade
+//! allowed; the file root's and writable by root alone; the process the person's own), it is not sandboxed
+//! (`pipewire.access` "unrestricted") and, when it has several clients (WirePlumber has more than one), it is the one
+//! that also made the other devices (the sound cards). A copy of the binary named `wireplumber` somewhere else is no
+//! session manager. When more than one process claims to be one (a binary of that name), or another unsandboxed client
+//! made a camera's video device, none is trusted: every camera is labelled a program's. A program that names a real
+//! device in its own node, or exports a video device of its own and a node on it, is a program's camera, and the person
+//! is told so.
 //!
-//! What this cannot tell apart: a program of the same user that starts the session manager's own binary with a script
-//! of its own (and no other session manager runs, or it also takes the sound cards) is trusted like the real one. The
-//! label is the person's information, never a permission: every camera, a device's or a program's, is asked about.
+//! What this cannot tell apart: a program of the same user that starts the system's own session manager binary with a
+//! script of its own, while no other session manager runs, is trusted like the real one. The label is the person's
+//! information, never a permission: every camera, a device's or a program's, is asked about.
 //!
 //! **A camera is one node, by its serial.** Several nodes may share a `node.name`: the one the person approves is
 //! resolved once, when they are asked (refused when the name is not one camera's), and its capture is linked to that
@@ -163,32 +167,86 @@ fn client_info<'a>(id: u32, get: impl Fn(&str) -> Option<&'a str>) -> ClientInfo
     ClientInfo { id, pid: get("pipewire.sec.pid").and_then(|p| p.parse().ok()), unrestricted: get("pipewire.access") == Some("unrestricted") }
 }
 
-/// The session managers' binaries.
+/// The session managers' binaries, by name (what a process claims to be) and where the system keeps them.
 const SESSION_MANAGERS: [&str; 2] = ["wireplumber", "pipewire-media-session"];
+const SESSION_MANAGER_PATHS: [&str; 2] = ["/usr/bin/wireplumber", "/usr/bin/pipewire-media-session"];
 
-/// The binary process `pid` runs (`/proc/<pid>/exe`), by name.
-fn exe_name(pid: u32) -> Option<String> {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    Some(exe.file_name()?.to_string_lossy().into_owned())
+/// What the binary a process runs is, as the kernel tells it (`/proc/<pid>/exe`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Exe {
+    /// Its whole resolved path (" (deleted)" after it when the file was replaced since).
+    pub path: String,
+    /// The file is root's and nobody else may write it.
+    pub root_only: bool,
+    /// The process's user.
+    pub uid: u32,
 }
 
-/// The client trusted as the session manager (see the module's notes), if one can be told: of the unsandboxed clients
-/// whose process runs a session manager's binary (`exe_of`), the only one, or else the only one that made a device
-/// that is no camera's (the sound cards). None when it cannot be told: then no camera is a device's.
-fn session_manager(clients: &[ClientInfo], devices: &[DeviceInfo], exe_of: impl Fn(u32) -> Option<String>) -> Option<u32> {
-    let managers: Vec<u32> = clients
+impl Exe {
+    /// Its path without the kernel's " (deleted)".
+    fn file(&self) -> &str {
+        self.path.strip_suffix(" (deleted)").unwrap_or(&self.path)
+    }
+
+    /// Whether it says it is a session manager (its file's name).
+    fn claims(&self) -> bool {
+        std::path::Path::new(self.file()).file_name().and_then(|n| n.to_str()).is_some_and(|n| SESSION_MANAGERS.contains(&n))
+    }
+
+    /// Whether it is the system's session manager, run by `uid`.
+    fn trusted(&self, uid: u32) -> bool {
+        SESSION_MANAGER_PATHS.contains(&self.file()) && self.root_only && self.uid == uid
+    }
+}
+
+/// The binary process `pid` runs (its file read through `/proc/<pid>/exe`: the very one it runs, replaced or not).
+pub(crate) fn exe_of(pid: u32) -> Option<Exe> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?.to_string_lossy().into_owned();
+    let file = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+    Some(Exe { path, root_only: file.uid() == 0 && file.mode() & 0o022 == 0, uid })
+}
+
+/// The person's user (the owner of this process).
+fn my_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX)
+}
+
+/// The client trusted as the session manager (see the module's notes), if one can be told: the unsandboxed clients
+/// whose process claims to be a session manager (`exe_of`) must all be one process, the system's binary run by `uid`;
+/// of its clients, the only one, or else the only one that made a device that is no camera's (the sound cards); and no
+/// other unsandboxed client made a camera's video device. None when it cannot be told: then no camera is a device's.
+fn session_manager(clients: &[ClientInfo], devices: &[DeviceInfo], exe_of: impl Fn(u32) -> Option<Exe>, uid: u32) -> Option<u32> {
+    let claims: Vec<(u32, u32, bool)> = clients
         .iter()
-        .filter(|c| c.unrestricted && c.pid.and_then(&exe_of).is_some_and(|e| SESSION_MANAGERS.contains(&e.as_str())))
-        .map(|c| c.id)
+        .filter(|c| c.unrestricted)
+        .filter_map(|c| {
+            let pid = c.pid?;
+            let e = exe_of(pid)?;
+            e.claims().then(|| (c.id, pid, e.trusted(uid)))
+        })
         .collect();
-    if let [one] = managers.as_slice() {
-        return Some(*one);
+    let pid = claims.first()?.1;
+    // two processes claiming it, or one that is not the system's binary: nobody is trusted
+    if claims.iter().any(|(_, p, trusted)| *p != pid || !trusted) {
+        return None;
     }
-    let with_other_devices: Vec<u32> = managers.into_iter().filter(|m| devices.iter().any(|d| d.client_id == Some(*m) && !d.camera)).collect();
-    match with_other_devices.as_slice() {
-        [one] => Some(*one),
-        _ => None,
+    let managers: Vec<u32> = claims.iter().map(|(id, _, _)| *id).collect();
+    let manager = match managers.as_slice() {
+        [one] => *one,
+        _ => match managers.iter().filter(|m| devices.iter().any(|d| d.client_id == Some(**m) && !d.camera)).collect::<Vec<_>>().as_slice() {
+            [one] => **one,
+            _ => return None,
+        },
+    };
+    // a camera's device made by another unsandboxed client (not the session manager's process): nobody is trusted
+    let unrestricted = |id: u32| clients.iter().any(|c| c.id == id && c.unrestricted);
+    if devices.iter().any(|d| d.camera && d.client_id.is_some_and(|c| unrestricted(c) && !managers.contains(&c))) {
+        return None;
     }
+    Some(manager)
 }
 
 /// The cameras' video devices the session manager made (`trusted`).
@@ -284,7 +342,7 @@ fn look(sizes: bool) -> Result<(Vec<(Found, Origin)>, Sizes), CaptureError> {
     wait_for(&mainloop, &done, seq, deadline)?;
     // only cameras: a device's (the session manager's), or a program's that says it is one
     let all_devices = devices.borrow().clone();
-    let devices = video_devices(&all_devices, session_manager(&clients.borrow(), &all_devices, exe_name));
+    let devices = video_devices(&all_devices, session_manager(&clients.borrow(), &all_devices, exe_of, my_uid()));
     let found: Vec<(Found, Origin)> = found.borrow().iter().filter_map(|f| origin(f, &devices).map(|o| (f.clone(), o))).collect();
     let sizes_by_id: Rc<RefCell<Sizes>> = Rc::default();
     if sizes {
@@ -476,22 +534,27 @@ mod tests {
         assert_eq!(camera(f, Origin::Program, (0, 0)), None);
     }
 
+    /// The system's binary, root's and writable by root alone, run by the person (uid 1000 here).
+    fn sys(name: &str) -> Exe {
+        Exe { path: format!("/usr/bin/{name}"), root_only: true, uid: 1000 }
+    }
+
     #[test]
     fn only_the_session_managers_devices_are_devices() {
         let client = |id, pid: &'static str, access: &'static str| client_info(id, props(&[("pipewire.sec.pid", pid), ("pipewire.access", access)]));
-        // pids: 5887 runs WirePlumber, 9999 a program (gst-launch-1.0), 7777 a WirePlumber a program started itself
+        // pids: 5887 runs WirePlumber, 9999 a program (gst-launch-1.0)
         let exe = |pid: u32| match pid {
-            5887 | 7777 => Some("wireplumber".to_string()),
-            9999 => Some("gst-launch-1.0".to_string()),
+            5887 => Some(sys("wireplumber")),
+            9999 => Some(Exe { path: "/usr/bin/gst-launch-1.0".into(), root_only: true, uid: 1000 }),
             _ => None,
         };
         let clients = vec![client(34, "5887", "unrestricted"), client(35, "5887", "unrestricted"), client(120, "9999", "unrestricted")];
         let dev = |id, c: &'static str, class: &'static str, api: &'static str| {
             device_info(id, props(&[("client.id", c), ("media.class", class), ("device.api", api)]))
         };
-        let devices = vec![dev(43, "35", "Video/Device", "v4l2"), dev(48, "35", "Audio/Device", "alsa"), dev(900, "120", "Video/Device", "v4l2")];
+        let devices = vec![dev(43, "35", "Video/Device", "v4l2"), dev(48, "35", "Audio/Device", "alsa")];
         // WirePlumber has two clients: the session manager is the one that made the sound card too
-        assert_eq!(session_manager(&clients, &devices, exe), Some(35));
+        assert_eq!(session_manager(&clients, &devices, exe, 1000), Some(35));
         let trusted = video_devices(&devices, Some(35));
         assert_eq!(trusted, vec![VideoDevice { id: 43, client_id: 35 }]);
         let real = [
@@ -505,7 +568,8 @@ mod tests {
         ];
         assert_eq!(origin(&found_from(53, props(&real)).unwrap(), &trusted), Some(Origin::Device));
         // a program exports a video device of its own (V4L2, a device path) and a node on it, both its client's: a
-        // program's camera, never asked anything (it names a device)
+        // program's camera, never asked anything (it names a device); and then nobody is trusted (every camera a
+        // program's)
         let fake = [
             ("object.serial", "901"),
             ("client.id", "120"),
@@ -518,22 +582,61 @@ mod tests {
         let fake = found_from(901, props(&fake)).unwrap();
         assert_eq!(origin(&fake, &trusted), Some(Origin::Program));
         assert!(fake.names_device, "never asked its formats");
-        // a program that runs the session manager's binary itself, with a video device of its own: it made no sound
-        // card, so it is not the session manager
-        let mut more = clients.clone();
-        more.push(client(130, "7777", "unrestricted"));
-        let mut devs = devices.clone();
-        devs.push(dev(950, "130", "Video/Device", "v4l2"));
-        assert_eq!(session_manager(&more, &devs, exe), Some(35));
-        assert_eq!(video_devices(&devs, Some(35)), vec![VideoDevice { id: 43, client_id: 35 }]);
-        // when it cannot be told (two with sound cards, a sandboxed one, no binary known): nobody is, no camera is a
-        // device's (each is labelled a program's)
-        devs.push(dev(951, "130", "Audio/Device", "alsa"));
-        assert_eq!(session_manager(&more, &devs, exe), None);
-        assert_eq!(session_manager(&[client(35, "5887", "flatpak")], &devices, exe), None);
-        assert_eq!(session_manager(&clients, &devices, |_| None), None);
+        let mut with_fake = devices.clone();
+        with_fake.push(dev(900, "120", "Video/Device", "v4l2"));
+        assert_eq!(session_manager(&clients, &with_fake, exe, 1000), None, "another client made a camera's device");
+        // a sandboxed one making a device is no claim of its own
+        let mut sandboxed = clients.clone();
+        sandboxed.push(client(140, "8888", "flatpak"));
+        assert_eq!(session_manager(&sandboxed, &devices, exe, 1000), Some(35));
+        // when it cannot be told: a sandboxed manager, no binary known, the person's other user
+        assert_eq!(session_manager(&[client(35, "5887", "flatpak")], &devices, exe, 1000), None);
+        assert_eq!(session_manager(&clients, &devices, |_| None, 1000), None);
+        assert_eq!(session_manager(&clients, &devices, exe, 1001), None, "another user's process");
         // one session manager's client alone is it
-        assert_eq!(session_manager(&[client(35, "5887", "unrestricted"), client(120, "9999", "unrestricted")], &[], exe), Some(35));
+        assert_eq!(session_manager(&[client(35, "5887", "unrestricted"), client(120, "9999", "unrestricted")], &[], exe, 1000), Some(35));
+    }
+
+    /// A copy of the binary named `wireplumber` (a program of the person's, from their own folder) is no session
+    /// manager, and its claim makes nobody trusted: the system's binary is told by its whole path, root's and
+    /// writable by root alone (" (deleted)" after an upgrade is the same file's), run by the person.
+    #[test]
+    fn a_copy_named_wireplumber_is_no_session_manager_and_spoils_the_trust() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-fake-wp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("wireplumber");
+        std::fs::copy("/usr/bin/sleep", &copy).unwrap();
+        let mut child = std::process::Command::new(&copy).arg("30").spawn().unwrap();
+        let pid = child.id();
+        let fake = exe_of(pid).expect("the copy's exe");
+        let _ = child.kill();
+        let _ = child.wait();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(fake.claims(), "it says it is one: {fake:?}");
+        assert!(!fake.trusted(my_uid()), "but it is not the system's: {fake:?}");
+        assert_eq!(fake.uid, my_uid());
+        assert!(!fake.root_only, "the person's own file");
+        // the rules, on what the kernel would say
+        assert!(sys("wireplumber").trusted(1000) && sys("pipewire-media-session").trusted(1000));
+        assert!(Exe { path: "/usr/bin/wireplumber (deleted)".into(), root_only: true, uid: 1000 }.trusted(1000));
+        assert!(!Exe { path: "/usr/bin/wireplumber".into(), root_only: false, uid: 1000 }.trusted(1000), "writable by others");
+        assert!(!Exe { path: "/usr/local/bin/wireplumber".into(), root_only: true, uid: 1000 }.trusted(1000));
+        assert!(!Exe { path: "/usr/bin/wireplumber2".into(), root_only: true, uid: 1000 }.claims());
+        // the copy beside the real one: two processes claim it, nobody is trusted (every camera a program's)
+        let client = |id, pid: &'static str| client_info(id, props(&[("pipewire.sec.pid", pid), ("pipewire.access", "unrestricted")]));
+        let real_and_copy = |p: u32| match p {
+            5887 => Some(sys("wireplumber")),
+            7777 => Some(fake.clone()),
+            _ => None,
+        };
+        let devices = vec![device_info(43, props(&[("client.id", "35"), ("media.class", "Video/Device"), ("device.api", "v4l2")]))];
+        assert_eq!(session_manager(&[client(35, "5887")], &devices, real_and_copy, fake.uid), Some(35));
+        assert_eq!(session_manager(&[client(35, "5887"), client(130, "7777")], &devices, real_and_copy, fake.uid), None);
+        assert_eq!(session_manager(&[client(130, "7777")], &devices, real_and_copy, fake.uid), None, "the copy alone");
+        // two processes of the system's binary: nobody either
+        let two = |p: u32| (p == 5887 || p == 6000).then(|| sys("wireplumber"));
+        assert_eq!(session_manager(&[client(35, "5887"), client(36, "6000")], &devices, two, 1000), None);
     }
 
     #[test]
