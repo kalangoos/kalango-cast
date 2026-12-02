@@ -339,6 +339,8 @@ impl GlContext {
             (gl.GenFramebuffers)(1, &mut read_fbo);
             (gl.GenFramebuffers)(1, &mut draw_fbo);
         }
+        // (the vendor's libraries the driver just loaded: held from now on)
+        crate::keep_vendor_libraries();
         Ok(GlContext { egl, gl, display, context, render_node: node, renderer, imports: Vec::new(), upload: None, read_fbo, draw_fbo })
     }
 

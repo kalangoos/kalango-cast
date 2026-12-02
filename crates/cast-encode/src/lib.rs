@@ -131,6 +131,16 @@ pub(crate) fn driver_library(name: &'static str) -> Result<&'static libloading::
     Ok(lib)
 }
 
+/// The libraries the vendor's own code loads and unloads behind libEGL and libnvidia-encode (libEGL_nvidia opens
+/// libGLX_nvidia, which needs libnvidia-glcore; libnvidia-encode opens libnvcuvid and libcuda), held here too so they are
+/// never unloaded: one was, its fork handler still listed, and a `fork` jumped into unmapped memory (seen in the app's
+/// tests). A machine without them (another vendor) just does not have them to hold.
+pub(crate) fn keep_vendor_libraries() {
+    for name in ["libEGL_nvidia.so.0", "libGLX_nvidia.so.0", "libnvcuvid.so.1", "libcuda.so.1"] {
+        let _ = driver_library(name);
+    }
+}
+
 pub fn probe() -> Vec<Capability> {
     vec![nvenc::probe(), vaapi::probe(), openh264::probe()]
 }

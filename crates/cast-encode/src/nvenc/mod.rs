@@ -141,6 +141,8 @@ impl Session {
         };
         let mut enc = ptr::null_mut();
         call!(api, nvEncOpenEncodeSessionEx(&mut params, &mut enc))?;
+        // (the vendor's libraries the session just loaded: held from now on)
+        crate::keep_vendor_libraries();
         Ok(Session { api, enc })
     }
 
