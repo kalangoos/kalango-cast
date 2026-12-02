@@ -939,8 +939,6 @@ mod tests {
     #[test]
     #[ignore = "needs KALANGO_CASTD (a built kalango-castd)"]
     fn a_request_racing_the_apps_start_reaches_its_dialog_and_no_code_reaches_the_log() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixStream;
         use std::sync::atomic::{AtomicBool, Ordering};
         let bin = find_binary().expect("set KALANGO_CASTD");
         let dir = scratch("race");
@@ -961,23 +959,43 @@ mod tests {
                 (None, reads)
             })
         };
-        // the program that asks the moment the socket answers
+        // the program that asks the moment the socket answers: another process (the service tells the window's own
+        // requests by the connection's process, and this one must be another program's)
         let asker = {
-            let (sock, path) = (sock.clone(), dir.join("asked.mp4"));
+            let script = r#"
+import json, socket, sys, time
+sock, path = sys.argv[1], sys.argv[2]
+end = time.monotonic() + 10
+while True:
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(sock)
+        break
+    except OSError:
+        if time.monotonic() > end:
+            print(json.dumps({"never": True}), flush=True)
+            sys.exit(1)
+        time.sleep(0.001)
+params = {"source": {"kind": "monitor", "connector": "DP-1"}, "path": path, "desktop_audio": False, "mic": False}
+s.sendall((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "record.start", "params": params}) + "\n").encode())
+asked = time.monotonic()
+line = s.makefile().readline()
+print(json.dumps({"reply": json.loads(line), "waited": time.monotonic() - asked}), flush=True)
+"#;
+            let child = std::process::Command::new("/usr/bin/python3")
+                .arg("-I")
+                .arg("-c")
+                .arg(script)
+                .arg(&sock)
+                .arg(dir.join("asked.mp4"))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("python3");
             std::thread::spawn(move || {
-                let end = Instant::now() + Duration::from_secs(10);
-                loop {
-                    if let Ok(mut s) = UnixStream::connect(&sock) {
-                        let params = json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": path, "desktop_audio": false, "mic": false});
-                        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.start", "params": params})).unwrap();
-                        let asked = Instant::now();
-                        let mut line = String::new();
-                        BufReader::new(s).read_line(&mut line).unwrap();
-                        return (serde_json::from_str::<serde_json::Value>(&line).unwrap(), asked.elapsed());
-                    }
-                    assert!(Instant::now() < end, "the daemon never answered");
-                    std::thread::yield_now();
-                }
+                let out = child.wait_with_output().unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {:?}", out.stdout));
+                assert!(v.get("never").is_none(), "the daemon never answered");
+                (v["reply"].clone(), Duration::from_secs_f64(v["waited"].as_f64().unwrap_or(0.0)))
             })
         };
         // the app: the event connection first (it waits), then the service
