@@ -86,6 +86,7 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
                 path: p["path"].as_str().unwrap_or("").to_string(),
                 error: p["error"].as_str().unwrap_or("").to_string(),
             }),
+            "source_lost" => Some(Msg::SourceLost { source: p["source"].clone(), what: p["what"].as_str().unwrap_or("").to_string() }),
             // started/stopped are known from our own calls and from the status poll
             _ => None,
         };
@@ -331,6 +332,14 @@ mod tests {
             Some(Msg::RecordingFailed { .. })
         ));
         assert!(event_to_msg(r#"{"method":"event","params":{"type":"recording_started","path":"/a"}}"#, now).is_none());
+        let lost = event_to_msg(
+            r#"{"method":"event","params":{"type":"source_lost","path":"/v/c.mp4","source":{"kind":"window","id":7},"what":"janela 7","error":"gone"}}"#,
+            now,
+        );
+        assert!(
+            matches!(&lost, Some(Msg::SourceLost { source, what }) if source == &json!({"kind": "window", "id": 7}) && what == "janela 7"),
+            "{lost:?}"
+        );
         assert!(matches!(event_to_msg(r#"{"id":1,"result":{"registered":true}}"#, now), Some(Msg::HandlerRegistered)));
         assert!(
             matches!(event_to_msg(r#"{"id":1,"error":{"code":-32003,"message":"taken"}}"#, now), Some(Msg::HandlerUnavailable(m)) if m == "taken")

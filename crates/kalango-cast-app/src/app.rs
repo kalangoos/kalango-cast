@@ -1320,9 +1320,11 @@ impl App {
     fn render_banner(&self) {
         let m = self.model.borrow();
         let w = &self.w;
-        let (text, error) = match (&m.phase, &m.notice) {
-            (Phase::Error(why), _) => (Some(why.clone()), true),
-            (_, Some(n)) => (Some(n.clone()), false),
+        // an error first; then a source the recording lost (until it is captured again); then the last action's result
+        let (text, error) = match (&m.phase, m.lost_text(), &m.notice) {
+            (Phase::Error(why), _, _) => (Some(why.clone()), true),
+            (_, Some(lost), _) => (Some(lost), false),
+            (_, _, Some(n)) => (Some(n.clone()), false),
             _ => (None, false),
         };
         if let Some(t) = &text {

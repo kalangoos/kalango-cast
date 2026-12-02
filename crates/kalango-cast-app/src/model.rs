@@ -376,6 +376,12 @@ pub enum Msg {
         path: String,
         error: String,
     },
+    /// The daemon said a source of the scene recording was lost (the recording goes on without it): the engine's
+    /// source and what the person reads for it.
+    SourceLost {
+        source: Value,
+        what: String,
+    },
     DismissError,
 }
 
@@ -424,6 +430,9 @@ pub struct Model {
     pub held: Vec<String>,
     /// When we started waiting for an answer to the preview's request.
     pub preview_since: Option<Instant>,
+    /// The sources of the scene recording that were lost and not captured again (the recording goes on without them):
+    /// the engine's source and what the person reads for it. Emptied as the engine's list empties.
+    pub lost: Vec<(Value, String)>,
 }
 
 /// The preview before a recording: `Off → Asking → AwaitingConsent → Asking → On`; a recording ends it (it shows
@@ -457,7 +466,17 @@ impl Default for Model {
             own_preview_request: None,
             held: Vec::new(),
             preview_since: None,
+            lost: Vec::new(),
         }
+    }
+}
+
+/// `s` with its first letter a capital (the daemon's name of a source, said mid-sentence, starts this one).
+fn sentence(s: String) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(first) => first.to_uppercase().chain(c).collect(),
+        None => s,
     }
 }
 
@@ -511,6 +530,43 @@ impl Model {
         own.and_then(|id| self.requests.iter().find(|r| r.request_id == id))
             .map(|r| (r, true))
             .or_else(|| self.requests.iter().find(|r| !self.held.contains(&r.request_id)).map(|r| (r, false)))
+    }
+
+    /// What the Studio says of the sources the recording lost, while it records (None: none lost).
+    pub fn lost_text(&self) -> Option<String> {
+        if self.phase != Phase::Recording || self.lost.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = self.lost.iter().map(|(_, n)| n.as_str()).collect();
+        Some(sentence(match names.as_slice() {
+            [one] => trf("{source} was lost: the recording goes on without it", &[("source", one.to_string())]),
+            _ => trf("{sources} were lost: the recording goes on without them", &[("sources", names.join(", "))]),
+        }))
+    }
+
+    /// What the person reads for an engine's source the recording lost (when the daemon's own words did not come).
+    fn lost_name(&self, source: &Value) -> String {
+        let s = |k: &str| source[k].as_str().unwrap_or("").to_string();
+        let name = match source["kind"].as_str() {
+            Some("monitor") | Some("area") => trf("Screen {name}", &[("name", s("connector"))]),
+            Some("window") => {
+                let id = source["id"].as_u64().unwrap_or(0);
+                match self.sources.windows.iter().find(|w| w.id == id) {
+                    Some(w) if !w.title.is_empty() => format!("{} · {}", w.app_id, w.title),
+                    Some(w) => w.app_id.clone(),
+                    None => trf("Window {id}", &[("id", id.to_string())]),
+                }
+            }
+            Some("camera") => {
+                let node = s("node");
+                match self.sources.cameras.iter().find(|c| c.node == node) {
+                    Some(c) => return c.label(),
+                    None => trf("Camera {name}", &[("name", node)]),
+                }
+            }
+            _ => tr("A source").to_string(),
+        };
+        cast_core::text::escape_unsafe(&name)
     }
 
     fn drop_request(&mut self, id: &str) {
@@ -658,6 +714,7 @@ impl Model {
                     self.preview_off();
                     self.started_at = Some(at);
                     self.own_request = None;
+                    self.lost.clear();
                     self.stats = Stats::from_json(&status);
                     // the sound was asked for and could not start: say so while the video records
                     self.notice = status["audio_error"].as_str().map(str::to_string);
@@ -832,7 +889,25 @@ impl Model {
                         self.notice = Some(tr("The recording ended outside this app.").to_string());
                     } else {
                         self.stats = Stats::from_json(&v);
+                        // the engine's list of lost sources: what it no longer lists was captured again
+                        if let Some(list) = v["lost_sources"].as_array() {
+                            self.lost.retain(|(s, _)| list.iter().any(|l| l["source"] == *s));
+                            for l in list {
+                                if !self.lost.iter().any(|(s, _)| *s == l["source"]) {
+                                    let name = self.lost_name(&l["source"]);
+                                    self.lost.push((l["source"].clone(), name));
+                                }
+                            }
+                        }
                     }
+                }
+            }
+            Msg::SourceLost { source, what } => {
+                if self.phase == Phase::Recording {
+                    let what = cast_core::text::escape_unsafe(what.trim());
+                    let name = if what.is_empty() { self.lost_name(&source) } else { what };
+                    self.lost.retain(|(s, _)| *s != source);
+                    self.lost.push((source, name));
                 }
             }
             Msg::RecordingFailed { path, error } => {
@@ -1260,6 +1335,62 @@ mod tests {
         m.update(Msg::Tick(t0));
         m.update(Msg::Tick(t0 + Duration::from_secs(131)));
         assert_eq!(m.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn a_lost_source_is_said_while_it_is_lost_and_no_longer_once_the_engine_lists_none() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.sources.windows = vec![WindowInfo { id: 7, title: "Doc".into(), app_id: "org.example.Editor".into() }];
+        m.sources.cameras = vec![CameraInfo { node: "obs-cam".into(), name: "OBS".into(), width: 1280, height: 720, program: true }];
+        // not recording: nothing to say
+        m.update(Msg::SourceLost { source: json!({"kind": "window", "id": 7}), what: "janela 7".into() });
+        assert_eq!(m.lost_text(), None);
+        m.update(Msg::StartClicked);
+        m.update(Msg::Started { at: t0, status: json!({}) });
+        // the daemon's event names it (its words, made safe)
+        m.update(Msg::SourceLost { source: json!({"kind": "window", "id": 7}), what: "janela 7 (\"org.example.Editor\": \"Doc\")".into() });
+        let one = m.lost_text().expect("said");
+        assert_eq!(
+            one,
+            sentence(trf("{source} was lost: the recording goes on without it", &[("source", "janela 7 (\"org.example.Editor\": \"Doc\")".into())]))
+        );
+        assert!(one.starts_with("Janela 7"), "a sentence starts with a capital: {one}");
+        // the status lists it and one the app did not hear of (named from the sources it knows)
+        let both = json!({"recording": true, "lost_sources": [
+            {"source": {"kind": "window", "id": 7}, "error": "gone"},
+            {"source": {"kind": "camera", "node": "obs-cam"}, "error": "gone"}
+        ]});
+        m.update(Msg::Status(both));
+        assert_eq!(m.lost.len(), 2, "each once");
+        let two = m.lost_text().unwrap();
+        assert!(two.contains("Janela 7") && two.contains(&trf("Camera {name} (from a program)", &[("name", "OBS".into())])), "{two}");
+        assert_eq!(
+            two,
+            sentence(trf(
+                "{sources} were lost: the recording goes on without them",
+                &[("sources", m.lost.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>().join(", "))]
+            ))
+        );
+        // the window captured again (a switch): only the camera is said
+        m.update(Msg::Status(json!({"recording": true, "lost_sources": [{"source": {"kind": "camera", "node": "obs-cam"}, "error": "gone"}]})));
+        assert_eq!(m.lost.len(), 1);
+        // a status without the field (an older engine) changes nothing; an empty list clears it
+        m.update(Msg::Status(json!({"recording": true})));
+        assert_eq!(m.lost.len(), 1);
+        m.update(Msg::Status(json!({"recording": true, "lost_sources": []})));
+        assert_eq!(m.lost_text(), None);
+        // gone with the recording, and a new one starts with none
+        m.update(Msg::SourceLost { source: json!({"kind": "monitor", "connector": "DP-1"}), what: String::new() });
+        assert_eq!(
+            m.lost_text(),
+            Some(sentence(trf(
+                "{source} was lost: the recording goes on without it",
+                &[("source", trf("Screen {name}", &[("name", "DP-1".into())]))]
+            )))
+        );
+        m.update(Msg::StopClicked);
+        assert_eq!(m.lost_text(), None, "only while it records");
     }
 
     #[test]
