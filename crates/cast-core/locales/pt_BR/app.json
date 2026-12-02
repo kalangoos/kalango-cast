@@ -607,5 +607,6 @@
   "No LFM3 model found in the models folders; the local model (kalango-agente) uses the ones it finds.": "Nenhum modelo LFM3 nas pastas de modelos; o modelo local (kalango-agente) usa os que ele encontrar.",
   "The voice model is still starting: the next pieces wait for it": "O modelo de voz ainda está iniciando: os próximos pedaços esperam por ele",
   "The local model could not be started: {why}": "O modelo local não pôde ser iniciado: {why}",
-  "The Director's local model failed this time; it is asked again with the next lines.": "O modelo local do Diretor falhou desta vez; ele é chamado de novo com as próximas falas."
+  "The Director's local model failed this time; it is asked again with the next lines.": "O modelo local do Diretor falhou desta vez; ele é chamado de novo com as próximas falas.",
+  "The voice model (kalango-agente) failed without saying why: the next pieces try again": "O modelo de voz (kalango-agente) falhou sem dizer por quê: os próximos pedaços tentam de novo"
 }

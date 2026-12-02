@@ -534,9 +534,19 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
     let _ = std::fs::remove_file(&file);
     let (ok, stdout, stderr) = out?;
     if !ok {
-        return Err(String::from_utf8_lossy(&stderr).lines().last().unwrap_or_default().chars().take(200).collect());
+        return Err(failure_of(&stderr));
     }
     Ok((text_of(&String::from_utf8_lossy(&stdout)), t0.elapsed()))
+}
+
+/// What a failed kalango-agente said: its last line on the error output that says something (at most 200 characters);
+/// when it said nothing (a voice server that was still cold and gave up), that it failed without a word.
+fn failure_of(stderr: &[u8]) -> String {
+    let err = String::from_utf8_lossy(stderr);
+    match err.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+        Some(l) => l.chars().take(200).collect(),
+        None => tr("The voice model (kalango-agente) failed without saying why: the next pieces try again").to_string(),
+    }
 }
 
 /// The longest the voice model may take for one piece, however slow it has been: a piece it cannot do in that time is
@@ -1340,6 +1350,14 @@ mod tests {
         let right: Vec<f32> = speech().as_chunks::<2>().0.iter().flat_map(|c| [0.0, c[1]]).collect();
         let h = gate.hear(&right);
         assert!(h.is_speech() && h.is_sure(), "{h:?}");
+    }
+
+    /// A failure is never an empty message: the last line that says something, or that it said nothing.
+    #[test]
+    fn a_failure_always_says_something() {
+        assert_eq!(failure_of(b"loading\nerro: o servidor caiu\n\n  \n"), "erro: o servidor caiu");
+        let silent = failure_of(b"");
+        assert!(!silent.is_empty() && silent == failure_of(b"\n \n"), "{silent}");
     }
 
     /// A piece that is not clearly speech gets a second answer, 250 ms later, and its caption only if the two agree; a
