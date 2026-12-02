@@ -595,5 +595,7 @@
   "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.": "{when} · a gravação parou no meio (o computador, a sessão ou o serviço caiu). Os arquivos fragmentados foram fechados até o último pedaço salvo.",
   "{why}\n\nKalango Cast captures through the compositor's screen-cast, so it needs a KalangoOS (niri) session.": "{why}\n\nO Kalango Cast captura pelo screen-cast do compositor, então precisa de uma sessão do KalangoOS (niri).",
   "…the captions appear here, over the picture.": "…as legendas aparecem aqui, sobre a imagem.",
-  "← → choose · Enter continues": "← → escolhem · Enter continua"
+  "← → choose · Enter continues": "← → escolhem · Enter continua",
+  "The live ended with the recording.": "A transmissão acabou junto com a gravação.",
+  "The live ended: no destination is on the air any more.": "A transmissão acabou: nenhum destino está mais no ar."
 }

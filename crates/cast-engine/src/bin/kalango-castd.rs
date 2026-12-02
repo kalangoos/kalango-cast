@@ -51,6 +51,7 @@ fn event_line(e: &Event) -> String {
         Event::RecordingStarted { path } => trf("RECORDING STARTED: {path}", &[("path", path.clone())]),
         Event::RecordingStopped { path } => trf("recording stopped: {path}", &[("path", path.clone())]),
         Event::RecordingFailed { path, error } => trf("RECORDING FAILED: {path}: {error}", &[("path", path.clone()), ("error", error.clone())]),
+        Event::LiveEnded { why } => why.clone(),
     }
 }
 

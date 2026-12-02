@@ -123,5 +123,7 @@
   "{why}: nothing playable was recorded; its unfinished data was kept in {path}": "{why}: nada tocável foi gravado; os dados inacabados ficaram em {path}",
   "{why}: what was recorded is in {path}, unfinished; Kalango Cast's recovery finishes it (it looks in the recordings folder when the app opens)": "{why}: o que foi gravado está em {path}, inacabado; a recuperação do Kalango Cast termina o arquivo (ela olha a pasta de gravações quando o app abre)",
   "{why}: what was recorded was kept in {path}": "{why}: o que foi gravado ficou em {path}",
-  "{why}: what was recorded was kept in {path}; unfinished data (nothing playable) in {rest}": "{why}: o que foi gravado ficou em {path}; dados inacabados (nada tocável) em {rest}"
+  "{why}: what was recorded was kept in {path}; unfinished data (nothing playable) in {rest}": "{why}: o que foi gravado ficou em {path}; dados inacabados (nada tocável) em {rest}",
+  "The live ended: Kalango Cast stopped showing it (it did not ask about it for {s} s; it may have frozen)": "A transmissão acabou: o Kalango Cast parou de mostrá-la (passou {s} s sem perguntar por ela; pode ter travado)",
+  "The live ended: Kalango Cast closed, so nothing showed it any more": "A transmissão acabou: o Kalango Cast fechou, e nada mais a mostrava"
 }
