@@ -254,7 +254,7 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&keep);
         std::fs::write(&path, &data).unwrap();
-        let t = Instant::now();
+        let (t, cpu) = (Instant::now(), cpu_time());
         let result = std::panic::catch_unwind(|| {
             let _ = inspect(&data);
             let _ = inspect_file(&path);
@@ -265,7 +265,11 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
                 _ => cast_mux::recover::finish_interrupted(&path, &keep).map(Ok),
             }
         });
-        assert!(t.elapsed() < Duration::from_secs(5), "case {n}: {:?}", t.elapsed());
+        // the work it took (this thread's processor time: a loaded machine does not make it flaky, round 28), and a
+        // generous bound on the waiting (the disk syncs)
+        let work = cpu_time() - cpu;
+        assert!(work < Duration::from_secs(2), "case {n}: {work:?} of processor time");
+        assert!(t.elapsed() < Duration::from_secs(120), "case {n}: {:?}", t.elapsed());
         let Ok(result) = result else { panic!("case {n} panicked") };
         let header_len: usize = top_level(base).iter().take(2).map(|b| b.1).sum();
         match result {
@@ -308,9 +312,9 @@ fn forged_counts_empty_boxes_and_zero_timescales() {
     for h in at(b"trun") {
         counts[h + 12..h + 16].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
     }
-    let t = Instant::now();
+    let cpu = cpu_time();
     let i = inspect(&counts);
-    assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    assert!(cpu_time() - cpu < Duration::from_millis(500), "{:?}", cpu_time() - cpu);
     assert!(i.tracks.iter().all(|t| t.samples < 10_000), "no more samples than the boxes hold");
     for kind in [b"tkhd", b"mdhd", b"tfdt"] {
         let mut d = base.clone();
@@ -990,4 +994,12 @@ fn a_fragment_with_an_empty_sample_is_cut() {
     assert!(r.cut_bytes > 0, "{r:?}");
     assert_eq!(inspect_file(&path).unwrap().fragments as usize, moofs.len() - 1);
     let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// This thread's processor time so far.
+fn cpu_time() -> Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime fills `ts`, a valid timespec we own
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }

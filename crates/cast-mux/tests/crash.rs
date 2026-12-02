@@ -979,3 +979,29 @@ fn a_consistent_very_long_recording_plays_as_its_index_says() {
         assert!((duration - r.duration_s).abs() < 1.0, "ffprobe {duration} s");
     }
 }
+
+/// What the recovery says of a file: an interrupted recording of ours is finishable; a finished one is none to speak
+/// of (never listed as "not recovered"); one of ours it will not finish is refused with why; another program's is none.
+#[test]
+fn the_verdict_on_each_kind_of_file() {
+    use cast_mux::recover::{verdict, Verdict};
+    let cut = scratch("verdict-cut.mp4");
+    drop(record(&cut, 5));
+    released(&cut);
+    assert!(matches!(verdict(&cut).unwrap(), Verdict::Finishable(s) if s > 3.0));
+    let done = scratch("verdict-done.mp4");
+    record(&done, 3).finish().unwrap();
+    assert_eq!(verdict(&done).unwrap(), Verdict::NotOne, "a finished recording");
+    let iso = scratch("verdict-done-iso.mp4");
+    record_sound(&iso, 3).finish().unwrap();
+    assert_eq!(verdict(&iso).unwrap(), Verdict::NotOne, "a finished sound track");
+    let mut data = std::fs::read(&cut).unwrap();
+    let moof = data.windows(4).position(|w| w == b"moof").unwrap() - 4;
+    data[moof + 20..moof + 24].copy_from_slice(&7u32.to_be_bytes());
+    let refused = scratch("verdict-refused.mp4");
+    std::fs::write(&refused, &data).unwrap();
+    assert!(matches!(verdict(&refused).unwrap(), Verdict::Refused(_)));
+    let theirs = scratch("verdict-theirs.mp4");
+    std::fs::write(&theirs, b"\0\0\0\x08ftyp").unwrap();
+    assert_eq!(verdict(&theirs).unwrap(), Verdict::NotOne);
+}
