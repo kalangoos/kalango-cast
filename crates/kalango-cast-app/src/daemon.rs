@@ -246,6 +246,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The service the app starts has a process group of its own: the SIGHUP or the Ctrl+C of the app's terminal (sent
+    /// to the app's group) reaches the app, which finishes the recording first; never the service alone.
+    #[test]
+    fn the_service_gets_a_process_group_of_its_own() {
+        let dir = scratch("own-group");
+        let sock = dir.join("kalango").join("cast.sock");
+        let seen = dir.join("pgid");
+        // a stand-in that writes its process group and its pid, then exits (a daemon that cannot start)
+        let bin = dir.join("castd");
+        std::fs::write(&bin, format!("#!/bin/bash\nread -r _ _ _ _ pgid _ < /proc/$$/stat; echo \"$pgid $$\" > {}\nexit 1\n", seen.display()))
+            .unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(Service::ensure_running(&sock, Some(&bin)).is_err());
+        let text = std::fs::read_to_string(&seen).unwrap();
+        let (pgid, pid) = text.trim().split_once(' ').unwrap();
+        assert_eq!(pgid, pid, "the leader of its own group: {text}");
+        // SAFETY: getpgrp has no preconditions
+        assert_ne!(pgid.parse::<i32>().unwrap(), unsafe { libc::getpgrp() }, "not the app's group");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A stand-in daemon in bash: reads fd 3 before saying ready (to see whether anything was written early), says ready
     /// (or not), reads the secret, then waits so /proc can be inspected.
     fn stand_in(dir: &std::path::Path, say_ready: bool) -> Command {
