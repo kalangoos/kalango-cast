@@ -41,7 +41,8 @@ pub struct AudioDevice {
     pub serial: String,
     /// A sink (what it plays is the computer's sound) or a source (a microphone).
     pub sink: bool,
-    /// A virtual device (`…/Virtual`: a mix, a loopback, a null sink): anything may be sent to it, a microphone too.
+    /// Not a sound card's (see [`device_backed`]): a mix, a loopback, a null sink, any program's node, whatever its
+    /// `media.class` says: anything may be sent to it, a microphone too.
     pub virtual_device: bool,
 }
 
@@ -54,6 +55,70 @@ pub fn device_kind(class: &str) -> Option<bool> {
         "Audio/Source" | "Audio/Source/Virtual" => Some(false),
         _ => None,
     }
+}
+
+/// A sound node, as the PipeWire server says (its creator cannot set `client.id`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NodeFacts {
+    /// The device it says is behind it (checked against the registry's devices and who made them).
+    pub device_id: Option<u32>,
+    /// The client that made it (set by the server).
+    pub client_id: Option<u32>,
+}
+
+/// A device of the registry: who made it, and whether it is a sound card's (an `Audio/Device` of ALSA or Bluetooth).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceFacts {
+    pub id: u32,
+    pub client_id: Option<u32>,
+    pub sound: bool,
+}
+
+/// A client of the registry, as the server says (no program sets these): its process and whether it is sandboxed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientFacts {
+    pub id: u32,
+    pub pid: Option<u32>,
+    pub unrestricted: bool,
+}
+
+/// The session managers' binaries.
+const SESSION_MANAGERS: [&str; 2] = ["wireplumber", "pipewire-media-session"];
+
+/// The client trusted as the session manager: of the unsandboxed clients whose process runs a session manager's binary
+/// (`exe_name` of its pid), the only one, or else the only one that made sound devices. None when it cannot be told:
+/// then no sound node is a sound card's (every one is warned about).
+pub fn session_manager(clients: &[ClientFacts], devices: &[DeviceFacts], exe_name: impl Fn(u32) -> Option<String>) -> Option<u32> {
+    let managers: Vec<u32> = clients
+        .iter()
+        .filter(|c| c.unrestricted && c.pid.and_then(&exe_name).is_some_and(|e| SESSION_MANAGERS.contains(&e.as_str())))
+        .map(|c| c.id)
+        .collect();
+    if let [one] = managers.as_slice() {
+        return Some(*one);
+    }
+    let with_cards: Vec<u32> = managers.into_iter().filter(|m| devices.iter().any(|d| d.sound && d.client_id == Some(*m))).collect();
+    match with_cards.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// Whether a sound node is a sound card's, decided only on what its creator cannot forge (all set by the PipeWire
+/// server): the node and the sound device it names were made by the same client, and that client is the session manager
+/// (`trusted`). Everything else (a null sink, a loopback, a mix, any program's node, whatever its `media.class` says) is
+/// not: what it plays may carry a microphone.
+pub fn device_backed(node: NodeFacts, devices: &[DeviceFacts], trusted: Option<u32>) -> bool {
+    match (node.device_id, node.client_id, trusted) {
+        (Some(d), Some(c), Some(t)) if c == t => devices.iter().any(|v| v.id == d && v.sound && v.client_id == Some(c)),
+        _ => false,
+    }
+}
+
+/// The binary process `pid` runs (`/proc/<pid>/exe`), by name.
+fn exe_name(pid: u32) -> Option<String> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(exe.file_name()?.to_string_lossy().into_owned())
 }
 
 /// The sound devices PipeWire offers now: its sinks and sources (see [`device_kind`]; duplex nodes are left out). Asked
@@ -77,7 +142,9 @@ fn list_devices() -> Result<Vec<AudioDevice>, CaptureError> {
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
     let registry = core.get_registry_rc()?;
-    let found = Rc::new(RefCell::new(Vec::new()));
+    let found: Rc<RefCell<Vec<(AudioDevice, NodeFacts)>>> = Rc::new(RefCell::new(Vec::new()));
+    let devices: Rc<RefCell<Vec<DeviceFacts>>> = Rc::new(RefCell::new(Vec::new()));
+    let clients: Rc<RefCell<Vec<ClientFacts>>> = Rc::new(RefCell::new(Vec::new()));
     let done = Rc::new(std::cell::Cell::new(false));
     let pending = core.sync(0)?;
     let _core_listener = {
@@ -92,32 +159,56 @@ fn list_devices() -> Result<Vec<AudioDevice>, CaptureError> {
             .register()
     };
     let _registry_listener = {
-        let found = found.clone();
+        let (found, devices, clients) = (found.clone(), devices.clone(), clients.clone());
         registry
             .add_listener_local()
             .global(move |g| {
-                if g.type_ != pw::types::ObjectType::Node {
-                    return;
-                }
                 let Some(props) = g.props else { return };
+                let id_of = |k: &str| props.get(k).and_then(|v| v.parse::<u32>().ok());
+                match g.type_ {
+                    pw::types::ObjectType::Device => {
+                        let sound = props.get("media.class") == Some("Audio/Device") && matches!(props.get("device.api"), Some("alsa" | "bluez5"));
+                        devices.borrow_mut().push(DeviceFacts { id: g.id, client_id: id_of("client.id"), sound });
+                        return;
+                    }
+                    pw::types::ObjectType::Client => {
+                        clients.borrow_mut().push(ClientFacts {
+                            id: g.id,
+                            pid: id_of("pipewire.sec.pid"),
+                            unrestricted: props.get("pipewire.access") == Some("unrestricted"),
+                        });
+                        return;
+                    }
+                    pw::types::ObjectType::Node => {}
+                    _ => return,
+                }
                 let class = props.get("media.class").unwrap_or_default();
                 let Some(sink) = device_kind(class) else { return };
                 let (Some(name), Some(serial)) = (props.get("node.name"), props.get("object.serial")) else { return };
-                found.borrow_mut().push(AudioDevice {
-                    name: name.to_string(),
-                    description: props.get("node.description").unwrap_or(name).to_string(),
-                    serial: serial.to_string(),
-                    sink,
-                    virtual_device: class.ends_with("/Virtual"),
-                });
+                found.borrow_mut().push((
+                    AudioDevice {
+                        name: name.to_string(),
+                        description: props.get("node.description").unwrap_or(name).to_string(),
+                        serial: serial.to_string(),
+                        sink,
+                        virtual_device: true,
+                    },
+                    NodeFacts { device_id: id_of("device.id"), client_id: id_of("client.id") },
+                ));
             })
             .register()
     };
     while !done.get() {
         mainloop.run();
     }
-    let devices = found.borrow().clone();
-    Ok(devices)
+    let (devices, clients) = (devices.borrow().clone(), clients.borrow().clone());
+    let trusted = session_manager(&clients, &devices, exe_name);
+    let list = found
+        .borrow()
+        .iter()
+        .map(|(d, facts)| AudioDevice { virtual_device: d.virtual_device && !device_backed(*facts, &devices, trusted), ..d.clone() })
+        .collect();
+    Ok(list)
 }
 
 /// Receives the sound of every stream, on the audio thread.
@@ -389,6 +480,37 @@ unsafe fn deliver(data: &mut StreamData, buf: *mut pw::sys::pw_buffer, t: &pw::s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sound node is a sound card's only on server-set facts: made, with the ALSA device it names, by the session
+    /// manager. A null sink a program made with `media.class` "Audio/Sink" (round 20) is not; nor is a node that names a
+    /// real card but was made by another client, nor anything when the session manager cannot be told.
+    #[test]
+    fn only_the_session_managers_card_nodes_are_not_virtual() {
+        let exe = |pid: u32| Some(if pid == 100 { "wireplumber" } else { "python3" }.to_string());
+        let clients = [ClientFacts { id: 30, pid: Some(100), unrestricted: true }, ClientFacts { id: 31, pid: Some(200), unrestricted: true }];
+        let devices = [DeviceFacts { id: 40, client_id: Some(30), sound: true }, DeviceFacts { id: 41, client_id: Some(31), sound: true }];
+        let wp = session_manager(&clients, &devices, exe);
+        assert_eq!(wp, Some(30));
+        let card = NodeFacts { device_id: Some(40), client_id: Some(30) };
+        assert!(device_backed(card, &devices, wp), "the card's output");
+        for (fake, what) in [
+            (NodeFacts { device_id: None, client_id: Some(31) }, "a program's null sink"),
+            (NodeFacts { device_id: Some(40), client_id: Some(31) }, "a program's node naming the real card"),
+            (NodeFacts { device_id: Some(41), client_id: Some(31) }, "a program's own device"),
+            (NodeFacts { device_id: None, client_id: Some(30) }, "the session manager's null sink (a loopback)"),
+            (NodeFacts { device_id: Some(40), client_id: None }, "no client said"),
+        ] {
+            assert!(!device_backed(fake, &devices, wp), "{what}");
+        }
+        // a sandboxed process running the session manager's binary is not it; two of them, the one with the cards
+        let sandboxed = [ClientFacts { id: 30, pid: Some(100), unrestricted: false }];
+        assert_eq!(session_manager(&sandboxed, &devices, exe), None);
+        assert!(!device_backed(card, &devices, None), "nothing trusted: everything warned about");
+        let two = [ClientFacts { id: 30, pid: Some(100), unrestricted: true }, ClientFacts { id: 32, pid: Some(100), unrestricted: true }];
+        assert_eq!(session_manager(&two, &devices, exe), Some(30));
+        let none_with_cards = [DeviceFacts { id: 40, client_id: Some(99), sound: true }];
+        assert_eq!(session_manager(&two, &none_with_cards, exe), None);
+    }
 
     /// A PipeWire that never answers: the start is an error after the wait, never a freeze (the window that started it
     /// stays alive).
