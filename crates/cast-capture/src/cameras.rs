@@ -1,7 +1,11 @@
 //! Cameras: the video sources PipeWire offers (`media.class` "Video/Source") that are cameras, found in PipeWire's
-//! registry: a device's (its node backed by a video device the session manager made, V4L2 or libcamera), or a program's
-//! that says it is one (`media.role` "Camera": a virtual camera). Any other video source (a screencast, a portal's
-//! stream of another program) is no camera: it is never listed nor captured as one.
+//! registry: a device's, or a program's that says it is one (`media.role` "Camera": a virtual camera). Any other video
+//! source (a screencast, a portal's stream of another program) is no camera: it is never listed nor captured as one.
+//!
+//! A node is a device's only on what its program cannot forge: the `client.id` the PipeWire server gives every object
+//! (the client that made it) is the one of the V4L2 or libcamera video device the node names (`device.id`): the
+//! session manager that found the device made both. A program that names a real device in its own node is still a
+//! program's camera, and the person is told so.
 //!
 //! **A camera is one node, by its serial.** Several nodes may share a `node.name`: the one the person approves is
 //! resolved once, when they are asked (refused when the name is not one camera's), and its capture is linked to that
@@ -68,6 +72,8 @@ struct Found {
     name: String,
     /// The device it says is behind it (checked against the registry's video devices).
     device_id: Option<u32>,
+    /// The client that made it, as the PipeWire server says (no program can set it).
+    client_id: Option<u32>,
     /// It says it is a camera.
     camera_role: bool,
 }
@@ -83,16 +89,29 @@ fn found_from<'a>(id: u32, get: impl Fn(&str) -> Option<&'a str>) -> Option<Foun
         id,
         serial: get("object.serial").and_then(|s| s.parse().ok()),
         device_id: get("device.id").and_then(|d| d.parse().ok()),
+        client_id: get("client.id").and_then(|c| c.parse().ok()),
         camera_role: get("media.role") == Some("Camera"),
         node,
         name,
     })
 }
 
-/// What a video source is: a device's camera (its `device.id` is one of the registry's video devices, `devices`), a
-/// program's camera (it says it is one), or no camera at all (a screencast, another program's stream): None.
-fn origin(f: &Found, devices: &[u32]) -> Option<Origin> {
-    if f.device_id.is_some_and(|d| devices.contains(&d)) {
+/// A video device of the registry: its id and the client that made it (the session manager).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoDevice {
+    id: u32,
+    client_id: u32,
+}
+
+/// What a video source is: a device's camera (the video device it names, one of `devices`, was made by the same client
+/// as the node: the server's `client.id`, which no program sets), a program's camera (it says it is one), or no camera
+/// at all (a screencast, another program's stream): None.
+fn origin(f: &Found, devices: &[VideoDevice]) -> Option<Origin> {
+    let made_with_its_device = match (f.device_id, f.client_id) {
+        (Some(d), Some(c)) => devices.iter().any(|v| v.id == d && v.client_id == c),
+        _ => false,
+    };
+    if made_with_its_device {
         Some(Origin::Device)
     } else if f.camera_role {
         Some(Origin::Program)
@@ -108,9 +127,15 @@ enum Origin {
     Program,
 }
 
-/// A registry device as a video device (a camera's, made by the session manager's V4L2 or libcamera monitor).
-fn video_device<'a>(get: impl Fn(&str) -> Option<&'a str>) -> bool {
-    get("media.class") == Some("Video/Device")
+/// A registry device as a video device (a camera's, made by the session manager's V4L2 or libcamera monitor), with the
+/// client that made it; None for any other device.
+fn video_device<'a>(id: u32, get: impl Fn(&str) -> Option<&'a str>) -> Option<VideoDevice> {
+    let camera_api = matches!(get("device.api"), Some("v4l2" | "libcamera"))
+        || get("object.path").is_some_and(|p| p.starts_with("v4l2:") || p.starts_with("libcamera:"));
+    if get("media.class") != Some("Video/Device") || !camera_api {
+        return None;
+    }
+    Some(VideoDevice { id, client_id: get("client.id")?.parse().ok()? })
 }
 
 /// The size a format (an `EnumFormat` or a `Format` param) says: fixed, or the default of a choice.
@@ -159,7 +184,7 @@ fn look(sizes: bool) -> Result<(Vec<(Found, Origin)>, Sizes), CaptureError> {
     let core = context.connect_rc(None)?;
     let registry = core.get_registry_rc()?;
     let found: Rc<RefCell<Vec<Found>>> = Rc::default();
-    let devices: Rc<RefCell<Vec<u32>>> = Rc::default();
+    let devices: Rc<RefCell<Vec<VideoDevice>>> = Rc::default();
     let done: Rc<Answered> = Rc::default();
     let _globals = {
         let (found, devices) = (found.clone(), devices.clone());
@@ -167,8 +192,10 @@ fn look(sizes: bool) -> Result<(Vec<(Found, Origin)>, Sizes), CaptureError> {
             .add_listener_local()
             .global(move |g| {
                 let Some(props) = g.props else { return };
-                if g.type_ == ObjectType::Device && video_device(|k| props.get(k)) {
-                    devices.borrow_mut().push(g.id);
+                if g.type_ == ObjectType::Device {
+                    if let Some(d) = video_device(g.id, |k| props.get(k)) {
+                        devices.borrow_mut().push(d);
+                    }
                 } else if g.type_ == ObjectType::Node {
                     if let Some(f) = found_from(g.id, |k| props.get(k)) {
                         found.borrow_mut().push(f);
@@ -294,10 +321,15 @@ mod tests {
 
     #[test]
     fn only_cameras_are_cameras_and_devices_are_told_apart() {
-        // a camera of the system, as WirePlumber's V4L2 monitor makes it (its device 43 is a video device)
+        // a camera of the system, as WirePlumber's V4L2 monitor makes it (its device 43 is a video device, both made by
+        // client 35, the session manager)
+        let device = [("object.serial", "43"), ("client.id", "35"), ("device.api", "v4l2"), ("media.class", "Video/Device")];
+        let devices = [video_device(43, props(&device)).unwrap()];
+        assert_eq!(devices[0], VideoDevice { id: 43, client_id: 35 });
         let v4l2 = [
             ("object.serial", "53"),
             ("object.path", "v4l2:/dev/video0"),
+            ("client.id", "35"),
             ("device.id", "43"),
             ("node.description", "EMEET SmartCam S600 (V4L2)"),
             ("node.name", "v4l2_input.pci-0000_30_00.4-usb-0_2.3.1_1.0"),
@@ -308,9 +340,31 @@ mod tests {
         let f = found_from(53, props(&v4l2)).unwrap();
         assert_eq!(f.name, "EMEET SmartCam S600 (V4L2)");
         assert_eq!(f.serial, Some(53));
-        assert_eq!(origin(&f, &[43]), Some(Origin::Device), "never asked anything");
-        assert!(video_device(props(&[("media.class", "Video/Device"), ("device.api", "v4l2")])));
-        assert!(!video_device(props(&[("media.class", "Audio/Device")])));
+        assert_eq!(origin(&f, &devices), Some(Origin::Device), "never asked anything");
+        // no other device is a camera's: a sound card, a video device of another kind, one without a client
+        assert_eq!(video_device(48, props(&[("client.id", "35"), ("device.api", "alsa"), ("media.class", "Audio/Device")])), None);
+        assert_eq!(video_device(49, props(&[("client.id", "35"), ("device.api", "other"), ("media.class", "Video/Device")])), None);
+        assert_eq!(video_device(50, props(&[("device.api", "v4l2"), ("media.class", "Video/Device")])), None);
+        let libcamera = [("client.id", "35"), ("object.path", "libcamera:/base/soc/i2c0/imx219"), ("media.class", "Video/Device")];
+        assert_eq!(video_device(51, props(&libcamera)), Some(VideoDevice { id: 51, client_id: 35 }));
+        // a program that copies the real device's id (and its path, its name, its role) into its own node: the server
+        // says another client made it, so it is a program's camera, and the person is told so
+        let forged = [
+            ("object.serial", "900"),
+            ("object.path", "v4l2:/dev/video0"),
+            ("client.id", "120"),
+            ("device.id", "43"),
+            ("node.description", "EMEET SmartCam S600 (V4L2)"),
+            ("node.name", "v4l2_input.forged"),
+            ("media.class", "Video/Source"),
+            ("media.role", "Camera"),
+        ];
+        assert_eq!(origin(&found_from(90, props(&forged)).unwrap(), &devices), Some(Origin::Program));
+        let no_client =
+            [("object.serial", "901"), ("device.id", "43"), ("node.name", "x"), ("media.class", "Video/Source"), ("media.role", "Camera")];
+        assert_eq!(origin(&found_from(91, props(&no_client)).unwrap(), &devices), Some(Origin::Program));
+        let copies = [("object.serial", "902"), ("client.id", "120"), ("node.name", "y"), ("device.id", "43"), ("media.class", "Video/Source")];
+        assert_eq!(origin(&found_from(92, props(&copies)).unwrap(), &devices), None, "not made with the device, and no camera by role");
         // a program's camera (a test camera, a virtual camera): it says it is one, no device behind it
         let program = [
             ("object.serial", "721"),
@@ -321,11 +375,11 @@ mod tests {
         ];
         let f = found_from(92, props(&program)).unwrap();
         assert_eq!((f.node.as_str(), f.name.as_str()), ("kalango-test-cam", "Câmera de teste"));
-        assert_eq!(origin(&f, &[43]), Some(Origin::Program));
+        assert_eq!(origin(&f, &devices), Some(Origin::Program));
         // another program's video stream (a screencast, a portal's): no camera, whatever device it names that is no
         // video device of the registry
         let screencast = [("object.serial", "800"), ("node.name", "gnome-shell-screencast"), ("media.class", "Video/Source")];
-        assert_eq!(origin(&found_from(80, props(&screencast)).unwrap(), &[43]), None);
+        assert_eq!(origin(&found_from(80, props(&screencast)).unwrap(), &devices), None);
         let claims = [
             ("object.serial", "801"),
             ("node.name", "fake"),
@@ -333,7 +387,7 @@ mod tests {
             ("object.path", "v4l2:/dev/video9"),
             ("media.class", "Video/Source"),
         ];
-        assert_eq!(origin(&found_from(81, props(&claims)).unwrap(), &[43]), None, "device 99 is no video device");
+        assert_eq!(origin(&found_from(81, props(&claims)).unwrap(), &devices), None, "device 99 is no video device");
         // the name falls back to the nick, then to the node's name
         assert_eq!(found_from(1, props(&[("node.name", "cam"), ("node.nick", "Nick"), ("media.class", "Video/Source")])).unwrap().name, "Nick");
         assert_eq!(found_from(1, props(&[("node.name", "cam"), ("node.description", " "), ("media.class", "Video/Source")])).unwrap().name, "cam");
