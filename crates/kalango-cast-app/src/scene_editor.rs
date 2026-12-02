@@ -17,11 +17,12 @@ use cast_core::{tr, trf, Rect};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
+use crate::groups::Row;
 use crate::model::{Profile, SourceList};
 use crate::planned::{caps, page_root, wrap};
 use crate::scenes::{
-    canvas_of, full, BackgroundBlur, ChromaKey, Collection, ColorFix, Mask, Placement, SceneLayer, SceneSource, Scenes, BLUR_STRENGTH, CANVAS,
-    MAX_LAYERS,
+    canvas_of, full, BackgroundBlur, ChromaKey, Collection, ColorFix, Mask, Placement, SceneDef, SceneLayer, SceneSource, Scenes, BLUR_STRENGTH,
+    CANVAS, MAX_LAYERS,
 };
 use crate::ui::widgets::{hbox, icon, label, line_height, vbox};
 use cast_core::Format;
@@ -40,11 +41,14 @@ const UNDO_MAX: usize = 50;
 /// The steps of one gesture (a slider dragged, a key held) come at most this far apart.
 const GESTURE_GAP: std::time::Duration = std::time::Duration::from_millis(800);
 
-/// A gesture's last step: what, on which layer (profile, scene, layer) in which format, when.
-type GestureStep = (Gesture, Profile, usize, Option<usize>, Format, std::time::Instant);
+/// What a gesture acts on: a layer, or a group (its layers).
+type Target = (Option<usize>, Option<u32>);
 
-/// Whether `step` goes on the gesture whose last step was `last` (the same gesture on the same layer, in the same
-/// format, soon enough).
+/// A gesture's last step: what, on which layer or group (profile, scene, target) in which format, when.
+type GestureStep = (Gesture, Profile, usize, Target, Format, std::time::Instant);
+
+/// Whether `step` goes on the gesture whose last step was `last` (the same gesture on the same layer or group, in the
+/// same format, soon enough).
 fn continues(last: Option<GestureStep>, step: Option<GestureStep>) -> bool {
     match (last, step) {
         (Some((g0, p0, s0, l0, f0, t0)), Some((g, p, s, l, f, t))) => {
@@ -325,7 +329,7 @@ fn safe(t: &str) -> String {
 /// rotation, cut as its mask), the picked one outlined; with `text`, each with its name. Used by the editor's stage,
 /// the Studio's thumbnails and its Prévia.
 pub fn draw_layers(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[SceneLayer], picked: Option<usize>, text: Option<&gdk::RGBA>) {
-    draw_boxes(cr, width, height, layers, picked, text, true, Format::Landscape);
+    draw_boxes(cr, width, height, layers, picked.as_slice(), text, true, Format::Landscape);
 }
 
 /// As `draw_layers`, each layer where format `format` puts it (the box is that format's canvas scaled); without
@@ -336,7 +340,7 @@ fn draw_boxes(
     width: f64,
     height: f64,
     layers: &[SceneLayer],
-    picked: Option<usize>,
+    picked: &[usize],
     text: Option<&gdk::RGBA>,
     tint: bool,
     format: Format,
@@ -360,7 +364,7 @@ fn draw_boxes(
             cr.set_source_rgba(r, g, b, 0.18 + 0.2 * f64::from(l.opacity));
             let _ = cr.fill();
         }
-        let on = picked == Some(i);
+        let on = picked.contains(&i);
         cr.set_source_rgba(r, g, b, if on { 1.0 } else { 0.7 });
         cr.set_line_width(if on { 2.0 } else { line });
         outline(cr, -w / 2.0 + line / 2.0, -h / 2.0 + line / 2.0, w - line, h - line, l.mask, sw);
@@ -401,14 +405,20 @@ fn outline(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, mask: Mask,
     }
 }
 
-/// What the layers column shows: each layer's name and whether it shows, and whether it may change.
-type RowsKey = (Vec<(String, bool)>, bool);
+/// What the layers column shows: each layer's name, whether it shows and its group; each group's name, eye and
+/// whether it is folded; and whether they may change.
+type RowsKey = (Vec<(String, bool, Option<u32>)>, Vec<(u32, String, bool, bool)>, bool);
 /// What an action of the page runs.
 type OnAction = Box<dyn Fn(Option<&glib::Variant>)>;
 /// What the header's format switch runs (set once the editor exists).
 type OnFormat = Rc<RefCell<Option<Rc<dyn Fn(Format)>>>>;
-/// What a drag on the stage holds: the layer, its place when it began, the handle (None: moving).
-type DragStart = Option<(usize, Rect, Option<Handle>)>;
+/// What a drag on the stage holds: the layer and its place when it began, or the group, its box and its layers'
+/// places when it began; the handle (None: moving).
+#[derive(Clone, Debug)]
+enum DragStart {
+    Layer(usize, Rect, Option<Handle>),
+    Group(u32, Rect, Vec<(usize, Rect)>, Option<Handle>),
+}
 
 /// The editor's state, shared by its widgets and the app.
 pub struct Editor {
@@ -421,6 +431,10 @@ pub struct Editor {
     scene: Cell<usize>,
     layer: Cell<Option<usize>>,
     format: Cell<Format>,
+    /// The group picked instead of a layer (its layers move, scale, hide and reorder as one), and the layers picked
+    /// besides `layer` (Ctrl+click: what "Group" groups).
+    group: Cell<Option<u32>>,
+    more: RefCell<Vec<usize>>,
     /// Called after each change (the app redraws the Studio's scenes).
     changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Set while the widgets are filled from the state (their signals are not the person's).
@@ -442,7 +456,7 @@ pub struct Editor {
     /// The app's "show the preview".
     preview_asked: RefCell<Option<Rc<dyn Fn()>>>,
     /// The layer the inspector's fields show (profile, scene, layer): another one rewrites every field.
-    shown: Cell<Option<(Profile, usize, Option<usize>)>>,
+    shown: Cell<Option<(Profile, usize, Target)>>,
     /// The fields are rewritten at the next refresh whatever they show (the collection was replaced: an undo).
     force_fields: Cell<bool>,
     w: Widgets,
@@ -469,6 +483,8 @@ struct Widgets {
     side_areas: [gtk::DrawingArea; 2],
     side_pictures: [gtk::Picture; 2],
     inspector: gtk::Box,
+    /// The inspector's sections (Transform, Crop, Mask, Filters): a group has only the first.
+    sections: [gtk::Box; 4],
     name: gtk::Label,
     details: gtk::Label,
     fields: [NumField; 4],
@@ -494,6 +510,88 @@ impl Editor {
         self.with(|c| c.scenes.get(si).map(|s| s.layers.clone()).unwrap_or_default())
     }
 
+    /// The scene shown.
+    fn scene_def(&self) -> SceneDef {
+        let si = self.scene.get();
+        self.with(|c| c.scenes.get(si).cloned().unwrap_or_default())
+    }
+
+    /// Changes the scene shown with `f` (true: it changed) as a step of `gesture` (see [`Editor::change_in`]); its groups
+    /// kept right.
+    fn edit_scene_in(self: &Rc<Self>, gesture: Option<Gesture>, f: impl FnOnce(&mut SceneDef) -> bool) {
+        let si = self.scene.get();
+        self.change_in(gesture, |c| {
+            let Some(s) = c.scenes.get_mut(si) else { return false };
+            let changed = f(s);
+            crate::groups::normalize(s);
+            changed
+        });
+    }
+
+    /// Places the picked group's layers in the format the stage edits so their box becomes `to` (moved and scaled
+    /// with it), as a step of `gesture`.
+    fn edit_group_box(self: &Rc<Self>, gesture: Option<Gesture>, to: impl FnOnce(Rect) -> Rect) {
+        let (Some(g), f) = (self.group.get(), self.format.get()) else { return };
+        self.edit_scene_in(gesture, |s| {
+            let Some(from) = crate::groups::bounds(s, g, f) else { return false };
+            let to = to(from);
+            if to == from {
+                return false;
+            }
+            let start: Vec<(usize, Rect)> = crate::groups::members(s, g).into_iter().map(|i| (i, s.layers[i].place_in(f))).collect();
+            let before: Vec<Rect> = start.iter().map(|(_, r)| *r).collect();
+            crate::groups::place_members(s, f, &start, from, to);
+            start.iter().map(|(i, _)| s.layers[*i].place_in(f)).collect::<Vec<_>>() != before
+        });
+    }
+
+    /// The picked group's layers moved together by (`dx`, `dy`) px in the format the stage edits (the arrows), as far as
+    /// each stays on the canvas.
+    fn nudge_group(self: &Rc<Self>, dx: f64, dy: f64) {
+        let (Some(g), f) = (self.group.get(), self.format.get()) else { return };
+        self.edit_scene_in(Some(Gesture::Nudge), |s| {
+            let start: Vec<(usize, Rect)> = crate::groups::members(s, g).into_iter().map(|i| (i, s.layers[i].place_in(f))).collect();
+            let (dx, dy) = crate::groups::clamp_shift(&start, f, dx, dy);
+            let Some(from) = crate::groups::bounds(s, g, f).filter(|_| dx != 0.0 || dy != 0.0) else { return false };
+            let to = Rect { x: (f64::from(from.x) + dx).round() as u32, y: (f64::from(from.y) + dy).round() as u32, ..from };
+            crate::groups::place_members(s, f, &start, from, to);
+            true
+        });
+    }
+
+    /// The layers picked: the one the inspector shows and the others Ctrl+click added (none when a group is picked).
+    fn picked(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.layer.get().into_iter().chain(self.more.borrow().iter().copied()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Picks group `g` (its layers move as one).
+    fn pick_group(self: &Rc<Self>, g: Option<u32>) {
+        self.flush_fields();
+        self.layer.set(None);
+        self.more.borrow_mut().clear();
+        self.group.set(g);
+        self.refresh();
+    }
+
+    /// Ctrl+click on layer `i`: added to the layers picked, or taken out of them.
+    fn toggle_pick(self: &Rc<Self>, i: usize) {
+        self.flush_fields();
+        self.group.set(None);
+        let mut picked = self.picked();
+        match picked.iter().position(|j| *j == i) {
+            Some(k) => {
+                picked.remove(k);
+            }
+            None => picked.push(i),
+        }
+        self.layer.set(picked.last().copied());
+        *self.more.borrow_mut() = picked[..picked.len().saturating_sub(1)].to_vec();
+        self.refresh();
+    }
+
     /// Changes the collection with `f` (true: it changed), kept as an undo step, saved, shown.
     fn change(self: &Rc<Self>, f: impl FnOnce(&mut Collection) -> bool) {
         self.change_in(None, f);
@@ -510,7 +608,7 @@ impl Editor {
             return;
         }
         let now = std::time::Instant::now();
-        let step = gesture.map(|g| (g, self.profile.get(), self.scene.get(), self.layer.get(), self.format.get(), now));
+        let step = gesture.map(|g| (g, self.profile.get(), self.scene.get(), (self.layer.get(), self.group.get()), self.format.get(), now));
         if !continues(self.gesture.replace(step), step) {
             self.push_undo(before);
         }
@@ -599,6 +697,8 @@ impl Editor {
             self.flush_fields();
             self.scene.set(self.scenes.borrow_mut().collection(profile, || None).selected);
             self.layer.set(None);
+            self.group.set(None);
+            self.more.borrow_mut().clear();
         }
         self.profile.set(profile);
         *self.sources.borrow_mut() = sources.clone();
@@ -682,6 +782,8 @@ impl Editor {
             self.flush_fields();
             self.scene.set(i);
             self.layer.set(None);
+            self.group.set(None);
+            self.more.borrow_mut().clear();
             self.refresh();
             self.notify();
         } else {
@@ -691,10 +793,12 @@ impl Editor {
 
     /// Picks the layer `i` (None: none).
     fn pick(self: &Rc<Self>, i: Option<usize>) {
-        if self.layer.get() != i {
+        if self.layer.get() != i || self.group.get().is_some() {
             self.flush_fields();
         }
         self.layer.set(i);
+        self.group.set(None);
+        self.more.borrow_mut().clear();
         self.refresh();
     }
 
@@ -702,16 +806,30 @@ impl Editor {
     fn layer_at(&self, x: f64, y: f64) -> Option<usize> {
         let f = self.format.get();
         let (cx, cy) = stage_to_canvas_in(f, x, y);
-        self.layers().iter().enumerate().rev().find(|(_, l)| l.visible && hits(l, f, cx, cy)).map(|(i, _)| i)
+        let s = self.scene_def();
+        s.layers.iter().enumerate().rev().find(|(i, l)| s.shows(*i) && hits(l, f, cx, cy)).map(|(i, _)| i)
     }
 
-    /// The picked layer's handle under a stage point.
+    /// The picked layer's handle under a stage point (the picked group's box's).
     fn handle_at(&self, x: f64, y: f64) -> Option<Handle> {
-        let l = self.layer.get().and_then(|i| self.layers().get(i).cloned())?;
-        if l.rotation != 0.0 || !l.visible {
-            return None;
-        }
-        let b = stage_rect(l.place_in(self.format.get()), self.format.get());
+        let f = self.format.get();
+        let s = self.scene_def();
+        let b = match (self.group.get(), self.layer.get()) {
+            (Some(g), _) => {
+                if !s.group(g).is_some_and(|g| g.visible) {
+                    return None;
+                }
+                stage_rect(crate::groups::bounds(&s, g, f)?, f)
+            }
+            (None, Some(i)) => {
+                let l = s.layers.get(i)?;
+                if l.rotation != 0.0 || !s.shows(i) {
+                    return None;
+                }
+                stage_rect(l.place_in(f), f)
+            }
+            _ => return None,
+        };
         Handle::ALL.into_iter().find(|h| {
             let (hx, hy) = h.at(b);
             (x - hx).abs() <= 7.0 && (y - hy).abs() <= 7.0
@@ -782,31 +900,51 @@ impl Editor {
         w.scene_menu.set_menu_model(Some(&menu));
         let has_undo = self.undo.borrow().iter().any(|(p, _)| *p == self.profile.get());
         w.undo.set_sensitive(editable && has_undo);
-        // the layers, top to bottom (rebuilt only when they changed)
-        let layers = scene.map(|s| s.layers).unwrap_or_default();
+        // the layers, top to bottom, each group's row over its layers (rebuilt only when they changed)
+        let scene = scene.unwrap_or_default();
+        let layers = scene.layers.clone();
         if self.layer.get().is_some_and(|l| l >= layers.len()) {
             self.layer.set(None);
         }
-        let key = (layers.iter().map(|l| (l.title(), l.visible)).collect::<Vec<_>>(), editable);
-        if self.rows_key.borrow().as_ref() == Some(&key) {
-            let n = layers.len();
-            let mut row = w.layers.first_child();
-            let mut pos = 0;
-            while let Some(r) = row {
-                if self.layer.get() == Some(n.saturating_sub(pos + 1)) {
-                    r.add_css_class("on");
-                } else {
-                    r.remove_css_class("on");
-                }
-                row = r.next_sibling();
-                pos += 1;
-            }
-        } else {
+        self.more.borrow_mut().retain(|i| *i < layers.len());
+        if self.group.get().is_some_and(|g| scene.group(g).is_none()) {
+            self.group.set(None);
+        }
+        let key = (
+            layers.iter().map(|l| (l.title(), l.visible, l.group)).collect::<Vec<_>>(),
+            scene.groups.iter().map(|g| (g.id, g.name.clone(), g.visible, g.collapsed)).collect::<Vec<_>>(),
+            editable,
+        );
+        if self.rows_key.borrow().as_ref() != Some(&key) {
             crate::ui::widgets::clear(&w.layers);
-            for (i, l) in layers.iter().enumerate().rev() {
-                w.layers.append(&self.layer_row(i, l, editable));
+            for (row, indented) in rows(&scene) {
+                match row {
+                    Row::Layer(i) => w.layers.append(&self.layer_row(i, &scene, editable, indented)),
+                    Row::Group(g) => {
+                        if let Some(g) = scene.group(g) {
+                            w.layers.append(&self.group_row(g, editable));
+                        }
+                    }
+                }
             }
             *self.rows_key.borrow_mut() = Some(key);
+        }
+        // the rows picked
+        let (picked_rows, group_on) = (self.picked(), self.group.get());
+        let mut row = w.layers.first_child();
+        while let Some(r) = row {
+            let name = r.widget_name();
+            let on = match name.split_at(1.min(name.len())) {
+                ("l", i) => i.parse::<usize>().is_ok_and(|i| picked_rows.contains(&i)),
+                ("g", g) => g.parse::<u32>().ok() == group_on,
+                _ => false,
+            };
+            if on {
+                r.add_css_class("on");
+            } else {
+                r.remove_css_class("on");
+            }
+            row = r.next_sibling();
         }
         // the sources that can be added
         let menu = gtk::gio::Menu::new();
@@ -831,16 +969,26 @@ impl Editor {
         all.append_section(None, &others);
         w.add_menu.set_menu_model(Some(&all));
         w.add_menu.set_sensitive(editable && layers.len() < MAX_LAYERS);
-        // the inspector
+        // the inspector: the layer picked, or the group's box (its other sections are a layer's)
         let picked = self.layer.get().and_then(|i| layers.get(i).cloned());
-        w.inspector.set_sensitive(editable && picked.is_some());
+        let group = self.group.get().and_then(|g| scene.group(g).cloned());
+        w.inspector.set_sensitive(editable && (picked.is_some() || group.is_some()));
+        for (k, sec) in w.sections.iter().enumerate() {
+            sec.set_sensitive(k == 0 || group.is_none());
+        }
+        w.rotation.entry.set_sensitive(group.is_none());
         // another layer (or scene, or profile) than the fields showed: every field shows it, whatever was typed
-        let target = Some((self.profile.get(), si, self.layer.get()));
+        let target = Some((self.profile.get(), si, (self.layer.get(), self.group.get())));
         let force = self.shown.replace(target) != target || self.force_fields.replace(false);
         match &picked {
             Some(l) => {
                 w.name.set_label(&l.title());
-                w.details.set_label(&self.details(&l.source));
+                let n = self.picked().len();
+                w.details.set_label(&if n > 1 {
+                    trf("{n} layers picked · Ctrl+G groups them", &[("n", n.to_string())])
+                } else {
+                    self.details(&l.source)
+                });
                 let place = l.place_in(f);
                 let p = Placement::ALL.iter().position(|p| p.rect_in(canvas_of(f)) == place).unwrap_or(Placement::ALL.len());
                 w.anchor.set_selected(p as u32);
@@ -862,13 +1010,29 @@ impl Editor {
                 w.masks[on].set_active(true);
                 w.feather.set_value(f64::from(l.mask.feather()));
             }
-            None => {
-                w.name.set_label(tr("No layer picked"));
-                w.details.set_label(tr("Pick a layer in the list or on the stage"));
-                for f in w.fields.iter().chain([&w.rotation]).chain(w.trim.iter()) {
-                    f.clear();
+            None => match &group {
+                Some(g) => {
+                    w.name.set_label(&g.name);
+                    let n = crate::groups::members(&scene, g.id).len();
+                    w.details.set_label(&trf("Group · {n} layers · moves and scales them together", &[("n", n.to_string())]));
+                    let b = crate::groups::bounds(&scene, g.id, f).unwrap_or(Rect { x: 0, y: 0, width: 1, height: 1 });
+                    let p = Placement::ALL.iter().position(|p| p.rect_in(canvas_of(f)) == b).unwrap_or(Placement::ALL.len());
+                    w.anchor.set_selected(p as u32);
+                    for (field, v) in w.fields.iter().zip([b.x, b.y, b.width, b.height]) {
+                        field.set(f64::from(v), force);
+                    }
+                    for f in [&w.rotation].into_iter().chain(w.trim.iter()) {
+                        f.clear();
+                    }
                 }
-            }
+                None => {
+                    w.name.set_label(tr("No layer picked"));
+                    w.details.set_label(tr("Pick a layer in the list or on the stage"));
+                    for f in w.fields.iter().chain([&w.rotation]).chain(w.trim.iter()) {
+                        f.clear();
+                    }
+                }
+            },
         }
         self.fill_filters(picked.as_ref(), editable);
         w.preview_btn.set_visible(!self.live.get() && editable && !layers.is_empty());
@@ -904,14 +1068,13 @@ impl Editor {
         }
     }
 
-    /// A row of the layers column: drag handle, kind, name, eye.
-    fn layer_row(self: &Rc<Self>, i: usize, l: &SceneLayer, editable: bool) -> gtk::Box {
+    /// A row of the layers column: drag handle, kind, name, eye (`indented`: a layer of a group, under its row).
+    fn layer_row(self: &Rc<Self>, i: usize, scene: &SceneDef, editable: bool, indented: bool) -> gtk::Box {
+        let Some(l) = scene.layers.get(i) else { return hbox(0) };
         let row = hbox(0);
         row.add_css_class("ed-row");
-        if self.layer.get() == Some(i) {
-            row.add_css_class("on");
-        }
-        if !l.visible {
+        row.set_widget_name(&format!("l{i}"));
+        if !scene.shows(i) {
             row.add_css_class("hidden");
         }
         row.set_size_request(252, 36);
@@ -919,7 +1082,7 @@ impl Editor {
         drag.set_margin_start(5);
         row.append(&drag);
         let kind = icon(kind_icon(&l.source), 14, &["ok-fg"]);
-        kind.set_margin_start(7);
+        kind.set_margin_start(if indented { 23 } else { 7 });
         row.append(&kind);
         let t = label(&l.title(), &["t12", "medium"]);
         line_height(&t, 15);
@@ -935,22 +1098,36 @@ impl Editor {
         eye.set_valign(gtk::Align::Center);
         let me = self.clone();
         eye.connect_clicked(move |_| {
-            if me.layer.get() != Some(i) {
+            if me.layer.get() != Some(i) || me.group.get().is_some() {
                 me.flush_fields();
+                me.group.set(None);
+                me.more.borrow_mut().clear();
             }
             me.layer.set(Some(i));
             me.edit_layer(|l| l.visible = !l.visible);
         });
         row.append(&eye);
-        // a click picks it; the right button offers renaming, moving and removing
+        // a click picks it (Ctrl: one more picked, or one less); the right button offers grouping, renaming, moving
+        // and removing
         let click = gtk::GestureClick::new();
         click.set_button(0);
         let me = self.clone();
         let r2 = row.clone();
         click.connect_pressed(move |g, _, x, y| {
-            me.pick(Some(i));
+            let ctrl = g.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
+            if ctrl && g.current_button() == 1 {
+                me.toggle_pick(i);
+                return;
+            }
+            if !me.picked().contains(&i) || g.current_button() == 1 {
+                me.pick(Some(i));
+            }
             if g.current_button() == 3 && me.editable.get() {
                 let menu = gtk::gio::Menu::new();
+                let n = me.picked().len();
+                let group_label =
+                    if n > 1 { trf("Group the {n} layers (Ctrl+G)", &[("n", n.to_string())]) } else { tr("Group (Ctrl+G)").to_string() };
+                menu.append(Some(&group_label), Some("ed.group"));
                 if matches!(me.layers().get(i).map(|l| &l.source), Some(SceneSource::NameTag { .. })) {
                     menu.append(Some(tr("Edit the name tag…")), Some("ed.edit-tag"));
                 }
@@ -963,25 +1140,113 @@ impl Editor {
         });
         row.add_controller(click);
         if editable {
-            let src = gtk::DragSource::new();
-            src.set_actions(gdk::DragAction::MOVE);
-            src.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&(i as u32).to_value())));
-            row.add_controller(src);
-            let target = gtk::DropTarget::new(glib::Type::U32, gdk::DragAction::MOVE);
-            let me = self.clone();
-            target.connect_drop(move |_, v, _, _| {
-                let Ok(from) = v.get::<u32>() else { return false };
-                me.move_layer(from as usize, i);
-                true
-            });
-            row.add_controller(target);
+            self.drag_rows(&row, Row::Layer(i));
         }
         row
     }
 
+    /// A group's row: drag handle, the layers' icon, its name, whether its layers are listed, its eye.
+    fn group_row(self: &Rc<Self>, g: &crate::scenes::LayerGroup, editable: bool) -> gtk::Box {
+        let id = g.id;
+        let row = hbox(0);
+        row.add_css_class("ed-row");
+        row.set_widget_name(&format!("g{id}"));
+        if !g.visible {
+            row.add_css_class("hidden");
+        }
+        row.set_size_request(252, 36);
+        let drag = icon("drag", 14, &["muted"]);
+        drag.set_margin_start(5);
+        row.append(&drag);
+        let kind = icon("layers", 14, &["ok-fg"]);
+        kind.set_margin_start(7);
+        row.append(&kind);
+        let t = label(&g.name, &["t12", "medium"]);
+        line_height(&t, 15);
+        t.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        t.set_max_width_chars(1);
+        t.set_hexpand(true);
+        t.set_margin_start(8);
+        row.append(&t);
+        let fold = gtk::Button::builder().child(&icon(if g.collapsed { "chev" } else { "chevdown" }, 12, &["muted"])).css_classes(["ed-eye"]).build();
+        fold.set_tooltip_text(Some(if g.collapsed { tr("List its layers") } else { tr("Fold: its layers are not listed") }));
+        fold.set_valign(gtk::Align::Center);
+        fold.set_margin_end(10);
+        let me = self.clone();
+        fold.connect_clicked(move |_| {
+            // folding is how the list looks, not a change of the scene: no undo step, kept with the scene
+            let si = me.scene.get();
+            me.with(|c| {
+                if let Some(g) = c.scenes.get_mut(si).and_then(|s| s.groups.iter_mut().find(|g| g.id == id)) {
+                    g.collapsed = !g.collapsed;
+                }
+            });
+            me.saver.soon();
+            me.refresh();
+        });
+        row.append(&fold);
+        let eye = gtk::Button::builder().child(&icon(if g.visible { "eye" } else { "eyeoff" }, 14, &["muted"])).css_classes(["ed-eye"]).build();
+        eye.set_tooltip_text(Some(if g.visible { tr("Hide the group: none of its layers is recorded") } else { tr("Show") }));
+        eye.set_sensitive(editable);
+        eye.set_margin_end(8);
+        eye.set_valign(gtk::Align::Center);
+        let me = self.clone();
+        eye.connect_clicked(move |_| {
+            if me.group.get() != Some(id) {
+                me.pick_group(Some(id));
+            }
+            me.edit_scene_in(None, |s| s.groups.iter_mut().find(|g| g.id == id).map(|g| g.visible = !g.visible).is_some());
+        });
+        row.append(&eye);
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        let me = self.clone();
+        let r2 = row.clone();
+        click.connect_pressed(move |g, n, x, y| {
+            me.pick_group(Some(id));
+            if n == 2 && g.current_button() == 1 {
+                let _ = me.w.layers.activate_action("ed.rename-group", None);
+            }
+            if g.current_button() == 3 && me.editable.get() {
+                let menu = gtk::gio::Menu::new();
+                menu.append(Some(tr("Ungroup (Ctrl+Shift+G)")), Some("ed.ungroup"));
+                menu.append(Some(tr("Rename…")), Some("ed.rename-group"));
+                menu.append(Some(tr("Move up")), Some("ed.layer-up"));
+                menu.append(Some(tr("Move down")), Some("ed.layer-down"));
+                menu.append(Some(tr("Remove the group and its layers")), Some("ed.remove-layer"));
+                popup_at(&gtk::PopoverMenu::from_model(Some(&menu)), &r2, x, y);
+            }
+        });
+        row.add_controller(click);
+        if editable {
+            self.drag_rows(&row, Row::Group(id));
+        }
+        row
+    }
+
+    /// A row dragged onto another one: a group moves whole, a layer joins or leaves groups (see
+    /// [`crate::groups::drop_on`]).
+    fn drag_rows(self: &Rc<Self>, row: &gtk::Box, me_row: Row) {
+        let key = match me_row {
+            Row::Layer(i) => format!("l{i}"),
+            Row::Group(g) => format!("g{g}"),
+        };
+        let src = gtk::DragSource::new();
+        src.set_actions(gdk::DragAction::MOVE);
+        src.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&key.to_value())));
+        row.add_controller(src);
+        let target = gtk::DropTarget::new(glib::Type::STRING, gdk::DragAction::MOVE);
+        let me = self.clone();
+        target.connect_drop(move |_, v, _, _| {
+            let Some(what) = v.get::<String>().ok().and_then(|k| parse_row(&k)) else { return false };
+            me.drop_row(what, me_row);
+            true
+        });
+        row.add_controller(target);
+    }
+
     /// Adds a layer showing `source` where its kind goes: a picture under everything filling the canvas (a
-    /// background), a name tag at the bottom left, a camera in a corner; a screen or a window fills the canvas when
-    /// it is the first, else a corner.
+    /// background), a name tag at the bottom left, a camera in a corner; a screen or a window fills the canvas when it is the first, else a corner. Never inside a group.
     fn add_layer(self: &Rc<Self>, source: SceneSource) {
         let si = self.scene.get();
         let mut added = None;
@@ -991,41 +1256,79 @@ impl Editor {
                 return false;
             }
             let (tw, th) = crate::layer_images::TAG;
-            let (at, place) = match &source {
-                SceneSource::Picture { .. } => (0, Placement::Full.rect()),
-                SceneSource::NameTag { .. } => (s.layers.len(), Rect { x: 48, y: CANVAS.1 - 48 - th, width: tw, height: th }),
-                _ if s.layers.is_empty() => (0, Placement::Full.rect()),
-                _ => (s.layers.len(), Placement::CornerBottomRight.rect()),
+            let (at, place, places) = match &source {
+                SceneSource::Picture { .. } => (0, Placement::Full.rect(), Default::default()),
+                SceneSource::NameTag { .. } => (s.layers.len(), Rect { x: 48, y: CANVAS.1 - 48 - th, width: tw, height: th }, Default::default()),
+                _ if s.layers.is_empty() => (0, Placement::Full.rect(), Default::default()),
+                _ => (s.layers.len(), Placement::CornerBottomRight.rect(), Default::default()),
             };
-            s.layers.insert(at, SceneLayer { place, ..full(source) });
+            s.layers.insert(at, SceneLayer { place, places, ..full(source) });
+            crate::groups::normalize(s);
             added = Some(at);
             true
         });
         if added.is_some() {
+            self.group.set(None);
+            self.more.borrow_mut().clear();
             self.layer.set(added);
         }
     }
 
-    /// Moves layer `from` to where `to` is (the others shift).
-    fn move_layer(self: &Rc<Self>, from: usize, to: usize) {
-        if from == to {
+    /// Row `what` dropped on row `on` (see [`crate::groups::drop_on`]); what was dropped stays picked.
+    fn drop_row(self: &Rc<Self>, what: Row, on: Row) {
+        if what == on {
             return;
         }
-        let si = self.scene.get();
-        let mut moved = false;
-        self.change(|c| {
-            let Some(s) = c.scenes.get_mut(si) else { return false };
-            if from >= s.layers.len() || to >= s.layers.len() {
-                return false;
-            }
-            let l = s.layers.remove(from);
-            s.layers.insert(to, l);
-            moved = true;
-            true
+        let mut now = None;
+        self.edit_scene_in(None, |s| {
+            now = crate::groups::drop_on(s, what, on);
+            now.is_some()
         });
-        if moved {
-            self.layer.set(Some(to));
+        match now {
+            Some(Row::Layer(i)) => {
+                self.group.set(None);
+                self.more.borrow_mut().clear();
+                self.layer.set(Some(i));
+            }
+            Some(Row::Group(g)) => {
+                self.layer.set(None);
+                self.more.borrow_mut().clear();
+                self.group.set(Some(g));
+            }
+            None => {}
         }
+    }
+
+    /// The picked layer, or group, one step up (`up`) or down the stack (see [`crate::groups::step_layer`],
+    /// [`crate::groups::step_group`]).
+    fn step(self: &Rc<Self>, up: bool) {
+        let (layer, group) = (self.layer.get(), self.group.get());
+        let mut moved = None;
+        self.edit_scene_in(None, |s| {
+            let before = s.clone();
+            moved = match (group, layer) {
+                (Some(g), _) => crate::groups::step_group(s, g, up).map(|_| None),
+                (None, Some(i)) => crate::groups::step_layer(s, i, up).map(Some),
+                _ => None,
+            };
+            *s != before
+        });
+        if let Some(Some(i)) = moved {
+            self.more.borrow_mut().clear();
+            self.layer.set(Some(i));
+        }
+    }
+
+    /// The row of the layers column named `name` ("l3": layer 3, "g2": group 2), when it is listed.
+    fn row_widget(&self, name: &str) -> Option<gtk::Widget> {
+        let mut r = self.w.layers.first_child();
+        while let Some(w) = r {
+            if w.widget_name() == name {
+                return Some(w);
+            }
+            r = w.next_sibling();
+        }
+        None
     }
 
     /// The filters' cards of the picked layer, and what "Add a filter" offers.
@@ -1251,6 +1554,35 @@ fn kind_icon(s: &SceneSource) -> &'static str {
         SceneSource::Picture { .. } => "image",
         SceneSource::NameTag { .. } => "text",
     }
+}
+
+/// A row's name in the layers column ("l3": layer 3, "g2": group 2) read back.
+fn parse_row(key: &str) -> Option<Row> {
+    match key.split_at(1.min(key.len())) {
+        ("l", i) => i.parse().ok().map(Row::Layer),
+        ("g", g) => g.parse().ok().map(Row::Group),
+        _ => None,
+    }
+}
+
+/// The rows of the layers column, top to bottom: each group's row over its layers (indented; none when it is folded),
+/// a layer alone on its own.
+pub fn rows(s: &SceneDef) -> Vec<(Row, bool)> {
+    let mut out = Vec::with_capacity(s.layers.len() + s.groups.len());
+    for i in (0..s.layers.len()).rev() {
+        match s.layers[i].group {
+            Some(g) => {
+                if s.layers.get(i + 1).and_then(|l| l.group) != Some(g) {
+                    out.push((Row::Group(g), false));
+                }
+                if !s.group(g).is_some_and(|g| g.collapsed) {
+                    out.push((Row::Layer(i), true));
+                }
+            }
+            None => out.push((Row::Layer(i), false)),
+        }
+    }
+    out
 }
 
 /// A colour as the person reads it.
@@ -1756,6 +2088,8 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
         scene: Cell::new(0),
         layer: Cell::new(None),
         format: Cell::new(Format::Landscape),
+        group: Cell::new(None),
+        more: RefCell::new(Vec::new()),
         changed: RefCell::new(None),
         filling: Cell::new(false),
         refresh_pending: Cell::new(false),
@@ -1786,6 +2120,7 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
             side_areas: [area_a, area_b],
             side_pictures: [picture_a, picture_b],
             inspector,
+            sections: sections.clone(),
             name,
             details,
             fields,
@@ -1980,43 +2315,88 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         None,
         Box::new(move |_| {
             let Some(li) = e.layer.get() else { return };
-            let n = e.layers().len();
             let now = e.layers().get(li).map(|l| l.title()).unwrap_or_default();
             let e2 = e.clone();
             let pop = rename_popover(&now, move |t| e2.edit_layer(|l| l.name = Some(t)));
-            // the row of layer li (the list runs top to bottom)
-            let mut r = e.w.layers.first_child();
-            for _ in 0..n.saturating_sub(li + 1) {
-                r = r.and_then(|r| r.next_sibling());
-            }
-            if let Some(r) = r {
-                popup_at(&pop, &r, 120.0, 30.0);
+            match e.row_widget(&format!("l{li}")) {
+                Some(r) => popup_at(&pop, &r, 120.0, 30.0),
+                None => popup_at(&pop, &e.w.name, 40.0, 16.0),
             }
         }),
     );
-    for (name, delta) in [("layer-up", 1isize), ("layer-down", -1)] {
+    let e = ed.clone();
+    action(
+        "rename-group",
+        None,
+        Box::new(move |_| {
+            let Some(g) = e.group.get() else { return };
+            let now = e.scene_def().group(g).map(|g| g.name.clone()).unwrap_or_default();
+            let e2 = e.clone();
+            let pop =
+                rename_popover(&now, move |t| e2.edit_scene_in(None, |s| s.groups.iter_mut().find(|x| x.id == g).map(|x| x.name = t).is_some()));
+            match e.row_widget(&format!("g{g}")) {
+                Some(r) => popup_at(&pop, &r, 120.0, 30.0),
+                None => popup_at(&pop, &e.w.name, 40.0, 16.0),
+            }
+        }),
+    );
+    // the layers picked become a group (Ctrl+G), picked as one; a group picked goes back to its layers (Ctrl+Shift+G)
+    let e = ed.clone();
+    action(
+        "group",
+        None,
+        Box::new(move |_| {
+            let picked = e.picked();
+            let Some(&top) = picked.last() else { return };
+            let mut made = None;
+            e.edit_scene_in(None, |s| {
+                let name = s.layers.get(top).map(crate::groups::new_name).unwrap_or_default();
+                made = crate::groups::group(s, &picked, name);
+                made.is_some()
+            });
+            if let Some(g) = made {
+                e.layer.set(None);
+                e.more.borrow_mut().clear();
+                e.group.set(Some(g));
+                e.refresh();
+            }
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "ungroup",
+        None,
+        Box::new(move |_| {
+            let Some(g) = e.group.get() else { return };
+            let mut freed = Vec::new();
+            e.edit_scene_in(None, |s| {
+                freed = crate::groups::ungroup(s, g);
+                !freed.is_empty()
+            });
+            e.group.set(None);
+            e.layer.set(freed.last().copied());
+            *e.more.borrow_mut() = freed[..freed.len().saturating_sub(1)].to_vec();
+            e.refresh();
+        }),
+    );
+    for (name, up) in [("layer-up", true), ("layer-down", false)] {
         let e = ed.clone();
-        action(
-            name,
-            None,
-            Box::new(move |_| {
-                if let Some(li) = e.layer.get() {
-                    let to = li as isize + delta;
-                    if to >= 0 && (to as usize) < e.layers().len() {
-                        e.move_layer(li, to as usize);
-                    }
-                }
-            }),
-        );
+        action(name, None, Box::new(move |_| e.step(up)));
     }
+    // a layer goes; a group picked goes with its layers
     let e = ed.clone();
     action(
         "remove-layer",
         None,
         Box::new(move |_| {
-            let (si, Some(li)) = (e.scene.get(), e.layer.get()) else { return };
-            e.change(|c| c.scenes.get_mut(si).filter(|s| li < s.layers.len()).map(|s| s.layers.remove(li)).is_some());
+            match (e.group.get(), e.layer.get()) {
+                (Some(g), _) => e.edit_scene_in(None, |s| crate::groups::remove(s, g)),
+                (None, Some(li)) => e.edit_scene_in(None, |s| (li < s.layers.len()).then(|| s.layers.remove(li)).is_some()),
+                _ => return,
+            }
             e.layer.set(None);
+            e.group.set(None);
+            e.more.borrow_mut().clear();
         }),
     );
     let e = ed.clone();
@@ -2045,6 +2425,16 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         f.connect(move |v| {
             let v = v.max(0.0) as u32;
             let format = e.format.get();
+            // a group: its box moves (X, Y) or scales its layers (width, height)
+            if e.group.get().is_some() {
+                e.edit_group_box(Some(Gesture::Field(i)), |b| match i {
+                    0 => Rect { x: v, ..b },
+                    1 => Rect { y: v, ..b },
+                    2 => Rect { width: v.max(1), ..b },
+                    _ => Rect { height: v.max(1), ..b },
+                });
+                return;
+            }
             e.edit_layer_in(Some(Gesture::Field(i)), |l| {
                 let p = l.place_mut(format);
                 match i {
@@ -2069,7 +2459,11 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             if let Some(p) = Placement::ALL.get(dd.selected() as usize) {
                 let format = e.format.get();
                 let r = p.rect_in(canvas_of(format));
-                e.edit_layer(|l| *l.place_mut(format) = r);
+                if e.group.get().is_some() {
+                    e.edit_group_box(None, |_| r);
+                } else {
+                    e.edit_layer(|l| *l.place_mut(format) = r);
+                }
             }
         });
     }
@@ -2121,7 +2515,7 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             let (ox, oy, bw, bh, _) = fit_box(f64::from(width), f64::from(height), format);
             cr.save().ok();
             cr.translate(ox, oy);
-            draw_boxes(cr, bw, bh, &e.layers(), None, None, !e.live.get(), format);
+            draw_boxes(cr, bw, bh, &e.scene_def().drawn_layers(), &[], None, !e.live.get(), format);
             cr.restore().ok();
         });
         let click = gtk::GestureClick::new();
@@ -2144,6 +2538,12 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         let n = e.layers().len();
         match key {
             gdk::Key::z if ctrl => e.undo(),
+            gdk::Key::g | gdk::Key::G if ctrl && shift => {
+                let _ = e.w.layers.activate_action("ed.ungroup", None);
+            }
+            gdk::Key::g | gdk::Key::G if ctrl => {
+                let _ = e.w.layers.activate_action("ed.group", None);
+            }
             gdk::Key::Up if ctrl => {
                 let _ = e.w.layers.activate_action("ed.layer-up", None);
             }
@@ -2172,10 +2572,14 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
                     _ => (0.0, step),
                 };
                 let format = e.format.get();
-                e.edit_layer_in(Some(Gesture::Nudge), |l| {
-                    let moved = move_rect(l.place_in(format), dx, dy, None, 0.0, canvas_of(format)).0;
-                    *l.place_mut(format) = moved;
-                });
+                if e.group.get().is_some() {
+                    e.nudge_group(dx, dy);
+                } else {
+                    e.edit_layer_in(Some(Gesture::Nudge), |l| {
+                        let moved = move_rect(l.place_in(format), dx, dy, None, 0.0, canvas_of(format)).0;
+                        *l.place_mut(format) = moved;
+                    });
+                }
             }
             _ => return glib::Propagation::Proceed,
         }
@@ -2235,15 +2639,18 @@ fn tag_popover(first: &str, second: &str, now1: &str, now2: &str, done: impl Fn(
     pop
 }
 
-/// The stage: the layers drawn (the picked one with its handles and its size), the guides caught while dragging; a
-/// click picks, dragging moves or resizes.
+/// The stage: the layers drawn (the picked ones outlined; the picked one, or the picked group's box, with its handles
+/// and its size), the guides caught while dragging; a click picks (a layer of a group picks its group; a double click
+/// the layer itself; Ctrl+click adds a layer to the ones picked), dragging moves or resizes (a group's layers move and
+/// scale together, in the format laid out).
 fn wire_stage(ed: &Rc<Editor>) {
     let w = &ed.w;
     let e = ed.clone();
     w.stage.set_draw_func(move |area, cr, width, height| {
         let (wd, ht) = (f64::from(width), f64::from(height));
-        let layers = e.layers();
-        let picked = e.layer.get();
+        let scene = e.scene_def();
+        let layers = scene.drawn_layers();
+        let picked = e.picked();
         let text = area.color();
         // the format's canvas, fitted in the stage (9:16 and 1:1 stand in its middle, the rest dimmed)
         let format = e.format.get();
@@ -2259,7 +2666,7 @@ fn wire_stage(ed: &Rc<Editor>) {
         }
         cr.save().ok();
         cr.translate(ox, oy);
-        draw_boxes(cr, bw, bh, &layers, picked, Some(&text), !e.live.get(), format);
+        draw_boxes(cr, bw, bh, &layers, &picked, Some(&text), !e.live.get(), format);
         cr.restore().ok();
         if layers.is_empty() {
             cr.set_source_rgba(f64::from(text.red()), f64::from(text.green()), f64::from(text.blue()), 0.6);
@@ -2285,19 +2692,34 @@ fn wire_stage(ed: &Rc<Editor>) {
             }
             let _ = cr.stroke();
         }
-        // the picked layer: its handles and its size
-        let Some(l) = picked.and_then(|i| layers.get(i)) else { return };
-        let place = l.place_in(format);
+        // the picked layer, or the picked group's box: its handles and its size
+        let (place, shown, turned, group) = match (e.group.get(), e.layer.get()) {
+            (Some(g), _) => match crate::groups::bounds(&scene, g, format) {
+                Some(b) => (b, scene.group(g).is_some_and(|g| g.visible), false, true),
+                None => return,
+            },
+            (None, Some(i)) => match scene.layers.get(i) {
+                Some(l) => (l.place_in(format), scene.shows(i), l.rotation != 0.0, false),
+                None => return,
+            },
+            _ => return,
+        };
         let b = stage_rect(place, format);
-        if !l.visible {
-            cr.set_source_rgb(0.647, 0.631, 0.886);
+        cr.set_source_rgb(0.647, 0.631, 0.886);
+        if !shown {
             cr.set_dash(&[4.0, 3.0], 0.0);
             cr.rectangle(b.0 + 0.5, b.1 + 0.5, b.2 - 1.0, b.3 - 1.0);
             let _ = cr.stroke();
             cr.set_dash(&[], 0.0);
             return;
         }
-        if l.rotation == 0.0 {
+        if group {
+            // the box around the group's layers (each drawn as it is under it)
+            cr.set_line_width(1.5);
+            cr.rectangle(b.0 + 0.75, b.1 + 0.75, b.2 - 1.5, b.3 - 1.5);
+            let _ = cr.stroke();
+        }
+        if !turned {
             for h in Handle::ALL {
                 let (hx, hy) = h.at(b);
                 cr.rectangle((hx - 4.0).round(), (hy - 4.0).round(), 8.0, 8.0);
@@ -2326,77 +2748,163 @@ fn wire_stage(ed: &Rc<Editor>) {
         cr.move_to(bx + 6.0, by + 12.5);
         let _ = cr.show_text(&size);
     });
-    // what a drag holds: the layer, its place when it began, the handle (None: moving); the collection before it
-    let start: Rc<Cell<DragStart>> = Rc::new(Cell::new(None));
+    // what a drag holds (see [`DragStart`]); the collection before it
+    let start: Rc<RefCell<Option<DragStart>>> = Rc::new(RefCell::new(None));
     let before: Rc<RefCell<Option<Collection>>> = Rc::new(RefCell::new(None));
+    // what dragging the group `g` starts from in format `f`: its box and its layers' places
+    let group_start = |s: &SceneDef, g: u32, f: Format, handle: Option<Handle>| {
+        let members: Vec<(usize, Rect)> = crate::groups::members(s, g).into_iter().map(|i| (i, s.layers[i].place_in(f))).collect();
+        crate::groups::bounds(s, g, f).map(|b| DragStart::Group(g, b, members, handle))
+    };
     let drag = gtk::GestureDrag::new();
     {
         let (e, start, before) = (ed.clone(), start.clone(), before.clone());
-        drag.connect_drag_begin(move |_, x, y| {
+        drag.connect_drag_begin(move |g, x, y| {
             e.w.stage.grab_focus();
+            *start.borrow_mut() = None;
             let handle = e.handle_at(x, y);
-            let hit = if handle.is_some() { e.layer.get() } else { e.layer_at(x, y) };
-            if e.layer.get() != hit {
-                e.pick(hit);
+            let ctrl = g.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
+            if ctrl && handle.is_none() {
+                if let Some(i) = e.layer_at(x, y) {
+                    e.toggle_pick(i);
+                }
+                return;
             }
-            let (si, format) = (e.scene.get(), e.format.get());
-            start.set(hit.and_then(|i| e.with(|c| c.scenes.get(si).and_then(|s| s.layers.get(i)).map(|l| (i, l.place_in(format), handle)))));
+            let (s, f) = (e.scene_def(), e.format.get());
+            let what = match (handle, e.group.get(), e.layer.get()) {
+                (Some(_), Some(gid), _) => group_start(&s, gid, f, handle),
+                (Some(_), None, Some(i)) => s.layers.get(i).map(|l| DragStart::Layer(i, l.place_in(f), handle)),
+                _ => match e.layer_at(x, y) {
+                    None => {
+                        if e.layer.get().is_some() || e.group.get().is_some() {
+                            e.pick(None);
+                        }
+                        None
+                    }
+                    // a layer of a group picks its group, unless it is the layer picked (a double click picks it)
+                    Some(i) => match s.layers[i].group.filter(|_| e.layer.get() != Some(i)) {
+                        Some(gid) => {
+                            if e.group.get() != Some(gid) {
+                                e.pick_group(Some(gid));
+                            }
+                            group_start(&s, gid, f, None)
+                        }
+                        None => {
+                            if e.layer.get() != Some(i) || e.group.get().is_some() || !e.more.borrow().is_empty() {
+                                e.pick(Some(i));
+                            }
+                            Some(DragStart::Layer(i, s.layers[i].place_in(f), None))
+                        }
+                    },
+                },
+            };
+            *start.borrow_mut() = what;
             *before.borrow_mut() = Some(e.with(|c| c.clone()));
         });
     }
     {
         let (e, start) = (ed.clone(), start.clone());
         drag.connect_drag_update(move |g, dx, dy| {
-            let Some((i, r, handle)) = start.get() else { return };
+            let Some(st) = start.borrow().clone() else { return };
             if !e.editable.get() {
                 return;
             }
             let state = g.current_event_state();
+            let (free, centred) = (state.contains(gdk::ModifierType::SHIFT_MASK), state.contains(gdk::ModifierType::ALT_MASK));
             // the drag in the format's canvas pixels (its scale on the stage)
             let (si, format) = (e.scene.get(), e.format.get());
             let canvas = canvas_of(format);
             let (sx, sy) = stage_scale(format);
             let (cx, cy) = (dx * sx, dy * sy);
-            let others: Vec<Rect> = e.layers().iter().enumerate().filter(|(j, l)| *j != i && l.visible).map(|(_, l)| l.place_in(format)).collect();
-            let (place, guides) = match handle {
-                Some(h) => {
-                    let free = state.contains(gdk::ModifierType::SHIFT_MASK);
-                    let centred = state.contains(gdk::ModifierType::ALT_MASK);
-                    (resize_rect(r, h, cx, cy, free, centred, canvas), Vec::new())
+            let scene = e.scene_def();
+            let guides = match st {
+                DragStart::Layer(i, r, handle) => {
+                    let others: Vec<Rect> =
+                        scene.layers.iter().enumerate().filter(|(j, _)| *j != i && scene.shows(*j)).map(|(_, l)| l.place_in(format)).collect();
+                    let (place, guides) = match handle {
+                        Some(h) => (resize_rect(r, h, cx, cy, free, centred, canvas), Vec::new()),
+                        None => {
+                            let lines = snap_lines(&others, canvas);
+                            move_rect(r, cx, cy, e.snap.get().then_some(&lines), SNAP_PX * sx, canvas)
+                        }
+                    };
+                    e.with(|c| {
+                        // (a click that does not move it leaves a format it has no place of its own in as it was)
+                        if let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(i)).filter(|l| l.place_in(format) != place) {
+                            *l.place_mut(format) = place;
+                            crate::scenes::sanitize(l);
+                        }
+                    });
+                    guides
                 }
-                None => {
-                    let lines = snap_lines(&others, canvas);
-                    move_rect(r, cx, cy, e.snap.get().then_some(&lines), SNAP_PX * sx, canvas)
+                DragStart::Group(gid, b, members, handle) => {
+                    // snapped as one box to what is not in it; each of its layers kept on the canvas
+                    let others: Vec<Rect> = scene
+                        .layers
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, l)| l.group != Some(gid) && scene.shows(*j))
+                        .map(|(_, l)| l.place_in(format))
+                        .collect();
+                    let (to, guides) = match handle {
+                        Some(h) => (resize_rect(b, h, cx, cy, free, centred, canvas), Vec::new()),
+                        None => {
+                            let lines = snap_lines(&others, canvas);
+                            let (moved, guides) = move_rect(b, cx, cy, e.snap.get().then_some(&lines), SNAP_PX * sx, canvas);
+                            let want = (f64::from(moved.x) - f64::from(b.x), f64::from(moved.y) - f64::from(b.y));
+                            let (dx, dy) = crate::groups::clamp_shift(&members, format, want.0, want.1);
+                            let to = Rect { x: (f64::from(b.x) + dx).round() as u32, y: (f64::from(b.y) + dy).round() as u32, ..b };
+                            (to, if (dx, dy) == want { guides } else { Vec::new() })
+                        }
+                    };
+                    e.with(|c| {
+                        if let Some(s) = c.scenes.get_mut(si) {
+                            crate::groups::place_members(s, format, &members, b, to);
+                        }
+                    });
+                    guides
                 }
             };
-            e.with(|c| {
-                // (a click that does not move it leaves a format it has no place of its own in as it was)
-                if let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(i)).filter(|l| l.place_in(format) != place) {
-                    *l.place_mut(format) = place;
-                    crate::scenes::sanitize(l);
-                }
-            });
             *e.guides.borrow_mut() = guides;
             e.w.stage.queue_draw();
         });
     }
     {
-        let e = ed.clone();
+        let (e, start) = (ed.clone(), start.clone());
         drag.connect_drag_end(move |_, _, _| {
             e.guides.borrow_mut().clear();
             let was = before.borrow_mut().take();
-            if let (Some((i, r, _)), Some(was)) = (start.take(), was) {
-                let now = e.layers().get(i).map(|l| l.place_in(e.format.get()));
-                if now.is_some_and(|p| p != r) && e.editable.get() {
-                    e.push_undo(was);
-                    e.keep();
-                    return;
-                }
+            let f = e.format.get();
+            let moved = match start.borrow_mut().take() {
+                Some(DragStart::Layer(i, r, _)) => e.layers().get(i).map(|l| l.place_in(f)).is_some_and(|p| p != r),
+                Some(DragStart::Group(g, b, _, _)) => crate::groups::bounds(&e.scene_def(), g, f).is_some_and(|now| now != b),
+                None => false,
+            };
+            if let (true, Some(was)) = (moved && e.editable.get(), was) {
+                e.push_undo(was);
+                e.keep();
+                return;
             }
             e.w.stage.queue_draw();
         });
     }
     w.stage.add_controller(drag);
+    // a double click on a layer of a group picks that layer (it then moves alone)
+    let click = gtk::GestureClick::new();
+    {
+        let (e, start) = (ed.clone(), start.clone());
+        click.connect_pressed(move |_, n, x, y| {
+            if n != 2 {
+                return;
+            }
+            if let Some(i) = e.layer_at(x, y) {
+                e.pick(Some(i));
+                let f = e.format.get();
+                *start.borrow_mut() = e.layers().get(i).map(|l| DragStart::Layer(i, l.place_in(f), None));
+            }
+        });
+    }
+    w.stage.add_controller(click);
 }
 
 /// The page's rules.
@@ -2599,7 +3107,7 @@ mod tests {
     fn a_slider_dragged_or_a_key_held_is_one_undo_step() {
         let t = std::time::Instant::now();
         let at = |ms: u64| t + std::time::Duration::from_millis(ms);
-        let step = |g: Gesture, layer: usize, ms: u64| Some((g, Profile::Work, 0, Some(layer), Format::Landscape, at(ms)));
+        let step = |g: Gesture, layer: usize, ms: u64| Some((g, Profile::Work, 0, (Some(layer), None), Format::Landscape, at(ms)));
         // the steps of a slider, each soon after the one before: one gesture
         assert!(continues(step(Gesture::Feather, 1, 0), step(Gesture::Feather, 1, 16)));
         assert!(continues(step(Gesture::Feather, 1, 700), step(Gesture::Feather, 1, 1400)), "however long, while it moves");
@@ -2611,8 +3119,26 @@ mod tests {
         assert!(!continues(None, step(Gesture::Nudge, 1, 0)));
         assert!(!continues(step(Gesture::Nudge, 1, 0), None));
         // the same nudge in another format is another step (each format's place is undone on its own)
-        let other = Some((Gesture::Nudge, Profile::Work, 0, Some(1), Format::Vertical, at(10)));
+        let other = Some((Gesture::Nudge, Profile::Work, 0, (Some(1), None), Format::Vertical, at(10)));
         assert!(!continues(step(Gesture::Nudge, 1, 0), other));
+        // a group's nudges are one gesture; another group's, or its layer's, another
+        let group = |g: u32, ms: u64| Some((Gesture::Nudge, Profile::Work, 0, (None, Some(g)), Format::Landscape, at(ms)));
+        assert!(continues(group(1, 0), group(1, 30)));
+        assert!(!continues(group(1, 0), group(2, 30)));
+        assert!(!continues(group(1, 0), step(Gesture::Nudge, 1, 30)));
+    }
+
+    /// The layers column as the design draws it: a group's row over its layers, indented; folded, its layers are not
+    /// listed; a row's name reads back as what it is.
+    #[test]
+    fn a_groups_row_stands_over_its_layers_and_folds_them() {
+        let layers = (0..4).map(|i| SceneLayer { name: Some(format!("L{i}")), ..full(SceneSource::Monitor { connector: "DP-1".into() }) }).collect();
+        let mut s = SceneDef::new("S", layers);
+        let g = crate::groups::group(&mut s, &[1, 2], "Grupo · Tela".into()).unwrap();
+        assert_eq!(rows(&s), [(Row::Layer(3), false), (Row::Group(g), false), (Row::Layer(2), true), (Row::Layer(1), true), (Row::Layer(0), false)]);
+        s.groups[0].collapsed = true;
+        assert_eq!(rows(&s), [(Row::Layer(3), false), (Row::Group(g), false), (Row::Layer(0), false)]);
+        assert_eq!((parse_row("l12"), parse_row("g3"), parse_row("x1"), parse_row("")), (Some(Row::Layer(12)), Some(Row::Group(3)), None, None));
     }
 
     #[test]

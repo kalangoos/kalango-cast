@@ -11,6 +11,7 @@ mod control;
 mod daemon;
 mod director;
 mod first_use;
+mod groups;
 mod iso;
 mod layer_images;
 mod levels;

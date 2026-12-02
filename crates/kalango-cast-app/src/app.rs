@@ -933,12 +933,12 @@ impl App {
         self.w.add_scene.connect_clicked(move |_| {
             // a copy of the scene on the air, as a start (the editor changes it)
             let n = app.with_collection(|c| {
-                let base = c.current().map(|s| s.layers.clone()).unwrap_or_default();
+                let base = c.current().cloned().unwrap_or_default();
                 let name = c.new_name();
                 if c.scenes.len() >= crate::scenes::MAX_SCENES {
                     return None;
                 }
-                c.scenes.push(crate::scenes::SceneDef { name, layers: base });
+                c.scenes.push(crate::scenes::SceneDef { name, ..base });
                 Some(c.scenes.len() - 1)
             });
             match n {
@@ -1061,7 +1061,7 @@ impl App {
         let (names, layers_of, selected, transition, ms) = self.with_collection(|c| {
             (
                 c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
-                c.scenes.iter().map(|s| s.layers.clone()).collect::<Vec<_>>(),
+                c.scenes.iter().map(|s| s.drawn_layers()).collect::<Vec<_>>(),
                 c.selected.min(c.scenes.len().saturating_sub(1)),
                 c.transition,
                 c.transition_ms,

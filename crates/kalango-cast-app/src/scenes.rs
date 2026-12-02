@@ -100,6 +100,9 @@ pub struct SceneLayer {
     /// canvas fitted and centred there (`cast_core::formats::fitted_place`), until the person lays it out there.
     #[serde(default, skip_serializing_if = "FormatPlaces::is_empty")]
     pub places: FormatPlaces,
+    /// The group it is in ([`SceneDef::groups`]; the app's own: the engine gets every layer's place as it is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
 }
 
 fn opaque() -> f32 {
@@ -241,14 +244,49 @@ pub fn canvas_of(f: Format) -> (u32, u32) {
     f.canvas(CANVAS)
 }
 
-/// A scene: its name and its layers, bottom to top.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A scene: its name and its layers, bottom to top, and its groups of layers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SceneDef {
     pub name: String,
     pub layers: Vec<SceneLayer>,
+    /// Layers kept together (moved, scaled, hidden, reordered as one): each a run of layers next to each other in the
+    /// stack, marked by [`SceneLayer::group`]. The engine never hears of them: the app sends each layer's own place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<LayerGroup>,
+}
+
+/// A group of layers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerGroup {
+    pub id: u32,
+    pub name: String,
+    /// Hidden, it hides every layer in it (each keeps its own eye).
+    #[serde(default = "yes")]
+    pub visible: bool,
+    /// Its layers are not listed under it.
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 impl SceneDef {
+    pub fn new(name: impl Into<String>, layers: Vec<SceneLayer>) -> SceneDef {
+        SceneDef { name: name.into(), layers, groups: Vec::new() }
+    }
+
+    /// The group `id`.
+    pub fn group(&self, id: u32) -> Option<&LayerGroup> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    /// Whether layer `i` shows: its own eye, and its group's.
+    pub fn shows(&self, i: usize) -> bool {
+        self.layers.get(i).is_some_and(|l| l.visible && l.group.and_then(|g| self.group(g)).is_none_or(|g| g.visible))
+    }
+
+    /// The layers as they are drawn: a layer of a hidden group hidden.
+    pub fn drawn_layers(&self) -> Vec<SceneLayer> {
+        (0..self.layers.len()).map(|i| SceneLayer { visible: self.shows(i), ..self.layers[i].clone() }).collect()
+    }
     /// The source the Studio picked becomes the scene's bottom screen or window (a background picture, a camera or
     /// a name tag stay as they are); a scene without one gets it whole, above its background pictures.
     pub fn set_base(&mut self, source: SceneSource) {
@@ -257,6 +295,7 @@ impl SceneDef {
             None => {
                 let at = self.layers.iter().take_while(|l| matches!(l.source, SceneSource::Picture { .. })).count();
                 self.layers.insert(at, full(source));
+                crate::groups::normalize(self);
             }
         }
     }
@@ -349,6 +388,7 @@ pub fn full(source: SceneSource) -> SceneLayer {
         color: None,
         background_blur: None,
         places: FormatPlaces::default(),
+        group: None,
     }
 }
 
@@ -356,7 +396,7 @@ impl Collection {
     /// A collection with one scene showing `source` whole (a profile's start, before the person builds scenes).
     pub fn starting_with(source: Option<SceneSource>) -> Collection {
         Collection {
-            scenes: vec![SceneDef { name: tr("Screen").to_string(), layers: source.map(full).into_iter().collect() }],
+            scenes: vec![SceneDef::new(tr("Screen"), source.map(full).into_iter().collect())],
             selected: 0,
             transition: default_transition(),
             transition_ms: default_ms(),
@@ -493,6 +533,7 @@ pub fn load(path: &Path) -> Loaded {
             for l in &mut sc.layers {
                 sanitize(l);
             }
+            out.left_out += crate::groups::normalize(sc);
         }
         c.transition_ms = c.transition_ms.min(5000);
     }
@@ -552,16 +593,36 @@ fn lenient(mut v: Value) -> Loaded {
                         clamp_unsigned(c, 255);
                     }
                 }
+                // a group that is not a group's number: the layer stays, out of any group
+                if l.get("group").is_some_and(|g| !g.is_null() && serde_json::from_value::<u32>(g.clone()).is_err()) {
+                    l.as_object_mut().map(|o| o.remove("group"));
+                    out.left_out += 1;
+                }
                 match serde_json::from_value::<SceneLayer>(l) {
                     Ok(l) => layers.push(l),
                     Err(_) => out.left_out += 1,
                 }
             }
+            // each group read on its own (one that cannot be read is left out: its layers stay, out of any group)
+            let mut groups = Vec::new();
+            match s.get_mut("groups").map(std::mem::take) {
+                Some(Value::Array(gs)) => {
+                    for g in gs {
+                        match serde_json::from_value::<LayerGroup>(g) {
+                            Ok(g) => groups.push(g),
+                            Err(_) => out.left_out += 1,
+                        }
+                    }
+                }
+                Some(Value::Null) | None => {}
+                Some(_) => out.left_out += 1,
+            }
             if let Some(o) = s.as_object_mut() {
                 o.insert("layers".into(), json!([]));
+                o.insert("groups".into(), json!([]));
             }
             match serde_json::from_value::<SceneDef>(s) {
-                Ok(s) => scenes.push(SceneDef { layers, ..s }),
+                Ok(s) => scenes.push(SceneDef { layers, groups, ..s }),
                 Err(_) => out.left_out += 1 + layers.len(),
             }
         }
@@ -806,10 +867,11 @@ pub fn layer_problem(l: &SceneLayer) -> Option<&'static str> {
 }
 
 /// A scene as the engine takes it, or why it cannot be recorded now (a source that is not on offer, a layer the
-/// engine would refuse: named, so the person knows which one to fix).
+/// engine would refuse: named, so the person knows which one to fix). A layer hidden, or in a hidden group, is not
+/// sent; a group is not either (each layer goes with its own places).
 pub fn resolve(scene: &SceneDef, list: &SourceList) -> Result<Value, String> {
     let mut layers = Vec::new();
-    for l in scene.layers.iter().filter(|l| l.visible) {
+    for (_, l) in scene.layers.iter().enumerate().filter(|(i, _)| scene.shows(*i)) {
         if let Some(why) = layer_problem(l) {
             return Err(trf(
                 "Scene \"{scene}\", layer \"{layer}\": {why}",
@@ -959,7 +1021,7 @@ mod tests {
         l.background_blur = Some(BackgroundBlur { on: true, strength: 0.45 });
         let mut hidden = full(SceneSource::Window { app_id: "org.gnome.TextEditor".into(), title: String::new() });
         hidden.visible = false;
-        let scene = SceneDef { name: "Câmera + tela".into(), layers: vec![hidden, l] };
+        let scene = SceneDef::new("Câmera + tela", vec![hidden, l]);
         let v = resolve(&scene, &list()).expect("on offer");
         let layers = v["layers"].as_array().unwrap();
         assert_eq!(layers.len(), 1, "the hidden window is not sent (nor captured)");
@@ -980,7 +1042,7 @@ mod tests {
         // a camera's blur goes too; a picture's never (the engine refuses one), and loading drops it
         let mut cam = full(SceneSource::Camera { node: "kalango-test-cam".into(), name: "Câmera de teste".into() });
         cam.background_blur = Some(BackgroundBlur { on: true, strength: 1.0 });
-        let v = resolve(&SceneDef { name: "c".into(), layers: vec![cam] }, &list()).unwrap();
+        let v = resolve(&SceneDef::new("c", vec![cam]), &list()).unwrap();
         let engine: cast_engine::scene::Scene = serde_json::from_value(v.clone()).unwrap();
         engine.check().expect("the engine takes a camera's blur");
         assert_eq!(engine.layers[0].blur_strength(), Some(1.0));
@@ -1033,9 +1095,7 @@ mod tests {
         assert_eq!(l.places.square, Some(Rect { x: 1080 - 100, y: 0, width: 400, height: 1 }));
         assert_eq!(layer_problem(&l), None);
         // the engine reads them as the app sends them, and takes them
-        let v =
-            resolve(&SceneDef { name: "Formatos".into(), layers: vec![full(SceneSource::Monitor { connector: "DP-1".into() }), l.clone()] }, &list())
-                .unwrap();
+        let v = resolve(&SceneDef::new("Formatos", vec![full(SceneSource::Monitor { connector: "DP-1".into() }), l.clone()]), &list()).unwrap();
         assert_eq!(v["layers"][1]["places"]["9:16"], json!({"x": 792, "y": 1500, "width": 270, "height": 152}));
         let engine: cast_engine::scene::Scene = serde_json::from_value(v).expect("the engine reads the app's places");
         engine.check().expect("and takes them");
@@ -1127,7 +1187,7 @@ mod tests {
         assert_eq!(resolve_source(&tag, &list()), Some(v), "drawn once, the same file next time");
         assert_eq!(resolve_source(&SceneSource::Picture { file: "/no/such/picture.png".into() }, &list()), None);
         // one camera filling the canvas is a scene, not a single-source recording
-        let c = Collection { scenes: vec![SceneDef { name: "Cam".into(), layers: vec![cam] }], ..Collection::starting_with(None) };
+        let c = Collection { scenes: vec![SceneDef::new("Cam", vec![cam])], ..Collection::starting_with(None) };
         assert!(!c.is_single_source());
         // kept and read back as written
         let s: SceneSource = serde_json::from_value(json!({"kind": "name_tag", "title": "A"})).unwrap();
@@ -1160,9 +1220,10 @@ mod tests {
         let mut c = Collection::starting_with(Some(mon("DP-1")));
         c.scenes.push(SceneDef {
             name: "Editor".into(),
+            groups: Vec::new(),
             layers: vec![full(SceneSource::Window { app_id: "org.gnome.TextEditor".into(), title: "gone".into() })],
         });
-        c.scenes.push(SceneDef { name: "Outra tela".into(), layers: vec![full(mon("HDMI-1"))] });
+        c.scenes.push(SceneDef::new("Outra tela", vec![full(mon("HDMI-1"))]));
         c.selected = 1;
         let (v, index) = start_params(&c, &list()).unwrap().expect("a scene");
         // a window whose title changed: the app's first window
@@ -1186,7 +1247,7 @@ mod tests {
         assert_eq!(load(&path).scenes, Scenes::default(), "nothing kept yet");
         let mut s = Scenes::default();
         let c = s.collection(Profile::Work, || Some(mon("DP-1")));
-        c.scenes.push(SceneDef { name: c.new_name(), layers: vec![] });
+        c.scenes.push(SceneDef::new(c.new_name(), vec![]));
         c.transition = TransitionKind::Fade;
         save_to(&path, &s).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -1249,6 +1310,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Groups are kept with their scene (an older file without them still reads, an odd group is left out alone and the
+    /// file kept aside), never reach the engine, and a hidden group's layers are not sent nor drawn.
+    #[test]
+    fn groups_are_kept_and_a_hidden_groups_layers_are_not_sent() {
+        let path = scratch("cenas-grupos");
+        let mut s = Scenes::default();
+        let c = s.collection(Profile::Work, || Some(mon("DP-1")));
+        let scene = &mut c.scenes[0];
+        scene.layers.push(SceneLayer { place: Placement::CornerBottomRight.rect(), ..full(mon("DP-1")) });
+        scene.layers.push(full(SceneSource::Window { app_id: "org.gnome.TextEditor".into(), title: "notes".into() }));
+        let g = crate::groups::group(scene, &[1, 2], "Grupo · Tela".into()).unwrap();
+        save_to(&path, &s).unwrap();
+        let got = load(&path);
+        assert_eq!(got.scenes, s, "kept as they were");
+        assert_eq!(got.left_out, 0);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"groups\"") && text.contains("\"group\": 1"), "{text}");
+        let mut scene = got.scenes.collections["work"].scenes[0].clone();
+        let sent = |sc: &SceneDef| resolve(sc, &list()).unwrap()["layers"].as_array().unwrap().len();
+        assert_eq!(sent(&scene), 3);
+        let v = resolve(&scene, &list()).unwrap();
+        assert!(v["layers"].as_array().unwrap().iter().all(|l| l.get("group").is_none()), "the engine never hears of groups");
+        scene.groups[0].visible = false;
+        assert_eq!(sent(&scene), 1, "the hidden group's two layers are not sent");
+        assert!(!scene.drawn_layers()[1].visible && scene.layers[1].visible, "drawn hidden, its own eye kept");
+        // an older file (no groups), and a hand-edited one: an odd group, an odd membership
+        let old = json!({"collections": {"work": {"scenes": [{"name": "Tela", "layers": [{"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 1920, "height": 1080}}]}]}}});
+        std::fs::write(&path, old.to_string()).unwrap();
+        let got = load(&path);
+        assert_eq!((got.left_out, got.scenes.collections["work"].scenes[0].groups.len()), (0, 0));
+        let odd = json!({"collections": {"work": {"scenes": [{"name": "Tela", "groups": [{"id": g, "name": "G"}, {"id": "x"}], "layers": [
+            {"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "group": g},
+            {"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 960, "height": 540}, "group": "um"},
+        ]}]}}});
+        std::fs::write(&path, odd.to_string()).unwrap();
+        let got = load(&path);
+        let sc = &got.scenes.collections["work"].scenes[0];
+        assert_eq!(sc.layers.len(), 2, "both layers kept");
+        assert_eq!((sc.layers[0].group, sc.layers[1].group), (Some(g), None));
+        assert_eq!(sc.groups.len(), 1);
+        assert_eq!(got.left_out, 2, "the odd group and the odd membership");
+        assert!(got.kept.is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn an_unreadable_scenes_file_is_kept_aside_and_never_over_an_earlier_copy() {
         let path = scratch("cenas-ilegivel");
@@ -1299,7 +1405,7 @@ mod tests {
         // the critic's file: a resize left a layer at x 2026, off the canvas
         let mut bad = SceneLayer { place: Rect { x: 2026, y: 100, width: 480, height: 270 }, ..full(mon("DP-1")) };
         bad.name = Some("Canto".into());
-        let scene = SceneDef { name: "Câmera + tela".into(), layers: vec![full(mon("DP-1")), bad.clone()] };
+        let scene = SceneDef::new("Câmera + tela", vec![full(mon("DP-1")), bad.clone()]);
         let why = resolve(&scene, &list()).unwrap_err();
         assert!(why.contains("Câmera + tela") && why.contains("Canto"), "which scene and which layer: {why}");
         assert_eq!(layer_problem(&bad), Some("its place must be on the canvas and not empty"));
@@ -1315,7 +1421,7 @@ mod tests {
         assert_eq!(layer_problem(&low), Some("its place must be on the canvas and not empty"));
         sanitize(&mut low);
         assert_eq!((low.place.y, low.crop), (1080 - 4, None));
-        let v = resolve(&SceneDef { name: "S".into(), layers: vec![bad, low] }, &list()).expect("taken");
+        let v = resolve(&SceneDef::new("S", vec![bad, low]), &list()).expect("taken");
         let engine: cast_engine::scene::Scene = serde_json::from_value(v).expect("the engine reads it");
         engine.check().expect("and takes it");
     }
@@ -1324,15 +1430,15 @@ mod tests {
     fn the_source_picked_replaces_the_scenes_screen_never_its_background_or_camera() {
         let pic = || full(SceneSource::Picture { file: "/x/fundo.png".into() });
         let cam = SceneLayer { place: Placement::CornerBottomRight.rect(), ..full(SceneSource::Camera { node: "cam".into(), name: String::new() }) };
-        let mut s = SceneDef { name: "Camadas".into(), layers: vec![pic(), full(mon("DP-1")), cam.clone()] };
+        let mut s = SceneDef::new("Camadas", vec![pic(), full(mon("DP-1")), cam.clone()]);
         s.set_base(mon("HDMI-1"));
         assert_eq!(s.layers.iter().map(|l| l.source.clone()).collect::<Vec<_>>(), [pic().source, mon("HDMI-1"), cam.source.clone()]);
         // no screen yet: whole, above the background, under the camera
-        let mut s = SceneDef { name: "Fundo".into(), layers: vec![pic(), cam.clone()] };
+        let mut s = SceneDef::new("Fundo", vec![pic(), cam.clone()]);
         s.set_base(mon("DP-1"));
         assert_eq!(s.layers.iter().map(|l| l.source.clone()).collect::<Vec<_>>(), [pic().source, mon("DP-1"), cam.source]);
         assert_eq!(s.layers[1].place, Placement::Full.rect());
-        let mut empty = SceneDef { name: "Nada".into(), layers: vec![] };
+        let mut empty = SceneDef::new("Nada", vec![]);
         empty.set_base(mon("DP-1"));
         assert_eq!(empty.layers, vec![full(mon("DP-1"))]);
     }
