@@ -900,10 +900,7 @@ impl App {
         self.with_collection(|c| {
             let i = c.selected.min(c.scenes.len().saturating_sub(1));
             if let Some(scene) = c.scenes.get_mut(i) {
-                match scene.layers.first_mut() {
-                    Some(l) => l.source = src,
-                    None => scene.layers.push(crate::scenes::full(src)),
-                }
+                scene.set_base(src);
             }
         });
         self.render_scenes();
@@ -1133,6 +1130,8 @@ impl App {
             }
             None => {}
         }
+        // what the output says it records follows the scene on the air
+        self.render_output();
     }
 
     fn on_scene_clicked(self: &Rc<Self>, i: usize) {
@@ -1141,21 +1140,31 @@ impl App {
             // while recording: the scene that goes on the air at the next switch
             self.st.borrow_mut().next_scene = Some(i);
         } else if self.model.borrow().can_configure() {
-            self.with_collection(|c| c.selected = i);
-            // its bottom layer is the source the Studio shows as picked
-            let base = self.with_collection(|c| c.scenes.get(i).and_then(|s| s.layers.first()).map(|l| l.source.clone()));
+            let changed = self.with_collection(|c| std::mem::replace(&mut c.selected, i) != i);
+            // its bottom screen or window is the source the Studio shows as picked (a picture or a camera under it is
+            // not one: the pick stays)
+            let base =
+                self.with_collection(|c| c.scenes.get(i).and_then(|s| s.layers.iter().find(|l| l.source.is_screen())).map(|l| l.source.clone()));
             if let Some(src) = base {
                 let sources = self.model.borrow().sources.clone();
-                if let Some(v) = crate::scenes::resolve_source(&src, &sources) {
-                    let key = match v["kind"].as_str() {
-                        Some("window") => v["id"].as_u64().map(SourceKey::Window),
-                        _ => v["connector"].as_str().map(|c| SourceKey::Monitor(c.to_string())),
-                    };
+                let key = crate::scenes::resolve_source(&src, &sources).and_then(|v| match v["kind"].as_str() {
+                    Some("window") => v["id"].as_u64().map(SourceKey::Window),
+                    Some("monitor") => v["connector"].as_str().map(|c| SourceKey::Monitor(c.to_string())),
+                    _ => None,
+                });
+                if key.is_some() {
                     self.st.borrow_mut().selected = key;
                     self.st.borrow_mut().rendered_sources = None;
                     self.render_sources();
                 }
             }
+            self.render_scenes();
+            // a preview showing follows the scene picked (the engine swaps it in place when it captures the same
+            // sources; new ones are approved again)
+            if changed {
+                self.dispatch(Msg::PreviewSourceChanged);
+            }
+            return;
         }
         self.render_scenes();
     }
@@ -1434,10 +1443,27 @@ impl App {
     fn render_output(&self) {
         let st = self.st.borrow();
         self.w.folder_label.set_label(&tilde(&self.w.out_folder.borrow()));
-        let name = match &st.selected {
-            Some(SourceKey::Monitor(c)) => trf("Records the screen {name}.", &[("name", c.clone())]),
-            Some(SourceKey::Window(_)) => tr("Records the chosen window.").to_string(),
-            None => tr("No source chosen yet.").to_string(),
+        // a scene recording records the scene (while recording, the one on the air); one screen whole, that screen
+        let scene = {
+            let (profile, recording) = {
+                let m = self.model.borrow();
+                (m.profile, matches!(m.phase, Phase::Recording | Phase::Stopping))
+            };
+            let scenes = self.w.scenes.borrow();
+            scenes.collections.get(crate::scenes::profile_key(profile)).and_then(|c| {
+                if recording {
+                    st.on_air.filter(|_| !st.scene_index.is_empty()).and_then(|i| c.scenes.get(i))
+                } else {
+                    c.current().filter(|_| !c.is_single_source())
+                }
+                .map(|s| s.name.clone())
+            })
+        };
+        let name = match (scene, &st.selected) {
+            (Some(scene), _) => trf("Records the scene \"{name}\".", &[("name", scene)]),
+            (None, Some(SourceKey::Monitor(c))) => trf("Records the screen {name}.", &[("name", c.clone())]),
+            (None, Some(SourceKey::Window(_))) => tr("Records the chosen window.").to_string(),
+            (None, None) => tr("No source chosen yet.").to_string(),
         };
         self.w.file_label.set_label(&name);
     }

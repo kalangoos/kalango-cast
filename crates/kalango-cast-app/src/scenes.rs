@@ -198,6 +198,20 @@ pub struct SceneDef {
     pub layers: Vec<SceneLayer>,
 }
 
+impl SceneDef {
+    /// The source the Studio picked becomes the scene's bottom screen or window (a background picture, a camera or
+    /// a name tag stay as they are); a scene without one gets it whole, above its background pictures.
+    pub fn set_base(&mut self, source: SceneSource) {
+        match self.layers.iter_mut().find(|l| l.source.is_screen()) {
+            Some(l) => l.source = source,
+            None => {
+                let at = self.layers.iter().take_while(|l| matches!(l.source, SceneSource::Picture { .. })).count();
+                self.layers.insert(at, full(source));
+            }
+        }
+    }
+}
+
 /// How the Studio switches scenes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1038,6 +1052,23 @@ mod tests {
         let v = resolve(&SceneDef { name: "S".into(), layers: vec![bad, low] }, &list()).expect("taken");
         let engine: cast_engine::scene::Scene = serde_json::from_value(v).expect("the engine reads it");
         engine.check().expect("and takes it");
+    }
+
+    #[test]
+    fn the_source_picked_replaces_the_scenes_screen_never_its_background_or_camera() {
+        let pic = || full(SceneSource::Picture { file: "/x/fundo.png".into() });
+        let cam = SceneLayer { place: Placement::CornerBottomRight.rect(), ..full(SceneSource::Camera { node: "cam".into(), name: String::new() }) };
+        let mut s = SceneDef { name: "Camadas".into(), layers: vec![pic(), full(mon("DP-1")), cam.clone()] };
+        s.set_base(mon("HDMI-1"));
+        assert_eq!(s.layers.iter().map(|l| l.source.clone()).collect::<Vec<_>>(), [pic().source, mon("HDMI-1"), cam.source.clone()]);
+        // no screen yet: whole, above the background, under the camera
+        let mut s = SceneDef { name: "Fundo".into(), layers: vec![pic(), cam.clone()] };
+        s.set_base(mon("DP-1"));
+        assert_eq!(s.layers.iter().map(|l| l.source.clone()).collect::<Vec<_>>(), [pic().source, mon("DP-1"), cam.source]);
+        assert_eq!(s.layers[1].place, Placement::Full.rect());
+        let mut empty = SceneDef { name: "Nada".into(), layers: vec![] };
+        empty.set_base(mon("DP-1"));
+        assert_eq!(empty.layers, vec![full(mon("DP-1"))]);
     }
 
     #[test]
