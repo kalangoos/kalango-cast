@@ -630,7 +630,13 @@ mod tests {
         // range can be; the first free one of a few
         let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
         let low: u16 = range.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(32768);
-        let (settings, first) = (low.saturating_sub(4000)..low.saturating_sub(3000))
+        // (from a place of its own in 8000 ports: another run of these tests at the same time, in another process,
+        // does not pick the same one)
+        let span = 8000u32;
+        let first_try = (std::process::id().wrapping_mul(2_654_435_761) ^ std::time::UNIX_EPOCH.elapsed().unwrap_or_default().subsec_nanos()) % span;
+        let base = u32::from(low.saturating_sub(9000));
+        let (settings, first) = (0..200)
+            .map(|i| (base + (first_try + i * 37) % span) as u16)
             .find_map(|port| {
                 let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
                 start(&settings, tx.clone()).ok().map(|s| (settings, s))
@@ -638,9 +644,42 @@ mod tests {
             .expect("a free port");
         drop(first);
         for _ in 0..3 {
-            let server = start(&settings, tx.clone()).expect("the port is free again");
+            let server = start(&settings, tx.clone()).unwrap_or_else(|e| panic!("the port is free again: {e}; {}", holders(settings.port)));
             drop(server);
         }
+    }
+
+    /// Who listens on `port` now (from /proc: the processes of this user with that socket), to say why a bind failed.
+    fn holders(port: u16) -> String {
+        let hex = format!(":{port:04X} ");
+        let inodes: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
+            .iter()
+            .filter_map(|f| std::fs::read_to_string(f).ok())
+            .flat_map(|t| {
+                t.lines()
+                    .filter(|l| l.split_whitespace().nth(1).is_some_and(|a| format!("{a} ").ends_with(&hex)))
+                    .filter_map(|l| l.split_whitespace().nth(9).map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut who = Vec::new();
+        for pid in
+            std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
+        {
+            let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+            for fd in fds.flatten() {
+                let link = std::fs::read_link(fd.path()).map(|l| l.display().to_string()).unwrap_or_default();
+                if inodes.iter().any(|i| link == format!("socket:[{i}]")) {
+                    let cmd = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default().replace('\0', " ");
+                    who.push(format!(
+                        "{pid} ({}{})",
+                        if pid == std::process::id() { "this test, " } else { "" },
+                        cmd.chars().take(120).collect::<String>()
+                    ));
+                }
+            }
+        }
+        format!("sockets {inodes:?}, held by {who:?}")
     }
 
     /// At most MAX_CLIENTS at once: one more is closed at once (a page or a device cannot pile up threads).
