@@ -317,6 +317,8 @@ pub struct Preview {
 pub enum Msg {
     DaemonReady,
     DaemonUnavailable(String),
+    /// The service this app started is gone (it exited or was killed: the app saw its process end), with how.
+    ServiceExited(String),
     Sources(Result<SourceList, String>),
     SelectProfile(Profile),
     StartClicked,
@@ -661,8 +663,43 @@ impl Model {
             Msg::DaemonReady => self.daemon = DaemonState::Ready,
             Msg::DaemonUnavailable(why) => {
                 self.daemon = DaemonState::Unavailable(why.clone());
+                // nothing answers: nothing is said to be recording any more (the indicator never says REC for a service
+                // that cannot be reached; Stop has nothing to stop)
+                let path = self.recording_path();
+                self.service_recording = None;
+                self.capture_now = None;
                 if matches!(self.phase, Phase::Recording | Phase::Starting | Phase::AwaitingConsent | Phase::Stopping) {
-                    self.fail(trf("The recording service stopped answering: {why}", &[("why", why)]));
+                    self.fail(match path {
+                        Some(path) => trf(
+                            "The recording service stopped answering ({why}): the recording stopped with it. What was recorded up to its last saved piece is in {path}; the Recording page finishes it.",
+                            &[("why", why), ("path", path)],
+                        ),
+                        None => trf("The recording service stopped answering: {why}", &[("why", why)]),
+                    });
+                }
+            }
+            Msg::ServiceExited(why) => {
+                self.daemon = DaemonState::Unavailable(why.clone());
+                self.handler = false;
+                // its questions went with it
+                self.requests.clear();
+                let path = self.recording_path();
+                let recording = self.service_recording.is_some()
+                    || matches!(self.phase, Phase::Recording | Phase::Starting | Phase::AwaitingConsent | Phase::Stopping);
+                self.service_recording = None;
+                self.capture_now = None;
+                match path.filter(|_| recording) {
+                    Some(path) => self.fail(trf(
+                        "The recording service stopped ({why}) and the recording stopped with it. What was recorded up to its last saved piece is in {path}; the Recording page finishes it. The service is being started again.",
+                        &[("why", why), ("path", path)],
+                    )),
+                    None => {
+                        if recording {
+                            self.fail(trf("The recording service stopped ({why}). The service is being started again.", &[("why", why)]));
+                        } else {
+                            self.notice = Some(trf("The recording service stopped ({why}): it is being started again.", &[("why", why)]));
+                        }
+                    }
                 }
             }
             Msg::Sources(Ok(list)) => {
@@ -957,6 +994,14 @@ impl Model {
         Vec::new()
     }
 
+    /// Where the recording that runs now is being written: ours (its status), or the one the service told us of.
+    fn recording_path(&self) -> Option<String> {
+        Some(self.stats.path.clone())
+            .filter(|p| !p.is_empty() && matches!(self.phase, Phase::Recording | Phase::Stopping))
+            .or_else(|| self.service_recording.as_ref().map(|(p, _)| p.clone()))
+            .filter(|p| !p.is_empty())
+    }
+
     fn fail(&mut self, why: String) {
         self.phase = Phase::Error(why);
         self.started_at = None;
@@ -1155,6 +1200,45 @@ mod tests {
         assert!(!m.consent_dialog().unwrap().1, "not waiting: another program's");
         m.phase = Phase::AwaitingConsent;
         assert!(m.consent_dialog().unwrap().1, "waiting: ours");
+    }
+
+    /// The app's own service killed mid-recording: nothing says REC any more (header, Studio, Mixer), Stop has nothing
+    /// to stop, the person is told the recording stopped with the service and where its file is; with no recording, a
+    /// notice. A service that stops answering clears the same way.
+    #[test]
+    fn a_service_gone_mid_recording_clears_the_recording_and_says_where_the_file_is() {
+        let now = Instant::now();
+        let mut m = ready();
+        m.phase = Phase::Recording;
+        m.stats.path = "/v/aula.mp4".into();
+        m.update(Msg::ServiceRecording { path: "/v/aula.mp4".into(), at: now });
+        m.capture_now = Some((false, true));
+        m.requests.push(req("other", "t", now));
+        assert!(m.indicator().1 && m.can_stop());
+        m.update(Msg::ServiceExited("signal 9".into()));
+        assert!(!m.indicator().1, "no REC: {:?}", m.indicator());
+        assert!(!m.can_stop());
+        assert!(m.service_recording.is_none() && m.capture_now.is_none() && m.requests.is_empty());
+        let Phase::Error(e) = &m.phase else { panic!("{:?}", m.phase) };
+        assert!(e.contains("signal 9") && e.contains("/v/aula.mp4"), "{e}");
+        assert!(matches!(m.daemon, DaemonState::Unavailable(_)));
+        // another program's recording the service told us of: also cleared, also said
+        let mut m = ready();
+        m.update(Msg::ServiceRecording { path: "/v/outro.mp4".into(), at: now });
+        m.update(Msg::ServiceExited("exit code 134".into()));
+        assert!(!m.indicator().1);
+        let Phase::Error(e) = &m.phase else { panic!("{:?}", m.phase) };
+        assert!(e.contains("/v/outro.mp4"), "{e}");
+        // nothing recording: a notice only
+        let mut m = ready();
+        m.update(Msg::ServiceExited("signal 9".into()));
+        assert_eq!(m.phase, Phase::Idle);
+        assert!(m.notice.as_deref().is_some_and(|n| n.contains("signal 9")));
+        // a service that stops answering (not ours to watch): the indicator goes too
+        let mut m = ready();
+        m.update(Msg::ServiceRecording { path: "/v/x.mp4".into(), at: now });
+        m.update(Msg::DaemonUnavailable("refused".into()));
+        assert!(!m.indicator().1 && !m.can_stop());
     }
 
     /// As the consent handler, the push that describes our request can come a moment after the reply that names it: the

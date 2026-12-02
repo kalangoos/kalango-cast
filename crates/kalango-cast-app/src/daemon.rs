@@ -97,6 +97,53 @@ pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io:
     Ok((child, Some((secret, parent))))
 }
 
+/// When the app starts its own service again after it went away: at once (1 s), then, while starting fails, twice as
+/// long each time up to 30 s, until it answers.
+#[derive(Debug, Default)]
+pub struct Restarts {
+    next: Option<Instant>,
+    wait: Duration,
+}
+
+impl Restarts {
+    pub const FIRST: Duration = Duration::from_secs(1);
+    pub const MOST: Duration = Duration::from_secs(30);
+
+    /// The service went away at `now`: started again in [`Self::FIRST`].
+    pub fn gone(&mut self, now: Instant) {
+        self.wait = Self::FIRST;
+        self.next = Some(now + self.wait);
+    }
+
+    /// A start again failed at `now` (only while restarting): the next one waits twice as long.
+    pub fn failed(&mut self, now: Instant) {
+        if self.wait.is_zero() {
+            return;
+        }
+        self.wait = (self.wait * 2).min(Self::MOST);
+        self.next = Some(now + self.wait);
+    }
+
+    /// It answers: nothing more to do.
+    pub fn ready(&mut self) {
+        *self = Restarts::default();
+    }
+
+    /// Whether a start is due at `now` (it is then taken: one start per due time).
+    pub fn due(&mut self, now: Instant) -> bool {
+        if self.next.is_some_and(|t| now >= t) {
+            self.next = None;
+            return true;
+        }
+        false
+    }
+
+    /// Whether the app is starting its service again (after it went away).
+    pub fn active(&self) -> bool {
+        !self.wait.is_zero()
+    }
+}
+
 /// The service as the app sees it; dropping it stops the daemon if the app started it.
 pub struct Service {
     child: Option<Child>,
@@ -195,6 +242,21 @@ impl Service {
                 Msg::DaemonUnavailable(e)
             }
         }
+    }
+
+    /// The service this app started, gone: its process ended (it exited, crashed or was killed), said in words. The
+    /// process is reaped and forgotten here (never signalled later: its pid may be another's by then). None while it
+    /// runs, and for a daemon the app did not start (it is not ours to watch).
+    pub fn exited(&mut self) -> Option<String> {
+        let status = self.child.as_mut()?.try_wait().ok()??;
+        self.child = None;
+        self.daemon = None;
+        drop(self.owner.take());
+        Some(match (status.code(), status.signal()) {
+            (Some(c), _) => trf("kalango-castd exited with code {code}", &[("code", c.to_string())]),
+            (None, Some(s)) => trf("kalango-castd was ended by signal {signal}", &[("signal", s.to_string())]),
+            _ => tr("kalango-castd ended").to_string(),
+        })
     }
 
     /// Stops the daemon if the app started it: SIGTERM (it finishes the recording and removes its socket), then a
@@ -471,6 +533,55 @@ mod tests {
         assert_eq!(pgid, pid, "the leader of its own group: {text}");
         // SAFETY: getpgrp has no preconditions
         assert_ne!(pgid.parse::<i32>().unwrap(), unsafe { libc::getpgrp() }, "not the app's group");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app's own service, killed: the app sees its process end (with the signal), forgets it, and does not signal
+    /// it again; restarts come at once, then back off while they fail, and stop when it answers.
+    #[test]
+    fn a_killed_service_is_seen_gone_and_started_again_with_backoff() {
+        let dir = scratch("killed");
+        let (child, handshake) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
+        let (secret, owner) = handshake.expect("ready");
+        let pid = child.id();
+        let mut svc = Service { child: Some(child), secret: Some(secret), owner: Some(owner), daemon: Some((pid, 0)) };
+        assert_eq!(svc.exited(), None, "running");
+        // SAFETY: kill(2) of our own live child with a plain signal number
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let end = Instant::now() + Duration::from_secs(5);
+        let why = loop {
+            if let Some(w) = svc.exited() {
+                break w;
+            }
+            assert!(Instant::now() < end, "never seen gone");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(why, trf("kalango-castd was ended by signal {signal}", &[("signal", libc::SIGKILL.to_string())]));
+        assert!(!svc.started_by_app() && svc.credential().daemon.is_none(), "forgotten");
+        assert_eq!(svc.exited(), None, "said once");
+        drop(svc);
+        let t = Instant::now();
+        let mut r = Restarts::default();
+        assert!(!r.active() && !r.due(t + Duration::from_secs(99)));
+        r.failed(t);
+        assert!(!r.active(), "a failure that is not a restart schedules nothing");
+        r.gone(t);
+        assert!(r.active() && !r.due(t) && r.due(t + Restarts::FIRST));
+        assert!(!r.due(t + Restarts::FIRST), "taken");
+        let mut at = t + Restarts::FIRST;
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            r.failed(at);
+            let mut w = Duration::ZERO;
+            while !r.due(at + w) {
+                w += Duration::from_millis(250);
+            }
+            waits.push(w.as_secs());
+            at += w;
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30]);
+        r.ready();
+        assert!(!r.active() && !r.due(at + Restarts::MOST));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

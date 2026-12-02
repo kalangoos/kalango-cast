@@ -21,7 +21,23 @@ pub const KEEP_DIR: &str = ".recuperação";
 /// How long a kept piece stays.
 pub const KEEP_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
 /// A file changed this recently may still be written by someone: it is left alone.
-const QUIET_FOR: Duration = Duration::from_secs(10);
+pub const QUIET_FOR: Duration = Duration::from_secs(10);
+
+/// A scan of the Recording page (`true`: bring the person there when it finished something).
+type Scan = Rc<dyn Fn(bool)>;
+
+thread_local! {
+    /// The Recording page's scan, for the window to ask for one (after its service went away mid-recording).
+    static SCAN: RefCell<Option<Scan>> = const { RefCell::new(None) };
+}
+
+/// Scans the recordings' folder again now (bringing the person to the Recording page when it finished something), once
+/// the page exists. On the GTK thread.
+pub fn rescan() {
+    if let Some(scan) = SCAN.with(|s| s.borrow().clone()) {
+        scan(true);
+    }
+}
 
 /// A recording found unfinished, and what finishing it did.
 #[derive(Clone, Debug)]
@@ -336,6 +352,7 @@ pub fn page(
     };
     render();
     scan(true);
+    SCAN.with(|s| *s.borrow_mut() = Some(scan.clone()));
     {
         let scan = scan.clone();
         root.connect_map(move |_| scan(false));

@@ -569,5 +569,12 @@
   "Close the window": "Fechar a janela",
   "Screen recording and streaming studio of KalangoOS.": "Estúdio de gravação e transmissão de tela do KalangoOS.",
   "Health": "Saúde",
-  "Preview": "Prévia"
+  "Preview": "Prévia",
+  "The recording service stopped ({why}) and the recording stopped with it. What was recorded up to its last saved piece is in {path}; the Recording page finishes it. The service is being started again.": "O serviço de gravação parou ({why}) e a gravação parou com ele. O que foi gravado até o último pedaço salvo está em {path}; a página Gravação o termina. O serviço está sendo iniciado de novo.",
+  "The recording service stopped ({why}). The service is being started again.": "O serviço de gravação parou ({why}). O serviço está sendo iniciado de novo.",
+  "The recording service stopped ({why}): it is being started again.": "O serviço de gravação parou ({why}): ele está sendo iniciado de novo.",
+  "The recording service stopped answering ({why}): the recording stopped with it. What was recorded up to its last saved piece is in {path}; the Recording page finishes it.": "O serviço de gravação parou de responder ({why}): a gravação parou com ele. O que foi gravado até o último pedaço salvo está em {path}; a página Gravação o termina.",
+  "kalango-castd ended": "o kalango-castd terminou",
+  "kalango-castd exited with code {code}": "o kalango-castd saiu com o código {code}",
+  "kalango-castd was ended by signal {signal}": "o kalango-castd foi encerrado pelo sinal {signal}"
 }

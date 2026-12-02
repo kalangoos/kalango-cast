@@ -136,6 +136,8 @@ struct App {
     link: EventLink,
     socket: PathBuf,
     service: Arc<Mutex<Option<Service>>>,
+    /// Starting the app's own service again after it went away (with backoff).
+    restarts: RefCell<daemon::Restarts>,
     secret: client::Credential,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
@@ -290,6 +292,7 @@ fn build(application: &gtk::Application) {
         link,
         socket,
         service: Arc::new(Mutex::new(None)),
+        restarts: RefCell::new(daemon::Restarts::default()),
         dialog_enter: Rc::new(Cell::new(false)),
         secret,
         sources_busy: Arc::new(AtomicBool::new(false)),
@@ -473,6 +476,19 @@ impl App {
         let mut effects = Vec::new();
         for msg in msgs {
             daemon_ready |= matches!(msg, Msg::DaemonReady);
+            match &msg {
+                Msg::DaemonReady => {
+                    let mut r = self.restarts.borrow_mut();
+                    if r.active() {
+                        // the service is back: what the one that went away left unfinished is finished (once no one can
+                        // be writing it any more)
+                        glib::timeout_add_local_once(crate::recovery::QUIET_FOR + Duration::from_secs(1), crate::recovery::rescan);
+                    }
+                    r.ready();
+                }
+                Msg::DaemonUnavailable(_) => self.restarts.borrow_mut().failed(Instant::now()),
+                _ => {}
+            }
             profile_changed |= matches!(msg, Msg::SelectProfile(_));
             effects.extend(self.model.borrow_mut().update(msg));
         }
@@ -583,6 +599,21 @@ impl App {
 
     fn on_second(self: &Rc<Self>) {
         let now = Instant::now();
+        // the app's own service: its process ended (killed, crashed): said truthfully, and started again
+        let gone = self.service.lock().ok().and_then(|mut s| {
+            let why = s.as_mut().and_then(Service::exited);
+            if why.is_some() {
+                *s = None;
+            }
+            why
+        });
+        if let Some(why) = gone {
+            self.restarts.borrow_mut().gone(now);
+            self.dispatch(Msg::ServiceExited(why));
+        }
+        if self.restarts.borrow_mut().due(now) {
+            self.start_service();
+        }
         let (shown, awaiting) = {
             let m = self.model.borrow();
             (m.indicator().1, m.phase == Phase::AwaitingConsent)
