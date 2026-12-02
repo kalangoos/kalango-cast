@@ -2999,9 +2999,10 @@ mod tests {
         };
         let mut buf = Vec::new();
         let t = Instant::now();
+        // (the first canvases may come before the scene is on the air: black)
         let f = loop {
             match shared.read(&mut buf) {
-                Some(f) if f.layout == all => break f,
+                Some(f) if f.layout == all && buf[(200 * f.stride + 200 * 4) as usize + 2] > 200 => break f,
                 _ if t.elapsed() > Duration::from_secs(5) => panic!("no frame of the three formats came"),
                 _ => std::thread::sleep(Duration::from_millis(20)),
             }
