@@ -90,6 +90,13 @@ pub struct RecordOptions {
     pub mic_serial: Option<String>,
 }
 
+/// What a recording with these sound `targets` captures: (the computer's sound, the microphone); nothing when its sound
+/// did not start.
+fn captures_of(targets: &[(AudioTarget, &'static str)], started: bool) -> (bool, bool) {
+    let has = |desktop: bool| started && targets.iter().any(|(t, _)| matches!(t, AudioTarget::Desktop { .. }) == desktop);
+    (has(true), has(false))
+}
+
 /// The longest replay buffer, seconds.
 pub const MAX_REPLAY_S: u32 = 600;
 
@@ -315,6 +322,8 @@ pub struct Recorder {
     info: EncoderInfo,
     size: (u32, u32),
     audio_tracks: u32,
+    /// What it captures: (the computer's sound, the microphone).
+    captures: (bool, bool),
     cpu_start: u64,
     nvml: Option<Nvml>,
     error: Arc<Mutex<Option<String>>>,
@@ -1238,6 +1247,7 @@ impl Recorder {
         };
         Ok(Recorder {
             audio_tracks: if audio.is_some() { targets.len() as u32 } else { 0 },
+            captures: captures_of(&targets, audio.is_some()),
             options,
             counters,
             output: ours.and_then(|f| f.try_clone().ok()),
@@ -1357,6 +1367,8 @@ impl Recorder {
             audio_dropped: c.audio_dropped.load(Ordering::Relaxed),
             bitrate_kbps: (c.video_bytes.load(Ordering::Relaxed) + c.audio_bytes.load(Ordering::Relaxed)) as f64 * 8.0 / elapsed / 1000.0,
             audio_tracks: self.audio_tracks,
+            captures_desktop: self.captures.0,
+            captures_mic: self.captures.1,
             audio_packets: c.audio_packets.load(Ordering::Relaxed),
             audio_corrections: c.audio_corrections.load(Ordering::Relaxed),
             encode_ms_avg: c.encode_ns_sum.load(Ordering::Relaxed) as f64 / frames.max(1) as f64 / 1e6,
@@ -1510,6 +1522,18 @@ mod tests {
 
     /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
     /// status has the error, and the daemon is told (it sends recording_failed).
+    /// What a recording captures, for the window: the sounds it asked for, when its sound started.
+    #[test]
+    fn what_a_recording_captures() {
+        let d = (AudioTarget::Desktop { sink: None }, "Desktop");
+        let m = (AudioTarget::Mic { source: None }, "Microphone");
+        assert_eq!(captures_of(&[d.clone(), m.clone()], true), (true, true));
+        assert_eq!(captures_of(std::slice::from_ref(&m), true), (false, true));
+        assert_eq!(captures_of(std::slice::from_ref(&d), true), (true, false));
+        assert_eq!(captures_of(&[d, m], false), (false, false), "the sound did not start");
+        assert_eq!(captures_of(&[], true), (false, false));
+    }
+
     /// A named device is taken by the serial the service resolved (that very node), else by its name; the defaults
     /// name none.
     #[test]

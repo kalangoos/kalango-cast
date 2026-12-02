@@ -124,11 +124,14 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Indicador**: o daemon avisa início, fim e falha da gravação ao `Hook` (impresso no terminal do `kalango-castd`)
   e à janela registrada. A falha é avisada **no momento em que o escritor a vê** (disco cheio, por exemplo), sem
   esperar um `record.stop`, e a captura de vídeo e de som é parada ali; descartar uma gravação falha no `record.start`
-  seguinte não repete o aviso. A **janela tem um indicador sempre visível** (ponto vermelho e cronômetro no alto, fora de
-  qualquer rolagem), que segue **o que o próprio serviço diz** na conexão registrada (`recording_started`/`stopped`/
+  seguinte não repete o aviso. A **janela tem um indicador sempre visível** (ponto vermelho, o estado e o cronômetro na
+  barra do alto da janela, em **todas as páginas**, a primeira vez e Áudio incluídas, fora de qualquer rolagem), que segue **o que o próprio serviço diz** na conexão registrada (`recording_started`/`stopped`/
   `failed`): uma gravação que o serviço diz estar rodando aparece ("REC · o serviço está gravando") e pode ser parada
-  ali, também a de outro programa ou a nossa depois de uma resposta em que não dá para confiar. **Não há indicador do
-  sistema (ilha da barra) nem sinal D-Bus ainda.**
+  ali, também a de outro programa ou a nossa depois de uma resposta em que não dá para confiar. Durante uma gravação,
+  o **Mixer do Estúdio mostra o que essa gravação de fato capta** ("Nesta gravação: LIGADO/desligado" no lugar dos
+  interruptores, que são a escolha da próxima gravação), e a página Áudio diz o mesmo numa linha: vem do
+  `record.status` do serviço (`captures_desktop`, `captures_mic`), também para a gravação de outro programa. **Não há
+  indicador do sistema (ilha da barra) nem sinal D-Bus ainda.**
 - **Inundação e conexões presas**: cada programa (que não a janela) põe no máximo **uma** pergunta nova à pessoa a cada
   2 s (a vez é de cada programa: um que peça o tempo todo não tira a vez dos outros; o excesso ouve -32005 na hora, antes
   de o compositor ser consultado). A pergunta de um programa não é trocada pela de outro antes de a pessoa ter 10 s para

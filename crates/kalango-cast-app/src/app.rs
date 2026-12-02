@@ -84,6 +84,15 @@ pub(crate) struct Widgets {
     pub(crate) folder_btn: gtk::Button,
     pub(crate) desktop_switch: gtk::Switch,
     pub(crate) mic_switch: gtk::Switch,
+    /// Under each Mixer row, while a recording runs: whether that recording captures it (from `record.status`; the
+    /// switch above is the choice for the next recording).
+    pub(crate) desktop_now: gtk::Label,
+    pub(crate) mic_now: gtk::Label,
+    /// The Audio page's line of what the recording in progress captures.
+    pub(crate) audio_now: gtk::Label,
+    /// The recording indicator in the window's own header, on every page: a red dot, what records and for how long.
+    pub(crate) header_rec: gtk::Box,
+    pub(crate) header_rec_label: gtk::Label,
     /// "Capture the cursor" (the Add source dialog): sent as `record.start`'s `cursor`.
     pub(crate) cursor_check: gtk::CheckButton,
     /// Each sound also in a file of its own (bound to the Audio page's "Own ISO track").
@@ -530,9 +539,9 @@ impl App {
 
     fn on_second(self: &Rc<Self>) {
         let now = Instant::now();
-        let (recording, shown, awaiting) = {
+        let (shown, awaiting) = {
             let m = self.model.borrow();
-            (m.is_recording(), m.indicator().1, m.phase == Phase::AwaitingConsent)
+            (m.indicator().1, m.phase == Phase::AwaitingConsent)
         };
         if awaiting {
             self.dispatch(Msg::Tick(now));
@@ -541,7 +550,9 @@ impl App {
         if shown {
             self.render_indicator();
         }
-        if recording && !self.status_busy.swap(true, Ordering::AcqRel) {
+        // the status of whatever records (ours, or another program's the service told us of): what it captures, for the
+        // Mixer, and our own recording's numbers
+        if shown && !self.status_busy.swap(true, Ordering::AcqRel) {
             let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone());
             let _ = std::thread::Builder::new().name("cast-status".into()).spawn(move || {
                 let msg = match client::call(&socket, "record.status", json!({}), Duration::from_secs(5)) {
@@ -637,6 +648,35 @@ impl App {
         let w = &self.w;
         let (state, recording) = m.indicator();
         w.state_label.set_label(state);
+        // the window's header, on every page: the same dot, words and time
+        w.header_rec.set_visible(recording);
+        if recording {
+            w.header_rec_label.set_label(&format!("{state} · {}", format_timer(m.elapsed_seconds(now))));
+        }
+        // the Mixer: what the recording in progress captures (its status) in place of the next recording's switches,
+        // which come back when it ends; the Audio page says the same above its routes
+        for (line, sw, on) in
+            [(&w.desktop_now, &w.desktop_switch, m.capture_now.map(|c| c.0)), (&w.mic_now, &w.mic_switch, m.capture_now.map(|c| c.1))]
+        {
+            line.set_visible(on.is_some());
+            sw.set_visible(on.is_none());
+            if let Some(on) = on {
+                line.set_label(if on { tr("In this recording: ON") } else { tr("In this recording: off") });
+                if on {
+                    line.add_css_class("capture-on");
+                } else {
+                    line.remove_css_class("capture-on");
+                }
+            }
+        }
+        w.audio_now.set_visible(m.capture_now.is_some());
+        if let Some((desktop, mic)) = m.capture_now {
+            let word = |on: bool| String::from(if on { tr("ON") } else { tr("off") });
+            w.audio_now.set_label(&trf(
+                "In the recording in progress, the microphone is {mic} and the computer sound is {desktop}",
+                &[("mic", word(mic)), ("desktop", word(desktop))],
+            ));
+        }
         w.timer_label.set_visible(recording);
         w.timer_label.set_label(&format_timer(m.elapsed_seconds(now)));
         if recording {

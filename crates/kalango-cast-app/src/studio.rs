@@ -492,7 +492,22 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     toolbar.set_widget_name("toolbar");
     let brand = label(tr("Kalango Cast"), &["app-title"]);
     brand.set_widget_name("brand");
+    brand.set_hexpand(false);
     toolbar.append(&brand);
+    // the recording indicator, in the header of every page (a recording of another program the person allowed
+    // included): the red dot, what records, and its time
+    let header_rec = hbox(6);
+    header_rec.add_css_class("header-rec");
+    header_rec.set_valign(gtk::Align::Center);
+    header_rec.set_margin_start(14);
+    let header_dot = gtk::Label::new(Some("●"));
+    header_dot.add_css_class("header-rec-dot");
+    header_rec.append(&header_dot);
+    let header_rec_label = gtk::Label::new(None);
+    header_rec_label.add_css_class("header-rec-text");
+    header_rec.append(&header_rec_label);
+    header_rec.set_visible(false);
+    toolbar.append(&header_rec);
     toolbar.append(&spacer());
     let search = hbox(8);
     search.add_css_class("searchbox");
@@ -823,13 +838,20 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // the replay buffer's choice: the state behind Performance's switch (the profile sets where it starts)
     let replay_check = gtk::CheckButton::new();
     let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
-    for (name, ic, sw) in [(tr("Computer sound"), "volume", &desktop_switch), (tr("Microphone"), "mic", &mic_switch)] {
+    // under each row while a recording runs: whether that recording captures it (the switch is the next recording's)
+    let desktop_now = label("", &["t11", "semibold"]);
+    let mic_now = label("", &["t11", "semibold"]);
+    // the same, on the Audio page
+    let audio_now = label("", &["t12", "semibold", "capture-on"]);
+    for (name, ic, sw, now) in [(tr("Computer sound"), "volume", &desktop_switch, &desktop_now), (tr("Microphone"), "mic", &mic_switch, &mic_now)] {
         let ch = hbox(10);
         ch.add_css_class("channel");
         ch.append(&icon(ic, 14, &["muted-fg"]));
         let col = vbox(6);
         col.set_hexpand(true);
         col.append(&label(name, &["t12", "medium"]));
+        now.set_visible(false);
+        col.append(now);
         let meter = hbox(0);
         meter.add_css_class("meter");
         meter.set_tooltip_text(Some(Section::Audio.missing()));
@@ -1028,7 +1050,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             });
             stack.add_named(&page_scroll(&page), Some(s.key()));
         } else if s == Section::Audio {
-            stack.add_named(&page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone(), iso_check.clone())), Some(s.key()));
+            stack.add_named(
+                &page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone(), iso_check.clone(), audio_now.clone())),
+                Some(s.key()),
+            );
         } else if s == Section::Performance {
             stack.add_named(&page_scroll(&crate::performance::page(replay_check.clone())), Some(s.key()));
         } else if s != Section::Studio && s != Section::Recording {
@@ -1149,6 +1174,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         folder_btn,
         desktop_switch,
         mic_switch,
+        desktop_now,
+        mic_now,
+        audio_now,
+        header_rec,
+        header_rec_label,
         cursor_check,
         iso_check: iso_check.clone(),
         replay_check: replay_check.clone(),
@@ -1160,6 +1190,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
 /// The rules of the Studio on top of the sibling apps' sheet (`ui::style`): sizes and colours of the design.
 pub const CSS: &str = r#"
+.header-rec { padding: 2px 10px; border-radius: 6px; background: alpha(@k_red, 0.14); }
+.header-rec-dot { color: @k_red; font-size: 12px; }
+.capture-on { color: @k_red; }
+.header-rec-text { color: @k_red; font-size: 12px; font-weight: 600; }
 .caps { font-size: 10px; font-weight: 600; color: @k_dim; letter-spacing: 0; }
 .accent-text { color: @k_accent_text; }
 .accent-fg { color: @k_accent_text; }

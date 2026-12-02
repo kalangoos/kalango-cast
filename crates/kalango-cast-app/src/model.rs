@@ -416,6 +416,8 @@ pub struct Model {
     /// What the service itself says it is recording (on the connection checked to be it): the indicator follows it,
     /// whatever any other reply said.
     pub service_recording: Option<(String, Instant)>,
+    /// What the recording in progress captures, as its status says: (the computer's sound, the microphone).
+    pub capture_now: Option<(bool, bool)>,
 }
 
 impl Default for Model {
@@ -439,6 +441,7 @@ impl Default for Model {
             started_at: None,
             notice: None,
             service_recording: None,
+            capture_now: None,
         }
     }
 }
@@ -590,6 +593,10 @@ impl Model {
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
         let effects = self.apply(msg);
         self.forget_hidden_dialog();
+        // nothing records: nothing to say of what it captures
+        if !self.indicator().1 {
+            self.capture_now = None;
+        }
         effects
     }
 
@@ -795,6 +802,12 @@ impl Model {
                 }
             }
             Msg::Status(v) => {
+                // what the recording in progress captures (ours or another program's), for the Mixer
+                self.capture_now = match (v["captures_desktop"].as_bool(), v["captures_mic"].as_bool()) {
+                    (Some(d), Some(m)) if v["recording"].as_bool() != Some(false) => Some((d, m)),
+                    // nothing records (or it is still starting): nothing to say yet
+                    _ => None,
+                };
                 // something to say that does not stop the recording (the new one could not take the old one's place)
                 if self.phase == Phase::Recording {
                     if let Some(w) = v["warning"].as_str() {
@@ -1308,6 +1321,32 @@ mod tests {
         assert!(m.update(Msg::Tick(at(4))).is_empty(), "no asking again: the dialog is the way");
         m.update(Msg::Tick(at(5)));
         assert_eq!(m.phase, Phase::Idle);
+    }
+
+    /// The Mixer says what the recording in progress captures, as its status says (another program's included), never
+    /// the window's switches; nothing once nothing records, or while the status says it is not recording.
+    #[test]
+    fn what_the_recording_captures_comes_from_its_status() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        // another program's recording with no sound at all, whatever this window's profile says
+        m.update(Msg::ServiceRecording { path: "/v/theirs.mp4".into(), at: t0 });
+        assert_eq!(m.capture_now, None, "nothing said before its status");
+        m.update(Msg::Status(json!({"recording": true, "captures_desktop": false, "captures_mic": false})));
+        assert_eq!(m.capture_now, Some((false, false)));
+        m.update(Msg::Status(json!({"recording": true, "captures_desktop": false, "captures_mic": true})));
+        assert_eq!(m.capture_now, Some((false, true)));
+        // a status that says nothing records (or starts), or says nothing of it: nothing claimed
+        m.update(Msg::Status(json!({"recording": false, "captures_desktop": true, "captures_mic": true})));
+        assert_eq!(m.capture_now, None);
+        m.update(Msg::Status(json!({"recording": true, "captures_desktop": true, "captures_mic": true})));
+        m.update(Msg::Status(json!({"recording": true})));
+        assert_eq!(m.capture_now, None);
+        // it ends: nothing records, nothing to say
+        m.update(Msg::Status(json!({"recording": true, "captures_desktop": true, "captures_mic": false})));
+        assert_eq!(m.capture_now, Some((true, false)));
+        m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into() });
+        assert_eq!(m.capture_now, None);
     }
 
     /// The indicator follows the service's own word (pushed on the connection checked to be it): a recording it says

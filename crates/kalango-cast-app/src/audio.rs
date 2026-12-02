@@ -144,7 +144,9 @@ fn spacer_v() -> gtk::Box {
 }
 
 /// The page. `desktop` and `mic` are the Studio's sound switches (what the recording takes).
-pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gtk::Box {
+/// `now`: the line that says what the recording in progress captures (filled by the window from its status; hidden when
+/// nothing records), above the routes, which are the next recording's choices.
+pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: gtk::Label) -> gtk::Box {
     let root = vbox(0);
     root.add_css_class("after-page");
     let head = hbox(8);
@@ -217,6 +219,10 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
         &["t11", "muted"],
     ));
     routes.append(&rh);
+    now.set_xalign(0.0);
+    now.set_wrap(true);
+    now.set_visible(false);
+    routes.append(&now);
     let grid = gtk::Grid::builder().row_spacing(8).column_spacing(48).build();
     for (j, t) in [tr("Streaming"), tr("Recording · program"), tr("Own ISO track"), tr("Headphones (monitor)")].iter().enumerate() {
         grid.attach(&label(t, &["t11", "medium", "muted"]), j as i32 + 1, 0, 1, 1);

@@ -94,6 +94,9 @@ pub struct Status {
     pub audio_dropped: u64,
     pub bitrate_kbps: f64,
     pub audio_tracks: u32,
+    /// Whether this recording captures the computer's sound and the microphone (asked for, and the capture started).
+    pub captures_desktop: bool,
+    pub captures_mic: bool,
     pub audio_packets: u64,
     pub audio_corrections: u64,
     pub encode_ms_avg: f64,
