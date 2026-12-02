@@ -2838,7 +2838,7 @@ fn rename_popover(now: &str, done: impl Fn(String) + 'static) -> gtk::Popover {
     let entry = gtk::Entry::builder().text(now).css_classes(["ed-field"]).width_chars(24).build();
     let p2 = pop.clone();
     entry.connect_activate(move |en| {
-        let t: String = en.text().trim().chars().take(60).collect();
+        let t = crate::scenes::short_name(&en.text());
         if !t.is_empty() {
             done(t);
         }

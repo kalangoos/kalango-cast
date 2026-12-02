@@ -46,7 +46,7 @@ pub fn normalize(s: &mut SceneDef) -> usize {
     s.groups.retain(|g| seen.insert(g.id));
     fixed += before - s.groups.len();
     for g in &mut s.groups {
-        g.name = g.name.chars().take(60).collect();
+        g.name = crate::scenes::short_name(&g.name);
         if g.name.trim().is_empty() {
             g.name = tr("Group").to_string();
         }

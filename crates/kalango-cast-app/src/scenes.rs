@@ -577,7 +577,12 @@ pub fn load(path: &Path) -> Loaded {
     for c in out.scenes.collections.values_mut() {
         out.left_out += c.scenes.len().saturating_sub(MAX_SCENES);
         c.scenes.truncate(MAX_SCENES);
-        for sc in &mut c.scenes {
+        for (i, sc) in c.scenes.iter_mut().enumerate() {
+            // a name as the rename field keeps it; a blank one is the scene's place in the list
+            sc.name = short_name(&sc.name);
+            if sc.name.is_empty() {
+                sc.name = trf("Scene {n}", &[("n", (i + 1).to_string())]);
+            }
             out.left_out += sc.layers.len().saturating_sub(MAX_LAYERS);
             sc.layers.truncate(MAX_LAYERS);
             for l in &mut sc.layers {
@@ -745,6 +750,17 @@ fn keep_aside(path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other(tr("too many earlier copies kept aside")))
 }
 
+/// The longest name of a scene, a layer or a group, in characters (as the rename field cuts it).
+pub const MAX_NAME_CHARS: usize = 60;
+
+/// `name` as it is kept: on one line (control characters, newlines among them, become spaces), trimmed, and at most
+/// [`MAX_NAME_CHARS`] long. A hand-edited file's 6,000-character name would push the Studio's lists and the editor's
+/// tabs off the window.
+pub fn short_name(name: &str) -> String {
+    let one_line: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    one_line.trim().chars().take(MAX_NAME_CHARS).collect::<String>().trim_end().to_string()
+}
+
 /// A layer kept in what the engine takes (a hand-edited file, or a value typed out of range).
 pub fn sanitize(l: &mut SceneLayer) {
     let finite = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
@@ -786,7 +802,7 @@ pub fn sanitize(l: &mut SceneLayer) {
         *e = (*e).min(4000);
     }
     if let Some(n) = &mut l.name {
-        *n = n.chars().take(60).collect();
+        *n = short_name(n);
     }
     if let SceneSource::Captions { size, .. } = &mut l.source {
         *size = (*size).clamp(*CAPTION_SIZES.start(), *CAPTION_SIZES.end());
@@ -1531,6 +1547,37 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&aside).unwrap(), text, "kept as it was");
         assert_eq!(std::fs::metadata(&aside).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(got.message().unwrap().contains("cenas.json.invalido"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The critic's hostile file: a 6,000-character scene name was taken whole (a layer's was cut at 60). Every name
+    /// (a scene's, a layer's, a group's) is kept as the rename field keeps it: one line, trimmed, at most
+    /// [`MAX_NAME_CHARS`] characters; a blank scene name becomes its place in the list.
+    #[test]
+    fn names_from_a_hand_edited_file_are_kept_short_and_on_one_line() {
+        let path = scratch("cenas-nomes");
+        let long = "Á".repeat(6000);
+        let layer =
+            json!({"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 1920, "height": 1080}, "name": long});
+        let mut grouped = layer.clone();
+        grouped["group"] = json!(1);
+        let text = json!({"collections": {"work": {"scenes": [
+            {"name": long, "layers": [grouped], "groups": [{"id": 1, "name": long}]},
+            {"name": "  Linha 1\nLinha 2\t\u{7}  ", "layers": [layer]},
+            {"name": " \n ", "layers": [layer]},
+        ]}}});
+        std::fs::write(&path, text.to_string()).unwrap();
+        let got = load(&path);
+        let c = &got.scenes.collections["work"];
+        assert_eq!(c.scenes[0].name, "Á".repeat(MAX_NAME_CHARS), "cut at 60 characters (not bytes)");
+        assert_eq!(c.scenes[0].layers[0].name.as_deref(), Some("Á".repeat(MAX_NAME_CHARS).as_str()));
+        assert_eq!(c.scenes[0].groups[0].name, "Á".repeat(MAX_NAME_CHARS));
+        assert_eq!(c.scenes[1].name, "Linha 1 Linha 2", "one line, trimmed");
+        assert_eq!(c.scenes[2].name, trf("Scene {n}", &[("n", "3".into())]), "blank: its place in the list");
+        assert_eq!((got.unreadable, got.left_out), (false, 0), "nothing left out: only names cut");
+        // what the rename field keeps is the same
+        assert_eq!(short_name(&format!("  {}  ", "x".repeat(70))), "x".repeat(60));
+        assert_eq!(short_name("a\u{0}b"), "a b");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
