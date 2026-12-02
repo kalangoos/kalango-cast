@@ -454,7 +454,7 @@ pub struct GlContext {
     draw_fbo: GLuint,
     /// The layer program, made on first use.
     layer: Option<LayerProgram>,
-    /// This context made the display and ends it; a shared one leaves it to the root.
+    /// This context counts as one of the display's users (see [`start_display`]); a shared one leaves it to its root.
     owns_display: bool,
 }
 
@@ -629,18 +629,12 @@ impl GlContext {
         if display.is_null() {
             return Err(err("eglGetPlatformDisplayEXT"));
         }
-        // SAFETY: display is valid; version pointers may be null.
-        if unsafe { (egl.initialize)(display, ptr::null_mut(), ptr::null_mut()) } == 0 {
-            // SAFETY: eglGetError has no preconditions.
-            let e = unsafe { (egl.get_error)() };
-            return Err(err(format!("eglInitialize: {e:#x}")));
-        }
+        start_display(&egl, display)?;
         // SAFETY: display is initialised.
         let exts = cstr(unsafe { (egl.query_string)(display, EGL_EXTENSIONS) });
         for needed in ["EGL_KHR_surfaceless_context", "EGL_EXT_image_dma_buf_import"] {
             if !exts.split(' ').any(|e| e == needed) {
-                // SAFETY: display is initialised.
-                unsafe { (egl.terminate)(display) };
+                end_display(&egl, display);
                 return Err(err(format!("{needed} missing")));
             }
         }
@@ -660,20 +654,28 @@ impl GlContext {
         if context.is_null() {
             // SAFETY: display is initialised.
             let e = unsafe { (egl.get_error)() };
-            // SAFETY: display is initialised and not used again.
-            unsafe { (egl.terminate)(display) };
+            end_display(&egl, display);
             return Err(err(format!("eglCreateContext: {e:#x}")));
         }
         // SAFETY: surfaceless make-current (EGL_KHR_surfaceless_context, checked above).
         if unsafe { (egl.make_current)(display, ptr::null_mut(), ptr::null_mut(), context) } == 0 {
             // SAFETY: both handles are valid.
-            unsafe {
-                (egl.destroy_context)(display, context);
-                (egl.terminate)(display);
-            }
+            unsafe { (egl.destroy_context)(display, context) };
+            end_display(&egl, display);
             return Err(err("eglMakeCurrent"));
         }
-        let gl = Gl::load(&egl)?;
+        let gl = match Gl::load(&egl) {
+            Ok(gl) => gl,
+            Err(e) => {
+                // SAFETY: both handles are valid and the context is current on this thread; nothing uses them after.
+                unsafe {
+                    (egl.make_current)(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                    (egl.destroy_context)(display, context);
+                }
+                end_display(&egl, display);
+                return Err(e);
+            }
+        };
         // SAFETY: the context is current; GetString returns a static string.
         let renderer = cstr(unsafe { (gl.GetString)(GL_RENDERER) }.cast());
         let (mut read_fbo, mut draw_fbo) = (0, 0);
@@ -1183,6 +1185,45 @@ impl GlContext {
     }
 }
 
+/// How many root contexts use each EGL display. The driver gives every root on the same GPU the very same display,
+/// and ending it (`eglTerminate`) ends it for all of them: stopping the preview would break the recording's context.
+/// So a display is started once and ended only by its last user; the lock spans the EGL call, so a display is never
+/// ended between another root's start and its count.
+static DISPLAY_USERS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+fn display_users() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    DISPLAY_USERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Starts `display` (or counts one more user of an already started one).
+fn start_display(egl: &Egl, display: EGLDisplay) -> Result<(), GlError> {
+    let mut users = display_users();
+    if let Some((_, n)) = users.iter_mut().find(|(d, _)| *d == display as usize) {
+        *n += 1;
+        return Ok(());
+    }
+    // SAFETY: display is valid; version pointers may be null.
+    if unsafe { (egl.initialize)(display, ptr::null_mut(), ptr::null_mut()) } == 0 {
+        // SAFETY: eglGetError has no preconditions.
+        let e = unsafe { (egl.get_error)() };
+        return Err(err(format!("eglInitialize: {e:#x}")));
+    }
+    users.push((display as usize, 1));
+    Ok(())
+}
+
+/// One user of `display` is done with it: the last one ends it.
+fn end_display(egl: &Egl, display: EGLDisplay) {
+    let mut users = display_users();
+    let Some(i) = users.iter().position(|(d, _)| *d == display as usize) else { return };
+    users[i].1 -= 1;
+    if users[i].1 == 0 {
+        users.swap_remove(i);
+        // SAFETY: the display was started by start_display and no root context uses it any more.
+        unsafe { (egl.terminate)(display) };
+    }
+}
+
 impl Drop for GlContext {
     fn drop(&mut self) {
         self.forget_imports();
@@ -1203,9 +1244,9 @@ impl Drop for GlContext {
             (self.gl.DeleteFramebuffers)(1, &self.draw_fbo);
             (self.egl.make_current)(self.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
             (self.egl.destroy_context)(self.display, self.context);
-            if self.owns_display {
-                (self.egl.terminate)(self.display);
-            }
+        }
+        if self.owns_display {
+            end_display(&self.egl, self.display);
         }
     }
 }
@@ -1328,6 +1369,35 @@ mod tests {
         assert_eq!(px(&out, 64, 4, 24), (255, 0, 0), "the half-transparent layer stays in its quarter (top-left, not flipped)");
         root.delete_texture(tex);
         root.delete_texture(canvas);
+    }
+
+    /// Two roots on the same GPU get the same EGL display: when one goes (the preview stops), the other (the
+    /// recording) keeps working, makes shared contexts and draws.
+    #[test]
+    fn a_root_that_goes_leaves_the_others_working() {
+        let Some(keeps) = gpu() else { return };
+        // the other root lives (and goes) on its own thread, as the preview's does
+        let other = std::thread::spawn(|| gpu().map(|g| g.display as usize)).join().unwrap();
+        assert_eq!(other, Some(keeps.display as usize), "the driver gives both roots the same display");
+        let (share, node) = (keeps.share_root(), keeps.render_node.clone());
+        let tex = std::thread::spawn(move || {
+            let g = GlContext::new_shared(share, node).expect("a shared context after the other root went");
+            let t = g.create_texture(8, 8);
+            g.clear(t, 8, 8, [0.0, 1.0, 0.0, 1.0]).unwrap();
+            let f = g.fence();
+            (t, f)
+        })
+        .join()
+        .unwrap();
+        keeps.wait(tex.1);
+        let mut out = Vec::new();
+        keeps.read_bgra(tex.0, 8, 8, &mut out);
+        assert_eq!(px(&out, 8, 4, 4), (0, 255, 0), "drawn after the other root went");
+        keeps.delete_texture(tex.0);
+        // and a new root after both counts starts the display again
+        drop(keeps);
+        let Some(again) = gpu() else { panic!("a new root after the last one went") };
+        drop(again);
     }
 
     /// A GPU context for the effect tests, or None (skipped) where there is no GPU.
