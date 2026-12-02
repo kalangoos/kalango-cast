@@ -92,7 +92,19 @@ fn clock(s: f64) -> String {
 fn ask(bin: &Path, input: &Value) -> Result<Value, String> {
     let dir =
         crate::client::runtime_dir().ok_or_else(|| tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set").to_string())?.join("kalango-cast");
-    ask_in(&dir, bin, input)
+    ask_at(&dir, bin, input)
+}
+
+/// [`ask`] with the question's private file in `dir`: only the very file found to have the command is run (the one
+/// at `bin` now, looked at again if it is another or changed); one whose answer is not the command's is never run
+/// again this session.
+fn ask_at(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
+    let Some(program) = director_program(bin) else { return Err(no_director().to_string()) };
+    let r = ask_in(dir, bin, &program, input);
+    if r.as_ref().is_err_and(|e| e == no_director()) {
+        forget_director(bin);
+    }
+    r
 }
 
 /// What shows that a kalango-agente has the `diretor` command, in its own file: the mark KalangoOS is asked to put in
@@ -102,16 +114,40 @@ const DIRECTOR_MARKS: [&[u8]; 2] = [b"kalango-agente:comando:diretor", b"Does B 
 /// The most of the file read (a kalango-agente is tens of MB).
 const PROBE_MAX: u64 = 512 << 20;
 
+/// A program's file as it was looked at: device, inode, size, change and modification times. Another file at the path,
+/// or this one changed, is looked at again.
+type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn stamp(m: &std::fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+}
+
+/// A program looked at: its file, kept open (what runs is this very file, by its descriptor), its stamp then, and
+/// whether it has the command.
+struct Looked {
+    path: PathBuf,
+    file: std::sync::Arc<std::fs::File>,
+    stamp: Stamp,
+    yes: bool,
+}
+
+/// Opens the program at `bin` and looks for the marks in what was opened (never running it).
+fn look(bin: &Path) -> Option<Looked> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(bin).ok()?;
+    let stamp = stamp(&file.metadata().ok()?);
+    let mut data = Vec::new();
+    (&file).take(PROBE_MAX).read_to_end(&mut data).ok()?;
+    let yes = DIRECTOR_MARKS.iter().any(|m| contains(&data, m));
+    Some(Looked { path: bin.to_path_buf(), file: std::sync::Arc::new(file), stamp, yes })
+}
+
 /// Whether the kalango-agente at `bin` has the `diretor` command, from its file alone: it is never run to find out (an
 /// unknown command would be a request to the general agent). Not shown (no mark, not readable): it has not.
+#[cfg(test)]
 pub fn answers_director(bin: &Path) -> bool {
-    use std::io::Read as _;
-    let Ok(f) = std::fs::File::open(bin) else { return false };
-    let mut data = Vec::new();
-    if f.take(PROBE_MAX).read_to_end(&mut data).is_err() {
-        return false;
-    }
-    DIRECTOR_MARKS.iter().any(|m| contains(&data, m))
+    look(bin).is_some_and(|l| l.yes)
 }
 
 /// Whether `needle` is in `hay`.
@@ -129,32 +165,40 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// What was found about each program this session.
-static FOUND: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+static FOUND: std::sync::Mutex<Vec<Looked>> = std::sync::Mutex::new(Vec::new());
 
-/// [`answers_director`] once per program for the session (what it found is kept: a kalango-agente without the
-/// command is never looked at, nor run, again).
-fn director_support(bin: &Path) -> bool {
-    if let Some(&(_, yes)) = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(p, _)| p == bin) {
-        return yes;
-    }
-    let yes = answers_director(bin);
+/// The program at `bin` to run for the Director: the file looked at, when the path still names it and it did not
+/// change (otherwise it is looked at again, once), and it has the command. None: it has not (or cannot be read).
+fn director_program(bin: &Path) -> Option<std::sync::Arc<std::fs::File>> {
     let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    found.retain(|(p, _)| p != bin);
-    found.push((bin.to_path_buf(), yes));
-    yes
+    let now = std::fs::metadata(bin).ok().map(|m| stamp(&m));
+    let same = |l: &Looked| now == Some(l.stamp) && l.file.metadata().ok().map(|m| stamp(&m)) == Some(l.stamp);
+    if let Some(l) = found.iter().find(|l| l.path == bin).filter(|l| same(l)) {
+        return l.yes.then(|| l.file.clone());
+    }
+    found.retain(|l| l.path != bin);
+    let l = look(bin)?;
+    let program = l.yes.then(|| l.file.clone());
+    found.push(l);
+    program
+}
+
+/// [`director_program`] found: whether the program at `bin` has the command (looked at once per file and change).
+fn director_support(bin: &Path) -> bool {
+    director_program(bin).is_some()
 }
 
 /// What is known about `bin` this session (None: not looked at yet).
 fn director_known(bin: &Path) -> Option<bool> {
-    FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(p, _)| p == bin).map(|&(_, yes)| yes)
+    FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|l| l.path == bin).map(|l| l.yes)
 }
 
-/// The program turned out not to answer the Director after all (its answer was not the command's): never asked again
-/// this session.
+/// The program turned out not to answer the Director after all (its answer was not the command's): never run again
+/// this session, unless its file changes.
 fn forget_director(bin: &Path) {
-    let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    found.retain(|(p, _)| p != bin);
-    found.push((bin.to_path_buf(), false));
+    for l in FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut().filter(|l| l.path == bin) {
+        l.yes = false;
+    }
 }
 
 /// What the page says when the system's kalango-agente does not answer the Director: the `diretor` command comes with
@@ -163,8 +207,11 @@ pub fn no_director() -> &'static str {
     tr("This kalango-agente does not answer the Director: it needs the `diretor` command, which comes with KalangoOS's Kalango Cast integration.")
 }
 
-/// [`ask`] with the question's private file in `dir`.
-fn ask_in(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
+/// Runs `program` (an open file: the very one looked at; shown to it as `bin`) as `diretor` with `input`, the question's
+/// private file in `dir`.
+fn ask_in(dir: &Path, bin: &Path, program: &std::fs::File, input: &Value) -> Result<Value, String> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
     // the question goes in a private file (the answer is read as it comes: a model that writes on and on never holds it)
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -185,8 +232,17 @@ fn ask_in(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
     }
     let stdin = std::fs::File::open(&file).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&file);
-    let (_, stdout, _) = crate::captions::run_within(Command::new(bin).arg("diretor").stdin(Stdio::from(stdin?)), Duration::from_secs(120))
-        .map_err(|_| tr("The local model took too long").to_string())?;
+    // run through its descriptor: replaced or changed after it was looked at, the path would name another program
+    let fd = program.as_raw_fd();
+    let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
+    cmd.arg0(bin).arg("diretor").stdin(Stdio::from(stdin?));
+    // SAFETY: between fork and exec only fcntl runs (async-signal-safe); it lets the child keep that one descriptor
+    // (a script's interpreter opens it by that name)
+    unsafe {
+        cmd.pre_exec(move || if libc::fcntl(fd, libc::F_SETFD, 0) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
+    }
+    let (_, stdout, _) =
+        crate::captions::run_within(&mut cmd, Duration::from_secs(120)).map_err(|_| tr("The local model took too long").to_string())?;
     // the real command always answers one JSON object (even when the model is missing); anything else (nothing, a
     // failure, text) is a kalango-agente without it
     serde_json::from_slice::<Value>(&stdout).ok().filter(Value::is_object).ok_or_else(|| no_director().to_string())
@@ -580,9 +636,6 @@ pub fn page() -> gtk::Box {
                 note.set_label(tr("The local model (kalango-agente) is not installed here: the Director needs it."));
                 return;
             };
-            if director_known(&bin) != Some(true) {
-                return;
-            }
             let mut st = state.borrow_mut();
             if st.busy {
                 return;
@@ -596,7 +649,6 @@ pub fn page() -> gtk::Box {
                 let session = st.session;
                 drop(st);
                 let (state, summary, again, note, select) = (state.clone(), summary.clone(), again.clone(), note.clone(), select.clone());
-                let b2 = bin.clone();
                 off_thread(
                     move || ask(&bin, &input),
                     move |r| {
@@ -606,8 +658,7 @@ pub fn page() -> gtk::Box {
                             return;
                         }
                         if r.as_ref().is_err_and(|e| e == no_director()) {
-                            // it is not the command after all: never asked again
-                            forget_director(&b2);
+                            // it is not (or no more) the command: off
                             select(Autonomy::Manual);
                             note.set_label(no_director());
                             return;
@@ -630,7 +681,6 @@ pub fn page() -> gtk::Box {
             drop(st);
             let (state, allow_marks, note, autonomy, again) = (state.clone(), allow_marks.clone(), note.clone(), autonomy.clone(), again.clone());
             let (proposal_row, done_row, add_history, select) = (proposal_row.clone(), done_row.clone(), add_history.clone(), select.clone());
-            let b2 = bin.clone();
             off_thread(
                 move || ask(&bin, &json!({"antes": before, "agora": now})),
                 move |r| {
@@ -642,8 +692,7 @@ pub fn page() -> gtk::Box {
                     let v = match r {
                         Ok(v) => v,
                         Err(e) if e == no_director() => {
-                            // it is not the command after all: never asked again
-                            forget_director(&b2);
+                            // it is not (or no more) the command: off
                             select(Autonomy::Manual);
                             note.set_label(&e);
                             return;
@@ -792,10 +841,10 @@ mod tests {
         for bin in
             [PathBuf::from("/bin/true"), PathBuf::from("/bin/false"), stand_in("texto", "echo Olá, sou um agente"), stand_in("lista", "echo '[1]'")]
         {
-            assert_eq!(ask_in(&questions, &bin, &q), Err(no_director().to_string()), "{}", bin.display());
+            assert_eq!(ask_in(&questions, &bin, &std::fs::File::open(&bin).unwrap(), &q), Err(no_director().to_string()), "{}", bin.display());
         }
         let real = stand_in("diretor", "echo '{\"novo\": false}'");
-        assert_eq!(ask_in(&questions, &real, &q), Ok(json!({"novo": false})));
+        assert_eq!(ask_in(&questions, &real, &std::fs::File::open(&real).unwrap(), &q), Ok(json!({"novo": false})));
         assert_eq!(std::fs::read_dir(&questions).unwrap().count(), 0, "no question left behind");
         assert!(!no_director().contains("EOF"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -848,8 +897,58 @@ mod tests {
         eprintln!("both read in {:?}", t0.elapsed());
     }
 
-    /// What was found is kept for the session: a program without the command is not looked at again (even if its file
-    /// changes), and one that answered something else than the command is not asked again.
+    /// The program changes on disk mid-session (an update, a downgrade): the file at the path is looked at again before
+    /// it runs, and one without the command never runs — replaced atomically or rewritten in place. One whose answer is
+    /// not the command's is not run again. A mark far into a big program is found.
+    #[test]
+    fn a_program_changed_on_disk_is_looked_at_again_before_it_runs() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let questions = dir.join("perguntas");
+        let q = json!({"antes": [{"at_s": 0.0, "texto": "a"}], "agora": [{"at_s": 4.0, "texto": "b"}]});
+        let calls = |log: &Path| std::fs::read_to_string(log).unwrap_or_default().lines().count();
+        // replaced atomically by one without the command (rename over the path)
+        let (bin, bin_log) = logging_agente(&dir, "agente", true);
+        assert!(director_support(&bin));
+        assert_eq!(ask_at(&questions, &bin, &q), Ok(json!({"gerado": true, "novo": false})));
+        assert_eq!(calls(&bin_log), 1);
+        let (old, old_log) = logging_agente(&dir, "publicado", false);
+        std::fs::rename(&old, &bin).unwrap();
+        assert_eq!(ask_at(&questions, &bin, &q), Err(no_director().to_string()));
+        assert_eq!((calls(&bin_log), calls(&old_log)), (1, 0), "the one without the command never ran");
+        assert_eq!(director_known(&bin), Some(false));
+        // rewritten in place (the same inode) without the mark
+        let (inplace, inplace_log) = logging_agente(&dir, "no-lugar", true);
+        assert!(director_support(&inplace));
+        let body = std::fs::read_to_string(&inplace).unwrap().replace("# kalango-agente:comando:diretor\n", "");
+        std::fs::write(&inplace, body).unwrap();
+        assert_eq!(ask_at(&questions, &inplace, &q), Err(no_director().to_string()));
+        assert_eq!(calls(&inplace_log), 0, "changed in place: looked at again, not run");
+        // a program with the mark whose answer is not the command's: run once, never again
+        let (liar, liar_log) = logging_agente(&dir, "mentiroso", true);
+        std::fs::write(&liar, format!("#!/bin/sh\n# kalango-agente:comando:diretor\necho \"$*\" >> '{}'\necho texto\n", liar_log.display())).unwrap();
+        assert_eq!(ask_at(&questions, &liar, &q), Err(no_director().to_string()));
+        assert_eq!(ask_at(&questions, &liar, &q), Err(no_director().to_string()));
+        assert_eq!(calls(&liar_log), 1, "not run again");
+        // what runs is the very file looked at, by its descriptor: replaced right after the look, the old one runs
+        let (looked, looked_log) = logging_agente(&dir, "olhado", true);
+        let opened = std::fs::File::open(&looked).unwrap();
+        let (other, other_log) = logging_agente(&dir, "outro", false);
+        std::fs::rename(&other, &looked).unwrap();
+        assert_eq!(ask_in(&questions, &looked, &opened, &q), Ok(json!({"gerado": true, "novo": false})));
+        assert_eq!((calls(&looked_log), calls(&other_log)), (1, 0), "the file looked at ran, not the one now at the path");
+        // the mark 1 MB into the program
+        let big = dir.join("grande");
+        let mut data = vec![b'x'; 1 << 20];
+        data.extend_from_slice(b"kalango-agente:comando:diretor");
+        std::fs::write(&big, data).unwrap();
+        assert!(answers_director(&big));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What was found is kept for the session: a program without the command is not looked at again while its file
+    /// is the same, and one that answered something else than the command is not asked again.
     #[test]
     fn what_was_found_about_the_director_is_kept() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-director-kept-{}", std::process::id()));
@@ -859,8 +958,7 @@ mod tests {
         assert_eq!(director_known(&plain), None);
         assert!(!director_support(&plain));
         assert_eq!(director_known(&plain), Some(false));
-        std::fs::write(&plain, "#!/bin/sh\n# kalango-agente:comando:diretor\n").unwrap();
-        assert!(!director_support(&plain), "kept for the session");
+        assert!(!director_support(&plain), "kept while the file is the same");
         let (marked, _) = logging_agente(&dir, "integracao", true);
         assert!(director_support(&marked));
         forget_director(&marked);
