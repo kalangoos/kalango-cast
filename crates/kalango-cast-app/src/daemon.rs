@@ -818,6 +818,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Closing the window with its service frozen (round 23): `Service::stop` lets the stopped process run again
+    /// (SIGCONT with the SIGTERM), so it ends at once by its own SIGTERM (it finishes the file), not by the kill after
+    /// the long wait.
+    #[test]
+    fn stopping_a_frozen_service_lets_it_finish() {
+        let dir = scratch("stop-frozen");
+        let mut svc = own(&dir, "trap 'echo -n bye > \"$0.bye\"; exit 0' TERM; while :; do sleep 0.05; done");
+        let pid = svc.child.as_ref().unwrap().id() as libc::pid_t;
+        std::thread::sleep(Duration::from_millis(200));
+        // SAFETY: kill(2) of our own live child
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        let t = Instant::now();
+        svc.stop();
+        assert!(t.elapsed() < Duration::from_secs(5), "at once, not after the kill: {:?}", t.elapsed());
+        assert_eq!(std::fs::read_to_string(dir.join("x.bye")).unwrap_or_default(), "bye", "its SIGTERM handler ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The kill at the end of the grace reaches only the service being stopped: another one (the new service the app
     /// started meanwhile, round 22's race) is never touched; and one that does not leave on SIGTERM is killed.
     #[test]
