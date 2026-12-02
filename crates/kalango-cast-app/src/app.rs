@@ -987,7 +987,7 @@ impl App {
         root.append(&line2);
         let buttons = hbox(8);
         buttons.add_css_class("approve-foot");
-        let keys = crate::ui::widgets::label(tr("Tab moves · Enter allows · Esc denies"), &["t11", "dim"]);
+        let keys = crate::ui::widgets::label(dialog_keys(own), &["t11", "dim"]);
         keys.set_valign(gtk::Align::Center);
         buttons.append(&keys);
         buttons.append(&spacer());
@@ -995,12 +995,16 @@ impl App {
         let allow_inner = hbox(6);
         allow_inner.append(&icon("check", 14, &["accent-on"]));
         allow_inner.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
-        let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).build();
+        // off for a moment after it shows (armed below): what lands on it at once was meant for what was there before
+        let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).sensitive(false).build();
         buttons.append(&deny);
         buttons.append(&allow);
         root.append(&buttons);
         dialog.set_child(Some(&root));
-        dialog.set_default_widget(Some(&allow));
+        // Allow is the default only for our own request; another program's never is
+        if own {
+            dialog.set_default_widget(Some(&allow));
+        }
         let app = self.clone();
         deny.connect_clicked(move |_| app.dispatch(Msg::Deny));
         let app = self.clone();
@@ -1011,18 +1015,49 @@ impl App {
             deny_btn.set_sensitive(false);
             app.dispatch(Msg::Allow);
         });
-        // Esc and closing the window mean no
+        // Esc and closing the window mean no; Enter does what the keys line says (seen before the buttons get it)
         let key = gtk::EventControllerKey::new();
+        key.set_propagation_phase(gtk::PropagationPhase::Capture);
         let app = self.clone();
+        let (allow_k, deny_k, dialog_k) = (allow.downgrade(), deny.downgrade(), dialog.downgrade());
         key.connect_key_pressed(move |_, k, _, _| {
             if k == gdk::Key::Escape {
                 app.dispatch(Msg::Deny);
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+                return glib::Propagation::Stop;
+            }
+            if !matches!(k, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter) {
+                return glib::Propagation::Proceed;
+            }
+            let (Some(allow), Some(deny), Some(dialog)) = (allow_k.upgrade(), deny_k.upgrade(), dialog_k.upgrade()) else {
+                return glib::Propagation::Stop;
+            };
+            let focus = match gtk::prelude::GtkWindowExt::focus(&dialog) {
+                Some(w) if w == deny || w.is_ancestor(&deny) => DialogFocus::Deny,
+                Some(w) if w == allow || w.is_ancestor(&allow) => DialogFocus::Allow,
+                _ => DialogFocus::Other,
+            };
+            match enter_does(own, allow.is_sensitive(), focus) {
+                EnterDoes::Press => glib::Propagation::Proceed,
+                EnterDoes::Allow => {
+                    allow.emit_clicked();
+                    glib::Propagation::Stop
+                }
+                EnterDoes::Nothing => glib::Propagation::Stop,
             }
         });
         dialog.add_controller(key);
+        // armed after a moment; then, for our own request, the keyboard is on "Allow now" (Enter allows, as said)
+        {
+            let allow_w = allow.downgrade();
+            glib::timeout_add_local_once(ARMING, move || {
+                if let Some(allow) = allow_w.upgrade() {
+                    allow.set_sensitive(true);
+                    if own {
+                        allow.grab_focus();
+                    }
+                }
+            });
+        }
         let app = self.clone();
         dialog.connect_close_request(move |_| {
             app.dispatch(Msg::Deny);
@@ -1035,6 +1070,8 @@ impl App {
         }
         dialog.set_opacity(0.0);
         dialog.present();
+        // the keyboard starts on Deny (Enter there denies, as anywhere a no is safe)
+        deny.grab_focus();
         {
             let mut st = self.st.borrow_mut();
             st.dialog = Some(dialog);
@@ -1101,6 +1138,48 @@ pub(crate) fn tilde(path: &std::path::Path) -> String {
 /// A source row as the design draws it: the drag mark, a 24 px tile with the kind (whole screen or window), the title
 /// (12 px Medium) and what it is (11 px). The design's eye and lock are left out: the engine has no per-source
 /// visibility or lock.
+/// How long the approval's "Allow now" stays off after the dialog shows (or shows another request in its place): a click
+/// or a key already on its way never approves what has just appeared.
+const ARMING: Duration = Duration::from_secs(1);
+
+/// Where the keyboard is in the approval dialog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DialogFocus {
+    Deny,
+    Allow,
+    /// Elsewhere (the options, nothing).
+    Other,
+}
+
+/// What Enter does in the approval dialog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EnterDoes {
+    /// What the button in focus does (Deny denies; Allow, once armed, allows).
+    Press,
+    Allow,
+    Nothing,
+}
+
+/// Enter allows only our own request, once armed; on another program's request it never allows unless the person moved
+/// to "Allow now" themselves; on Deny it denies.
+fn enter_does(own: bool, armed: bool, focus: DialogFocus) -> EnterDoes {
+    match focus {
+        DialogFocus::Deny => EnterDoes::Press,
+        DialogFocus::Allow if armed => EnterDoes::Press,
+        DialogFocus::Other if own && armed => EnterDoes::Allow,
+        _ => EnterDoes::Nothing,
+    }
+}
+
+/// The keys line at the foot of the approval dialog: what the keys really do there.
+fn dialog_keys(own: bool) -> &'static str {
+    if own {
+        tr("Tab moves · Enter allows · Esc denies")
+    } else {
+        tr("Tab moves · Enter presses the button in focus · Esc denies")
+    }
+}
+
 fn add_source_row(list: &gtk::ListBox, key: &str, title: &str, sub: &str) {
     use crate::ui::widgets::{icon, line_height};
     let kind = if key.starts_with("m:") { "display" } else { "window" };
@@ -1144,6 +1223,23 @@ fn parse_key(name: &str) -> Option<SourceKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Enter allows only our own request and only once armed; on another program's request it allows only when the
+    /// person moved to "Allow now" themselves (armed); on Deny it denies. The keys line says it as it is.
+    #[test]
+    fn enter_in_the_approval_does_what_the_keys_line_says() {
+        use DialogFocus::*;
+        assert_eq!(enter_does(true, true, Other), EnterDoes::Allow);
+        assert_eq!(enter_does(true, false, Other), EnterDoes::Nothing, "not armed yet: nothing");
+        assert_eq!(enter_does(true, true, Deny), EnterDoes::Press, "on Deny it denies");
+        assert_eq!(enter_does(false, true, Other), EnterDoes::Nothing, "another program's: never the default");
+        assert_eq!(enter_does(false, false, Allow), EnterDoes::Nothing);
+        assert_eq!(enter_does(false, true, Allow), EnterDoes::Press, "moved there by the person, armed");
+        assert_eq!(enter_does(false, true, Deny), EnterDoes::Press);
+        assert_eq!(dialog_keys(true), tr("Tab moves · Enter allows · Esc denies"));
+        assert_eq!(dialog_keys(false), tr("Tab moves · Enter presses the button in focus · Esc denies"));
+        assert!(ARMING >= Duration::from_secs(1), "a click on its way never lands on a request that just appeared");
+    }
 
     #[test]
     fn source_keys_round_trip_through_row_names() {

@@ -799,6 +799,44 @@ mod tests {
         assert!(m.consent_dialog().unwrap().1);
     }
 
+    /// A request is ours only while we wait for our own start's approval: the same id once we no longer wait (the start
+    /// went another way) is shown as another program's, never approved as if the app had asked.
+    #[test]
+    fn a_request_is_ours_only_while_we_wait_for_it() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.requests.push(req("mine", "a", t0));
+        m.own_request = Some("mine".into());
+        assert_eq!(m.phase, Phase::Idle);
+        assert!(!m.consent_dialog().unwrap().1, "not waiting: another program's");
+        m.phase = Phase::AwaitingConsent;
+        assert!(m.consent_dialog().unwrap().1, "waiting: ours");
+    }
+
+    /// The push that describes our request can come a moment after the reply that names it: the wait is kept for that
+    /// moment (5 s); after it, with our request still absent (expired, answered elsewhere), the wait ends and says so.
+    #[test]
+    fn our_request_is_waited_for_a_moment_after_the_reply() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("mine")));
+        m.update(Msg::Tick(t0));
+        m.update(Msg::Tick(t0 + Duration::from_secs(4)));
+        assert_eq!(m.phase, Phase::AwaitingConsent, "its push may still be on its way");
+        m.update(Msg::ConsentRequested(req("mine", "a", t0)));
+        assert!(m.consent_dialog().unwrap().1, "and it is ours when it comes");
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(consent_failed(Some("lost")));
+        m.update(Msg::Tick(t0));
+        m.update(Msg::Tick(t0 + Duration::from_secs(4)));
+        assert_eq!(m.phase, Phase::AwaitingConsent);
+        m.update(Msg::Tick(t0 + Duration::from_secs(6)));
+        assert_eq!(m.phase, Phase::Idle, "never pushed: the wait ends after the moment");
+        assert!(m.notice.is_some());
+    }
+
     #[test]
     fn another_programs_request_arriving_during_our_start_is_labelled_external() {
         let t0 = Instant::now();
