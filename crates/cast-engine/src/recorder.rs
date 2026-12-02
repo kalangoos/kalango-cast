@@ -94,6 +94,9 @@ pub struct RecordOptions {
     /// The windows of the scenes as approved: (id, app). A window is captured only while it is still that app's.
     #[serde(skip)]
     pub approved_windows: Vec<(u64, String)>,
+    /// Who is told at once that a scene's source was lost (the recording goes on); never from a request.
+    #[serde(skip)]
+    pub on_lost: Option<crate::scene::LostNotify>,
 }
 
 /// The longest replay buffer, seconds.
@@ -135,6 +138,7 @@ impl RecordOptions {
             scene: None,
             collection: Vec::new(),
             approved_windows: Vec::new(),
+            on_lost: None,
         }
     }
 
@@ -514,6 +518,8 @@ pub struct Recorder {
     replacement: Option<PathBuf>,
     live: Mutex<Option<crate::live::Live>>,
     live_sound: LiveSound,
+    /// A scene recording's sources lost on the way (none for one source: its loss ends the recording).
+    lost: crate::scene::LostSources,
 }
 
 /// The live picture: the frame scaled down (on the GPU when the frame is there, on the CPU otherwise) into the shared
@@ -698,10 +704,16 @@ impl Preview {
         shared: Arc<cast_core::preview::Shared>,
     ) -> Result<Preview, String> {
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
-        let capture =
-            crate::scene::SceneCapture::start(scene.clone(), dbus_address.map(str::to_string), approved_windows, cursor, PREVIEW_FPS, move |gl| {
-                Ok(Box::new(ScenePreview { gl, tap: PreviewTap::paced(shared) }) as Box<dyn crate::scene::SceneSink>)
-            })?;
+        let capture = crate::scene::SceneCapture::start(
+            scene.clone(),
+            dbus_address.map(str::to_string),
+            approved_windows,
+            cursor,
+            PREVIEW_FPS,
+            // nobody is told: a preview's lost source is only logged
+            crate::scene::LostSources::default(),
+            move |gl| Ok(Box::new(ScenePreview { gl, tap: PreviewTap::paced(shared) }) as Box<dyn crate::scene::SceneSink>),
+        )?;
         Ok(Preview { video: Mutex::new(Some(VideoInput::Scene(capture))), stream: Mutex::new(None) })
     }
 
@@ -1670,6 +1682,7 @@ impl Recorder {
             pauses: vpauses,
             after_pause: false,
         };
+        let lost = crate::scene::LostSources::new(options.on_lost.clone());
         let video = match options.scene.clone() {
             Some(scene) => VideoInput::Scene(crate::scene::SceneCapture::start(
                 scene,
@@ -1677,6 +1690,7 @@ impl Recorder {
                 options.approved_windows.clone(),
                 cursor,
                 fps,
+                lost.clone(),
                 move |gl| Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>),
             )?),
             None => {
@@ -1765,6 +1779,7 @@ impl Recorder {
             replacement,
             live: Mutex::new(None),
             live_sound,
+            lost,
         })
     }
 
@@ -1933,6 +1948,7 @@ impl Recorder {
             iso_files: self.options.iso_paths(&self.iso_names).iter().map(|p| p.display().to_string()).collect(),
             iso_error: lock(&self.counters.iso_error).clone(),
             warning: lock(&self.counters.replace_warning).clone(),
+            lost_sources: self.lost.now(),
             replay_held_s: c.replay_ms.load(Ordering::Relaxed) as f64 / 1000.0,
         }
     }

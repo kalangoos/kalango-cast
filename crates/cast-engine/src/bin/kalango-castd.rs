@@ -43,6 +43,10 @@ fn event_line(e: &Event) -> String {
         Event::RecordingStarted { path } => trf("RECORDING STARTED: {path}", &[("path", path.clone())]),
         Event::RecordingStopped { path } => trf("recording stopped: {path}", &[("path", path.clone())]),
         Event::RecordingFailed { path, error } => trf("RECORDING FAILED: {path}: {error}", &[("path", path.clone()), ("error", error.clone())]),
+        Event::SourceLost { path, what, error, .. } => trf(
+            "SOURCE LOST, the recording goes on without it: {path}: {what}: {error}",
+            &[("path", path.clone()), ("what", what.clone()), ("error", error.clone())],
+        ),
     }
 }
 
@@ -123,5 +127,10 @@ mod tests {
         let mut ok = Vec::new();
         print_event(&mut ok, &Event::RecordingStopped { path: "/a.mp4".into() });
         assert!(String::from_utf8(ok).unwrap().contains("/a.mp4"));
+        let mut lost = Vec::new();
+        let e = Event::SourceLost { path: "/a.mp4".into(), source: cast_core::Source::Window { id: 7 }, what: "w7".into(), error: "gone".into() };
+        print_event(&mut lost, &e);
+        let line = String::from_utf8(lost).unwrap();
+        assert!(line.contains("/a.mp4") && line.contains("w7") && line.contains("gone"), "{line}");
     }
 }

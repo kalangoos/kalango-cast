@@ -5,6 +5,12 @@
 //! masked, chroma keyed, colour adjusted, with an opacity; bottom to top, one draw each) and hands the canvas to the
 //! encoder as a frame. No frame goes through the CPU.
 //!
+//! A source lost during a recording (a window closed, a camera unplugged, its PipeWire node gone) does not end it: one
+//! closed window must not end a live show. Its layer is no longer drawn (what is under it shows, never a frozen
+//! picture), it is logged, listed in [`LostSources`] (the recording's status) and told at once (the daemon's event).
+//! A capture is never moved to another node; the next switch to a scene that shows the source captures it anew, under
+//! the same checks as any switch (a window still the approved app's), and it leaves the list.
+//!
 //! A picture (a background, a name tag) is no capture: its file is read once when the layer first appears, and the
 //! compositor uploads it once as a texture of its own, drawn with its transparency over the layers under it (frames of
 //! the screen are opaque).
@@ -267,10 +273,67 @@ struct LayerShared {
     picture: Option<cast_core::picture::Picture>,
     /// A picture no scene on the air shows any more: its texture goes (the compositor deletes it).
     retired: bool,
+    /// Its capture ended on its own (the source went away): nothing of it is drawn any more.
+    lost: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A source of a scene whose capture ended on its own during the recording.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LostSource {
+    /// The source as it is captured (an area's monitor, for an area: one capture serves the monitor and its areas).
+    pub source: Source,
+    /// Why, as the capture says it.
+    pub error: String,
+}
+
+/// Who is told at once that a scene's source was lost (the daemon: an event for the person's app). Its `Debug` says
+/// nothing of it: it is no part of what a request asks for.
+#[derive(Clone)]
+pub struct LostNotify(pub Arc<dyn Fn(&LostSource) + Send + Sync>);
+
+impl std::fmt::Debug for LostNotify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LostNotify")
+    }
+}
+
+/// The sources a scene recording lost and has not captured again (shared with its status), and who is told at once.
+#[derive(Clone, Default)]
+pub struct LostSources {
+    list: Arc<Mutex<Vec<LostSource>>>,
+    notify: Option<LostNotify>,
+}
+
+impl LostSources {
+    pub fn new(notify: Option<LostNotify>) -> LostSources {
+        LostSources { list: Arc::default(), notify }
+    }
+
+    /// The sources lost now (oldest first).
+    pub fn now(&self) -> Vec<LostSource> {
+        lock(&self.list).clone()
+    }
+
+    /// `l` was lost: listed (once per source, the newest reason) and told.
+    fn lose(&self, l: LostSource) {
+        {
+            let mut list = lock(&self.list);
+            list.retain(|o| o.source != l.source);
+            list.push(l.clone());
+        }
+        if let Some(n) = &self.notify {
+            (n.0)(&l);
+        }
+    }
+
+    /// `source` is captured again.
+    fn found(&self, source: &Source) {
+        lock(&self.list).retain(|o| &o.source != source);
+    }
 }
 
 /// The capture thread's side of a layer: each frame copied into a texture of the share group.
@@ -279,6 +342,16 @@ struct LayerSink {
     shared: Arc<Mutex<LayerShared>>,
     /// The layer's capture hands DMA-BUF frames (no copy through memory).
     dmabuf: Arc<AtomicBool>,
+    /// What it captures, and where its end is told.
+    source: Source,
+    lost: LostSources,
+}
+
+/// A layer's capture ended on its own: nothing more of it is drawn, and it is logged, listed and told.
+fn lose_layer(shared: &Mutex<LayerShared>, lost: &LostSources, source: &Source, why: &str) {
+    lock(shared).lost = true;
+    eprintln!("{} {source:?}: {why}", tr("A source of the scene was lost, the recording goes on without it:"));
+    lost.lose(LostSource { source: source.clone(), error: why.to_string() });
 }
 
 impl VideoSink for LayerSink {
@@ -338,8 +411,10 @@ impl VideoSink for LayerSink {
         }
     }
 
+    /// The capture is over (its node went away, the link could not be made, a callback panicked): the recording goes
+    /// on without this layer.
     fn failed(&mut self, why: &str) {
-        eprintln!("{}: {why}", tr("scene layer"));
+        lose_layer(&self.shared, &self.lost, &self.source, why);
     }
 }
 
@@ -481,18 +556,22 @@ pub struct SceneCapture {
     dmabuf: Arc<AtomicBool>,
     /// Canvases handed to the encoder.
     pub frames: Arc<AtomicU64>,
+    /// The sources lost during it.
+    lost: LostSources,
 }
 
 impl SceneCapture {
     /// Starts the compositor (its context; `make_sink` builds the encoder's side on its thread with it), then a
     /// capture of every layer's source through the compositor at `dbus_address` (with the cursor when `cursor` says
-    /// so), drawn at `fps`.
+    /// so), drawn at `fps`. A source lost on the way goes to `lost`.
+    #[allow(clippy::too_many_arguments)]
     pub fn start<F>(
         scene: Scene,
         dbus_address: Option<String>,
         approved_windows: Vec<(u64, String)>,
         cursor: u32,
         fps: u32,
+        lost: LostSources,
         make_sink: F,
     ) -> Result<SceneCapture, String>
     where
@@ -556,6 +635,7 @@ impl SceneCapture {
             compositor: Some(compositor),
             dmabuf: Arc::new(AtomicBool::new(false)),
             frames,
+            lost,
         };
         let layers = out.layers_of(&scene)?;
         *lock(&out.program) = Arc::new(Program { current: layers, ..Program::default() });
@@ -579,9 +659,40 @@ impl SceneCapture {
             s => s.clone(),
         };
         let key = format!("{captured:?}");
-        if let Some(i) = self.slots.iter().position(|s| s.key == key && s.feed.is_some()) {
+        if let Some(i) = self.slots.iter().enumerate().position(|(i, s)| s.key == key && s.feed.is_some() && !self.slot_lost(i)) {
             return Ok(i);
         }
+        // a source lost during the recording: captured anew, under the same checks as any (the dead capture let go)
+        let lost = self.slots.iter().enumerate().rposition(|(i, s)| s.key == key && self.slot_lost(i));
+        match self.start_slot(captured.clone(), key) {
+            Ok(i) => {
+                if let Some(old) = lost {
+                    if let Some(f) = self.slots[old].feed.take() {
+                        f.stop();
+                    }
+                    self.lost.found(&captured);
+                }
+                Ok(i)
+            }
+            // one that cannot be captured again stays lost (not drawn, still listed): a scene that shows it goes on the
+            // air without it, as the recording went on
+            Err(e) => match lost {
+                Some(old) => {
+                    eprintln!("{} {captured:?}: {e}", tr("A source of the scene was lost, the recording goes on without it:"));
+                    Ok(old)
+                }
+                None => Err(e),
+            },
+        }
+    }
+
+    /// Whether the capture of slot `i` ended on its own.
+    fn slot_lost(&self, i: usize) -> bool {
+        lock(&self.shared).get(i).is_some_and(|sh| lock(sh).lost)
+    }
+
+    /// Starts the capture of `captured` (keyed `key`) in a new slot.
+    fn start_slot(&mut self, captured: Source, key: String) -> Result<usize, String> {
         // a picture: read now, once (the compositor uploads it when it first draws it)
         if let Source::Image { path } = &captured {
             let picture = cast_core::picture::load(path)?;
@@ -593,11 +704,12 @@ impl SceneCapture {
         }
         let sh = Arc::new(Mutex::new(LayerShared::default()));
         let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
+        let (source, lost) = (captured.clone(), self.lost.clone());
         let make_sink = move || {
             let gl = GlContext::new_shared(root, node).map_err(|e| e.0)?;
             let mut modifiers = gl.dmabuf_modifiers(fourcc::XRGB8888);
             modifiers.dedup();
-            Ok((Box::new(LayerSink { gl, shared: sink_shared, dmabuf }) as Box<dyn VideoSink>, modifiers))
+            Ok((Box::new(LayerSink { gl, shared: sink_shared, dmabuf, source, lost }) as Box<dyn VideoSink>, modifiers))
         };
         let (started, stream) = match &captured {
             // a camera: the one of that name now (gone: refused, never another), linked to that very node
@@ -734,6 +846,10 @@ pub fn check_window(id: u64, approved: &[(u64, String)], open: &[cast_capture::s
 fn take_frame(sh: &Mutex<LayerShared>) -> (Option<Buf>, Option<Fence>, Option<usize>) {
     let mut s = lock(sh);
     let ready = s.ready.take();
+    // a source gone: nothing of it is drawn (never its last picture, frozen)
+    if s.lost {
+        return (None, ready, None);
+    }
     let front = s.front;
     let prev = if front != s.reading { std::mem::replace(&mut s.reading, front) } else { None };
     (s.reading.and_then(|i| s.bufs[i]), ready, prev)
@@ -1153,7 +1269,7 @@ mod tests {
         let both = Scene { width: 64, height: 32, layers: vec![picture(&red), picture(&tag)] };
         let out: Arc<Mutex<Vec<u8>>> = Arc::default();
         let o2 = out.clone();
-        let mut capture = match SceneCapture::start(both, None, Vec::new(), 0, 60, move |gl| {
+        let mut capture = match SceneCapture::start(both, None, Vec::new(), 0, 60, LostSources::default(), move |gl| {
             Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
         }) {
             Ok(c) => c,
@@ -1189,6 +1305,87 @@ mod tests {
         assert_eq!(e, trf("The picture {name} is not as long as its size says", &[("name", "bad.kci".into())]));
         capture.stop();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On the GPU (skipped where there is none): a layer whose capture ends on its own stops being drawn while the
+    /// recording goes on, and a switch to a scene that shows its source captures it anew (it leaves the list). A
+    /// picture stands for the capture here (no screen in a test); its loss is the one a capture reports.
+    #[test]
+    fn a_lost_layer_is_not_drawn_and_a_switch_captures_it_anew() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-lost", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, rgba: [u8; 4]| {
+            let p = dir.join(name);
+            std::fs::write(&p, cast_core::picture::encode(4, 4, &rgba.repeat(16))).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            p
+        };
+        let (red, blue) = (write("red.kci", [255, 0, 0, 255]), write("blue.kci", [0, 0, 255, 255]));
+        let picture = |p: &std::path::Path, r: Rect| Layer::plain(Source::Image { path: p.to_path_buf() }, r);
+        let (whole, right) = (Rect { x: 0, y: 0, width: 64, height: 32 }, Rect { x: 32, y: 0, width: 32, height: 32 });
+        let scene = Scene { width: 64, height: 32, layers: vec![picture(&red, whole), picture(&blue, right)] };
+        let out: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let o2 = out.clone();
+        let lost = LostSources::default();
+        let mut capture = match SceneCapture::start(scene.clone(), None, Vec::new(), 0, 60, lost.clone(), move |gl| {
+            Ok(Box::new(ReadBack { gl, buf: Vec::new(), out: o2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let px = |buf: &[u8], x: usize| (buf[(16 * 64 + x) * 4], buf[(16 * 64 + x) * 4 + 2]);
+        let canvas = canvas_after(&capture, &out, 0);
+        assert_eq!(px(&canvas, 48), (255, 0), "blue on the right");
+        // the blue one's capture ends on its own: the recording goes on, the red one shows where it was
+        let blue_source = Source::Image { path: blue.clone() };
+        let sh = lock(&capture.shared)[1].clone();
+        lose_layer(&sh, &lost, &blue_source, "the stream was disconnected");
+        let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        assert_eq!(px(&canvas, 48), (0, 255), "nothing of the lost layer");
+        assert_eq!(lost.now().len(), 1);
+        // a switch to a scene that shows it: captured anew, drawn again, no longer lost
+        capture.switch(&scene, Transition::Cut).unwrap();
+        assert_eq!(capture.slots.len(), 3, "a new capture, the dead one let go");
+        assert!(capture.slots[1].feed.is_none());
+        let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        assert_eq!(px(&canvas, 48), (255, 0), "blue again");
+        assert!(lost.now().is_empty(), "captured again: no longer lost");
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lost_source_is_listed_once_told_and_drawn_no_more() {
+        let told: Arc<Mutex<Vec<LostSource>>> = Arc::default();
+        let t2 = told.clone();
+        let lost = LostSources::new(Some(LostNotify(Arc::new(move |l: &LostSource| lock(&t2).push(l.clone())))));
+        let window = Source::Window { id: 7 };
+        let monitor = Source::Monitor { connector: "DP-1".into() };
+        let sh = Mutex::new(LayerShared { bufs: [Some(Buf { tex: 3, width: 4, height: 4 }), None, None], front: Some(0), ..LayerShared::default() });
+        assert!(take_frame(&sh).0.is_some(), "drawn while it lives");
+        lose_layer(&sh, &lost, &window, "the stream was disconnected");
+        assert!(take_frame(&sh).0.is_none(), "never its last picture, frozen");
+        lose_layer(&Mutex::new(LayerShared::default()), &lost, &monitor, "gone");
+        // the same source lost again (captured anew, lost anew): listed once, with the newest reason
+        lose_layer(&Mutex::new(LayerShared::default()), &lost, &window, "closed");
+        assert_eq!(
+            lost.now(),
+            vec![LostSource { source: monitor.clone(), error: "gone".into() }, LostSource { source: window.clone(), error: "closed".into() }]
+        );
+        assert_eq!(lock(&told).len(), 3, "each loss told at once");
+        lost.found(&window);
+        assert_eq!(lost.now(), vec![LostSource { source: monitor, error: "gone".into() }]);
+        // what the status and the event say of it
+        assert_eq!(
+            serde_json::to_value(&lock(&told)[0]).unwrap(),
+            json!({"source": {"kind": "window", "id": 7}, "error": "the stream was disconnected"})
+        );
+        assert_eq!(format!("{:?}", LostNotify(Arc::new(|_: &LostSource| {}))), "LostNotify", "no part of a request's fingerprint");
     }
 
     #[test]

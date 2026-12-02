@@ -129,6 +129,9 @@ pub struct Status {
     /// Something to say that does not stop the recording (the new one could not take the old one's place).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// A scene recording's sources whose capture ended (a window closed, a camera unplugged) and that were not captured
+    /// again: the recording goes on without them (their layers are not drawn). Empty otherwise.
+    pub lost_sources: Vec<crate::scene::LostSource>,
 }
 
 /// This process's CPU time (user + system), ns.

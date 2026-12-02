@@ -303,12 +303,13 @@ where
                 return;
             }
             // the node went away, or the link could not be made (no format in common, no such node): the capture is
-            // over, said once
+            // over, said once (the session manager's error comes first, then the disconnection: only the first is told)
             let why = match new {
                 pw::stream::StreamState::Error(e) => e,
                 pw::stream::StreamState::Unconnected => tr("the stream was disconnected").to_string(),
                 _ => return,
             };
+            stopping_seen.set(true);
             st.sink.call(&*quit_c, |sink| sink.failed(&why));
             quit_c();
         })

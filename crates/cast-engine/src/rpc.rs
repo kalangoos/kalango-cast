@@ -235,6 +235,15 @@ pub enum Event {
         path: String,
         error: String,
     },
+    /// A source of a scene recording went away (a window closed, a camera unplugged): the recording goes on without
+    /// it (its layer is not drawn) until a switch captures it again. `source` is the source as captured (an area's
+    /// monitor), `what` names it for people.
+    SourceLost {
+        path: String,
+        source: Source,
+        what: String,
+        error: String,
+    },
 }
 
 /// A callback for [`Event`]s. `kalango-castd` prints them on its terminal; a shell can show an indicator.
@@ -969,6 +978,9 @@ fn event_json(e: &Event, ttl: Duration) -> Value {
         Event::RecordingStarted { path } => json!({"type": "recording_started", "path": path}),
         Event::RecordingStopped { path } => json!({"type": "recording_stopped", "path": path}),
         Event::RecordingFailed { path, error } => json!({"type": "recording_failed", "path": path, "error": error}),
+        Event::SourceLost { path, source, what, error } => {
+            json!({"type": "source_lost", "path": path, "source": source, "what": what, "error": error})
+        }
     }
 }
 
@@ -1836,6 +1848,19 @@ impl Daemon {
                     Arc::new(move |e| core.recording_failed(id, e))
                 };
                 let path = o.path.display().to_string();
+                // a scene's source lost on the way is told at once (the recording goes on without it), named as the
+                // person approved it
+                if o.scene.is_some() {
+                    let (core, path, found) = (self.core.clone(), path.clone(), found.clone());
+                    o.on_lost = Some(crate::scene::LostNotify(Arc::new(move |l: &crate::scene::LostSource| {
+                        core.emit(Event::SourceLost {
+                            path: path.clone(),
+                            source: l.source.clone(),
+                            what: describe_source(&l.source, &found),
+                            error: l.error.clone(),
+                        })
+                    })));
+                }
                 // a panic in the start (an encoder, a driver) must not leave the state at Starting for good
                 let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.starter {
                     Some(start) => start(o, notify),
@@ -4650,5 +4675,31 @@ mod tests {
         assert!(matches!(l[1], Event::ConsentSuperseded { .. }), "{l:?}");
         assert_eq!(l.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lost_source_is_an_event_the_app_can_show() {
+        let e = Event::SourceLost {
+            path: "/v/cena.mp4".into(),
+            source: Source::Window { id: 7 },
+            what: describe_source(
+                &Source::Window { id: 7 },
+                &Seen { windows: vec![(7, ("org.example.Editor".into(), "Doc".into()))], cameras: vec![] },
+            ),
+            error: "the stream was disconnected".into(),
+        };
+        assert_eq!(
+            event_json(&e, Duration::from_secs(60)),
+            json!({
+                "type": "source_lost",
+                "path": "/v/cena.mp4",
+                "source": {"kind": "window", "id": 7},
+                "what": trf("window {id} ({app}: {title})", &[("id", "7".into()), ("app", "\"org.example.Editor\"".into()), ("title", "\"Doc\"".into())]),
+                "error": "the stream was disconnected"
+            })
+        );
+        // the status lists them (empty when none)
+        let st = serde_json::to_value(Status::default()).unwrap();
+        assert_eq!(st["lost_sources"], json!([]));
     }
 }
