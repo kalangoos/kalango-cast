@@ -58,73 +58,11 @@ pub fn wav_16k_mono(pcm: &[f32]) -> Vec<u8> {
     data
 }
 
-/// Whether a piece is too quiet to hold speech (RMS under about -46 dBFS): it is not sent to the model, which would
-/// otherwise make up words out of silence and noise ("Obrigado.") and spend the GPU for nothing.
-pub fn is_quiet(pcm: &[f32]) -> bool {
-    if pcm.is_empty() {
-        return true;
-    }
-    let sum: f64 = pcm.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
-    (sum / pcm.len() as f64).sqrt() < 0.005
-}
-
-/// Whether a piece sounds like speech: loud enough and with the ups and downs of syllables. Its 20 ms frames are measured
-/// against the piece's own floor and top, so speech over a fan, noise or music in the background still counts: speech
-/// falls back to that floor between syllables, several times a second; a steady tone, a hum or a fan barely move, and
-/// a chord that swells and fades does it slowly. The model would otherwise write words out of them (a pure tone became
-/// "Obrigado.").
+/// Whether a piece sounds like someone speaking ([`crate::voice`]): only then it goes to the voice model, which would
+/// otherwise write words out of silence, a notification, a melody or a drum ("Obrigado.", "Okay, okay.") and spend the
+/// GPU for nothing.
 pub fn is_speech_like(pcm: &[f32]) -> bool {
-    if is_quiet(pcm) {
-        return false;
-    }
-    let frame = RATE / 50 * CHANNELS;
-    let rms: Vec<f64> = pcm
-        .chunks(frame)
-        .filter(|c| c.len() == frame)
-        .map(|c| (c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / c.len() as f64).sqrt())
-        .collect();
-    if rms.len() < 10 {
-        return false;
-    }
-    let mut sorted = rms.clone();
-    sorted.sort_by(f64::total_cmp);
-    let (floor, top) = (sorted[sorted.len() / 10], sorted[sorted.len() * 9 / 10]);
-    // at least 6 dB between the quiet and the loud frames (a steady sound, however loud, has no syllables)
-    if top <= 0.0 || top < 2.0 * floor {
-        return false;
-    }
-    // speech falls back near its floor between syllables and words: a good share of its frames, and often (each run
-    // of quiet frames is one fall; syllables come 3 to 8 a second, a swelling chord less than one)
-    let quiet = floor + 0.25 * (top - floor);
-    if !timbre_changes(pcm, &rms, quiet) {
-        return false;
-    }
-    let gaps = rms.iter().filter(|r| **r < quiet).count() as f64 / rms.len() as f64;
-    // a fall is a loud frame then at least two quiet ones (40 ms: a gap between syllables, not a flicker)
-    let falls = rms.windows(3).filter(|w| w[0] >= quiet && w[1] < quiet && w[2] < quiet).count() as f64;
-    // the rhythm is counted over the time something is heard (one short sentence and then silence is speech too)
-    let heard_s = rms.iter().filter(|r| **r >= quiet).count() as f64 / 50.0;
-    gaps >= 0.15 && falls >= 2.0 && falls >= 1.5 * heard_s
-}
-
-/// Whether the timbre of the loud frames changes, as speech's does (vowels and consonants: how often the wave crosses
-/// zero goes up and down by much). A tremolo, two notes beating or a swelling chord change only their loudness. `rms`
-/// are the frame levels (one per 20 ms frame), `quiet` the level under which a frame is a gap.
-fn timbre_changes(pcm: &[f32], rms: &[f64], quiet: f64) -> bool {
-    let frame = RATE / 50 * CHANNELS;
-    let zcr: Vec<f64> = pcm
-        .chunks(frame)
-        .filter(|c| c.len() == frame)
-        .map(|c| c.chunks(CHANNELS).map(|s| s[0]).collect::<Vec<f32>>().windows(2).filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0)).count() as f64)
-        .collect();
-    // the frames heard (level over the gap level)
-    let loud: Vec<f64> = rms.iter().enumerate().filter(|(_, r)| **r >= quiet).filter_map(|(i, _)| zcr.get(i).copied()).collect();
-    if loud.len() < 10 {
-        return false;
-    }
-    let mean = loud.iter().sum::<f64>() / loud.len() as f64;
-    let sd = (loud.iter().map(|z| (z - mean) * (z - mean)).sum::<f64>() / loud.len() as f64).sqrt();
-    mean > 0.0 && sd / mean >= 0.15
+    crate::voice::is_speech(pcm)
 }
 
 /// Words the voice model makes up out of noise or music, never kept as a caption: the closing words of videos it learnt
@@ -759,31 +697,10 @@ mod tests {
             .collect()
     }
 
-    /// Something like speech: a voice-like tone whose loudness goes up and down 4 times a second (syllables).
-    /// Four syllables a second, like speech: a vowel (a voice's harmonics), a consonant (a burst of noise), a gap.
+    /// Something like speech ([`crate::voice::tests::voice`]): 4 s of syllables, each a consonant and a vowel whose
+    /// pitch moves as intonation does, with a voice's harmonics.
     fn syllables() -> Vec<f32> {
-        let mut seed = 99u64;
-        (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                let at = t % 0.25;
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
-                let v = if at < 0.12 {
-                    let tau = std::f32::consts::TAU;
-                    ((t * 150.0 * tau).sin() + 0.5 * (t * 300.0 * tau).sin() + 0.3 * (t * 900.0 * tau).sin())
-                        * 0.15
-                        * (at / 0.12 * std::f32::consts::PI).sin()
-                } else if at < 0.17 {
-                    hiss * 0.12
-                } else {
-                    0.0
-                };
-                [v, v]
-            })
-            .collect()
+        crate::voice::tests::voice(0.0, 16, 0.3)
     }
 
     #[test]
@@ -809,7 +726,7 @@ mod tests {
     /// Music and steady sounds never go to the model; what the model makes up out of noise is never a caption.
     #[test]
     fn music_and_made_up_words_are_not_captions() {
-        // a chord whose loudness swells and fades slowly (no gaps between syllables)
+        // a chord whose loudness swells and fades slowly (its pitch held on its notes)
         let chord: Vec<f32> = (0..RATE * PIECE_S)
             .flat_map(|i| {
                 let t = i as f32 / RATE as f32;
@@ -830,8 +747,8 @@ mod tests {
         assert_eq!(text_of(&json!({"texto": "Obrigado a todos que vieram hoje"}).to_string()).as_deref(), Some("Obrigado a todos que vieram hoje"));
     }
 
-    /// Music whose loudness goes up and down as fast as syllables (a tremolo, two notes beating) is not speech: its timbre
-    /// does not change. A piece with a dropout (a moment of silence) is measured against its usual floor, not the silence.
+    /// Music whose loudness goes up and down as fast as syllables (a tremolo, two notes beating) is not speech: its pitch
+    /// sits on its notes. Speech with a dropout (a moment of silence) is still speech.
     #[test]
     fn a_tremolo_or_a_beat_is_not_speech() {
         let tau = std::f32::consts::TAU;
@@ -856,7 +773,7 @@ mod tests {
             })
             .collect();
         assert!(!is_speech_like(&beat), "two notes beating at 5 Hz");
-        // syllables with 100 ms of dropout in the middle (the floor is the usual one, not the silence)
+        // syllables 6 dB over noise, with 100 ms of dropout in the middle
         let mut speech = syllables();
         let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
         let mut seed = 5u64;
@@ -872,9 +789,9 @@ mod tests {
         assert!(is_speech_like(&speech), "speech 6 dB over noise with a dropout");
     }
 
-    /// One short sentence and then silence, or a narration with pauses, is speech (the rhythm is counted over the time
-    /// something is heard); a few long sounds with a pause between them are not; speech-like sounds with almost no
-    /// gaps are not either.
+    /// One short sentence and then silence, or a narration with pauses, is speech (the measures are taken over the
+    /// frames that sound); a few long sounds with a pause between them are not; a tone and a hiss in turn, to a
+    /// voice's rhythm, are not either.
     #[test]
     fn a_short_sentence_or_a_narration_with_pauses_is_speech() {
         let full = syllables();
@@ -888,7 +805,7 @@ mod tests {
         narration[..4 * quarter].copy_from_slice(&full[..4 * quarter]);
         narration[10 * quarter..14 * quarter].copy_from_slice(&full[..4 * quarter]);
         assert!(is_speech_like(&narration), "a narration with pauses");
-        // three long sounds (a tone, a hiss, a tone) with pauses: a few falls over much time heard
+        // three long sounds (a tone, a hiss, a tone) with pauses: one pure, steady pitch
         let tau = std::f32::consts::TAU;
         let mut seed = 21u64;
         let long: Vec<f32> = (0..RATE * PIECE_S)
@@ -910,7 +827,7 @@ mod tests {
             })
             .collect();
         assert!(!is_speech_like(&long), "a few long sounds");
-        // sounds that change their timbre with only short dips between them (no real gaps)
+        // a tone and a hiss in turn, a quarter of a second each, with short dips between them
         let dips: Vec<f32> = (0..RATE * PIECE_S)
             .flat_map(|i| {
                 let t = i as f32 / RATE as f32;
@@ -1000,8 +917,8 @@ mod tests {
         assert!(r.0 && r.1.len() == 64 << 10, "at most 64 KiB kept, and it ended: {}", r.1.len());
     }
 
-    /// Steady noise (a fan, white or pink) is never speech; syllables over it, 10 dB above, are; a swelling chord under
-    /// syllables at -12 dB does not hide them.
+    /// Steady noise (a fan, white or pink) is never speech; syllables over it, 10 or 6 dB above, are; a swelling chord
+    /// under syllables at -12 dB does not hide them.
     #[test]
     fn speech_over_noise_or_music_is_speech() {
         let mut seed = 7u64;
@@ -1022,7 +939,7 @@ mod tests {
         assert!(!is_speech_like(&scale(&white, 0.05)), "noise alone");
         let mix: Vec<f32> = speech.iter().zip(&white).map(|(a, b)| a + b).collect();
         assert!(is_speech_like(&mix), "syllables 10 dB over white noise");
-        // louder noise, 6 dB below: the gaps are measured against the piece's own floor, not against its loudness
+        // louder noise, 6 dB below
         let loud = scale(&white, rms(&speech) / 10f32.powf(6.0 / 20.0));
         let mix: Vec<f32> = speech.iter().zip(&loud).map(|(a, b)| a + b).collect();
         assert!(is_speech_like(&mix), "syllables 6 dB over white noise");
@@ -1283,14 +1200,6 @@ mod tests {
     }
 
     #[test]
-    fn quiet_pieces_are_not_transcribed() {
-        assert!(is_quiet(&[]));
-        assert!(is_quiet(&vec![0.0f32; 48_000]));
-        assert!(is_quiet(&vec![0.002f32; 48_000]), "a fan, a hum");
-        assert!(!is_quiet(&vec![0.05f32; 48_000]), "speech is louder");
-    }
-
-    #[test]
     fn the_sink_hands_over_whole_pieces() {
         use cast_capture::audio::AudioSink;
         let (tx, rx) = async_channel::bounded(2);
@@ -1339,5 +1248,42 @@ mod tests {
         let mine = format!("legenda-{}-", std::process::id());
         let left = std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&mine)).count()).unwrap_or(0);
         assert_eq!(left, 0, "the piece of sound is deleted");
+    }
+
+    /// Each piece (raw float stereo 48 kHz, `*.f32`) in the folders of KALANGO_CAST_CORPUS (separated by `:`) through
+    /// what makes a caption: the gate ([`is_speech_like`]) and, when it passes, the real voice model in each language
+    /// of KALANGO_CAST_LANGS (`pt,en,es`; pt when unset). One line per piece and language: the caption, or none.
+    /// `KALANGO_CAST_CORPUS=… KALANGO_AGENTE=… cargo test -p kalango-cast-app corpus -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a corpus (KALANGO_CAST_CORPUS), kalango-agente and the LFM3-Audio model"]
+    fn a_corpus_through_the_gate_and_the_model() {
+        let bin = transcriber().expect("kalango-agente");
+        let dirs = std::env::var("KALANGO_CAST_CORPUS").expect("KALANGO_CAST_CORPUS");
+        let langs = std::env::var("KALANGO_CAST_LANGS").unwrap_or_else(|_| "pt".into());
+        let mut files: Vec<PathBuf> = dirs
+            .split(':')
+            .flat_map(|d| std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "f32"))
+            .collect();
+        files.sort();
+        let dir = std::env::temp_dir().join(format!("kalango-cast-corpus-{}", std::process::id()));
+        let (mut passed, mut captions) = (0, 0);
+        for p in &files {
+            let name = p.file_stem().unwrap().to_string_lossy().to_string();
+            let raw = std::fs::read(p).unwrap();
+            let pcm: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            if !is_speech_like(&pcm) {
+                println!("{name}\tgate=false");
+                continue;
+            }
+            passed += 1;
+            for lang in langs.split(',') {
+                let (text, took) = transcribe_in(&dir, &bin, &pcm, lang).unwrap_or_else(|e| (Some(format!("ERRO {e}")), Duration::ZERO));
+                captions += usize::from(text.is_some());
+                println!("{name}\tgate=true\t{lang}\t{:.1}s\t{text:?}", took.as_secs_f64());
+            }
+        }
+        println!("pieces: {}, through the gate: {passed}, captions: {captions}", files.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
