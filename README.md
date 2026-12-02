@@ -14,8 +14,10 @@ para gastar o mínimo da máquina — a captura, a composição e a codificaçã
 
 Este repositório tem o **motor** (fase 1): grava um monitor, uma janela ou uma área da tela, com o som do computador
 e o microfone, num MP4 que sobrevive a quedas; e uma **primeira janela** (`kalango-cast-app`, GTK4) que fala com o
-serviço. A janela é só o começo do estúdio desenhado no Design System do KalangoOS (página "34 · Kalango Cast"): não
-há cenas com várias fontes, mixer, transmissão nem Diretor IA ainda.
+serviço. A janela é o começo do estúdio desenhado no Design System do KalangoOS (página "34 · Kalango Cast"): grava
+uma fonte por vez com os perfis Gamer, Trabalho e Podcast, tem o Mixer (som do computador e microfone, com medidores
+na página Áudio), gravação ISO (um arquivo por som), replay, marcadores, pausa e atalhos; não há cenas com várias
+fontes, transmissão nem Diretor IA ainda.
 
 ## Estado real (leia primeiro)
 
@@ -241,23 +243,34 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   programa da pessoa pode iniciar o programa mostrado, e outro processo do **mesmo executável** pode usar a aprovação
   com o `request_id` (o id é a credencial, que só quem perguntou recebeu); **"Microfone: desligado" não garante que
   nenhum microfone seja ouvido**: o som do computador é o que sai numa saída de som, e uma saída pode levar o microfone
-  (uma mistura, um loopback, um app de chamada com retorno); quando a saída pedida por nome é virtual, a linha do som
-  do computador diz isso ("virtual: pode levar um microfone"); a saída
+  (uma mistura, um loopback, um app de chamada com retorno); quando a saída pedida por nome não é de uma placa de som,
+  a linha do som do computador diz isso ("virtual: pode levar um microfone"). "De uma placa" só pelo que o servidor
+  PipeWire diz, nunca pelo `media.class` que o criador do nó escolhe: o nó e o dispositivo ALSA/Bluetooth que ele
+  nomeia foram feitos pelo mesmo cliente, e esse cliente é o gerenciador de sessão (o `/usr/bin/wireplumber` ou
+  `pipewire-media-session` do sistema, arquivo de root, processo desta pessoa, um só; outro cliente que faça placas
+  anula a confiança e tudo é avisado); a saída
   padrão não é conferida; não há diálogo do compositor por janela, nem registro de auditoria,
   nem aviso de que o microfone está aberto fora do daemon; as pastas
   *acima* da pasta de saída podem ser links; o conteúdo gravado não é cifrado.
 
 ## A janela (`kalango-cast-app`)
 
-- **O que mostra**: no alto, o indicador (ponto, estado, cronômetro quando grava), o estado do serviço e o botão
-  Gravar/Parar; à esquerda, as **cenas** (perfis Gamer, Trabalho e Podcast: só mudam a configuração do motor,
-  quadros/s, taxa de bits e quais sons) e as **fontes** (monitores e janelas que o niri oferece); à direita, cartões
-  que se arrumam em quantas colunas couberem (prévia, saúde da gravação com quadros/s, perdidos, codificador, taxa
-  de bits, tamanho, CPU e GPU, e a saída com a pasta, `~/Vídeos` por padrão, que precisa ser sua). Em janela estreita
-  a barra lateral vai para cima dos cartões.
+- **O que mostra**: no cabeçalho de toda página, o indicador de gravação (ponto, estado, cronômetro); no Estúdio, o
+  botão Gravar/Parar, pausa e marcador, o estado do serviço; à esquerda, as **cenas** (perfis Gamer, Trabalho e
+  Podcast: só mudam a configuração do motor, quadros/s, taxa de bits e quais sons; o escolhido fica para a próxima
+  vez); no meio, a Prévia e o Programa e, embaixo, as **Fontes** (monitores e janelas que o niri oferece), o
+  **Mixer** (o som do computador e o microfone; durante uma gravação, o que ela capta de fato, e "em pausa" quando
+  pausada) e a **Saúde da saída** (quadros/s, perdidos, codificador, taxa de bits, tamanho, CPU e GPU, e a pasta,
+  `~/Vídeos` por padrão, que precisa ser sua). Em janela estreita, Programa e Prévia viram abas, as cenas viram abas
+  no alto e Mixer, Fontes, Saúde e Diretor IA viram abas embaixo. Outras páginas: Gravação (a gravação ao vivo e a
+  recuperação), Pós-gravação, Áudio (medidores, mudo, ISO), Desempenho (replay), Controle (atalhos e o arquivo de
+  configuração).
 - **A prévia não é uma imagem**: o motor ainda não manda quadros para a janela. A área diz, com o motivo real, se a
   captura está disponível, se faltam fontes ou se o serviço não está lá; durante a gravação diz o tamanho e o
   codificador. Nada é simulado.
+- **Serviço que some**: se o processo do serviço que a janela iniciou acaba (morto, travou), a janela vê isso na hora
+  (meio segundo), deixa de dizer que algo grava, diz que a gravação parou com o serviço e onde está o arquivo (a
+  página Gravação o termina) e inicia o serviço de novo: em 1 s e, enquanto falhar, com espera dobrando até 30 s.
 - **Serviço**: se o `kalango-castd` não responde no socket da pessoa, a janela o inicia como processo filho (sem
   shell, o socket é o do `$XDG_RUNTIME_DIR`, a saída vai para `castd.log` na mesma pasta) e o encerra ao sair, só se
   ela mesma o iniciou. Ele roda num grupo de processos próprio: o terminal de onde a janela foi aberta fechando (SIGHUP
@@ -272,13 +285,17 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Movimento**: molas simples implementadas no aplicativo (`motion.rs`, sem depender de outro repositório); o relógio
   de quadros só roda enquanto algo se mexe.
 - **Textos**: `tr()` do `cast-core` com o catálogo pt_BR (`locales/pt_BR/app.json`); as outras 7 línguas do KalangoOS
-  virão depois. Só o tema escuro por enquanto; o claro virá.
+  virão depois. Tema escuro e claro: o claro segue o tema GTK claro do sistema, ou `KALANGO_CAST_TEMA=claro`
+  (`escuro` força o escuro).
 - **Ver agora**: `cargo run -p kalango-cast-app` no desktop do computador, ou `scripts/ver-no-niri.sh` para abrir
   na sessão niri aninhada do KalangoOS que já está rodando (descobre o socket Wayland e o barramento D-Bus dela; não
   reinicia nada). `.desktop` e ícone: `crates/kalango-cast-app/dist/` e `assets/logo-kalango-cast.png`.
-- **O que não faz**: várias fontes e cenas compostas, mixer, transmissão, gravação ISO, atalhos, Diretor IA; não
-  mostra a imagem ao vivo; não escolhe codificador nem codec (H.264 e o melhor disponível); a escolha de fonte
-  só tem monitor inteiro ou janela (a área está no serviço, não na janela).
+- **Atalhos** (página Controle): Ctrl+Shift+R grava/para, Alt+1…3 escolhem o perfil, M marca o momento, P pausa e
+  retoma, F9 salva o replay, Ctrl+Shift+M liga/desliga o microfone antes de gravar. Os de transmissão, pânico e
+  janelas privadas aparecem desligados, com o motivo (o motor não os tem).
+- **O que não faz**: várias fontes e cenas compostas, transmissão, Diretor IA, efeitos e volumes no Mixer (são do
+  Kalango Audio, que a página Áudio abre); não mostra a imagem ao vivo; não escolhe codificador nem codec (H.264 e o
+  melhor disponível); a escolha de fonte só tem monitor inteiro ou janela (a área está no serviço, não na janela).
 
 ## Usar
 
@@ -298,10 +315,17 @@ target/release/kalango-cast rpc record.stop
 ```
 
 Métodos do serviço: `capabilities`, `sources.list`, `record.start` (`source`, `path`, e opcionais `encoder`,
-`codec`, `fps`, `bitrate_kbps`, `desktop_audio`, `mic`, `cursor`, `overwrite`; um campo de tipo errado é recusado), `record.status`
+`codec`, `fps`, `bitrate_kbps`, `desktop_audio`, `mic` (ligado, desligado ou o nome de um dispositivo), `cursor`,
+`overwrite`, `iso_audio` (um arquivo a mais por som, ao lado), `replay_s` (0 a 600: os últimos segundos guardados na
+memória) e `request_id` (o pedido em espera, perguntado de novo); um campo de tipo errado é recusado), `record.status`
 (durante um início lento responde `starting: true`, e `record.stop` cancela esse início; fora isso: quadros por segundo,
-perdidos, codificador, latência, taxa de bits, CPU, GPU), `record.stop`, e o consentimento: `consent.approve` e
-`consent.deny` (`token`) e `consent.handler.register` (para a janela; veja "Privacidade e consentimento").
+perdidos, codificador, latência, taxa de bits, CPU, GPU, pausa, o que capta), `record.stop`, `record.pause` e
+`record.resume`, `record.mark` (`label`: um marcador no arquivo de marcadores ao lado), `record.replay` (salva os
+últimos `replay_s` segundos como um clipe), e o consentimento: `consent.approve` e `consent.deny` (`token`),
+`consent.cancel` (quem perguntou retira o pedido) e `consent.handler.register` (para a janela; veja "Privacidade e
+consentimento"). Pausar, marcar, salvar replay e parar uma gravação só valem para o programa que a iniciou (ou um
+processo seguinte do mesmo executável, quando não foi a janela) e para a janela; retomar, só para a janela (sem janela, ninguém retoma); qualquer
+outro recebe -32009 (num serviço com `consent = "allow"` não há essa restrição).
 
 ## Peças
 
