@@ -3101,14 +3101,18 @@ mod tests {
         // one byte more is refused
         let long = format!("{{\"id\":1,\"method\":\"record.status\"{}}}", " ".repeat(64 - 32));
         assert_eq!(long.len(), 65);
-        writeln!(c, "{long}").unwrap();
+        // (one write: the server may refuse and close after the limit, before a newline written apart arrives; a
+        // broken pipe on the bytes past the limit is that, as expected)
+        let sent = c.write_all(format!("{long}\n").as_bytes());
+        assert!(sent.as_ref().map_or_else(|e| e.kind() == std::io::ErrorKind::BrokenPipe, |_| true), "{sent:?}");
         assert_eq!(read_reply(&c)["error"]["code"], -32600);
         let mut rest = String::new();
         // closed: a clean end, or a reset when the server closes with the rest of the line unread
         assert!(c.read_to_string(&mut rest).map_or_else(|e| e.kind() == std::io::ErrorKind::ConnectionReset, |n| n == 0), "closed");
         // a line that never ends is cut at the limit, not buffered
         let mut c = UnixStream::connect(&sock).unwrap();
-        c.write_all(&[b'a'; 4096]).unwrap();
+        let sent = c.write_all(&[b'a'; 4096]);
+        assert!(sent.as_ref().map_or_else(|e| e.kind() == std::io::ErrorKind::BrokenPipe, |_| true), "{sent:?}");
         assert_eq!(read_reply(&c)["error"]["code"], -32600);
         let _ = std::fs::remove_dir_all(&dir);
     }
