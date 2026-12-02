@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::client::{self, CallError, EventLink};
 use crate::daemon::{self, Service};
-use crate::model::{format_timer, CaptureState, DaemonState, Effect, Model, Msg, Phase, Profile, SourceList, StartConfig};
+use crate::model::{format_timer, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, SourceList, StartConfig};
 use crate::motion::{self, Spring};
 use crate::style;
 
@@ -105,7 +105,8 @@ struct UiState {
     /// The request the open dialog shows (a different one means a new dialog).
     dialog_request: Option<String>,
     dialog_countdown: Option<gtk::Label>,
-    dialog_buttons: Vec<gtk::Button>,
+    /// The open dialog's "Deny" and "Allow".
+    dialog_buttons: Option<(gtk::Button, gtk::Button)>,
     /// A row selection made by the code (a list rebuild) must not count as the person's choice.
     rebuilding: bool,
 }
@@ -229,7 +230,7 @@ fn build(application: &gtk::Application) {
             dialog: None,
             dialog_request: None,
             dialog_countdown: None,
-            dialog_buttons: Vec::new(),
+            dialog_buttons: None,
             rebuilding: false,
         }),
         anim: RefCell::new(Anim {
@@ -260,9 +261,6 @@ fn build(application: &gtk::Application) {
     }
     app.w.window.present();
 }
-
-/// How long "Allow" stays off once a request is on the screen (ms).
-const ALLOW_AFTER_MS: u64 = 1000;
 
 impl App {
     fn wire(self: &Rc<Self>) {
@@ -513,6 +511,7 @@ impl App {
             }
         }
         self.update_countdown(now);
+        self.apply_dialog_keys(now);
     }
 
     fn on_record_clicked(self: &Rc<Self>) {
@@ -843,7 +842,7 @@ impl App {
             let mut st = self.st.borrow_mut();
             st.dialog_request = None;
             st.dialog_countdown = None;
-            st.dialog_buttons.clear();
+            st.dialog_buttons = None;
             self.anim.borrow_mut().dialog_opacity.snap(0.0);
         }
         if let Some((id, what, own)) = want {
@@ -852,6 +851,8 @@ impl App {
                 self.open_dialog(&id, &what, own);
             }
         }
+        // (an answer on its way turns the buttons off)
+        self.apply_dialog_keys(Instant::now());
     }
 
     fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, own: bool) {
@@ -988,47 +989,29 @@ impl App {
         buttons.append(&allow);
         root.append(&buttons);
         dialog.set_child(Some(&root));
-        // "Allow" waits a second before it can be pressed (a click or a key meant for what was there before never
-        // lands on it), and is the default only for our own start
+        // what the buttons may do comes from the model ("Allow" off for its first second, the default only for our own
+        // start), applied now, when the second is over, and on every tick; the answers name the request on the screen
         allow.set_sensitive(false);
-        {
-            let (allow, dialog) = (allow.downgrade(), dialog.downgrade());
-            glib::timeout_add_local_once(Duration::from_millis(ALLOW_AFTER_MS), move || {
-                if let (Some(allow), Some(dialog)) = (allow.upgrade(), dialog.upgrade()) {
-                    allow.set_sensitive(true);
-                    if own {
-                        dialog.set_default_widget(Some(&allow));
-                        allow.grab_focus();
-                    }
-                }
-            });
-        }
-        let app = self.clone();
-        deny.connect_clicked(move |_| app.dispatch(Msg::Deny));
-        let app = self.clone();
-        let allow_btn = allow.clone();
-        let deny_btn = deny.clone();
         let shown = request_id.to_string();
-        allow.connect_clicked(move |_| {
-            allow_btn.set_sensitive(false);
-            deny_btn.set_sensitive(false);
-            app.dispatch(Msg::Allow(shown.clone()));
-        });
+        let (app, id) = (self.clone(), shown.clone());
+        deny.connect_clicked(move |_| app.dispatch(Msg::Deny(id.clone())));
+        let (app, id) = (self.clone(), shown.clone());
+        allow.connect_clicked(move |_| app.dispatch(Msg::Allow { request_id: id.clone(), at: Instant::now() }));
         // Esc and closing the window mean no
         let key = gtk::EventControllerKey::new();
-        let app = self.clone();
+        let (app, id) = (self.clone(), shown.clone());
         key.connect_key_pressed(move |_, k, _, _| {
             if k == gdk::Key::Escape {
-                app.dispatch(Msg::Deny);
+                app.dispatch(Msg::Deny(id.clone()));
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
             }
         });
         dialog.add_controller(key);
-        let app = self.clone();
+        let (app, id) = (self.clone(), shown.clone());
         dialog.connect_close_request(move |_| {
-            app.dispatch(Msg::Deny);
+            app.dispatch(Msg::Deny(id.clone()));
             glib::Propagation::Stop
         });
         self.w.scrim.set_visible(true);
@@ -1038,16 +1021,33 @@ impl App {
         }
         dialog.set_opacity(0.0);
         dialog.present();
+        // the focus starts on "Deny" (a stray Enter or Space says no)
+        deny.grab_focus();
         {
             let mut st = self.st.borrow_mut();
             st.dialog = Some(dialog);
             st.dialog_countdown = Some(countdown);
-            st.dialog_buttons = vec![deny, allow];
+            st.dialog_buttons = Some((deny, allow));
+        }
+        self.model.borrow_mut().dialog_shown(request_id, Instant::now());
+        self.apply_dialog_keys(Instant::now());
+        {
+            let app = self.clone();
+            glib::timeout_add_local_once(crate::model::ALLOW_AFTER + Duration::from_millis(20), move || app.apply_dialog_keys(Instant::now()));
         }
         self.anim.borrow_mut().dialog_opacity.snap(0.0);
         self.anim.borrow_mut().dialog_opacity.set_target(1.0);
         self.update_countdown(Instant::now());
         self.kick();
+    }
+
+    /// Puts the dialog's buttons in the state the model gives for `now` (see [`apply_keys`]).
+    fn apply_dialog_keys(&self, now: Instant) {
+        let keys = self.model.borrow().dialog_keys(now);
+        let st = self.st.borrow();
+        if let (Some(keys), Some(dialog), Some((deny, allow))) = (keys, st.dialog.as_ref(), st.dialog_buttons.as_ref()) {
+            apply_keys(dialog, deny, allow, keys);
+        }
     }
 
     fn update_countdown(&self, now: Instant) {
@@ -1144,9 +1144,55 @@ fn parse_key(name: &str) -> Option<SourceKey> {
     name.strip_prefix("w:").and_then(|id| id.parse().ok()).map(SourceKey::Window)
 }
 
+/// Puts the consent dialog's buttons as `keys` says: what can be pressed ("Allow" off for its first second), and the
+/// default (Enter) and the focus on "Allow" only for our own start, set once when it becomes so.
+fn apply_keys(dialog: &gtk::Window, deny: &gtk::Button, allow: &gtk::Button, keys: DialogKeys) {
+    allow.set_sensitive(keys.allow);
+    deny.set_sensitive(keys.deny);
+    let allow_is_default = dialog.default_widget().as_ref() == Some(allow.upcast_ref::<gtk::Widget>());
+    if keys.allow_is_default && !allow_is_default {
+        dialog.set_default_widget(Some(allow));
+        allow.grab_focus();
+    } else if !keys.allow_is_default && allow_is_default {
+        dialog.set_default_widget(None::<&gtk::Widget>);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dialog's buttons follow the model: "Allow" off until the model says, and the default (Enter) only for our
+    /// own start. Needs a display; headless, with no real device: `xvfb-run -a cargo test -p kalango-cast-app --
+    /// --ignored the_dialog_buttons_follow_the_model`.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_dialog_buttons_follow_the_model() {
+        gtk::init().expect("a display (run it under xvfb-run -a)");
+        let dialog = gtk::Window::new();
+        let (deny, allow) = (gtk::Button::new(), gtk::Button::new());
+        let row = hbox(0);
+        row.append(&deny);
+        row.append(&allow);
+        dialog.set_child(Some(&row));
+        let default_is_allow = || dialog.default_widget().as_ref() == Some(allow.upcast_ref::<gtk::Widget>());
+        // the first second, whoever asked
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: true, allow_is_default: false });
+        assert!(!allow.is_sensitive() && deny.is_sensitive());
+        assert!(!default_is_allow());
+        // another program's request after the second: "Allow" can be clicked, Enter never allows
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: false });
+        assert!(allow.is_sensitive());
+        assert!(!default_is_allow());
+        // our own start after the second: Enter allows
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: true });
+        assert!(default_is_allow());
+        // an answer on its way: nothing can be pressed, and Enter is nobody's
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: false, allow_is_default: false });
+        assert!(!allow.is_sensitive() && !deny.is_sensitive());
+        assert!(!default_is_allow());
+        dialog.destroy();
+    }
 
     #[test]
     fn source_keys_round_trip_through_row_names() {

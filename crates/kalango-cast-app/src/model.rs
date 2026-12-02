@@ -48,6 +48,20 @@ impl ConsentRequest {
     }
 }
 
+/// How long "Allow" stays off once a request is on the screen.
+pub const ALLOW_AFTER: Duration = Duration::from_secs(1);
+
+/// What the consent dialog's buttons may do (see [`Model::dialog_keys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogKeys {
+    /// "Allow" can be pressed.
+    pub allow: bool,
+    /// "Deny" can be pressed (not while an answer is on its way).
+    pub deny: bool,
+    /// "Allow" is the dialog's default (Enter) and has the focus; otherwise "Deny" has the focus.
+    pub allow_is_default: bool,
+}
+
 /// Whether the service is there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DaemonState {
@@ -292,9 +306,13 @@ pub enum Msg {
     HandlerUnavailable(String),
     /// We are the registered consent handler.
     HandlerRegistered,
-    /// "Allow" on the request whose id this is (the one that was on the screen when it was pressed).
-    Allow(String),
-    Deny,
+    /// "Allow" pressed at `at` on the request whose id this is (the one the dialog showed).
+    Allow {
+        request_id: String,
+        at: Instant,
+    },
+    /// "Deny" (or Esc, or closing the dialog) on the request whose id this is (the one the dialog showed).
+    Deny(String),
     Approved,
     ApproveFailed(String),
     Tick(Instant),
@@ -343,6 +361,8 @@ pub struct Model {
     pub awaiting_since: Option<Instant>,
     /// Set when we are not the daemon's consent handler: the approval is on the daemon's terminal.
     pub handler_problem: Option<String>,
+    /// The request the dialog put on the screen, and when (see [`Model::dialog_keys`]).
+    pub shown: Option<(String, Instant)>,
     pub stats: Stats,
     pub started_at: Option<Instant>,
     /// A one-line result of the last action (saved file, denied, expired...), shown until the next start.
@@ -362,6 +382,7 @@ impl Default for Model {
             approving: None,
             awaiting_since: None,
             handler_problem: None,
+            shown: None,
             stats: Stats::default(),
             started_at: None,
             notice: None,
@@ -418,6 +439,25 @@ impl Model {
 
     fn drop_request(&mut self, id: &str) {
         self.requests.retain(|r| r.request_id != id);
+    }
+
+    /// The dialog put request `request_id` on the screen at `at` (the window calls this when it opens the dialog).
+    pub fn dialog_shown(&mut self, request_id: &str, at: Instant) {
+        if self.shown.as_ref().is_none_or(|(id, _)| id != request_id) {
+            self.shown = Some((request_id.to_string(), at));
+        }
+    }
+
+    /// What the dialog's buttons may do at `now`; `None` when there is no dialog. "Allow" waits [`ALLOW_AFTER`] once
+    /// the request is on the screen (a click or a key meant for what was there before never lands on it), and only our
+    /// own start (the person just pressed Record) makes it the default and focused button: another program's request is
+    /// allowed by a click on it, never by Enter; its dialog focuses "Deny".
+    pub fn dialog_keys(&self, now: Instant) -> Option<DialogKeys> {
+        let (req, own) = self.consent_dialog()?;
+        let answering = self.approving.is_some();
+        let on_screen_since = self.shown.as_ref().filter(|(id, _)| *id == req.request_id).map(|(_, at)| *at);
+        let allow = !answering && on_screen_since.is_some_and(|at| now.saturating_duration_since(at) >= ALLOW_AFTER);
+        Some(DialogKeys { allow, deny: !answering, allow_is_default: allow && own })
     }
 
     /// What the preview area says. There is no live picture yet (the engine records but does not stream frames to
@@ -527,9 +567,11 @@ impl Model {
             }
             Msg::HandlerUnavailable(why) => self.handler_problem = Some(why),
             Msg::HandlerRegistered => self.handler_problem = None,
-            Msg::Allow(shown) => {
-                // only the request that was on the screen: one that replaced it meanwhile was never seen
-                if let Some((req, _)) = self.consent_dialog().filter(|(r, _)| r.request_id == shown) {
+            Msg::Allow { request_id, at } => {
+                // only the request that was on the screen (one that replaced it meanwhile was never seen), and only once
+                // "Allow" could be pressed (whatever the window did with the button)
+                let pressable = self.dialog_keys(at).is_some_and(|k| k.allow);
+                if let Some((req, _)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id && pressable) {
                     let req = req.clone();
                     let token = req.token.clone();
                     // our own start: the same record.start is re-sent when the daemon confirms the approval
@@ -559,8 +601,9 @@ impl Model {
                     }
                 }
             }
-            Msg::Deny => {
-                if let Some((req, own)) = self.consent_dialog() {
+            Msg::Deny(request_id) => {
+                // the request that was on the screen, like "Allow": never one that replaced it meanwhile
+                if let Some((req, own)) = self.consent_dialog().filter(|(r, _)| r.request_id == request_id) {
                     let req = req.clone();
                     self.drop_request(&req.request_id);
                     if own {
@@ -690,12 +733,21 @@ pub fn stopped(v: &serde_json::Value) -> Msg {
 
 #[cfg(test)]
 mod tests {
-    /// "Allow" on the request the dialog shows now.
-    fn allow_shown(m: &super::Model) -> super::Msg {
-        super::Msg::Allow(m.consent_dialog().map(|(r, _)| r.request_id.clone()).unwrap_or_default())
+    use super::*;
+
+    /// "Allow" pressed on the request the dialog shows, once it could be pressed.
+    fn allow_shown(m: &mut Model) -> Vec<Effect> {
+        let t = Instant::now();
+        let id = m.consent_dialog().map(|(r, _)| r.request_id.clone()).unwrap_or_default();
+        m.dialog_shown(&id, t);
+        m.update(Msg::Allow { request_id: id, at: t + ALLOW_AFTER })
     }
 
-    use super::*;
+    /// "Deny" pressed on the request the dialog shows.
+    fn deny_shown(m: &mut Model) -> Vec<Effect> {
+        let id = m.consent_dialog().map(|(r, _)| r.request_id.clone()).unwrap_or_default();
+        m.update(Msg::Deny(id))
+    }
 
     fn ready() -> Model {
         let mut m = Model::default();
@@ -733,8 +785,13 @@ mod tests {
         assert!(own, "the id matches the one the daemon gave our record.start");
         assert_eq!(r.token, "t0k3n");
         assert!(!m.can_start(), "no second start while waiting");
-        assert!(m.update(Msg::Allow("another".into())).is_empty(), "a request that was not on the screen is never approved");
-        assert_eq!(m.update(allow_shown(&m)), vec![Effect::Approve("t0k3n".into())]);
+        let later = t0 + Duration::from_secs(5);
+        m.dialog_shown("mine", t0);
+        assert!(
+            m.update(Msg::Allow { request_id: "another".into(), at: later }).is_empty(),
+            "a request that was not on the screen is never approved"
+        );
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("t0k3n".into())]);
         assert_eq!(m.update(Msg::Approved), vec![Effect::StartRecording]);
         assert_eq!(m.phase, Phase::Starting);
         assert!(m.consent_dialog().is_none());
@@ -819,7 +876,7 @@ mod tests {
         assert_eq!(r.request_id, "theirs");
         assert!(!own, "never shown as ours: the person must not approve it believing the app asked");
         // approving it does not start our recording
-        assert_eq!(m.update(allow_shown(&m)), vec![Effect::Approve("x".into())]);
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("x".into())]);
         assert!(m.update(Msg::Approved).is_empty());
         assert_eq!(m.phase, Phase::AwaitingConsent, "ours is still waiting");
         assert!(m.notice.is_some());
@@ -849,13 +906,13 @@ mod tests {
         let (r, own) = m.consent_dialog().expect("the dialog is up");
         assert!(!own);
         assert_eq!(r.token, "t0k3n");
-        assert_eq!(m.update(allow_shown(&m)), vec![Effect::Approve("t0k3n".into())]);
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("t0k3n".into())]);
         assert!(m.update(Msg::Approved).is_empty(), "approving another program's request does not start our recording");
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.consent_dialog().is_none());
         assert!(m.notice.is_some());
         m.update(Msg::ConsentRequested(req("agent2", "t2", t0)));
-        assert_eq!(m.update(Msg::Deny), vec![Effect::Deny("t2".into())]);
+        assert_eq!(deny_shown(&mut m), vec![Effect::Deny("t2".into())]);
         assert!(m.consent_dialog().is_none());
         m.update(Msg::ConsentRequested(req("agent3", "t3", t0)));
         m.update(Msg::Tick(t0 + Duration::from_secs(121)));
@@ -865,6 +922,70 @@ mod tests {
         r.update(Msg::Started { at: t0, status: json!({}) });
         r.update(Msg::ConsentRequested(req("late", "t", t0)));
         assert!(r.consent_dialog().is_none(), "while recording nothing is shown");
+    }
+
+    /// "Allow" waits a second once a request is on the screen, whatever the window does with the button: a click or a
+    /// key meant for what was there before never approves. Enter (the default button) and the focus go to "Allow" only
+    /// for our own start; another program's request focuses "Deny" and is allowed by a click only.
+    #[test]
+    fn allow_waits_a_second_and_enter_is_only_for_our_own_start() {
+        assert!(ALLOW_AFTER >= Duration::from_secs(1));
+        let t0 = Instant::now();
+        let second = t0 + ALLOW_AFTER;
+        let just_before = second - Duration::from_millis(1);
+        // another program's request
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("agent", "ta", t0)));
+        assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: false, deny: true, allow_is_default: false }), "not on the screen yet");
+        m.dialog_shown("agent", t0);
+        assert_eq!(m.dialog_keys(t0), Some(DialogKeys { allow: false, deny: true, allow_is_default: false }));
+        assert_eq!(m.dialog_keys(just_before).map(|k| k.allow), Some(false));
+        assert!(m.update(Msg::Allow { request_id: "agent".into(), at: t0 }).is_empty(), "too soon: a click meant for something else");
+        assert!(m.update(Msg::Allow { request_id: "agent".into(), at: just_before }).is_empty());
+        assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: true, deny: true, allow_is_default: false }), "never Enter for another program");
+        assert_eq!(m.dialog_keys(t0 + Duration::from_secs(60)).map(|k| k.allow_is_default), Some(false));
+        assert_eq!(m.update(Msg::Allow { request_id: "agent".into(), at: second }), vec![Effect::Approve("ta".into())]);
+        assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: false, deny: false, allow_is_default: false }), "the answer is on its way");
+        // showing it again does not restart nor shorten the wait; a request that replaces it waits its own second
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("a", "ta", t0)));
+        m.dialog_shown("a", t0);
+        m.dialog_shown("a", t0 + Duration::from_secs(5));
+        assert_eq!(m.dialog_keys(second).map(|k| k.allow), Some(true));
+        m.update(Msg::ConsentSuperseded { request_id: "a".into() });
+        m.update(Msg::ConsentRequested(req("b", "tb", t0)));
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(m.dialog_keys(t1).map(|k| k.allow), Some(false), "b was never put on the screen");
+        m.dialog_shown("b", t1);
+        assert!(m.update(Msg::Allow { request_id: "b".into(), at: t1 }).is_empty());
+        assert_eq!(m.update(Msg::Allow { request_id: "b".into(), at: t1 + ALLOW_AFTER }), vec![Effect::Approve("tb".into())]);
+        // our own start: after the second, Enter and the focus are on "Allow"
+        let mut m = ready();
+        m.update(Msg::StartClicked);
+        m.update(Msg::ConsentRequested(req("mine", "tm", t0)));
+        m.update(consent_failed(Some("mine")));
+        m.dialog_shown("mine", t0);
+        assert_eq!(m.dialog_keys(t0), Some(DialogKeys { allow: false, deny: true, allow_is_default: false }), "not even ours at once");
+        assert_eq!(m.dialog_keys(second), Some(DialogKeys { allow: true, deny: true, allow_is_default: true }));
+        assert!(m.update(Msg::Allow { request_id: "mine".into(), at: just_before }).is_empty());
+        assert_eq!(m.update(Msg::Allow { request_id: "mine".into(), at: second }), vec![Effect::Approve("tm".into())]);
+        assert!(Model::default().dialog_keys(second).is_none(), "no dialog");
+    }
+
+    /// "Deny" (and Esc, and closing the dialog) is for the request that was on the screen, like "Allow": never for one
+    /// that replaced it meanwhile.
+    #[test]
+    fn deny_is_for_the_request_on_the_screen() {
+        let t0 = Instant::now();
+        let mut m = ready();
+        m.update(Msg::ConsentRequested(req("old", "to", t0)));
+        m.dialog_shown("old", t0);
+        m.update(Msg::ConsentSuperseded { request_id: "old".into() });
+        m.update(Msg::ConsentRequested(req("new", "tn", t0)));
+        assert!(m.update(Msg::Deny("old".into())).is_empty(), "the Esc meant for the old one does not deny the new one");
+        assert_eq!(m.consent_dialog().map(|(r, _)| r.request_id.clone()), Some("new".into()));
+        assert_eq!(m.update(Msg::Deny("new".into())), vec![Effect::Deny("tn".into())]);
+        assert!(m.consent_dialog().is_none());
     }
 
     #[test]
@@ -899,12 +1020,12 @@ mod tests {
         m.update(Msg::StartClicked);
         m.update(Msg::ConsentRequested(req("mine", "t0k3n", t0)));
         m.update(consent_failed(Some("mine")));
-        assert_eq!(m.update(Msg::Deny), vec![Effect::Deny("t0k3n".into())]);
+        assert_eq!(deny_shown(&mut m), vec![Effect::Deny("t0k3n".into())]);
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.notice.is_some());
         assert!(m.can_start());
-        assert!(m.update(allow_shown(&m)).is_empty());
-        assert!(m.update(Msg::Deny).is_empty());
+        assert!(allow_shown(&mut m).is_empty());
+        assert!(m.update(Msg::Deny("mine".into())).is_empty());
     }
 
     #[test]
@@ -943,7 +1064,7 @@ mod tests {
         m.update(Msg::StartClicked);
         m.update(Msg::ConsentRequested(req("mine", "t", t0)));
         m.update(consent_failed(Some("mine")));
-        m.update(allow_shown(&m));
+        allow_shown(&mut m);
         m.update(Msg::ApproveFailed("Invalid or expired approval code".into()));
         assert_eq!(m.phase, Phase::Error("Invalid or expired approval code".into()));
         assert!(m.requests.is_empty());
