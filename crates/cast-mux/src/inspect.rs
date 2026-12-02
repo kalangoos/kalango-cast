@@ -38,6 +38,8 @@ impl TrackInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Inspection {
     pub brand: String,
+    /// Who wrote it (`udta/©too`): [`crate::TOOL`] for Kalango Cast's recordings.
+    pub tool: String,
     pub tracks: Vec<TrackInfo>,
     pub fragments: u32,
     /// Bytes after the last complete fragment (a torn fragment, an unpublished `free` index, or `mfra`).
@@ -53,15 +55,23 @@ pub struct Inspection {
 }
 
 impl Inspection {
-    /// Written by Kalango Cast: its video track's handler is named so by the writer.
+    /// Written by Kalango Cast: it says so (`udta/©too`), or, in the recordings written before that mark, its video
+    /// track's handler is named so by the writer.
     pub fn is_ours(&self) -> bool {
-        self.tracks.iter().any(|t| t.handler == "vide" && t.name == "Kalango Cast")
+        self.tool == crate::TOOL || self.tracks.iter().any(|t| t.handler == "vide" && t.name == "Kalango Cast")
     }
 
     /// A Kalango Cast recording that did not finish (the process, the session or the computer stopped mid way): no seek
-    /// index at the end. Everything before [`Inspection::tail_bytes`] is playable.
+    /// index at the end; a sound-only one (an ISO track, which has no seek index even finished) with something recorded
+    /// and its durations never written. Everything before [`Inspection::tail_bytes`] is playable.
     pub fn is_unfinished(&self) -> bool {
-        self.is_ours() && !self.has_mfra
+        if !self.is_ours() {
+            return false;
+        }
+        match self.video() {
+            Some(_) => !self.has_mfra,
+            None => self.movie_duration_ms == 0 && self.fragments > 0,
+        }
     }
 
     /// The longest track, in seconds.
@@ -255,6 +265,9 @@ fn read_moov(moov: &[u8], at: u64, out: &mut Inspection) {
         if mvhd.first() == Some(&1) && mvhd.len() >= 32 {
             out.mvhd_duration_at = Some(offset(mvhd, 24));
         }
+    }
+    if let Some(too) = child(moov, b"udta").and_then(|u| child(u, b"\xa9too")) {
+        out.tool = String::from_utf8_lossy(too.get(4..).unwrap_or(b"")).into_owned();
     }
     if let Some(mehd) = child(moov, b"mvex").and_then(|m| child(m, b"mehd")) {
         if mehd.first() == Some(&1) && mehd.len() >= 12 {

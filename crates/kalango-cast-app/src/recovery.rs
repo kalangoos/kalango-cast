@@ -498,6 +498,31 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The ISO sound tracks beside a recording (sound-only files) are finished too after a crash.
+    #[test]
+    fn an_interrupted_iso_track_is_finished_too() {
+        let d = folder("iso");
+        let iso = d.join("aula · ISO microfone.mp4");
+        let config = cast_mux::Config {
+            video: None,
+            audio: vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microfone".into() }],
+            fragment_ns: 2_000_000_000,
+            sync: false,
+        };
+        let mut w = cast_mux::Writer::create(&iso, &config, false).unwrap();
+        for i in 0..250u64 {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe, 1], i * 20_000_000, 960).unwrap();
+        }
+        drop(w);
+        quiet(&iso);
+        let found = scan_and_finish(&d, Engine::Idle);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].result.as_ref().is_ok_and(|r| r.duration_s > 3.9), "{found:?}");
+        let i = cast_mux::inspect::inspect_file(&iso).unwrap();
+        assert!(!i.is_unfinished() && i.movie_duration_ms > 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A file written a moment ago is left alone (someone may still be writing it, without the lock: an older engine).
     #[test]
     fn a_file_written_a_moment_ago_is_left_alone() {

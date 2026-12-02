@@ -20,6 +20,10 @@ pub const AUDIO_TIMESCALE: u32 = 48_000;
 /// The movie (mvhd) timescale.
 pub(crate) const MOVIE_TIMESCALE: u32 = 1000;
 
+/// Who wrote the file, in its `udta/©too` (players show it as the encoder): how a recovery knows a file is ours, also a
+/// sound-only one (an ISO track) that has no video track to say it.
+pub const TOOL: &str = "Kalango Cast";
+
 /// Sample flags (ISO/IEC 14496-12 8.8.3.1): a sync sample depends on nothing; others depend on earlier ones and are
 /// not sync samples.
 const FLAGS_SYNC: u32 = 0x0200_0000;
@@ -719,6 +723,15 @@ fn moov(b: &mut Vec<u8>, config: &Config) -> (usize, usize) {
         close(b, trex);
     }
     close(b, mvex);
+    // (after mvex: the offsets of the durations above do not move)
+    let udta = open(b, b"udta");
+    let too = open(b, b"\xa9too");
+    boxes::u16(b, TOOL.len() as u16);
+    // language "und", packed ISO-639-2/T
+    boxes::u16(b, 0x55c4);
+    b.extend_from_slice(TOOL.as_bytes());
+    close(b, too);
+    close(b, udta);
     close(b, moov);
     (mvhd_duration, mehd_duration)
 }

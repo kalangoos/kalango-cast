@@ -129,7 +129,6 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
     if !i.is_unfinished() {
         return Err(refuse("not an unfinished Kalango Cast recording"));
     }
-    let video = i.video().ok_or_else(|| refuse("the recording has no video track"))?;
     let len = f.metadata()?.len();
     let good = len - i.tail_bytes;
     let mut kept = None;
@@ -149,7 +148,10 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
         kept = Some(at);
         f.set_len(good)?;
     }
-    f.write_all_at(&mfra_box(video.id, &i.keyframes), good)?;
+    // the seek index of the video fragments (a sound-only file, an ISO track, has none, finished or not)
+    if let Some(video) = i.video() {
+        f.write_all_at(&mfra_box(video.id, &i.keyframes), good)?;
+    }
     let duration_ns = i.tracks.iter().map(|t| ticks_to_ns(t.end_ticks, t.timescale)).max().unwrap_or(0);
     let movie = ns_to_ticks(duration_ns, MOVIE_TIMESCALE);
     for at in [i.mvhd_duration_at, i.mehd_duration_at].into_iter().flatten() {

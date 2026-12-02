@@ -284,11 +284,13 @@ fn recovery_refuses_what_is_not_an_interrupted_recording_of_ours() {
     assert!(cast_mux::recover::finish_interrupted(&finished, &keep).is_err());
     assert!(std::fs::read(&finished).unwrap() == before, "a finished recording was changed");
 
-    // another program's fragmented file: the same bytes with the video handler renamed
+    // another program's fragmented file: the same bytes with every mark of the writer renamed (the video handler, the
+    // compressor name, the udta tool)
     let other = scratch("other-program.mp4");
     let mut bytes = torn_copy(&before, 0, true);
-    let at = bytes.windows(12).position(|w| w == b"Kalango Cast").unwrap();
-    bytes[at..at + 12].copy_from_slice(b"Other Studio");
+    while let Some(at) = bytes.windows(12).position(|w| w == b"Kalango Cast") {
+        bytes[at..at + 12].copy_from_slice(b"Other Studio");
+    }
     std::fs::write(&other, &bytes).unwrap();
     assert!(cast_mux::recover::check(&other).unwrap().is_none());
     assert!(cast_mux::recover::finish_interrupted(&other, &keep).is_err());
@@ -356,4 +358,61 @@ fn recovery_refuses_a_file_with_two_names() {
     let e = cast_mux::recover::finish_interrupted(&p, &keep).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
     assert!(std::fs::read(&p).unwrap() == before, "untouched");
+}
+
+/// A sound-only recording (an ISO track: one Opus track, no video) of `seconds`, unfinished.
+fn record_sound(path: &Path, seconds: u64) -> Writer {
+    let config = Config {
+        video: None,
+        audio: vec![AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microfone".into() }],
+        fragment_ns: 2_000_000_000,
+        sync: true,
+    };
+    let mut w = Writer::create(path, &config, true).unwrap();
+    for i in 0..seconds * 50 {
+        w.write_audio(0, &[0xfc, 0xff, 0xfe, (i % 251) as u8], i * 20_000_000, 960).unwrap();
+    }
+    w
+}
+
+/// The ISO sound tracks (sound-only files) are recovered too: an interrupted one is ours (it says who wrote it), is
+/// finished with its durations (no seek index: a sound-only file has none, finished or not) and is not touched again; a
+/// finished one is never listed; another program's sound-only file is never touched.
+#[test]
+fn an_interrupted_iso_sound_track_is_recovered() {
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-iso");
+    let p = scratch("aula · ISO microfone.mp4");
+    drop(record_sound(&p, 7));
+    let before = cast_mux::recover::check(&p).unwrap().expect("an interrupted recording of ours, with no video track");
+    assert!(before.is_ours() && before.video().is_none() && before.movie_duration_ms == 0, "{before:?}");
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    assert!((r.duration_s - 6.0).abs() < 0.1, "the complete fragments: {r:?}");
+    let i = inspect_file(&p).unwrap();
+    assert!(i.movie_duration_ms > 0 && !i.is_unfinished(), "{i:?}");
+    assert!(cast_mux::recover::check(&p).unwrap().is_none(), "finished now");
+    assert!(cast_mux::recover::finish_interrupted(&p, &keep).is_err(), "and not again");
+    if let Some((ok, _, duration)) = ffprobe_packets(&p, "a:0") {
+        assert!(ok);
+        assert!((duration - 6.0).abs() < 0.1, "ffprobe duration {duration}");
+    }
+
+    let done = scratch("done · ISO microfone.mp4");
+    record_sound(&done, 3).finish().unwrap();
+    let bytes = std::fs::read(&done).unwrap();
+    assert!(inspect_file(&done).unwrap().is_ours(), "a finished one says who wrote it");
+    assert!(cast_mux::recover::check(&done).unwrap().is_none(), "a finished sound-only file is not interrupted");
+    assert!(cast_mux::recover::finish_interrupted(&done, &keep).is_err());
+    assert!(std::fs::read(&done).unwrap() == bytes);
+
+    // another program's sound-only file: the same bytes with the writer's mark renamed
+    let other = scratch("other-sound.mp4");
+    drop(record_sound(&other, 5));
+    let mut b = std::fs::read(&other).unwrap();
+    while let Some(at) = b.windows(12).position(|w| w == b"Kalango Cast") {
+        b[at..at + 12].copy_from_slice(b"Other Studio");
+    }
+    std::fs::write(&other, &b).unwrap();
+    assert!(cast_mux::recover::check(&other).unwrap().is_none());
+    assert!(cast_mux::recover::finish_interrupted(&other, &keep).is_err());
+    assert!(std::fs::read(&other).unwrap() == b, "another program's file was changed");
 }
