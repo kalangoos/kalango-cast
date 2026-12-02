@@ -1256,6 +1256,9 @@ button.approve-opt.on { background: @k_raised; color: @k_text; }
 .approve-dot { min-width: 8px; min-height: 8px; border-radius: 99px; background: @k_red; margin-top: 3px; }
 .approve-foot { padding: 14px 20px; }
 .approve-block-row { padding: 0 20px 14px 20px; }
+.allow-now { min-height: 36px; padding: 0 12px; border-radius: 4px; background: @k_accent; color: @k_accent_fg; font-size: 12px; font-weight: 500; }
+.allow-now:disabled { opacity: 0.5; }
+.allow-now:focus-visible { outline: 2px solid @k_accent_text; outline-offset: 2px; }
 .scrim { background: alpha(@k_scrim, 0.62); }
 .banner { margin: 12px 16px 0 16px; padding: 12px 14px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_gold; }
 .banner.error { border-color: @k_coral; }

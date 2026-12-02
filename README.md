@@ -115,6 +115,13 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     janela. `PR_SET_DUMPABLE=0` fecha o `/proc/<pid>/environ` e a memória a outros processos comuns, mas não a quem
     já injeta na janela por outros meios (`LD_PRELOAD` no ambiente dela, por exemplo, antes de ela abrir). Um
     programa da mesma pessoa também pode tentar se registrar antes da janela, mas sem o segredo é recusado.
+    **Acessibilidade (AT-SPI)**: o "Permitir agora" não é um botão: não tem a ação "clicar" que qualquer programa da
+    pessoa aperta pelo barramento de acessibilidade, e só responde a entrada de verdade entregue pelo sistema de
+    janelas (um clique, ou Espaço/Enter com o foco nele). Leitores de tela o leem e o alcançam com Tab; quem depende de
+    uma ferramenta que aperta botões pela acessibilidade (controle por voz, acionador) não consegue permitir pela
+    janela: use um serviço iniciado à mão e permita no terminal dele (`kalango-cast approve CÓDIGO`). Em X11 (não no
+    Wayland), qualquer programa da pessoa pode **fingir teclas e cliques** (XTest, `xdotool`), e isso nenhuma janela
+    distingue de uma pessoa.
 - **Cada pedido tem um nome (`request_id`)**: o erro `consent_required` de quem pediu traz o mesmo `request_id` do
   evento enviado à janela; a janela só rotula um pedido como **seu** se o id for o que o `record.start` dela
   recebeu, e mostra os outros como "Pedido de outro programa", com as linhas exatas do motor. Um pedido novo que

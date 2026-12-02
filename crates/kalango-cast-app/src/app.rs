@@ -114,8 +114,8 @@ struct UiState {
     /// The request the open dialog shows (a different one means a new dialog).
     dialog_request: Option<String>,
     dialog_countdown: Option<gtk::Label>,
-    /// The open dialog's "Deny" and "Allow".
-    dialog_buttons: Option<(gtk::Button, gtk::Button)>,
+    /// The open dialog's "Deny" and "Allow" (see [`allow_widget`]).
+    dialog_buttons: Option<(gtk::Button, allow_now::AllowNow)>,
     /// Its "Deny and do not ask again" (another program's request only).
     dialog_deny_block: Option<gtk::Button>,
     /// A row selection made by the code (a list rebuild) must not count as the person's choice.
@@ -135,6 +135,8 @@ struct App {
     secret: client::Credential,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
+    /// Enter allows on the open dialog (our own start, once "Allow" can be pressed: see [`apply_keys`]).
+    dialog_enter: Rc<Cell<bool>>,
 }
 
 fn label(text: &str, classes: &[&str]) -> gtk::Label {
@@ -264,6 +266,7 @@ fn build(application: &gtk::Application) {
         link,
         socket,
         service: Arc::new(Mutex::new(None)),
+        dialog_enter: Rc::new(Cell::new(false)),
         secret,
         sources_busy: Arc::new(AtomicBool::new(false)),
         status_busy: Arc::new(AtomicBool::new(false)),
@@ -946,6 +949,7 @@ impl App {
     fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, facts: Option<&RequestFacts>, own: bool) {
         // a new showing (its arming starts now); marked new when it comes where another was just taken away
         let new = self.model.borrow_mut().dialog_shown(request_id, Instant::now());
+        self.dialog_enter.set(false);
         let DialogParts { window: dialog, deny, allow, countdown, deny_block, .. } = build_dialog(what, facts, own, new);
         dialog.set_transient_for(Some(&self.w.window));
         // what the buttons may do comes from the model ("Allow" off for its first second, the default only for our own
@@ -958,14 +962,19 @@ impl App {
             let (app, id) = (self.clone(), shown.clone());
             b.connect_clicked(move |_| app.dispatch(Msg::DenyAndBlock(id.clone())));
         }
+        // "Allow" answers real input only (a click, or Space/Enter on it): never the accessibility bus's "click"
         let (app, id) = (self.clone(), shown.clone());
-        allow.connect_clicked(move |_| app.dispatch(Msg::Allow { request_id: id.clone(), at: Instant::now() }));
-        // Esc and closing the window mean no
+        on_real_press(&allow, move || app.dispatch(Msg::Allow { request_id: id.clone(), at: Instant::now() }));
+        // Esc and closing the window mean no; Enter allows only our own start (the model says when)
         let key = gtk::EventControllerKey::new();
         let (app, id) = (self.clone(), shown.clone());
-        key.connect_key_pressed(move |_, k, _, _| {
+        let enter = self.dialog_enter.clone();
+        key.connect_key_pressed(move |c, k, _, _| {
             if k == gdk::Key::Escape {
                 app.dispatch(Msg::Deny(id.clone()));
+                glib::Propagation::Stop
+            } else if is_enter(k) && enter.get() && c.current_event().is_some() {
+                app.dispatch(Msg::Allow { request_id: id.clone(), at: Instant::now() });
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -1010,7 +1019,7 @@ impl App {
         let keys = self.model.borrow().dialog_keys(now);
         let st = self.st.borrow();
         if let (Some(keys), Some(dialog), Some((deny, allow))) = (keys, st.dialog.as_ref(), st.dialog_buttons.as_ref()) {
-            apply_keys(dialog, deny, allow, keys);
+            apply_keys(dialog, deny, allow, keys, &self.dialog_enter);
             if let Some(b) = &st.dialog_deny_block {
                 b.set_sensitive(keys.deny);
             }
@@ -1115,7 +1124,7 @@ fn parse_key(name: &str) -> Option<SourceKey> {
 struct DialogParts {
     window: gtk::Window,
     deny: gtk::Button,
-    allow: gtk::Button,
+    allow: allow_now::AllowNow,
     countdown: gtk::Label,
     /// The values of the facts kept in view (program, microphone, computer sound, source, file; then the ISO files and the
     /// replay buffer when asked), in that order.
@@ -1328,10 +1337,7 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
     buttons.append(&keys);
     buttons.append(&spacer());
     let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
-    let allow_inner = hbox(6);
-    allow_inner.append(&icon("check", 14, &["accent-on"]));
-    allow_inner.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
-    let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).build();
+    let allow = allow_widget();
     buttons.append(&deny);
     buttons.append(&allow);
     root.append(&buttons);
@@ -1350,18 +1356,124 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
     DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll, new_mark, deny_block }
 }
 
-/// Puts the consent dialog's buttons as `keys` says: what can be pressed ("Allow" off for its first second), and the
-/// default (Enter) and the focus on "Allow" only for our own start, set once when it becomes so.
-fn apply_keys(dialog: &gtk::Window, deny: &gtk::Button, allow: &gtk::Button, keys: DialogKeys) {
+/// "Allow now": not a button. A button can be pressed through the accessibility bus (AT-SPI's "click" action, which
+/// activates it), by any program of the person, with nobody there; this answers only input the windowing system
+/// delivers (see [`on_real_press`]). It can take the focus (Tab), and screen readers read it (its label), but it has no
+/// action to press from outside: a person who needs a tool that presses buttons through accessibility allows on the
+/// terminal of a service started by hand instead (`kalango-cast approve CODE`; see the README).
+fn allow_widget() -> allow_now::AllowNow {
+    use crate::ui::widgets::icon;
+    let allow = allow_now::AllowNow::new();
+    allow.set_focusable(true);
+    allow.set_valign(gtk::Align::Center);
+    allow.add_css_class("allow-now");
+    allow.append(&icon("check", 14, &["accent-on"]));
+    allow.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
+    allow.update_property(&[
+        gtk::accessible::Property::Label(tr("Allow now")),
+        gtk::accessible::Property::Description(tr("Press it with the mouse, or with Space on the keyboard")),
+    ]);
+    allow
+}
+
+/// "Allow now"'s own widget: a plain widget, not a button (no "activate" for the accessibility bus to call), that takes
+/// the focus itself (Tab reaches it; a box only passes the focus to its children) and lays its icon and label out in a
+/// row.
+mod allow_now {
+    use gtk::glib;
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+
+    mod imp {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct AllowNow;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for AllowNow {
+            const NAME: &'static str = "KalangoCastAllowNow";
+            type Type = super::AllowNow;
+            type ParentType = gtk::Widget;
+
+            fn class_init(klass: &mut Self::Class) {
+                klass.set_layout_manager_type::<gtk::BoxLayout>();
+                klass.set_accessible_role(gtk::AccessibleRole::Group);
+                klass.set_css_name("allownow");
+            }
+        }
+
+        impl ObjectImpl for AllowNow {
+            fn dispose(&self) {
+                while let Some(child) = self.obj().first_child() {
+                    child.unparent();
+                }
+            }
+        }
+
+        impl WidgetImpl for AllowNow {}
+    }
+
+    glib::wrapper! {
+        pub struct AllowNow(ObjectSubclass<imp::AllowNow>) @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+    }
+
+    impl AllowNow {
+        pub fn new() -> Self {
+            let w: Self = glib::Object::new();
+            if let Some(l) = w.layout_manager().and_downcast::<gtk::BoxLayout>() {
+                l.set_spacing(6);
+            }
+            w
+        }
+
+        /// Puts `child` last in the row.
+        pub fn append(&self, child: &impl IsA<gtk::Widget>) {
+            child.set_parent(self);
+        }
+    }
+}
+
+/// Whether `k` is one of the Enter keys.
+fn is_enter(k: gdk::Key) -> bool {
+    matches!(k, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter)
+}
+
+/// Calls `f` when `w` is pressed by input the windowing system delivered: a primary click released inside it, or Space
+/// or Enter while it has the focus. Nothing else reaches it (it has no "activate" for the accessibility bus to call).
+fn on_real_press(w: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
+    let f = Rc::new(f);
+    let click = gtk::GestureClick::builder().button(gdk::BUTTON_PRIMARY).build();
+    let f2 = f.clone();
+    click.connect_released(move |g, n, x, y| {
+        let inside = g.widget().is_some_and(|w| w.contains(x, y));
+        if n == 1 && inside && g.current_event().is_some() {
+            f2();
+        }
+    });
+    w.add_controller(click);
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |c, k, _, _| {
+        if (k == gdk::Key::space || is_enter(k)) && c.current_event().is_some() {
+            f();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    w.add_controller(keys);
+}
+
+/// Puts the consent dialog's buttons as `keys` says: what can be pressed ("Allow" off for its first second), and Enter
+/// and the focus on "Allow" only for our own start (`enter`), the focus set once when it becomes so.
+fn apply_keys(dialog: &gtk::Window, deny: &gtk::Button, allow: &allow_now::AllowNow, keys: DialogKeys, enter: &Cell<bool>) {
     allow.set_sensitive(keys.allow);
     deny.set_sensitive(keys.deny);
-    let allow_is_default = dialog.default_widget().as_ref() == Some(allow.upcast_ref::<gtk::Widget>());
-    if keys.allow_is_default && !allow_is_default {
-        dialog.set_default_widget(Some(allow));
+    if keys.allow_is_default && !enter.get() {
         allow.grab_focus();
-    } else if !keys.allow_is_default && allow_is_default {
-        dialog.set_default_widget(None::<&gtk::Widget>);
     }
+    let _ = dialog;
+    enter.set(keys.allow_is_default);
 }
 
 #[cfg(test)]
@@ -1376,27 +1488,39 @@ mod tests {
     fn the_dialog_buttons_follow_the_model() {
         gtk::init().expect("a display (run it under xvfb-run -a)");
         let dialog = gtk::Window::new();
-        let (deny, allow) = (gtk::Button::new(), gtk::Button::new());
+        let (deny, allow) = (gtk::Button::new(), allow_widget());
         let row = hbox(0);
         row.append(&deny);
         row.append(&allow);
         dialog.set_child(Some(&row));
-        let default_is_allow = || dialog.default_widget().as_ref() == Some(allow.upcast_ref::<gtk::Widget>());
+        let enter = Cell::new(false);
+        let focus_is_allow = || gtk::prelude::RootExt::focus(&dialog).as_ref() == Some(allow.upcast_ref::<gtk::Widget>());
         // the first second, whoever asked
-        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: true, allow_is_default: false });
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: true, allow_is_default: false }, &enter);
         assert!(!allow.is_sensitive() && deny.is_sensitive());
-        assert!(!default_is_allow());
+        assert!(!enter.get() && !focus_is_allow());
         // another program's request after the second: "Allow" can be clicked, Enter never allows
-        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: false });
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: false }, &enter);
         assert!(allow.is_sensitive());
-        assert!(!default_is_allow());
-        // our own start after the second: Enter allows
-        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: true });
-        assert!(default_is_allow());
+        assert!(!enter.get() && !focus_is_allow());
+        // our own start after the second: Enter allows, and the focus is on "Allow"
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: true }, &enter);
+        assert!(enter.get() && focus_is_allow());
         // an answer on its way: nothing can be pressed, and Enter is nobody's
-        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: false, allow_is_default: false });
+        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: false, allow_is_default: false }, &enter);
         assert!(!allow.is_sensitive() && !deny.is_sensitive());
-        assert!(!default_is_allow());
+        assert!(!enter.get());
+        // "Allow" cannot be pressed from outside: it is not a button, has no button role, and activating it (what the
+        // accessibility bus's "click" does to a button) does nothing
+        let pressed = Rc::new(Cell::new(false));
+        let p2 = pressed.clone();
+        on_real_press(&allow, move || p2.set(true));
+        allow.set_sensitive(true);
+        assert!(!allow.is::<gtk::Button>());
+        assert_ne!(allow.accessible_role(), gtk::AccessibleRole::Button);
+        assert!(!allow.activate(), "nothing to activate");
+        assert!(!pressed.get());
+        assert!(allow.is_focusable(), "Tab reaches it");
         dialog.destroy();
         // (one test: GTK is started once per process, on one thread)
         the_facts_stay_in_view();
