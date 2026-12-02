@@ -40,8 +40,12 @@ pub fn find_binary() -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join("kalango-castd")).find(|p| is_exe(p)))
 }
 
-/// The descriptor number the daemon finds its end of the secret socketpair on.
-const SECRET_FD: i32 = 3;
+/// The descriptor number the daemon finds its end of the secret socketpair on: its standard input. So the process is
+/// started without a fork (`posix_spawn`, which sets the standard descriptors itself): a fork runs, in the forking
+/// thread, the handlers every library registered for it, and one ran while another thread was closing that library
+/// (`libGLX_nvidia`, unloaded by the encoders' probe of the Performance page) and the app died in
+/// `pthread_mutex_lock(NULL)` (1 start in 30). Moving the socket to descriptor 3 needed code between fork and exec.
+const SECRET_FD: i32 = 0;
 
 /// A random secret (256 bits, hex) from the kernel.
 fn new_secret() -> std::io::Result<String> {
@@ -57,8 +61,8 @@ const READY: u8 = b'R';
 /// How long the app waits for the daemon's ready byte before it gives up on the secret.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Starts `cmd` and hands it a secret over a **socketpair** the parent keeps: the child finds its end on descriptor 3
-/// (`--secret-fd 3` is added to its arguments). The handshake: the child makes itself undumpable first and writes one
+/// Starts `cmd` and hands it a secret over a **socketpair** the parent keeps: the child finds its end as its standard
+/// input (`--secret-fd 0` is added to its arguments; see [`SECRET_FD`]). The handshake: the child makes itself undumpable first and writes one
 /// READY byte; **only after reading it** does the parent generate the secret and send it (so nothing secret exists
 /// before the daemon is protected), then closes its writing side. If the byte does not come within `ready_timeout`
 /// (a stand-in or a daemon that is not ours), no secret is ever created or sent and the result is `None`: the
@@ -66,33 +70,15 @@ const READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// the parent keeps it in memory only.
 pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io::Result<(Child, Option<String>)> {
     use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
-    use std::os::unix::process::CommandExt;
     let (mut parent, child_end) = UnixStream::pair()?;
-    // keep the child's end clear of descriptor 3 so the dup2 below always clears close-on-exec
-    // SAFETY: F_DUPFD_CLOEXEC returns a new descriptor >= 10 for the one we own.
-    let high = unsafe { libc::fcntl(child_end.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-    if high < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `high` is a fresh descriptor we own.
-    let high = unsafe { OwnedFd::from_raw_fd(high) };
-    drop(child_end);
     cmd.arg("--secret-fd").arg(SECRET_FD.to_string());
-    let src = high.as_raw_fd();
-    // SAFETY: the closure runs between fork and exec and only calls dup2, which is async-signal-safe; dup2 gives the
-    // new descriptor 3 without close-on-exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::dup2(src, SECRET_FD) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = cmd.spawn()?;
-    drop(high);
+    // its standard input (posix_spawn puts it there: no fork, no code of ours in the child before exec)
+    cmd.stdin(Stdio::from(std::os::fd::OwnedFd::from(child_end)));
+    let child = cmd.spawn();
+    // our copy of the child's end goes with the Command's stdin now (the handshake reads our end only)
+    cmd.stdin(Stdio::null());
+    let child = child?;
     parent.set_read_timeout(Some(ready_timeout))?;
     parent.set_write_timeout(Some(ready_timeout))?;
     let mut byte = [0u8; 1];
@@ -133,7 +119,7 @@ impl Service {
         }
         let binary = binary.ok_or_else(|| tr("kalango-castd was not found: install it next to this app or set KALANGO_CASTD").to_string())?;
         let mut cmd = Command::new(binary);
-        cmd.arg("--socket").arg(socket).stdin(Stdio::null()).stdout(Stdio::null());
+        cmd.arg("--socket").arg(socket).stdout(Stdio::null());
         // its messages go to a file the person owns, next to the socket's folder (never to a terminal we do not own)
         match log_file(socket) {
             Some(f) => cmd.stderr(Stdio::from(f)),
@@ -260,10 +246,10 @@ mod tests {
     /// (or not), reads the secret, then waits so /proc can be inspected.
     fn stand_in(dir: &std::path::Path, say_ready: bool) -> Command {
         let script = if say_ready {
-            r#"read -t 0.4 -n 64 early <&3; echo -n "${#early}" > "$0.early"; printf R >&3; read -n 64 got <&3; echo -n "$got" > "$0"; sleep 30; :"#
+            r#"read -t 0.4 -n 64 early; echo -n "${#early}" > "$0.early"; printf R >&0; read -n 64 got; echo -n "$got" > "$0"; sleep 30; :"#
         } else {
             // never ready: tries to read the secret anyway, after the app has given up
-            r#"sleep 1; read -t 1 -n 64 got <&3; echo -n "${got}" > "$0"; echo -n done > "$0.end"; sleep 30"#
+            r#"sleep 1; read -t 1 -n 64 got; echo -n "${got}" > "$0"; echo -n done > "$0.end"; sleep 30"#
         };
         let mut cmd = Command::new("/bin/bash");
         cmd.arg("-c").arg(script).arg(dir.join("seen"));
@@ -307,6 +293,34 @@ mod tests {
         let (mut c2, s2) = spawn_with_secret(Command::new("/bin/sleep").arg("30"), Duration::from_millis(100)).unwrap();
         assert!(s2.is_none());
         let _ = (child.kill(), child.wait(), c2.kill(), c2.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Forks counted by a fork handler of this process (as the libraries register theirs).
+    static FORKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn count_fork() {
+        FORKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The daemon's process is started without a fork: no library's fork handler runs (one that ran while another
+    /// thread was unloading its library crashed the app), and the secret still reaches it, on its standard input.
+    #[test]
+    fn the_daemon_is_started_without_a_fork() {
+        // SAFETY: registers a plain function that only adds to an atomic counter (it is safe to run in any thread)
+        assert_eq!(unsafe { libc::pthread_atfork(Some(count_fork), None, None) }, 0);
+        let dir = scratch("no-fork");
+        let before = FORKS.load(std::sync::atomic::Ordering::SeqCst);
+        let (mut child, secret) = spawn_with_secret(&mut stand_in(&dir, true), Duration::from_secs(5)).unwrap();
+        assert_eq!(FORKS.load(std::sync::atomic::Ordering::SeqCst), before, "no fork: the fork handlers never ran");
+        let secret = secret.expect("the daemon said ready");
+        let end = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(dir.join("seen")).map(|s| s.is_empty()).unwrap_or(true) {
+            assert!(Instant::now() < end, "the daemon never got the secret");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("seen")).unwrap(), secret, "the secret reached it, on its standard input");
+        let _ = (child.kill(), child.wait());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
