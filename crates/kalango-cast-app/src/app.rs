@@ -1551,9 +1551,48 @@ mod tests {
         assert!(!ignored(libc::SIGWINCH), "a signal at its default is not");
     }
 
+    /// [`the_dialog_buttons_follow_the_model`] on every run of the tests, without the person's display: a private X
+    /// server (Xvfb, `-displayfd`) and a child process of this test binary on it; without Xvfb it says so and is skipped.
+    #[test]
+    fn the_dialog_buttons_on_a_private_display() {
+        let Ok(mut xvfb) = std::process::Command::new("Xvfb")
+            .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "1280x900x24"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            eprintln!("no Xvfb here: the dialog's buttons are not built (skipped)");
+            return;
+        };
+        // Xvfb says its display number once it is ready
+        let mut number = String::new();
+        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(xvfb.stdout.take().unwrap()), &mut number);
+        let scratch = std::env::temp_dir().join(format!("kalango-cast-app-{}-gtk", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::the_dialog_buttons_follow_the_model", "--ignored", "--test-threads=1"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &scratch)
+            .env("XDG_CACHE_HOME", &scratch)
+            .env("XDG_RUNTIME_DIR", &scratch)
+            .env("DISPLAY", format!(":{}", number.trim()))
+            .env("GDK_BACKEND", "x11")
+            .env("GSK_RENDERER", "cairo")
+            .env("GTK_A11Y", "none")
+            .env("LANG", "C.UTF-8")
+            .output()
+            .unwrap();
+        let _ = (xvfb.kill(), xvfb.wait());
+        let _ = std::fs::remove_dir_all(&scratch);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
     /// The dialog's buttons follow the model: "Allow" off until the model says, and the default (Enter) only for our
-    /// own start. Needs a display; headless, with no real device: `xvfb-run -a cargo test -p kalango-cast-app --
-    /// --ignored the_dialog_buttons_follow_the_model`.
+    /// own start. Needs a display: [`the_dialog_buttons_on_a_private_display`] runs it on a private one; by hand,
+    /// headless, with no real device: `xvfb-run -a cargo test -p kalango-cast-app -- --ignored
+    /// the_dialog_buttons_follow_the_model`.
     #[test]
     #[ignore = "needs a display (headless: xvfb-run -a)"]
     fn the_dialog_buttons_follow_the_model() {
