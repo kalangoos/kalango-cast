@@ -161,6 +161,29 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
     Ok(Recovered { duration_s: i.duration_s(), cut_bytes: i.tail_bytes, kept })
 }
 
+/// Whether `i` is a recording of ours in which nothing was recorded and that was never finished: only its header (a
+/// crash before its first fragment, an ISO sound track whose sound never came). Nothing to recover: a leftover.
+pub fn is_empty_leftover(i: &Inspection) -> bool {
+    i.is_ours() && !i.has_mfra && i.movie_duration_ms == 0 && i.fragments == 0 && i.tail_bytes == 0 && i.tracks.iter().all(|t| t.samples == 0)
+}
+
+/// Removes `path` when it is an empty leftover of ours ([`is_empty_leftover`]), checked on the open file while it is
+/// locked (never one being recorded: refused) and only by that name, still that file (a single name, this user's).
+/// Returns whether it was removed.
+pub fn remove_empty_leftover(path: &Path) -> io::Result<bool> {
+    let f = open_ours(path)?;
+    crate::lock_recording(&f)?;
+    if !is_empty_leftover(&inspect_open(&f, true)?) {
+        return Ok(false);
+    }
+    let (Ok(mine), Ok(there)) = (f.metadata(), std::fs::symlink_metadata(path)) else { return Ok(false) };
+    if !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
 /// Removes kept tails older than `max_age` from `keep_dir` (only regular files named `*.cauda*` of this user).
 pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
     // only a real folder of this user: a link there would make this delete in the folder it points to

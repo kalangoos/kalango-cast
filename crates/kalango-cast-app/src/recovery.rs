@@ -79,6 +79,9 @@ pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
             continue;
         }
         if !matches!(recover::check(&path), Ok(Some(_))) {
+            // a file of ours where nothing was recorded (only its header: an ISO sound track whose sound never came,
+            // a crash before the first fragment) is a leftover: it goes (checked and locked on the open file)
+            let _ = recover::remove_empty_leftover(&path);
             continue;
         }
         let when = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -526,6 +529,34 @@ mod tests {
         assert!(found[0].result.as_ref().is_ok_and(|r| r.duration_s > 3.9), "{found:?}");
         let i = cast_mux::inspect::inspect_file(&iso).unwrap();
         assert!(!i.is_unfinished() && i.movie_duration_ms > 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A sound-only file of ours with nothing recorded (an ISO microphone track whose sound never came, left by a crash)
+    /// goes at the scan; the same file still being written stays, and so does another program's.
+    #[test]
+    fn an_empty_iso_track_left_by_a_crash_goes() {
+        let d = folder("empty-iso");
+        let config = cast_mux::Config {
+            video: None,
+            audio: vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microfone".into() }],
+            fragment_ns: 2_000_000_000,
+            sync: false,
+        };
+        let empty = d.join("aula · ISO microfone.mp4");
+        drop(cast_mux::Writer::create(&empty, &config, false).unwrap());
+        released(&empty);
+        quiet(&empty);
+        let live = d.join("viva · ISO microfone.mp4");
+        let w = cast_mux::Writer::create(&live, &config, false).unwrap();
+        quiet(&live);
+        std::fs::write(d.join("outro.mp4"), b"\0\0\0\x08ftyp").unwrap();
+        let found = scan_and_finish(&d, Engine::Idle);
+        assert!(found.is_empty(), "nothing to recover: {found:?}");
+        assert!(!empty.exists(), "the leftover went");
+        assert!(live.exists(), "the one being written stays");
+        assert!(d.join("outro.mp4").exists(), "another program's file stays");
+        drop(w);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

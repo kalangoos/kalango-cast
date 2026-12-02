@@ -425,3 +425,36 @@ fn an_interrupted_iso_sound_track_is_recovered() {
     assert!(cast_mux::recover::finish_interrupted(&other, &keep).is_err());
     assert!(std::fs::read(&other).unwrap() == b, "another program's file was changed");
 }
+
+/// A recording of ours with only its header (nothing recorded, never finished: an ISO track whose sound never came) is
+/// an empty leftover and is removed; never one with something recorded, one being written, nor one with two names.
+#[test]
+fn an_empty_leftover_is_removed_and_only_that() {
+    let empty = scratch("empty-leftover · ISO microfone.mp4");
+    drop(record_sound(&empty, 0));
+    released(&empty);
+    let i = inspect_file(&empty).unwrap();
+    assert!(cast_mux::recover::is_empty_leftover(&i), "{i:?}");
+    assert!(cast_mux::recover::remove_empty_leftover(&empty).unwrap());
+    assert!(!empty.exists());
+
+    let something = scratch("something-leftover.mp4");
+    drop(record_sound(&something, 5));
+    released(&something);
+    assert!(!cast_mux::recover::remove_empty_leftover(&something).unwrap(), "something was recorded: kept");
+    assert!(something.exists());
+
+    let live = scratch("live-leftover.mp4");
+    let w = record_sound(&live, 0);
+    assert!(cast_mux::recover::remove_empty_leftover(&live).is_err(), "being written: refused");
+    assert!(live.exists());
+    drop(w);
+
+    let named = scratch("named-leftover.mp4");
+    let other = scratch("named-leftover-2.mp4");
+    drop(record_sound(&named, 0));
+    released(&named);
+    std::fs::hard_link(&named, &other).unwrap();
+    assert!(cast_mux::recover::remove_empty_leftover(&named).is_err(), "two names: refused");
+    assert!(named.exists() && other.exists());
+}
