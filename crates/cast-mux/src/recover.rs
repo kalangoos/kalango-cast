@@ -825,8 +825,24 @@ fn writer_header_len(f: &File, durations: bool) -> Option<u64> {
     (head == b).then_some(total)
 }
 
-/// Sets aside `path` when nothing was recorded in it: it is only a recording's header ([`header_only`]), or, with
-/// `zero_length`, an empty `.mp4` (killed before its header). Never deleted: moved into `keep_dir` as `NAME.vazio` (never
+/// Whether the open file is a recording of ours, never finished (its header the writer's with its durations still 0, no
+/// seek index at its end), whose first fragment is torn: after the header, only part of an index and its data (a crash
+/// in its first 2 s). Finishing it would make a "recovered" file of 0 s (round 26). A file with a whole fragment after
+/// its header, even one that does not play, is not: it is refused and left as it is, never moved.
+pub fn nothing_plays(f: &File) -> io::Result<bool> {
+    let len = f.metadata()?.len();
+    let Some(header) = writer_header_len(f, false) else { return Ok(false) };
+    if ends_finished(f) || header >= len {
+        return Ok(false);
+    }
+    let whole = box_at(f, header, len)
+        .is_some_and(|(size, kind)| matches!(&kind, b"moof" | b"free") && box_at(f, header + size, len).is_some_and(|(_, k)| &k == b"mdat"));
+    Ok(!whole)
+}
+
+/// Sets aside `path` when nothing was recorded in it: it is only a recording's header ([`header_only`]), or a recording
+/// of ours never finished in which nothing plays ([`nothing_plays`]: a crash in its first 2 s, its first fragment torn),
+/// or, with `zero_length`, an empty `.mp4` (killed before its header). Never deleted: moved into `keep_dir` as `NAME.vazio` (never
 /// over another file), checked on the open file while it is locked (never one being recorded: refused), only a regular
 /// file of this user with a single name, and only that file (one put at that name meanwhile goes back). Returns where it
 /// went, or None when something was recorded in it.
@@ -836,7 +852,7 @@ pub fn set_aside_if_nothing(path: &Path, keep_dir: &Path, zero_length: bool) -> 
     let mine = f.metadata()?;
     // (an empty file only by a recording's name: `recover notas.txt` never moves a note, round 24)
     let mp4 = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-    if !(header_only(&f) || (zero_length && mp4 && mine.len() == 0)) {
+    if !(header_only(&f) || nothing_plays(&f)? || (zero_length && mp4 && mine.len() == 0)) {
         return Ok(None);
     }
     let there = std::fs::symlink_metadata(path)?;

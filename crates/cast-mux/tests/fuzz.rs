@@ -269,10 +269,12 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
         let Ok(result) = result else { panic!("case {n} panicked") };
         let header_len: usize = top_level(base).iter().take(2).map(|b| b.1).sum();
         match result {
-            // set aside (never deleted): only a file that is exactly a header the writer makes, or empty
+            // set aside (never deleted): only a file that is exactly a header the writer makes, one of ours in which
+            // nothing plays, or empty
             Ok(Err(moved)) => {
                 assert_eq!(std::fs::read(&moved).unwrap(), data, "case {n}: set aside, yet changed");
-                assert!(data.is_empty() || data.len() == header_len, "case {n}: set aside, yet {} bytes", data.len());
+                let nothing = cast_mux::recover::nothing_plays(&std::fs::File::open(&moved).unwrap()).unwrap();
+                assert!(data.is_empty() || data.len() == header_len || nothing, "case {n}: set aside, yet {} bytes", data.len());
                 set_aside += 1;
             }
             // refused: not a byte changed

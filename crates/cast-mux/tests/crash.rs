@@ -777,3 +777,33 @@ fn at_most_64_mb_of_a_tail_is_kept() {
     let _ = std::fs::remove_file(r.kept.unwrap());
     let _ = std::fs::remove_file(&p);
 }
+
+/// A crash in the first 2 s (its first fragment torn: header, the index still `free`, part of its data): nothing plays,
+/// so it is not "finished" to 0 s; it is set aside whole, never deleted (round 26).
+#[test]
+fn a_crash_in_the_first_fragment_is_set_aside_not_finished() {
+    let path = scratch("first-fragment-base.mp4");
+    // (interrupted: its durations still 0, as a crash leaves them)
+    drop(record(&path, 5));
+    released(&path);
+    let data = std::fs::read(&path).unwrap();
+    let unpublished = whole_unpublished(&data, 0);
+    let torn = &unpublished[..unpublished.len() - 5000];
+    let p = scratch("first-fragment-torn.mp4");
+    std::fs::write(&p, torn).unwrap();
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-first");
+    let _ = std::fs::remove_dir_all(&keep);
+    assert!(cast_mux::recover::check(&p).unwrap().is_none(), "nothing to finish");
+    assert!(cast_mux::recover::finish_interrupted(&p, &keep).is_err());
+    assert_eq!(std::fs::read(&p).unwrap(), torn, "not finished to 0 s");
+    assert!(cast_mux::recover::nothing_plays(&std::fs::File::open(&p).unwrap()).unwrap());
+    let moved = cast_mux::recover::set_aside_if_nothing(&p, &keep, false).unwrap().expect("set aside");
+    assert!(!p.exists());
+    assert_eq!(std::fs::read(&moved).unwrap(), torn, "whole, never deleted");
+    // with its first fragment whole, something plays: never set aside
+    let whole = scratch("first-fragment-whole.mp4");
+    std::fs::write(&whole, &unpublished).unwrap();
+    assert!(!cast_mux::recover::nothing_plays(&std::fs::File::open(&whole).unwrap()).unwrap());
+    assert_eq!(cast_mux::recover::set_aside_if_nothing(&whole, &keep, false).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&keep);
+}

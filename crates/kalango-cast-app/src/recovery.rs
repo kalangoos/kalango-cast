@@ -129,9 +129,9 @@ pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
 fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
     let path = path.to_path_buf();
     {
-        // a file of ours where nothing was recorded (provably only its header: a video or an ISO sound track stopped
-        // before its first piece) is a leftover: set aside in the keep folder (checked and locked on the open file;
-        // never deleted), and what and where is said
+        // a file of ours where nothing was recorded or nothing plays (provably only its header, or its first fragment
+        // torn: a video or an ISO sound track stopped before its first piece) is a leftover: set aside in the keep
+        // folder (checked and locked on the open file; never deleted, never "finished" to 0 s), and what and where is said
         if let Ok(Some(moved)) = recover::set_aside_if_nothing(&path, keep, false) {
             return Some(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::SetAside(moved)) });
         }
