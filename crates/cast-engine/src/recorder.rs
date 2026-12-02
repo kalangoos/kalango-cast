@@ -297,6 +297,13 @@ fn watch_running(pauses: std::sync::Weak<Pauses>) {
     });
 }
 
+/// A recording's pauses, with the watch that takes off the time its process does not run ([`watch_running`]).
+fn watched_pauses() -> Arc<Pauses> {
+    let pauses = Arc::new(Pauses::default());
+    watch_running(Arc::downgrade(&pauses));
+    pauses
+}
+
 /// The media time a recording stopped at: now, or the start of the pause it is in (the last picture lasts until then).
 fn stop_time(pauses: &Pauses, clock: &MediaClock) -> u64 {
     // a freeze just before the stop (SIGSTOP, then SIGTERM) is seen now, before the end is set
@@ -465,7 +472,11 @@ impl VideoSink for VideoState {
         let (mut w, mut h) = (f.width, f.height);
         if let Some(c) = self.crop {
             // the area approved must be on the monitor: never the whole monitor instead
-            let Some(c) = c.clipped(f.width, f.height).filter(|c| c.width >= cast_core::MIN_AREA_SIDE && c.height >= cast_core::MIN_AREA_SIDE) else {
+            // wholly on it (a part of it is not what was asked), and big enough
+            let Some(c) = c
+                .clipped(f.width, f.height)
+                .filter(|k| *k == c && c.inside(f.width, f.height) && c.width >= cast_core::MIN_AREA_SIDE && c.height >= cast_core::MIN_AREA_SIDE)
+            else {
                 return self.fail(trf(
                     "The area {w}×{h} at {x},{y} is not on the monitor ({mw}×{mh}): nothing is recorded",
                     &[
@@ -494,6 +505,11 @@ impl VideoSink for VideoState {
                 }
                 self.encoder = Some(enc);
             }
+            // an area the encoder cannot take (too small for it): said in words, never the driver's raw status
+            Err(e) if self.crop.is_some() && (e.0.contains("Dimension") || e.0.contains("NVENCSTATUS 8")) => self.fail(trf(
+                "The area {w}×{h} is too small for the encoder {encoder}: choose a larger area",
+                &[("w", settings.width.to_string()), ("h", settings.height.to_string()), ("encoder", self.kind.name().to_string())],
+            )),
             Err(e) => self.fail(e.0),
         }
     }
@@ -1252,8 +1268,7 @@ impl Recorder {
         .map_err(|e| e.0)?;
 
         let clock = MediaClock::starting_now();
-        let pauses = Arc::new(Pauses::default());
-        watch_running(Arc::downgrade(&pauses));
+        let pauses = watched_pauses();
         let counters = Arc::new(Counters::default());
         counters.started_ns.store(clock.origin_ns(), Ordering::Relaxed);
         let error = Arc::new(Mutex::new(None));
@@ -1665,6 +1680,33 @@ mod tests {
             after_pause: false,
         };
         (st, rx)
+    }
+
+    /// A recording's pauses are watched from the start: the process is seen running every moment (so a freeze is
+    /// time taken off), and the watch ends with the recording.
+    #[test]
+    fn a_recordings_pauses_are_watched() {
+        let p = watched_pauses();
+        let first = p.last_seen().expect("seen at once");
+        std::thread::sleep(RUN_TICK * 3);
+        assert!(p.last_seen().unwrap() > first, "seen again while it runs");
+        let weak = Arc::downgrade(&p);
+        drop(p);
+        std::thread::sleep(RUN_TICK * 2);
+        assert!(weak.upgrade().is_none(), "the watch holds nothing of it");
+    }
+
+    /// The stop sees a freeze just before it (SIGSTOP, then SIGTERM: the watch had no moment to look): the frozen time is
+    /// not in the recording's length.
+    #[test]
+    fn the_stop_does_not_count_a_freeze_just_before_it() {
+        let now = monotonic_ns();
+        let clock = MediaClock::with_origin(now - 50_000_000_000);
+        let p = Pauses::default();
+        // last seen 40 s ago (frozen since)
+        p.running_at(now - 40_000_000_000, RUN_TICK.as_nanos() as u64);
+        let end = stop_time(&p, &clock);
+        assert!((10_000_000_000..10_500_000_000).contains(&end), "{end}");
     }
 
     /// The recording of an area with nothing of it on the monitor (or too little to show anything) fails with a

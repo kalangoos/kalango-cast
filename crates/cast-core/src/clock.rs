@@ -164,6 +164,21 @@ struct PauseState {
     seen: Option<u64>,
 }
 
+/// Adds the span (`from`, `to`) to `done` as their union: sorted, and no time in two spans (a time is never taken off
+/// twice, whatever came first: a pause, a freeze, a resume told late).
+fn add_span(done: &mut Vec<(u64, u64)>, from: u64, to: u64) {
+    done.push((from, to));
+    done.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(done.len());
+    for &(a, b) in done.iter() {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    *done = merged;
+}
+
 /// A gap this long (ns) between two [`Pauses::running_at`] means the process did not run.
 pub const NOT_RUNNING_AFTER_NS: u64 = 1_500_000_000;
 
@@ -182,7 +197,7 @@ impl Pauses {
     pub fn resume(&self, now: u64) -> bool {
         let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(start) = s.open.take() else { return false };
-        s.done.push((start, now.max(start)));
+        add_span(&mut s.done, start, now.max(start));
         true
     }
 
@@ -191,10 +206,12 @@ impl Pauses {
     /// when a pause is under way (that time is already off) or the interval is empty.
     pub fn not_running(&self, from: u64, to: u64) {
         let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if s.open.is_some() || to <= from {
+        // what a pause under way covers is off already (a time after its start)
+        let to = s.open.map_or(to, |o| to.min(o));
+        if to <= from {
             return;
         }
-        s.done.push((from, to));
+        add_span(&mut s.done, from, to);
     }
 
     /// The recording's process runs at `now` (monotonic ns): said every moment by a watch, and once more at the stop. A
@@ -210,6 +227,11 @@ impl Pauses {
         if let Some(last) = last.filter(|l| now.saturating_sub(*l) > NOT_RUNNING_AFTER_NS) {
             self.not_running(last + tick, now);
         }
+    }
+
+    /// When the process was last seen running ([`Pauses::running_at`]), if ever.
+    pub fn last_seen(&self) -> Option<u64> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).seen
     }
 
     pub fn is_paused(&self) -> bool {
@@ -265,6 +287,31 @@ mod tests {
         assert_eq!(p.media_ns(&c, 40), Some(15));
         p.not_running(50, 50);
         assert_eq!(p.media_ns(&c, 60), Some(35));
+        // round 23: pause, freeze, the resume taken before the watch saw the freeze: the spans are one, never counted
+        // twice (the media time was -30 s where it is 10 s)
+        let s = 1_000_000_000u64;
+        let p = Pauses::default();
+        for k in 0..=50 {
+            p.running_at(k * s / 5, s / 5);
+        }
+        p.pause(10 * s);
+        // frozen from 10 s to 50.2 s; the resume (queued while frozen) taken at 50 s, before the watch's look at 50.2 s
+        p.resume(50 * s);
+        p.running_at(50 * s + s / 5, s / 5);
+        // 10 s before, and 55 − 50.2 = 4.8 s after: the pause and the freeze overlap, taken off once
+        assert_eq!(p.media_ns(&c, 55 * s), Some(14_800_000_000));
+        // a freeze that runs on into a pause, then out of it: one span
+        let p = Pauses::default();
+        p.not_running(10 * s, 30 * s);
+        p.pause(20 * s);
+        p.resume(40 * s);
+        assert_eq!(p.media_ns(&c, 50 * s), Some(20 * s as i64));
+        // a freeze starting during an open pause: what the pause covers is off once
+        let p = Pauses::default();
+        p.pause(10 * s);
+        p.not_running(5 * s, 20 * s);
+        p.resume(30 * s);
+        assert_eq!(p.media_ns(&c, 40 * s), Some(15 * s as i64));
         // seen running every tick: nothing taken off; a long gap: taken off from a tick after the last time seen
         let p = Pauses::default();
         let s = 1_000_000_000;

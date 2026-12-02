@@ -139,5 +139,6 @@
   "the folder is a symbolic link (use the real folder)": "a pasta é um link simbólico (use a pasta de verdade)",
   "the folder is not a folder": "a pasta não é uma pasta",
   "the folder cannot be opened: {why}": "a pasta não pode ser aberta: {why}",
-  "the folder {path} is not yours: record into a folder you own (for example ~/Videos)": "a pasta {path} não é sua: grave numa pasta sua (por exemplo ~/Vídeos)"
+  "the folder {path} is not yours: record into a folder you own (for example ~/Videos)": "a pasta {path} não é sua: grave numa pasta sua (por exemplo ~/Vídeos)",
+  "The area {w}×{h} is too small for the encoder {encoder}: choose a larger area": "A área {w}×{h} é pequena demais para o codificador {encoder}: escolha uma área maior"
 }
