@@ -111,9 +111,13 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     programa da mesma pessoa também pode tentar se registrar antes da janela, mas sem o segredo é recusado.
 - **Cada pedido tem um nome (`request_id`)**: o erro `consent_required` de quem pediu traz o mesmo `request_id` do
   evento enviado à janela; a janela só rotula um pedido como **seu** se o id for o que o `record.start` dela
-  recebeu, e mostra os outros como "Pedido de outro programa", com as linhas exatas do motor. Um pedido novo e
-  diferente que troca um pedido sem resposta **não é silencioso**: o tratador recebe `consent_superseded` (e o
-  terminal, se não há tratador).
+  recebeu, e mostra os outros como "Pedido de outro programa", com as linhas exatas do motor. Um pedido novo que
+  troca um pedido sem resposta **não é silencioso**: o tratador recebe `consent_superseded` (e o terminal, se não há
+  tratador). O mesmo pedido vindo de outro programa é um pedido novo dele (código e id próprios), sem nada que
+  confirme o que estava retido. Um pedido **já aprovado** não é trocado por nenhum outro programa: quem chega recebe
+  "outro pedido de gravação foi permitido e vai começar" (a mesma resposta qualquer que seja o pedido), até o
+  programa que pediu começar ou a aprovação vencer; só o próprio programa que pediu pode trocá-lo, com
+  `consent_superseded`.
 - **Indicador**: o daemon avisa início, fim e falha da gravação ao `Hook` (impresso no terminal do `kalango-castd`)
   e à janela registrada. A falha é avisada **no momento em que o escritor a vê** (disco cheio, por exemplo), sem
   esperar um `record.stop`, e a captura de vídeo e de som é parada ali; descartar uma gravação falha no `record.start`

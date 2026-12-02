@@ -1112,10 +1112,10 @@ impl Daemon {
                 _ if shown_id.is_some() => {
                     return Err((-32000, tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again").to_string()))
                 }
-                // the same request from another program: the person's answer is not for it (it gets no code and no id,
-                // and the held one stays)
-                Some(p) if p.fingerprint == fingerprint && !theirs(p) => {
-                    return Err((CONSENT_REQUIRED, tr("This request waits for the person's answer and is the one of the program that asked it (from another process, send it with its request_id)").to_string()));
+                // the person said yes to another program's request: it waits for that program to start it (for the
+                // approval's lifetime at most) and nobody else replaces it; the answer says nothing of what it was
+                Some(p) if p.approved && !theirs(p) => {
+                    return Err((-32000, tr("Another recording request was allowed and is about to start: try again in a moment").to_string()));
                 }
                 // a new request, on a daemon whose handler is not registered (yet): it waits for one, once
                 _ if handler_only && !self.has_handler() => {
@@ -1127,8 +1127,10 @@ impl Daemon {
                     continue;
                 }
                 _ => {
-                    // a different request replaces the held one: never silently, the handler is told which one died
-                    if let Some(old) = slot.as_ref().filter(|p| !p.approved) {
+                    // a new request (also the very same request from another program: who asks is part of it, and the
+                    // answer must not tell that program what is held) replaces the held one, which is one nobody
+                    // approved, or the asker's own; never silently: the handler is told which one died
+                    if let Some(old) = slot.as_ref() {
                         events.push(Event::ConsentSuperseded { request_id: old.id.clone() });
                     }
                     let token = new_token()?;
@@ -2902,25 +2904,25 @@ mod tests {
     }
 
     /// The person's approval is for the program that asked: another program sending the very same request neither uses
-    /// it nor learns the request's id; the one that asked can, and so can whoever shows the id (only it was given it).
+    /// it, nor replaces it, nor learns its id; the one that asked can, and so can whoever shows the id (only it was
+    /// given it).
     #[test]
     fn an_approval_is_for_who_asked() {
         let dir = scratch("approval-owner");
         let (d, log) = daemon(Consent::Ask);
+        let busy = tr("Another recording request was allowed and is about to start: try again in a moment");
         let params = start_params(&dir.join("a.mp4"));
         let (asker, _a) = conn(1, my_uid());
         let (other, _o) = conn(2, my_uid());
         let first = call_from(&d, &asker, "record.start", params.clone());
         assert_eq!(first["error"]["code"], CONSENT_REQUIRED);
         let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
-        // another program, the same request while it waits: no id for it
-        let peek = call_from(&d, &other, "record.start", params.clone());
-        assert_eq!(peek["error"]["code"], CONSENT_REQUIRED);
-        assert!(peek["error"]["data"].get("request_id").is_none(), "{peek}");
         assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
-        // after the yes: the other program does not get to use it
+        // after the yes: the other program does not get to use it, nor to replace it, nor its id
         let stolen = call_from(&d, &other, "record.start", params.clone());
-        assert_eq!(stolen["error"]["code"], CONSENT_REQUIRED, "{stolen}");
+        assert_eq!(stolen["error"]["message"], busy, "{stolen}");
+        assert!(!stolen.to_string().contains(&id), "{stolen}");
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.approved && p.id == id), "the approved request stays");
         let mut with_wrong = params.clone();
         with_wrong["request_id"] = json!("0123456789abcdef");
         let wrong = call_from(&d, &other, "record.start", with_wrong);
@@ -2939,9 +2941,59 @@ mod tests {
         // program without the id does not get it
         assert!(lock(&d.pending).as_ref().is_some_and(|p| p.restored && p.id == id), "given back to who asked");
         let (third, _t) = conn(3, my_uid());
-        assert_eq!(call_from(&d, &third, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &third, "record.start", params.clone())["error"]["message"], busy);
         // the program that asked uses it again with no id: it is its own (checked below, after the unknown ones)
         assert_ne!(call_from(&d, &asker, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program sending the very request that is held learns nothing about it: it is answered as any new
+    /// request (its own code goes to the person, its own id to it, and the held one is replaced, announced), and once
+    /// the person approved the held one, the same and a different request get the same answer. An approved request is
+    /// replaced by no other program; its own asker may replace it, announced.
+    #[test]
+    fn the_same_request_from_another_program_learns_nothing_and_an_approved_one_stays() {
+        let dir = scratch("same-other");
+        let (d, log) = spawned_daemon();
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        let (asker, _a) = conn(2, my_uid());
+        let (prober, _p) = conn(3, my_uid());
+        let a = start_params(&dir.join("a.mp4"));
+        let held = call_from(&d, &asker, "record.start", a.clone());
+        let held_id = held["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert_eq!(next_event(&mut ui_in)["request_id"], held_id.as_str());
+        // the same request, and a different one, from the prober: answers of the same shape, and a new request each
+        let same = call_from(&d, &prober, "record.start", a.clone());
+        let shape = |r: &Value| (r["error"]["code"].clone(), r["error"]["message"].clone(), r["error"]["data"]["request_id"].as_str().map(str::len));
+        let different = call_from(&d, &prober, "record.start", start_params(&dir.join("z.mp4")));
+        assert_eq!(shape(&same), shape(&different), "{same} / {different}");
+        assert_eq!(shape(&same), (json!(CONSENT_REQUIRED), json!("consent_required"), Some(16)));
+        assert_ne!(same["error"]["data"]["request_id"], held_id.as_str(), "never the held request's id");
+        let gone = next_event(&mut ui_in);
+        assert_eq!((gone["type"].as_str(), gone["request_id"].as_str()), (Some("consent_superseded"), Some(held_id.as_str())), "announced");
+        // the asker asks again and the person allows it
+        let again = call_from(&d, &asker, "record.start", a.clone());
+        let mine = again["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let token = loop {
+            let ev = next_event(&mut ui_in);
+            if ev["type"] == "consent_requested" && ev["request_id"] == mine.as_str() {
+                break ev["token"].as_str().unwrap().to_string();
+            }
+        };
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        // now the same and a different request from the prober get the same answer, and replace nothing
+        let same = call_from(&d, &prober, "record.start", a.clone());
+        let different = call_from(&d, &prober, "record.start", start_params(&dir.join("z.mp4")));
+        assert_eq!(same["error"], different["error"]);
+        assert_eq!(same["error"]["message"], tr("Another recording request was allowed and is about to start: try again in a moment"));
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.approved && p.id == mine), "the approved request stays");
+        // its own asker may replace it (another file), and the app is told the approved one is gone
+        let b = call_from(&d, &asker, "record.start", start_params(&dir.join("b.mp4")));
+        assert_eq!(b["error"]["code"], CONSENT_REQUIRED);
+        let gone = next_event(&mut ui_in);
+        assert_eq!((gone["type"].as_str(), gone["request_id"].as_str()), (Some("consent_superseded"), Some(mine.as_str())));
+        assert!(log.lock().unwrap().is_empty(), "a daemon with a handler prints no consent event");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2995,7 +3047,12 @@ mod tests {
         let first = call_from(&d, &one, "record.start", params.clone());
         let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
         assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
-        assert_eq!(call_from(&d, &two, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED, "another unknown process");
+        let two_r = call_from(&d, &two, "record.start", params.clone());
+        assert_eq!(
+            two_r["error"]["message"],
+            tr("Another recording request was allowed and is about to start: try again in a moment"),
+            "another unknown process: {two_r}"
+        );
         let mut shown = params.clone();
         shown["request_id"] = json!(id);
         assert_ne!(call_from(&d, &one, "record.start", shown)["error"]["code"], CONSENT_REQUIRED, "with the id it was given");
@@ -3017,7 +3074,12 @@ mod tests {
         // the same pid, another process (it started later)
         let (thief, _t) = conn(1, my_uid());
         let thief = ConnCtx { start: Some(2), ..thief };
-        assert_eq!(call_from(&d, &thief, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED, "a reused pid");
+        let stolen = call_from(&d, &thief, "record.start", params.clone());
+        assert_eq!(
+            stolen["error"]["message"],
+            tr("Another recording request was allowed and is about to start: try again in a moment"),
+            "a reused pid: {stolen}"
+        );
         // the terminal: a new process, with the id
         let (terminal, _r) = conn(5, my_uid());
         let mut again = params.clone();
