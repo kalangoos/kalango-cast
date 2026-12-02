@@ -321,6 +321,31 @@ pub trait SceneSink: VideoSink {
     fn wanted(&self, _now_ns: u64) -> bool {
         true
     }
+
+    /// Whether the canvas of format `f` is wanted (a format whose encoder could not open is not drawn at all).
+    fn draws(&self, _f: Format) -> bool {
+        true
+    }
+
+    /// A tick's drawing begins (a benchmark marks the GPU's clock here).
+    fn tick_begins(&mut self) {}
+
+    /// This tick's canvases, one per format the capture draws, the scene's own first (see [`SceneCapture::start`]): all
+    /// drawn from the same frames of the sources, so every format shows the same moment. A format [`SceneSink::draws`]
+    /// turned down holds a canvas of id 0. By default only the first goes on, as a frame.
+    fn canvases(&mut self, canvases: &[TextureFrame], now_ns: u64) {
+        if let Some(c) = canvases.first() {
+            self.frame(&VideoFrame::Texture(*c), now_ns);
+        }
+    }
+}
+
+/// A canvas the compositor draws every tick: a format of the scene, its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Output {
+    format: Format,
+    width: u32,
+    height: u32,
 }
 
 /// A texture of one layer, in the share group.
@@ -687,7 +712,7 @@ pub struct SceneCapture {
 impl SceneCapture {
     /// Starts the compositor (its context; `make_sink` builds the encoder's side on its thread with it), then a
     /// capture of every layer's source through the compositor at `dbus_address` (with the cursor when `cursor` says
-    /// so), drawn at `fps`. A source lost on the way goes to `lost`.
+    /// so), drawn at `fps`. A source lost on the way goes to `lost`. Only the scene's own canvas is drawn (16:9).
     #[allow(clippy::too_many_arguments)]
     pub fn start<F>(
         scene: Scene,
@@ -701,7 +726,34 @@ impl SceneCapture {
     where
         F: FnOnce(GlContext) -> Result<Box<dyn SceneSink>, String> + Send + 'static,
     {
+        Self::start_formats(scene, Format::Landscape.bit(), dbus_address, approved, cursor, fps, lost, make_sink)
+    }
+
+    /// As [`SceneCapture::start`], drawing a canvas of each format of `formats` every tick (the scene's own always,
+    /// first; then 9:16 and 1:1 when asked), each from the same frames of the sources: every source is captured once
+    /// whatever the formats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_formats<F>(
+        scene: Scene,
+        formats: cast_core::FormatSet,
+        dbus_address: Option<String>,
+        approved: Approved,
+        cursor: u32,
+        fps: u32,
+        lost: LostSources,
+        make_sink: F,
+    ) -> Result<SceneCapture, String>
+    where
+        F: FnOnce(GlContext) -> Result<Box<dyn SceneSink>, String> + Send + 'static,
+    {
         scene.check()?;
+        let mut outputs = [Output { format: Format::Landscape, width: scene.width, height: scene.height }; 3];
+        let mut n = 0;
+        for f in cast_core::formats::formats_of(formats | Format::Landscape.bit()) {
+            let (width, height) = f.canvas((scene.width, scene.height));
+            outputs[n] = Output { format: f, width, height };
+            n += 1;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>> = Arc::default();
@@ -729,7 +781,7 @@ impl SceneCapture {
                             return;
                         }
                     };
-                    compose(w, h, &shared, &retired, &program, &mut *sink, fps, &stop, &frames);
+                    compose(&outputs[..n], &shared, &retired, &program, &mut *sink, fps, &stop, &frames);
                 })
                 .map_err(|e| e.to_string())?
         };
@@ -1075,18 +1127,52 @@ fn take_frame(sh: &Mutex<LayerShared>) -> (Option<Buf>, Option<Fence>, Option<us
 /// blurs its background).
 type TickFrame = (usize, Option<Buf>, Option<u32>);
 
-/// Draws `layers` onto `target` (cleared first) from the frames of this tick.
-fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[TickFrame], target: u32, w: u32, h: u32) -> Result<(), String> {
+/// Draws `layers` onto `target`, the canvas of `out` (cleared first), from the frames of this tick: each layer where
+/// that format puts it on a scene whose own canvas is `main`.
+fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[TickFrame], target: u32, out: Output, main: (u32, u32)) -> Result<(), String> {
+    let (w, h) = (out.width, out.height);
     gl.clear(target, w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
     for (layer, slot) in layers {
         let Some((Some(b), person)) = frames.iter().find(|(i, _, _)| i == slot).map(|(_, b, m)| (*b, *m)) else { continue };
         let Some(crop) = layer_crop(&layer.source, layer.crop) else { continue };
-        if let Err(e) = gl.draw_layer_with_person(b.tex, b.width, b.height, crop, target, w, h, layer.place, layer.opacity, &layer.effects(), person)
-        {
+        let place = layer.place_in(out.format, main);
+        if let Err(e) = gl.draw_layer_with_person(b.tex, b.width, b.height, crop, target, w, h, place, layer.opacity, &layer.effects(), person) {
             eprintln!("{}: {e}", tr("scene"));
         }
     }
     Ok(())
+}
+
+/// The scene coming in during this tick, and (while its transition runs) the transition and how far it is.
+type Incoming<'a> = Option<(&'a [(Layer, usize)], Option<(Transition, f64)>)>;
+
+/// Draws the canvas of `out` into `tex[0]` for this tick: the scene on the air, or, while a transition runs (`mix`: its
+/// kind and progress), the two scenes each on their own canvas (`tex[1]`, `tex[2]`) mixed into it.
+#[allow(clippy::too_many_arguments)]
+fn render_output(
+    gl: &mut GlContext,
+    current: &[(Layer, usize)],
+    incoming: Incoming<'_>,
+    frames: &[TickFrame],
+    tex: [u32; 3],
+    out: Output,
+    main: (u32, u32),
+) -> Result<(), String> {
+    let (w, h) = (out.width, out.height);
+    match incoming {
+        None => render(gl, current, frames, tex[0], out, main),
+        Some((next, None)) => render(gl, next, frames, tex[0], out, main),
+        Some((next, Some((t, a)))) => {
+            render(gl, current, frames, tex[1], out, main)?;
+            render(gl, next, frames, tex[2], out, main)?;
+            gl.clear(tex[0], w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
+            for (new, part, place, alpha) in transition_draws(t, a, w, h).into_iter().flatten() {
+                let src = if new { tex[2] } else { tex[1] };
+                gl.draw_layer(src, w, h, Some(part), tex[0], w, h, place, alpha, &LayerEffects::NONE).map_err(|e| e.0)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// A capture's person mask as the compositor holds it: its texture and the mask it holds.
@@ -1155,12 +1241,12 @@ impl Scratch {
     }
 }
 
-/// The compositor's loop: the encoder's side learns the canvas's format, then gets a canvas every frame until `stop`
-/// (the scene on the air; during a transition, the two scenes mixed).
+/// The compositor's loop: the encoder's side learns the scene's canvas's format, then gets the canvases of every output
+/// (`outputs`: the scene's own first, then its other formats) every frame until `stop` (the scene on the air; during a
+/// transition, the two scenes mixed, at the same point in every format).
 #[allow(clippy::too_many_arguments)]
 fn compose(
-    w: u32,
-    h: u32,
+    outputs: &[Output],
     shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>,
     retired: &Mutex<Vec<u32>>,
     program: &Mutex<Arc<Program>>,
@@ -1169,10 +1255,13 @@ fn compose(
     stop: &AtomicBool,
     frames: &AtomicU64,
 ) {
-    sink.format(&StreamFormat { width: w, height: h, fourcc: fourcc::XRGB8888, modifier: None });
+    let main = (outputs[0].width, outputs[0].height);
+    sink.format(&StreamFormat { width: main.0, height: main.1, fourcc: fourcc::XRGB8888, modifier: None });
     let step = 1_000_000_000 / u64::from(fps.clamp(1, 240));
-    // the canvas handed to the encoder, and the two scenes' own during a transition
-    let mut canvases: [Option<u32>; 3] = [None; 3];
+    // per output: the canvas handed on, and the two scenes' own during a transition (made on first use)
+    let mut canvases: [[Option<u32>; 3]; 3] = [[None; 3]; 3];
+    // what is handed on each tick (an output not drawn keeps id 0)
+    let mut handed = [TextureFrame { id: 0, width: 0, height: 0 }; 3];
     let mut scratch = Scratch::new();
     let mut next = monotonic_ns();
     while !stop.load(Ordering::Acquire) {
@@ -1190,6 +1279,12 @@ fn compose(
         // the program on the air, held (not copied) for this tick
         let p = Arc::clone(&lock(program));
         scratch.sync_slots(shared);
+        // the formats drawn this tick (asked before the context is borrowed)
+        let mut drawn_formats = [false; 3];
+        for (d, o) in drawn_formats.iter_mut().zip(outputs) {
+            *d = sink.draws(o.format);
+        }
+        sink.tick_begins();
         let Some(gl) = sink.gl() else {
             sink.failed(tr("The scene has no GPU context"));
             return;
@@ -1198,11 +1293,8 @@ fn compose(
         for t in lock(retired).drain(..) {
             gl.delete_texture(t);
         }
-        let mut tex = [0u32; 3];
-        for (t, c) in tex.iter_mut().zip(canvases.iter_mut()) {
-            *t = *c.get_or_insert_with(|| gl.create_texture(w, h));
-        }
-        // every capture used now gives its newest frame once (a source in both scenes is read once)
+        // every capture used now gives its newest frame once (a source in both scenes is read once, whatever the
+        // formats drawn from it)
         let Scratch { slots, used, this_tick, released, masks } = &mut scratch;
         used.clear();
         used.extend(p.current.iter().chain(p.next.iter().flat_map(|(n, _, _)| n.iter())).map(|(_, i)| *i));
@@ -1240,8 +1332,9 @@ fn compose(
             let person = seg.and_then(|s| person_texture(gl, masks, i, &s));
             this_tick.push((i, buf, person));
         }
-        let drawn = match &p.next {
-            None => render(gl, &p.current, this_tick, tex[0], w, h),
+        // a transition's point, once for every format (they show the same moment of it), and its end
+        let incoming = match &p.next {
+            None => None,
             Some((incoming, t, began)) => {
                 let a = transition_progress(*t, now.saturating_sub(*began));
                 if a >= 1.0 {
@@ -1251,21 +1344,28 @@ fn compose(
                         *g = Arc::new(Program { current: incoming.clone(), next: None, generation: p.generation });
                     }
                     drop(g);
-                    render(gl, incoming, this_tick, tex[0], w, h)
+                    Some((&incoming[..], None))
                 } else {
-                    render(gl, &p.current, this_tick, tex[1], w, h)
-                        .and_then(|_| render(gl, incoming, this_tick, tex[2], w, h))
-                        .and_then(|_| gl.clear(tex[0], w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0))
-                        .and_then(|_| {
-                            for (new, part, place, alpha) in transition_draws(*t, a, w, h).into_iter().flatten() {
-                                let src = if new { tex[2] } else { tex[1] };
-                                gl.draw_layer(src, w, h, Some(part), tex[0], w, h, place, alpha, &LayerEffects::NONE).map_err(|e| e.0)?;
-                            }
-                            Ok(())
-                        })
+                    Some((&incoming[..], Some((*t, a))))
                 }
             }
         };
+        let mut drawn = Ok(());
+        for (k, out) in outputs.iter().enumerate() {
+            if !drawn_formats[k] {
+                handed[k] = TextureFrame { id: 0, width: out.width, height: out.height };
+                continue;
+            }
+            let mut tex = [0u32; 3];
+            for (t, c) in tex.iter_mut().zip(canvases[k].iter_mut()) {
+                *t = *c.get_or_insert_with(|| gl.create_texture(out.width, out.height));
+            }
+            drawn = render_output(gl, &p.current, incoming, this_tick, tex, *out, main);
+            if drawn.is_err() {
+                break;
+            }
+            handed[k] = TextureFrame { id: tex[0], width: out.width, height: out.height };
+        }
         if let Err(e) = drawn {
             sink.failed(&e);
             return;
@@ -1279,7 +1379,7 @@ fn compose(
             }
         }
         drop(p);
-        sink.frame(&VideoFrame::Texture(TextureFrame { id: tex[0], width: w, height: h }), now);
+        sink.canvases(&handed[..outputs.len()], now);
         frames.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(gl) = sink.gl() {
@@ -1673,6 +1773,106 @@ mod tests {
         let bad = write("bad.kci", 4, 4, &[0; 8]);
         let e = capture.switch(&Scene { width: 64, height: 32, layers: vec![picture(&bad)] }, Transition::Cut).unwrap_err();
         assert_eq!(e, trf("The picture {name} is not as long as its size says", &[("name", "bad.kci".into())]));
+        capture.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A canvas read back: its width, height and BGRA pixels.
+    type Canvas = (u32, u32, Vec<u8>);
+
+    /// The compositor's side of a test of several formats: every canvas of a tick read back into memory, each its own.
+    struct ReadBackAll {
+        gl: GlContext,
+        out: Arc<Mutex<Vec<Canvas>>>,
+        ticks: Arc<AtomicU64>,
+    }
+
+    impl VideoSink for ReadBackAll {
+        fn format(&mut self, _f: &StreamFormat) {}
+        fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) {}
+    }
+
+    impl SceneSink for ReadBackAll {
+        fn gl(&mut self) -> Option<&mut GlContext> {
+            Some(&mut self.gl)
+        }
+
+        fn canvases(&mut self, canvases: &[TextureFrame], _now_ns: u64) {
+            let mut all = lock(&self.out);
+            all.resize_with(canvases.len(), || (0, 0, Vec::new()));
+            for (c, o) in canvases.iter().zip(all.iter_mut()) {
+                self.gl.read_bgra(c.id, c.width, c.height, &mut o.2);
+                (o.0, o.1) = (c.width, c.height);
+            }
+            self.ticks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// On the GPU (skipped where there is none), with no screen at all: one recording's three formats drawn every tick
+    /// from the same pictures, each layer where its format puts it (its own place, or the 16:9 canvas fitted), and a
+    /// switch seen in all three at once.
+    #[test]
+    fn each_format_is_drawn_from_the_same_frames_with_its_own_layout() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-formats", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, rgba: [u8; 4]| {
+            let p = dir.join(name);
+            std::fs::write(&p, cast_core::picture::encode(4, 4, &rgba.repeat(16))).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            p
+        };
+        let (red, blue) = (write("red.kci", [255, 0, 0, 255]), write("blue.kci", [0, 0, 255, 255]));
+        let r = |x, y, w, h| Rect { x, y, width: w, height: h };
+        let red_layer = Layer::plain(Source::Image { path: red.clone() }, r(0, 0, 64, 32));
+        // the blue one: the right half in 16:9, the top of the 9:16 of its own, fitted in 1:1
+        let blue_layer = Layer {
+            places: FormatPlaces { vertical: Some(r(0, 0, 1080, 400)), square: None },
+            ..Layer::plain(Source::Image { path: blue.clone() }, r(32, 0, 32, 32))
+        };
+        let both = Scene { width: 64, height: 32, layers: vec![red_layer.clone(), blue_layer] };
+        let out: Arc<Mutex<Vec<Canvas>>> = Arc::default();
+        let ticks = Arc::new(AtomicU64::new(0));
+        let (o2, t2) = (out.clone(), ticks.clone());
+        let all = Format::Landscape.bit() | Format::Vertical.bit() | Format::Square.bit();
+        let mut capture = match SceneCapture::start_formats(both, all, None, Approved::default(), 0, 30, LostSources::default(), move |gl| {
+            Ok(Box::new(ReadBackAll { gl, out: o2, ticks: t2 }) as Box<dyn SceneSink>)
+        }) {
+            Ok(c) => c,
+            Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let after = |since: u64| {
+            let t = std::time::Instant::now();
+            while ticks.load(Ordering::Relaxed) < since + 2 && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            lock(&out).clone()
+        };
+        // (blue, red) at a point of a canvas
+        let px = |c: &Canvas, x: u32, y: u32| {
+            let i = ((y * c.0 + x) * 4) as usize;
+            (c.2[i], c.2[i + 2])
+        };
+        let canvases = after(0);
+        assert_eq!(canvases.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), [(64, 32), (1080, 1920), (1080, 1080)], "a canvas per format");
+        let (wide, tall, square) = (&canvases[0], &canvases[1], &canvases[2]);
+        assert_eq!((px(wide, 8, 16), px(wide, 48, 16)), ((0, 255), (255, 0)), "16:9: red left, blue right");
+        assert_eq!(px(tall, 540, 200), (255, 0), "9:16: blue at the top, its own place");
+        assert_eq!(px(tall, 200, 900), (0, 255), "9:16: the red fitted in the middle band");
+        assert_eq!(px(tall, 540, 1700), (0, 0), "9:16: nothing under the band");
+        assert_eq!((px(square, 270, 540), px(square, 810, 540)), ((0, 255), (255, 0)), "1:1: the 16:9 fitted");
+        assert_eq!(px(square, 540, 100), (0, 0), "1:1: nothing over the band");
+        // a switch shows in every format at once
+        capture.switch(&Scene { width: 64, height: 32, layers: vec![red_layer] }, Transition::Cut).unwrap();
+        let canvases = after(ticks.load(Ordering::Relaxed));
+        assert_eq!(px(&canvases[0], 48, 16), (0, 255));
+        assert_eq!(px(&canvases[1], 540, 200), (0, 0), "9:16: the blue one is gone with the switch");
+        assert_eq!(px(&canvases[2], 810, 540), (0, 255), "1:1: the red one fitted alone");
+        assert_eq!(capture.slots.len(), 2, "each picture read once, whatever the formats");
         capture.stop();
         std::fs::remove_dir_all(&dir).unwrap();
     }

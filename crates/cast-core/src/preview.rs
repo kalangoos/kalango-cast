@@ -4,19 +4,24 @@
 //!
 //! Layout: a 64-byte header, then the pixels (BGRA, `stride` bytes per row). The header holds a sequence number that is
 //! odd while a frame is being written (a reader that sees it change retries: never a torn picture), the frame's size
-//! and stride, when it was written, and until when the app wants frames (the engine writes none when nobody looks).
+//! and stride, when it was written, until when the app wants frames (the engine writes none when nobody looks), and
+//! what the frame holds: one picture, or a scene's formats side by side ([`atlas`]: the 16:9 one, then 9:16, then 1:1,
+//! each at the size the app shows it).
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The largest picture (it is scaled down to fit, keeping the aspect ratio).
+/// The largest single picture (it is scaled down to fit, keeping the aspect ratio).
 pub const MAX_W: u32 = 960;
 pub const MAX_H: u32 = 540;
+/// The largest frame the region holds: a single picture, or the formats of a scene side by side ([`atlas`]).
+pub const REGION_W: u32 = 1280;
+pub const REGION_H: u32 = 540;
 const HEADER: usize = 64;
 /// The region's size.
-pub const SIZE: usize = HEADER + MAX_W as usize * MAX_H as usize * 4;
+pub const SIZE: usize = HEADER + REGION_W as usize * REGION_H as usize * 4;
 
 // header offsets (all naturally aligned)
 const SEQ: usize = 0;
@@ -25,6 +30,7 @@ const HEIGHT: usize = 12;
 const STRIDE: usize = 16;
 const WRITTEN_NS: usize = 24;
 const WANTED_UNTIL_NS: usize = 32;
+const LAYOUT: usize = 40;
 
 /// The shared region, mapped in this process.
 pub struct Shared {
@@ -112,11 +118,17 @@ impl Shared {
         self.u64_at(WANTED_UNTIL_NS).load(Ordering::Acquire) > now_ns
     }
 
-    /// Writes a frame of `width`×`height` BGRA pixels (rows `stride` bytes apart in `pixels`), written at `now_ns`.
-    /// Larger than [`MAX_W`]×[`MAX_H`]: not written.
+    /// Writes a picture of `width`×`height` BGRA pixels (rows `stride` bytes apart in `pixels`), written at `now_ns`.
+    /// Larger than the region ([`REGION_W`]×[`REGION_H`]): not written.
     pub fn write(&self, width: u32, height: u32, stride: usize, pixels: &[u8], now_ns: u64) -> bool {
+        self.write_parts(width, height, stride, pixels, now_ns, 0)
+    }
+
+    /// As [`Shared::write`], for a frame of a scene's formats side by side, `layout` the set of them (laid out by
+    /// [`atlas`]; 0: a single picture).
+    pub fn write_parts(&self, width: u32, height: u32, stride: usize, pixels: &[u8], now_ns: u64, layout: crate::FormatSet) -> bool {
         let row = width as usize * 4;
-        if width == 0 || height == 0 || width > MAX_W || height > MAX_H || stride < row || pixels.len() < stride * (height as usize - 1) + row {
+        if width == 0 || height == 0 || width > REGION_W || height > REGION_H || stride < row || pixels.len() < stride * (height as usize - 1) + row {
             return false;
         }
         let seq = self.u64_at(SEQ);
@@ -125,7 +137,7 @@ impl Shared {
         seq.store(s | 1, Ordering::Release);
         std::sync::atomic::fence(Ordering::Release);
         for y in 0..height as usize {
-            // SAFETY: the row fits the region (height ≤ MAX_H, row ≤ MAX_W × 4, checked above); `pixels` holds it
+            // SAFETY: the row fits the region (height ≤ REGION_H, row ≤ REGION_W × 4, checked above); `pixels` holds it
             unsafe {
                 std::ptr::copy_nonoverlapping(pixels.as_ptr().add(y * stride), self.map.as_ptr().add(HEADER + y * row), row);
             }
@@ -134,6 +146,7 @@ impl Shared {
         self.u32_at(HEIGHT).store(height, Ordering::Relaxed);
         self.u32_at(STRIDE).store(row as u32, Ordering::Relaxed);
         self.u64_at(WRITTEN_NS).store(now_ns, Ordering::Relaxed);
+        self.u32_at(LAYOUT).store(layout, Ordering::Relaxed);
         seq.store((s | 1) + 1, Ordering::Release);
         true
     }
@@ -154,16 +167,17 @@ impl Shared {
                 self.u32_at(STRIDE).load(Ordering::Relaxed),
             );
             let written_ns = self.u64_at(WRITTEN_NS).load(Ordering::Relaxed);
-            if w == 0 || h == 0 || w > MAX_W || h > MAX_H || stride as usize != w as usize * 4 {
+            let layout = self.u32_at(LAYOUT).load(Ordering::Relaxed);
+            if w == 0 || h == 0 || w > REGION_W || h > REGION_H || stride as usize != w as usize * 4 {
                 return None;
             }
             let len = stride as usize * h as usize;
             out.resize(len, 0);
-            // SAFETY: `len` ≤ MAX_W × MAX_H × 4, inside the region after the header
+            // SAFETY: `len` ≤ REGION_W × REGION_H × 4, inside the region after the header
             unsafe { std::ptr::copy_nonoverlapping(self.map.as_ptr().add(HEADER), out.as_mut_ptr(), len) };
             std::sync::atomic::fence(Ordering::Acquire);
             if seq.load(Ordering::Acquire) == before {
-                return Some(Frame { seq: before, width: w, height: h, stride, written_ns });
+                return Some(Frame { seq: before, width: w, height: h, stride, written_ns, layout });
             }
         }
         None
@@ -191,6 +205,27 @@ pub struct Frame {
     pub height: u32,
     pub stride: u32,
     pub written_ns: u64,
+    /// The formats side by side in it ([`atlas`]); 0: a single picture.
+    pub layout: crate::FormatSet,
+}
+
+/// The parts of a frame of a scene's formats side by side, as the app shows them: the 16:9 one (768 × 432), then 9:16
+/// (244 × 432), then 1:1 (268 × 268), left to right from the top, each only when in `formats`. Returns the frame's size
+/// and each format's part (by [`crate::Format::index`]); it always fits the region.
+pub fn atlas(formats: crate::FormatSet) -> (u32, u32, [Option<crate::Rect>; 3]) {
+    let mut parts = [None; 3];
+    let (mut x, mut h) = (0, 0);
+    for f in crate::formats::formats_of(formats) {
+        let (pw, ph) = match f {
+            crate::Format::Landscape => (768, 432),
+            crate::Format::Vertical => (244, 432),
+            crate::Format::Square => (268, 268),
+        };
+        parts[f.index()] = Some(crate::Rect { x, y: 0, width: pw, height: ph });
+        x += pw;
+        h = h.max(ph);
+    }
+    (x, h, parts)
 }
 
 /// The size a `width`×`height` picture is scaled to (fits [`MAX_W`]×[`MAX_H`], keeps the aspect ratio, even sizes).
@@ -239,7 +274,14 @@ mod tests {
         assert_eq!((f.width, f.height, f.stride, f.written_ns), (64, 36, 256, 7));
         assert_eq!(out, px);
         assert!(f.seq > 0 && f.seq % 2 == 0);
-        assert!(!s.write(MAX_W + 2, 10, (MAX_W as usize + 2) * 4, &vec![0; (MAX_W as usize + 2) * 40], 8), "too big");
+        assert_eq!(f.layout, 0, "a single picture");
+        assert!(!s.write(REGION_W + 2, 10, (REGION_W as usize + 2) * 4, &vec![0; (REGION_W as usize + 2) * 40], 8), "too big");
+        // a scene's formats side by side: what they are comes with the frame
+        let all = crate::Format::Landscape.bit() | crate::Format::Vertical.bit() | crate::Format::Square.bit();
+        let (w, h, _) = atlas(all);
+        assert!(s.write_parts(w, h, w as usize * 4, &vec![7; (w * h * 4) as usize], 9, all));
+        let f = app.read(&mut out).unwrap();
+        assert_eq!((f.width, f.height, f.layout), (w, h, all));
         // wanted only while the app says so
         assert!(!s.wanted(100));
         app.want_until(200);
@@ -250,6 +292,21 @@ mod tests {
         let f = std::fs::File::open(&path).unwrap();
         assert!(Shared::from_fd(OwnedFd::from(f)).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_scenes_formats_side_by_side_fit_the_region_at_the_apps_sizes() {
+        use crate::{Format, Rect};
+        let all = Format::Landscape.bit() | Format::Vertical.bit() | Format::Square.bit();
+        let (w, h, parts) = atlas(all);
+        assert_eq!((w, h), (1280, 432));
+        assert!(w <= REGION_W && h <= REGION_H);
+        assert_eq!(parts[0], Some(Rect { x: 0, y: 0, width: 768, height: 432 }));
+        assert_eq!(parts[1], Some(Rect { x: 768, y: 0, width: 244, height: 432 }));
+        assert_eq!(parts[2], Some(Rect { x: 1012, y: 0, width: 268, height: 268 }));
+        // only the ones asked for, packed
+        let (w, h, parts) = atlas(Format::Landscape.bit() | Format::Square.bit());
+        assert_eq!((w, h, parts[1], parts[2]), (1036, 432, None, Some(Rect { x: 768, y: 0, width: 268, height: 268 })));
     }
 
     #[test]

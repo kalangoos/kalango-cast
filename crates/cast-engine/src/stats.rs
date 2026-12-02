@@ -68,6 +68,45 @@ impl Counters {
     }
 }
 
+/// Counters of one of a recording's files of another format (9:16, 1:1): written by its encoder (on the compositor's
+/// thread) and by the writer's thread.
+#[derive(Default)]
+pub struct OutputCounters {
+    pub frames: AtomicU64,
+    /// Frames that failed to encode or that the writer had no room for.
+    pub dropped: AtomicU64,
+    pub video_bytes: AtomicU64,
+    pub encode_ns_sum: AtomicU64,
+    /// Its encoder's name and its size, once the encoder opened.
+    pub opened: Mutex<Option<(String, u32, u32)>>,
+    /// Why it is not, or no longer, recorded (its encoder could not open, its file could not be written): the main
+    /// recording goes on.
+    pub error: Mutex<Option<String>>,
+    /// Something to say that does not stop it (it is encoded by another encoder than the main one's).
+    pub warning: Mutex<Option<String>>,
+}
+
+/// One of a recording's files, as `record.status` tells it: the main one first, then each other format's.
+#[derive(Clone, Debug, Serialize)]
+pub struct OutputStatus {
+    pub format: cast_core::Format,
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub encoder: String,
+    /// It is being written now.
+    pub recording: bool,
+    pub frames: u64,
+    pub dropped: u64,
+    /// Its picture and its sound, over the recording's length.
+    pub bitrate_kbps: f64,
+    pub encode_ms_avg: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 /// A lock that a panicking thread left poisoned still gives its data: a capture thread's panic must not hide the
 /// recording's state (its error, its counters) from the status and the stop.
 pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -135,6 +174,8 @@ pub struct Status {
     /// A scene recording's sources whose background a layer on the air blurs, and how their person masks go (how many,
     /// how long one takes, how many a second). Empty otherwise.
     pub background_blur: Vec<crate::scene::BlurStatus>,
+    /// Each file the recording writes: the main one, then each other format's (9:16, 1:1) with its own numbers.
+    pub outputs: Vec<OutputStatus>,
 }
 
 /// This process's CPU time (user + system), ns.

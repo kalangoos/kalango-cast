@@ -1,6 +1,7 @@
 //! The scene compositor's frame, on the GPU (skipped where there is none), with no screen at all: eight picture layers
 //! of 1920 × 1080 over a 1920 × 1080 canvas. A steady frame allocates nothing on the compositor's thread, nor does a
-//! frame of a transition (the house rule: no allocation per frame in the hot path). The same with the background
+//! frame of a transition (the house rule: no allocation per frame in the hot path), with one format or three (16:9,
+//! 9:16, 1:1, each its own layout of the eight layers; `frame_cost` adds the GPU's time per frame). The same with the background
 //! blur on: a program's test camera of 1920 × 1080 (a gst `videotestsrc` as a PipeWire node; skipped without gst or
 //! PipeWire; never a real camera), its layer blurred, the person masks coming in. By hand
 //! (`cargo test --release -p cast-engine --test scene_frame -- --ignored --nocapture`): what a frame costs the
@@ -14,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cast_capture::video::{StreamFormat, VideoSink};
-use cast_core::{Rect, Source, VideoFrame};
+use cast_core::{Format, FormatPlaces, FormatSet, Rect, Source, VideoFrame};
 use cast_encode::GlContext;
 use cast_engine::scene::{Approved, BackgroundBlur, BlurStatus, Layer, LostSources, Scene, SceneCapture, SceneSink, Transition};
 
@@ -67,33 +68,61 @@ fn thread_cpu_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-/// Frames as the compositor's thread lived them: (allocations, CPU ns) since the frame before.
-type Frames = Vec<(u64, u64)>;
+/// Frames as the compositor's thread lived them: (allocations, CPU ns) since the frame before, and the GPU's time for
+/// the frame's draws (ns; 0 when not measured).
+type Frames = Vec<(u64, u64, u64)>;
 type Ticks = Arc<Mutex<Frames>>;
 
-/// The compositor's side of the test: notes what each frame cost its thread, nothing else.
+/// The compositor's side of the test: notes what each frame cost its thread (and, when `gpu`, the GPU), nothing else.
 struct Probe {
     gl: GlContext,
     last: Option<(u64, u64)>,
     ticks: Ticks,
+    /// GPU time stamps at the start of the tick being drawn, and of the tick before (start, end), read a tick late so
+    /// nothing waits for the GPU.
+    gpu: bool,
+    began: Option<u32>,
+    pending: Option<(u32, u32)>,
 }
 
 impl VideoSink for Probe {
     fn format(&mut self, _f: &StreamFormat) {}
 
-    fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) {
-        let (allocs, cpu) = (ALLOCS.with(Cell::get), thread_cpu_ns());
-        if let Some((a, c)) = self.last {
-            // room for every frame was made up front: the push itself allocates nothing
-            self.ticks.lock().unwrap().push((allocs - a, cpu - c));
-        }
-        self.last = Some((ALLOCS.with(Cell::get), thread_cpu_ns()));
-    }
+    fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) {}
 }
 
 impl SceneSink for Probe {
     fn gl(&mut self) -> Option<&mut GlContext> {
         Some(&mut self.gl)
+    }
+
+    fn tick_begins(&mut self) {
+        if self.gpu {
+            self.began = Some(self.gl.timestamp());
+            // submitted now: the stamp is the tick's start, not whenever the driver sends its commands
+            self.gl.flush();
+        }
+    }
+
+    fn canvases(&mut self, _canvases: &[cast_core::TextureFrame], _now_ns: u64) {
+        let gpu_ns = match (self.pending.take(), self.began.take()) {
+            (last, Some(b)) => {
+                let end = self.gl.timestamp();
+                self.gl.flush();
+                self.pending = Some((b, end));
+                last.map_or(0, |(s, e)| {
+                    let (s, e) = (self.gl.timestamp_ns(s), self.gl.timestamp_ns(e));
+                    e.saturating_sub(s)
+                })
+            }
+            _ => 0,
+        };
+        let (allocs, cpu) = (ALLOCS.with(Cell::get), thread_cpu_ns());
+        if let Some((a, c)) = self.last {
+            // room for every frame was made up front: the push itself allocates nothing
+            self.ticks.lock().unwrap().push((allocs - a, cpu - c, gpu_ns));
+        }
+        self.last = Some((ALLOCS.with(Cell::get), thread_cpu_ns()));
     }
 }
 
@@ -112,27 +141,34 @@ fn pictures(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The eight pictures, a little apart; in 9:16 and 1:1 each also has a place of its own (stacked down the canvas), so
+/// every format draws all eight at a size of its own.
 fn scene(pics: &[PathBuf], shift: u32) -> Scene {
     let layers = pics
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let place = Rect { x: (i as u32 * 8 + shift) % 64, y: 0, width: 1920, height: 1080 };
-            Layer { opacity: 0.9, ..Layer::plain(Source::Image { path: p.clone() }, place) }
+            let i = i as u32;
+            let place = Rect { x: (i * 8 + shift) % 64, y: 0, width: 1920, height: 1080 };
+            let places = FormatPlaces {
+                vertical: Some(Rect { x: shift % 64, y: i * 240, width: 1080, height: 608 }),
+                square: Some(Rect { x: i * 8 + shift % 64, y: i * 135, width: 960, height: 540 }),
+            };
+            Layer { opacity: 0.9, places, ..Layer::plain(Source::Image { path: p.clone() }, place) }
         })
         .collect();
     Scene { width: 1920, height: 1080, layers }
 }
 
-/// Runs the compositor at `fps` over the eight layers: (the steady frames, the frames of a fade to another
-/// arrangement of them). None where there is no GPU.
-fn run(fps: u32, steady: usize, name: &str) -> Option<(Frames, Frames)> {
+/// Runs the compositor at `fps` over the eight layers in `formats` (with the GPU's time measured when `gpu`): (the
+/// steady frames, the frames of a fade to another arrangement of them). None where there is no GPU.
+fn run(fps: u32, steady: usize, name: &str, formats: FormatSet, gpu: bool) -> Option<(Frames, Frames)> {
     let dir = std::env::temp_dir().join(format!("kalango-cast-scene-frame-{}-{name}", std::process::id()));
     let pics = pictures(&dir);
     let ticks: Ticks = Arc::new(Mutex::new(Vec::with_capacity(100_000)));
     let t2 = ticks.clone();
-    let start = SceneCapture::start(scene(&pics, 0), None, Approved::default(), 0, fps, LostSources::default(), move |gl| {
-        Ok(Box::new(Probe { gl, last: None, ticks: t2 }) as Box<dyn SceneSink>)
+    let start = SceneCapture::start_formats(scene(&pics, 0), formats, None, Approved::default(), 0, fps, LostSources::default(), move |gl| {
+        Ok(Box::new(Probe { gl, last: None, ticks: t2, gpu, began: None, pending: None }) as Box<dyn SceneSink>)
     });
     let mut capture = match start {
         Ok(c) => c,
@@ -164,32 +200,53 @@ fn run(fps: u32, steady: usize, name: &str) -> Option<(Frames, Frames)> {
     Some((steady_ticks, fade_ticks))
 }
 
+const ALL_FORMATS: FormatSet = 0b111;
+
 #[test]
 fn a_steady_frame_and_a_transitions_frame_allocate_nothing() {
-    let Some((steady, fade)) = run(120, 240, "alloc") else { return };
-    let allocs: Vec<u64> = steady.iter().map(|(a, _)| *a).collect();
+    let Some((steady, fade)) = run(120, 240, "alloc", Format::Landscape.bit(), false) else { return };
+    let allocs: Vec<u64> = steady.iter().map(|(a, _, _)| *a).collect();
     assert!(allocs.iter().all(|a| *a == 0), "allocations per steady frame: {allocs:?}");
-    let allocs: Vec<u64> = fade.iter().map(|(a, _)| *a).collect();
+    let allocs: Vec<u64> = fade.iter().map(|(a, _, _)| *a).collect();
     assert!(allocs.iter().all(|a| *a == 0), "allocations per frame of a fade: {allocs:?}");
 }
 
+/// The three formats at once (16:9, 9:16 and 1:1, each with its own layout of the eight layers): no allocation either.
+#[test]
+fn three_formats_a_frame_allocate_nothing() {
+    let Some((steady, fade)) = run(120, 240, "alloc-formats", ALL_FORMATS, false) else { return };
+    let allocs: Vec<u64> = steady.iter().map(|(a, _, _)| *a).collect();
+    assert!(allocs.iter().all(|a| *a == 0), "allocations per steady frame of three formats: {allocs:?}");
+    let allocs: Vec<u64> = fade.iter().map(|(a, _, _)| *a).collect();
+    assert!(allocs.iter().all(|a| *a == 0), "allocations per frame of a fade in three formats: {allocs:?}");
+}
+
+/// What a frame costs with 1, 2 and 3 formats (8 layers of 1080p): the compositor thread's CPU and the GPU's time for
+/// its draws, both as percentiles.
 #[test]
 #[ignore]
 fn frame_cost() {
-    let Some((steady, fade)) = run(240, 2400, "cost") else { return };
-    for (what, t) in [("steady", &steady), ("fade", &fade)] {
-        let n = t.len() as f64;
-        let allocs: u64 = t.iter().map(|(a, _)| a).sum();
-        let mut cpu: Vec<u64> = t.iter().map(|(_, c)| *c).collect();
-        cpu.sort_unstable();
-        let avg = cpu.iter().sum::<u64>() as f64 / n / 1e3;
-        let p50 = cpu[cpu.len() / 2] as f64 / 1e3;
-        let p99 = cpu[cpu.len() * 99 / 100] as f64 / 1e3;
-        eprintln!(
-            "8 picture layers 1080p, {what}, {} frames: {:.2} allocations per frame, compositor CPU {avg:.1} µs avg, {p50:.1} µs p50, {p99:.1} µs p99 per frame",
-            t.len(),
-            allocs as f64 / n,
-        );
+    let v = Format::Landscape.bit() | Format::Vertical.bit();
+    for (formats, name) in [(Format::Landscape.bit(), "16:9"), (v, "16:9 + 9:16"), (ALL_FORMATS, "16:9 + 9:16 + 1:1")] {
+        let Some((steady, fade)) = run(60, 1200, "cost", formats, true) else { return };
+        for (what, t) in [("steady", &steady), ("fade", &fade)] {
+            let n = t.len() as f64;
+            let allocs: u64 = t.iter().map(|(a, _, _)| a).sum();
+            let pct = |mut v: Vec<u64>| {
+                v.sort_unstable();
+                (v.iter().sum::<u64>() as f64 / n / 1e3, v[v.len() / 2] as f64 / 1e3, v[v.len() * 99 / 100] as f64 / 1e3)
+            };
+            let (avg, p50, p99) = pct(t.iter().map(|(_, c, _)| *c).collect());
+            let (gavg, g50, g99) = pct(t.iter().map(|(_, _, g)| *g).collect());
+            eprintln!(
+                "{name}, 8 picture layers 1080p, {what}, {} frames: {:.2} allocations per frame, compositor CPU {avg:.1} µs avg, {p50:.1} µs p50, {p99:.1} µs p99; GPU {:.3} ms avg, {:.3} ms p50, {:.3} ms p99 per frame",
+                t.len(),
+                allocs as f64 / n,
+                gavg / 1e3,
+                g50 / 1e3,
+                g99 / 1e3,
+            );
+        }
     }
 }
 
@@ -264,7 +321,7 @@ fn run_camera(fps: u32, steady: usize, layers: usize, blur: bool) -> Option<(Fra
     let t2 = ticks.clone();
     let approved = Approved { windows: vec![], cameras: vec![(cam.node.clone(), cam.serial)] };
     let start = SceneCapture::start(camera_scene(&cam, layers, blur), None, approved, 0, fps, LostSources::default(), move |gl| {
-        Ok(Box::new(Probe { gl, last: None, ticks: t2 }) as Box<dyn SceneSink>)
+        Ok(Box::new(Probe { gl, last: None, ticks: t2, gpu: false, began: None, pending: None }) as Box<dyn SceneSink>)
     });
     let mut capture = match start {
         Ok(c) => c,
@@ -294,7 +351,7 @@ fn run_camera(fps: u32, steady: usize, layers: usize, blur: bool) -> Option<(Fra
 #[test]
 fn a_blurred_cameras_steady_frame_allocates_nothing() {
     let Some((steady, status)) = run_camera(60, 180, 1, true) else { return };
-    let allocs: Vec<u64> = steady.iter().map(|(a, _)| *a).collect();
+    let allocs: Vec<u64> = steady.iter().map(|(a, _, _)| *a).collect();
     assert!(allocs.iter().all(|a| *a == 0), "allocations per steady frame with the blur on: {allocs:?}");
     // one source, one segmentation, at its pace
     assert_eq!(status.len(), 1, "{status:?}");
@@ -308,8 +365,8 @@ fn blur_frame_cost() {
     for (layers, blur) in [(1, false), (1, true), (8, false), (8, true), (1, false), (1, true), (8, false), (8, true)] {
         let Some((t, status)) = run_camera(120, 1200, layers, blur) else { return };
         let n = t.len() as f64;
-        let allocs: u64 = t.iter().map(|(a, _)| a).sum();
-        let mut cpu: Vec<u64> = t.iter().map(|(_, c)| *c).collect();
+        let allocs: u64 = t.iter().map(|(a, _, _)| a).sum();
+        let mut cpu: Vec<u64> = t.iter().map(|(_, c, _)| *c).collect();
         cpu.sort_unstable();
         let avg = cpu.iter().sum::<u64>() as f64 / n / 1e3;
         let p50 = cpu[cpu.len() / 2] as f64 / 1e3;

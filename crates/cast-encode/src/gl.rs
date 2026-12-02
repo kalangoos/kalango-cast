@@ -97,6 +97,8 @@ const GL_STREAM_READ: GLenum = 0x88E1;
 const GL_MAP_READ_BIT: u32 = 0x0001;
 const GL_SYNC_FLUSH_COMMANDS_BIT: u32 = 0x0001;
 const GL_ALREADY_SIGNALED: GLenum = 0x911A;
+const GL_TIMESTAMP: GLenum = 0x8E28;
+const GL_QUERY_RESULT: GLenum = 0x8866;
 const GL_CONDITION_SATISFIED: GLenum = 0x911C;
 
 /// Loads a function pointer type from a library by name; None if missing.
@@ -188,6 +190,11 @@ struct Gl {
     BufferData: unsafe extern "C" fn(GLenum, isize, *const c_void, GLenum),
     MapBufferRange: unsafe extern "C" fn(GLenum, isize, isize, u32) -> *mut c_void,
     UnmapBuffer: unsafe extern "C" fn(GLenum) -> u8,
+    // GPU time stamps (a benchmark's measure; GL 3.3 core)
+    GenQueries: unsafe extern "C" fn(GLsizei, *mut GLuint),
+    DeleteQueries: unsafe extern "C" fn(GLsizei, *const GLuint),
+    QueryCounter: unsafe extern "C" fn(GLuint, GLenum),
+    GetQueryObjectui64v: unsafe extern "C" fn(GLuint, GLenum, *mut u64),
 }
 
 /// The handles another thread needs to make a context that shares this one's textures (EGL handles are not tied to a
@@ -266,9 +273,9 @@ struct BlurTarget {
     fb: GLuint,
 }
 
-/// At most this many sizes of blur targets are kept (one per blurred layer of a scene, whose sizes rarely change); a
-/// new size past it takes the oldest one's place.
-const BLUR_TARGETS: usize = 8;
+/// At most this many sizes of blur targets are kept (one per blurred layer of a scene and format it is drawn in: eight
+/// layers in three formats, whose sizes rarely change); a new size past it takes the oldest one's place.
+const BLUR_TARGETS: usize = 24;
 
 /// A frame shrunk on the GPU (halvings, each a box filter), read back into a pixel buffer without waiting: the
 /// textures of each step (the last of the target size), the buffer, and the fence of a read back under way.
@@ -647,6 +654,8 @@ pub struct GlContext {
     shrink: Option<Shrink>,
     /// This context counts as one of the display's users (see [`start_display`]); a shared one leaves it to its root.
     owns_display: bool,
+    /// Another handle on a context someone else owns ([`GlContext::alias`]): dropping it leaves the context alone.
+    alias: bool,
 }
 
 /// GL could not be set up, or a frame could not be imported.
@@ -781,6 +790,10 @@ impl Gl {
             BufferData: f!("glBufferData"),
             MapBufferRange: f!("glMapBufferRange"),
             UnmapBuffer: f!("glUnmapBuffer"),
+            GenQueries: f!("glGenQueries"),
+            DeleteQueries: f!("glDeleteQueries"),
+            QueryCounter: f!("glQueryCounter"),
+            GetQueryObjectui64v: f!("glGetQueryObjectui64v"),
         })
     }
 }
@@ -898,6 +911,7 @@ impl GlContext {
             blur_targets: Vec::with_capacity(BLUR_TARGETS),
             shrink: None,
             owns_display: true,
+            alias: false,
         };
         g.prime_readback();
         Ok(g)
@@ -961,6 +975,7 @@ impl GlContext {
             blur_targets: Vec::with_capacity(BLUR_TARGETS),
             shrink: None,
             owns_display: false,
+            alias: false,
         };
         g.prime_readback();
         Ok(g)
@@ -977,6 +992,63 @@ impl GlContext {
             self.read_bgra(one, 1, 1, &mut px);
         }
         self.delete_texture(one);
+    }
+
+    /// Marks the moment the GPU reaches this point of the work submitted (a benchmark's measure, never the hot path):
+    /// read it with [`GlContext::timestamp_ns`].
+    pub fn timestamp(&self) -> u32 {
+        let mut q = 0;
+        // SAFETY: the context is current; one query name is written and stamped (GL 3.3 core).
+        unsafe {
+            (self.gl.GenQueries)(1, &mut q);
+            (self.gl.QueryCounter)(q, GL_TIMESTAMP);
+        }
+        q
+    }
+
+    /// The GPU's clock, ns, when it reached the point marked by `q` (waits for it), and the mark goes.
+    pub fn timestamp_ns(&self, q: u32) -> u64 {
+        let mut ns = 0u64;
+        // SAFETY: the context is current; `q` is a query this context made, read once (waiting for its result), then
+        // deleted.
+        unsafe {
+            (self.gl.GetQueryObjectui64v)(q, GL_QUERY_RESULT, &mut ns);
+            (self.gl.DeleteQueries)(1, &q);
+        }
+        ns
+    }
+
+    /// Another handle on this very context, for a second user on this thread (another encoder of the same canvases):
+    /// the same EGL context, so no switch and nothing copied; its own framebuffers and programs. Dropping it leaves the
+    /// context alone; drop every alias before the context itself.
+    pub fn alias(&self) -> Result<GlContext, GlError> {
+        let egl = Egl::load()?;
+        let gl = Gl::load(&egl)?;
+        let (mut read_fbo, mut draw_fbo) = (0, 0);
+        // SAFETY: the context is current on this thread (its owner's); each call writes one name (framebuffers are not
+        // shared between handles: these are the alias's own).
+        unsafe {
+            (gl.GenFramebuffers)(1, &mut read_fbo);
+            (gl.GenFramebuffers)(1, &mut draw_fbo);
+        }
+        Ok(GlContext {
+            egl,
+            gl,
+            display: self.display,
+            context: self.context,
+            render_node: self.render_node.clone(),
+            renderer: self.renderer.clone(),
+            imports: Vec::new(),
+            upload: None,
+            read_fbo,
+            draw_fbo,
+            layer: None,
+            blur: None,
+            blur_targets: Vec::with_capacity(BLUR_TARGETS),
+            shrink: None,
+            owns_display: false,
+            alias: true,
+        })
     }
 
     /// Marks the work submitted so far, for another context of the share group to wait on ([`GlContext::wait`]); the
@@ -1797,6 +1869,33 @@ impl GlContext {
         Ok(())
     }
 
+    /// Copies the whole of `src` (`src_w` × `src_h`) into the part `at` of `dst`, scaled to it (a scene's format into
+    /// its part of the live picture's frame); the rest of `dst` is left as it is.
+    pub fn blit_to(&self, src: GLuint, src_w: u32, src_h: u32, dst: GLuint, at: Rect) -> Result<(), GlError> {
+        // SAFETY: the context is current; textures and framebuffers are ours.
+        unsafe {
+            let gl = &self.gl;
+            (gl.BindFramebuffer)(GL_READ_FRAMEBUFFER, self.read_fbo);
+            (gl.FramebufferTexture2D)(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+            (gl.BindFramebuffer)(GL_DRAW_FRAMEBUFFER, self.draw_fbo);
+            (gl.FramebufferTexture2D)(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+            if (gl.CheckFramebufferStatus)(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE
+                || (gl.CheckFramebufferStatus)(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE
+            {
+                return Err(err("incomplete framebuffer"));
+            }
+            let (x0, y0, x1, y1) = (at.x as i32, at.y as i32, (at.x + at.width) as i32, (at.y + at.height) as i32);
+            (gl.BlitFramebuffer)(0, 0, src_w as i32, src_h as i32, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_LINEAR as GLenum);
+            (gl.BindFramebuffer)(GL_READ_FRAMEBUFFER, 0);
+            (gl.BindFramebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+            let e = (gl.GetError)();
+            if e != 0 {
+                return Err(err(format!("GL error {e:#x}")));
+            }
+        }
+        Ok(())
+    }
+
     /// Reads a texture back to memory as BGRA rows of `width * 4` bytes (for the software encoder).
     pub fn read_bgra(&self, tex: GLuint, width: u32, height: u32, out: &mut Vec<u8>) {
         out.resize(width as usize * height as usize * 4, 0);
@@ -1888,11 +1987,18 @@ impl Drop for GlContext {
             self.free_blur_target(t);
         }
         self.free_shrink();
-        // SAFETY: the handles are ours and current on this thread; nothing uses them after this. A shared context
-        // leaves the display to its root (ending it would end the root's context too).
+        // SAFETY: the framebuffers are this handle's own, in its context, current on this thread.
         unsafe {
             (self.gl.DeleteFramebuffers)(1, &self.read_fbo);
             (self.gl.DeleteFramebuffers)(1, &self.draw_fbo);
+        }
+        // an alias leaves the context (and its display) to its owner, which is still using it
+        if self.alias {
+            return;
+        }
+        // SAFETY: the handles are ours and current on this thread; nothing uses them after this. A shared context
+        // leaves the display to its root (ending it would end the root's context too).
+        unsafe {
             (self.egl.make_current)(self.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
             (self.egl.destroy_context)(self.display, self.context);
         }

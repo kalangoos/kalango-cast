@@ -243,6 +243,12 @@ impl VideoEncoder for OpenH264Encoder {
         &self.info
     }
 
+    /// The GL context it reads frames back in (a scene's compositor draws in it, the other formats' encoders take an
+    /// alias of it).
+    fn gl(&mut self) -> Option<&mut GlContext> {
+        self.gl.as_mut()
+    }
+
     fn parameter_sets(&self) -> &[u8] {
         &self.param_sets
     }

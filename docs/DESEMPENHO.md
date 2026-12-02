@@ -61,6 +61,27 @@ Medido em 2026-12-02 (RTX 3090, Ryzen 7 5700G, `--release`, máquina ocupada por
 - **Gravação de verdade** (`kalango-castd` de release, câmera de teste com uma foto de pessoa, 1280×720 a 30 qps): CPU do
   processo 6,9 % sem desfoque → 21,6 % com ele (a segmentação a ~24 máscaras/s, 4,3–5,4 ms cada), 30 qps, 0 perdidos.
 
+### Formatos simultâneos (16:9, 9:16, 1:1)
+
+Medido em 2026-12-02 (RTX 3090, driver 580, `--release`, máquina dividida com outros builds; a GPU fica em P8/P5 a 60 qps,
+então os tempos de GPU são os do relógio baixo). Cada fonte é capturada **uma vez**; o compositor desenha cada formato
+das mesmas texturas no mesmo tique e cada formato tem o seu codificador.
+
+- **Compositor** (`cargo test --release -p cast-engine --test scene_frame frame_cost -- --ignored --nocapture`: 8
+  camadas de imagem 1080p, cada formato com o seu layout, 60 qps, 1200 quadros; tempo de GPU por carimbos
+  `GL_TIMESTAMP` no começo e no fim do tique), p50 por quadro: 1 formato CPU 185 µs, GPU 0,21 ms; 2 formatos (16:9 +
+  9:16) CPU 278 µs, GPU 1,09 ms; 3 formatos CPU 392 µs, GPU 1,55 ms. **0 alocações por quadro** nos três casos, firme
+  e durante uma transição (testes `a_steady_frame_and_a_transitions_frame_allocate_nothing` e
+  `three_formats_a_frame_allocate_nothing`).
+- **Codificadores** (`cargo test --release -p cast-engine --test formats encoder_cost -- --ignored --nocapture`: a
+  mesma cena gravada 8 s a 60 qps, sem som): um NVENC por formato no contexto GL do principal (um alias: nada é
+  copiado), 3 sessões abertas sem problema. Codificação síncrona por quadro: 16:9 2,8 ms, 9:16 2,7–2,9 ms, 1:1 1,7 ms;
+  uso do NVENC 14 % → 28 % → 37 %; CPU do processo 3,5 % → 5,8 % → 8,1 % de um núcleo; 0 quadros perdidos.
+  Um formato que não consegue sessão tenta o OpenH264 e, sem ele, não é gravado (o status diz por quê); o principal
+  nunca é afetado.
+- **Prévia**: os formatos vão lado a lado num só quadro da região (1280 × 432: 768 × 432 + 244 × 432 + 268 × 268),
+  uma leitura de volta por quadro, do tamanho da de antes (960 × 540).
+
 ## 2. Como medir
 
 Faça os testes pelo diretório de alvo persistente (`CARGO_TARGET_DIR`) e em `debug`; use `--release` só para

@@ -435,7 +435,8 @@ impl Previewing for crate::recorder::Preview {
 /// their node's serial).
 pub enum PreviewOf<'a> {
     Source(&'a Source, &'a Approved),
-    Scene(&'a Scene, &'a Approved),
+    /// A scene in its formats (16:9 alone, or with 9:16 and 1:1 side by side in each frame).
+    Scene(&'a Scene, cast_core::FormatSet, &'a Approved),
 }
 
 /// Starts a preview (with the cursor or not) into the live picture's region (tests replace it; the default shows the
@@ -451,8 +452,8 @@ struct PreviewRun {
     cursor: bool,
     /// Its windows' apps and its cameras' nodes, as approved.
     approved: Approved,
-    /// A scene preview's canvas.
-    canvas: Option<(u32, u32)>,
+    /// A scene preview's canvas and its formats.
+    canvas: Option<(u32, u32, cast_core::FormatSet)>,
     run: Box<dyn Previewing>,
 }
 
@@ -493,8 +494,28 @@ fn preview_key(source: &Source, cursor: bool, cameras: &[(String, u64)]) -> Stri
 
 /// What a scene preview shows: the whole scene (every layer, its place and its effects), the cursor and its cameras'
 /// nodes. Never the key of a source's preview: a recording is never covered by a scene preview's approval.
-fn scene_preview_key(scene: &Scene, cursor: bool, cameras: &[(String, u64)]) -> String {
-    with_cameras(format!("preview scene {scene:?} cursor={cursor}"), cameras)
+fn scene_preview_key(scene: &Scene, formats: cast_core::FormatSet, cursor: bool, cameras: &[(String, u64)]) -> String {
+    with_cameras(format!("preview scene {scene:?} formats={formats} cursor={cursor}"), cameras)
+}
+
+/// The formats a request asks for (`formats`: a list of "16:9", "9:16", "1:1"; 16:9 always), as a set.
+fn formats_param(params: &Value) -> Result<cast_core::FormatSet, RpcError> {
+    let bad = |m: String| (-32602, m);
+    let mut set = cast_core::Format::Landscape.bit();
+    let Some(v) = params.get("formats").filter(|v| !v.is_null()) else { return Ok(set) };
+    let typed =
+        || bad(trf("Invalid value in {where}: {hint}", &[("where", "formats".into()), ("hint", tr("a list of formats is expected").to_string())]));
+    for f in v.as_array().ok_or_else(typed)? {
+        let name = f.as_str().ok_or_else(typed)?;
+        let f = cast_core::Format::parse(name).ok_or_else(|| {
+            bad(trf(
+                "Unknown value in {where}: {value} (accepted: {accepted})",
+                &[("where", "formats".into()), ("value", quote_short(name)), ("accepted", "16:9, 9:16, 1:1".into())],
+            ))
+        })?;
+        set |= f.bit();
+    }
+    Ok(set)
 }
 
 /// A key and the camera nodes (node name, serial) it is for.
@@ -1406,6 +1427,12 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     if let Some(v) = params.get("bitrate_kbps").filter(|v| !v.is_null()) {
         o.bitrate_kbps = v.as_u64().ok_or_else(|| typed("bitrate_kbps", n_("a whole number from 0 up is expected")))?.min(u32::MAX as u64) as u32;
     }
+    // the formats recorded at once: 16:9 always, 9:16 and 1:1 when asked (a scene's: each lays its layers out)
+    let formats: Vec<cast_core::Format> = cast_core::formats::formats_of(formats_param(params)?).collect();
+    if formats.len() > 1 && o.scene.is_none() {
+        return Err(bad(tr("The 9:16 and 1:1 formats are made from a scene").into()));
+    }
+    o.formats = formats;
     o.normalize();
     let sound = |name: &str| {
         bad(trf(
@@ -1623,6 +1650,19 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) 
         (tr("Microphone"), audio_text(&o.mic)),
         (tr("Video"), video),
     ];
+    let others = o.format_paths();
+    if !others.is_empty() {
+        // the other formats' files: said whole (more files of what is recorded, with its sound)
+        let list = others
+            .iter()
+            .map(|(f, p)| {
+                trf("{format} in {file}", &[("format", f.name().to_string()), ("file", quote(&p.file_name().unwrap_or_default().to_string_lossy()))])
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let replacing = o.overwrite && others.iter().any(|(_, p)| std::fs::symlink_metadata(p).is_ok());
+        facts.push((tr("Other formats"), if replacing { trf("{list} (replacing the ones of the same name)", &[("list", list)]) } else { list }));
+    }
     if o.iso_audio {
         // each sound also in a file of its own: said, since it is more files with the person's sound
         facts.push((
@@ -1745,13 +1785,14 @@ impl Daemon {
             plain_source(&l.source)?;
         }
         let cursor = params.get("cursor").and_then(Value::as_bool).unwrap_or(true);
+        let formats = formats_param(params)?;
         let _one = lock(&self.core.preview_starting);
         if !matches!(*lock(&self.core.slot), Slot::Idle) {
             return Ok(json!({"previewing": false, "recording": true}));
         }
         let found = self.sources_now(scene.layers.iter().map(|l| &l.source)).map_err(app)?;
         let approved = found.approved();
-        let key = scene_preview_key(&scene, cursor, &approved.cameras);
+        let key = scene_preview_key(&scene, formats, cursor, &approved.cameras);
         if lock(&self.core.previewing).as_ref().is_some_and(|p| p.key == key) {
             return Ok(json!({"previewing": true}));
         }
@@ -1761,7 +1802,7 @@ impl Daemon {
             let mut running = lock(&self.core.previewing);
             match running.as_mut() {
                 Some(p) if p.covers(&sources, cursor, &approved) => {
-                    if p.canvas == Some((scene.width, scene.height)) && p.run.show(&scene).is_ok() {
+                    if p.canvas == Some((scene.width, scene.height, formats)) && p.run.show(&scene).is_ok() {
                         p.key = key;
                         p.shows = sources;
                         p.approved = approved;
@@ -1779,13 +1820,13 @@ impl Daemon {
         let region = self.core.preview_region().ok_or_else(|| app(tr("The live picture's region could not be made").into()))?;
         self.core.stop_preview();
         let started = match &self.previewer {
-            Some(p) => p(PreviewOf::Scene(&scene, &approved), cursor, self.dbus_address.as_deref(), region),
-            None => crate::recorder::Preview::start_scene(&scene, cursor, self.dbus_address.as_deref(), approved.clone(), region)
+            Some(p) => p(PreviewOf::Scene(&scene, formats, &approved), cursor, self.dbus_address.as_deref(), region),
+            None => crate::recorder::Preview::start_scene(&scene, formats, cursor, self.dbus_address.as_deref(), approved.clone(), region)
                 .map(|p| Box::new(p) as Box<dyn Previewing>),
         };
         match started {
             Ok(run) => {
-                let canvas = Some((scene.width, scene.height));
+                let canvas = Some((scene.width, scene.height, formats));
                 *lock(&self.core.previewing) = Some(PreviewRun { key, shows: sources, cursor, approved, canvas, run });
                 self.core.watch_preview();
                 Ok(json!({"previewing": true}))
@@ -2895,6 +2936,8 @@ mod tests {
         scene: Option<bool>,
         /// The camera nodes it was approved with.
         cameras: Vec<(String, u64)>,
+        /// A scene's formats.
+        formats: cast_core::FormatSet,
     }
 
     impl Previewing for FakePreview {
@@ -2904,7 +2947,7 @@ mod tests {
 
         fn show(&self, scene: &Scene) -> Result<(), String> {
             let Some(cursor) = self.scene else { return Err("no scene".into()) };
-            self.shown.lock().unwrap().push(format!("in place: {}", scene_preview_key(scene, cursor, &self.cameras)));
+            self.shown.lock().unwrap().push(format!("in place: {}", scene_preview_key(scene, self.formats, cursor, &self.cameras)));
             Ok(())
         }
     }
@@ -2912,18 +2955,18 @@ mod tests {
     /// Previews that are not real: a source's says its key; a scene's says its key and the windows it was given.
     fn fake_previewer(shown: Arc<Mutex<Vec<String>>>, stops: Arc<AtomicUsize>) -> Previewer {
         Arc::new(move |of, cursor, _, _| {
-            let (scene, cameras) = match of {
+            let (scene, cameras, formats) = match of {
                 PreviewOf::Source(source, approved) => {
                     shown.lock().unwrap().push(preview_key(source, cursor, &approved.cameras));
-                    (None, approved.cameras.clone())
+                    (None, approved.cameras.clone(), 0)
                 }
-                PreviewOf::Scene(scene, approved) => {
-                    let key = scene_preview_key(scene, cursor, &approved.cameras);
+                PreviewOf::Scene(scene, formats, approved) => {
+                    let key = scene_preview_key(scene, formats, cursor, &approved.cameras);
                     shown.lock().unwrap().push(format!("{key} windows={:?}", approved.windows));
-                    (Some(cursor), approved.cameras.clone())
+                    (Some(cursor), approved.cameras.clone(), formats)
                 }
             };
-            Ok(Box::new(FakePreview { stops: stops.clone(), shown: shown.clone(), scene, cameras }) as Box<dyn Previewing>)
+            Ok(Box::new(FakePreview { stops: stops.clone(), shown: shown.clone(), scene, cameras, formats }) as Box<dyn Previewing>)
         })
     }
 
@@ -2959,7 +3002,7 @@ mod tests {
     }
 
     fn key_of(scene: &Value, cursor: bool) -> String {
-        scene_preview_key(&serde_json::from_value(scene.clone()).unwrap(), cursor, &[])
+        scene_preview_key(&serde_json::from_value(scene.clone()).unwrap(), cast_core::Format::Landscape.bit(), cursor, &[])
     }
 
     fn consent_asks(log: &Mutex<Vec<Event>>) -> usize {
@@ -3115,6 +3158,48 @@ mod tests {
         ] {
             assert_eq!(parse_start(&bad).unwrap_err().0, -32602, "{bad}");
         }
+    }
+
+    /// The formats a scene recording makes at once: 16:9 always, 9:16 and 1:1 when asked, each file named in the
+    /// approval, and a different set of formats is a different request.
+    #[test]
+    fn the_formats_are_parsed_and_each_file_is_in_the_approval() {
+        use cast_core::Format;
+        let layer = |x: u32| json!({"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": x, "y": 0, "width": 640, "height": 720}});
+        let scene = json!({"width": 1280, "height": 720, "layers": [layer(0)]});
+        let start = |formats: Value| parse_start(&json!({"path": "/home/me/Videos/s.mp4", "scene": scene, "formats": formats}));
+        // by default, and asked for alone: 16:9 only, nothing more said
+        let plain = parse_start(&json!({"path": "/home/me/Videos/s.mp4", "scene": scene})).unwrap();
+        assert_eq!(plain.format_set(), Format::Landscape.bit());
+        assert!(plain.format_paths().is_empty());
+        assert!(!describe(&plain).contains(tr("Other formats")));
+        assert_eq!(start(json!(["16:9"])).unwrap().formats, [Format::Landscape]);
+        // 16:9 is always made, each format once, in their order
+        let o = start(json!(["1:1", "9:16", "1:1"])).unwrap();
+        assert_eq!(o.formats, [Format::Landscape, Format::Vertical, Format::Square]);
+        let what = describe(&o);
+        let line = what.lines().find(|l| l.starts_with(tr("Other formats"))).expect("the other formats are said");
+        assert!(line.contains("9:16") && line.contains("\"s · 9x16.mp4\"") && line.contains("\"s · 1x1.mp4\""), "{line}");
+        assert_ne!(fingerprint(&o), fingerprint(&plain), "more files: another approval");
+        // what is refused, with a reason
+        assert_eq!(
+            start(json!(["4:5"])).unwrap_err(),
+            (
+                -32602,
+                trf(
+                    "Unknown value in {where}: {value} (accepted: {accepted})",
+                    &[("where", "formats".into()), ("value", "\"4:5\"".into()), ("accepted", "16:9, 9:16, 1:1".into())]
+                )
+            )
+        );
+        assert_eq!(start(json!("9:16")).unwrap_err().0, -32602);
+        assert_eq!(start(json!([916])).unwrap_err().0, -32602);
+        let single = parse_start(&json!({"path": "/home/me/Videos/s.mp4", "source": {"kind": "monitor", "connector": "DP-1"}, "formats": ["9:16"]}));
+        assert_eq!(single.unwrap_err(), (-32602, tr("The 9:16 and 1:1 formats are made from a scene").to_string()));
+        // a scene whose 9:16 place is off its canvas is refused before anything starts
+        let off = json!({"width": 1280, "height": 720, "layers": [{"source": {"kind": "monitor", "connector": "DP-1"},
+            "place": {"x": 0, "y": 0, "width": 640, "height": 720}, "places": {"9:16": {"x": 2000, "y": 0, "width": 10, "height": 10}}}]});
+        assert_eq!(parse_start(&json!({"path": "/home/me/Videos/s.mp4", "scene": off, "formats": ["9:16"]})).unwrap_err().0, -32602);
     }
 
     /// A picture file of the test's own (private, as the app writes them).
