@@ -86,11 +86,22 @@ fn clock(s: f64) -> String {
 
 /// Runs `kalango-agente diretor` with `input`, at most 2 minutes (off the GTK thread).
 fn ask(bin: &Path, input: &Value) -> Result<Value, String> {
-    // the question goes in a private file (the answer is read as it comes: a model that writes on and on never holds it)
     let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).ok_or("XDG_RUNTIME_DIR")?.join("kalango-cast");
+    ask_in(&dir, bin, input)
+}
+
+/// What the page says when the system's kalango-agente does not answer the Director: the `diretor` command comes with
+/// KalangoOS's Kalango Cast integration; an older kalango-agente answers nothing the Director can read.
+pub fn no_director() -> &'static str {
+    tr("This kalango-agente does not answer the Director: it needs the `diretor` command, which comes with KalangoOS's Kalango Cast integration.")
+}
+
+/// [`ask`] with the question's private file in `dir`.
+fn ask_in(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
+    // the question goes in a private file (the answer is read as it comes: a model that writes on and on never holds it)
     {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
     }
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let file = dir.join(format!("diretor-{}-{}.json", std::process::id(), ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -107,9 +118,11 @@ fn ask(bin: &Path, input: &Value) -> Result<Value, String> {
     }
     let stdin = std::fs::File::open(&file).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&file);
-    let out = crate::captions::run_within(Command::new(bin).arg("diretor").stdin(Stdio::from(stdin?)), Duration::from_secs(120))
+    let (_, stdout, _) = crate::captions::run_within(Command::new(bin).arg("diretor").stdin(Stdio::from(stdin?)), Duration::from_secs(120))
         .map_err(|_| tr("The local model took too long").to_string())?;
-    serde_json::from_slice(&out.1).map_err(|e| e.to_string())
+    // the real command always answers one JSON object (even when the model is missing); anything else (nothing, a
+    // failure, text) is a kalango-agente without it
+    serde_json::from_slice::<Value>(&stdout).ok().filter(Value::is_object).ok_or_else(|| no_director().to_string())
 }
 
 fn call_engine(method: &'static str, params: Value) -> Result<Value, String> {
@@ -464,7 +477,7 @@ pub fn page() -> gtk::Box {
                 let input = json!({"falas": st.lines.iter().map(|(at, t)| json!({"at_s": at, "texto": t})).collect::<Vec<_>>()});
                 let session = st.session;
                 drop(st);
-                let (state, summary, again) = (state.clone(), summary.clone(), again.clone());
+                let (state, summary, again, note) = (state.clone(), summary.clone(), again.clone(), note.clone());
                 off_thread(
                     move || ask(&bin, &input),
                     move |r| {
@@ -472,6 +485,9 @@ pub fn page() -> gtk::Box {
                             // asked about a recording that is over
                             again();
                             return;
+                        }
+                        if r.as_ref().is_err_and(|e| e == no_director()) {
+                            note.set_label(no_director());
                         }
                         if let Some(s) = r.ok().and_then(|v| v["resumo"].as_str().map(str::to_string)).filter(|s| !s.is_empty()) {
                             summary.set_label(&s);
@@ -501,6 +517,10 @@ pub fn page() -> gtk::Box {
                     }
                     let v = match r {
                         Ok(v) => v,
+                        Err(e) if e == no_director() => {
+                            note.set_label(&e);
+                            return;
+                        }
                         Err(e) => {
                             note.set_label(&trf("The local model did not answer: {why}", &[("why", e)]));
                             return;
@@ -618,6 +638,35 @@ mod tests {
 
     fn lines(at: &[f64]) -> Vec<(f64, String)> {
         at.iter().map(|t| (*t, format!("fala {t}"))).collect()
+    }
+
+    /// A kalango-agente without the `diretor` command (KalangoOS's main one, an older one) answers nothing the Director
+    /// can read: the page says what it needs, never a parser's error ("EOF while parsing…"). One that answers like the
+    /// command is read.
+    #[test]
+    fn a_kalango_agente_without_the_director_is_said_plainly() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stand_in = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\ncat > /dev/null\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        let q = json!({"antes": [], "agora": [{"at_s": 1.0, "texto": "oi"}]});
+        let questions = dir.join("perguntas");
+        for bin in
+            [PathBuf::from("/bin/true"), PathBuf::from("/bin/false"), stand_in("texto", "echo Olá, sou um agente"), stand_in("lista", "echo '[1]'")]
+        {
+            assert_eq!(ask_in(&questions, &bin, &q), Err(no_director().to_string()), "{}", bin.display());
+        }
+        let real = stand_in("diretor", "echo '{\"novo\": false}'");
+        assert_eq!(ask_in(&questions, &real, &q), Ok(json!({"novo": false})));
+        assert_eq!(std::fs::read_dir(&questions).unwrap().count(), 0, "no question left behind");
+        assert!(!no_director().contains("EOF"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
