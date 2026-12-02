@@ -590,36 +590,47 @@ impl SceneCapture {
             self.slots.push(Slot { key, feed: Some(Feed::Picture) });
             return Ok(self.slots.len() - 1);
         }
-        let cast = ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
-        // a window is captured only while it is still the window the person approved (its app): an id the
-        // compositor reuses, or a window gone, is refused rather than captured
-        if let Source::Window { id } = &captured {
-            check_window(*id, &self.approved_windows, &cast.sources().map_err(|e| e.0)?.windows)?;
-        }
-        let stream = match &captured {
-            Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, self.cursor),
-            Source::Window { id } => cast.record_window(*id, self.cursor),
-            Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
-        }
-        .map_err(|e| e.0)?;
         let sh = Arc::new(Mutex::new(LayerShared::default()));
         let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
-        let started = VideoCapture::start(stream.node_id, move || {
+        let make_sink = move || {
             let gl = GlContext::new_shared(root, node).map_err(|e| e.0)?;
             let mut modifiers = gl.dmabuf_modifiers(fourcc::XRGB8888);
             modifiers.dedup();
             Ok((Box::new(LayerSink { gl, shared: sink_shared, dmabuf }) as Box<dyn VideoSink>, modifiers))
-        });
+        };
+        let (started, stream) = match &captured {
+            // a camera: the one of that name now (gone: refused, never another), linked to that very node
+            Source::Camera { node } => {
+                let camera = cast_capture::cameras::find(node).map_err(|e| e.0)?;
+                (VideoCapture::start_camera(&camera, make_sink), None)
+            }
+            Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
+            Source::Window { id } => {
+                let cast = ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
+                // a window is captured only while it is still the window the person approved (its app): an id the
+                // compositor reuses, or a window gone, is refused rather than captured
+                check_window(*id, &self.approved_windows, &cast.sources().map_err(|e| e.0)?.windows)?;
+                let stream = cast.record_window(*id, self.cursor).map_err(|e| e.0)?;
+                (VideoCapture::start(stream.node_id, make_sink), Some(stream))
+            }
+            Source::Monitor { connector } | Source::Area { connector, .. } => {
+                let cast = ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
+                let stream = cast.record_monitor(connector, self.cursor).map_err(|e| e.0)?;
+                (VideoCapture::start(stream.node_id, make_sink), Some(stream))
+            }
+        };
         match started {
             Ok(v) => {
                 // the compositor's list and ours keep the same indexes
                 let mut shared = lock(&self.shared);
                 shared.push(sh);
-                self.slots.push(Slot { key, feed: Some(Feed::Capture(v, Some(stream))) });
+                self.slots.push(Slot { key, feed: Some(Feed::Capture(v, stream)) });
                 Ok(self.slots.len() - 1)
             }
             Err(e) => {
-                stream.stop();
+                if let Some(s) = stream {
+                    s.stop();
+                }
                 Err(e.0)
             }
         }

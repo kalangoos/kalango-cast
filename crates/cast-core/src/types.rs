@@ -16,6 +16,9 @@ pub enum Source {
     /// A rectangle of a monitor (in the monitor's physical pixels); recorded as the monitor's stream, cropped on the
     /// GPU before encoding.
     Area { connector: String, x: u32, y: u32, width: u32, height: u32 },
+    /// A camera, or any video source PipeWire offers (a virtual camera), by its PipeWire `node.name`: found by that
+    /// name when its capture starts (gone: an error, never another camera). It always needs the person's approval.
+    Camera { node: String },
     /// A still picture the app made (a background, a name tag): a [`crate::picture`] file at an absolute path, read
     /// once when the scene starts (a changed picture is a new file). Only a scene's layer: it is the person's own
     /// file, so it needs no approval of its own, and the approval of the scene names it.
@@ -106,6 +109,8 @@ pub mod fourcc {
     /// Bytes R, G, B, x (PipeWire's RGBx).
     pub const XBGR8888: u32 = code(b'X', b'B', b'2', b'4');
     pub const ABGR8888: u32 = code(b'A', b'B', b'2', b'4');
+    /// Packed 4:2:2, bytes Y0, U, Y1, V (PipeWire's YUY2): what cameras send; turned into XRGB8888 when captured.
+    pub const YUYV: u32 = code(b'Y', b'U', b'Y', b'V');
 }
 
 /// DRM format modifiers (linux/drm_fourcc.h).
@@ -220,11 +225,20 @@ mod tests {
         assert!(serde_json::from_str::<Source>(r#"{"kind":"image"}"#).is_err(), "a picture needs its path");
         assert!(!image.needs_consent() && Source::Window { id: 7 }.needs_consent() && s.needs_consent());
         assert_eq!(image.crop(), None);
+        // a camera: by its PipeWire node's name, always approved by the person
+        let camera = Source::Camera { node: "v4l2_input.pci-0000_30_00.4-usb-0_2.3.1_1.0".into() };
+        let j = serde_json::to_string(&camera).unwrap();
+        assert_eq!(j, r#"{"kind":"camera","node":"v4l2_input.pci-0000_30_00.4-usb-0_2.3.1_1.0"}"#);
+        assert_eq!(serde_json::from_str::<Source>(&j).unwrap(), camera);
+        assert!(serde_json::from_str::<Source>(r#"{"kind":"camera","id":3}"#).is_err(), "a camera is named by its node");
+        assert!(camera.needs_consent());
+        assert_eq!(camera.crop(), None);
     }
 
     #[test]
     fn fourcc_codes_match_drm() {
         assert_eq!(fourcc::XRGB8888, 0x3432_5258);
         assert_eq!(fourcc::ARGB8888, 0x3432_5241);
+        assert_eq!(fourcc::YUYV, 0x5659_5559);
     }
 }

@@ -656,26 +656,30 @@ impl VideoSink for PreviewOnly {
 impl Preview {
     /// Starts showing `source` (with the cursor or not) in `shared`, through the compositor at `dbus_address`.
     pub fn start(source: &Source, cursor: bool, dbus_address: Option<&str>, shared: Arc<cast_core::preview::Shared>) -> Result<Preview, String> {
-        if let Source::Image { .. } = source {
-            return Err(tr("A picture is shown only as a layer of a scene").into());
-        }
-        let cast = ScreenCast::connect(dbus_address).map_err(|e| e.0)?;
-        let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
-        let stream = match source {
-            Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, cursor),
-            Source::Window { id } => cast.record_window(*id, cursor),
-            Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
-        }
-        .map_err(|e| e.0)?;
         let crop = source.crop();
-        let video = VideoCapture::start(stream.node_id, move || {
+        let make_sink = move || {
             // the GPU context lives on this (the capture) thread; without one, only shared memory frames are shown
             let gl = GlContext::new(None).ok();
             let mut modifiers = gl.as_ref().map(|g| g.dmabuf_modifiers(fourcc::XRGB8888)).unwrap_or_default();
             modifiers.dedup();
             Ok((Box::new(PreviewOnly { tap: PreviewTap::new(shared), gl, crop }) as Box<dyn VideoSink>, modifiers))
-        });
-        match video {
+        };
+        let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
+        let stream = match source {
+            Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
+            // a camera: the one of that name now, linked to that very node (no compositor in it)
+            Source::Camera { node } => {
+                let camera = cast_capture::cameras::find(node).map_err(|e| e.0)?;
+                let v = VideoCapture::start_camera(&camera, make_sink).map_err(|e| e.0)?;
+                return Ok(Preview { video: Mutex::new(Some(VideoInput::Single(v))), stream: Mutex::new(None) });
+            }
+            Source::Monitor { connector } | Source::Area { connector, .. } => {
+                ScreenCast::connect(dbus_address).and_then(|c| c.record_monitor(connector, cursor))
+            }
+            Source::Window { id } => ScreenCast::connect(dbus_address).and_then(|c| c.record_window(*id, cursor)),
+        }
+        .map_err(|e| e.0)?;
+        match VideoCapture::start(stream.node_id, make_sink) {
             Ok(v) => Ok(Preview { video: Mutex::new(Some(VideoInput::Single(v))), stream: Mutex::new(Some(stream)) }),
             Err(e) => {
                 stream.stop();
@@ -872,6 +876,10 @@ impl VideoSink for VideoState {
     }
 
     fn failed(&mut self, why: &str) {
+        // a start still waiting for the encoder hears it now (a camera gone, no format in common), not after 10 s
+        if let Some(tx) = self.opened.take() {
+            let _ = tx.send(Err(why.to_string()));
+        }
         fail_capture(why, &self.counters, &self.error, &*self.notify);
     }
 }
@@ -1549,18 +1557,14 @@ impl Recorder {
         let cursor = if options.cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         // a scene opens a stream per layer (its compositor's job); one source opens its own here
         let stream = match (&options.scene, &options.source) {
-            (Some(_), _) => None,
+            // a camera has no compositor's stream: its own is opened below
+            (Some(_), _) | (None, Source::Camera { .. }) => None,
             (None, Source::Image { .. }) => return Err(tr("A picture is shown only as a layer of a scene").into()),
-            (None, source) => {
-                let cast = ScreenCast::connect(options.dbus_address.as_deref()).map_err(|e| e.0)?;
-                Some(
-                    match source {
-                        Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, cursor),
-                        Source::Window { id } => cast.record_window(*id, cursor),
-                        Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
-                    }
-                    .map_err(|e| e.0)?,
-                )
+            (None, Source::Monitor { connector } | Source::Area { connector, .. }) => {
+                Some(ScreenCast::connect(options.dbus_address.as_deref()).and_then(|c| c.record_monitor(connector, cursor)).map_err(|e| e.0)?)
+            }
+            (None, Source::Window { id }) => {
+                Some(ScreenCast::connect(options.dbus_address.as_deref()).and_then(|c| c.record_window(*id, cursor)).map_err(|e| e.0)?)
             }
         };
 
@@ -1666,8 +1670,8 @@ impl Recorder {
             pauses: vpauses,
             after_pause: false,
         };
-        let video = match (options.scene.clone(), stream.as_ref()) {
-            (Some(scene), _) => VideoInput::Scene(crate::scene::SceneCapture::start(
+        let video = match options.scene.clone() {
+            Some(scene) => VideoInput::Scene(crate::scene::SceneCapture::start(
                 scene,
                 options.dbus_address.clone(),
                 options.approved_windows.clone(),
@@ -1675,8 +1679,8 @@ impl Recorder {
                 fps,
                 move |gl| Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>),
             )?),
-            (None, Some(stream)) => VideoInput::Single(
-                VideoCapture::start(stream.node_id, move || {
+            None => {
+                let make_sink = move || {
                     // the GPU context lives on this (the capture) thread; without one, only shared memory frames
                     let gl = GlContext::new(None).ok();
                     if kind == EncoderKind::Nvenc && gl.is_none() {
@@ -1685,10 +1689,15 @@ impl Recorder {
                     let mut modifiers = gl.as_ref().map(|g| g.dmabuf_modifiers(fourcc::XRGB8888)).unwrap_or_default();
                     modifiers.dedup();
                     Ok((Box::new(make_state(gl)) as Box<dyn VideoSink>, modifiers))
-                })
-                .map_err(|e| e.0)?,
-            ),
-            (None, None) => return Err(tr("Nothing to record").into()),
+                };
+                let started = match (stream.as_ref(), &options.source) {
+                    (Some(stream), _) => VideoCapture::start(stream.node_id, make_sink),
+                    // a camera: the one of that name now (gone: refused, never another), linked to that very node
+                    (None, Source::Camera { node }) => cast_capture::cameras::find(node).and_then(|c| VideoCapture::start_camera(&c, make_sink)),
+                    (None, _) => return Err(tr("Nothing to record").into()),
+                };
+                VideoInput::Single(started.map_err(|e| e.0)?)
+            }
         };
 
         let (info, w, h) = match opened_rx.recv_timeout(std::time::Duration::from_secs(10)) {
