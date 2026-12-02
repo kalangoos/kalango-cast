@@ -1651,6 +1651,37 @@ impl Scratch {
 /// then is drawn without: the rest shows).
 const FIRST_FRAMES_WAIT_NS: u64 = 3_000_000_000;
 
+/// Before the first canvas: waits until the scene is on the air (the compositor starts before its sources do: an
+/// empty program is one not set yet, a scene always has a layer) and every source it shows sent its first frame (a
+/// picture is there once read; a source lost counts as there), `wait_ns` at most or until `stop`: a file never starts
+/// black. Says whether everything was there.
+fn wait_first_frames(
+    program: &Mutex<Arc<Program>>,
+    shared: &Mutex<Vec<Arc<Mutex<LayerShared>>>>,
+    scratch: &mut Scratch,
+    stop: &AtomicBool,
+    wait_ns: u64,
+) -> bool {
+    let until = monotonic_ns() + wait_ns;
+    loop {
+        let p = Arc::clone(&lock(program));
+        scratch.sync_slots(shared);
+        let there = |i: &usize| {
+            scratch.slots.get(*i).is_some_and(|sh| {
+                let l = lock(sh);
+                l.frames > 0 || l.lost
+            })
+        };
+        if !p.current.is_empty() && p.current.iter().all(|(_, i)| there(i)) {
+            return true;
+        }
+        if stop.load(Ordering::Acquire) || monotonic_ns() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// The compositor's loop: the encoder's side learns the scene's canvas's format, then gets the canvases of every output
 /// (`outputs`: the scene's own first, then its other formats) every frame until `stop` (the scene on the air; during a
 /// transition, the two scenes mixed, at the same point in every format).
@@ -1673,23 +1704,7 @@ fn compose(
     // what is handed on each tick (an output not drawn keeps id 0)
     let mut handed = [TextureFrame { id: 0, width: 0, height: 0 }; 3];
     let mut scratch = Scratch::new();
-    // the first canvas waits for the first frame of every source the scene on the air shows (a picture is there once
-    // read; a source lost counts as there), [`FIRST_FRAMES_WAIT_NS`] at most: a file never starts black
-    let until = monotonic_ns() + FIRST_FRAMES_WAIT_NS;
-    while !stop.load(Ordering::Acquire) && monotonic_ns() < until {
-        let p = Arc::clone(&lock(program));
-        scratch.sync_slots(shared);
-        let there = |i: &usize| {
-            scratch.slots.get(*i).is_some_and(|sh| {
-                let l = lock(sh);
-                l.frames > 0 || l.lost
-            })
-        };
-        if p.current.iter().all(|(_, i)| there(i)) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    wait_first_frames(program, shared, &mut scratch, stop, FIRST_FRAMES_WAIT_NS);
     let mut next = monotonic_ns();
     while !stop.load(Ordering::Acquire) {
         let now = monotonic_ns();
@@ -2207,6 +2222,54 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         lock(out).clone()
+    }
+
+    /// A file never starts black: the first canvas waits for the scene to be set on the air (the compositor starts
+    /// before the sources do) and for the first frame of every source it shows; one that sends nothing is drawn
+    /// without after the wait, one lost counts as there, and stopping ends the wait at once. Without the wait (the
+    /// critic's mutation, `FIRST_FRAMES_WAIT_NS` = 0) the first canvas came before the screen's first frame.
+    #[test]
+    fn the_first_canvas_waits_for_the_scene_and_its_sources_first_frames() {
+        let program: Arc<Mutex<Arc<Program>>> = Arc::default();
+        let shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>> = Arc::default();
+        let stop = AtomicBool::new(false);
+        let screen = Arc::new(Mutex::new(LayerShared::default()));
+        let picture = Arc::new(Mutex::new(LayerShared { frames: 1, ..LayerShared::default() }));
+        let feeder = {
+            let (program, shared, screen) = (program.clone(), shared.clone(), screen.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                lock(&shared).extend([screen.clone(), picture]);
+                let current: Drawn = vec![(layer(0, 0, 10, 10), 0), (layer(10, 0, 10, 10), 1)].into();
+                *lock(&program) = Arc::new(Program { current, ..Program::default() });
+                std::thread::sleep(Duration::from_millis(150));
+                lock(&screen).frames = 1;
+            })
+        };
+        let t = std::time::Instant::now();
+        let all_there = wait_first_frames(&program, &shared, &mut Scratch::new(), &stop, FIRST_FRAMES_WAIT_NS);
+        let waited = t.elapsed();
+        feeder.join().unwrap();
+        assert!(all_there, "every source sent its first frame in time");
+        assert!(waited >= Duration::from_millis(300), "waited for the scene and the screen's first frame: {waited:?}");
+        assert!(waited < Duration::from_secs(2), "not a moment longer than needed: {waited:?}");
+        const { assert!(FIRST_FRAMES_WAIT_NS >= 1_000_000_000, "a slow camera gets a second or more") };
+        // a source that sends nothing: the canvas goes on without it once the wait is over
+        lock(&screen).frames = 0;
+        let t = std::time::Instant::now();
+        assert!(!wait_first_frames(&program, &shared, &mut Scratch::new(), &stop, 200_000_000));
+        assert!(t.elapsed() >= Duration::from_millis(200), "waited the whole wait");
+        // lost: counts as there (nothing of it will come)
+        lock(&screen).lost = true;
+        let t = std::time::Instant::now();
+        assert!(wait_first_frames(&program, &shared, &mut Scratch::new(), &stop, FIRST_FRAMES_WAIT_NS));
+        assert!(t.elapsed() < Duration::from_millis(100));
+        // stopping ends the wait at once
+        lock(&screen).lost = false;
+        stop.store(true, Ordering::Release);
+        let t = std::time::Instant::now();
+        assert!(!wait_first_frames(&program, &shared, &mut Scratch::new(), &stop, FIRST_FRAMES_WAIT_NS));
+        assert!(t.elapsed() < Duration::from_millis(100));
     }
 
     /// On the GPU (skipped where there is none), with no screen at all: two pictures read from their files and composed,
