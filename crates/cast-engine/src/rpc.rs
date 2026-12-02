@@ -1234,6 +1234,8 @@ impl Daemon {
                         rec.published();
                         *slot = Slot::Running { id, rec, notified: false };
                         drop(slot);
+                        // a new recording: the last one's failure is no longer what the status says
+                        *lock(&self.core.last_failed) = None;
                         self.emit(Event::RecordingStarted { path });
                         if let Some(e) = early_failure {
                             self.core.recording_failed(id, e);
@@ -1301,9 +1303,14 @@ impl Daemon {
                 }
             }
             "record.status" => {
+                // the last recording's failure stays said until the next start: a client that only polls learns it
+                let last_error = lock(&self.core.last_failed).as_ref().map(|(_, e)| e.clone());
                 let slot = lock(&self.core.slot);
                 match &*slot {
-                    Slot::Idle => Ok(json!({"recording": false})),
+                    Slot::Idle => Ok(match last_error {
+                        Some(e) => json!({"recording": false, "last_error": e}),
+                        None => json!({"recording": false}),
+                    }),
                     Slot::Starting { .. } => Ok(json!({"recording": false, "starting": true})),
                     Slot::Finishing { error, .. } => Ok(json!({"recording": false, "finishing": true, "error": error})),
                     Slot::Stopping { .. } => Ok(json!({"recording": false, "stopping": true})),
@@ -1869,6 +1876,39 @@ mod tests {
         d.shutdown();
         assert!(t0.elapsed() >= Duration::from_millis(250), "it waited for the answer");
         let _ = t.join();
+    }
+
+    /// After a recording failed, the status keeps saying why (and where what was recorded is) until the next start: a
+    /// client that only polls `record.status` learns it.
+    #[test]
+    fn the_status_keeps_the_last_failure_until_the_next_start() {
+        let notify_out: Arc<Mutex<Option<FailNotify>>> = Arc::default();
+        let n2 = notify_out.clone();
+        let first = Arc::new(AtomicBool::new(true));
+        let d = Daemon::default().with_consent(Consent::Allow).with_starter(Arc::new(move |_, notify| {
+            *n2.lock().unwrap() = Some(notify);
+            let failing = first.swap(false, Ordering::SeqCst);
+            let stop_error = failing.then(|| "Disco cheio: o que foi gravado está em /x/a.mp4".to_string());
+            Ok(Box::new(Fake { path: "/x/a.mp4".into(), stop_error, ..Fake::default() }) as Box<dyn Running>)
+        }));
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        let fail = notify_out.lock().unwrap().take().unwrap();
+        fail("Disco cheio".into());
+        let until = Instant::now() + Duration::from_secs(20);
+        let st = loop {
+            let st = call(&d, "record.status", json!({}))["result"].clone();
+            if st == json!({"recording": false}) || st.get("last_error").is_some() || Instant::now() > until {
+                break st;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(st["recording"], false, "{st}");
+        assert!(st["last_error"].as_str().is_some_and(|e| e.contains("/x/a.mp4")), "the final word, with where: {st}");
+        assert_eq!(call(&d, "record.status", json!({}))["result"], st, "and it stays");
+        // the next start: the old failure is no longer said
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        assert!(call(&d, "record.stop", json!({})).get("error").is_none());
+        assert_eq!(call(&d, "record.status", json!({}))["result"], json!({"recording": false}));
     }
 
     /// The daemon's end waits for an answer being written over a real connection: the stop's caller hears how it ended

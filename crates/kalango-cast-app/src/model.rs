@@ -344,8 +344,12 @@ pub struct Model {
     pub handler_problem: Option<String>,
     pub stats: Stats,
     pub started_at: Option<Instant>,
-    /// A one-line result of the last action (saved file, denied, expired...), shown until the next start.
+    /// A one-line result of the last action that asks for attention (denied, expired, a problem at the end...), shown
+    /// until the next start.
     pub notice: Option<String>,
+    /// The last recording's "Saved …": a result that went well, shown as done (never as attention), until the next start
+    /// or a notice.
+    pub saved: Option<String>,
 }
 
 impl Default for Model {
@@ -364,6 +368,7 @@ impl Default for Model {
             stats: Stats::default(),
             started_at: None,
             notice: None,
+            saved: None,
         }
     }
 }
@@ -483,6 +488,7 @@ impl Model {
                 if self.can_start() {
                     self.phase = Phase::Starting;
                     self.notice = None;
+                    self.saved = None;
                     self.own_request = None;
                     return vec![Effect::StartRecording];
                 }
@@ -601,10 +607,16 @@ impl Model {
                     self.started_at = None;
                     // a problem the engine had at the end (the new recording could not take the old one's place) is what
                     // is said, never a plain "Saved" of a file that is still the old recording
-                    self.notice = Some(match problem {
-                        Some(p) => cast_core::text::escape_unsafe(&p),
-                        None => trf("Saved {path} ({time})", &[("path", path), ("time", format_timer(duration_s as u64))]),
-                    });
+                    match problem {
+                        Some(p) => {
+                            self.notice = Some(cast_core::text::escape_unsafe(&p));
+                            self.saved = None;
+                        }
+                        None => {
+                            self.notice = None;
+                            self.saved = Some(trf("Saved {path} ({time})", &[("path", path), ("time", format_timer(duration_s as u64))]));
+                        }
+                    }
                 }
             }
             Msg::StopFailed(why) => {
@@ -620,7 +632,8 @@ impl Model {
                     }
                 }
                 if self.phase == Phase::Recording {
-                    if let Some(err) = v["error"].as_str() {
+                    // the service's own word while recording, or its last failure once the recording is over
+                    if let Some(err) = v["error"].as_str().or(v["last_error"].as_str()) {
                         self.fail(err.to_string());
                     } else if v["recording"].as_bool() == Some(false) {
                         self.phase = Phase::Idle;
@@ -742,7 +755,8 @@ mod tests {
         m.update(Msg::Stopped { path: "/home/a/Videos/x.mp4".into(), duration_s: 75.4, problem: None });
         assert_eq!(m.phase, Phase::Idle);
         assert_eq!(m.elapsed_seconds(t0 + Duration::from_secs(99)), 0);
-        assert!(m.notice.as_deref().unwrap().contains("x.mp4"));
+        assert!(m.saved.as_deref().unwrap().contains("x.mp4"), "said as done");
+        assert!(m.notice.is_none(), "not as attention");
     }
 
     /// A warning while recording (the new recording could not take the old one's place) is said, and the recording goes
@@ -785,6 +799,7 @@ mod tests {
         });
         let n = m.notice.clone().unwrap_or_default();
         assert!(n.contains(".nova-1.mp4"), "{n}");
+        assert!(m.saved.is_none(), "never a plain saved");
         assert!(!n.contains(&trf("Saved {path} ({time})", &[("path", "/home/a/Videos/a.mp4".into()), ("time", "0:10".into())])));
     }
 
@@ -797,6 +812,14 @@ mod tests {
         assert!(m.consent_dialog().is_none(), "waiting for the description");
         m.update(Msg::ConsentRequested(req("mine", "a", t0)));
         assert!(m.consent_dialog().unwrap().1);
+    }
+
+    /// A recording that failed while the app only polled: the status's last failure is said, not "ended outside".
+    #[test]
+    fn a_failure_learned_only_from_the_status_is_said() {
+        let mut m = Model { phase: Phase::Recording, ..Model::default() };
+        m.update(Msg::Status(json!({"recording": false, "last_error": "Disco cheio: o que foi gravado está em /v/a.mp4"})));
+        assert!(matches!(m.phase, Phase::Error(ref e) if e.contains("/v/a.mp4")), "{:?}", m.phase);
     }
 
     /// A request is ours only while we wait for our own start's approval: the same id once we no longer wait (the start

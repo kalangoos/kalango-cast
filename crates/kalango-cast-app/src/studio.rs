@@ -821,6 +821,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let banner_icon = icon("alert", 16, &["banner-icon"]);
     banner_icon.set_valign(gtk::Align::Start);
     banner_box.append(&banner_icon);
+    let banner_done = icon("check", 16, &["banner-icon"]);
+    banner_done.set_valign(gtk::Align::Start);
+    banner_done.set_visible(false);
+    banner_box.append(&banner_done);
     banner_box.append(&banner_label);
     banner_box.append(&banner_dismiss);
     let banner = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_box).build();
@@ -1356,6 +1360,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         banner_box,
         banner_label,
         banner_dismiss,
+        banner_icons: [banner_icon, banner_done],
         profile_btns,
         sources_list,
         first_sources,
@@ -1455,6 +1460,8 @@ button.approve-opt.on { background: @k_raised; color: @k_text; }
 .scrim { background: alpha(@k_scrim, 0.62); }
 .banner { margin: 12px 16px 0 16px; padding: 12px 14px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_gold; }
 .banner.error { border-color: @k_coral; }
+.banner.done { border-color: @k_teal; }
+.banner.done .banner-icon { color: @k_teal; }
 .banner .banner-icon { color: @k_gold; }
 .banner.error .banner-icon { color: @k_coral; }
 button.banner-ok { min-height: 24px; padding: 0 12px; border-radius: 4px; background: transparent; border: none; box-shadow: none; color: @k_text2; font-size: 11px; font-weight: 500; }

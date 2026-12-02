@@ -61,6 +61,8 @@ pub(crate) struct Widgets {
     pub(crate) banner_box: gtk::Box,
     pub(crate) banner_label: gtk::Label,
     pub(crate) banner_dismiss: gtk::Button,
+    /// The banner's alert icon and its check (a result that went well).
+    pub(crate) banner_icons: [gtk::DrawingArea; 2],
     pub(crate) profile_btns: Vec<(Profile, gtk::ToggleButton)>,
     pub(crate) sources_list: gtk::ListBox,
     /// The first use's list of what the compositor offers (filled with the Studio's, never selectable).
@@ -101,6 +103,8 @@ struct UiState {
     selected: Option<SourceKey>,
     rendered_sources: Option<SourceList>,
     last_config: Option<StartConfig>,
+    /// The start's folder may be created (it is the default Videos folder): done off the GTK thread, before the start.
+    last_folder_create: bool,
     dialog: Option<gtk::Window>,
     /// The request the open dialog shows (a different one means a new dialog).
     dialog_request: Option<String>,
@@ -148,6 +152,16 @@ fn hbox(spacing: i32) -> gtk::Box {
 /// The person's Videos folder (`~/Videos`; the folder the engine requires to be theirs).
 pub fn default_folder() -> PathBuf {
     glib::user_special_dir(glib::UserDirectory::Videos).unwrap_or_else(|| glib::home_dir().join("Videos"))
+}
+
+/// Makes the folder when it is the default one and missing (`create`), then checks it ([`check_folder`]). Touches the
+/// disk: never on the GTK thread.
+pub fn ready_folder(dir: &std::path::Path, create: bool) -> Result<(), String> {
+    if create && !dir.exists() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| trf("The folder {dir} cannot be used: {why}", &[("dir", dir.display().to_string()), ("why", e.to_string())]))?;
+    }
+    check_folder(dir)
 }
 
 /// Whether the folder exists and is the person's own (the engine refuses anything else), with the reason if not.
@@ -225,6 +239,7 @@ fn build(application: &gtk::Application) {
             selected: None,
             rendered_sources: None,
             last_config: None,
+            last_folder_create: false,
             dialog: None,
             dialog_request: None,
             dialog_countdown: None,
@@ -434,7 +449,14 @@ impl App {
         match effect {
             Effect::StartRecording => {
                 let Some(cfg) = self.st.borrow().last_config.clone() else { return };
+                let create = self.st.borrow().last_folder_create;
                 let _ = std::thread::Builder::new().name("cast-start".into()).spawn(move || {
+                    // the folder is made and checked here, off the GTK thread (a slow or remote disk never freezes the window)
+                    let dir = std::path::Path::new(&cfg.path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                    if let Err(why) = ready_folder(&dir, create) {
+                        let _ = tx.send_blocking(Msg::StartFailed { code: -32000, message: why, request_id: None });
+                        return;
+                    }
                     let msg = match client::call(&socket, "record.start", cfg.to_params(), Duration::from_secs(40)) {
                         Ok(status) => Msg::Started { at: Instant::now(), status },
                         Err(CallError::Rpc { code, message, request_id }) => Msg::StartFailed { code, message, request_id },
@@ -541,7 +563,11 @@ impl App {
         }
         match self.build_config() {
             Ok(cfg) => {
-                self.st.borrow_mut().last_config = Some(cfg);
+                let create = std::path::Path::new(&cfg.path).parent() == Some(default_folder().as_path());
+                let mut st = self.st.borrow_mut();
+                st.last_config = Some(cfg);
+                st.last_folder_create = create;
+                drop(st);
                 self.dispatch(Msg::StartClicked);
             }
             Err(why) => {
@@ -554,12 +580,8 @@ impl App {
 
     fn build_config(&self) -> Result<StartConfig, String> {
         let key = self.st.borrow().selected.clone().ok_or_else(|| tr("Choose a screen or a window to record first.").to_string())?;
+        // (no disk here: the folder is made and checked by the start's thread, ready_folder)
         let folder = self.w.out_folder.borrow().clone();
-        if !folder.exists() && folder == default_folder() {
-            std::fs::create_dir_all(&folder)
-                .map_err(|e| trf("The folder {dir} cannot be used: {why}", &[("dir", folder.display().to_string()), ("why", e.to_string())]))?;
-        }
-        check_folder(&folder)?;
         let stamp = glib::DateTime::now_local()
             .ok()
             .and_then(|d| d.format("%Y-%m-%d %H-%M-%S").ok())
@@ -673,19 +695,25 @@ impl App {
     fn render_banner(&self) {
         let m = self.model.borrow();
         let w = &self.w;
-        let (text, error) = match (&m.phase, &m.notice) {
-            (Phase::Error(why), _) => (Some(why.clone()), true),
-            (_, Some(n)) => (Some(n.clone()), false),
-            _ => (None, false),
+        // coral: an error; gold: something that asks for attention; teal with a check: what went well (saved)
+        let (text, error, done) = match (&m.phase, &m.notice, &m.saved) {
+            (Phase::Error(why), _, _) => (Some(why.clone()), true, false),
+            (_, Some(n), _) => (Some(n.clone()), false, false),
+            (_, None, Some(s)) => (Some(s.clone()), false, true),
+            _ => (None, false, false),
         };
         if let Some(t) = &text {
             w.banner_label.set_label(t);
         }
-        if error {
-            w.banner_box.add_css_class("error");
-        } else {
-            w.banner_box.remove_css_class("error");
+        for (class, on) in [("error", error), ("done", done)] {
+            if on {
+                w.banner_box.add_css_class(class);
+            } else {
+                w.banner_box.remove_css_class(class);
+            }
         }
+        w.banner_icons[0].set_visible(!done);
+        w.banner_icons[1].set_visible(done);
         w.banner_dismiss.set_visible(error);
         w.banner.set_reveal_child(text.is_some());
     }
@@ -1266,6 +1294,21 @@ mod tests {
         assert_eq!(tilde(&home.join("Videos")), "~/Videos");
         assert_eq!(tilde(&home), "~");
         assert_eq!(tilde(std::path::Path::new("/srv/x")), "/srv/x");
+    }
+
+    /// The start's folder: the default one is made when missing; another missing one is refused, never made; one that
+    /// is not the person's is refused.
+    #[test]
+    fn the_folder_is_made_only_when_it_is_the_default() {
+        let base = std::env::temp_dir().join(format!("kalango-cast-app-{}-ready", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let videos = base.join("Videos");
+        assert!(ready_folder(&videos, false).is_err(), "not the default: not made");
+        assert!(!videos.exists());
+        assert!(ready_folder(&videos, true).is_ok(), "the default: made");
+        assert!(videos.is_dir());
+        assert!(ready_folder(std::path::Path::new("/tmp"), true).is_err(), "/tmp is the root's");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
