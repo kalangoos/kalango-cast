@@ -1169,6 +1169,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 desktop: desktop_switch.clone(),
                 cursor: cursor_check.clone(),
                 profiles: profile_btns.clone(),
+                scenes: scene_list.clone(),
                 folder: out_folder.clone(),
                 folder_label: folder_label.clone(),
             });

@@ -173,6 +173,8 @@ pub struct Studio {
     pub desktop: gtk::Switch,
     pub cursor: gtk::CheckButton,
     pub profiles: Vec<(Profile, gtk::ToggleButton)>,
+    /// The Studio's scenes column (Alt+1…9 picks a scene as a click on its row does).
+    pub scenes: gtk::Box,
     pub folder: Rc<RefCell<PathBuf>>,
     pub folder_label: gtk::Label,
 }
@@ -282,16 +284,24 @@ fn install_shortcuts(st: &Rc<Studio>) {
             }),
         );
     }
-    for (i, key) in ["<Alt>1", "<Alt>2", "<Alt>3"].iter().enumerate() {
+    // Alt+1…9: the collection's scene n, as a click on its row (before recording, the one that goes on the air;
+    // while recording scenes, the next one)
+    for i in 0..9u32 {
         let st = st.clone();
         add(
-            key,
-            Box::new(move || match st.profiles.get(i) {
-                Some((_, b)) if b.is_sensitive() => {
-                    b.set_active(true);
-                    true
+            &format!("<Alt>{}", i + 1),
+            Box::new(move || {
+                let mut row = st.scenes.first_child();
+                for _ in 0..i {
+                    row = row.and_then(|r| r.next_sibling());
                 }
-                _ => false,
+                match row.and_then(|r| r.downcast::<gtk::ToggleButton>().ok()) {
+                    Some(b) if b.is_sensitive() => {
+                        b.emit_clicked();
+                        true
+                    }
+                    _ => false,
+                }
             }),
         );
     }
@@ -333,7 +343,7 @@ pub fn page(st: Studio) -> gtk::Box {
     let not_engine = tr("Not in the engine yet.");
     list.append(&kbd_row(tr("Start / stop recording"), &["Ctrl", "Shift", "R"], true, ""));
     list.append(&kbd_row(tr("Start / end live"), &["Ctrl", "Shift", "L"], false, tr("Streaming is not in the engine yet.")));
-    list.append(&kbd_row(tr("Go to profile 1–3"), &["Alt", "1", "…", "3"], true, ""));
+    list.append(&kbd_row(tr("Go to scene 1–9"), &["Alt", "1", "…", "9"], true, ""));
     list.append(&kbd_row(tr("Mark the moment (while recording)"), &["M"], true, ""));
     list.append(&kbd_row(tr("Pause / resume (while recording)"), &["P"], true, ""));
     list.append(&kbd_row(tr("Save the replay (last 2 min, while recording)"), &["F9"], true, ""));
