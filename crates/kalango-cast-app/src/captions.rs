@@ -644,7 +644,11 @@ fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Dura
     use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, Ordering};
     // (the input is the caller's to set: none for the voice model, the question for the Director)
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let spawned = {
+        let _starting = cast_core::fork::spawning();
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+    };
+    let mut child = spawned.map_err(|e| e.to_string())?;
     let read = |r: Option<Box<dyn std::io::Read + Send>>, status: Option<std::sync::Arc<AtomicBool>>| {
         std::thread::spawn(move || {
             let mut out = Vec::new();

@@ -78,7 +78,11 @@ fn open_in(bin: &str, file: &Path) {
     let (bin, file) = (bin.to_string(), file.to_path_buf());
     std::thread::spawn(move || {
         // this thread waits for the app (no zombie left when it closes)
-        if let Ok(mut c) = std::process::Command::new(bin).arg(file).spawn() {
+        let spawned = {
+            let _starting = cast_core::fork::spawning();
+            std::process::Command::new(bin).arg(file).spawn()
+        };
+        if let Ok(mut c) = spawned {
             let _ = c.wait();
         }
     });

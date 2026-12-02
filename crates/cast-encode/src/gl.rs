@@ -259,6 +259,8 @@ impl GlContext {
     /// A desktop GL 4.5 core context on the GPU whose render node is `render_node` (or the first GPU with one), made
     /// current on this thread.
     pub fn new(render_node: Option<&str>) -> Result<GlContext, GlError> {
+        // no program is started while the driver starts (NVIDIA's fork handler before its lock: cast_core::fork)
+        let _gpu = cast_core::fork::gpu_starting();
         let egl = Egl::load()?;
         let mut devices = [ptr::null_mut(); 16];
         let mut n = 0;
@@ -547,6 +549,7 @@ impl Drop for GlContext {
         if let Some((t, _, _)) = self.upload.take() {
             self.delete_texture(t);
         }
+        let _gpu = cast_core::fork::gpu_starting();
         // SAFETY: the handles are ours and current on this thread; nothing uses them after this.
         unsafe {
             (self.gl.DeleteFramebuffers)(1, &self.read_fbo);
