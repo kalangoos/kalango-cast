@@ -199,15 +199,16 @@ pub fn peer_identity(stream: &UnixStream) -> Option<(Peer, Option<std::os::fd::O
     Some((Peer { pid, uid, exe: start.and(exe), start }, pidfd))
 }
 
-/// Asks the kernel to tell, with every piece of data that arrives on `stream`, which process sent it (`SO_PASSCRED`):
-/// a request that comes from another process than the one that connected (a child it shared the socket with) is
-/// refused. Data sent before this was set carries no sender.
-fn pass_credentials(stream: &UnixStream) -> bool {
+/// Asks the kernel to tell, with every piece of data that arrives, which process sent it (`SO_PASSCRED`). Set on the
+/// listening socket before any connection is accepted: Linux gives it to every accepted socket, and data sent even
+/// before the accept carries its sender. A request from another process than the one that connected (a child it
+/// shared the socket with) is refused; so is data with no sender at all.
+fn pass_credentials(fd: &impl AsRawFd) -> bool {
     let on: libc::c_int = 1;
-    // SAFETY: setsockopt reads one int from `on`, which lives for the call; the fd is a connected Unix socket.
+    // SAFETY: setsockopt reads one int from `on`, which lives for the call; the fd is a Unix socket.
     unsafe {
         libc::setsockopt(
-            stream.as_raw_fd(),
+            fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_PASSCRED,
             (&on as *const libc::c_int).cast(),
@@ -216,12 +217,23 @@ fn pass_credentials(stream: &UnixStream) -> bool {
     }
 }
 
-/// Reads what came on `stream` into `buf`, and which process sent it (`SCM_CREDENTIALS`, with [`pass_credentials`]):
-/// `Some(0)` for data sent before the service asked, `None` when the kernel said nothing. The kernel never joins in one
-/// read the data of two different senders.
-fn read_with_sender(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize, Option<u32>)> {
-    // room for one SCM_CREDENTIALS message, aligned for the cmsghdr
-    let mut space = [0u64; 8];
+/// What a read brought besides the data.
+#[derive(Debug, PartialEq, Eq)]
+struct Received {
+    /// The process that sent it (`SCM_CREDENTIALS`, with [`pass_credentials`]); `None` when the kernel said nothing.
+    sender: Option<u32>,
+    /// Descriptors came with it (`SCM_RIGHTS`; already closed here), or the control data was cut off: nobody asks the
+    /// service anything that way.
+    descriptors: bool,
+}
+
+/// Reads what came on `stream` into `buf`, and which process sent it. The kernel never joins in one read the data of
+/// two different senders. Descriptors a peer attaches are closed at once (never kept: a peer could otherwise fill the
+/// service's descriptor table), and said.
+fn read_with_sender(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize, Received)> {
+    use std::os::fd::FromRawFd;
+    // room for one SCM_CREDENTIALS message and a few descriptors, aligned for the cmsghdr; more is cut off (CTRUNC)
+    let mut space = [0u64; 32];
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     // SAFETY: an all-zero msghdr is a valid empty one; its pointers are set right after to buffers that outlive the call.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -235,20 +247,37 @@ fn read_with_sender(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usi
     if n < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let mut sender = None;
+    let mut got = Received { sender: None, descriptors: msg.msg_flags & libc::MSG_CTRUNC != 0 };
     // SAFETY: the CMSG_* macros walk the control data the kernel wrote into `space` (bounded by `msg_controllen`); a
-    // credentials message holds one ucred, read unaligned.
+    // credentials message holds one ucred, a rights message whole ints (descriptors the kernel just installed in this
+    // process, owned by nobody else, so closing them here is ours to do), all read unaligned.
     unsafe {
         let mut c = libc::CMSG_FIRSTHDR(&msg);
         while !c.is_null() {
+            let data = libc::CMSG_DATA(c);
             if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_CREDENTIALS {
-                let cred = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::ucred>());
-                sender = Some(cred.pid.max(0) as u32);
+                let cred = std::ptr::read_unaligned(data.cast::<libc::ucred>());
+                got.sender = Some(cred.pid.max(0) as u32);
+            } else if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let len = ((*c).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                for i in 0..len / std::mem::size_of::<libc::c_int>() {
+                    let fd = std::ptr::read_unaligned(data.cast::<libc::c_int>().add(i));
+                    if fd >= 0 {
+                        drop(std::os::fd::OwnedFd::from_raw_fd(fd));
+                    }
+                }
+                got.descriptors = true;
             }
             c = libc::CMSG_NXTHDR(&msg, c);
         }
     }
-    Ok((n as usize, sender))
+    Ok((n as usize, got))
+}
+
+/// Whether a piece of data may be served: it says who sent it, and that is the process that connected (fail closed:
+/// no sender, pid 0, another process, or descriptors attached, and the connection is dropped).
+fn from_the_peer(got: &Received, peer: Option<u32>) -> bool {
+    !got.descriptors && got.sender.is_some_and(|s| s != 0 && Some(s) == peer)
 }
 
 /// The start read from /proc, kept unless the process that connected was gone after the read (`alive_after`: `None`
@@ -368,6 +397,10 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
         std::fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
+    // before anyone can connect: every connection says who sent each piece of its data, from its first byte
+    if !pass_credentials(&listener) {
+        return Err(std::io::Error::last_os_error());
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
 }
@@ -2230,13 +2263,15 @@ impl Daemon {
     /// Serves connections until the listener fails. Each connection gets a thread, up to the limit.
     pub fn serve(self: Arc<Self>, listener: UnixListener) {
         let me = my_uid();
+        // every accepted connection says who sent each piece of its data, from its first byte
+        pass_credentials(&listener);
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
             if !peer_allowed(peer_uid(&conn), me) {
                 // another user (or unknown): closed without a word
                 continue;
             }
-            // from now on every piece of data says who sent it
+            // (inherited from the listening socket; set again in case a kernel did not)
             pass_credentials(&conn);
             let (peer, pidfd) = match peer_identity(&conn) {
                 Some((p, fd)) => (Some(p), fd),
@@ -2324,9 +2359,9 @@ impl Daemon {
             }
             let _ = conn.set_read_timeout(wait);
             match read_with_sender(&conn, &mut chunk) {
-                // a piece sent by another process than the one that connected (one it shared the socket with): its
-                // requests would be told as that one's. Refused, and the connection closed
-                Ok((n, Some(sender))) if n > 0 && sender != 0 && Some(sender) != ctx.pid => {
+                // a piece not known to come from the process that connected (another one it shared the socket with,
+                // none said, or descriptors attached): its requests would be told as that one's. Refused, and closed
+                Ok((n, got)) if (n > 0 || got.descriptors) && !from_the_peer(&got, ctx.pid) => {
                     let why = tr("A request came from another process than the one that connected: the connection is closed");
                     let _ = send_line(&ctx.out, &error(&Value::Null, -32000, why.to_string()));
                     return;
@@ -4400,6 +4435,80 @@ mod tests {
         let mut more = String::new();
         assert_eq!(r.read_line(&mut more).unwrap(), 0, "closed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fail closed on who sent the data: no sender said, pid 0, another process, or descriptors attached, and nothing is
+    /// served. Descriptors a peer attaches (`SCM_RIGHTS`, on every write) are closed at once and drop the connection: the
+    /// service's descriptors stay as they were.
+    #[test]
+    fn data_without_its_sender_or_with_descriptors_is_refused_and_their_descriptors_closed() {
+        let peer = Some(42);
+        let ok = |sender| Received { sender, descriptors: false };
+        assert!(from_the_peer(&ok(Some(42)), peer));
+        assert!(!from_the_peer(&ok(None), peer), "no sender said");
+        assert!(!from_the_peer(&ok(Some(0)), peer), "pid 0");
+        assert!(!from_the_peer(&ok(Some(43)), peer), "another process");
+        assert!(!from_the_peer(&ok(Some(42)), None), "no peer known");
+        assert!(!from_the_peer(&Received { sender: Some(42), descriptors: true }, peer), "descriptors attached");
+        // a socket without SO_PASSCRED: the kernel says nothing
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(b"x\n").unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(read_with_sender(&a, &mut buf).unwrap(), (2, Received { sender: None, descriptors: false }));
+        // through the service: a peer that attaches a descriptor of a marked file to every write
+        let dir = scratch("scm-rights");
+        let marker = dir.join("marker");
+        std::fs::write(&marker, b"").unwrap();
+        let open_markers =
+            || std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|e| std::fs::read_link(e.ok()?.path()).ok()).filter(|p| *p == marker).count();
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let (d, _log) = daemon(Consent::Ask);
+        let d = Arc::new(d);
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let line = format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "record.status", "params": {}}));
+        for _ in 0..20 {
+            let s = UnixStream::connect(&sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let file = std::fs::File::open(&marker).unwrap();
+            for _ in 0..10 {
+                if send_with_fds(&s, line.as_bytes(), &[file.as_raw_fd(); 4]).is_err() {
+                    break;
+                }
+            }
+            drop(file);
+            let mut reply = String::new();
+            BufReader::new(&s).read_line(&mut reply).unwrap();
+            assert!(reply.contains(tr("A request came from another process than the one that connected: the connection is closed")), "{reply}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(open_markers(), 0, "the service kept none of the descriptors it was sent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sends `data` with `fds` attached (`SCM_RIGHTS`), as a hostile peer would.
+    fn send_with_fds(s: &UnixStream, data: &[u8], fds: &[libc::c_int]) -> std::io::Result<()> {
+        let mut space = [0u64; 16];
+        let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
+        // SAFETY: a zeroed msghdr is valid; it points at buffers that outlive the call, and the control message is built
+        // inside `space` with the CMSG_* macros (which stay within `msg_controllen`).
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = space.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of_val(fds) as u32) as _;
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast::<libc::c_int>(), fds.len());
+            if libc::sendmsg(s.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 
     /// A connection whose process has ended (its pidfd says so) is somebody else's now: nothing is asked or allowed on

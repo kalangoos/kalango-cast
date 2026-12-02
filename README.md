@@ -180,8 +180,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   e a pessoa sempre vê o app e o título da janela pedida. No diálogo, **quem pede e o que é capturado ficam sempre à
   vista**: o programa (o pid e o executável que o kernel diz, `/proc/<pid>/exe`, **lido quando o serviço aceita a
   conexão**; a identidade fica presa à conexão: o pidfd do processo que conectou (`SO_PEERPIDFD`) e, em **todo
-  pedido**, o remetente de cada pedaço de dados dito pelo kernel (`SO_PASSCRED`/`SCM_CREDENTIALS`): um pedido mandado
-  por outro processo que segura o mesmo socket (um filho, um descritor passado) é recusado e a conexão fechada; um
+  pedido**, o remetente de cada pedaço de dados dito pelo kernel (`SO_PASSCRED` no socket que escuta, antes de qualquer
+  conexão, e `SCM_CREDENTIALS`): só é servido o que diz vir do processo que conectou; um pedido mandado por outro
+  processo que segura o mesmo socket (um filho, um descritor passado), ou sem remetente, ou com descritores anexados
+  (`SCM_RIGHTS`, fechados na hora), é recusado e a conexão fechada; um
   processo que conectou e terminou não pede nem usa nada ("o programa que conectou terminou"); quem deu `exec` em outro
   arquivo (dispositivo e inode) depois de conectar ouve "o programa mudou" e ninguém é perguntado; a aprovação só serve
   a um processo que roda o mesmo executável; sem pidfd (Linux antes do 6.5) a linha diz "(não verificado)"; nunca um
