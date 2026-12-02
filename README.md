@@ -169,9 +169,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   registros nem mensagens.
 - **Legendas ao vivo** (página Legendas): só com a chave ligada o microfone é lido; cada 4 s de fala vira uma legenda
   na tela e, durante uma gravação, uma deixa de `<arquivo>.vtt` ao lado dela (nunca troca um `.vtt` de outro programa;
-  se não puder salvar, a página diz por quê). Antes do modelo, o pedaço passa por um portão de voz no próprio sinal
-  (`voice.rs`): ruído, música e sons de jogo não viram legenda. Precisa do `kalango-agente` do KalangoOS com o modelo
-  de voz (`kalango-agente transcrever`); nada sai do computador.
+  se não puder salvar, a página diz por quê). Antes do modelo de voz, um detector de fala treinado (Silero VAD, MIT,
+  embutido no binário e rodado na CPU com o tract: `crates/cast-vad`, detalhes e medidas em `docs/MODELO-VAD.md`)
+  decide se alguém falou: ruído, música, sons do sistema e de jogos não vão ao modelo; uma resposta curta só vira
+  legenda quando o detector teve certeza da fala. Precisa do `kalango-agente` do KalangoOS com o modelo de voz
+  (`kalango-agente transcrever`); nada sai do computador.
 - **Diretor IA** (página Diretor): lê as legendas da gravação e pergunta ao modelo local se começou um assunto novo;
   propõe o capítulo, ou o marca sozinho se a pessoa deixou (`record.mark`), e desfaz pela própria gravação
   (`record.unmark`). Precisa do comando `kalango-agente diretor`, que vem com a integração do Kalango Cast no KalangoOS

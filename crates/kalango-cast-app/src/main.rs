@@ -21,7 +21,6 @@ mod recovery;
 mod studio;
 mod style;
 mod ui;
-mod voice;
 
 fn main() -> gtk::glib::ExitCode {
     // other programs of the same user must not be able to read this process (the consent secret lives in its memory)

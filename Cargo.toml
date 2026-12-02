@@ -8,6 +8,7 @@ members = [
     "crates/cast-engine",
     "crates/cast-testkit",
     "crates/kalango-cast-app",
+    "crates/cast-vad",
 ]
 
 [workspace.package]
@@ -38,6 +39,10 @@ cast-capture = { path = "crates/cast-capture" }
 cast-encode = { path = "crates/cast-encode" }
 cast-mux = { path = "crates/cast-mux" }
 cast-engine = { path = "crates/cast-engine" }
+cast-vad = { path = "crates/cast-vad" }
+# the captions' speech detection (Silero VAD): pure-Rust ONNX inference on the CPU (MIT OR Apache-2.0), the version and
+# features the background blur's segmentation uses (cast-segment); the `transformers` feature is not needed
+tract-onnx = { version = "0.23.11", default-features = false }
 cast-testkit = { path = "crates/cast-testkit" }
 libc = "0.2.191"
 libloading = "0.9.1"

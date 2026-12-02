@@ -17,3 +17,9 @@ This product includes or is based on the following third-party work:
   codec_api.h / codec_app_def.h / codec_def.h, release 2.6.0, Copyright (c) 2013, Cisco Systems, BSD-2-Clause.
   Cisco's OpenH264 binary is NOT distributed with Kalango Cast: it is downloaded from Cisco on demand
   ("OpenH264 Video Codec provided by Cisco Systems, Inc.") and checked against a pinned SHA-256.
+
+- crates/cast-vad/model/silero_vad_op18_ifless.onnx (embedded in the binary): Silero VAD 6.2.1, the voice activity
+  detector of the silero-vad package (https://github.com/snakers4/silero-vad; the file as published in the package's
+  wheel silero_vad-6.2.1-py3-none-any.whl on PyPI, at silero_vad/data/silero_vad_op18_ifless.onnx), unmodified.
+  Copyright (c) 2020-present Silero Team. MIT licence; the licence text is in crates/cast-vad/model/LICENSE-MIT.txt.
+  Details and checksums in docs/MODELO-VAD.md.

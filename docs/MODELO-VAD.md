@@ -1,0 +1,141 @@
+# Detecção de fala das legendas: o modelo, de onde veio e o que foi medido
+
+As legendas ao vivo mandam ao modelo de voz (LFM3-Audio, pelo `kalango-agente transcrever`) só os pedaços de 4 s em
+que alguém fala. Quem decide é o crate `crates/cast-vad`: o **Silero VAD**, um detector de atividade de voz treinado,
+dentro do binário (`include_bytes!`, nada é baixado) e rodado na CPU com o [tract](https://github.com/sonos/tract)
+(`tract-onnx` 0.23.11, MIT OR Apache-2.0, a mesma versão e os mesmos recursos do desfoque de fundo, `cast-segment`).
+Não é um modelo de linguagem: só diz, a cada 32 ms de som a 16 kHz, a probabilidade de haver fala.
+
+Ele substitui o portão feito à mão (`voice.rs`: altura, harmônicos, regras por família de som), que passava nos
+conjuntos em que foi ajustado e falhava nos outros (o 8º crítico: 52 de 385 sons que não eram fala passaram, 14 legendas
+falsas em português e 19 em inglês, os sons de carregador do KalangoOS passaram 58 de 58).
+
+Tudo aqui foi feito e medido em 2026-12-02; os números são medidos, não projetados.
+
+## 1. O modelo
+
+**Silero VAD 6.2.1** (https://github.com/snakers4/silero-vad), do Silero Team, a versão do pacote `silero-vad` 6.2.1
+(PyPI). Entrada: 512 amostras de 16 kHz (mais as 64 anteriores, como o pacote faz) e o estado recorrente (2 × 1 × 128);
+saída: a probabilidade de fala e o estado seguinte.
+
+| Arquivo | De onde | SHA-256 | Bytes |
+|---|---|---|---|
+| `crates/cast-vad/model/silero_vad_op18_ifless.onnx` (embutido, sem mudança) | `silero_vad/data/silero_vad_op18_ifless.onnx` do pacote `silero-vad` 6.2.1 (o mesmo hash do `RECORD` do pacote) | `7671cd04b004e9076da0d4a7b1a5aec36adf161c39230c1cb94a4fd5db6bbd28` | 2 845 718 |
+
+### Licença: MIT
+
+`Copyright (c) 2020-present Silero Team`, licença MIT (o `LICENSE` do pacote, copiado em
+`crates/cast-vad/model/LICENSE-MIT.txt`). MIT é compatível com a GPL-3.0-or-later do Kalango Cast; o aviso está no
+`NOTICE`.
+
+### Por que esta exportação (o tract e o `If`)
+
+O pacote traz três exportações ONNX do mesmo modelo. Testadas no tract 0.23.11:
+
+| Exportação | No tract |
+|---|---|
+| `silero_vad.onnx` (opset 16, 8 e 16 kHz) | não tipa: entradas sem forma fixa e um `If` (8 ou 16 kHz) que o tract não resolve ("Source node without a determined fact") |
+| `silero_vad_16k_op15.onnx` | não tipa: o `If` do decodificador falha ("Attempt to squeeze an axis which dimension is not one") |
+| `silero_vad_op18_ifless.onnx` | **roda**: a exportação dos próprios autores sem o `If`; é a embutida |
+
+O tract roda a exportação sem `If` exatamente como o pacote: num trecho de fala real (LibriSpeech), a diferença máxima
+entre as probabilidades do tract e as do modelo do próprio pacote (`load_silero_vad()`, PyTorch) foi 9 × 10⁻⁷; o teste
+`tract_runs_the_model_as_the_package_does` confere 62 passos de um som de vogais contra os números do pacote (até
+10⁻³), e `the_model_is_the_published_one` confere o SHA-256. O script que fez os números de referência:
+
+```python
+# silero-vad 6.2.1 + torch; o mesmo som de vowels() em crates/cast-vad/src/lib.rs
+import math, numpy as np, torch
+from silero_vad import load_silero_vad
+RATE, TAU = 16000, 2 * math.pi
+phase, xs = 0.0, []
+for i in range(RATE * 2):
+    t = i / RATE
+    f0 = 120.0 + 15.0 * math.sin(TAU * 1.5 * t)
+    phase += TAU * f0 / RATE
+    x = sum(sum(1 / (1 + ((h * f0 - c) / bw) ** 2) for c, bw in [(700, 90), (1200, 110), (2600, 160)]) * math.sin(h * phase)
+            for h in range(1, 31))
+    xs.append(0.08 * x * (0.5 - 0.5 * math.cos(TAU * 4.0 * t)) ** 2)
+pcm = torch.tensor(np.array(xs, dtype=np.float32))
+m = load_silero_vad(); m.reset_states()
+print([float(m(pcm[i:i + 512], RATE)) for i in range(0, len(pcm) - 511, 512)])
+```
+
+## 2. Como as legendas usam o detector
+
+Cada pedaço (48 kHz estéreo, como a captura entrega) vira 16 kHz mono do mesmo jeito que o WAV do modelo de voz, e o
+detector dá 125 probabilidades (`captions::Gate::hear`). O limiar de fala é o padrão do próprio Silero; os de certeza e
+de voz e o limite de palavras foram escolhidos nos conjuntos de ajuste (seção 3) e conferidos depois em conjuntos que
+não foram olhados durante o ajuste:
+
+- **Fala** (o pedaço vai ao modelo de voz): um trecho de pelo menos 250 ms que começa em probabilidade 0,5 e acaba
+  abaixo de 0,35 — o `get_speech_timestamps` do pacote com `threshold = 0.5` e `min_speech_duration_ms = 250`.
+- **Certeza**: um trecho de 250 ms em 0,95 ou mais.
+- **Voz**: o tempo em que a probabilidade fica em 0,3 ou mais (fala num salão, ou longe, fica entre 0,3 e 0,5; um bipe
+  quase nunca chega lá).
+- **Silêncio** (pré-filtro barato): se os 32 ms mais altos do pedaço ficam abaixo de −70 dBFS (microfone mudo), o
+  detector nem roda. Nos 2 269 pedaços medidos nenhum que o detector deixaria passar estava abaixo disso.
+
+O texto do modelo de voz é julgado pela forma e pelo detector, nunca pelas palavras (`looks_made_up`): "Obrigado.",
+"Thank you." e "python3" ditos em voz alta são legendas. Não vira legenda:
+
+- uma resposta de uma ou duas palavras quando o detector não teve certeza (o que o modelo inventa de um som é curto:
+  "Obrigado.", "Thank you.", "Hmm.", "RKA4JL –");
+- uma palavra repetida ("O, o, o, o.", ou uma palavra que é 60% ou mais de quatro ou mais);
+- uma descrição entre colchetes ou parênteses ("[Música]", "(aplausos)");
+- mais palavras que a voz ouvida comporta: 2 mais 10 por segundo de voz (ninguém fala mais de 6 por segundo; o modelo
+  escreve uma frase inteira a partir de um aviso cortado no fim do pedaço: "So, what do you think about the new
+  rules?").
+
+O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
+detector tem certeza: só os incertos.
+
+## 3. O que foi medido
+
+Com o modelo de voz real (LFM3-Audio pelo `kalango-agente`, numa GPU), em português e em inglês, pelo próprio código
+das legendas: o teste `a_corpus_through_the_gate_and_the_model` (portão, modelo, `looks_made_up`). Pedaços de 4 s,
+48 kHz estéreo. "Antes" é o código da rodada 7 (portão `voice.rs` e listas de frases), com as mesmas respostas do
+modelo; no r8 ele dá exatamente os números do 8º crítico.
+
+| Conjunto | Não fala: passam o portão | Legendas falsas pt / en | Respostas cortadas (corridas) pt / en | Fala: passa o portão | Fala com legenda pt / en |
+|---|---|---|---|---|---|
+| r6 (do 6º crítico; o portão antigo foi ajustado nele), antes | 4 de 271 | 0 / 0 | 0 / 0 | 203 de 208 | 200 / 203 |
+| r6, agora | 25 de 271 | 4 / 4 | 0 / 1 | 204 de 208 | 202 / 202 |
+| r7 (do 7º crítico e os meus da rodada 7), antes | 3 de 111 | 0 / 0 | 0 / 0 | 211 de 225 | 210 / 209 |
+| r7, agora | 2 de 111 | 0 / 0 | 0 / 0 | 217 de 225 | 216 / 217 |
+| r8 (do 8º crítico, refeito com o gerador dele), antes | 52 de 385 | 14 / 19 | 0 / 5 | 324 de 349 | 323 / 311 |
+| r8, agora | 31 de 385 | 0 / 5 | 2 / 5 | 341 de 349 | 339 / 339 |
+| sons do KalangoOS (41 sons × posições × volumes, 720 pedaços), agora | 42 de 720 | 0 / 0 | 0 / 0 | — | — |
+| separado h8 (olhado uma vez, com a regra antes do limite de palavras), agora | 1 de 94 | 0 / 0 | 0 / 0 | 163 de 165 | 162 / 161 |
+| **separado h8b (feito depois da regra final, nunca olhado antes desta medida)**, agora | 6 de 155 | 0 / 1 | 0 / 0 | 232 de 235 | 230 / 230 |
+
+O que sobra:
+
+- r6: dois sinais de acessibilidade do editor ("requestSent", "taskFailed") e duas linhas de baixo ácido que o detector
+  dá como fala com certeza (0,95 por mais de 250 ms); o modelo escreve "Obrigado."/"Thank you.". O portão antigo tinha
+  sido ajustado nesses mesmos sons; um trecho de certeza mais longo os tiraria, mas tira palavras curtas reais (medido:
+  384 ms deixam 2 + 2 falsas e perdem 6 legendas de fala em português e 5 em inglês no r6).
+- r8: as 5 falsas em inglês são do "metal que imita fala" sintético do crítico (4) e um sinal; nenhuma em português.
+- h8b: uma, em inglês, sobre um som do KalangoOS ("So, what do you think?", 5 palavras em 0,5 s de voz).
+- Fala perdida: vozes subidas 2,3 vezes (esquilo) no r7, falas de cinema do Lineage II com efeitos (8 de 50 no r8; o
+  portão antigo deixava 4 delas passar e o modelo escrevia 2), um sussurro, uma fala sob música a 0 dB e uma a
+  −54 dBFS no r7.
+
+Fala sob música alta (o achado 3 do 8º crítico), no r8: órgão 6 dB abaixo 8 de 8 (antes 0 de 8), música do jogo no
+mesmo volume 12 de 12 (antes 5 de 12 entre 0 e −6 dB), pad 12 dB abaixo 8 de 8 (antes 6 de 8), música do jogo 10, 15 e
+20 dB abaixo 12 de 12 cada; no h8b, música 6 dB abaixo 24 de 25, sussurro 14 de 14, salão 27 de 28, −50 dBFS 27 de 28,
+sobre um som do sistema 28 de 28.
+
+De ponta a ponta (a janela, o serviço e o modelo reais, o microfone de teste num PipeWire privado), está no relatório do
+commit.
+
+## 4. Custo
+
+Medido em release, numa linha (o tract roda o detector na linha do trabalhador das legendas): 36 pedaços de 4 s em
+5,5 s, uns 0,15 s de CPU por pedaço, perto de 4% de um núcleo enquanto as legendas estão ligadas. Num pedaço em
+silêncio (abaixo de −70 dBFS) o detector nem roda. Carregar o modelo leva dezenas de milissegundos, quando as legendas
+são ligadas. O modelo ocupa 2,8 MB do binário.
+
+Memória: os buffers do portão (o pedaço a 16 kHz e as probabilidades) são reusados de pedaço em pedaço, mas o tract
+cria os tensores de saída de cada passo (125 por pedaço): o trabalhador das legendas aloca a cada pedaço (ver
+`docs/DESEMPENHO.md`, "Alocações por quadro").

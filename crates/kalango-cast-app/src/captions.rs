@@ -58,70 +58,120 @@ pub fn wav_16k_mono(pcm: &[f32]) -> Vec<u8> {
     data
 }
 
-/// Whether a piece sounds like someone speaking ([`crate::voice`]): only then it goes to the voice model, which would
-/// otherwise write words out of silence, a notification, a melody or a drum ("Obrigado.", "Okay, okay.") and spend the
-/// GPU for nothing.
-pub fn is_speech_like(pcm: &[f32]) -> bool {
-    crate::voice::is_speech(pcm)
+/// Speech, as the detector's own defaults find it (the silero-vad package's `get_speech_timestamps`): a stretch of at
+/// least 250 ms that starts at probability 0.5 (and ends under 0.35). A piece with less goes nowhere.
+const SPEECH_THRESHOLD: f32 = 0.5;
+const SPEECH_MIN_MS: u32 = 250;
+/// Speech the detector is sure of: a stretch of 250 ms at probability 0.95 or more. The answers the voice model makes
+/// up out of a sound are short ("Obrigado.", "Thank you.", "Hmm."): a short answer is kept only when the detector was
+/// sure.
+const SURE_THRESHOLD: f32 = 0.95;
+const SURE_MIN_MS: u32 = 250;
+/// A voice the detector hears at all: probability 0.3 or more (speech in a big room, or far, stays around 0.3 to 0.5;
+/// a beep rarely gets there). An answer has at most 2 words plus [`WORDS_PER_S`] a second of it: the model writes a
+/// whole sentence out of a notification cut by the piece's end ("So, what do you think about the new rules?").
+const VOICE_THRESHOLD: f32 = 0.3;
+/// Nobody says more (fast speech is 4 to 6 words a second).
+const WORDS_PER_S: u32 = 10;
+/// Below this (the loudest 32 ms of the piece), nothing is heard and the detector is not even run (a muted
+/// microphone, silence): quiet speech is far louder (-55 dBFS is kept).
+const SILENCE_DBFS: f32 = -70.0;
+
+/// What the speech detector ([`cast_vad`], a trained model: Silero VAD) heard in a piece.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hearing {
+    /// Milliseconds of speech ([`SPEECH_THRESHOLD`]).
+    pub speech_ms: u32,
+    /// Milliseconds of speech the detector is sure of ([`SURE_THRESHOLD`]).
+    pub sure_ms: u32,
+    /// Milliseconds of a voice at all ([`VOICE_THRESHOLD`], every 32 ms step at it or over).
+    pub voice_ms: u32,
 }
 
-/// Words the voice model makes up out of noise or music, never kept as a caption: the closing words of videos it learnt
-/// from, or one sound repeated ("O, o, o, o.").
-pub fn looks_made_up(text: &str) -> bool {
+impl Hearing {
+    /// Someone spoke: the piece goes to the voice model.
+    pub fn is_speech(&self) -> bool {
+        self.speech_ms >= SPEECH_MIN_MS
+    }
+
+    /// The detector is sure someone spoke: the piece is never skipped, and a short answer is kept.
+    pub fn is_sure(&self) -> bool {
+        self.sure_ms >= SURE_MIN_MS
+    }
+}
+
+/// The gate before the voice model: the speech detector and its buffers (one per worker; the model loads in tens of
+/// milliseconds). Only speech goes to the voice model, which would otherwise write words out of silence, a
+/// notification, a melody or a drum ("Obrigado.", "Okay, okay.") and spend the GPU for nothing.
+pub struct Gate {
+    vad: cast_vad::Vad,
+    /// The piece at 16 kHz mono, and the detector's probabilities (reused from piece to piece).
+    mono: Vec<f32>,
+    probabilities: Vec<f32>,
+}
+
+impl Gate {
+    pub fn new() -> Result<Gate, String> {
+        let frames = PIECE_S * cast_vad::RATE;
+        Ok(Gate { vad: cast_vad::Vad::new()?, mono: Vec::with_capacity(frames), probabilities: Vec::with_capacity(frames / cast_vad::FRAME) })
+    }
+
+    /// What the detector hears in a piece (48 kHz stereo, as captured), averaged down to 16 kHz mono as the voice
+    /// model gets it ([`wav_16k_mono`]). A detector that fails (it should not: it ran once when loaded) hears nothing.
+    pub fn hear(&mut self, piece: &[f32]) -> Hearing {
+        self.mono.clear();
+        let down = piece
+            .as_chunks::<{ 3 * CHANNELS }>()
+            .0
+            .iter()
+            .map(|f| f.as_chunks::<CHANNELS>().0.iter().map(|c| (c[0] + c[1]) * 0.5).sum::<f32>() / 3.0);
+        self.mono.extend(down);
+        let power = |f: &[f32]| f.iter().map(|x| x * x).sum::<f32>() / f.len() as f32;
+        let loudest = self.mono.as_chunks::<{ cast_vad::FRAME }>().0.iter().map(|f| power(f)).fold(0.0f32, f32::max);
+        if 10.0 * loudest.max(1e-20).log10() < SILENCE_DBFS {
+            return Hearing::default();
+        }
+        if self.vad.probabilities(&self.mono, &mut self.probabilities).is_err() {
+            return Hearing::default();
+        }
+        Hearing {
+            speech_ms: cast_vad::speech_ms(&self.probabilities, SPEECH_THRESHOLD, SPEECH_MIN_MS),
+            sure_ms: cast_vad::speech_ms(&self.probabilities, SURE_THRESHOLD, SURE_MIN_MS),
+            voice_ms: self.probabilities.iter().filter(|p| **p >= VOICE_THRESHOLD).count() as u32 * cast_vad::FRAME_MS,
+        }
+    }
+}
+
+/// Whether the voice model's text cannot be what was said in a piece the detector `heard`: judged on its form and on
+/// how sure the detector was, never on which words they are ("Obrigado.", "Thank you." or "python3" said aloud are
+/// captions). Made up: a short answer (one or two words) where the detector was not sure anyone spoke; one word over
+/// and over ("O, o, o, o.", "Uh, uh, uh, uh, ah"); a description in brackets ("[Música]"); more words than the voice
+/// it heard could hold ([`WORDS_PER_S`]).
+pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-    let joined = words.join(" ");
-    const MADE_UP: [&str; 8] = [
-        "obrigado",
-        "obrigada",
-        "thank you",
-        "thanks for watching",
-        "tchau",
-        "legendas pela comunidade amara org",
-        "gracias",
-        "subtitles by the amara org community",
-    ];
-    if MADE_UP.contains(&joined.as_str()) {
+    if words.len() <= 2 && !heard.is_sure() {
         return true;
     }
-    // the name of a sound instead of words said (the model describing music, a song, applause…)
-    const SOUND_NAMES: [&str; 10] = ["música", "musica", "music", "singing", "sighs", "applause", "aplausos", "laughter", "risos", "instrumental"];
-    if SOUND_NAMES.contains(&joined.as_str()) {
+    // one word, or one word making up most of four or more
+    let most = |w: &String| words.iter().filter(|o| *o == w).count();
+    if (words.len() >= 3 && most(&words[0]) == words.len()) || (words.len() >= 4 && words.iter().any(|w| most(w) * 10 >= words.len() * 6)) {
         return true;
     }
-    // more words than anyone says in one piece
-    if words.len() > 12 * PIECE_S {
+    let t = text.trim().trim_end_matches(|c: char| c.is_ascii_punctuation() && c != ']' && c != ')');
+    if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('(') && t.ends_with(')')) {
         return true;
     }
-    // hesitation sounds only ("So uhm, uh, uh…"), or one short syllable over and over ("Hehehehe")
-    const FILLER: [&str; 24] = [
-        "uh", "uhm", "um", "umm", "hm", "hmm", "ah", "eh", "ehh", "hã", "ã", "é", "he", "ha", "la", "so", "beep", "bip", "ding", "dong", "plim",
-        "tum", "pá", "tic",
-    ];
-    let fillers = words.iter().filter(|w| FILLER.contains(&w.as_str())).count();
-    if !words.is_empty() && fillers * 10 >= words.len() * 6 {
-        return true;
-    }
-    let repeated = |w: &str| {
-        let c: Vec<char> = w.chars().collect();
-        c.len() >= 6 && (1..=3).any(|n| c.len() % n == 0 && c.chunks(n).all(|k| k == &c[..n]))
-    };
-    if words.iter().any(|w| repeated(w)) {
-        return true;
-    }
-    // a code made of letters and digits ("RKA4JL"): what a model writes out of a sound, not something said
-    if words.iter().any(|w| w.chars().count() >= 5 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().filter(|c| c.is_alphabetic()).count() >= 3) {
-        return true;
-    }
-    words.len() >= 3 && words.iter().all(|w| *w == words[0])
+    words.len() as u64 > 2 + u64::from(heard.voice_ms) * u64::from(WORDS_PER_S) / 1000
 }
 
-/// The text of the transcriber's `--json` answer, cleaned for showing (None when there is no speech).
+/// The text of the transcriber's `--json` answer, cleaned for showing (None when there is no speech). Whether it is a
+/// caption is [`looks_made_up`]'s to say.
 pub fn text_of(answer: &str) -> Option<String> {
     let v: Value = serde_json::from_str(answer.lines().last()?).ok()?;
     let t = v.get("texto")?.as_str()?.trim();
     // the model writes an ellipsis or nothing when nobody spoke
     let meaningful = t.chars().filter(|c| c.is_alphanumeric()).count() >= 2;
-    (meaningful && !looks_made_up(t)).then(|| cast_core::text::escape_unsafe(&t.chars().take(400).collect::<String>()))
+    meaningful.then(|| cast_core::text::escape_unsafe(&t.chars().take(400).collect::<String>()))
 }
 
 /// "00:01:02.500" (WebVTT).
@@ -423,9 +473,9 @@ fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Dura
 }
 
 /// The worker's rest: pieces the model wasted one after another (an answer cut for running on, nothing usable, a
-/// failure) mean a sound the gate let through that is not speech (a game's engine, a siren): the GPU is not kept busy
-/// on it. After two in a row the next piece is skipped, after three the next two, then four (16 s) at most; a caption
-/// ends the rest.
+/// failure) mean a sound the gate let through that may not be speech (a game's engine, a siren): the GPU is not kept
+/// busy on it. After two in a row the next piece the detector is not sure of is skipped, after three the next two,
+/// then four (16 s) at most; a caption ends the rest. A piece the detector is sure is speech is never skipped.
 #[derive(Debug, Default)]
 struct Rest {
     wasted: u32,
@@ -433,8 +483,11 @@ struct Rest {
 }
 
 impl Rest {
-    /// Whether this piece is skipped.
-    fn skips(&mut self) -> bool {
+    /// Whether this piece (in which the gate heard `heard`) is skipped.
+    fn skips(&mut self, heard: Hearing) -> bool {
+        if heard.is_sure() {
+            return false;
+        }
         let skip = self.skip > 0;
         self.skip = self.skip.saturating_sub(1);
         skip
@@ -592,23 +645,26 @@ fn add_cue(recording: &Path, id: &str, cue: Cue) -> std::io::Result<()> {
     write_vtt(recording, id, cues)
 }
 
-/// One piece of the microphone (its first sample captured at `start_ns`): transcribed only when it sounds like speech;
-/// its caption goes to the `.vtt` (when asked) and to the page, at its moment in the recording. `recording` looks at the
-/// recording now (None: none, or paused); the piece is kept in it only when it ran without a pause through all of the
-/// piece ([`place`]). `transcribe` is the model.
+/// One piece of the microphone (its first sample captured at `start_ns`), in which the gate `heard` what it did:
+/// transcribed only when that is speech; its caption (an answer that is not [`looks_made_up`]) goes to the `.vtt` (when
+/// asked) and to the page, at its moment in the recording. `recording` looks at the recording now (None: none, or
+/// paused); the piece is kept in it only when it ran without a pause through all of the piece ([`place`]).
+/// `transcribe` is the model.
 fn process_piece(
     piece: &[f32],
+    heard: Hearing,
     start_ns: Option<u64>,
     recording: impl FnOnce() -> Option<Look>,
     transcribe: impl FnOnce(&[f32]) -> Result<(Option<String>, Duration), String>,
     write_vtt_on: bool,
 ) -> Option<Heard> {
-    if !is_speech_like(piece) {
+    if !heard.is_speech() {
         return None;
     }
     let kept = recording().and_then(|look| place(&look, start_ns).map(|at| (identity(&look.path, look.origin_ns), look.path, at)));
     Some(match transcribe(piece) {
         Ok((text, took)) => {
+            let text = text.filter(|t| !looks_made_up(t, heard));
             let mut unsaved = None;
             if let (Some(t), Some((id, path, at)), true) = (&text, &kept, write_vtt_on) {
                 // the person is told when the captions are not being kept (another program's .vtt there, a folder that
@@ -763,6 +819,15 @@ pub fn page() -> gtk::Box {
                 sw.set_active(false);
                 return;
             };
+            // the speech detector, before the microphone (it loads in tens of milliseconds)
+            let mut gate = match Gate::new() {
+                Ok(g) => g,
+                Err(e) => {
+                    note.set_label(&trf("The speech detection could not start: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
+                    sw.set_active(false);
+                    return;
+                }
+            };
             let (piece_tx, piece_rx) = async_channel::bounded::<(Vec<f32>, Option<u64>)>(1);
             // the pieces come back to the capture to be filled again (two circulate)
             let (back_tx, back) = std::sync::mpsc::sync_channel::<Vec<f32>>(2);
@@ -781,11 +846,12 @@ pub fn page() -> gtk::Box {
             std::thread::spawn(move || {
                 let mut rest = Rest::default();
                 while let Ok((piece, start_ns)) = piece_rx.recv_blocking() {
-                    if rest.skips() {
+                    let hearing = gate.hear(&piece);
+                    if !hearing.is_speech() || rest.skips(hearing) {
                         let _ = back_tx.try_send(piece);
                         continue;
                     }
-                    let heard = process_piece(&piece, start_ns, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on);
+                    let heard = process_piece(&piece, hearing, start_ns, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on);
                     let _ = back_tx.try_send(piece);
                     let Some(heard) = heard else { continue };
                     rest.heard(&heard);
@@ -851,21 +917,76 @@ mod tests {
             .collect()
     }
 
-    /// Something like speech ([`crate::voice::tests::voice`]): 4 s of syllables, each a consonant and a vowel whose
-    /// pitch moves as intonation does, with a voice's harmonics.
-    fn syllables() -> Vec<f32> {
-        crate::voice::tests::voice(0.0, 16, 0.3)
+    /// What the detector hears in a piece.
+    fn hears(pcm: &[f32]) -> Hearing {
+        Gate::new().unwrap().hear(pcm)
     }
 
+    /// A piece the detector was sure of, and one it was not sure of.
+    const SURE: Hearing = Hearing { speech_ms: 2000, sure_ms: 2000, voice_ms: 2200 };
+    const UNSURE: Hearing = Hearing { speech_ms: 400, sure_ms: 0, voice_ms: 1200 };
+
+    /// Real speech: 3,1 s of someone reading (Common Voice, CC0; crates/cast-vad/testdata), as the capture gives it
+    /// (48 kHz stereo), in a 4 s piece.
+    fn speech() -> Vec<f32> {
+        let raw = include_bytes!("../../cast-vad/testdata/fala-cc0.s16le");
+        let mut pcm: Vec<f32> = raw.as_chunks::<2>().0.iter().flat_map(|b| [f32::from(i16::from_le_bytes(*b)) / 32768.0; 3 * CHANNELS]).collect();
+        pcm.resize(RATE * CHANNELS * PIECE_S, 0.0);
+        pcm
+    }
+
+    /// `pcm` with `other` added `db` below it (by their loudness).
+    fn under(pcm: &[f32], other: &[f32], db: f32) -> Vec<f32> {
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let k = rms(pcm) / 10f32.powf(db / 20.0) / rms(other);
+        pcm.iter().zip(other).map(|(a, b)| a + b * k).collect()
+    }
+
+    /// Noise of 4 s (stereo): white, or pink (Paul Kellet's filter).
+    fn noise(seed: u64, pink: bool) -> Vec<f32> {
+        let mut seed = seed;
+        let (mut b0, mut b1, mut b2) = (0f32, 0f32, 0f32);
+        (0..RATE * PIECE_S)
+            .flat_map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let w = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
+                b0 = 0.99765 * b0 + w * 0.0990460;
+                b1 = 0.96300 * b1 + w * 0.2965164;
+                b2 = 0.57000 * b2 + w * 1.0526913;
+                let v = if pink { (b0 + b1 + b2 + w * 0.1848) * 0.2 } else { w * 0.3 };
+                [v, v]
+            })
+            .collect()
+    }
+
+    /// A chord whose loudness swells and fades (`swell` Hz; a tremolo when fast), its pitch held on its notes.
+    fn chord(swell: f32, amp: f32) -> Vec<f32> {
+        let tau = std::f32::consts::TAU;
+        (0..RATE * PIECE_S)
+            .flat_map(|i| {
+                let t = i as f32 / RATE as f32;
+                let env = (0.5 + 0.5 * (t * swell * tau).sin()).powi(2);
+                let v = ((t * 262.0 * tau).sin() + (t * 330.0 * tau).sin() + (t * 392.0 * tau).sin()) * amp * env;
+                [v, v]
+            })
+            .collect()
+    }
+
+    /// Only speech goes to the model: silence, a tone, a hum never do; real speech does, and the detector is sure.
     #[test]
-    fn only_speech_like_pieces_go_to_the_model() {
-        assert!(!is_speech_like(&tone(220.0, 0.3)), "a steady tone (it became \"Obrigado.\")");
-        assert!(!is_speech_like(&vec![0.0; RATE * CHANNELS * PIECE_S]));
-        assert!(!is_speech_like(&tone(50.0, 0.003)), "a hum");
-        assert!(is_speech_like(&syllables()));
+    fn only_speech_goes_to_the_model() {
+        assert_eq!(hears(&vec![0.0; RATE * CHANNELS * PIECE_S]), Hearing::default());
+        assert!(!hears(&tone(220.0, 0.3)).is_speech(), "a steady tone (it became \"Obrigado.\")");
+        assert!(!hears(&tone(50.0, 0.003)).is_speech(), "a hum");
+        let h = hears(&speech());
+        assert!(h.is_speech() && h.is_sure(), "real speech: {h:?}");
+        assert!(h.speech_ms >= 2000 && h.voice_ms >= h.speech_ms, "about 2,2 s of it: {h:?}");
         let asked = std::cell::Cell::new(0);
         let r = process_piece(
             &tone(220.0, 0.3),
+            hears(&tone(220.0, 0.3)),
             Some(S),
             || None,
             |_| {
@@ -875,49 +996,20 @@ mod tests {
             false,
         );
         assert!(r.is_none() && asked.get() == 0, "never asked");
+        // the gate's own buffers: one gate hears piece after piece, each afresh
+        let mut gate = Gate::new().unwrap();
+        assert_eq!(gate.hear(&speech()), h);
+        assert!(!gate.hear(&tone(220.0, 0.3)).is_speech());
+        assert_eq!(gate.hear(&speech()), h);
     }
 
-    /// Music and steady sounds never go to the model; what the model makes up out of noise is never a caption.
+    /// Music, noise, a tremolo, two notes beating, long sounds or a tone and a hiss in turn are not speech.
     #[test]
-    fn music_and_made_up_words_are_not_captions() {
-        // a chord whose loudness swells and fades slowly (its pitch held on its notes)
-        let chord: Vec<f32> = (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                let env = 0.6 + 0.4 * (t * 0.7 * std::f32::consts::TAU).sin();
-                let v = ((t * 262.0 * std::f32::consts::TAU).sin()
-                    + (t * 330.0 * std::f32::consts::TAU).sin()
-                    + (t * 392.0 * std::f32::consts::TAU).sin())
-                    * 0.1
-                    * env;
-                [v, v]
-            })
-            .collect();
-        assert!(!is_speech_like(&chord), "music");
-        assert!(is_speech_like(&syllables()));
-        for t in ["Obrigado.", "O, o, o, o.", "Thank you.", "Thanks for watching!"] {
-            assert!(text_of(&json!({"texto": t}).to_string()).is_none(), "{t}");
-        }
-        assert_eq!(text_of(&json!({"texto": "Obrigado a todos que vieram hoje"}).to_string()).as_deref(), Some("Obrigado a todos que vieram hoje"));
-    }
-
-    /// Music whose loudness goes up and down as fast as syllables (a tremolo, two notes beating) is not speech: its pitch
-    /// sits on its notes. Speech with a dropout (a moment of silence) is still speech.
-    #[test]
-    fn a_tremolo_or_a_beat_is_not_speech() {
+    fn music_and_noise_are_not_speech() {
         let tau = std::f32::consts::TAU;
-        let chord = |am: f32| -> Vec<f32> {
-            (0..RATE * PIECE_S)
-                .flat_map(|i| {
-                    let t = i as f32 / RATE as f32;
-                    let env = (0.5 + 0.5 * (t * am * tau).sin()).powi(2);
-                    let v = ((t * 262.0 * tau).sin() + (t * 330.0 * tau).sin() + (t * 392.0 * tau).sin()) * 0.1 * env;
-                    [v, v]
-                })
-                .collect()
-        };
+        assert!(!hears(&chord(0.7, 0.1)).is_speech(), "a swelling chord");
         for hz in [4.0, 6.0, 8.0] {
-            assert!(!is_speech_like(&chord(hz)), "a tremolo at {hz} Hz");
+            assert!(!hears(&chord(hz, 0.1)).is_speech(), "a tremolo at {hz} Hz");
         }
         let beat: Vec<f32> = (0..RATE * PIECE_S)
             .flat_map(|i| {
@@ -926,81 +1018,53 @@ mod tests {
                 [v, v]
             })
             .collect();
-        assert!(!is_speech_like(&beat), "two notes beating at 5 Hz");
-        // syllables 6 dB over noise, with 100 ms of dropout in the middle
-        let mut speech = syllables();
-        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
-        let mut seed = 5u64;
-        let k = rms(&speech) / 10f32.powf(6.0 / 20.0) * 3f32.sqrt();
-        for x in speech.iter_mut() {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            *x += ((seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0) * k;
+        assert!(!hears(&beat).is_speech(), "two notes beating at 5 Hz");
+        assert!(!hears(&noise(7, false)).is_speech(), "white noise");
+        assert!(!hears(&noise(9, true)).is_speech(), "pink noise");
+        // long sounds with pauses, and a tone and a hiss in turn a quarter of a second each
+        for (period, part) in [(1.3f32, 1.1f32), (0.5, 0.44)] {
+            let mut seed = 21u64;
+            let sounds: Vec<f32> = (0..RATE * PIECE_S)
+                .flat_map(|i| {
+                    let t = i as f32 / RATE as f32;
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
+                    let v = if t % period > part {
+                        0.0
+                    } else if (t / (period / 2.0)) as u32 % 2 == 1 {
+                        hiss * 0.2
+                    } else {
+                        (t * 300.0 * tau).sin() * 0.2
+                    };
+                    [v, v]
+                })
+                .collect();
+            assert!(!hears(&sounds).is_speech(), "sounds of {period} s");
         }
-        let mid = speech.len() / 2;
-        speech[mid..mid + RATE / 10 * CHANNELS].iter_mut().for_each(|x| *x = 0.0);
-        assert!(is_speech_like(&speech), "speech 6 dB over noise with a dropout");
     }
 
-    /// One short sentence and then silence, or a narration with pauses, is speech (the measures are taken over the
-    /// frames that sound); a few long sounds with a pause between them are not; a tone and a hiss in turn, to a
-    /// voice's rhythm, are not either.
+    /// Speech stays speech over noise (white 10 or 6 dB below, pink 10 dB below), over a chord 6 dB below, with a
+    /// dropout, cut short, quiet (-55 dBFS) or whispered-loud: the voice model gets it.
     #[test]
-    fn a_short_sentence_or_a_narration_with_pauses_is_speech() {
-        let full = syllables();
-        let quarter = RATE / 4 * CHANNELS;
-        // three syllables, then silence
-        let mut short = vec![0.0f32; full.len()];
-        short[..3 * quarter].copy_from_slice(&full[..3 * quarter]);
-        assert!(is_speech_like(&short), "one short sentence");
-        // two sentences of a second with 1.5 s between
-        let mut narration = vec![0.0f32; full.len()];
-        narration[..4 * quarter].copy_from_slice(&full[..4 * quarter]);
-        narration[10 * quarter..14 * quarter].copy_from_slice(&full[..4 * quarter]);
-        assert!(is_speech_like(&narration), "a narration with pauses");
-        // three long sounds (a tone, a hiss, a tone) with pauses: one pure, steady pitch
-        let tau = std::f32::consts::TAU;
-        let mut seed = 21u64;
-        let long: Vec<f32> = (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
-                let at = t % 1.3;
-                let v = if at > 1.1 {
-                    0.0
-                } else if (t / 1.3) as u32 % 2 == 1 {
-                    hiss * 0.2
-                } else {
-                    (t * 300.0 * tau).sin() * 0.2
-                };
-                [v, v]
-            })
-            .collect();
-        assert!(!is_speech_like(&long), "a few long sounds");
-        // a tone and a hiss in turn, a quarter of a second each, with short dips between them
-        let dips: Vec<f32> = (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
-                let at = t % 0.5;
-                let v = if at > 0.44 {
-                    0.0
-                } else if (t / 0.25) as u32 % 2 == 1 {
-                    hiss * 0.2
-                } else {
-                    (t * 300.0 * tau).sin() * 0.2
-                };
-                [v, v]
-            })
-            .collect();
-        assert!(!is_speech_like(&dips), "almost no gaps");
+    fn speech_over_noise_or_music_is_speech() {
+        let sp = speech();
+        let says = |pcm: &[f32], what: &str| assert!(hears(pcm).is_speech(), "{what}: {:?}", hears(pcm));
+        says(&under(&sp, &noise(7, false), 10.0), "10 dB over white noise");
+        says(&under(&sp, &noise(7, false), 6.0), "6 dB over white noise");
+        says(&under(&sp, &noise(9, true), 10.0), "10 dB over pink noise");
+        says(&under(&sp, &chord(0.7, 1.0), 6.0), "6 dB over a chord");
+        let mut dropout = sp.clone();
+        let mid = dropout.len() / 4;
+        dropout[mid..mid + RATE / 10 * CHANNELS].iter_mut().for_each(|x| *x = 0.0);
+        says(&dropout, "with 100 ms of dropout");
+        let mut short = vec![0.0f32; sp.len()];
+        short[..RATE * CHANNELS * 3 / 2].copy_from_slice(&sp[..RATE * CHANNELS * 3 / 2]);
+        says(&short, "only its first second and a half");
+        let peak = sp.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let quiet: Vec<f32> = sp.iter().map(|x| x / peak * 10f32.powf(-55.0 / 20.0) * 4.0).collect();
+        says(&quiet, "quiet");
     }
 
     /// The .vtt of a recording never replaces one Kalango Cast did not write (the person's, another program's).
@@ -1034,8 +1098,8 @@ mod tests {
         std::fs::write(&bin, format!("#!/bin/sh\necho \"$3\" >> {}\n", log.display())).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         let pieces = dir.join("pieces");
-        transcribe_in(&pieces, &bin, &syllables(), "pt").unwrap();
-        transcribe_in(&pieces, &bin, &syllables(), "pt").unwrap();
+        transcribe_in(&pieces, &bin, &speech(), "pt").unwrap();
+        transcribe_in(&pieces, &bin, &speech(), "pt").unwrap();
         let names: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
         assert_eq!(names.len(), 2);
         assert_ne!(names[0], names[1], "a file of its own each");
@@ -1043,26 +1107,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What the model makes up out of music: hesitation sounds only, a syllable over and over, or more words than fit
-    /// in one piece. Real short answers stay.
+    /// What the model makes up is judged by its form and by how sure the detector was, never by the words: a short
+    /// answer stays only where the detector was sure; one word over and over, a description in brackets or more words
+    /// than fit in a piece never do.
     #[test]
-    fn hesitations_and_repeats_are_made_up() {
-        for t in ["Música", "[Música]", "(music)", "Singing", "Aplausos."] {
-            assert!(looks_made_up(t), "the name of a sound, not words said: {t}");
+    fn made_up_answers_are_judged_by_form_and_by_the_detector() {
+        for t in ["Obrigado.", "Thank you.", "python3", "Olá", "Não.", "E aí?"] {
+            assert!(!looks_made_up(t, SURE), "said, and the detector was sure: {t}");
+            assert!(looks_made_up(t, UNSURE), "a short answer where it was not sure: {t}");
         }
-        assert!(!looks_made_up("A música de hoje é minha"));
-        for t in ["So uhm, uh, uh…", "Hehehehehehe", "hahaha hahaha", "la la la la"] {
-            assert!(looks_made_up(t), "{t}");
+        for t in ["E aí, tudo bem?", "Hoje eu vou mostrar a horta", "Uh, acho que sim", "Às 10h eu gravo o episódio 3", "A música de hoje é minha"]
+        {
+            assert!(!looks_made_up(t, SURE) && !looks_made_up(t, UNSURE), "{t}");
         }
-        let many = ["um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez"].repeat(6).join(" ");
-        assert!(looks_made_up(&many), "too many words for 4 s (different ones)");
-        for t in ["RKA4JL –", "Beep beep.", "Ding dong."] {
-            assert!(looks_made_up(t), "{t}");
+        for t in ["O, o, o, o.", "Uh, uh, uh, uh, uh, uh, uh.", "Uau, uau, uau, uau, uuuh.", "E aí, olha, olha, olha, olha, olha, olha, olha."] {
+            assert!(looks_made_up(t, SURE), "one word over and over: {t}");
         }
-        assert!(!looks_made_up("Às 10h eu gravo o episódio 3"), "numbers people say");
-        for t in ["E aí, tudo bem?", "Hoje eu vou mostrar a horta", "Uh, acho que sim", "Olá"] {
-            assert!(!looks_made_up(t), "{t}");
+        assert!(!looks_made_up("não, não, eu disse que sim", SURE), "a word said twice");
+        for t in ["[Música]", "(aplausos)", "[Music playing.]", "(risos)."] {
+            assert!(looks_made_up(t, SURE), "a description, not words said: {t}");
         }
+        assert!(!looks_made_up("(Risos) mas eu falei sério", SURE));
+        // the words must fit the voice heard: 2 and 10 a second of it
+        let words = |n: usize| ["um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez"].repeat(5)[..n].join(" ");
+        let all = Hearing { speech_ms: 4000, sure_ms: 4000, voice_ms: 4000 };
+        assert!(!looks_made_up(&words(42), all) && looks_made_up(&words(43), all), "42 words in 4 s of voice at most");
+        assert!(!looks_made_up(&words(14), UNSURE) && looks_made_up(&words(15), UNSURE), "14 in 1,2 s");
+        let beep = Hearing { speech_ms: 288, sure_ms: 0, voice_ms: 320 };
+        assert!(looks_made_up("So, what do you think about the new rules?", beep), "a sentence out of a beep cut by the piece's end");
+        // the model's answer for the piece goes through it: a short one from a piece the detector was not sure of is
+        // shown nowhere
+        let h = process_piece(&speech(), UNSURE, None, || None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
+        assert_eq!(h.text, None);
+        let h = process_piece(&speech(), SURE, None, || None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO)), false).unwrap();
+        assert_eq!(h.text.as_deref(), Some("Obrigado."));
     }
 
     /// A model that takes too long for one piece is given up on (killed), and one that writes on and on never holds it.
@@ -1168,7 +1246,7 @@ mod tests {
             let mut rest = Rest::default();
             let mut seen = String::new();
             for a in answers {
-                if rest.skips() {
+                if rest.skips(UNSURE) {
                     seen.push('-');
                     continue;
                 }
@@ -1181,6 +1259,13 @@ mod tests {
         assert_eq!(run(&junk), "xx-x--x----x----", "a game's engine: the model sees 1 piece in 5 at most");
         assert_eq!(run(&[None, None, Some("olá"), Some("tudo bem"), None, None, None]), "xx-Cxx-", "a caption ends the rest");
         assert_eq!(run(&[None, Some("olá"), None, Some("sim")]), "xCxC", "speech with a pause: never skipped");
+        // a piece the detector is sure of is never skipped, however long the rest, and does not shorten it
+        let mut rest = Rest::default();
+        for _ in 0..6 {
+            rest.heard(&heard(None));
+        }
+        assert!((0..10).all(|_| !rest.skips(SURE)), "sure speech always goes to the model");
+        assert_eq!((0..5).map(|_| rest.skips(UNSURE)).collect::<Vec<_>>(), [true, true, true, true, false], "the rest is still there");
     }
 
     /// The pace learns from the model's answers, and only from them: a failure says nothing of it.
@@ -1188,12 +1273,12 @@ mod tests {
     fn the_pace_learns_from_answers_only() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-pace-{}", std::process::id()));
         let pace = std::sync::Mutex::new(Pace::new());
-        assert!(transcribe_with(&dir, Path::new("/bin/false"), &syllables(), "pt", &pace).is_err());
+        assert!(transcribe_with(&dir, Path::new("/bin/false"), &speech(), "pt", &pace).is_err());
         assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "failed: it may still be loading");
-        transcribe_with(&dir, Path::new("/bin/true"), &syllables(), "pt", &pace).unwrap();
+        transcribe_with(&dir, Path::new("/bin/true"), &speech(), "pt", &pace).unwrap();
         assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "answered: loaded");
         // its server crashed: the next piece may wait for it to start again
-        assert!(transcribe_with(&dir, Path::new("/bin/false"), &syllables(), "pt", &pace).is_err());
+        assert!(transcribe_with(&dir, Path::new("/bin/false"), &speech(), "pt", &pace).is_err());
         assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "a failure: cold again");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1233,7 +1318,7 @@ mod tests {
         }
         let bin = transcriber().expect("kalango-agente");
         let raw = std::fs::read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA")).unwrap();
-        let speech: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let speech: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let dir = std::env::temp_dir().join(format!("kalango-cast-crash-{}", std::process::id()));
         let pace = std::sync::Mutex::new(Pace::new());
         for _ in 0..3 {
@@ -1285,7 +1370,7 @@ mod tests {
         let bin = transcriber().expect("kalango-agente");
         let read = |var: &str| -> Vec<f32> {
             let raw = std::fs::read(std::env::var(var).expect(var)).unwrap();
-            raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+            raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
         };
         let (runaway, speech) = (read("KALANGO_CAST_RUNAWAY"), read("KALANGO_CAST_FALA"));
         let lang = std::env::var("KALANGO_CAST_LANG").unwrap_or_else(|_| "pt".into());
@@ -1310,107 +1395,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Steady noise (a fan, white or pink) is never speech; syllables over it, 10 or 6 dB above, are; a swelling chord
-    /// under syllables at -12 dB does not hide them.
+    /// The voice model writes real speech (and its piece of sound is deleted).
     #[test]
-    fn speech_over_noise_or_music_is_speech() {
-        let mut seed = 7u64;
-        let mut noise = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
-        };
-        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
-        let speech = syllables();
-        let white: Vec<f32> = (0..speech.len()).map(|_| noise()).collect();
-        let scale = |v: &[f32], to: f32| -> Vec<f32> {
-            let k = to / rms(v);
-            v.iter().map(|x| x * k).collect()
-        };
-        let white = scale(&white, rms(&speech) / 10f32.powf(10.0 / 20.0));
-        assert!(!is_speech_like(&scale(&white, 0.05)), "noise alone");
-        let mix: Vec<f32> = speech.iter().zip(&white).map(|(a, b)| a + b).collect();
-        assert!(is_speech_like(&mix), "syllables 10 dB over white noise");
-        // louder noise, 6 dB below
-        let loud = scale(&white, rms(&speech) / 10f32.powf(6.0 / 20.0));
-        let mix: Vec<f32> = speech.iter().zip(&loud).map(|(a, b)| a + b).collect();
-        assert!(is_speech_like(&mix), "syllables 6 dB over white noise");
-        let chord: Vec<f32> = (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                let env = 0.6 + 0.4 * (t * 0.7 * std::f32::consts::TAU).sin();
-                let v = ((t * 262.0 * std::f32::consts::TAU).sin() + (t * 392.0 * std::f32::consts::TAU).sin()) * env;
-                [v, v]
-            })
-            .collect();
-        let chord = scale(&chord, rms(&speech) / 10f32.powf(12.0 / 20.0));
-        assert!(!is_speech_like(&scale(&chord, 0.1)), "the music alone");
-        let mix: Vec<f32> = speech.iter().zip(&chord).map(|(a, b)| a + b).collect();
-        assert!(is_speech_like(&mix), "syllables over music at -12 dB");
-    }
-
-    /// Real recorded speech (raw float stereo 48 kHz in KALANGO_CAST_FALA, e.g. the sound theme's spoken channel names)
-    /// is taken as speech, alone and over noise 10 dB below it, and the voice model writes it.
-    #[test]
-    #[ignore = "needs a recording of speech: KALANGO_CAST_FALA (and KALANGO_AGENTE for the model)"]
-    fn real_speech_is_taken_and_written() {
+    #[ignore = "needs kalango-agente and the LFM3-Audio model (KALANGO_AGENTE)"]
+    fn real_speech_is_written() {
         let _alone = model_alone();
-        let raw = std::fs::read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA")).unwrap();
-        let pcm: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-        assert!(is_speech_like(&pcm), "real speech is speech");
-        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
-        let (mut seed, k) = (11u64, rms(&pcm) / 10f32.powf(10.0 / 20.0) * 3f32.sqrt());
-        let noisy: Vec<f32> = pcm
-            .iter()
-            .map(|x| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                x + ((seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0) * k
-            })
-            .collect();
-        assert!(is_speech_like(&noisy), "real speech 10 dB over white noise");
-        // pink noise (Paul Kellet's filter) 10 dB below, and a swelling chord 12 dB below
-        let (mut b0, mut b1, mut b2) = (0f32, 0f32, 0f32);
-        let pink: Vec<f32> = pcm
-            .iter()
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let w = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
-                b0 = 0.99765 * b0 + w * 0.0990460;
-                b1 = 0.96300 * b1 + w * 0.2965164;
-                b2 = 0.57000 * b2 + w * 1.0526913;
-                b0 + b1 + b2 + w * 0.1848
-            })
-            .collect();
-        let k = rms(&pcm) / 10f32.powf(10.0 / 20.0) / rms(&pink);
-        let mix: Vec<f32> = pcm.iter().zip(&pink).map(|(a, b)| a + b * k).collect();
-        assert!(is_speech_like(&mix), "real speech 10 dB over pink noise");
-        let chord: Vec<f32> = (0..pcm.len())
-            .map(|i| {
-                let t = (i / CHANNELS) as f32 / RATE as f32;
-                let env = 0.6 + 0.4 * (t * 0.7 * std::f32::consts::TAU).sin();
-                ((t * 262.0 * std::f32::consts::TAU).sin() + (t * 330.0 * std::f32::consts::TAU).sin() + (t * 392.0 * std::f32::consts::TAU).sin())
-                    * env
-            })
-            .collect();
-        let k = rms(&pcm) / 10f32.powf(12.0 / 20.0) / rms(&chord);
-        let mix: Vec<f32> = pcm.iter().zip(&chord).map(|(a, b)| a + b * k).collect();
-        assert!(is_speech_like(&mix), "real speech over music 12 dB below");
-        assert!(!is_speech_like(&chord.iter().map(|c| c * k).collect::<Vec<_>>()), "the music alone");
-        assert!(!is_speech_like(&pink.iter().map(|c| c * k).collect::<Vec<_>>()), "the noise alone");
-        if let Some(bin) = transcriber() {
-            // a folder of its own (another test asking the model at the same time never sees this piece)
-            let dir = std::env::temp_dir().join(format!("kalango-cast-real-speech-{}", std::process::id()));
-            let (text, took) = transcribe_in(&dir, &bin, &pcm, "en").unwrap();
-            eprintln!("texto: {text:?} em {took:?}");
-            assert!(text.is_some(), "the model writes it");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        let bin = transcriber().expect("kalango-agente");
+        // a folder of its own (another test asking the model at the same time never sees this piece)
+        let dir = std::env::temp_dir().join(format!("kalango-cast-real-speech-{}", std::process::id()));
+        let (text, took) = transcribe_in(&dir, &bin, &speech(), "pt").unwrap();
+        eprintln!("texto: {text:?} em {took:?}");
+        assert!(text.is_some_and(|t| !looks_made_up(&t, hears(&speech()))), "the model writes it");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const S: u64 = 1_000_000_000;
@@ -1443,7 +1440,8 @@ mod tests {
         // the first piece of speech, with no look before it (silence before, the app just restarted): kept
         let say = |since: f64, media: f64, at: f64, start: f64, text: &str| {
             process_piece(
-                &syllables(),
+                &speech(),
+                SURE,
                 Some((start * S as f64) as u64),
                 || Some(look(since, media, at)),
                 |_| Ok((Some(text.into()), Duration::ZERO)),
@@ -1455,7 +1453,7 @@ mod tests {
         // said in a pause (27 s to 32 s) and looked at late (the model took long): the resume is after its start
         assert!(say(32.0, 21.0, 35.0, 26.0, "a senha é 1234").kept.is_none(), "not told to the Director nor written");
         // paused at the look: nowhere to keep it
-        let h = process_piece(&syllables(), Some(26 * S), || None, |_| Ok((Some("segredo".into()), Duration::ZERO)), true).unwrap();
+        let h = process_piece(&speech(), SURE, Some(26 * S), || None, |_| Ok((Some("segredo".into()), Duration::ZERO)), true).unwrap();
         assert!(h.kept.is_none());
         assert_eq!(h.text.as_deref(), Some("segredo"), "shown on the page, never kept");
     }
@@ -1471,7 +1469,7 @@ mod tests {
         let say = |rec: &Path| {
             let l = Look { path: rec.to_path_buf(), media_s: 8.0, running_since_ns: S, origin_ns: S, at_ns: 9 * S };
             *CUES.lock().unwrap() = None;
-            process_piece(&syllables(), Some(4 * S), || Some(l), |_| Ok((Some("olá".into()), Duration::ZERO)), true).unwrap()
+            process_piece(&speech(), SURE, Some(4 * S), || Some(l), |_| Ok((Some("olá".into()), Duration::ZERO)), true).unwrap()
         };
         let theirs = dir.join("deles.mp4");
         std::fs::write(&theirs, b"rec").unwrap();
@@ -1572,7 +1570,7 @@ mod tests {
         let say = |t: &str, at: f64| {
             let (o, start) = (origin.get(), origin.get() + (at * S as f64) as u64);
             let l = Look { path: rec.clone(), media_s: at + 4.0, running_since_ns: o, origin_ns: o, at_ns: start + 4 * S };
-            process_piece(&syllables(), Some(start), || Some(l), |_| Ok((Some(t.to_string()), Duration::ZERO)), true).unwrap()
+            process_piece(&speech(), SURE, Some(start), || Some(l), |_| Ok((Some(t.to_string()), Duration::ZERO)), true).unwrap()
         };
         std::fs::remove_file(vtt_path(&rec)).ok();
         *CUES.lock().unwrap() = None;
@@ -1611,7 +1609,7 @@ mod tests {
     fn the_piece_of_sound_is_deleted_after_the_model() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-wav-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let r = transcribe_in(&dir, Path::new("/bin/true"), &syllables(), "pt").unwrap();
+        let r = transcribe_in(&dir, Path::new("/bin/true"), &speech(), "pt").unwrap();
         assert_eq!(r.0, None, "no answer, no text");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no sound left behind");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1643,7 +1641,8 @@ mod tests {
         assert_eq!(locale_for("pt"), "pt_BR.UTF-8");
         // a long answer is cut at 400 characters (a caption, not a page)
         let long: String = (0..40u8).map(|i| format!("palavra{}{}extensa ", (b'a' + i / 26) as char, (b'a' + i % 26) as char)).collect();
-        assert!(long.chars().count() > 600 && !looks_made_up(&long));
+        let all = Hearing { speech_ms: 4000, sure_ms: 4000, voice_ms: 4000 };
+        assert!(long.chars().count() > 600 && !looks_made_up(&long, all));
         let t = text_of(&json!({"texto": long}).to_string()).unwrap();
         assert_eq!(t.chars().count(), 400, "{t}");
         assert!(long.starts_with(&t));
@@ -1749,8 +1748,9 @@ mod tests {
     }
 
     /// Each piece (raw float stereo 48 kHz, `*.f32`) in the folders of KALANGO_CAST_CORPUS (separated by `:`) through
-    /// what makes a caption: the gate ([`is_speech_like`]) and, when it passes, the real voice model in each language
-    /// of KALANGO_CAST_LANGS (`pt,en,es`; pt when unset). One line per piece and language: the caption, or none.
+    /// what makes a caption: the gate ([`Gate`]) and, when it passes, the real voice model in each language of
+    /// KALANGO_CAST_LANGS (`pt,en,es`; pt when unset). One line per piece and language: what the detector heard, the
+    /// model's answer and whether it is a caption ([`looks_made_up`]).
     /// `KALANGO_CAST_CORPUS=… KALANGO_AGENTE=… cargo test -p kalango-cast-app corpus -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs a corpus (KALANGO_CAST_CORPUS), kalango-agente and the LFM3-Audio model"]
@@ -1766,20 +1766,22 @@ mod tests {
             .collect();
         files.sort();
         let dir = std::env::temp_dir().join(format!("kalango-cast-corpus-{}", std::process::id()));
-        let (mut passed, mut captions) = (0, 0);
+        let (mut passed, mut captions, mut gate) = (0, 0, Gate::new().unwrap());
         for p in &files {
             let name = p.file_stem().unwrap().to_string_lossy().to_string();
             let raw = std::fs::read(p).unwrap();
-            let pcm: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-            if !is_speech_like(&pcm) {
-                println!("{name}\tgate=false");
+            let pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let heard = gate.hear(&pcm);
+            if !heard.is_speech() {
+                println!("{name}\tgate=false\t{heard:?}");
                 continue;
             }
             passed += 1;
             for lang in langs.split(',') {
                 let (text, took) = transcribe_in(&dir, &bin, &pcm, lang).unwrap_or_else(|e| (Some(format!("ERRO {e}")), Duration::ZERO));
-                captions += usize::from(text.is_some());
-                println!("{name}\tgate=true\t{lang}\t{:.1}s\t{text:?}", took.as_secs_f64());
+                let caption = text.as_deref().is_some_and(|t| !looks_made_up(t, heard));
+                captions += usize::from(caption);
+                println!("{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}", took.as_secs_f64());
             }
         }
         println!("pieces: {}, through the gate: {passed}, captions: {captions}", files.len());
