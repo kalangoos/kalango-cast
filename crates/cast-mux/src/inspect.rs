@@ -280,11 +280,11 @@ fn read_moov(moov: &[u8], at: u64, out: &mut Inspection) {
         }
         let mut t = TrackInfo::default();
         if let Some(tkhd) = child(trak, b"tkhd") {
-            t.id = if tkhd[0] == 1 { be32(tkhd, 20) } else { be32(tkhd, 12) }.unwrap_or(0);
+            t.id = if tkhd.first() == Some(&1) { be32(tkhd, 20) } else { be32(tkhd, 12) }.unwrap_or(0);
         }
         if let Some(mdia) = child(trak, b"mdia") {
             if let Some(mdhd) = child(mdia, b"mdhd") {
-                t.timescale = if mdhd[0] == 1 { be32(mdhd, 20) } else { be32(mdhd, 12) }.unwrap_or(0);
+                t.timescale = if mdhd.first() == Some(&1) { be32(mdhd, 20) } else { be32(mdhd, 12) }.unwrap_or(0);
             }
             if let Some(hdlr) = child(mdia, b"hdlr") {
                 t.handler = String::from_utf8_lossy(hdlr.get(8..12).unwrap_or(b"")).into_owned();
@@ -307,7 +307,7 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
             continue;
         }
         let Some(id) = child(traf, b"tfhd").and_then(|b| be32(b, 4)) else { continue };
-        let base = child(traf, b"tfdt").and_then(|b| if b[0] == 1 { be64(b, 4) } else { be32(b, 4).map(u64::from) });
+        let base = child(traf, b"tfdt").and_then(|b| if b.first() == Some(&1) { be64(b, 4) } else { be32(b, 4).map(u64::from) });
         let Some(t) = out.tracks.iter_mut().find(|t| t.id == id) else { continue };
         let mut time = base.unwrap_or(t.end_ticks);
         let first_time = time;
@@ -321,7 +321,6 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
                 continue;
             }
             let flags = be32(trun, 0).unwrap_or(0) & 0xff_ffff;
-            let count = be32(trun, 4).unwrap_or(0);
             let mut at = 8;
             if flags & 0x1 != 0 {
                 at += 4;
@@ -331,6 +330,14 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
                 first_flags = be32(trun, at);
                 at += 4;
             }
+            // the samples the box really holds: a count is never more than its own bytes allow (a forged count of 4
+            // billion is no loop of 4 billion), and a run without per-sample fields holds none we can count
+            let per_sample = [0x100, 0x200, 0x400, 0x800].iter().filter(|f| flags & **f != 0).count() * 4;
+            let room = trun.len().saturating_sub(at);
+            let count = match per_sample {
+                0 => 0,
+                n => (be32(trun, 4).unwrap_or(0) as usize).min(room / n),
+            };
             for _ in 0..count {
                 let mut duration = 0;
                 let mut sflags = 0;
@@ -339,7 +346,7 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
                     at += 4;
                 }
                 if flags & 0x200 != 0 {
-                    t.bytes += be32(trun, at).unwrap_or(0) as u64;
+                    t.bytes = t.bytes.saturating_add(be32(trun, at).unwrap_or(0) as u64);
                     at += 4;
                 }
                 if flags & 0x400 != 0 {
@@ -349,7 +356,7 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
                 if flags & 0x800 != 0 {
                     at += 4;
                 }
-                time += duration as u64;
+                time = time.saturating_add(duration as u64);
                 t.samples += 1;
                 let sample_flags = if first { first_flags.unwrap_or(sflags) } else { sflags };
                 if first {

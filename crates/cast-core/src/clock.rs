@@ -20,12 +20,16 @@ pub fn monotonic_ns() -> u64 {
 
 /// Nanoseconds to ticks of a timescale (ticks per second), rounded to the nearest tick.
 pub fn ns_to_ticks(ns: u64, timescale: u32) -> u64 {
-    ((ns as u128 * timescale as u128 + 500_000_000) / 1_000_000_000) as u64
+    u64::try_from((ns as u128 * timescale as u128 + 500_000_000) / 1_000_000_000).unwrap_or(u64::MAX)
 }
 
 /// Ticks of a timescale to nanoseconds, rounded to the nearest nanosecond.
 pub fn ticks_to_ns(ticks: u64, timescale: u32) -> u64 {
-    ((ticks as u128 * 1_000_000_000 + timescale as u128 / 2) / timescale as u128) as u64
+    // a timescale of 0 (a broken file) means no time at all, never a division by zero
+    if timescale == 0 {
+        return 0;
+    }
+    u64::try_from((ticks as u128 * 1_000_000_000 + timescale as u128 / 2) / timescale as u128).unwrap_or(u64::MAX)
 }
 
 /// The recording's clock: media time is nanoseconds since `origin` (a monotonic instant).
