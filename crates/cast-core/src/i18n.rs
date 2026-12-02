@@ -81,13 +81,38 @@ pub fn tr(msgid: &str) -> &str {
     }
 }
 
-/// Translates and fills named placeholders (`{name}`).
+/// Translates and fills named placeholders (`{name}`): one pass over the translated template, left to right, each
+/// `{name}` replaced by its value and the inserted text never looked at again (a value that holds `{pid}` or a brace,
+/// as a file or window name may, stays as it is and cannot fill or fake another placeholder). A `{…}` with no value is
+/// left as it is.
 pub fn trf(msgid: &str, args: &[(&str, String)]) -> String {
-    let mut s = tr(msgid).to_string();
-    for (k, v) in args {
-        s = s.replace(&format!("{{{k}}}"), v);
+    fill(tr(msgid), args)
+}
+
+/// [`trf`] on a template already translated.
+fn fill(template: &str, args: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(template.len() + args.iter().map(|(_, v)| v.len()).sum::<usize>());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after
+            .find('}')
+            .map(|close| (&after[..close], close))
+            .and_then(|(name, close)| args.iter().find(|(k, _)| *k == name).map(|(_, v)| (v, close)))
+        {
+            Some((value, close)) => {
+                out.push_str(value);
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
     }
-    s
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -95,6 +120,31 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
+
+    /// Placeholders are filled in one pass over the template: what a value holds (another placeholder, a brace) is never
+    /// filled again; repeated and adjacent placeholders, and ones with no value, behave.
+    #[test]
+    fn a_value_never_fills_another_placeholder() {
+        let args = |exe: &str| [("exe", exe.to_string()), ("pid", "42".to_string())];
+        assert_eq!(fill("{exe} (pid {pid})", &args("/usr/bin/x")), "/usr/bin/x (pid 42)");
+        assert_eq!(fill("{exe} (pid {pid})", &args("/home/a/{pid}")), "/home/a/{pid} (pid 42)", "the value's {{pid}} stays");
+        assert_eq!(fill("{exe} (pid {pid})", &args("{exe}")), "{exe} (pid 42)");
+        assert_eq!(fill("{exe} (pid {pid})", &args("a{b")), "a{b (pid 42)");
+        assert_eq!(fill("{exe} (pid {pid})", &args("a}b")), "a}b (pid 42)");
+        assert_eq!(fill("{exe} (pid {pid})", &args("{")), "{ (pid 42)");
+        assert_eq!(fill("{pid}{pid}-{exe}{pid}", &args("e")), "4242-e42", "repeated and adjacent");
+        assert_eq!(fill("{nope} {pid} {", &args("e")), "{nope} 42 {", "no value: left as it is");
+        assert_eq!(fill("{{pid}}", &args("e")), "{42}");
+        assert_eq!(fill("", &args("e")), "");
+        // trf is that fill (here on the source text: unit tests run untranslated), also with the value first
+        assert_eq!(trf("{exe} (pid {pid})", &args("/home/a/{pid}")), "/home/a/{pid} (pid 42)");
+        assert_eq!(trf("{exe} (pid {pid})", &[("pid", "{exe}".into()), ("exe", "/bin/x".into())]), "/bin/x (pid {exe})");
+        // the translated template is the one filled
+        let pt = catalog(Some("pt_BR"));
+        let k = "There is no window {id} to record: only a window that is open can be asked for";
+        let fill_pt = fill(pt.get(k).expect("translated"), &[("id", "{id}".to_string())]);
+        assert!(fill_pt.starts_with("Não há janela {id} para gravar"), "{fill_pt}");
+    }
 
     #[test]
     fn locale_detection() {
