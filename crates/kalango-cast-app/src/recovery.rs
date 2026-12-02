@@ -149,8 +149,8 @@ pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
     found
 }
 
-/// What the scan does with one file: set aside (nothing recorded in it), said (empty), finished, or nothing (not an
-/// interrupted recording of ours).
+/// What the scan does with one file: set aside (nothing recorded in it), said (empty), finished, said with why it is
+/// not finished (a recording of ours the recovery refuses), or nothing (not an interrupted recording of ours).
 fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
     let path = path.to_path_buf();
     // (the tests' stand-in for a reading that breaks: the other files are still looked at)
@@ -169,9 +169,13 @@ fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
         if len == 0 {
             return Some(Found { path, when, result: Err(String::new()), nothing: Some(Nothing::Empty) });
         }
-        // the same gate as `kalango-cast recover`, read-only, before anything is written
-        if !matches!(recover::check(&path), Ok(Some(_))) {
-            return None;
+        // the same gate as `kalango-cast recover`, read-only, before anything is written; a recording of ours that it
+        // would not finish is listed with why, never skipped silently (round 27)
+        match recover::verdict(&path) {
+            Ok(recover::Verdict::Finishable(_)) => {}
+            Ok(recover::Verdict::Refused(why)) => return Some(Found { path, when, result: Err(why), nothing: None }),
+            Ok(recover::Verdict::NotOne) => return None,
+            Err(e) => return Some(Found { path, when, result: Err(e.to_string()), nothing: None }),
         }
         let result = recover::finish_interrupted(&path, keep).map_err(|e| e.to_string());
         Some(Found { path, when, result, nothing: None })
@@ -757,6 +761,28 @@ mod tests {
         assert_eq!(broke.result.as_ref().unwrap_err(), tr("it could not be read (left as it is)"));
         assert_eq!(std::fs::read(d.join("0 moov tudo.mp4")).unwrap(), claims, "never deleted nor changed");
         assert_eq!(std::fs::read(d.join("0 vazio tkhd.mp4")).unwrap(), empty_tkhd);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A recording of ours, never finished, that the recovery will not finish (its first fragment out of turn: nothing
+    /// that plays) is listed with why, never skipped silently (round 27: a 28 s recording was not even listed); left as
+    /// it is.
+    #[test]
+    fn a_recording_that_is_not_finished_is_listed_with_why() {
+        let d = folder("refused");
+        let cut = d.join("aula.mp4");
+        drop(recording(&cut));
+        released(&cut);
+        let mut data = std::fs::read(&cut).unwrap();
+        let moof = data.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        // the first fragment's sequence number: 7, out of turn
+        data[moof + 20..moof + 24].copy_from_slice(&7u32.to_be_bytes());
+        std::fs::write(&cut, &data).unwrap();
+        quiet(&cut);
+        let found = scan_and_finish(&d, Engine::Idle);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].result.as_ref().unwrap_err(), tr("nothing that plays was recorded in it"));
+        assert_eq!(std::fs::read(&cut).unwrap(), data, "left as it is");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

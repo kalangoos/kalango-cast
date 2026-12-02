@@ -58,13 +58,37 @@ fn open_ours(path: &Path) -> io::Result<File> {
 /// would play: the same gate, read-only ([`examine`]). One being recorded now, by any process (it holds the recording
 /// lock), is not: it is unfinished because it goes on.
 pub fn check(path: &Path) -> io::Result<Option<f64>> {
+    Ok(match verdict(path)? {
+        Verdict::Finishable(s) => Some(s),
+        _ => None,
+    })
+}
+
+/// What the recovery makes of a file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    /// An interrupted recording that [`finish_interrupted`] would finish: the seconds that would play.
+    Finishable(f64),
+    /// A recording of ours, never finished, that it would not: why (it is said, never skipped silently: round 27).
+    Refused(String),
+    /// Not one to finish: another program's file, a finished recording, or one being recorded now.
+    NotOne,
+}
+
+/// [`check`], saying also why a recording of ours that did not finish would not be finished. Read-only.
+pub fn verdict(path: &Path) -> io::Result<Verdict> {
     let f = File::open(path)?;
     if crate::being_recorded(&f) {
-        return Ok(None);
+        return Ok(Verdict::NotOne);
     }
     match examine(&f) {
-        Ok(plan) => Ok(Some(plan.duration_s())),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Ok(plan) => Ok(Verdict::Finishable(plan.duration_s())),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            // ours and not finished: it is said with why; anything else is none of ours to speak of
+            let i = inspect_open(&f, true)?;
+            let finished = ends_finished(&f) || i.has_mfra || (i.video().is_none() && i.movie_duration_ms > 0);
+            Ok(if i.is_ours() && !finished { Verdict::Refused(e.to_string()) } else { Verdict::NotOne })
+        }
         Err(e) => Err(e),
     }
 }
