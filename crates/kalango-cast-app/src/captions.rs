@@ -241,6 +241,13 @@ pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<Str
 
 /// [`transcribe`] with the piece's private file in `dir`.
 fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
+    // one pace for the app: there is one model, whoever asks it
+    static PACE: std::sync::Mutex<Pace> = std::sync::Mutex::new(Pace::new());
+    transcribe_with(dir, bin, pcm, language, &PACE)
+}
+
+/// [`transcribe_in`] with the model's pace in `pace`.
+fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &std::sync::Mutex<Pace>) -> Result<(Option<String>, Duration), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
     // one file per piece (a worker that ended late never removes the next one's)
@@ -259,9 +266,7 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
         f.write_all(&wav_16k_mono(pcm)).map_err(|e| e.to_string())?;
     }
     let t0 = Instant::now();
-    // until the model answered once, it may still be loading (up to two minutes, cold): never killed while it does
-    static WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let within = if WARM.load(std::sync::atomic::Ordering::Acquire) { TRANSCRIBE_WITHIN } else { COLD_WITHIN };
+    let within = pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).within();
     let out = run_within(
         std::process::Command::new(bin)
             .args(["--json", "transcrever"])
@@ -272,7 +277,7 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
         within,
     );
     if out.as_ref().is_ok_and(|(ok, _, _)| *ok) {
-        WARM.store(true, std::sync::atomic::Ordering::Release);
+        pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answered(t0.elapsed());
     }
     let _ = std::fs::remove_file(&file);
     let (ok, stdout, stderr) = out?;
@@ -282,11 +287,52 @@ fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<
     Ok((text_of(&String::from_utf8_lossy(&stdout)), t0.elapsed()))
 }
 
-/// How long the voice model may take for one piece: a piece it cannot do in that time is given up (the worker goes on
-/// with the next one, instead of losing everything said meanwhile).
+/// The longest the voice model may take for one piece, however slow it has been: a piece it cannot do in that time is
+/// given up (the worker goes on with the next one).
 const TRANSCRIBE_WITHIN: Duration = Duration::from_secs(20);
-/// The same for the first piece, while the model may still be loading.
+/// The first piece's, while the model may still be loading (up to two minutes, cold).
 const COLD_WITHIN: Duration = Duration::from_secs(150);
+/// The shortest: a piece and a half. A piece's answer given up by then leaves the worker free before the second piece
+/// after it comes (the one right after waits for it): what was said meanwhile is not lost behind an answer that runs on.
+const RUNAWAY_WITHIN: Duration = Duration::from_millis(PIECE_S as u64 * 1500);
+
+/// How long the voice model has been taking, and so how long the next piece may take. An answer that runs on (the
+/// model repeating one sound until it fills its context, over a minute) is cut at three times the slowest of the last
+/// answers, at least [`RUNAWAY_WITHIN`]: on a GPU (answers under 2 s) that is 6 s, and no piece after it is dropped; a
+/// slower computer gets the room its answers need.
+#[derive(Debug)]
+struct Pace {
+    /// It answered once: it is loaded.
+    warm: bool,
+    /// The last answers' times (not the first one's, which may include loading the model).
+    recent: std::collections::VecDeque<Duration>,
+}
+
+impl Pace {
+    const fn new() -> Self {
+        Pace { warm: false, recent: std::collections::VecDeque::new() }
+    }
+
+    /// How long the next piece may take.
+    fn within(&self) -> Duration {
+        if !self.warm {
+            return COLD_WITHIN;
+        }
+        let slowest = self.recent.iter().max().copied().unwrap_or_default();
+        (slowest * 3).clamp(RUNAWAY_WITHIN, TRANSCRIBE_WITHIN)
+    }
+
+    /// The model answered a piece in `took`.
+    fn answered(&mut self, took: Duration) {
+        if self.warm {
+            self.recent.push_back(took);
+            if self.recent.len() > 8 {
+                self.recent.pop_front();
+            }
+        }
+        self.warm = true;
+    }
+}
 
 /// Runs `cmd` for at most `within` (killed past it), reading at most 64 KiB of each of its outputs as it goes (a model
 /// that writes on and on never fills a pipe and holds it). (success, stdout, stderr).
@@ -915,6 +961,114 @@ mod tests {
         assert!(r.is_err() && t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
         let r = run_within(std::process::Command::new("sh").args(["-c", "yes hehe | head -c 3000000; echo"]), Duration::from_secs(10)).unwrap();
         assert!(r.0 && r.1.len() == 64 << 10, "at most 64 KiB kept, and it ended: {}", r.1.len());
+    }
+
+    /// The first piece may wait for the model to load; after it, a piece may take three times the slowest recent
+    /// answer (the first, loading, not counted), never less than a piece and a half nor more than 20 s.
+    #[test]
+    fn the_deadline_follows_the_models_pace() {
+        let s = Duration::from_secs;
+        let mut pace = Pace::new();
+        assert_eq!(pace.within(), COLD_WITHIN, "loading: never cut short");
+        pace.answered(s(70));
+        assert_eq!(pace.within(), RUNAWAY_WITHIN, "the first answer (it loaded meanwhile) says nothing of its pace");
+        assert_eq!(RUNAWAY_WITHIN, Duration::from_secs(6));
+        pace.answered(Duration::from_millis(800));
+        assert_eq!(pace.within(), s(6), "a GPU: a piece and a half");
+        pace.answered(s(3));
+        assert_eq!(pace.within(), s(9), "a slow computer: three times its slowest");
+        pace.answered(s(10));
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "never over 20 s");
+        for _ in 0..8 {
+            pace.answered(s(1));
+        }
+        assert_eq!(pace.within(), s(6), "only the last 8 answers count");
+    }
+
+    /// Pieces come every 4 s and the worker holds one more while it is busy (the rest are dropped). An answer that
+    /// runs on is cut at the pace's deadline: no piece after it is dropped (at 20 s, three were: 16 s of speech lost
+    /// with its own). `answers`: each piece's answer time, None for one that runs on.
+    fn dropped_behind(answers: &[Option<f64>]) -> usize {
+        let mut pace = Pace::new();
+        pace.answered(Duration::from_secs(30));
+        let (mut free_at, mut held, mut dropped) = (0.0f64, None::<usize>, 0);
+        let answer = |k: usize, pace: &mut Pace| match answers[k] {
+            Some(a) => {
+                pace.answered(Duration::from_secs_f64(a));
+                a
+            }
+            None => pace.within().as_secs_f64(),
+        };
+        for k in 0..answers.len() {
+            let at = (k * PIECE_S) as f64;
+            // the worker, free before this piece came, took the one it held
+            if let Some(h) = held.filter(|_| free_at <= at) {
+                free_at += answer(h, &mut pace);
+                held = None;
+            }
+            if free_at <= at && held.is_none() {
+                free_at = at + answer(k, &mut pace);
+            } else if held.is_none() {
+                held = Some(k);
+            } else {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    #[test]
+    fn an_answer_that_runs_on_loses_no_piece_after_it() {
+        let speech = Some(1.0);
+        assert_eq!(dropped_behind(&[speech, None, speech, speech, speech, speech, speech, speech]), 0);
+        assert_eq!(dropped_behind(&[speech, None, None, speech, speech, speech, speech]), 0, "two in a row");
+        assert_eq!(dropped_behind(&[speech; 8]), 0);
+    }
+
+    /// The pace learns from the model's answers, and only from them: a failure says nothing of it.
+    #[test]
+    fn the_pace_learns_from_answers_only() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-pace-{}", std::process::id()));
+        let pace = std::sync::Mutex::new(Pace::new());
+        assert!(transcribe_with(&dir, Path::new("/bin/false"), &syllables(), "pt", &pace).is_err());
+        assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "failed: it may still be loading");
+        transcribe_with(&dir, Path::new("/bin/true"), &syllables(), "pt", &pace).unwrap();
+        assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "answered: loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real model running on (KALANGO_CAST_RUNAWAY: a piece that makes it repeat one sound, e.g. a cello melody,
+    /// in KALANGO_CAST_LANG, pt when unset) is cut at the pace's deadline, and it writes the next piece (KALANGO_CAST_FALA,
+    /// speech in English) at once: it was not left working on the cut one. Both raw float stereo 48 kHz, 4 s.
+    #[test]
+    #[ignore = "needs kalango-agente, the LFM3-Audio model, KALANGO_CAST_RUNAWAY and KALANGO_CAST_FALA"]
+    fn the_real_model_running_on_is_cut_and_the_next_piece_is_written() {
+        let bin = transcriber().expect("kalango-agente");
+        let read = |var: &str| -> Vec<f32> {
+            let raw = std::fs::read(std::env::var(var).expect(var)).unwrap();
+            raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+        };
+        let (runaway, speech) = (read("KALANGO_CAST_RUNAWAY"), read("KALANGO_CAST_FALA"));
+        let lang = std::env::var("KALANGO_CAST_LANG").unwrap_or_else(|_| "pt".into());
+        let dir = std::env::temp_dir().join(format!("kalango-cast-runaway-{}", std::process::id()));
+        let pace = std::sync::Mutex::new(Pace::new());
+        // the model loaded and its pace known
+        for _ in 0..2 {
+            assert!(transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap().0.is_some(), "the speech is written");
+        }
+        let within = pace.lock().unwrap().within();
+        let t0 = Instant::now();
+        let r = transcribe_with(&dir, &bin, &runaway, &lang, &pace);
+        let cut = t0.elapsed();
+        eprintln!("running on: {r:?} after {cut:?} (deadline {within:?})");
+        assert!(r.is_err(), "it ran on and was cut: {r:?}");
+        assert!(cut < within + Duration::from_secs(1), "at the deadline: {cut:?}");
+        let t1 = Instant::now();
+        let (text, took) = transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap();
+        eprintln!("next: {text:?} in {took:?}");
+        assert!(text.is_some() && t1.elapsed() < Duration::from_secs(PIECE_S as u64), "the next piece at once: {:?}", t1.elapsed());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no piece of sound left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Steady noise (a fan, white or pink) is never speech; syllables over it, 10 or 6 dB above, are; a swelling chord
