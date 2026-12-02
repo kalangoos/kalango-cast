@@ -82,6 +82,29 @@ das mesmas texturas no mesmo tique e cada formato tem o seu codificador.
 - **Prévia**: os formatos vão lado a lado num só quadro da região (1280 × 432: 768 × 432 + 244 × 432 + 268 × 268),
   uma leitura de volta por quadro, do tamanho da de antes (960 × 540).
 
+### Memória do `kalango-castd` parado
+
+Medido em 2026-12-02 (RTX 3090, driver 580.178, `--release`, laboratório privado: 2 telas de teste numa cena, 3
+gravações de 10 s seguidas; `VmRSS`/`RssAnon`/`RssFile` de `/proc/<pid>/status`, que é o que o processo deixa ler —
+ele se marca não despejável, então `smaps` fica fechado).
+
+| Momento | Residente | Anônima | De arquivo | Threads |
+| --- | --- | --- | --- | --- |
+| Recém-aberto, sem gravar | 15 MiB | 2 MiB | 12 MiB | 5 |
+| Gravando (10 s) | 295–309 MiB | 74–85 MiB | 196–199 MiB | 21 |
+| Depois de parar, antes (sem devolver) | 178–237 MiB | 55–111 MiB | 117–124 MiB | 6 |
+| Depois de parar, agora | 142–149 MiB | 25–30 MiB | 112–116 MiB | 6 |
+
+- O que a gravação soltou (filas de quadros, buffers do codificador e do mux, modelo do desfoque) ficava nas arenas
+  do glibc; ao fim de cada gravação e de cada prévia o daemon chama `malloc_trim(0)` (`give_back_memory`): a parte
+  anônima cai de 55–60 MiB para 26–31 MiB na hora (log com `KALANGO_CASTD_TIMING=1`). Não cresce entre gravações.
+- O que fica é do driver da GPU, que o processo não consegue descarregar: ~100 MiB são páginas das bibliotecas da
+  NVIDIA mapeadas de arquivo (`libcuda` 92 MiB, `libnvidia-gpucomp` 69, `libnvidia-glcore` 35, `libnvidia-eglcore`
+  33 no disco; o glvnd nunca descarrega o fornecedor de EGL e o NVENC abre um contexto CUDA cuja thread
+  `cuda0000…` segue viva), compartilhadas com outros processos e devolvíveis pelo kernel sob pressão; ~25 MiB anônimos
+  são o estado do driver (CUDA). Os contextos GL, as texturas, os codificadores e o display EGL são todos fechados
+  (`eglTerminate` pelo último usuário).
+
 ## 2. Como medir
 
 Faça os testes pelo diretório de alvo persistente (`CARGO_TARGET_DIR`) e em `debug`; use `--release` só para

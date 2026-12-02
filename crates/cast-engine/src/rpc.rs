@@ -683,6 +683,8 @@ impl Drop for BackToIdle<'_> {
             }
         }
         self.core.changed.notify_all();
+        // the recording's threads are over: what they freed goes back to the system
+        crate::give_back_memory("a recording");
     }
 }
 
@@ -837,6 +839,7 @@ impl Core {
         let run = lock(&self.previewing).take();
         if let Some(p) = run {
             p.run.stop();
+            crate::give_back_memory("a preview");
         }
     }
 

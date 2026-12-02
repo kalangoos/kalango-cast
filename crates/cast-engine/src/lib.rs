@@ -21,6 +21,33 @@ pub mod stats;
 pub use recorder::{AudioChoice, RecordOptions, Recorder};
 pub use stats::Status;
 
+/// The process's resident memory now, KiB: all of it, and its anonymous part (heap, driver allocations) — the rest is
+/// libraries mapped from files (the GPU driver's, shared and given back under pressure). None where /proc is not there.
+pub fn resident_kib() -> Option<(u64, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field =
+        |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
+    Some((field("VmRSS:")?, field("RssAnon:")?))
+}
+
+/// Gives the heap's free memory back to the system once a recording or a preview is over: what a recording freed (its
+/// frame queues, the encoder's buffers, the mux's fragments, the segmentation's model) stays in the allocator's arenas
+/// otherwise (glibc keeps up to 64 MiB per arena of the threads that ran), and the daemon sat at ~180 MiB idle. Says
+/// the resident memory before and after (KiB) when `KALANGO_CASTD_TIMING` is set. Not on a hot path: once per end.
+pub fn give_back_memory(what: &str) {
+    let before = resident_kib();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only walks glibc's own arenas under their locks; any thread may call it at any time.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    if std::env::var_os("KALANGO_CASTD_TIMING").is_some() {
+        if let (Some((b, ba)), Some((a, aa))) = (before, resident_kib()) {
+            eprintln!("castd memory after {what}: {b} KiB resident ({ba} anonymous) -> {a} KiB ({aa} anonymous)");
+        }
+    }
+}
+
 /// Counts the allocations each thread makes, for the tests that prove a hot path makes none per frame.
 #[cfg(test)]
 pub(crate) mod counting {
@@ -68,5 +95,27 @@ pub(crate) mod counting {
     /// The allocations this thread made so far.
     pub fn allocations() -> u64 {
         COUNT.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    /// What a recording freed goes back to the system: 64 MiB in small blocks (as frame queues and packets are), every
+    /// 64th kept so the heap's top cannot shrink by itself; once freed, the free pages stay resident until
+    /// [`give_back_memory`](super::give_back_memory), which hands them back.
+    #[test]
+    fn freed_heap_goes_back_to_the_system() {
+        let Some((_, start)) = super::resident_kib() else { return };
+        let mut blocks: Vec<Vec<u8>> = (0..64 * 1024).map(|i| vec![(i % 251) as u8; 1024]).collect();
+        let kept: Vec<Vec<u8>> = blocks.iter_mut().step_by(64).map(std::mem::take).collect();
+        let (_, full) = super::resident_kib().unwrap();
+        drop(blocks);
+        let (_, freed) = super::resident_kib().unwrap();
+        super::give_back_memory("a test");
+        let (_, after) = super::resident_kib().unwrap();
+        assert!(full > start + 50 * 1024, "the blocks were resident: {start} -> {full} KiB");
+        assert!(freed + 1024 > full - 8 * 1024, "freeing alone keeps them resident: {full} -> {freed} KiB");
+        assert!(after + 40 * 1024 < freed, "given back: {freed} -> {after} KiB");
+        assert_eq!(kept.len(), 1024);
     }
 }
