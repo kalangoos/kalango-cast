@@ -211,6 +211,11 @@ fn safe(t: &str) -> String {
 /// rotation, cut as its mask), the picked one outlined; with `text`, each with its name. Used by the editor's stage,
 /// the Studio's thumbnails and its Prévia.
 pub fn draw_layers(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[SceneLayer], picked: Option<usize>, text: Option<&gdk::RGBA>) {
+    draw_boxes(cr, width, height, layers, picked, text, true);
+}
+
+/// As `draw_layers`; without `tint`, only the outlines (over the live picture).
+fn draw_boxes(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[SceneLayer], picked: Option<usize>, text: Option<&gdk::RGBA>, tint: bool) {
     let (sw, sh) = (width / f64::from(CANVAS.0), height / f64::from(CANVAS.1));
     let palette = [(0.557, 0.824, 0.765), (0.647, 0.631, 0.886), (0.898, 0.788, 0.549), (0.878, 0.424, 0.459)];
     cr.save().ok();
@@ -223,15 +228,17 @@ pub fn draw_layers(cr: &gtk::cairo::Context, width: f64, height: f64, layers: &[
         cr.save().ok();
         cr.translate(f64::from(l.place.x) * sw + w / 2.0, f64::from(l.place.y) * sh + h / 2.0);
         cr.rotate(f64::from(l.rotation).to_radians());
-        outline(cr, -w / 2.0, -h / 2.0, w, h, l.mask, sw);
-        cr.set_source_rgba(r, g, b, 0.18 + 0.2 * f64::from(l.opacity));
-        let _ = cr.fill();
+        if tint {
+            outline(cr, -w / 2.0, -h / 2.0, w, h, l.mask, sw);
+            cr.set_source_rgba(r, g, b, 0.18 + 0.2 * f64::from(l.opacity));
+            let _ = cr.fill();
+        }
         let on = picked == Some(i);
         cr.set_source_rgba(r, g, b, if on { 1.0 } else { 0.7 });
         cr.set_line_width(if on { 2.0 } else { line });
         outline(cr, -w / 2.0 + line / 2.0, -h / 2.0 + line / 2.0, w - line, h - line, l.mask, sw);
         let _ = cr.stroke();
-        if let Some(t) = text {
+        if let Some(t) = text.filter(|_| tint) {
             cr.set_source_rgba(f64::from(t.red()), f64::from(t.green()), f64::from(t.blue()), 0.9);
             cr.set_font_size(12.0);
             cr.move_to(-w / 2.0 + 8.0, -h / 2.0 + 18.0);
@@ -296,6 +303,10 @@ pub struct Editor {
     snap: Cell<bool>,
     /// While dragging on the stage: the guides caught.
     guides: RefCell<Vec<Guide>>,
+    /// The scene's live preview is on the stage.
+    live: Cell<bool>,
+    /// The app's "show the preview".
+    preview_asked: RefCell<Option<Rc<dyn Fn()>>>,
     w: Widgets,
 }
 
@@ -307,6 +318,8 @@ struct Widgets {
     layers: gtk::Box,
     add_menu: gtk::MenuButton,
     stage: gtk::DrawingArea,
+    picture: gtk::Picture,
+    preview_btn: gtk::Button,
     vertical: gtk::DrawingArea,
     square: gtk::DrawingArea,
     inspector: gtk::Box,
@@ -424,13 +437,49 @@ impl Editor {
         *self.changed.borrow_mut() = Some(Rc::new(f));
     }
 
+    /// Tells the app (what the preview shows may have changed).
+    fn notify(&self) {
+        let cb = self.changed.borrow().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// `f` runs when the person asks for the live preview on the stage.
+    pub fn on_preview(&self, f: impl Fn() + 'static) {
+        *self.preview_asked.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// The scene's live picture under the stage's boxes (None: none now).
+    pub fn set_picture(&self, tex: Option<&gdk::Texture>) {
+        let live = tex.is_some();
+        self.w.picture.set_paintable(tex);
+        if self.live.replace(live) != live {
+            self.w.preview_btn.set_visible(!live && self.editable.get() && !self.layers().is_empty());
+            self.w.stage.queue_draw();
+        }
+    }
+
+    /// Whether the stage is on screen (the app keeps the preview's frames coming while it is).
+    pub fn is_watching(&self) -> bool {
+        self.w.stage.is_mapped()
+    }
+
+    /// The scene shown.
+    pub fn scene_index(&self) -> usize {
+        self.scene.get()
+    }
+
     /// Shows the scene `i` of the collection (the Studio's scenes open theirs).
     pub fn show_scene(self: &Rc<Self>, i: usize) {
         if self.scene.get() != i {
             self.scene.set(i);
             self.layer.set(None);
+            self.refresh();
+            self.notify();
+        } else {
+            self.refresh();
         }
-        self.refresh();
     }
 
     /// Picks the layer `i` (None: none).
@@ -565,6 +614,7 @@ impl Editor {
             }
         }
         self.fill_filters(picked.as_ref(), editable);
+        w.preview_btn.set_visible(!self.live.get() && editable && !layers.is_empty());
         w.stage.queue_draw();
         w.vertical.queue_draw();
         w.square.queue_draw();
@@ -1077,6 +1127,15 @@ pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
     stage_box.set_valign(gtk::Align::Start);
     stage_box.set_child(Some(&picture));
     stage_box.add_overlay(&stage);
+    let preview_btn = {
+        let inner = hbox(6);
+        inner.append(&icon("eye", 14, &["text2"]));
+        inner.append(&label(tr("Show the preview"), &["t12"]));
+        gtk::Button::builder().child(&inner).css_classes(["studio-btn"]).halign(gtk::Align::Center).valign(gtk::Align::End).build()
+    };
+    preview_btn.set_margin_bottom(16);
+    preview_btn.set_tooltip_text(Some(tr("The scene live on the stage (asks for the screens' approval)")));
+    stage_box.add_overlay(&preview_btn);
     program.append(&stage_box);
     top.append(&program);
     let other = |title: &str, w: i32, h: i32| {
@@ -1251,6 +1310,8 @@ pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
         undo: RefCell::new(Vec::new()),
         snap: Cell::new(true),
         guides: RefCell::new(Vec::new()),
+        live: Cell::new(false),
+        preview_asked: RefCell::new(None),
         w: Widgets {
             title,
             subtitle,
@@ -1259,6 +1320,8 @@ pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
             layers,
             add_menu,
             stage,
+            picture,
+            preview_btn,
             vertical,
             square,
             inspector,
@@ -1277,6 +1340,20 @@ pub fn page(scenes: Rc<RefCell<Scenes>>) -> (gtk::Box, Rc<Editor>) {
     {
         let ed = ed.clone();
         snap.connect_active_notify(move |s| ed.snap.set(s.is_active()));
+    }
+    {
+        let e = ed.clone();
+        ed.w.preview_btn.connect_clicked(move |_| {
+            let cb = e.preview_asked.borrow().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        });
+        // on screen or not, the preview follows (the editor's scene, or the Studio's)
+        let e = ed.clone();
+        ed.w.stage.connect_map(move |_| e.notify());
+        let e = ed.clone();
+        ed.w.stage.connect_unmap(move |_| e.notify());
     }
     wire(&ed, &root);
     (root, ed)
@@ -1587,7 +1664,7 @@ fn wire_stage(ed: &Rc<Editor>) {
         let layers = e.layers();
         let picked = e.layer.get();
         let text = area.color();
-        draw_layers(cr, wd, ht, &layers, picked, Some(&text));
+        draw_boxes(cr, wd, ht, &layers, picked, Some(&text), !e.live.get());
         if layers.is_empty() {
             cr.set_source_rgba(f64::from(text.red()), f64::from(text.green()), f64::from(text.blue()), 0.6);
             cr.set_font_size(13.0);

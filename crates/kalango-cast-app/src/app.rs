@@ -611,7 +611,17 @@ impl App {
                     });
                     return;
                 };
-                let mut params = json!({"source": serde_json::to_value(key.source()).unwrap_or(serde_json::Value::Null), "cursor": self.w.cursor_check.is_active()});
+                // a collection of scenes previews a scene (the editor's while it is on screen, else the one that goes on
+                // the air); one screen whole previews it alone, as before scenes
+                let cursor = self.w.cursor_check.is_active();
+                let mut params = match self.preview_scene() {
+                    Ok(Some(scene)) => json!({"scene": scene, "cursor": cursor}),
+                    Ok(None) => json!({"source": serde_json::to_value(key.source()).unwrap_or(serde_json::Value::Null), "cursor": cursor}),
+                    Err(message) => {
+                        let _ = tx.send_blocking(Msg::PreviewFailed { code: -32000, message, request_id: None });
+                        return;
+                    }
+                };
                 if let Some(secret) = self.secret.lock().ok().and_then(|s| s.clone()) {
                     params["secret"] = json!(secret);
                 }
@@ -928,11 +938,32 @@ impl App {
         self.w.scene_editor.on_change(move || {
             if let Some(app) = app.upgrade() {
                 app.render_scenes();
+                // a preview running shows the change (the engine swaps it in place when it captures nothing new)
+                app.dispatch(Msg::PreviewSourceChanged);
+            }
+        });
+        let app = Rc::downgrade(self);
+        self.w.scene_editor.on_preview(move || {
+            if let Some(app) = app.upgrade() {
+                app.dispatch(Msg::PreviewClicked);
             }
         });
     }
 
     /// Opens the scene editor (the rail's page).
+    /// The scene a preview shows now (None: the collection is one screen whole, previewed as a source).
+    fn preview_scene(self: &Rc<Self>) -> Result<Option<serde_json::Value>, String> {
+        let sources = self.model.borrow().sources.clone();
+        let editor = self.w.scene_editor.is_watching().then(|| self.w.scene_editor.scene_index());
+        self.with_collection(|c| {
+            if c.is_single_source() {
+                return Ok(None);
+            }
+            let scene = editor.and_then(|i| c.scenes.get(i)).or(c.current()).ok_or_else(|| tr("There is no scene to record").to_string())?;
+            crate::scenes::resolve(scene, &sources).map(Some)
+        })
+    }
+
     fn open_scene_editor(&self) {
         if let Some(stack) = self.w.window.child().and_then(|c| find_stack(&c)) {
             stack.set_visible_child_name(crate::studio::Section::SceneEditor.key());
@@ -1421,15 +1452,20 @@ impl App {
             }
             let reg = region.borrow();
             let Some(r) = reg.as_ref() else { return glib::ControlFlow::Continue };
-            if app.w.program_stack.is_mapped() || app.w.preview_stack.is_mapped() {
+            if app.w.program_stack.is_mapped() || app.w.preview_stack.is_mapped() || app.w.scene_editor.is_watching() {
                 r.want_until(now + 2_000_000_000);
             }
             // a picture belongs on screen while a recording or the preview runs (a still screen sends no new frames:
             // the last one stays); otherwise the empty states
-            let live = {
+            let (live, previewing) = {
                 let m = app.model.borrow();
-                matches!(m.phase, Phase::Recording | Phase::Stopping) || m.preview == crate::model::PreviewPhase::On
+                let previewing = m.preview == crate::model::PreviewPhase::On;
+                (matches!(m.phase, Phase::Recording | Phase::Stopping) || previewing, previewing)
             };
+            // the editor's stage shows the preview only (what is recorded is the Studio's)
+            if !previewing {
+                app.w.scene_editor.set_picture(None);
+            }
             if !live {
                 if showing {
                     app.w.program_stack.set_visible_child_name("empty");
@@ -1450,6 +1486,9 @@ impl App {
                     let tex = gdk::MemoryTexture::new(f.width as i32, f.height as i32, gdk::MemoryFormat::B8g8r8x8, &bytes, f.stride as usize);
                     app.w.program_picture.set_paintable(Some(&tex));
                     app.w.preview_picture.set_paintable(Some(&tex));
+                    if previewing {
+                        app.w.scene_editor.set_picture(Some(tex.upcast_ref()));
+                    }
                     if !showing {
                         app.w.program_stack.set_visible_child_name("live");
                         if app.w.preview_stack.visible_child_name().as_deref() != Some("next") {

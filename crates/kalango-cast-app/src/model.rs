@@ -372,6 +372,8 @@ pub struct Model {
     pub notice: Option<String>,
     /// The preview before a recording.
     pub preview: PreviewPhase,
+    /// What the preview shows changed while it was being asked for: asked again once it answers.
+    pub preview_again: bool,
     /// The id the daemon gave our own `preview.start` when it held it for consent.
     pub own_preview_request: Option<String>,
     /// When we started waiting for an answer to the preview's request.
@@ -405,6 +407,7 @@ impl Default for Model {
             started_at: None,
             notice: None,
             preview: PreviewPhase::Off,
+            preview_again: false,
             own_preview_request: None,
             preview_since: None,
         }
@@ -472,6 +475,7 @@ impl Model {
 
     fn preview_off(&mut self) {
         self.preview = PreviewPhase::Off;
+        self.preview_again = false;
         self.own_preview_request = None;
         self.preview_since = None;
     }
@@ -557,11 +561,17 @@ impl Model {
                     self.preview = PreviewPhase::Asking;
                     return vec![Effect::StartPreview];
                 }
+                // a change while it is asked for (a layer dragged on): the newest is asked for when it answers
+                if self.preview == PreviewPhase::Asking {
+                    self.preview_again = true;
+                }
             }
             Msg::PreviewStarted { recording } => {
                 if self.preview == PreviewPhase::Asking {
                     if recording {
                         self.preview_off();
+                    } else if std::mem::take(&mut self.preview_again) && self.can_start() {
+                        return vec![Effect::StartPreview];
                     } else {
                         self.preview = PreviewPhase::On;
                     }
@@ -873,6 +883,13 @@ mod tests {
         assert_eq!(m.preview, PreviewPhase::On);
         assert!(m.can_start(), "recording stays possible");
         // another source: asked for again
+        assert_eq!(m.update(Msg::PreviewSourceChanged), vec![Effect::StartPreview]);
+        // changed again while asked for: asked once more when it answers, then on
+        assert!(m.update(Msg::PreviewSourceChanged).is_empty());
+        assert_eq!(m.update(Msg::PreviewStarted { recording: false }), vec![Effect::StartPreview]);
+        assert_eq!(m.preview, PreviewPhase::Asking);
+        assert!(m.update(Msg::PreviewStarted { recording: false }).is_empty());
+        assert_eq!(m.preview, PreviewPhase::On);
         assert_eq!(m.update(Msg::PreviewSourceChanged), vec![Effect::StartPreview]);
         m.update(Msg::PreviewStarted { recording: false });
         // the recording ends it
