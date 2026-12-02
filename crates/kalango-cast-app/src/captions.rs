@@ -83,6 +83,11 @@ pub fn looks_made_up(text: &str) -> bool {
     if MADE_UP.contains(&joined.as_str()) {
         return true;
     }
+    // the name of a sound instead of words said (the model describing music, a song, applause…)
+    const SOUND_NAMES: [&str; 10] = ["música", "musica", "music", "singing", "sighs", "applause", "aplausos", "laughter", "risos", "instrumental"];
+    if SOUND_NAMES.contains(&joined.as_str()) {
+        return true;
+    }
     // more words than anyone says in one piece
     if words.len() > 12 * PIECE_S {
         return true;
@@ -279,8 +284,12 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
             .stdin(std::process::Stdio::null()),
         within,
     );
-    if out.as_ref().is_ok_and(|(ok, _, _)| *ok) {
-        pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answered(t0.elapsed());
+    match &out {
+        Ok((true, _, _)) => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answered(t0.elapsed()),
+        // it failed (its server crashed, or could not start): it may be starting again, so the next piece waits as a
+        // cold one does (a model cut for running on is still loaded: that stays warm)
+        Ok((false, _, _)) => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed(),
+        Err(_) => {}
     }
     let _ = std::fs::remove_file(&file);
     let (ok, stdout, stderr) = out?;
@@ -325,6 +334,12 @@ impl Pace {
         (slowest * 3).clamp(RUNAWAY_WITHIN, TRANSCRIBE_WITHIN)
     }
 
+    /// The model failed: back to cold (it may be loading again).
+    fn failed(&mut self) {
+        self.warm = false;
+        self.recent.clear();
+    }
+
     /// The model answered a piece in `took`.
     fn answered(&mut self, took: Duration) {
         if self.warm {
@@ -340,29 +355,59 @@ impl Pace {
 /// Runs `cmd` for at most `within` (killed past it), reading at most 64 KiB of each of its outputs as it goes (a model
 /// that writes on and on never fills a pipe and holds it). (success, stdout, stderr).
 pub(crate) fn run_within(cmd: &mut std::process::Command, within: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    run_watched(cmd, within, COLD_WITHIN)
+}
+
+/// Whether a program's error output says it is starting something: kalango-agente writes a status line ("· starting
+/// the voice model…", in the person's language) only when the model it needs is not running and it starts it.
+fn says_starting(err: &[u8]) -> bool {
+    const STATUS: &[u8] = "· ".as_bytes();
+    err.starts_with(STATUS) || err.windows(STATUS.len() + 1).any(|w| w[0] == b'\n' && &w[1..] == STATUS)
+}
+
+/// [`run_within`], given `starting` instead of `within` once the program says it is starting the model ([`says_starting`]):
+/// a model that loads is never killed halfway (that left its server running with nobody to stop it, and the next piece
+/// started another).
+fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     use std::io::Read as _;
     use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
     // (the input is the caller's to set: none for the voice model, the question for the Director)
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    let read = |r: Option<Box<dyn std::io::Read + Send>>| {
+    let read = |r: Option<Box<dyn std::io::Read + Send>>, status: Option<std::sync::Arc<AtomicBool>>| {
         std::thread::spawn(move || {
             let mut out = Vec::new();
             if let Some(r) = r {
                 let mut r = r.take(64 << 10);
-                let _ = r.read_to_end(&mut out);
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match r.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            out.extend_from_slice(&chunk[..n]);
+                            if let Some(s) = status.as_ref().filter(|_| says_starting(&out)) {
+                                s.store(true, Ordering::Release);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
                 // the rest is read and dropped, so the program never blocks on a full pipe
                 let _ = std::io::copy(&mut r.into_inner(), &mut std::io::sink());
             }
             out
         })
     };
-    let out = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>));
-    let err = read(child.stderr.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>));
-    let end = Instant::now() + within;
+    let loading = std::sync::Arc::new(AtomicBool::new(false));
+    let out = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), None);
+    let err = read(child.stderr.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), Some(loading.clone()));
+    let t0 = Instant::now();
+    let limit = || if loading.load(Ordering::Acquire) { within.max(starting) } else { within };
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if t0.elapsed() < limit() => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -373,7 +418,38 @@ pub(crate) fn run_within(cmd: &mut std::process::Command, within: Duration) -> R
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     match status {
         Some(s) => Ok((s.success(), out, err)),
-        None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", within.as_secs().to_string())])),
+        None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", limit().as_secs().to_string())])),
+    }
+}
+
+/// The worker's rest: pieces the model wasted one after another (an answer cut for running on, nothing usable, a
+/// failure) mean a sound the gate let through that is not speech (a game's engine, a siren): the GPU is not kept busy
+/// on it. After two in a row the next piece is skipped, after three the next two, then four (16 s) at most; a caption
+/// ends the rest.
+#[derive(Debug, Default)]
+struct Rest {
+    wasted: u32,
+    skip: u32,
+}
+
+impl Rest {
+    /// Whether this piece is skipped.
+    fn skips(&mut self) -> bool {
+        let skip = self.skip > 0;
+        self.skip = self.skip.saturating_sub(1);
+        skip
+    }
+
+    /// What the model made of a piece.
+    fn heard(&mut self, h: &Heard) {
+        if h.text.is_some() {
+            *self = Rest::default();
+            return;
+        }
+        self.wasted += 1;
+        if self.wasted >= 2 {
+            self.skip = (1u32 << (self.wasted - 2).min(2)).min(4);
+        }
     }
 }
 
@@ -703,10 +779,16 @@ pub fn page() -> gtk::Box {
             let (heard_tx, heard_rx) = async_channel::unbounded::<Heard>();
             let (lang, write_vtt_on) = (language.borrow().clone(), vtt_check.is_active());
             std::thread::spawn(move || {
+                let mut rest = Rest::default();
                 while let Ok((piece, start_ns)) = piece_rx.recv_blocking() {
+                    if rest.skips() {
+                        let _ = back_tx.try_send(piece);
+                        continue;
+                    }
                     let heard = process_piece(&piece, start_ns, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on);
                     let _ = back_tx.try_send(piece);
                     let Some(heard) = heard else { continue };
+                    rest.heard(&heard);
                     if heard_tx.send_blocking(heard).is_err() {
                         return;
                     }
@@ -965,6 +1047,10 @@ mod tests {
     /// in one piece. Real short answers stay.
     #[test]
     fn hesitations_and_repeats_are_made_up() {
+        for t in ["Música", "[Música]", "(music)", "Singing", "Aplausos."] {
+            assert!(looks_made_up(t), "the name of a sound, not words said: {t}");
+        }
+        assert!(!looks_made_up("A música de hoje é minha"));
         for t in ["So uhm, uh, uh…", "Hehehehehehe", "hahaha hahaha", "la la la la"] {
             assert!(looks_made_up(t), "{t}");
         }
@@ -1051,6 +1137,52 @@ mod tests {
         assert_eq!(dropped_behind(&[speech; 8]), 0);
     }
 
+    /// A model that says it is starting (a status line on its error output, as kalango-agente's "· starting the voice
+    /// model…") is given the time a cold one gets, never killed halfway; one that says nothing is cut at the deadline.
+    #[test]
+    fn a_model_that_is_starting_is_never_cut_halfway() {
+        let t0 = Instant::now();
+        let r = run_watched(
+            std::process::Command::new("sh").args(["-c", "echo '· iniciando o modelo de voz…' >&2; sleep 1; echo pronto"]),
+            Duration::from_millis(300),
+            Duration::from_secs(10),
+        );
+        assert!(r.as_ref().is_ok_and(|(ok, out, _)| *ok && out == b"pronto\n"), "{r:?}");
+        assert!(t0.elapsed() >= Duration::from_secs(1));
+        let r = run_watched(
+            std::process::Command::new("sh").args(["-c", "echo outra coisa >&2; sleep 1"]),
+            Duration::from_millis(300),
+            Duration::from_secs(10),
+        );
+        assert!(r.is_err(), "no status line: cut at the deadline");
+        assert!(says_starting("· a\n".as_bytes()) && says_starting("x\n· a".as_bytes()));
+        assert!(!says_starting(b"error: x") && !says_starting("a · b".as_bytes()));
+    }
+
+    /// Pieces the model wastes one after another make the worker rest (1, 2, then 4 pieces skipped at most); a caption
+    /// ends the rest.
+    #[test]
+    fn wasted_pieces_make_the_worker_rest() {
+        let heard = |text: Option<&str>| Heard { kept: None, text: text.map(str::to_string), took: Duration::ZERO, error: None, unsaved: None };
+        let run = |answers: &[Option<&str>]| -> String {
+            let mut rest = Rest::default();
+            let mut seen = String::new();
+            for a in answers {
+                if rest.skips() {
+                    seen.push('-');
+                    continue;
+                }
+                rest.heard(&heard(*a));
+                seen.push(if a.is_some() { 'C' } else { 'x' });
+            }
+            seen
+        };
+        let junk: Vec<Option<&str>> = vec![None; 16];
+        assert_eq!(run(&junk), "xx-x--x----x----", "a game's engine: the model sees 1 piece in 5 at most");
+        assert_eq!(run(&[None, None, Some("olá"), Some("tudo bem"), None, None, None]), "xx-Cxx-", "a caption ends the rest");
+        assert_eq!(run(&[None, Some("olá"), None, Some("sim")]), "xCxC", "speech with a pause: never skipped");
+    }
+
     /// The pace learns from the model's answers, and only from them: a failure says nothing of it.
     #[test]
     fn the_pace_learns_from_answers_only() {
@@ -1060,7 +1192,87 @@ mod tests {
         assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "failed: it may still be loading");
         transcribe_with(&dir, Path::new("/bin/true"), &syllables(), "pt", &pace).unwrap();
         assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "answered: loaded");
+        // its server crashed: the next piece may wait for it to start again
+        assert!(transcribe_with(&dir, Path::new("/bin/false"), &syllables(), "pt", &pace).is_err());
+        assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "a failure: cold again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The model's servers on this runtime folder's audio socket (pids), read from /proc.
+    fn audio_servers() -> Vec<u32> {
+        let sock = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("kalango").join("modelo-audio.sock");
+        let sock = sock.display().to_string();
+        let mut found: Vec<u32> = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| {
+                let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+                cmd.contains("llama-server") && cmd.contains(&format!("--host {sock} "))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The real model's server crashes (killed) between pieces: the next pieces wait for it to start again, once (one
+    /// server, never one per piece), and are written; none is cut for taking long. With KALANGO_LLAMA_SERVER pointing
+    /// at a server that starts slowly (a slower computer), the start takes longer than a warm piece's deadline. Only on
+    /// a test runtime folder (XDG_RUNTIME_DIR not the person's own): it kills the server there.
+    #[test]
+    #[ignore = "needs kalango-agente, the LFM3-Audio model, KALANGO_CAST_FALA and a test XDG_RUNTIME_DIR"]
+    fn the_real_model_crashing_is_waited_for_once() {
+        let _alone = model_alone();
+        let run = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let own = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+        if run == own {
+            eprintln!("skipped: XDG_RUNTIME_DIR is the person's own (the test kills the model's server there)");
+            return;
+        }
+        let bin = transcriber().expect("kalango-agente");
+        let raw = std::fs::read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA")).unwrap();
+        let speech: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let dir = std::env::temp_dir().join(format!("kalango-cast-crash-{}", std::process::id()));
+        let pace = std::sync::Mutex::new(Pace::new());
+        for _ in 0..3 {
+            assert!(transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap().0.is_some());
+        }
+        assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "warm");
+        let before = audio_servers();
+        assert_eq!(before.len(), 1, "one server: {before:?}");
+        // SAFETY: kill with a pid read from /proc a moment ago, the test runtime folder's own model server.
+        assert_eq!(unsafe { libc::kill(before[0] as i32, libc::SIGKILL) }, 0);
+        let gone = Instant::now() + Duration::from_secs(5);
+        while audio_servers().contains(&before[0]) && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (mut written, mut failed, mut most) = (0, 0, 0);
+        for k in 0..6 {
+            let t0 = Instant::now();
+            let r = transcribe_with(&dir, &bin, &speech, "en", &pace);
+            most = most.max(audio_servers().len());
+            eprintln!("piece {k}: {:?} in {:?}, servers {:?}", r.as_ref().map(|(t, _)| t.is_some()), t0.elapsed(), audio_servers());
+            match r {
+                Ok((Some(_), _)) => written += 1,
+                Ok((None, _)) => {}
+                Err(e) => {
+                    assert!(!e.contains(&within_text()), "cut for taking long: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        assert!(failed <= 1, "at most the piece that met the crash fails: {failed}");
+        assert!(written >= 5, "the others are written: {written}");
+        assert_eq!(most, 1, "one server started again, never one per piece");
+        assert_eq!(audio_servers().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The start of the "took longer than" message, in the language the tests run in.
+    fn within_text() -> String {
+        trf("The voice model took longer than {s} s for one piece", &[("s", String::new())]).split(' ').take(3).collect::<Vec<_>>().join(" ")
     }
 
     /// The real model running on (KALANGO_CAST_RUNAWAY: a piece that makes it repeat one sound, e.g. a cello melody,
