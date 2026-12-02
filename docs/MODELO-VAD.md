@@ -93,7 +93,13 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   pela comunidade Amara.org"…) com menos de 1 s de fala de que o detector teve certeza: o carregador do KDE deu
   0,8 s de certeza e "Obrigado."; dita numa frase, é legenda como outra qualquer;
 - mais palavras que a voz ouvida comporta: 1 mais 6 por segundo de voz (fala rápida é 4 a 6 por segundo; o modelo
-  escreve uma frase inteira a partir de meio segundo de um som de jogo: "So, what do you think?").
+  escreve uma frase inteira a partir de meio segundo de um som de jogo: "So, what do you think?");
+- num pedaço que não é claramente fala, uma resposta que a segunda não confirma (`caption_of`, rodada 13). Claramente
+  fala: 3 s ou mais de fala de que o detector teve certeza, sem o ganho. Qualquer outro pedaço é transcrito de novo a
+  partir de 250 ms depois, e a legenda só fica se as duas respostas dizem o mesmo: a mais curta achada dentro da mais
+  longa (as letras e os dígitos, distância de edição, o começo e o fim da mais longa livres) com 75% ou mais, e a mais
+  curta com pelo menos metade do tamanho da outra. O que o modelo inventa de um som que ninguém entende (uma TV do
+  outro lado da parede, alguém atrás de uma porta) muda de uma tentativa para a outra; o que foi dito não.
 
 O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
 detector tem certeza: só os incertos.
@@ -223,7 +229,7 @@ O preço: fala abafada que ainda se entende (as de passa-baixa de 1 kHz, numa sa
 mais legenda; o modelo, com ela, acertava só pedaços ("A memória de uma placa antiga guarda…" virava "O modelo de uma
 plataforma…"). Uma frase cantada que se repete pode cair pela regra de repetição.
 
-### Rodada 12: abafada sobre chiado, ventilador, teclado, ou alta
+### Rodada 12: abafada sobre chiado, ventilador, teclado, ou alta (regra trocada na rodada 13)
 
 O teste da rodada 11 (a razão das bandas em todo o pedaço) só funcionava sobre silêncio digital: o chiado de um
 microfone de verdade enche 1,5–4 kHz, e a fala abafada passava como clara. Agora (`muffled`, para todo pedaço, com ou
@@ -255,6 +261,64 @@ português e em inglês; o mesmo número de pedaços por família):
 O preço: no r9, 5 pedaços de fala viram "abafados" (um podcast com música por baixo, uma voz de telefone muito
 estreita: a banda alta não sobe acima do chão) e não viram legenda.
 
+### Rodada 13: a segunda resposta no lugar da regra do abafado
+
+O 13º crítico mostrou que a regra das bandas errava para os dois lados com o modelo real e chiado de verdade: fala que
+se entende (pico −20 dBFS, chiado branco a −40 dBFS RMS) caía como abafada em 5 de 20 pedaços (a −50, mais 1; com
+teclado 2, TV atrás 1, passa-baixa de 2,5 kHz 2; a −45, nenhum: um limiar frágil), e a TV do outro lado da parede (fala
+e música, passa-baixa de 700 Hz, sala de 0,7 s, chiado −64 ou ventilador −46) passava como clara: 3 de 18 pedaços
+com legenda, todas inventadas. Três rodadas ajustando limiares de espectro oscilaram entre os dois erros; a regra saiu
+(`muffled` não existe mais) e entrou a segunda resposta (seção 2).
+
+Como foi escolhida: uma rodada de medição gravou, para todo pedaço com texto, também a resposta a partir de 250 ms
+depois (`KALANGO_CAST_PROBE`), e as regras foram comparadas sobre ela. Medidas da concordância: o F1 das palavras
+deixava passar invenções que dividem "the", "is", "de", "que" ("This is the difference between the two." / "This is
+the position of the student." dá 0,57); a distância de edição das letras inteiras derrubava fala de verdade em que um
+corte perde as primeiras palavras; a mais curta achada dentro da mais longa ficou com as duas coisas. Os pedaços que
+pulam a segunda resposta: com 1 s de certeza, a TV alta do outro lado da parede (1,3 a 2,7 s de certeza) passava com
+uma resposta só; com 3 s, não. Limiar 0,75: entre 0,6 e 0,8, 0,75 deixa o mínimo de invenções antes de a fala de
+verdade começar a cair (no r13, 0,8 derruba 3 pedaços a mais).
+
+Medido com o modelo real, pt e en, todos os corpora refeitos com os geradores dos críticos. "Uma resposta" = o mesmo
+código só com as regras do texto (sem regra de abafado, sem segunda resposta), da rodada de medição; "agora" = o código
+desta rodada. "Própria língua" = a legenda pedida na língua em que se fala (os nomes dizem: pt…/en…; no h8b/h9, as
+leituras bíblicas são pt e as do jogo en):
+
+| Conjunto | Uma resposta | Agora |
+|---|---|---|
+| r13 TV do outro lado da parede (13 no portão) + canto de outro cômodo (2) | 19 + 4 legendas, todas inventadas | **2 + 1** ("Eu tenho a certeza de que...", "And these are two of them.", "Okay, now click that background…": repetidas quase iguais nas duas tentativas) |
+| r13 fala com chiado −40/−45/−50, ventilador, zumbido, teclado, música, TV atrás, notebook, fone BT, sala, LP 2,5 kHz, baixa com chiado (15×20), própria língua | 300/300 | 297/300 (zumbido 19, LP 2,5 kHz 19, sala com ventilador 18) |
+| r12 abafada + chiado −85…−70 e sem chiado (40) | 74 legendas | 2 |
+| r12 abafada + ventilador / + chiado / alta / + teclado; fala embaralhada; multidão | 8 / 44 / 17 / 25; 8; 3 | 1 / 1 / 3 / 2; 1; 0 |
+| r12 fala limpa, GSM, Opus 6k, codec2, MP3 8k, criança, gritada, balbúrdia, duas vozes, longe, própria língua | 118/119 | 114/119 (longe 8/11, codec2 11, duas vozes 11) |
+| r12 fala dos vídeos (8), longe (8), GSM (8), pt/en | 6/6, 3/4, 7/7 | 6/6, 2/3, 4/5 |
+| r11 abafada (63; 28 no portão) | 28 | 3 |
+| r10 fala baixa, música, ruído, eco, sussurro, palavras: legendas en / pt | 197 / 196 | 181 / 143 |
+| r9 fala (155), pt / en | 152 / 119 | 149 / 110 |
+| r9 fala nas bordas, sobreposta, de salão (72), pt / en | 71 / 56 | 58 / 37 |
+| r9 fala de salão longa ("amb", 12) | 12 / 6 | 8 / 3 |
+| h9 fala (233), própria língua / a outra | 213/215 / 211/215 | 209/215 / 165/215 |
+| h8b fala (235), própria língua / a outra | 231/232 / 230/232 | 214/232 / 175/232 |
+| h9 / h8b / r10 sons que não são fala | 2 / 0 / 0 | 0 / 0 / 0 |
+
+O que custa, dito claramente:
+
+- **A legenda numa língua diferente da falada** (o modelo traduz) cai muito mais: o modelo, entre duas tentativas,
+  ora traduz, ora transcreve na língua falada, e as duas respostas não se acham uma na outra (h8b: 230 → 175; h9: 211
+  → 165). Na língua falada, que é o uso das legendas, a perda é pequena
+  (h9 213 → 209; r13 300 → 297), menos no h8b (231 → 214): pedaços curtos, cortados no começo ("Eles expiram." /
+  "Eles cuspiram.") ou reamostrados, em que o próprio modelo muda a resposta.
+- **Fala longe, numa sala grande, ou muito degradada** (r12 longe 10 → 8; vídeos longe e GSM; r9 nas bordas e de
+  salão): é onde o modelo menos se repete; parte do que cai lá também era meio errado.
+- **O que ainda passa**: uma invenção que o modelo repete igual nas duas tentativas ("Eu tenho a certeza de que...") e,
+  na fala abafada que quase se entende, respostas meio certas que se repetem ("Oh, não sei, eu não devia, na
+  verdade." / "…não podia…"). Contra a regra das bandas da rodada 12, isso é mais (r12 abafada: 4 → 9; r11: 0 → 3), e
+  a fala com chiado de verdade perde muito menos (r13: 11 pedaços derrubados → 3).
+- **Chamadas**: cada pedaço que não é claramente fala vai duas vezes ao modelo de voz. Nesta medição, 393 das 592
+  respostas com texto do r13 pediram a segunda (66%; por família de 40, de 11 — chiado −45, TV atrás — a 38 —
+  notebook, baixa com chiado); no conjunto todo, 2 034 de 3 174 respostas. A segunda pergunta custou em média 0,07 s a mais por pedaço (uma
+  chamada: 0,10 s; duas: 0,17 s, com o servidor do modelo já de pé), bem dentro dos 4 s de cada pedaço.
+
 ### Limites conhecidos do detector (medidos na rodada 11)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
@@ -265,7 +329,10 @@ estreita: a banda alta não sobe acima do chão) e não viram legenda.
   de 2,5 s, 1 de 7. Sussurro (LPC): 5 de 11.
 - **Fala muito curta sem certeza** ("Próximo." numa sala grande): o texto vem certo, mas uma ou duas palavras sem a
   certeza do detector não viram legenda (é o que segura o "Obrigado." dos sons).
-- **Fala abafada que ainda se entende**: não vira legenda (ver acima).
+- **Fala abafada que ainda se entende**: vira legenda quando o modelo dá duas vezes a mesma resposta; a abafada que não
+  se entende, quase nunca (rodada 13).
+- **Uma invenção que se repete**: se o modelo inventa exatamente a mesma frase nas duas tentativas, ela passa
+  ("Eu tenho a certeza de que..." de uma TV com ventilador no r13).
 
 ## 4. Custo
 
@@ -273,6 +340,9 @@ Medido em release, numa linha (o tract roda o detector na linha do trabalhador d
 5,5 s, uns 0,15 s de CPU por pedaço, perto de 4% de um núcleo enquanto as legendas estão ligadas. Num pedaço em
 silêncio (abaixo de −70 dBFS) o detector nem roda. Carregar o modelo leva dezenas de milissegundos, quando as legendas
 são ligadas. O modelo ocupa 2,8 MB do binário.
+
+A segunda resposta (rodada 13) é uma chamada a mais ao modelo de voz em cada pedaço que não é claramente fala: no r13,
+66% dos pedaços com texto; em média +0,07 s por pedaço com o servidor do modelo de pé (uma chamada 0,10 s, duas 0,17 s).
 
 Memória: os buffers do portão (o pedaço a 16 kHz e as probabilidades) são reusados de pedaço em pedaço, mas o tract
 cria os tensores de saída de cada passo (125 por pedaço): o trabalhador das legendas aloca a cada pedaço (ver
