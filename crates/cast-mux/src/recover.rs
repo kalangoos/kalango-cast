@@ -847,6 +847,17 @@ pub fn nothing_plays(f: &File) -> io::Result<bool> {
 /// file of this user with a single name, and only that file (one put at that name meanwhile goes back). Returns where it
 /// went, or None when something was recorded in it.
 pub fn set_aside_if_nothing(path: &Path, keep_dir: &Path, zero_length: bool) -> io::Result<Option<PathBuf>> {
+    set_aside(path, keep_dir, zero_length, &mut || {})
+}
+
+/// [`set_aside_if_nothing`] with `meanwhile` run after the file was found to hold nothing and before it is moved: for
+/// the tests that put another file at its name then (it must never be the one moved).
+#[doc(hidden)]
+pub fn set_aside_meanwhile(path: &Path, keep_dir: &Path, meanwhile: &mut dyn FnMut()) -> io::Result<Option<PathBuf>> {
+    set_aside(path, keep_dir, true, meanwhile)
+}
+
+fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dyn FnMut()) -> io::Result<Option<PathBuf>> {
     let f = open_ours(path)?;
     crate::lock_recording(&f)?;
     let mine = f.metadata()?;
@@ -855,6 +866,7 @@ pub fn set_aside_if_nothing(path: &Path, keep_dir: &Path, zero_length: bool) -> 
     if !(header_only(&f) || nothing_plays(&f)? || (zero_length && mp4 && mine.len() == 0)) {
         return Ok(None);
     }
+    meanwhile();
     let there = std::fs::symlink_metadata(path)?;
     if !there.is_file() || there.dev() != mine.dev() || there.ino() != mine.ino() {
         return Ok(None);

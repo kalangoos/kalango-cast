@@ -40,6 +40,31 @@ pub fn rescan() {
     }
 }
 
+/// One scan at a time: asked while one runs, it is not started; one more runs after it (bringing the person to the page
+/// when any of those asks did), never a pile of them.
+#[derive(Default)]
+struct OneAtATime {
+    running: std::cell::Cell<bool>,
+    again: std::cell::Cell<Option<bool>>,
+}
+
+impl OneAtATime {
+    /// Whether a scan starts now (`bring`: it brings the person to the page); if one runs, this ask waits for it.
+    fn start(&self, bring: bool) -> bool {
+        if self.running.replace(true) {
+            self.again.set(Some(self.again.get().unwrap_or(false) || bring));
+            return false;
+        }
+        true
+    }
+
+    /// The scan ended: whether one more is due (and whether it brings the person to the page).
+    fn done(&self) -> Option<bool> {
+        self.running.set(false);
+        self.again.take()
+    }
+}
+
 /// A recording found unfinished, and what finishing it did.
 #[derive(Clone, Debug)]
 pub struct Found {
@@ -128,6 +153,11 @@ pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
 /// interrupted recording of ours).
 fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
     let path = path.to_path_buf();
+    // (the tests' stand-in for a reading that breaks: the other files are still looked at)
+    #[cfg(test)]
+    if path.file_name().is_some_and(|n| n == "quebra-a-leitura.mp4") {
+        panic!("a reading that breaks");
+    }
     {
         // a file of ours where nothing was recorded or nothing plays (provably only its header, or its first fragment
         // torn: a video or an ISO sound track stopped before its first piece) is a leftover: set aside in the keep
@@ -385,17 +415,15 @@ pub fn page(
     // a scan: asks the engine, then reads and finishes off the GTK thread
     // one scan at a time: asked again while one runs (the page shown again and again), one more runs after it, never a
     // pile of them
-    let scanning = Rc::new(std::cell::Cell::new(false));
-    let again: Rc<std::cell::Cell<Option<bool>>> = Rc::new(std::cell::Cell::new(None));
+    let one = Rc::new(OneAtATime::default());
     // (the scan, for itself to run once more: weak, so it does not keep itself alive)
     let scan_slot: Rc<RefCell<WeakScan>> = Rc::new(RefCell::new(std::rc::Weak::<Box<dyn Fn(bool)>>::new()));
     let scan: Rc<dyn Fn(bool)> = {
         let (found, folder, render) = (found.clone(), folder.clone(), render.clone());
         let on_found: Rc<dyn Fn()> = Rc::new(on_found);
-        let (scanning, again, scan_slot) = (scanning.clone(), again.clone(), scan_slot.clone());
+        let (one, scan_slot) = (one.clone(), scan_slot.clone());
         Rc::new(move |bring: bool| {
-            if scanning.replace(true) {
-                again.set(Some(again.get().unwrap_or(false) || bring));
+            if !one.start(bring) {
                 return;
             }
             let dir = folder.borrow().clone();
@@ -405,11 +433,10 @@ pub fn page(
                 let _ = tx.send_blocking(scan_and_finish(&dir, engine_state(socket.as_deref())));
             });
             let (found, render, on_found) = (found.clone(), render.clone(), on_found.clone());
-            let (scanning, again, scan_slot) = (scanning.clone(), again.clone(), scan_slot.clone());
+            let (one, scan_slot) = (one.clone(), scan_slot.clone());
             glib::spawn_future_local(async move {
                 let new = rx.recv().await;
-                scanning.set(false);
-                if let Some(bring) = again.take() {
+                if let Some(bring) = one.done() {
                     let next = scan_slot.borrow().upgrade();
                     if let Some(next) = next {
                         next(bring);
@@ -718,16 +745,34 @@ mod tests {
         let ftyp = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
         let mut claims = data.clone();
         claims[ftyp..ftyp + 4].copy_from_slice(&((data.len() - ftyp) as u32).to_be_bytes());
-        for (name, bytes) in [("0 vazio tkhd.mp4", &empty_tkhd), ("0 moov tudo.mp4", &claims)] {
+        // and one whose reading breaks (a panic: the tests' stand-in, `look_at`), first in the folder's order
+        for (name, bytes) in [("0 vazio tkhd.mp4", &empty_tkhd), ("0 moov tudo.mp4", &claims), ("quebra-a-leitura.mp4", &data)] {
             std::fs::write(d.join(name), bytes).unwrap();
             quiet(&d.join(name));
         }
         let found = scan_and_finish(&d, Engine::Idle);
         assert!(cuts.iter().all(|c| finished(c)), "{found:?}");
         assert_eq!(found.iter().filter(|f| f.result.is_ok()).count(), 6, "{found:?}");
+        let broke = found.iter().find(|f| f.path.ends_with("quebra-a-leitura.mp4")).expect("the broken one is said");
+        assert_eq!(broke.result.as_ref().unwrap_err(), tr("it could not be read (left as it is)"));
         assert_eq!(std::fs::read(d.join("0 moov tudo.mp4")).unwrap(), claims, "never deleted nor changed");
         assert_eq!(std::fs::read(d.join("0 vazio tkhd.mp4")).unwrap(), empty_tkhd);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// One scan at a time: asked while one runs, it waits; one more runs after it, bringing the person to the page if any
+    /// of the asks did, however many asked (the page shown again and again: round 25's pile of threads).
+    #[test]
+    fn one_scan_at_a_time() {
+        let one = OneAtATime::default();
+        assert!(one.start(false), "the first starts");
+        assert!(!one.start(false) && !one.start(true) && !one.start(false), "the others wait");
+        assert_eq!(one.done(), Some(true), "one more, bringing the person there");
+        assert!(one.start(true));
+        assert_eq!(one.done(), None, "nobody asked meanwhile");
+        assert!(one.start(false));
+        assert!(!one.start(false));
+        assert_eq!(one.done(), Some(false));
     }
 
     /// A file written a moment ago is left alone (someone may still be writing it, without the lock: an older engine).

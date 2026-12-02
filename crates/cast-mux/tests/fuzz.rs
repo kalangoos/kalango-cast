@@ -848,3 +848,105 @@ fn a_crash_at_any_point_of_finishing_is_still_recovered() {
         }
     }
 }
+
+/// A frame lasting 0 ticks is none the writer makes (it gives a repeated timestamp one tick): an unpublished fragment
+/// with one is cut, the whole one published.
+#[test]
+fn a_frame_of_no_time_is_cut() {
+    let base = with_pending(&recording("named-zero-frame.mp4", true, 6, true));
+    let (_, runs, _) = pending_parts(&base);
+    let video = runs.iter().find(|r| r.0 == 1).copied().unwrap();
+    let mut zero = base.clone();
+    // the second frame's duration (the trun's samples start 20 bytes in: header, flags, count, data offset)
+    put32(&mut zero, video.3 + 20 + 12, 0);
+    assert!(!recovered("zero-frame.mp4", &zero).0);
+}
+
+/// A file put at the name of one being set aside, after it was found to hold nothing and before it is moved, is never
+/// the one moved: it stays where it is, and nothing else moves.
+#[test]
+fn a_file_put_at_the_name_meanwhile_is_never_moved() {
+    let path = dir().join("swapped.mp4");
+    let other = dir().join("swapped-other.mp4");
+    let keep = dir().join(".recuperação-swapped");
+    let _ = std::fs::remove_dir_all(&keep);
+    std::fs::write(&path, b"").unwrap();
+    let theirs = b"not a recording, somebody's file".to_vec();
+    std::fs::write(&other, &theirs).unwrap();
+    let r = cast_mux::recover::set_aside_meanwhile(&path, &keep, &mut || std::fs::rename(&other, &path).unwrap());
+    assert_eq!(r.unwrap(), None, "seen as another file before anything moves");
+    assert_eq!(std::fs::read(&path).unwrap(), theirs, "it stays where it is");
+    assert!(std::fs::read_dir(&keep).map_or(true, |d| d.count() == 0), "nothing moved");
+    let _ = std::fs::remove_dir_all(&keep);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A header with its durations written is not "only a header" (a recording finished, or about to be): never set aside;
+/// one with them 0 is.
+#[test]
+fn a_header_with_durations_is_not_only_a_header() {
+    let header = recording("header-durations.mp4", true, 0, false);
+    let path = dir().join("header-durations-case.mp4");
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, &header).unwrap();
+    assert!(cast_mux::recover::header_only(&std::fs::File::open(&path).unwrap()));
+    let i = inspect(&header);
+    let mut written = header.clone();
+    for at in [i.mvhd_duration_at, i.mehd_duration_at].into_iter().flatten() {
+        written[at as usize..at as usize + 8].copy_from_slice(&1234u64.to_be_bytes());
+    }
+    std::fs::write(&path, &written).unwrap();
+    assert!(!cast_mux::recover::header_only(&std::fs::File::open(&path).unwrap()));
+    let keep = dir().join(".recuperação-header-durations");
+    assert_eq!(cast_mux::recover::set_aside_if_nothing(&path, &keep, true).unwrap(), None);
+    assert_eq!(std::fs::read(&path).unwrap(), written);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// A frame lasting more than 2.5 s inside a fragment (not its last) is none the writer makes: a keyframe comes every
+/// 2 s and starts the next fragment. One whose frames still add up to where the next fragment starts (one long, the
+/// others a tick: only the lengths changed) does not play.
+#[test]
+fn a_long_frame_inside_a_fragment_does_not_play() {
+    let path = dir().join("long-frame-base.mp4");
+    let _ = std::fs::remove_file(&path);
+    let config = Config {
+        video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
+        audio: vec![],
+        fragment_ns: 4_000_000_000,
+        sync: false,
+    };
+    let mut w = Writer::create(&path, &config, false).unwrap();
+    let mut sample = Vec::new();
+    for i in 0..12 * 60u64 {
+        let key = i % 240 == 0;
+        let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+        au.extend(std::iter::repeat_n(7u8, 40));
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, i * 1_000_000_000 / 60, key).unwrap();
+    }
+    drop(w);
+    let until = Instant::now() + Duration::from_secs(10);
+    while cast_mux::being_recorded(&std::fs::File::open(&path).unwrap()) && Instant::now() < until {}
+    let base = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(recovered("long-frame-control.mp4", &base).1 >= 2, "the fragments play as written");
+    let (moof, size, _) = *top_level(&base).iter().find(|b| &b.2 == b"moof").unwrap();
+    let traf = children_of(&base, moof + 8, moof + size).into_iter().find(|k| &k.0 == b"traf").unwrap();
+    let trun = children_of(&base, traf.1 + 8, traf.1 + traf.2).into_iter().find(|k| &k.0 == b"trun").unwrap().1;
+    let n = be32_at(&base, trun + 12) as usize;
+    let durations: Vec<u32> = (0..n).map(|j| be32_at(&base, trun + 20 + j * 12)).collect();
+    let total: u32 = durations.iter().sum();
+    let mut long = base.clone();
+    put32(&mut long, trun + 20, total - (n as u32 - 1));
+    for j in 1..n {
+        put32(&mut long, trun + 20 + j * 12, 1);
+    }
+    let path = dir().join("long-frame.mp4");
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, &long).unwrap();
+    assert!(cast_mux::recover::finish_interrupted(&path, &dir().join(".recuperação-long-frame")).is_err(), "nothing that plays");
+    assert_eq!(std::fs::read(&path).unwrap(), long);
+    let _ = std::fs::remove_file(&path);
+}
