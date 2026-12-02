@@ -556,13 +556,17 @@ impl Loaded {
     }
 }
 
+/// The largest scenes file read (a larger one is not ours: it is kept aside, unread). Every profile's collection full
+/// (16 scenes of 8 layers, every effect, long names) writes about 0.7 MiB pretty-printed: 4 MiB is room.
+const MAX_FILE_BYTES: u64 = 4 << 20;
+
 /// The scenes kept in `path`. Read leniently: a number out of range (a hand-edited file) is brought into it, and what
 /// still cannot be read is left out alone (a layer, a scene, a collection), never the whole file. When anything is
 /// lost, the file as it was is kept aside first (`cenas.json.invalido`, owner-only, never over an earlier one), and
 /// [`Loaded::message`] says so.
 pub fn load(path: &Path) -> Loaded {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return Loaded::default() };
-    let text = (meta.is_file() && meta.len() <= 256 << 10).then(|| std::fs::read_to_string(path).ok()).flatten();
+    let text = (meta.is_file() && meta.len() <= MAX_FILE_BYTES).then(|| std::fs::read_to_string(path).ok()).flatten();
     let mut out = match text.as_deref().map(serde_json::from_str::<Value>) {
         Some(Ok(v)) => lenient(v),
         _ => Loaded { unreadable: true, ..Loaded::default() },
@@ -1121,6 +1125,57 @@ impl Placement {
 mod tests {
     use super::*;
     use crate::model::{MonitorInfo, WindowInfo};
+
+    /// The critic: a scenes file over 256 KiB was treated as unreadable (kept aside, the scenes started over), though a
+    /// legitimate full one goes past that. Every collection full (16 scenes of 8 layers each, every effect, names as
+    /// long as they may be) is read back whole.
+    #[test]
+    fn a_full_scenes_file_of_every_collection_is_read_back_whole() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-scenes-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cenas.json");
+        let mut scenes = Scenes::default();
+        for p in Profile::ALL {
+            let mut c = Collection { scenes: Vec::new(), selected: 3, transition: TransitionKind::Fade, transition_ms: 400, formats: vec![] };
+            for k in 0..MAX_SCENES {
+                let mut sc =
+                    SceneDef { name: format!("Cena {k} · abertura do episódio com a convidada e a tela"), layers: Vec::new(), groups: Vec::new() };
+                for i in 0..MAX_LAYERS {
+                    let mut l = full(SceneSource::Window {
+                        app_id: "org.kalangoos.EditorDeTextoComUmNomeBemComprido".into(),
+                        title: format!("Documento {i} — notas do episódio 42 sobre o borrow checker.md"),
+                    });
+                    l.name = Some("Camada com um nome tão longo quanto o app deixa escrever".into());
+                    l.place = Rect { x: 100 + i as u32, y: 50, width: 640, height: 360 };
+                    l.crop = Some(Rect { x: 10, y: 10, width: 600, height: 300 });
+                    l.trim = Edges { top: 1, right: 2, bottom: 3, left: 4 };
+                    l.opacity = 0.75;
+                    l.rotation = 12.5;
+                    l.mask = Mask::Rect { radius: 24, feather: 6 };
+                    l.chroma_key = Some(ChromaKey { on: true, color: [0, 255, 0], tolerance: 0.35 });
+                    l.color = Some(ColorFix { on: true, temperature: -20.0, contrast: 15.0 });
+                    l.background_blur = Some(BackgroundBlur { on: true, strength: 0.6 });
+                    l.places = FormatPlaces {
+                        vertical: Some(Rect { x: 0, y: 200, width: 1080, height: 608 }),
+                        square: Some(Rect { x: 0, y: 236, width: 1080, height: 608 }),
+                    };
+                    sc.layers.push(l);
+                }
+                c.scenes.push(sc);
+            }
+            scenes.collections.insert(profile_key(p).to_string(), c);
+        }
+        save_to(&path, &scenes).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        eprintln!("every collection full: {size} bytes");
+        assert!(size > 256 << 10, "a full file goes past the old limit: {size} bytes");
+        assert!(size < MAX_FILE_BYTES / 2, "and well within the new one: {size} bytes");
+        let loaded = load(&path);
+        assert!(!loaded.unreadable && loaded.left_out == 0 && loaded.kept.is_none(), "read whole, nothing kept aside");
+        assert_eq!(loaded.scenes, scenes);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_layer_with_effects_is_what_the_engine_takes_and_a_hidden_one_is_not_sent() {
