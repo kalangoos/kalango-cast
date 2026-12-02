@@ -993,6 +993,8 @@ pub fn layer_problem(l: &SceneLayer) -> Option<&'static str> {
 /// person knows which one to fix). A layer hidden, or in a hidden group, is not sent; a group is not either (each
 /// layer goes with its own places).
 pub fn resolve(scene: &SceneDef, list: &SourceList, formats: &[Format], purpose: Purpose) -> Result<Value, String> {
+    // each format as it is drawn: its own arrangement where nobody laid it out
+    let scene = &scene.arranged();
     let mut layers = Vec::new();
     for (_, l) in scene.layers.iter().enumerate().filter(|(i, _)| scene.shows(*i)) {
         if let Some(why) = layer_problem(l) {
@@ -1080,6 +1082,121 @@ pub fn caption_places() -> (Place, FormatPlaces) {
     let band = |canvas: (u32, u32), side: u32, h: u32| Place { x: side as i32, y: (canvas.1 - 64 - h) as i32, width: canvas.0 - 2 * side, height: h };
     let places = FormatPlaces { vertical: Some(band(canvas_of(Format::Vertical), 60, 260)), square: Some(band(canvas_of(Format::Square), 60, 180)) };
     (band(CANVAS, 160, 180), places)
+}
+
+/// How much of the 16:9 canvas a layer covers to count as whole (a screen or a background filling it).
+const WHOLE_SHARE: f64 = 0.9;
+
+/// The margin of the automatic arrangement's corners and edges, px of the format's canvas.
+const ARRANGE_MARGIN: i32 = 40;
+
+/// `w` × `h` scaled to fit in `bw` × `bh`, keeping its proportions.
+fn fit_in(w: u32, h: u32, bw: u32, bh: u32) -> (u32, u32) {
+    let s = (f64::from(bw) / f64::from(w.max(1))).min(f64::from(bh) / f64::from(h.max(1)));
+    (((f64::from(w) * s).round() as u32).max(1), ((f64::from(h) * s).round() as u32).max(1))
+}
+
+impl SceneDef {
+    /// Whether the person laid the scene out in format `f` (9:16 or 1:1): a layer other than the captions (which get
+    /// their band in every format when added) has its own place there.
+    pub fn laid_out_in(&self, f: Format) -> bool {
+        self.layers.iter().any(|l| !matches!(l.source, SceneSource::Captions { .. }) && l.places.get(f).is_some())
+    }
+
+    /// The automatic arrangement of the scene in format `f` (9:16 or 1:1), one place per layer, when nobody laid it
+    /// out there: rather than the 16:9 canvas letterboxed, each format its own, as the design shows them.
+    /// - a layer covering the 16:9 canvas (90 % or more): a picture (a background) covers the whole canvas; the first
+    ///   such screen, window or camera is the main one, as wide as the canvas at the top, in its own proportions (any
+    ///   other one goes where the main one is);
+    /// - every other screen, window or camera (an inset): in 9:16, under the main one, stacked, each as large as its
+    ///   share of the room allows in its proportions, centred; in 1:1, in the bottom-right corner, 40 % of the width,
+    ///   side by side to the left, 40 px from the edges;
+    /// - a name tag: bottom-left, above the captions' band, at its 16:9 size (smaller if the canvas is narrower);
+    /// - the captions: their own band (they always have it); any other picture: the 16:9 canvas fitted, as before.
+    pub fn auto_places(&self, f: Format) -> Vec<Place> {
+        let (cw, ch) = canvas_of(f);
+        let (sw, sh) = CANVAS;
+        let whole = |p: &Place| {
+            let x0 = p.x.max(0) as f64;
+            let y0 = p.y.max(0) as f64;
+            let x1 = (f64::from(p.x) + f64::from(p.width)).min(f64::from(sw));
+            let y1 = (f64::from(p.y) + f64::from(p.height)).min(f64::from(sh));
+            (x1 - x0).max(0.0) * (y1 - y0).max(0.0) >= WHOLE_SHARE * f64::from(sw) * f64::from(sh)
+        };
+        let main = self.layers.iter().position(|l| l.source.is_video() && whole(&l.place));
+        let main_place = main.map(|i| {
+            let p = self.layers[i].place;
+            let (w, h) = fit_in(p.width, p.height, cw, ch);
+            Place { x: ((cw - w) / 2) as i32, y: 0, width: w, height: h }
+        });
+        let insets: Vec<usize> =
+            (0..self.layers.len()).filter(|i| Some(*i) != main && self.layers[*i].source.is_video() && !whole(&self.layers[*i].place)).collect();
+        let band = |l: &SceneLayer| l.places.get(f).unwrap_or_else(|| caption_places().1.get(f).unwrap_or(l.place_in(f)));
+        let band_top = self.layers.iter().find(|l| matches!(l.source, SceneSource::Captions { .. })).map(|l| band(l).y);
+        let m = ARRANGE_MARGIN;
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let p = l.place;
+                match &l.source {
+                    SceneSource::Captions { .. } => band(l),
+                    SceneSource::NameTag { .. } => {
+                        let (w, h) = fit_in(p.width, p.height, p.width.min(cw - 2 * m as u32), p.height);
+                        let bottom = band_top.unwrap_or(ch as i32 - 64);
+                        Place { x: m, y: (bottom - 24 - h as i32).max(0), width: w, height: h }
+                    }
+                    SceneSource::Picture { .. } if whole(&p) => Place { x: 0, y: 0, width: cw, height: ch },
+                    s if s.is_video() && whole(&p) => main_place.unwrap_or(Place { x: 0, y: 0, width: cw, height: ch }),
+                    s if s.is_video() => {
+                        let k = insets.iter().position(|j| *j == i).unwrap_or(0);
+                        let n = insets.len().max(1) as u32;
+                        if f == Format::Vertical {
+                            let top = main_place.map_or(0, |mp| mp.y + mp.height as i32);
+                            let room = (ch as i32 - top).max(1) as u32;
+                            let slot = room / n;
+                            let (w, h) = fit_in(p.width, p.height, cw, slot);
+                            Place { x: ((cw - w) / 2) as i32, y: top + (slot * k as u32) as i32 + ((slot - h) / 2) as i32, width: w, height: h }
+                        } else {
+                            let (w, h) = fit_in(p.width, p.height, cw * 2 / 5, ch * 2 / 5);
+                            let x = cw as i32 - m - (k as i32 + 1) * w as i32 - k as i32 * (m / 2);
+                            Place { x: x.max(1 - w as i32), y: ch as i32 - m - h as i32, width: w, height: h }
+                        }
+                    }
+                    _ => l.place_in(f),
+                }
+            })
+            .collect()
+    }
+
+    /// The scene as it is drawn and recorded: in each of 9:16 and 1:1 where nobody laid it out, every layer without a
+    /// place of its own there takes the automatic arrangement's ([`SceneDef::auto_places`]); laid out, as it is (a
+    /// layer without a place there gets the 16:9 canvas fitted, as before).
+    pub fn arranged(&self) -> SceneDef {
+        let mut s = self.clone();
+        for f in [Format::Vertical, Format::Square] {
+            s.arrange(f, false);
+        }
+        s
+    }
+
+    /// Writes the automatic arrangement in format `f` into the layers: `all`, every layer's place there (the person
+    /// asked for it); otherwise only when nobody laid the scene out there, and only the layers without a place there
+    /// (the first edit in that format keeps what was shown).
+    pub fn arrange(&mut self, f: Format, all: bool) {
+        if f == Format::Landscape || (!all && self.laid_out_in(f)) {
+            return;
+        }
+        let auto = self.auto_places(f);
+        for (l, mut p) in self.layers.iter_mut().zip(auto) {
+            if let Some(slot) = l.places.slot(f) {
+                if all || slot.is_none() {
+                    on_canvas(&mut p, canvas_of(f));
+                    *slot = Some(p);
+                }
+            }
+        }
+    }
 }
 
 /// What `record.start` takes for a scene recording, and for each scene of the collection its index in it, or why it
@@ -1605,6 +1722,69 @@ mod tests {
         assert_eq!(short_name(&format!("  {}  ", "x".repeat(70))), "x".repeat(60));
         assert_eq!(short_name("a\u{0}b"), "a b");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The critic: in 9:16 and 1:1 a scene nobody laid out there showed the 16:9 canvas letterboxed, while the design
+    /// shows each format its own arrangement. The design's "Câmera + tela": the screen whole, the camera in a corner,
+    /// a name tag and the captions.
+    #[test]
+    fn a_scene_nobody_laid_out_in_a_format_gets_its_own_arrangement_there() {
+        let camera =
+            SceneLayer { place: Placement::CornerBottomRight.rect(), ..full(SceneSource::Camera { node: "cam".into(), name: String::new() }) };
+        let tag = SceneLayer {
+            place: Place { x: 48, y: 860, width: 480, height: 96 },
+            ..full(SceneSource::NameTag { title: "Marina".into(), subtitle: String::new() })
+        };
+        let (place, places) = caption_places();
+        let captions = SceneLayer { place, places, ..full(SceneSource::Captions { style: CaptionStyle::Band, size: CAPTION_SIZE }) };
+        let scene = SceneDef::new("Câmera + tela", vec![full(mon("DP-1")), camera, tag, captions.clone()]);
+        assert!(!scene.laid_out_in(Format::Vertical) && !scene.laid_out_in(Format::Square), "the captions' band is not a layout");
+        // 9:16: the screen as wide as the canvas at the top, the camera under it, the tag above the captions' band
+        let v = scene.auto_places(Format::Vertical);
+        assert_eq!(v[0], Place { x: 0, y: 0, width: 1080, height: 608 });
+        assert_eq!(v[1], Place { x: 0, y: 960, width: 1080, height: 608 }, "under the screen, as large as it fits");
+        assert_eq!(v[2], Place { x: 40, y: 1596 - 24 - 96, width: 480, height: 96 });
+        assert_eq!(v[3], captions.places.vertical.unwrap());
+        // 1:1: the screen at the top, the camera in the bottom-right corner, 40 % wide
+        let q = scene.auto_places(Format::Square);
+        assert_eq!(q[0], Place { x: 0, y: 0, width: 1080, height: 608 });
+        assert_eq!(q[1], Place { x: 1080 - 40 - 432, y: 1080 - 40 - 243, width: 432, height: 243 });
+        // what is drawn and recorded: those places, every one on its canvas; 16:9 untouched
+        let a = scene.arranged();
+        for (l, (pv, pq)) in a.layers.iter().zip(v.iter().zip(&q)) {
+            assert_eq!((l.places.vertical, l.places.square), (Some(*pv), Some(*pq)));
+            assert!(layer_problem(l).is_none());
+        }
+        assert!(a.layers.iter().zip(&scene.layers).all(|(x, y)| x.place == y.place));
+        let mut two_layers = SceneDef::new("Câmera + tela", scene.layers[..2].to_vec());
+        two_layers.layers[1].source = SceneSource::Camera { node: "kalango-test-cam".into(), name: String::new() };
+        let sent = resolve(&two_layers, &list(), &Format::ALL, Purpose::Preview).unwrap();
+        assert_eq!(sent["layers"][1]["places"]["9:16"], json!({"x": 0, "y": 960, "width": 1080, "height": 608}), "sent as drawn");
+        // laid out in 9:16 (a layer moved there): kept as it is, a layer without a place there fitted as before; 1:1
+        // still its arrangement
+        let mut laid = scene.clone();
+        laid.layers[0].places.vertical = Some(Place { x: 0, y: 200, width: 1080, height: 608 });
+        let a = laid.arranged();
+        assert_eq!(a.layers[0].places.vertical, Some(Place { x: 0, y: 200, width: 1080, height: 608 }));
+        assert_eq!(a.layers[1].places.vertical, None, "fitted, as before");
+        assert_eq!(a.layers[1].places.square, Some(q[1]));
+        // the first edit there writes what was shown (arrange); "Arrange automatically" writes it over a layout
+        let mut first = scene.clone();
+        first.arrange(Format::Vertical, false);
+        assert_eq!(first.layers[1].places.vertical, Some(v[1]));
+        assert_eq!(first.layers[1].places.square, None, "only the format edited");
+        laid.arrange(Format::Vertical, true);
+        assert_eq!(laid.layers[0].places.vertical, Some(v[0]), "the person's layout replaced when asked");
+        // two cameras: stacked under the screen in 9:16, side by side in 1:1
+        let mut two = scene.clone();
+        two.layers.insert(
+            2,
+            SceneLayer { place: Placement::CornerBottomLeft.rect(), ..full(SceneSource::Camera { node: "cam2".into(), name: String::new() }) },
+        );
+        let v = two.auto_places(Format::Vertical);
+        assert!(v[1].y >= 608 && v[2].y >= v[1].y + v[1].height as i32, "stacked: {:?} {:?}", v[1], v[2]);
+        let q = two.auto_places(Format::Square);
+        assert!(q[2].x + (q[2].width as i32) <= q[1].x, "side by side: {:?} {:?}", q[1], q[2]);
     }
 
     /// A captions layer goes to the engine as a picture of the captions per format made, drawn for its place there and

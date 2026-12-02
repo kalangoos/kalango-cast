@@ -793,5 +793,6 @@
   "Not in this recording": "Fora desta gravação",
   "Left out if recorded now": "Fica fora da gravação",
   "Next scene · {name} · not in this recording": "Próxima cena · {name} · fora desta gravação",
-  "Lost · the recording goes on without it": "Perdida · a gravação segue sem ela"
+  "Lost · the recording goes on without it": "Perdida · a gravação segue sem ela",
+  "Arrange {format} automatically": "Arrumar o {format} automaticamente"
 }

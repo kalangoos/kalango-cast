@@ -185,7 +185,13 @@ canvas de 1920 × 1080; uma **coleção** é o conjunto de cenas entre as quais 
   GPU, sem dar a volta. Um `cenas.json` antigo (lugares sem sinal) é lido igual.
 - **Grupos**: camadas vizinhas que se movem, escalam, escondem e reordenam juntas (Ctrl+G).
 - **Formatos**: 16:9 sempre; 9:16 e 1:1 quando a coleção pede, cada um no seu arquivo, das mesmas capturas, no mesmo
-  instante; cada camada tem o seu lugar em cada formato (ou o 16:9 encaixado e centrado).
+  instante; cada camada tem o seu lugar em cada formato. **Arranjo automático** (padrão num formato que ninguém
+  arrumou): a tela ou câmera que cobre o 16:9 vai no alto, da largura do canvas, nas suas proporções; fundo que cobre
+  o 16:9 cobre o canvas; as outras telas e câmeras vão, no 9:16, embaixo dela, empilhadas e centradas, e no 1:1, no
+  canto inferior direito, com 40 % da largura, lado a lado, a 40 px das bordas; o rodapé com nome fica à esquerda,
+  acima da faixa das legendas; as legendas têm a sua faixa; outra imagem, o 16:9 encaixado. A primeira mudança no
+  formato grava esse arranjo; no menu da cena, "Copiar o layout do 16:9" (o 16:9 encaixado e centrado) e "Arrumar o
+  … automaticamente" (o arranjo de novo).
 - **Trocar de cena** (Corte, Fundir, Deslizar, até 5 s): as fontes de **todas** as cenas da coleção são capturadas
   desde o começo da gravação, no ar ou não (como num estúdio): uma troca nunca reabre uma câmera nem pede o
   screencast de novo, e a cena que entra aparece inteira desde o primeiro quadro. Quadros que o compositor não

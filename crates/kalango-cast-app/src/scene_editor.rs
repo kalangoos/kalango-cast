@@ -657,13 +657,15 @@ impl Editor {
     /// The layers of the scene shown.
     fn layers(&self) -> Vec<SceneLayer> {
         let si = self.scene.get();
-        self.with(|c| c.scenes.get(si).map(|s| s.layers.clone()).unwrap_or_default())
+        // as drawn: 9:16 and 1:1 in their automatic arrangement where nobody laid them out
+        self.with(|c| c.scenes.get(si).map(|s| s.arranged().layers).unwrap_or_default())
     }
 
-    /// The scene shown.
+    /// The scene shown, as drawn and recorded (9:16 and 1:1 in their automatic arrangement where nobody laid them
+    /// out: [`SceneDef::arranged`]).
     fn scene_def(&self) -> SceneDef {
         let si = self.scene.get();
-        self.with(|c| c.scenes.get(si).cloned().unwrap_or_default())
+        self.with(|c| c.scenes.get(si).map(SceneDef::arranged).unwrap_or_default())
     }
 
     /// Changes the scene shown with `f` (true: it changed) as a step of `gesture` (see [`Editor::change_in`]); its groups
@@ -837,7 +839,18 @@ impl Editor {
             return;
         }
         let before = self.with(|c| c.clone());
-        if !self.with(f) {
+        // a change in 9:16 or 1:1 starts from what is shown there: the automatic arrangement is written first (the
+        // first move of one layer never sends the others back to the 16:9 canvas fitted)
+        let (si, format) = (self.scene.get(), self.format.get());
+        let changed = self.with(|c| {
+            if let Some(s) = c.scenes.get_mut(si) {
+                s.arrange(format, false);
+            }
+            f(c)
+        });
+        if !changed {
+            // nothing changed: nothing written either (the arrangement shown is the same computed or written)
+            self.with(|c| *c = before.clone());
             return;
         }
         let now = std::time::Instant::now();
@@ -1074,7 +1087,10 @@ impl Editor {
         self.filling.set(true);
         let (names, scene) = self.with(|c| {
             let n = c.scenes.len();
-            (c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), c.scenes.get(self.scene.get().min(n.saturating_sub(1))).cloned())
+            (
+                c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                c.scenes.get(self.scene.get().min(n.saturating_sub(1))).map(SceneDef::arranged),
+            )
         });
         let si = self.scene.get().min(names.len().saturating_sub(1));
         self.scene.set(si);
@@ -1123,10 +1139,11 @@ impl Editor {
                 actions.append(Some(tr("Remove the scene")), Some("ed.remove-scene"));
             }
             menu.append_section(None, &actions);
-            // another format than 16:9: its layout can go back to the 16:9 one (fitted), as before it was laid out
+            // another format than 16:9: its layout can be the 16:9 one (fitted), or its automatic arrangement again
             if f != Format::Landscape {
                 let copy = gtk::gio::Menu::new();
                 copy.append(Some(&trf("Copy the 16:9 layout to {format}", &[("format", f.name().to_string())])), Some("ed.copy-layout"));
+                copy.append(Some(&trf("Arrange {format} automatically", &[("format", f.name().to_string())])), Some("ed.auto-layout"));
                 menu.append_section(None, &copy);
             }
         }
@@ -2270,22 +2287,49 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     details.set_margin_top(3);
     side.append(&details);
     let inspector = vbox(0);
-    // the tabs: one section at a time (Transform first), each under its caption
+    inspector.set_vexpand(true);
+    // as the design: Transform, Crop, Mask and Filters stacked under each other, scrolled together; the tabs above
+    // take the scroll to their section, and follow it (the section at the top is the tab lit)
     let sections = [vbox(0), vbox(0), vbox(0), vbox(0)];
-    let shown = sections.clone();
-    let (tabs, _) = crate::ui::widgets::segmented(&[tr("Transform"), tr("Crop"), tr("Mask"), tr("Filters")], move |i| {
-        for (j, s) in shown.iter().enumerate() {
-            s.set_visible(j == i);
-        }
-    });
+    let stacked = vbox(0);
+    for s in &sections {
+        stacked.append(s);
+    }
+    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&stacked).build();
+    scroll.add_css_class("ed-inspector-scroll");
+    let following = Rc::new(Cell::new(false));
+    let (tabs, tab_buttons) = {
+        let (sections, stacked, scroll, following) = (sections.clone(), stacked.clone(), scroll.clone(), following.clone());
+        crate::ui::widgets::segmented(&[tr("Transform"), tr("Crop"), tr("Mask"), tr("Filters")], move |i| {
+            if following.get() {
+                return;
+            }
+            if let Some(p) = sections[i].compute_point(&stacked, &gtk::graphene::Point::new(0.0, 0.0)) {
+                let adj = scroll.vadjustment();
+                adj.set_value(f64::from(p.y()).min(adj.upper() - adj.page_size()));
+            }
+        })
+    };
+    {
+        let (sections, stacked) = (sections.clone(), stacked.clone());
+        scroll.vadjustment().connect_value_changed(move |adj| {
+            let top = adj.value();
+            let at_end = top + adj.page_size() >= adj.upper() - 1.0;
+            let y = |s: &gtk::Box| s.compute_point(&stacked, &gtk::graphene::Point::new(0.0, 0.0)).map_or(0.0, |p| f64::from(p.y()));
+            // the last section begun at the top of the view (the last one when scrolled to the end)
+            let k = if at_end && top > 0.0 { sections.len() - 1 } else { sections.iter().rposition(|s| y(s) <= top + 4.0).unwrap_or(0) };
+            if !tab_buttons[k].is_active() {
+                following.set(true);
+                tab_buttons[k].set_active(true);
+                following.set(false);
+            }
+        });
+    }
     tabs.add_css_class("ed-seg");
     tabs.set_halign(gtk::Align::Start);
     tabs.set_margin_top(11);
     inspector.append(&tabs);
-    for (i, s) in sections.iter().enumerate() {
-        s.set_visible(i == 0);
-        inspector.append(s);
-    }
+    inspector.append(&scroll);
     let [transform_s, crop_s, mask_s, filters_s] = &sections;
     let grid2 = |a: (&str, gtk::Widget), b: (&str, gtk::Widget), top: i32| {
         let r = hbox(8);
@@ -2589,17 +2633,33 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         "copy-layout",
         None,
         Box::new(move |_| {
-            // the format's own places go: its layout is the 16:9 one fitted again
+            // every layer's place in the format becomes the 16:9 one fitted (written: the format is laid out so)
             let (si, format) = (e.scene.get(), e.format.get());
             e.change(|c| {
                 let Some(s) = c.scenes.get_mut(si) else { return false };
                 let mut changed = false;
                 for l in &mut s.layers {
+                    let fitted = cast_core::formats::fitted_place(l.place, CANVAS, format);
                     if let Some(slot) = l.places.slot(format) {
-                        changed |= slot.take().is_some();
+                        changed |= slot.replace(fitted) != Some(fitted);
                     }
                 }
                 changed
+            });
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "auto-layout",
+        None,
+        Box::new(move |_| {
+            // every layer's place in the format becomes the automatic arrangement's (SceneDef::auto_places)
+            let (si, format) = (e.scene.get(), e.format.get());
+            e.change(|c| {
+                let Some(s) = c.scenes.get_mut(si) else { return false };
+                let before = s.layers.clone();
+                s.arrange(format, true);
+                s.layers != before
             });
         }),
     );
@@ -3149,10 +3209,16 @@ fn wire_stage(ed: &Rc<Editor>) {
                         }
                     };
                     e.with(|c| {
-                        // (a click that does not move it leaves a format it has no place of its own in as it was)
-                        if let Some(l) = c.scenes.get_mut(si).and_then(|s| s.layers.get_mut(i)).filter(|l| l.place_in(format) != place) {
-                            *l.place_mut(format) = place;
-                            crate::scenes::sanitize(l);
+                        // (a click that does not move it leaves a format it has no place of its own in as it was; a
+                        // move there starts from what is shown: its automatic arrangement written first)
+                        let Some(s) = c.scenes.get_mut(si) else { return };
+                        let shown = s.arranged().layers.get(i).map(|l| l.place_in(format));
+                        if shown.is_some_and(|p| p != place) {
+                            s.arrange(format, false);
+                            if let Some(l) = s.layers.get_mut(i) {
+                                *l.place_mut(format) = place;
+                                crate::scenes::sanitize(l);
+                            }
                         }
                     });
                     guides
@@ -3179,6 +3245,7 @@ fn wire_stage(ed: &Rc<Editor>) {
                     };
                     e.with(|c| {
                         if let Some(s) = c.scenes.get_mut(si) {
+                            s.arrange(format, false);
                             crate::groups::place_members(s, format, &members, b, to);
                         }
                     });
