@@ -134,7 +134,8 @@ fn mutate(base: &[u8], rng: &mut Rng) -> Vec<u8> {
 }
 
 /// Thousands of mutated recordings (unfinished, finished, sound-only, empty): reading and recovering never panic nor
-/// take long.
+/// take long; the recovery either refuses without changing a byte, or leaves a finished recording of ours no longer
+/// than the one the input was made from.
 #[test]
 fn forged_and_corrupt_files_never_panic_nor_hang() {
     let bases = [
@@ -147,6 +148,7 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
     let keep = dir().join(".recuperação");
     let path = dir().join("case.mp4");
     let cases = 2_000;
+    let mut finished = 0;
     let started = Instant::now();
     for n in 0..cases {
         let base = &bases[n % bases.len()];
@@ -161,8 +163,28 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
             cast_mux::recover::finish_interrupted(&path, &keep)
         });
         assert!(t.elapsed() < Duration::from_secs(5), "case {n}: {:?}", t.elapsed());
-        assert!(result.is_ok(), "case {n} panicked");
+        let Ok(result) = result else { panic!("case {n} panicked") };
+        match result {
+            // refused: not a byte changed
+            Err(_) => assert_eq!(std::fs::read(&path).unwrap(), data, "case {n}: refused, yet changed"),
+            // finished: a finished recording of ours, never longer than what the base held
+            Ok(r) => {
+                let i = inspect_file(&path).unwrap();
+                assert!(i.is_ours() && !i.is_unfinished(), "case {n}: finished, yet {i:?}");
+                // (a forged word inside an index the writer had already published is the file's own index: what it
+                // says is what plays; anything else never makes it longer)
+                let published: Vec<_> = top_level(base).into_iter().filter(|b| &b.2 == b"moof").collect();
+                let in_published =
+                    data.iter().zip(base.iter()).enumerate().any(|(at, (a, b))| a != b && published.iter().any(|p| (p.0..p.0 + p.1).contains(&at)));
+                if !in_published {
+                    let most = inspect(base).duration_s() + 0.5;
+                    assert!(r.duration_s <= most, "case {n}: {} s from a {most} s recording", r.duration_s);
+                }
+                finished += 1;
+            }
+        }
     }
+    eprintln!("{finished} finished");
     eprintln!("{cases} cases in {:?}", started.elapsed());
     let _ = std::fs::remove_dir_all(&keep);
 }
@@ -200,4 +222,36 @@ fn forged_counts_empty_boxes_and_zero_timescales() {
     }
     let i = inspect(&zero);
     assert!(i.duration_s().is_finite());
+}
+
+/// The top-level boxes of `data`: (offset, size, type).
+fn top_level(data: &[u8]) -> Vec<(usize, usize, [u8; 4])> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        out.push((at, size, data[at + 4..at + 8].try_into().unwrap()));
+        at += size;
+    }
+    out
+}
+
+/// A finished ISO sound track followed by a whole fragment never published (round 25: it was published, then the
+/// recovery refused, the file written): refused before a byte is written.
+#[test]
+fn a_finished_sound_track_is_refused_before_anything_is_written() {
+    let mut data = recording("finished-iso.mp4", false, 6, true);
+    let boxes = top_level(&data);
+    let (moof, _, _) = *boxes.iter().rev().find(|b| &b.2 == b"moof").unwrap();
+    let seq = u32::from_be_bytes(data[moof + 20..moof + 24].try_into().unwrap());
+    let mut extra = data[moof..].to_vec();
+    extra[4..8].copy_from_slice(b"free");
+    extra[20..24].copy_from_slice(&(seq + 1).to_be_bytes());
+    data.extend_from_slice(&extra);
+    let path = dir().join("finished-iso-extra.mp4");
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, &data).unwrap();
+    assert!(cast_mux::recover::check(&path).unwrap().is_none());
+    assert!(cast_mux::recover::finish_interrupted(&path, &dir().join(".recuperação-iso")).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), data, "not a byte written");
 }

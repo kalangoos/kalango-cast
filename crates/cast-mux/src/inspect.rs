@@ -130,6 +130,40 @@ pub fn inspect_open(file: &std::fs::File, ours_only: bool) -> io::Result<Inspect
     Ok(walk(&mut FileSource { file: file.try_clone()?, len }, ours_only))
 }
 
+/// [`inspect_open`] (`ours_only`) of the file as it would read with the `free` boxes at `published` renamed `moof`:
+/// what publishing them would make, known before a byte is written.
+pub fn inspect_open_published(file: &std::fs::File, published: &[u64]) -> io::Result<Inspection> {
+    let len = file.metadata()?.len();
+    let mut s = Published { inner: FileSource { file: file.try_clone()?, len }, at: published };
+    Ok(walk(&mut s, true))
+}
+
+/// A source whose boxes at `at` read as `moof`.
+struct Published<'a> {
+    inner: FileSource,
+    at: &'a [u64],
+}
+
+impl Source for Published<'_> {
+    fn len(&self) -> u64 {
+        self.inner.len
+    }
+
+    fn read_at(&mut self, at: u64, n: usize) -> Option<Vec<u8>> {
+        let mut b = self.inner.read_at(at, n)?;
+        let end = at + n as u64;
+        for box_at in self.at {
+            for (k, byte) in b"moof".iter().enumerate() {
+                let pos = box_at + 4 + k as u64;
+                if (at..end).contains(&pos) {
+                    b[(pos - at) as usize] = *byte;
+                }
+            }
+        }
+        Some(b)
+    }
+}
+
 /// Parses a whole file held in memory.
 pub fn inspect(data: &[u8]) -> Inspection {
     walk(&mut SliceSource(data), false)

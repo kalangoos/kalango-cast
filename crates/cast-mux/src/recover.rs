@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use cast_core::clock::{ns_to_ticks, ticks_to_ns};
 
-use crate::inspect::{inspect_open, Inspection};
+use crate::inspect::{inspect_open, inspect_open_published, Inspection};
 use crate::writer::{mfra_box, MOVIE_TIMESCALE};
 
 /// What finishing an interrupted recording did.
@@ -52,15 +52,60 @@ fn open_ours(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-/// Whether `path` is an interrupted Kalango Cast recording (headers only; the media data is not read). One being
-/// recorded now, by any process (it holds the recording lock), is not: it is unfinished because it goes on.
+/// Whether `path` is an interrupted Kalango Cast recording that [`finish_interrupted`] would finish: the same gate,
+/// read-only ([`examine`]). One being recorded now, by any process (it holds the recording lock), is not: it is
+/// unfinished because it goes on.
 pub fn check(path: &Path) -> io::Result<Option<Inspection>> {
     let f = File::open(path)?;
-    if ends_finished(&f) || crate::being_recorded(&f) {
+    if crate::being_recorded(&f) {
         return Ok(None);
     }
-    let i = inspect_open(&f, true)?;
-    Ok(i.is_unfinished().then_some(i))
+    match examine(&f) {
+        Ok(plan) => Ok(Some(plan.after)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What finishing a recording will do, all of it known before a byte is written.
+struct Plan {
+    /// The whole unpublished fragments to publish (their `free` index renamed `moof`).
+    pending: Vec<u64>,
+    /// The file as it reads once they are published: what is kept, what is cut, the durations to write.
+    after: Inspection,
+    len: u64,
+}
+
+/// The one gate of the recovery, for the app and for `kalango-cast recover` alike, read-only and complete: nothing is
+/// written unless all of it holds. The file must be a recording of ours that did not finish (no seek index) with its
+/// durations where the writer puts them; every track a real one (a timescale, an id of its own); the unpublished fragments that are whole ([`whole_pending`]) are
+/// published only in what is read here ([`inspect_open_published`]); and the result must be an unfinished recording of
+/// ours with its playable part ending on a fragment. Refusals are `InvalidData`.
+fn examine(f: &File) -> io::Result<Plan> {
+    let not_ours = || refuse(cast_core::tr("not an unfinished Kalango Cast recording"));
+    if ends_finished(f) {
+        return Err(refuse(cast_core::tr("the recording is already finished")));
+    }
+    let len = f.metadata()?.len();
+    let first = inspect_open(f, true)?;
+    // (and its durations where the writer puts them: a finished file says so by them)
+    if !first.is_ours() || first.has_mfra || !real_tracks(&first) || first.mvhd_duration_at.is_none() || first.mehd_duration_at.is_none() {
+        return Err(not_ours());
+    }
+    let pending = whole_pending(f, &first)?;
+    let after = if pending.is_empty() { first } else { inspect_open_published(f, &pending)? };
+    if !after.is_unfinished() || after.has_mfra || !real_tracks(&after) || after.tail_bytes > len {
+        return Err(not_ours());
+    }
+    Ok(Plan { pending, after, len })
+}
+
+/// Every track has a timescale and an id no other track has (a file where one does not is no recording of ours).
+fn real_tracks(i: &Inspection) -> bool {
+    let mut ids: Vec<u32> = i.tracks.iter().map(|t| t.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    !i.tracks.is_empty() && ids.len() == i.tracks.len() && i.tracks.iter().all(|t| t.timescale > 0 && t.id > 0)
 }
 
 /// Creates (or opens) the folder that keeps the moved-aside bytes: a real folder of this user, mode 0700.
@@ -122,29 +167,24 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
         io::ErrorKind::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, cast_core::tr("the recording is still being written")),
         _ => e,
     })?;
-    if ends_finished(&f) {
-        return Err(refuse(cast_core::tr("the recording is already finished")));
-    }
-    // nothing is written before the file is known to be a recording of ours that did not finish
-    let first = inspect_open(&f, true)?;
-    let ours_unfinished = first.is_ours() && !first.has_mfra && (first.is_unfinished() || first.tail_bytes > 0);
-    if !ours_unfinished {
-        return Err(refuse(cast_core::tr("not an unfinished Kalango Cast recording")));
-    }
+    // nothing is written before all of it is known (one gate, read-only)
+    let Plan { pending, after: i, len } = examine(&f)?;
     // fragments whole and real in the file but not yet published (the process stopped between its data and its index)
-    // are published (checked first, read-only; anything that does not fit stays the tail and is cut)
-    let pending = whole_pending(&f, &first)?;
+    // are published; the file must then read as the gate said (it is locked: anything else is put back and refused)
     for at in &pending {
         f.write_all_at(b"moof", at + 4)?;
     }
     if !pending.is_empty() {
+        let now = inspect_open(&f, true)?;
+        if now.fragments != i.fragments || now.tail_bytes != i.tail_bytes || f.metadata()?.len() != len {
+            for at in &pending {
+                f.write_all_at(b"free", at + 4)?;
+            }
+            f.sync_data()?;
+            return Err(refuse(cast_core::tr("the recording changed while it was being finished")));
+        }
         f.sync_data()?;
     }
-    let i = inspect_open(&f, true)?;
-    if !i.is_unfinished() {
-        return Err(refuse(cast_core::tr("not an unfinished Kalango Cast recording")));
-    }
-    let len = f.metadata()?.len();
     let good = len - i.tail_bytes;
     let mut kept = None;
     if i.tail_bytes > 0 {
