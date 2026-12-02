@@ -316,3 +316,38 @@ fn cleaning_never_goes_through_a_link() {
     assert!(target.join("someone.cauda").exists());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A recording being written (its writer holds the recording lock, in this process or any other) is never touched by a
+/// recovery, nor taken over or replaced by another recorder; once its writer is gone (a crash), it is finished.
+#[test]
+fn a_recording_being_written_is_left_alone() {
+    let p = scratch("being-written.mp4");
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-live");
+    let w = record(&p, 5);
+    let before = std::fs::read(&p).unwrap();
+    assert!(cast_mux::recover::check(&p).unwrap().is_none(), "being recorded: not an interrupted recording");
+    let e = cast_mux::recover::finish_interrupted(&p, &keep).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+    assert!(Writer::create(&p, &config(), true).is_err(), "another recorder does not take it over");
+    assert!(cast_mux::open_replacement(&p).is_err(), "nor replaces it");
+    assert!(std::fs::read(&p).unwrap() == before, "untouched");
+    drop(w);
+    assert!(cast_mux::recover::check(&p).unwrap().is_some(), "its writer is gone: an interrupted recording");
+    assert!(cast_mux::recover::finish_interrupted(&p, &keep).is_ok());
+    assert!(inspect_file(&p).unwrap().has_mfra);
+}
+
+/// A file with a second name (a hard link someone made) is never written by a recovery: the other name may be anything.
+#[test]
+fn recovery_refuses_a_file_with_two_names() {
+    let p = scratch("two-names.mp4");
+    let other = scratch("two-names-other.mp4");
+    drop(record(&p, 3));
+    std::fs::hard_link(&p, &other).unwrap();
+    let before = std::fs::read(&p).unwrap();
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-two-names");
+    assert!(cast_mux::recover::check(&p).unwrap().is_some(), "by its content, an interrupted recording");
+    let e = cast_mux::recover::finish_interrupted(&p, &keep).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    assert!(std::fs::read(&p).unwrap() == before, "untouched");
+}

@@ -52,10 +52,11 @@ fn open_ours(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-/// Whether `path` is an unfinished Kalango Cast recording (headers only; the media data is not read).
+/// Whether `path` is an interrupted Kalango Cast recording (headers only; the media data is not read). One being
+/// recorded now, by any process (it holds the recording lock), is not: it is unfinished because it goes on.
 pub fn check(path: &Path) -> io::Result<Option<Inspection>> {
     let f = File::open(path)?;
-    if ends_finished(&f) {
+    if ends_finished(&f) || crate::being_recorded(&f) {
         return Ok(None);
     }
     let i = inspect_open(&f, true)?;
@@ -111,10 +112,16 @@ fn create_kept(dir: &File, dir_path: &Path, name: &str) -> io::Result<(File, Pat
 }
 
 /// Finishes the unfinished recording at `path`, keeping its torn tail (if any) in `keep_dir`. Refuses anything that is
-/// not an unfinished Kalango Cast recording, checked on the open file. Not for a file still being recorded: the caller
-/// makes sure of that (the engine is not writing it).
+/// not an unfinished Kalango Cast recording, checked on the open file, and a file still being recorded (by any process:
+/// it holds the recording lock, [`crate::lock_recording`]).
 pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered> {
     let f = open_ours(path)?;
+    // a recording another process is writing holds the lock: never written to here; held from now on, so no recorder
+    // takes the file over while it is finished
+    crate::lock_recording(&f).map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "the recording is still being written"),
+        _ => e,
+    })?;
     if ends_finished(&f) {
         return Err(refuse("the recording is already finished"));
     }

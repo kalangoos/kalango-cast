@@ -417,15 +417,120 @@ mod tests {
         assert_eq!(clock(-1.0), "00:00:00");
     }
 
+    /// A fresh scratch folder for one test.
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cast-recover-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A Kalango Cast recording of 5 s (tiny frames, a fragment every 2 s) whose writer is still open: what a live
+    /// recording looks like on disk. Dropped without finishing, it is an interrupted one.
+    fn recording(path: &Path) -> cast_mux::Writer {
+        const PARAMS: &[u8] =
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let video =
+            cast_mux::VideoTrack { codec: cast_core::VideoCodec::H264, width: 640, height: 360, config: cast_mux::avc::avcc(PARAMS).unwrap() };
+        let config = cast_mux::Config { video: Some(video), audio: vec![], fragment_ns: 2_000_000_000, sync: false };
+        let mut w = cast_mux::Writer::create(path, &config, false).unwrap();
+        for i in 0..150u64 {
+            let key = i % 60 == 0;
+            let nal = [0, 0, 0, 5, if key { 0x65 } else { 0x41 }, 1, 2, 3, 4];
+            w.write_video(&nal, i * 33_333_333, key).unwrap();
+        }
+        w
+    }
+
+    /// Last written long ago (quiet: not a recording someone writes now, by its time).
+    fn quiet(path: &Path) {
+        let then = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(then).unwrap();
+    }
+
+    fn finished(path: &Path) -> bool {
+        cast_mux::inspect::inspect_file(path).unwrap().has_mfra
+    }
+
+    /// A busy engine (recording, starting, not answering): nothing is touched, not even an interrupted recording; idle,
+    /// that one is finished.
     #[test]
     fn nothing_is_touched_while_the_engine_may_write() {
-        let d = std::env::temp_dir().join(format!("cast-recover-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        // not a recording of ours, and a busy engine: the scan finds nothing and changes nothing
+        let d = folder("busy");
+        // not a recording of ours: never touched
         std::fs::write(d.join("a.mp4"), b"\0\0\0\x08ftyp").unwrap();
+        let cut = d.join("cut.mp4");
+        drop(recording(&cut));
+        quiet(&cut);
+        let before = std::fs::read(&cut).unwrap();
         assert!(scan_and_finish(&d, Engine::Busy).is_empty());
-        assert!(scan_and_finish(&d, Engine::Idle).is_empty());
+        assert_eq!(std::fs::read(&cut).unwrap(), before, "untouched while the engine may write");
+        let found = scan_and_finish(&d, Engine::Idle);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].path == cut && found[0].result.is_ok() && finished(&cut));
         assert_eq!(std::fs::read(d.join("a.mp4")).unwrap(), b"\0\0\0\x08ftyp");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A recording another process is writing right now (the terminal's `kalango-cast record`, which the app's engine
+    /// knows nothing of) is never touched, even quiet for long (a still screen with no sound writes nothing): its writer
+    /// holds the recording lock. Once the writer is gone (a crash), it is finished.
+    #[test]
+    fn a_recording_being_written_elsewhere_is_left_alone() {
+        let d = folder("live");
+        let live = d.join("aula.mp4");
+        let w = recording(&live);
+        quiet(&live);
+        let before = std::fs::read(&live).unwrap();
+        assert!(scan_and_finish(&d, Engine::Idle).is_empty(), "a live recording is not an interrupted one");
+        assert_eq!(std::fs::read(&live).unwrap(), before, "not a byte written into it");
+        assert!(!d.join(KEEP_DIR).exists());
+        drop(w);
+        let found = scan_and_finish(&d, Engine::Idle);
+        assert_eq!(found.len(), 1, "its writer is gone: interrupted");
+        assert!(finished(&live));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A file written a moment ago is left alone (someone may still be writing it, without the lock: an older engine).
+    #[test]
+    fn a_file_written_a_moment_ago_is_left_alone() {
+        let d = folder("recent");
+        let cut = d.join("cut.mp4");
+        drop(recording(&cut));
+        let before = std::fs::read(&cut).unwrap();
+        assert!(scan_and_finish(&d, Engine::Idle).is_empty());
+        assert_eq!(std::fs::read(&cut).unwrap(), before);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A finished recording is not one to finish: not listed, not touched.
+    #[test]
+    fn a_finished_recording_is_not_listed() {
+        let d = folder("done");
+        let done = d.join("done.mp4");
+        recording(&done).finish().unwrap();
+        quiet(&done);
+        let before = std::fs::read(&done).unwrap();
+        let found = scan_and_finish(&d, Engine::Idle);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(std::fs::read(&done).unwrap(), before);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The kept torn pieces older than a week go at each scan (only those).
+    #[test]
+    fn kept_pieces_older_than_a_week_go() {
+        let d = folder("kept");
+        let keep = d.join(KEEP_DIR);
+        std::fs::create_dir_all(&keep).unwrap();
+        let (old, new) = (keep.join("a.mp4.cauda"), keep.join("b.mp4.cauda"));
+        std::fs::write(&old, b"x").unwrap();
+        std::fs::write(&new, b"y").unwrap();
+        let then = std::time::SystemTime::now() - KEEP_FOR - Duration::from_secs(3600);
+        std::fs::OpenOptions::new().write(true).open(&old).unwrap().set_modified(then).unwrap();
+        let _ = scan_and_finish(&d, Engine::Busy);
+        assert!(!old.exists() && new.exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

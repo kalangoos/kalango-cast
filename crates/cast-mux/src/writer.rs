@@ -116,6 +116,34 @@ pub struct Summary {
     pub bytes: u64,
 }
 
+/// Marks `f` as a recording being written: an exclusive lock on the open file (`flock`), held while any descriptor of it
+/// is open in this process, and dropped by the system when the process ends however it ends (a crash too). A recovery
+/// in any process ([`crate::recover`]) leaves a locked file alone, and another recorder cannot take it over. Fails
+/// (`WouldBlock`) when another process holds it.
+pub fn lock_recording(f: &File) -> io::Result<()> {
+    // SAFETY: flock on a descriptor we own; no memory is passed
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "the file is being recorded by another program"));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Whether another open file holds the recording lock on `f`'s file ([`lock_recording`]): someone is writing it now.
+pub fn being_recorded(f: &File) -> bool {
+    // SAFETY: flock on a descriptor we own; a shared lock taken here is dropped right away
+    unsafe {
+        if libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 {
+            return io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
+        }
+        libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+    }
+    false
+}
+
 /// Opens the output file safely: the folder must be a real directory (not a link) owned by this user; a new file
 /// is created exclusively (never through a link, mode 0600); an existing one is replaced only with `overwrite`, only if
 /// it is a regular file of this user with a single name that is empty or already an MP4 (`ftyp`), and it is
@@ -157,7 +185,10 @@ pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
         Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
     };
     match openat(libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) {
-        Ok(f) => return Ok(f),
+        Ok(f) => {
+            lock_recording(&f)?;
+            return Ok(f);
+        }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && overwrite => {}
         Err(e) => return Err(e),
     }
@@ -166,6 +197,8 @@ pub fn open_output(path: &Path, overwrite: bool) -> io::Result<File> {
     if !meta.is_file() || meta.uid() != me || meta.nlink() != 1 {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not a regular file of yours with a single name"));
     }
+    // a recording another process is writing (or a recovery is finishing) is never taken over: locked before any change
+    lock_recording(&f)?;
     let mut head = [0u8; 8];
     let n = f.read(&mut head)?;
     if n != 0 && !(n == 8 && &head[4..8] == b"ftyp") {
@@ -210,12 +243,15 @@ fn open_in(dir: &File, name: &CString, flags: libc::c_int) -> io::Result<File> {
 }
 
 /// Whether the open file is a recording of ours that may be replaced: a regular file of this user with a single name,
-/// empty or an MP4 (`ftyp`). Read by position: the file is not changed.
+/// empty or an MP4 (`ftyp`), that nobody is recording now. Read by position: the file is not changed.
 fn replaceable(f: &File) -> io::Result<()> {
     let meta = f.metadata()?;
     // SAFETY: geteuid has no preconditions.
     if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not a regular file of yours with a single name"));
+    }
+    if being_recorded(f) {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "the file is being recorded by another program"));
     }
     let mut head = [0u8; 8];
     let n = f.read_at(&mut head, 0)?;
@@ -234,6 +270,7 @@ pub fn open_replacement(path: &Path) -> io::Result<(File, std::path::PathBuf)> {
     let tmp_name = format!(".{}.nova-{}.mp4", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id());
     let ctmp = CString::new(tmp_name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in the file name"))?;
     let f = open_in(&dir, &ctmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+    lock_recording(&f)?;
     Ok((f, path.with_file_name(tmp_name)))
 }
 
