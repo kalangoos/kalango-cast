@@ -88,6 +88,9 @@ pub struct RecordOptions {
     pub desktop_serial: Option<String>,
     #[serde(skip)]
     pub mic_serial: Option<String>,
+    /// The computer's sound named is a virtual device (a mix, a loopback): it may carry a microphone (said to the person).
+    #[serde(skip)]
+    pub desktop_virtual: bool,
 }
 
 /// What a recording with these sound `targets` captures: (the computer's sound, the microphone); nothing when its sound
@@ -134,6 +137,7 @@ impl RecordOptions {
             iso_audio: false,
             desktop_serial: None,
             mic_serial: None,
+            desktop_virtual: false,
         }
     }
 

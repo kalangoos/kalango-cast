@@ -41,6 +41,8 @@ pub struct AudioDevice {
     pub serial: String,
     /// A sink (what it plays is the computer's sound) or a source (a microphone).
     pub sink: bool,
+    /// A virtual device (`…/Virtual`: a mix, a loopback, a null sink): anything may be sent to it, a microphone too.
+    pub virtual_device: bool,
 }
 
 /// Whether a node of `media.class` `class` is a sink (`Some(true)`: what it plays is the computer's sound), a source
@@ -98,13 +100,15 @@ fn list_devices() -> Result<Vec<AudioDevice>, CaptureError> {
                     return;
                 }
                 let Some(props) = g.props else { return };
-                let Some(sink) = device_kind(props.get("media.class").unwrap_or_default()) else { return };
+                let class = props.get("media.class").unwrap_or_default();
+                let Some(sink) = device_kind(class) else { return };
                 let (Some(name), Some(serial)) = (props.get("node.name"), props.get("object.serial")) else { return };
                 found.borrow_mut().push(AudioDevice {
                     name: name.to_string(),
                     description: props.get("node.description").unwrap_or(name).to_string(),
                     serial: serial.to_string(),
                     sink,
+                    virtual_device: class.ends_with("/Virtual"),
                 });
             })
             .register()

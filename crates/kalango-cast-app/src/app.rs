@@ -1215,8 +1215,9 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
             // own, the last seconds in memory) on lines of their own too
             let mut rows = vec![
                 (tr("Program"), &f.program, true),
-                (tr("Microphone"), &f.mic, false),
-                (tr("Desktop sound"), &f.desktop_audio, false),
+                // the state first and what may be said of the device last (a virtual output): both stay in view
+                (tr("Microphone"), &f.mic, true),
+                (tr("Desktop sound"), &f.desktop_audio, true),
                 (tr("Source"), &f.source, false),
                 (tr("File"), &f.file, true),
             ];

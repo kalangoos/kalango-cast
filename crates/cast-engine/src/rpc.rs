@@ -1540,6 +1540,17 @@ fn audio_text(c: &Option<AudioChoice>) -> String {
     }
 }
 
+/// The computer's sound's line: [`audio_text`], and, when the device named is virtual (a mix, a loopback), that it may
+/// carry other sounds, a microphone too (so "Microphone: off" does not promise no microphone is heard).
+fn desktop_text(o: &RecordOptions) -> String {
+    let text = audio_text(&o.desktop_audio);
+    if o.desktop_virtual && matches!(o.desktop_audio, Some(AudioChoice::Named(_))) {
+        trf("{device} — virtual: it may carry a microphone", &[("device", text)])
+    } else {
+        text
+    }
+}
+
 /// Whether something is at a path, no link followed (the file system by default; tests plug a slow one in).
 pub type FileExists = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
@@ -1589,7 +1600,7 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>) -> Facts {
     Facts {
         program: String::new(),
         source,
-        desktop_audio: audio_text(&o.desktop_audio),
+        desktop_audio: desktop_text(o),
         mic: audio_text(&o.mic),
         // the folder and the file: the same file name in another folder is another destination (escaped; at most 4096
         // characters, the window cuts it in the middle and the description has it whole)
@@ -1801,16 +1812,26 @@ impl Daemon {
             None => cast_capture::audio_devices().map_err(|e| e.0),
         }
         .map_err(|e| (-32000, format!("{}: {e}", tr("The sound devices could not be listed"))))?;
-        let find = |name: &str, sink: bool| devices.iter().find(|d| d.sink == sink && d.name == name).map(|d| d.serial.clone());
+        let find = |name: &str, sink: bool| devices.iter().find(|d| d.sink == sink && d.name == name);
         if let Some(n) = desktop {
-            o.desktop_serial = Some(find(&n, true).ok_or_else(|| {
+            let d = find(&n, true).ok_or_else(|| {
                 (-32602, trf("There is no sound output {name} to record: only a device that exists can be asked for", &[("name", quote_short(&n))]))
-            })?);
+            })?;
+            o.desktop_serial = Some(d.serial.clone());
+            o.desktop_virtual = d.virtual_device;
         }
         if let Some(n) = mic {
-            o.mic_serial = Some(find(&n, false).ok_or_else(|| {
-                (-32602, trf("There is no microphone {name} to record: only a device that exists can be asked for", &[("name", quote_short(&n))]))
-            })?);
+            o.mic_serial = Some(
+                find(&n, false)
+                    .ok_or_else(|| {
+                        (
+                            -32602,
+                            trf("There is no microphone {name} to record: only a device that exists can be asked for", &[("name", quote_short(&n))]),
+                        )
+                    })?
+                    .serial
+                    .clone(),
+            );
         }
         Ok(())
     }
@@ -2487,6 +2508,30 @@ mod tests {
         (d, log)
     }
 
+    /// A computer's sound named by a virtual device (a mix, a loopback) is said to possibly carry a microphone, in the
+    /// fixed line and the description; a real output is not.
+    #[test]
+    fn a_virtual_output_is_said_to_maybe_carry_a_microphone() {
+        let dir = scratch("virtual-sink");
+        let (d, log) = daemon(Consent::Ask);
+        let line = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { facts, what, .. }) => (facts.desktop_audio.clone(), what.clone()),
+            other => panic!("{other:?}"),
+        };
+        let mut p = start_params(&dir.join("a.mp4"));
+        p["mic"] = json!(false);
+        p["desktop_audio"] = json!("lab-mix");
+        assert_eq!(call_from(&d, &conn(1, my_uid()).0, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let (row, what) = line(&log);
+        let note = trf("{device} — virtual: it may carry a microphone", &[("device", trf("ON — device {name}", &[("name", quote("lab-mix"))]))]);
+        assert_eq!(row, note);
+        assert!(what.contains(&note), "{what}");
+        p["desktop_audio"] = json!("lab-sink");
+        assert_eq!(call_from(&d, &conn(2, my_uid()).0, "record.start", p)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(line(&log).0, trf("ON — device {name}", &[("name", quote("lab-sink"))]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The sound devices of these tests (never the machine's PipeWire): a sink "lab-sink" (serial 41), a source "lab-mic"
     /// (serial 42), and a source a program named "desligado" (serial 43); `gone` takes names out.
     fn lab_devices(gone: Arc<Mutex<Vec<String>>>) -> DeviceList {
@@ -2496,8 +2541,9 @@ mod tests {
                 description: name.into(),
                 serial: serial.into(),
                 sink,
+                virtual_device: name.contains("mix"),
             };
-            let all = vec![d("lab-sink", "41", true), d("lab-mic", "42", false), d("desligado", "43", false)];
+            let all = vec![d("lab-sink", "41", true), d("lab-mic", "42", false), d("desligado", "43", false), d("lab-mix", "44", true)];
             let gone = gone.lock().unwrap();
             Ok(all.into_iter().filter(|x| !gone.contains(&x.name)).collect())
         })
@@ -3704,8 +3750,8 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             let mut d = UnixStream::connect(&sock).unwrap();
-            writeln!(d, r#"{{"id":1,"method":"record.status"}}"#).unwrap();
-            if read_reply(&d).get("result").is_some() {
+            // (still full: the service may have told it why and closed it before this write)
+            if writeln!(d, r#"{{"id":1,"method":"record.status"}}"#).is_ok() && read_reply(&d).get("result").is_some() {
                 break;
             }
             assert!(Instant::now() < end, "the slot was never freed");

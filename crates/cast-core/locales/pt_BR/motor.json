@@ -110,6 +110,7 @@
   "window {id}": "janela {id}",
   "window {id} ({app}: {title})": "janela {id} ({app}: {title})",
   "{codec}, {fps} fps, bitrate {bitrate}, encoder {encoder}, cursor {cursor}": "{codec}, {fps} quadros/s, taxa de bits {bitrate}, codificador {encoder}, cursor {cursor}",
+  "{device} — virtual: it may carry a microphone": "{device} — virtual: pode levar um microfone",
   "{n} kbit/s": "{n} kbit/s",
   "{why}: nothing playable was recorded; its unfinished data was kept in {path}": "{why}: nada tocável foi gravado; os dados inacabados ficaram em {path}",
   "{why}: what was recorded is in {path}, unfinished; Kalango Cast finishes it the next time it opens": "{why}: o que foi gravado está em {path}, inacabado; o Kalango Cast termina o arquivo na próxima vez que abrir",

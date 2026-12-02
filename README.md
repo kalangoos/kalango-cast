@@ -231,7 +231,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   daemon (ou edite o `cast.toml` para `allow`); a linha "Programa" não é prova: um processo pode dar `exec` entre
   conectar e o serviço aceitar a conexão (microssegundos; aparece então, e é ele que fala, o executável novo), qualquer
   programa da pessoa pode iniciar o programa mostrado, e outro processo do **mesmo executável** pode usar a aprovação
-  com o `request_id` (o id é a credencial, que só quem perguntou recebeu); não há diálogo do compositor por janela, nem registro de auditoria,
+  com o `request_id` (o id é a credencial, que só quem perguntou recebeu); **"Microfone: desligado" não garante que
+  nenhum microfone seja ouvido**: o som do computador é o que sai numa saída de som, e uma saída pode levar o microfone
+  (uma mistura, um loopback, um app de chamada com retorno); quando a saída pedida por nome é virtual, a linha do som
+  do computador diz isso ("virtual: pode levar um microfone"); a saída
+  padrão não é conferida; não há diálogo do compositor por janela, nem registro de auditoria,
   nem aviso de que o microfone está aberto fora do daemon; as pastas
   *acima* da pasta de saída podem ser links; o conteúdo gravado não é cifrado.
 
