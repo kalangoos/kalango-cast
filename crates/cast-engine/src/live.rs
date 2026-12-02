@@ -479,6 +479,17 @@ fn hub(
     drop(hub);
 }
 
+/// Where on this connection `out` goes (its time from the connection's first frame), or None when it is not sent: the
+/// live starts at a keyframe, at time 0 (video before the first keyframe could not be decoded, and sound before it
+/// would play over nothing), and only once the headers went out.
+fn on_this_connection(out: &Out, sent_headers: bool, base_ms: &mut Option<u32>) -> Option<u32> {
+    match *out {
+        Out::Video { ms, key, .. } if sent_headers && (base_ms.is_some() || key) => Some(ms.saturating_sub(*base_ms.get_or_insert(ms))),
+        Out::Audio { ms, .. } => base_ms.filter(|b| ms >= *b).map(|b| ms - b),
+        _ => None,
+    }
+}
+
 /// The metadata, the video header and the audio header (sent first on every connection).
 type Headers = (Arc<Vec<u8>>, Arc<Vec<u8>>, Option<Arc<Vec<u8>>>);
 
@@ -566,57 +577,54 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
         // the end at once)
         let result: std::io::Result<()> = {
             let mut p = p;
-            let r = (|| {
-                loop {
-                    if stop.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
-                    if !sent_headers {
-                        if let Some((meta, video, audio)) = &header {
-                            p.metadata(meta)?;
-                            p.video(0, video)?;
-                            if let Some(a) = audio {
-                                p.audio(0, a)?;
-                            }
-                            sent_headers = true;
+            let r = (|| loop {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if !sent_headers {
+                    if let Some((meta, video, audio)) = &header {
+                        p.metadata(meta)?;
+                        p.video(0, video)?;
+                        if let Some(a) = audio {
+                            p.audio(0, a)?;
                         }
+                        sent_headers = true;
                     }
-                    let out = match rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(o) => o,
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(_) => return Ok(()),
-                    };
-                    if stop.load(Ordering::Acquire) {
-                        return Ok(());
+                }
+                let out = match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(o) => o,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(_) => return Ok(()),
+                };
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let at = on_this_connection(&out, sent_headers, &mut base_ms);
+                let n = match (out, at) {
+                    (Out::Header { meta, video, audio }, _) => {
+                        header = Some((meta, video, audio));
+                        sent_headers = false;
+                        0
                     }
-                    let n = match out {
-                        Out::Header { meta, video, audio } => {
-                            header = Some((meta, video, audio));
-                            sent_headers = false;
-                            0
-                        }
-                        // the live starts at a keyframe, at time 0 on this connection
-                        Out::Video { ms, key, body } if sent_headers && (base_ms.is_some() || key) => {
-                            let base = *base_ms.get_or_insert(ms);
-                            p.video(ms.saturating_sub(base), body.as_slice())?;
-                            body.as_slice().len()
-                        }
-                        Out::Audio { ms, body } if base_ms.is_some_and(|b| ms >= b) => {
-                            p.audio(ms - base_ms.unwrap_or(0), body.as_slice())?;
-                            body.as_slice().len()
-                        }
-                        _ => 0,
-                    };
-                    if n > 0 {
-                        s.sent.fetch_add(n as u64, Ordering::Relaxed);
-                        s.sent_at_ms.store(s.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    (Out::Video { body, .. }, Some(ms)) => {
+                        p.video(ms, body.as_slice())?;
+                        body.as_slice().len()
                     }
-                    window_bytes += n as u64;
-                    let el = window_start.elapsed();
-                    if el >= Duration::from_secs(1) {
-                        s.kbps.store((window_bytes * 8 / el.as_millis().max(1) as u64) as u32, Ordering::Relaxed);
-                        (window_start, window_bytes) = (Instant::now(), 0);
+                    (Out::Audio { body, .. }, Some(ms)) => {
+                        p.audio(ms, body.as_slice())?;
+                        body.as_slice().len()
                     }
+                    _ => 0,
+                };
+                if n > 0 {
+                    s.sent.fetch_add(n as u64, Ordering::Relaxed);
+                    s.sent_at_ms.store(s.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                window_bytes += n as u64;
+                let el = window_start.elapsed();
+                if el >= Duration::from_secs(1) {
+                    s.kbps.store((window_bytes * 8 / el.as_millis().max(1) as u64) as u32, Ordering::Relaxed);
+                    (window_start, window_bytes) = (Instant::now(), 0);
                 }
             })();
             if r.is_ok() && !stop.load(Ordering::Acquire) {
@@ -831,6 +839,38 @@ mod tests {
         let before = crate::counting::allocations();
         let got: usize = (k..k + 1000).map(|k| frame(&mut hub, k)).sum();
         (crate::counting::allocations() - before, got, aac)
+    }
+
+    /// A connection's live starts at a keyframe (once the headers went out), at time 0 on it; the sound before that
+    /// keyframe is left out, and the sound after it follows the same clock.
+    #[test]
+    fn a_connection_starts_at_a_keyframe() {
+        let video = |ms: u32, key: bool| Out::Video { ms, key, body: Arc::new(vec![1]) };
+        let audio = |ms: u32| Out::Audio { ms, body: Arc::new(vec![2]) };
+        let mut base = None;
+        assert_eq!(on_this_connection(&video(0, true), false, &mut base), None, "before the headers");
+        assert_eq!(base, None);
+        assert_eq!(on_this_connection(&video(16, false), true, &mut base), None, "not a keyframe: not the start");
+        assert_eq!(on_this_connection(&audio(20), true, &mut base), None, "sound before the start");
+        assert_eq!(on_this_connection(&video(33, true), true, &mut base), Some(0), "the keyframe starts it");
+        assert_eq!(on_this_connection(&audio(40), true, &mut base), Some(7));
+        assert_eq!(on_this_connection(&audio(30), true, &mut base), None, "sound from before the start");
+        assert_eq!(on_this_connection(&video(50, false), true, &mut base), Some(17), "then every frame");
+    }
+
+    /// A hole in the sound (a track that missed a few frames) is filled with silence, so the AAC time stays right;
+    /// a long one (over a second: a pause) is not, the sound just starts again.
+    #[test]
+    fn short_holes_in_the_sound_are_silence_long_ones_a_new_start() {
+        let mut m = Mixer::new(1);
+        let mut out = Vec::new();
+        for slot in [0u64, 1, 2, 30, 31, 200] {
+            m.add(slot * SLOT_NS, &vec![0.5; SLOT_SAMPLES]);
+            m.ready(&mut |pts, pcm| out.push((pts / SLOT_NS, pcm[0])));
+        }
+        let silences = out.iter().filter(|(_, v)| *v == 0.0).count();
+        assert_eq!(silences, 27, "slots 3 to 29 filled, nothing between 31 and 200: {out:?}");
+        assert_eq!(out.iter().filter(|(_, v)| *v > 0.0).map(|(s, _)| *s).collect::<Vec<_>>(), [0, 1, 2, 30, 31, 200]);
     }
 
     #[test]
