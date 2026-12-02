@@ -440,7 +440,9 @@ fn whole_access_unit(sample: &[u8], codec: &str, sync: bool) -> bool {
 ///   every sound sample a whole Opus packet that is not zeros, lasting what the index says ([`opus_samples`]);
 /// - its times follow the recording's ([`in_time`]).
 ///
-/// The first one that does not stops the look: it and what follows stay the tail.
+/// The first one that does not stops the look: it and what follows stay the tail. A published fragment (`moof`) that is
+/// not the writer's form ([`writer_fragment`], its sequence number the next, its `mdat` exactly its samples) refuses the
+/// whole file (`InvalidData`).
 fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
     let len = f.metadata()?.len();
     let (mut at, mut seq, mut found) = (0u64, 0u32, Vec::new());
@@ -456,15 +458,21 @@ fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
         }
         match &t {
             b"moof" if found.is_empty() => {
+                // a published fragment is the writer's too, or the file is no recording of ours to finish (its index
+                // would be indexed and timed as it says: an empty tfdt read as "6 hours", a count of 4 billion)
+                let not_ours = || refuse(cast_core::tr("not an unfinished Kalango Cast recording"));
                 if size > MAX_INDEX {
-                    return Ok(found);
+                    return Err(not_ours());
                 }
                 let mut b = vec![0u8; size as usize];
                 f.read_exact_at(&mut b, at)?;
-                match writer_fragment(&b) {
-                    Some((n, _)) => seq = n,
-                    None => return Ok(found),
+                let Some((n, runs)) = writer_fragment(&b) else { return Err(not_ours()) };
+                let total: u64 = runs.iter().flat_map(|r| r.samples.iter()).map(|s| u64::from(s.1)).sum();
+                let mdat_whole = box_at(f, at + size, len).is_some_and(|(m, k)| &k == b"mdat" && m == total + 8);
+                if n != seq.wrapping_add(1) || !mdat_whole {
+                    return Err(not_ours());
                 }
+                seq = n;
             }
             b"free" => {
                 if size > MAX_INDEX || found.len() >= MAX_PENDING {

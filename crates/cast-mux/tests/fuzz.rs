@@ -593,3 +593,32 @@ fn an_index_with_repeated_or_reordered_boxes_is_cut() {
         assert!(!recovered(&format!("arranged-{name}.mp4"), &d).0, "{name}: published");
     }
 }
+
+/// A published fragment that is not the writer's (an empty `tfdt`, a `trun` claiming 4 billion samples, a sequence
+/// number out of turn, a `mdat` not its samples' size) makes the file no recording to finish: refused, untouched
+/// (round 25: an empty tfdt was "finished" and played as 6 hours).
+#[test]
+fn a_published_fragment_not_the_writers_refuses_the_file() {
+    let base = recording("named-published.mp4", true, 6, false);
+    let (moof, size, _) = *top_level(&base).iter().find(|b| &b.2 == b"moof").unwrap();
+    let traf = children_of(&base, moof + 8, moof + size).into_iter().find(|k| &k.0 == b"traf").unwrap();
+    let parts = children_of(&base, traf.1 + 8, traf.1 + traf.2);
+    let at = |k: &[u8; 4]| parts.iter().find(|p| &p.0 == k).unwrap().1;
+    let mut count = base.clone();
+    put32(&mut count, at(b"trun") + 12, 0xffff_ffff);
+    let mut tfdt = base.clone();
+    tfdt[at(b"tfdt") + 8] = 0;
+    let mut seq = base.clone();
+    put32(&mut seq, moof + 20, 7);
+    let mut mdat = base.clone();
+    let m = moof + size;
+    put32(&mut mdat, m, be32_at(&base, m) - 4);
+    let keep = dir().join(".recuperação-published");
+    for (name, d) in [("count", count), ("tfdt", tfdt), ("seq", seq), ("mdat", mdat)] {
+        let path = dir().join(format!("published-{name}.mp4"));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, &d).unwrap();
+        assert!(cast_mux::recover::finish_interrupted(&path, &keep).is_err(), "{name}");
+        assert_eq!(std::fs::read(&path).unwrap(), d, "{name}: untouched");
+    }
+}
