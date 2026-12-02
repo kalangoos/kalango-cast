@@ -223,6 +223,18 @@ O preço: fala abafada que ainda se entende (as de passa-baixa de 1 kHz, numa sa
 mais legenda; o modelo, com ela, acertava só pedaços ("A memória de uma placa antiga guarda…" virava "O modelo de uma
 plataforma…"). Uma frase cantada que se repete pode cair pela regra de repetição.
 
+### Limites conhecidos do detector (medidos na rodada 11)
+
+- **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
+  −20 dBFS: a probabilidade passa de 0,5 em só 5 passos (160 ms, máximo 0,83), menos que os 250 ms do portão; mais
+  baixa, nem chega a 0,3; com corte digital (19% das amostras no teto), 4 passos. Baixar o portão para 160 ms deixaria
+  passar mais sons que não são fala (medido na rodada 8: no r8, 31 → 49 sons); fica como limite.
+- **Eco longo**: numa sala de 1,8 s, 4 de 9 pedaços passam o portão, e do trecho u3a os 3 que passam saem errados; numa
+  de 2,5 s, 1 de 7. Sussurro (LPC): 5 de 11.
+- **Fala muito curta sem certeza** ("Próximo." numa sala grande): o texto vem certo, mas uma ou duas palavras sem a
+  certeza do detector não viram legenda (é o que segura o "Obrigado." dos sons).
+- **Fala abafada que ainda se entende**: não vira legenda (ver acima).
+
 ## 4. Custo
 
 Medido em release, numa linha (o tract roda o detector na linha do trabalhador das legendas): 36 pedaços de 4 s em
