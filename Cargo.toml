@@ -7,6 +7,7 @@ members = [
     "crates/cast-mux",
     "crates/cast-engine",
     "crates/cast-testkit",
+    "crates/cast-segment",
     "crates/kalango-cast-app",
 ]
 
@@ -39,6 +40,16 @@ cast-encode = { path = "crates/cast-encode" }
 cast-mux = { path = "crates/cast-mux" }
 cast-engine = { path = "crates/cast-engine" }
 cast-testkit = { path = "crates/cast-testkit" }
+cast-segment = { path = "crates/cast-segment" }
+# the background blur's person segmentation: pure-Rust ONNX inference on the CPU (MIT OR Apache-2.0); the
+# `transformers` default feature (LLM ops) is not needed
+tract-onnx = { version = "0.23.11", default-features = false }
+# tract's kernels (its thread pool executor; cast-segment's `threads` feature turns on `multithread-mm` with rayon,
+# MIT OR Apache-2.0)
+tract-linalg = "0.23.11"
+rayon = "1.11"
+# tests: counts the allocations of one segmentation (its global allocator; MIT/Apache-2.0)
+allocation-counter = "0.8.1"
 libc = "0.2.191"
 libloading = "0.9.1"
 pipewire = { version = "0.9.2", features = ["v0_3_33"] }

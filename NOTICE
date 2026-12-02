@@ -17,3 +17,15 @@ This product includes or is based on the following third-party work:
   codec_api.h / codec_app_def.h / codec_def.h, release 2.6.0, Copyright (c) 2013, Cisco Systems, BSD-2-Clause.
   Cisco's OpenH264 binary is NOT distributed with Kalango Cast: it is downloaded from Cisco on demand
   ("OpenH264 Video Codec provided by Cisco Systems, Inc.") and checked against a pinned SHA-256.
+
+- crates/cast-segment/model/selfie_segmenter_landscape.onnx (embedded in the binary): the MediaPipe Selfie
+  Segmentation model, landscape variant (selfie_segmenter_landscape.tflite, 144x256), by Tingbo Hou, Siargey
+  Pisarchyk and Karthik Raveendran, Google, from Google's official MediaPipe distribution
+  (https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Selfie-Landscape, identical to
+  https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter_landscape/float16/latest/selfie_segmenter_landscape.tflite).
+  Copyright Google (the model card names the authors and the licence; no other copyright line is published with
+  the file). Licensed under the Apache License, Version 2.0, as its model card states; the licence text is in
+  crates/cast-segment/model/LICENSE-APACHE-2.0.txt. Modified: converted from TFLite to ONNX (NCHW
+  layout, fp16 weights widened to fp32, bilinear resizes written as matrix products, MediaPipe's custom transposed
+  convolution as a standard one); the weights are not retrained. Details and checksums in
+  docs/MODELO-SEGMENTACAO.md.
