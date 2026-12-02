@@ -283,9 +283,10 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
             Ok(Ok(r)) => {
                 let i = inspect_file(&path).unwrap();
                 assert!(i.is_ours() && !i.is_unfinished(), "case {n}: finished, yet {i:?}");
-                // never longer than the base recovered as it is (a forged last frame may gain at most two frames'
-                // length, 1/30 s: LAST_FRAME_TIMES), and what it says plays is what the file's own index says
-                let most = longest[n % bases.len()] + 0.1;
+                // what it says plays is what the file's own index says; and never longer than the base recovered as it
+                // is but for the frames of its last fragment, which nothing after it proves: a frame inside it up to
+                // 2.5 s, its last one (a still screen's) up to a minute (MAX_FRAME_NS, MAX_HELD_NS: round 27)
+                let most = longest[n % bases.len()] + 60.1;
                 assert!(r.duration_s <= most, "case {n}: {} s from a {most} s recording", r.duration_s);
                 let indexed = indexed_duration(&std::fs::read(&path).unwrap());
                 assert!((r.duration_s - indexed).abs() < 0.001, "case {n}: said {} s, the index says {indexed} s", r.duration_s);

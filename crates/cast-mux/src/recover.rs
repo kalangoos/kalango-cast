@@ -120,8 +120,9 @@ fn examine(f: &File) -> io::Result<Plan> {
 /// and the tracks its own, else None (no recording of ours to finish). Then, from right after the header, one fragment
 /// after the other: published ones (`moof`) and, after them, whole unpublished ones (`free`) while every check holds
 /// ([`fragment_at`]); anything else there (a box the writer never puts between fragments, a fragment that does not follow)
-/// ends what plays, and from it on is the torn tail. A last fragment whose last frame cannot be told from a forged one
-/// ([`InTime::last_ok`]) goes to the tail too.
+/// ends what plays, and from it on is the torn tail. A fragment whose video a later fragment's video continues exactly
+/// is proven (its frames add up to where the next starts); the last ones, which nothing proves, count only when their
+/// last frame is bounded ([`InTime::last_ok`]), else they go to the tail too (round 27: never a proven one).
 fn fragments(f: &File) -> io::Result<Option<Plan>> {
     let len = f.metadata()?.len();
     let Some(header) = writer_header_len(f, true) else { return Ok(None) };
@@ -147,14 +148,20 @@ fn fragments(f: &File) -> io::Result<Option<Plan>> {
             break;
         }
         let Some(fragment) = fragment_at(f, at, size, len, tracks, &ends, seq, last_ok, pending, &mut sample)? else { break };
+        // the fragment whose frames this one's start proves: the latest with video, ending exactly where this starts
+        if let Some((start, _)) = fragment.video {
+            if let Some(before) = kept.iter_mut().rev().find(|k| k.video.is_some()) {
+                before.proven |= before.video.is_some_and(|(_, end)| end == start);
+            }
+        }
         at = fragment.end;
         seq = fragment.seq;
         ends = fragment.ends.clone();
         last_ok = fragment.last_ok;
         kept.push(fragment);
     }
-    // the last frame of the last fragment is not followed by the next fragment's start: it counts only when bounded
-    while kept.last().is_some_and(|k| !k.last_ok) {
+    // the last ones, not followed by a fragment whose start proves them, count only when their last frame is bounded
+    while kept.last().is_some_and(|k| !k.last_ok && !k.proven) {
         kept.pop();
     }
     let good = kept.last().map_or(header, |k| k.end);
@@ -183,6 +190,10 @@ struct Fragment {
     ends: Vec<Option<u64>>,
     /// Its last frame is bounded ([`InTime::last_ok`]).
     last_ok: bool,
+    /// Its video's (start, end), when it has video.
+    video: Option<(u64, u64)>,
+    /// A later fragment's video starts exactly where its video ends: its frames' lengths are what they add up to.
+    proven: bool,
     /// Its video run's decode time, when that run starts on a keyframe.
     keyframe: Option<u64>,
 }
@@ -251,7 +262,18 @@ fn fragment_at(
     }
     let video = tracks.iter().find(|t| t.handler == "vide").map(|t| t.id);
     let keyframe = runs.iter().find(|r| Some(r.track) == video).filter(|r| r.samples.first().is_some_and(|s| s.2 == SYNC)).map(|r| r.start);
-    Ok(Some(Fragment { at, end: at + size + mdat_size, seq: n, pending, ends: step.ends, last_ok: step.last_ok, keyframe }))
+    let video_span = runs.iter().find(|r| Some(r.track) == video).map(|r| (r.start, r.start + r.samples.iter().map(|s| u64::from(s.0)).sum::<u64>()));
+    Ok(Some(Fragment {
+        at,
+        end: at + size + mdat_size,
+        seq: n,
+        pending,
+        ends: step.ends,
+        last_ok: step.last_ok,
+        video: video_span,
+        proven: false,
+        keyframe,
+    }))
 }
 
 /// The tracks are the writer's: at most one video track and sound ones, each with an id no other track has and the
@@ -597,25 +619,22 @@ fn whole_access_unit(sample: &[u8], codec: &str, sync: bool) -> bool {
 /// so a frame lasting longer than [`MAX_FRAME_NS`] is the last of its fragment (the next one, a keyframe, starts the next
 /// fragment); the sound goes to disk at most every 6 s (3 fragments' worth when frames stop) in packets of one length
 /// (the encoder's frame, 2.5 to 120 ms); a track's first media starts within [`FIRST_SLACK_NS`] of what the recording
-/// reached. The frames of the last fragment, whose lengths no later fragment's start proves, are each within
-/// [`LAST_FRAME_TIMES`] the middle length of its frames (at most [`LONE_FRAME_NS`] when it has one; its very last one,
-/// the picture held until a stop, up to [`LAST_HELD_NS`]), or its frames end with its sound ([`SOUND_LEAD_NS`]).
+/// reached. A fragment's last frame is held until the next frame comes (the screen still, the frames come at a variable
+/// rate): a later fragment's start proves how long; the last fragment's, which nothing proves, is bounded by
+/// [`MAX_HELD_NS`] (a still screen of up to a minute) or by its sound ([`SOUND_LEAD_NS`]).
 const MAX_FRAME_NS: u64 = 2_500_000_000;
 const MAX_SOUND_RUN_NS: u64 = 6_500_000_000;
 const SOUND_PACKET: std::ops::RangeInclusive<u32> = 120..=5760;
 const SOUND_LEAD_NS: u64 = 100_000_000;
-const LAST_FRAME_TIMES: u64 = 3;
-const LONE_FRAME_NS: u64 = 100_000_000;
-const LAST_HELD_NS: u64 = 500_000_000;
+const MAX_HELD_NS: u64 = 60_000_000_000;
 const FIRST_SLACK_NS: u64 = 30_000_000_000;
 
 /// The ends after a fragment, and whether its last frame is bounded.
 struct InTime {
     ends: Vec<Option<u64>>,
-    /// The fragment's video frames each last no longer than [`LAST_FRAME_TIMES`] their middle length (at most
-    /// [`MAX_FRAME_NS`]; [`LONE_FRAME_NS`] for a lone one), or end within [`SOUND_LEAD_NS`] of the fragment's sound:
-    /// only then may it be the last fragment of what plays, or be followed by a gap (a later fragment's start proves
-    /// their lengths otherwise: it starts exactly where they end; a still screen's long frame then is kept).
+    /// The fragment's last video frame lasts at most [`MAX_HELD_NS`], or ends within [`SOUND_LEAD_NS`] of the fragment's
+    /// sound: only then may it be the last fragment of what plays unproven, or be followed by a gap (a later fragment's
+    /// start proves its length otherwise: it starts exactly where it ends).
     last_ok: bool,
 }
 
@@ -677,14 +696,8 @@ fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[R
                 if !continues {
                     return None;
                 }
-                // (no later fragment proves these frames' lengths: each is within a few of the usual one)
-                let mut lengths: Vec<u64> = run.samples.iter().map(|s| ns(u64::from(s.0))).collect();
-                lengths.sort_unstable();
-                let most = if lengths.len() < 2 { LONE_FRAME_NS } else { (lengths[lengths.len() / 2] * LAST_FRAME_TIMES).min(MAX_FRAME_NS) };
-                // (the very last may be the picture held until the recording was stopped: up to half a second)
-                let regular =
-                    rest.iter().all(|s| ns(u64::from(s.0)) <= most) && ns(u64::from(run.samples[run.samples.len() - 1].0)) <= most.max(LAST_HELD_NS);
-                frame_ok = regular || sound_end.is_some_and(|s| ns(end) <= s.saturating_add(SOUND_LEAD_NS));
+                let held = ns(u64::from(run.samples[run.samples.len() - 1].0));
+                frame_ok = held <= MAX_HELD_NS || sound_end.is_some_and(|s| ns(end) <= s.saturating_add(SOUND_LEAD_NS));
             }
             _ => return None,
         }

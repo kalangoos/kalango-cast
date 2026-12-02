@@ -1,0 +1,165 @@
+//! Recovery of recordings shaped like real ones at many crash points (round 27, from the critic's reproduction): video
+//! at a constant rate, at a desktop's variable rate (bursts at 60 fps, pauses of 0.05 to 4 s) and of a still screen (a
+//! frame every 2 to 8 s), with and without sound (whose packets reach the writer late). A crash is a copy of the file at
+//! that moment (what a SIGKILL leaves). Every one is recovered, with all that was on disk and plays.
+use std::path::{Path, PathBuf};
+
+use cast_core::VideoCodec;
+use cast_mux::{avc, AudioTrack, Config, VideoTrack, Writer};
+
+const PARAMS: &[u8] =
+    &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+
+fn dir(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vfr").join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// The size of a keyframe and of another frame.
+fn sizes() -> (usize, usize) {
+    (20_000, 3_000)
+}
+/// A linear congruential generator: the same numbers every run.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn unit(&mut self) -> f64 {
+        (self.next() % 1_000_000) as f64 / 1_000_000.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Cfr(u64),
+    Desktop,
+    Still,
+}
+
+/// Records `secs` of media shaped as `shape`; with `mic`, a 20 ms Opus track whose packets reach the writer `lag_ms`
+/// after their time. Snapshots the file (what a SIGKILL leaves) at `cuts` (media ns), returns (cut, snapshot path).
+fn run(name: &str, shape: Shape, mic: bool, lag_ms: u64, secs: u64, seed: u64, cuts: usize) -> Vec<(u64, PathBuf)> {
+    let d = dir(name);
+    let path = d.join("rec.mp4");
+    let config = Config {
+        video: Some(VideoTrack { codec: VideoCodec::H264, width: 1920, height: 1080, config: avc::avcc(PARAMS).unwrap() }),
+        audio: if mic { vec![AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }] } else { vec![] },
+        fragment_ns: 2_000_000_000,
+        sync: false,
+    };
+    let mut w = Writer::create(&path, &config, true).unwrap();
+    let mut rng = Lcg(seed);
+    let mut cut_at: Vec<u64> = (0..cuts).map(|_| 3_000_000_000 + ((rng.next() << 31) | rng.next()) % ((secs - 4) * 1_000_000_000)).collect();
+    cut_at.sort_unstable();
+    let mut out = Vec::new();
+    let mut sample = Vec::new();
+    let (mut pts, mut last_key, mut audio_at, mut i) = (0u64, None::<u64>, 0u64, 0u64);
+    let end = secs * 1_000_000_000;
+    while pts < end {
+        // the audio that reached the writer by now
+        while mic && audio_at + lag_ms * 1_000_000 <= pts {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe, (audio_at % 200) as u8 + 1], audio_at, 960).unwrap();
+            audio_at += 20_000_000;
+        }
+        let key = last_key.is_none_or(|k| pts >= k + 2_000_000_000);
+        if key {
+            last_key = Some(pts);
+        }
+        let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+        au.extend(std::iter::repeat_n((i % 251) as u8 | 1, if key { sizes().0 } else { sizes().1 }));
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, pts, key).unwrap();
+        i += 1;
+        let step = match shape {
+            Shape::Cfr(fps) => 1_000_000_000 / fps,
+            Shape::Desktop => {
+                let u = rng.unit();
+                if u < 0.7 {
+                    16_666_667
+                } else if u < 0.9 {
+                    50_000_000 + rng.next() % 250_000_000
+                } else {
+                    500_000_000 + rng.next() % 3_500_000_000
+                }
+            }
+            Shape::Still => 2_000_000_000 + rng.next() % 6_000_000_000,
+        };
+        let next = pts + step;
+        // a still screen: the sound goes on meanwhile, in 20 ms steps
+        while mic && audio_at + lag_ms * 1_000_000 <= next {
+            let now = audio_at + lag_ms * 1_000_000;
+            while cut_at.first().is_some_and(|c| *c <= now) {
+                let c = cut_at.remove(0);
+                let p = d.join(format!("cut-{c}.mp4"));
+                std::fs::copy(&path, &p).unwrap();
+                out.push((c, p));
+            }
+            w.write_audio(0, &[0xfc, 0xff, 0xfe, (audio_at % 200) as u8 + 1], audio_at, 960).unwrap();
+            audio_at += 20_000_000;
+        }
+        while cut_at.first().is_some_and(|c| *c <= next) {
+            let c = cut_at.remove(0);
+            let p = d.join(format!("cut-{c}.mp4"));
+            std::fs::copy(&path, &p).unwrap();
+            out.push((c, p));
+        }
+        pts = next;
+        if cut_at.is_empty() {
+            break;
+        }
+    }
+    drop(w);
+    out
+}
+
+/// Recovers every crash of `name`'s recordings: none refused, and each recovered to exactly what its published fragments
+/// play (nothing that was on disk and plays is lost; what was still in memory at the crash, at most a fragment and the
+/// frame then on screen, is all that is missing).
+fn judge(name: &str, shape: Shape, mic: bool, lag: u64, secs: u64, seeds: std::ops::Range<u64>) {
+    let mut worst = 0.0f64;
+    for seed in seeds {
+        for (c, p) in run(&format!("{name}-{seed}"), shape, mic, lag, secs, seed, 12) {
+            let on_disk = cast_mux::inspect::inspect_file(&p).unwrap().duration_s();
+            let keep = p.with_extension("keep");
+            let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap_or_else(|e| panic!("{name} seed {seed}: a crash at {c} ns refused: {e}"));
+            assert!((r.duration_s - on_disk).abs() < 1e-6, "{name} seed {seed} crash {c}: {} s recovered, {on_disk} s on disk", r.duration_s);
+            worst = worst.max(c as f64 / 1e9 - r.duration_s);
+        }
+    }
+    eprintln!("{name}: at most {worst:.2} s lost (what was still in memory)");
+}
+
+#[test]
+fn constant_rate_video_only() {
+    judge("cfr60", Shape::Cfr(60), false, 0, 60, 1..4);
+}
+
+#[test]
+fn constant_rate_with_late_sound() {
+    judge("cfr30mic", Shape::Cfr(30), true, 40, 60, 1..3);
+    judge("cfr30mic200", Shape::Cfr(30), true, 200, 60, 1..3);
+}
+
+#[test]
+fn desktop_rate_video_only() {
+    judge("desk", Shape::Desktop, false, 0, 120, 1..5);
+}
+
+#[test]
+fn desktop_rate_with_sound() {
+    judge("deskmic", Shape::Desktop, true, 40, 120, 1..4);
+}
+
+#[test]
+fn still_screen_video_only() {
+    judge("still", Shape::Still, false, 0, 120, 1..4);
+}
+
+#[test]
+fn still_screen_with_sound() {
+    judge("stillmic", Shape::Still, true, 40, 120, 1..3);
+}
