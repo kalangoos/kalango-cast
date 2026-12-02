@@ -116,6 +116,12 @@ fn box_headers(data: &[u8]) -> Vec<usize> {
 fn mutate(base: &[u8], rng: &mut Rng) -> Vec<u8> {
     let mut d = base.to_vec();
     let heads = box_headers(base);
+    // a third of the cases rearrange whole fragments (round 26: repeated ones, time going back, boxes between them)
+    if rng.below(3) == 0 {
+        if let Some(arranged) = arrange(base, rng) {
+            return arranged;
+        }
+    }
     match rng.below(5) {
         0 => {
             let at = heads[rng.below(heads.len())];
@@ -150,6 +156,64 @@ fn mutate(base: &[u8], rng: &mut Rng) -> Vec<u8> {
         }
     }
     d
+}
+
+/// `base` with its fragments (index and data, published or not) rearranged: one repeated, two swapped, one from
+/// elsewhere spliced in (sequence numbers renumbered or not), or a box of the writer's kinds or not put between two.
+fn arrange(base: &[u8], rng: &mut Rng) -> Option<Vec<u8>> {
+    let top = top_level(base);
+    let first = top.iter().position(|b| &b.2 == b"moof" || &b.2 == b"free")?;
+    let mut frags: Vec<Vec<u8>> = Vec::new();
+    let mut i = first;
+    while i + 1 < top.len() && matches!(&top[i].2, b"moof" | b"free") && &top[i + 1].2 == b"mdat" {
+        let (a, s, _) = top[i];
+        let (_, ms, _) = top[i + 1];
+        frags.push(base[a..a + s + ms].to_vec());
+        i += 2;
+    }
+    if frags.is_empty() {
+        return None;
+    }
+    let head = &base[..top[first].0];
+    let rest = top.get(i).map_or(&[][..], |b| &base[b.0..]);
+    let renumber = |frags: &mut Vec<Vec<u8>>| {
+        for (n, f) in frags.iter_mut().enumerate() {
+            put32(f, 20, n as u32 + 1);
+        }
+    };
+    match rng.below(4) {
+        0 => {
+            let k = rng.below(frags.len());
+            let again = frags[k].clone();
+            frags.insert(k + 1, again);
+            if rng.below(2) == 0 {
+                renumber(&mut frags);
+            }
+        }
+        1 => {
+            let (a, b) = (rng.below(frags.len()), rng.below(frags.len()));
+            frags.swap(a, b);
+            if rng.below(2) == 0 {
+                renumber(&mut frags);
+            }
+        }
+        2 => {
+            let (k, j) = (rng.below(frags.len() + 1), rng.below(frags.len()));
+            let other = frags[j].clone();
+            frags.insert(k, other);
+            renumber(&mut frags);
+        }
+        _ => {
+            let k = rng.below(frags.len() + 1);
+            let kinds: [&[u8; 4]; 7] = [b"free", b"skip", b"moof", b"mdat", b"uuid", b"mfra", b"sidx"];
+            let body: Vec<u8> = (0..rng.below(65)).map(|_| rng.next() as u8).collect();
+            let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            b.extend_from_slice(kinds[rng.below(kinds.len())]);
+            b.extend(body);
+            frags.insert(k, b);
+        }
+    }
+    Some([head, &frags.concat(), rest].concat())
 }
 
 /// Thousands of mutated recordings (unfinished, finished, sound-only, empty, with an unpublished fragment): reading and
@@ -217,16 +281,12 @@ fn forged_and_corrupt_files_never_panic_nor_hang() {
             Ok(Ok(r)) => {
                 let i = inspect_file(&path).unwrap();
                 assert!(i.is_ours() && !i.is_unfinished(), "case {n}: finished, yet {i:?}");
-                // (a forged word inside an index the writer had already published is the file's own index: what it
-                // says is what plays; anything else never makes it longer)
-                let published: Vec<_> = top_level(base).into_iter().filter(|b| &b.2 == b"moof").collect();
-                let in_published =
-                    data.iter().zip(base.iter()).enumerate().any(|(at, (a, b))| a != b && published.iter().any(|p| (p.0..p.0 + p.1).contains(&at)));
-                if !in_published {
-                    // (a frame may end up to 5 s past its fragment's sound: IN_TIME_WITH_SOUND_NS)
-                    let most = longest[n % bases.len()] + 5.5;
-                    assert!(r.duration_s <= most, "case {n}: {} s from a {most} s recording", r.duration_s);
-                }
+                // never longer than the base recovered as it is (a forged last frame may gain at most two frames'
+                // length, 1/30 s: LAST_FRAME_TIMES), and what it says plays is what the file's own index says
+                let most = longest[n % bases.len()] + 0.1;
+                assert!(r.duration_s <= most, "case {n}: {} s from a {most} s recording", r.duration_s);
+                let indexed = indexed_duration(&std::fs::read(&path).unwrap());
+                assert!((r.duration_s - indexed).abs() < 0.001, "case {n}: said {} s, the index says {indexed} s", r.duration_s);
                 finished += 1;
             }
         }
@@ -362,7 +422,10 @@ fn recovered(name: &str, d: &[u8]) -> (bool, u32) {
     let _ = std::fs::remove_file(&path);
     std::fs::write(&path, d).unwrap();
     let before = inspect(d).fragments;
-    let r = cast_mux::recover::finish_interrupted(&path, &dir().join(".recuperação-named")).unwrap();
+    let keep = dir().join(format!(".recuperação-{name}"));
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = cast_mux::recover::finish_interrupted(&path, &keep).unwrap();
+    let _ = std::fs::remove_dir_all(&keep);
     let after = inspect_file(&path).unwrap();
     assert!(!after.is_unfinished(), "{name}: finished");
     let published = r.cut_bytes == 0 && after.fragments == before + 1;
@@ -621,4 +684,123 @@ fn a_published_fragment_not_the_writers_refuses_the_file() {
         assert!(cast_mux::recover::finish_interrupted(&path, &keep).is_err(), "{name}");
         assert_eq!(std::fs::read(&path).unwrap(), d, "{name}: untouched");
     }
+}
+
+/// How long a finished file plays by its own index, computed apart from the recovery: for every fragment's run, its
+/// decode time plus its samples' durations, in its track's timescale (from each `mdhd`); the longest.
+fn indexed_duration(d: &[u8]) -> f64 {
+    let top = top_level(d);
+    let (moov, size, _) = *top.iter().find(|b| &b.2 == b"moov").unwrap();
+    let mut scales = Vec::new();
+    for (k, a, s) in children_of(d, moov + 8, moov + size) {
+        if &k == b"trak" {
+            let tkhd = children_of(d, a + 8, a + s).into_iter().find(|x| &x.0 == b"tkhd").unwrap().1;
+            let mdia = children_of(d, a + 8, a + s).into_iter().find(|x| &x.0 == b"mdia").unwrap();
+            let mdhd = children_of(d, mdia.1 + 8, mdia.1 + mdia.2).into_iter().find(|x| &x.0 == b"mdhd").unwrap().1;
+            // version 1 boxes: tkhd's id after two 64-bit times, mdhd's timescale likewise
+            scales.push((be32_at(d, tkhd + 12 + 16), be32_at(d, mdhd + 12 + 16)));
+        }
+    }
+    let mut longest = 0.0f64;
+    for (a, s, _) in top.iter().copied().filter(|b| &b.2 == b"moof") {
+        for traf in children_of(d, a + 8, a + s).into_iter().filter(|x| &x.0 == b"traf") {
+            let parts = children_of(d, traf.1 + 8, traf.1 + traf.2);
+            let at = |kind: &[u8; 4]| parts.iter().find(|p| &p.0 == kind).unwrap().1;
+            let id = be32_at(d, at(b"tfhd") + 12);
+            let start = u64::from_be_bytes(d[at(b"tfdt") + 12..at(b"tfdt") + 20].try_into().unwrap());
+            let n = be32_at(d, at(b"trun") + 12) as usize;
+            let total: u64 = (0..n).map(|j| u64::from(be32_at(d, at(b"trun") + 20 + j * 12))).sum();
+            let scale = scales.iter().find(|x| x.0 == id).unwrap().1;
+            longest = longest.max((start + total) as f64 / f64::from(scale));
+        }
+    }
+    longest
+}
+
+/// Round 26's forged published fragments, on a recording with an unpublished last fragment: a decode time 10 hours
+/// later, a frame of 13 hours, time back to 0, the fragments repeated with time going back (renumbered), a box of
+/// another kind between two: what plays stops at the first that does not follow (the rest kept aside), and what is said
+/// to play is what the finished file's index says.
+#[test]
+fn published_fragments_that_do_not_follow_end_what_plays() {
+    let base = recording("named-r26.mp4", true, 9, false);
+    let top = top_level(&base);
+    let moofs: Vec<(usize, usize)> = top.iter().filter(|b| &b.2 == b"moof").map(|b| (b.0, b.1)).collect();
+    assert!(moofs.len() >= 3, "{} fragments", moofs.len());
+    let video_traf = |d: &[u8], m: (usize, usize)| {
+        let traf = children_of(d, m.0 + 8, m.0 + m.1).into_iter().find(|k| &k.0 == b"traf").unwrap();
+        let parts = children_of(d, traf.1 + 8, traf.1 + traf.2);
+        (parts.iter().find(|p| &p.0 == b"tfdt").unwrap().1, parts.iter().find(|p| &p.0 == b"trun").unwrap().1)
+    };
+    let (tfdt, trun) = video_traf(&base, moofs[1]);
+    let t = u64::from_be_bytes(base[tfdt + 12..tfdt + 20].try_into().unwrap());
+    let mut later = base.clone();
+    later[tfdt + 12..tfdt + 20].copy_from_slice(&(t + 90_000 * 36_000).to_be_bytes());
+    let mut long = base.clone();
+    put32(&mut long, trun + 20, 0xffff_fff0);
+    let mut back = base.clone();
+    back[tfdt + 12..tfdt + 20].copy_from_slice(&0u64.to_be_bytes());
+    // the fragments, then the same ones again renumbered
+    let first = moofs[0].0;
+    let frags = base[first..].to_vec();
+    let mut again = frags.clone();
+    let mut at = 0;
+    let mut n = moofs.len() as u32;
+    while at + 8 <= again.len() {
+        let size = be32_at(&again, at) as usize;
+        if &again[at + 4..at + 8] == b"moof" {
+            n += 1;
+            put32(&mut again, at + 20, n);
+        }
+        at += size;
+    }
+    let repeated = [&base[..], &again[..]].concat();
+    let between = [&base[..moofs[1].0], &[0, 0, 0, 12, b'u', b'u', b'i', b'd', 1, 2, 3, 4][..], &base[moofs[1].0..]].concat();
+    for (name, d, plays) in [("later", later, 1), ("long", long, 1), ("back", back, 1), ("repeated", repeated, moofs.len()), ("between", between, 1)]
+    {
+        let path = dir().join(format!("r26-{name}.mp4"));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, &d).unwrap();
+        let keep = dir().join(format!(".recuperação-r26-{name}"));
+        let _ = std::fs::remove_dir_all(&keep);
+        let r = cast_mux::recover::finish_interrupted(&path, &keep).unwrap();
+        let done = std::fs::read(&path).unwrap();
+        let i = inspect(&done);
+        assert_eq!(i.fragments as usize, plays, "{name}: {r:?}");
+        assert!(r.cut_bytes > 0 && i.has_mfra, "{name}");
+        assert!((r.duration_s - indexed_duration(&done)).abs() < 0.001, "{name}: said {} s, the index {} s", r.duration_s, indexed_duration(&done));
+        let _ = std::fs::remove_dir_all(&keep);
+    }
+}
+
+/// What the recovery says plays is what ffmpeg reads: hundreds of mutated recordings (as in
+/// [`forged_and_corrupt_files_never_panic_nor_hang`]), each one finished compared with ffprobe's duration. Needs
+/// ffprobe; slow (one ffprobe per case).
+#[test]
+#[ignore]
+fn said_duration_is_what_ffprobe_reads() {
+    let bases = [recording("ff-video.mp4", true, 6, false), with_pending(&recording("ff-pending.mp4", true, 6, true))];
+    let mut rng = Rng(0x5eed_2626_0000_0001);
+    let path = dir().join("ff-case.mp4");
+    let keep = dir().join(".recuperação-ff");
+    let (mut checked, mut off) = (0, Vec::new());
+    for n in 0..600 {
+        let data = mutate(&bases[n % bases.len()], &mut rng);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&keep);
+        std::fs::write(&path, &data).unwrap();
+        let Ok(r) = cast_mux::recover::finish_interrupted(&path, &keep) else { continue };
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+            .arg(&path)
+            .output()
+            .expect("ffprobe");
+        let read: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(f64::NAN);
+        checked += 1;
+        if read.is_nan() || (r.duration_s - read).abs() > 0.15 {
+            off.push((n, r.duration_s, read));
+        }
+    }
+    eprintln!("{checked} finished files compared with ffprobe");
+    assert!(checked > 100 && off.is_empty(), "{off:?}");
 }

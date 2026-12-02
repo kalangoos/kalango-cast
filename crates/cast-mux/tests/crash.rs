@@ -235,12 +235,14 @@ fn an_interrupted_recording_is_finished_and_its_torn_tail_kept() {
     std::fs::write(&p, &torn).unwrap();
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação");
     let _ = std::fs::remove_dir_all(&keep);
-    let before = cast_mux::recover::check(&p).unwrap().expect("an unfinished recording of ours");
+    let playable = cast_mux::recover::check(&p).unwrap().expect("an unfinished recording of ours");
+    let before = inspect_file(&p).unwrap();
     let good = torn.len() as u64 - before.tail_bytes;
 
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
     assert_eq!(r.cut_bytes, before.tail_bytes);
     assert!((r.duration_s - 6.0).abs() < 0.05, "{r:?}");
+    assert_eq!(r.duration_s, playable, "what the gate said plays");
     let kept = std::fs::read(r.kept.as_ref().unwrap()).unwrap();
     let fixed = std::fs::read(&p).unwrap();
     // nothing is lost: the media part of the file plus the kept bytes is the original, byte for byte
@@ -444,10 +446,12 @@ fn an_interrupted_iso_sound_track_is_recovered() {
     let p = scratch("aula · ISO microfone.mp4");
     drop(record_sound(&p, 7));
     released(&p);
-    let before = cast_mux::recover::check(&p).unwrap().expect("an interrupted recording of ours, with no video track");
+    let playable = cast_mux::recover::check(&p).unwrap().expect("an interrupted recording of ours, with no video track");
+    let before = inspect_file(&p).unwrap();
     assert!(before.is_ours() && before.video().is_none() && before.movie_duration_ms == 0, "{before:?}");
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
     assert!((r.duration_s - 6.0).abs() < 0.1, "the complete fragments: {r:?}");
+    assert_eq!(r.duration_s, playable, "what the gate said plays");
     let i = inspect_file(&p).unwrap();
     assert!(i.movie_duration_ms > 0 && !i.is_unfinished(), "{i:?}");
     assert!(cast_mux::recover::check(&p).unwrap().is_none(), "finished now");

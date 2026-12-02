@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use cast_core::clock::{ns_to_ticks, ticks_to_ns};
 
-use crate::inspect::{inspect_open, inspect_open_published, Inspection};
+use crate::inspect::{inspect_open, Inspection};
 use crate::writer::{mfra_box, AUDIO_TIMESCALE, MOVIE_TIMESCALE, VIDEO_TIMESCALE};
 use crate::{AudioTrack, Config, VideoTrack};
 use cast_core::VideoCodec;
@@ -54,16 +54,16 @@ fn open_ours(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-/// Whether `path` is an interrupted Kalango Cast recording that [`finish_interrupted`] would finish: the same gate,
-/// read-only ([`examine`]). One being recorded now, by any process (it holds the recording lock), is not: it is
-/// unfinished because it goes on.
-pub fn check(path: &Path) -> io::Result<Option<Inspection>> {
+/// Whether `path` is an interrupted Kalango Cast recording that [`finish_interrupted`] would finish, and how many seconds
+/// would play: the same gate, read-only ([`examine`]). One being recorded now, by any process (it holds the recording
+/// lock), is not: it is unfinished because it goes on.
+pub fn check(path: &Path) -> io::Result<Option<f64>> {
     let f = File::open(path)?;
     if crate::being_recorded(&f) {
         return Ok(None);
     }
     match examine(&f) {
-        Ok(plan) => Ok(Some(plan.after)),
+        Ok(plan) => Ok(Some(plan.duration_s())),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
         Err(e) => Err(e),
     }
@@ -73,47 +73,185 @@ pub fn check(path: &Path) -> io::Result<Option<Inspection>> {
 struct Plan {
     /// The whole unpublished fragments to publish (their `free` index renamed `moof`).
     pending: Vec<u64>,
-    /// The file as it reads once they are published: what is kept, what is cut, the durations to write.
-    after: Inspection,
+    /// Where the playable part ends (after the last fragment kept); what follows is the torn tail.
+    good: u64,
     len: u64,
+    /// The fragments kept.
+    fragments: usize,
+    /// Each track's (timescale, where its media ends), in the file's track order.
+    ends: Vec<(u32, Option<u64>)>,
+    /// The video track's id and its fragments that start on a keyframe: (decode time, offset of the index).
+    video: Option<u32>,
+    keyframes: Vec<(u64, u64)>,
+    /// Where the durations are that finishing writes.
+    durations_at: [u64; 2],
+}
+
+impl Plan {
+    /// Seconds that play: where the longest track ends.
+    fn duration_s(&self) -> f64 {
+        self.ends.iter().filter_map(|(ts, e)| e.map(|e| e as f64 / f64::from((*ts).max(1)))).fold(0.0, f64::max)
+    }
+
+    fn duration_ns(&self) -> u64 {
+        self.ends.iter().filter_map(|(ts, e)| e.map(|e| ticks_to_ns(e, *ts))).max().unwrap_or(0)
+    }
 }
 
 /// The one gate of the recovery, for the app and for `kalango-cast recover` alike, read-only and complete: nothing is
-/// written unless all of it holds. The file must be a recording of ours that did not finish (no seek index), its header
-/// byte for byte the writer's ([`writer_header_len`]), with its
-/// durations where the writer puts them; every track a real one (a timescale, an id of its own); the unpublished fragments that are whole ([`whole_pending`]) are
-/// published only in what is read here ([`inspect_open_published`]); and the result must be an unfinished recording of
-/// ours with its playable part ending on a fragment. Refusals are `InvalidData`.
+/// written unless all of it holds. The file must be a recording of ours that did not finish (no seek index; a sound-only
+/// one with no duration written), its header byte for byte the writer's ([`writer_header_len`]), its tracks the
+/// writer's ([`real_tracks`]); what plays is what [`fragments`] keeps, every fragment checked as the writer makes it,
+/// published or not, and at least one of them (a file where nothing plays is not finished to 0 s: it is set aside,
+/// [`set_aside_if_nothing`]). Refusals are `InvalidData`.
 fn examine(f: &File) -> io::Result<Plan> {
     let not_ours = || refuse(cast_core::tr("not an unfinished Kalango Cast recording"));
     if ends_finished(f) {
         return Err(refuse(cast_core::tr("the recording is already finished")));
     }
+    let plan = fragments(f)?.ok_or_else(not_ours)?;
+    if plan.fragments == 0 {
+        return Err(refuse(cast_core::tr("nothing that plays was recorded in it")));
+    }
+    Ok(plan)
+}
+
+/// The recording's fragments as the writer made them, read-only: the header must be the writer's ([`writer_header_len`])
+/// and the tracks its own, else None (no recording of ours to finish). Then, from right after the header, one fragment
+/// after the other: published ones (`moof`) and, after them, whole unpublished ones (`free`) while every check holds
+/// ([`fragment_at`]); anything else there (a box the writer never puts between fragments, a fragment that does not follow)
+/// ends what plays, and from it on is the torn tail. A last fragment whose last frame cannot be told from a forged one
+/// ([`InTime::last_ok`]) goes to the tail too.
+fn fragments(f: &File) -> io::Result<Option<Plan>> {
     let len = f.metadata()?.len();
-    // its header the writer's own, exactly (a moov claiming the whole file is no recording to finish: round 25)
-    if writer_header_len(f, true).is_none() {
-        return Err(not_ours());
-    }
+    let Some(header) = writer_header_len(f, true) else { return Ok(None) };
     let first = inspect_open(f, true)?;
-    // (and its durations where the writer puts them: a finished file says so by them)
-    if !first.is_ours() || first.has_mfra || !real_tracks(&first) || first.mvhd_duration_at.is_none() || first.mehd_duration_at.is_none() {
-        return Err(not_ours());
+    let (Some(mvhd_at), Some(mehd_at)) = (first.mvhd_duration_at, first.mehd_duration_at) else { return Ok(None) };
+    // a sound-only file (an ISO track) is finished once its duration is written; a video one once its seek index is
+    if !first.is_ours() || !real_tracks(&first) || (first.video().is_none() && first.movie_duration_ms > 0) {
+        return Ok(None);
     }
-    let pending = whole_pending(f, &first)?;
-    let after = if pending.is_empty() { first } else { inspect_open_published(f, &pending)? };
-    // (every fragment's runs name tracks of the file, and a sound-only one ends finished: its duration is what says so)
-    let movie = ns_to_ticks(after.tracks.iter().map(|t| ticks_to_ns(t.end_ticks, t.timescale)).max().unwrap_or(0), MOVIE_TIMESCALE);
-    if !after.is_unfinished()
-        || after.has_mfra
-        || !real_tracks(&after)
-        || after.tail_bytes > len
-        || after.unknown_runs > 0
-        || after.too_many_boxes
-        || (after.video().is_none() && movie == 0)
-    {
-        return Err(not_ours());
+    let tracks = &first.tracks;
+    let mut kept: Vec<Fragment> = Vec::new();
+    let (mut at, mut seq, mut boxes) = (header, 0u32, 0u64);
+    let mut ends: Vec<Option<u64>> = vec![None; tracks.len()];
+    let mut last_ok = true;
+    // one sample at a time: at most the largest sample in memory, never the whole fragment's data
+    let mut sample = Vec::new();
+    while let Some((size, kind)) = box_at(f, at, len) {
+        boxes += 1;
+        let pending = &kind == b"free";
+        // (published ones first: once one is unpublished, every later one is)
+        let in_turn = pending || (&kind == b"moof" && kept.iter().all(|k| !k.pending));
+        if boxes > crate::inspect::MAX_BOXES || !in_turn || kept.iter().filter(|k| k.pending).count() >= MAX_PENDING {
+            break;
+        }
+        let Some(fragment) = fragment_at(f, at, size, len, tracks, &ends, seq, last_ok, pending, &mut sample)? else { break };
+        at = fragment.end;
+        seq = fragment.seq;
+        ends = fragment.ends.clone();
+        last_ok = fragment.last_ok;
+        kept.push(fragment);
     }
-    Ok(Plan { pending, after, len })
+    // the last frame of the last fragment is not followed by the next fragment's start: it counts only when bounded
+    while kept.last().is_some_and(|k| !k.last_ok) {
+        kept.pop();
+    }
+    let good = kept.last().map_or(header, |k| k.end);
+    let ends = kept.last().map_or_else(|| vec![None; tracks.len()], |k| k.ends.clone());
+    let video = first.video().map(|v| v.id);
+    Ok(Some(Plan {
+        pending: kept.iter().filter(|k| k.pending).map(|k| k.at).collect(),
+        good,
+        len,
+        fragments: kept.len(),
+        ends: tracks.iter().zip(ends).map(|(t, e)| (t.timescale, e)).collect(),
+        video,
+        keyframes: kept.iter().filter_map(|k| k.keyframe.map(|t| (t, k.at))).collect(),
+        durations_at: [mvhd_at, mehd_at],
+    }))
+}
+
+/// A fragment kept.
+struct Fragment {
+    at: u64,
+    /// Right after its media data.
+    end: u64,
+    seq: u32,
+    pending: bool,
+    /// Every track's media end after it.
+    ends: Vec<Option<u64>>,
+    /// Its last frame is bounded ([`InTime::last_ok`]).
+    last_ok: bool,
+    /// Its video run's decode time, when that run starts on a keyframe.
+    keyframe: Option<u64>,
+}
+
+/// The fragment whose index is at `at` (`size` bytes; `free` when `pending`), if it is one the writer made right after
+/// the fragments before it (whose sequence number is `seq`, whose tracks end at `ends`, whose last frame was bounded:
+/// `last_ok`), else None:
+/// - its index is the writer's form ([`writer_fragment`]), not larger than [`MAX_INDEX`], with the next sequence number,
+///   every track it names a track of the file, each once;
+/// - the `mdat` right after it is whole in the file, not larger than [`MAX_FRAGMENT_DATA`], exactly the sizes listed;
+/// - its times follow ([`in_time`]);
+/// - unpublished, its data is real too: every video sample a whole access unit ([`whole_access_unit`]: holes of a sparse
+///   file and random data fail), every sound sample a whole Opus packet that is not zeros, lasting what the index says
+///   ([`opus_samples`]). (A published one's data was synced before it was published: its data is not read, a 2-hour
+///   recording is not read whole.)
+#[allow(clippy::too_many_arguments)]
+fn fragment_at(
+    f: &File,
+    at: u64,
+    size: u64,
+    len: u64,
+    tracks: &[crate::inspect::TrackInfo],
+    ends: &[Option<u64>],
+    seq: u32,
+    last_ok: bool,
+    pending: bool,
+    sample: &mut Vec<u8>,
+) -> io::Result<Option<Fragment>> {
+    if size > MAX_INDEX {
+        return Ok(None);
+    }
+    let Some((mdat_size, kind)) = box_at(f, at + size, len) else { return Ok(None) };
+    if &kind != b"mdat" || mdat_size - 8 > MAX_FRAGMENT_DATA {
+        return Ok(None);
+    }
+    let mut b = vec![0u8; size as usize];
+    f.read_exact_at(&mut b, at)?;
+    let Some((n, runs)) = writer_fragment(&b) else { return Ok(None) };
+    let total: u64 = runs.iter().flat_map(|r| r.samples.iter()).map(|s| u64::from(s.1)).sum();
+    let mut ids: Vec<u32> = runs.iter().map(|r| r.track).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if n != seq.wrapping_add(1) || total + 8 != mdat_size || ids.len() != runs.len() {
+        return Ok(None);
+    }
+    let Some(step) = in_time(tracks, ends, &runs, last_ok) else { return Ok(None) };
+    if pending {
+        let mut pos = at + size + 8;
+        for run in &runs {
+            let Some(info) = tracks.iter().find(|t| t.id == run.track) else { return Ok(None) };
+            for (duration, sz, flags) in &run.samples {
+                sample.resize(*sz as usize, 0);
+                f.read_exact_at(sample, pos)?;
+                pos += u64::from(*sz);
+                let ok = match info.handler.as_str() {
+                    "vide" => matches!(*flags, SYNC | NON_SYNC) && whole_access_unit(sample, &info.codec, *flags == SYNC),
+                    // (Opus in MP4 is timed at 48 kHz)
+                    "soun" => *flags == SYNC && info.timescale == AUDIO_TIMESCALE && opus_samples(sample) == Some(*duration),
+                    _ => false,
+                };
+                if !ok {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    let video = tracks.iter().find(|t| t.handler == "vide").map(|t| t.id);
+    let keyframe = runs.iter().find(|r| Some(r.track) == video).filter(|r| r.samples.first().is_some_and(|s| s.2 == SYNC)).map(|r| r.start);
+    Ok(Some(Fragment { at, end: at + size + mdat_size, seq: n, pending, ends: step.ends, last_ok: step.last_ok, keyframe }))
 }
 
 /// The tracks are the writer's: at most one video track and sound ones, each with an id no other track has and the
@@ -195,43 +333,70 @@ pub fn finish_interrupted(path: &Path, keep_dir: &Path) -> io::Result<Recovered>
         _ => e,
     })?;
     // nothing is written before all of it is known (one gate, read-only)
-    let Plan { pending, after: i, len } = examine(&f)?;
+    let plan = examine(&f)?;
+    finish_steps(&f, path, keep_dir, &plan, usize::MAX)
+}
+
+/// [`finish_interrupted`] stopped after its first `steps` writes, as a crash there would leave it: for the tests that
+/// show any such point leaves a file the recovery finishes the same (or, a sound track whose durations are written,
+/// already finished).
+#[doc(hidden)]
+pub fn finish_interrupted_until(path: &Path, keep_dir: &Path, steps: usize) -> io::Result<Recovered> {
+    let f = open_ours(path)?;
+    crate::lock_recording(&f)?;
+    let plan = examine(&f)?;
+    finish_steps(&f, path, keep_dir, &plan, steps)
+}
+
+/// The writes, in an order where stopping after any of them leaves a recording that is still recovered: the unpublished
+/// fragments published, the torn tail moved aside, the durations, and the seek index last (a video recording with its
+/// seek index is finished: before it, it is still one to finish).
+fn finish_steps(f: &File, path: &Path, keep_dir: &Path, plan: &Plan, steps: usize) -> io::Result<Recovered> {
+    let cut = plan.len - plan.good;
     // where the torn tail goes, made before the recording is written to (no keep folder, too many kept tails: refused
     // with the recording untouched)
-    let kept_file = if i.tail_bytes > 0 {
+    let kept_file = if cut > 0 {
         let d = keep_folder(keep_dir)?;
         let name = format!("{}.cauda", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         Some(create_kept(&d, keep_dir, &name)?)
     } else {
         None
     };
-    // fragments whole and real in the file but not yet published (the process stopped between its data and its index)
-    // are published (the file is locked: it reads as the gate read it)
-    for at in &pending {
+    let done = Recovered { duration_s: plan.duration_s(), cut_bytes: cut, kept: kept_file.as_ref().map(|k| k.1.clone()) };
+    // 1. fragments whole and real in the file but not yet published (the process stopped between their data and their
+    // index) are published (the file is locked: it reads as the gate read it)
+    for at in &plan.pending {
         f.write_all_at(b"moof", at + 4)?;
     }
-    if !pending.is_empty() {
-        f.sync_data()?;
+    f.sync_data()?;
+    if steps <= 1 {
+        return Ok(done);
     }
-    let good = len - i.tail_bytes;
-    let mut kept = None;
-    if let Some((out, at)) = kept_file {
-        copy_tail(&f, good, len, &out)?;
+    // 2. the torn tail, moved aside
+    if let Some((out, _)) = &kept_file {
+        copy_tail(f, plan.good, plan.len, out)?;
         out.sync_all()?;
-        kept = Some(at);
-        f.set_len(good)?;
+        f.set_len(plan.good)?;
+        f.sync_all()?;
     }
-    // the seek index of the video fragments (a sound-only file, an ISO track, has none, finished or not)
-    if let Some(video) = i.video() {
-        f.write_all_at(&mfra_box(video.id, &i.keyframes), good)?;
+    if steps <= 2 {
+        return Ok(done);
     }
-    let duration_ns = i.tracks.iter().map(|t| ticks_to_ns(t.end_ticks, t.timescale)).max().unwrap_or(0);
-    let movie = ns_to_ticks(duration_ns, MOVIE_TIMESCALE);
-    for at in [i.mvhd_duration_at, i.mehd_duration_at].into_iter().flatten() {
+    // 3. the durations
+    let movie = ns_to_ticks(plan.duration_ns(), MOVIE_TIMESCALE);
+    for at in plan.durations_at {
         f.write_all_at(&movie.to_be_bytes(), at)?;
     }
+    f.sync_data()?;
+    if steps <= 3 {
+        return Ok(done);
+    }
+    // 4. the seek index of the video fragments, last (a sound-only file, an ISO track, has none, finished or not)
+    if let Some(video) = plan.video {
+        f.write_all_at(&mfra_box(video, &plan.keyframes), plan.good)?;
+    }
     f.sync_all()?;
-    Ok(Recovered { duration_s: i.duration_s(), cut_bytes: i.tail_bytes, kept })
+    Ok(done)
 }
 
 /// A box header at `at`: its size and type (the 64-bit size form is not one the writer uses).
@@ -428,147 +593,104 @@ fn whole_access_unit(sample: &[u8], codec: &str, sync: bool) -> bool {
     nals > 0 && at == sample.len() && (!sync || irap)
 }
 
-/// The unpublished fragments of a recording of ours that are whole and real, by the offset of their index: the writer
-/// puts a fragment's index out as `free`, then its data, syncs, and only then renames it `moof`; a process stopped and
-/// killed in between leaves a whole fragment that would be cut as a "torn tail" (round 23: 4 s lost). Read-only: nothing
-/// is written here. A `free` right after the published fragments counts only when every check holds:
-/// - its index is the writer's form, not larger than [`MAX_INDEX`], with the next sequence number;
-/// - every track it names is a track of the file, each once, with the writer's sample flags;
-/// - the `mdat` right after it is whole in the file, not larger than [`MAX_FRAGMENT_DATA`], and exactly the sizes listed,
-///   each track's data where its data offset says ([`writer_fragment`]);
-/// - every video sample is a whole access unit ([`whole_access_unit`]: holes of a sparse file and random data fail) and
-///   every sound sample a whole Opus packet that is not zeros, lasting what the index says ([`opus_samples`]);
-/// - its times follow the recording's ([`in_time`]).
-///
-/// The first one that does not stops the look: it and what follows stay the tail. A published fragment (`moof`) that is
-/// not the writer's form ([`writer_fragment`], its sequence number the next, its `mdat` exactly its samples) refuses the
-/// whole file (`InvalidData`).
-fn whole_pending(f: &File, i: &Inspection) -> io::Result<Vec<u64>> {
-    let len = f.metadata()?.len();
-    let (mut at, mut seq, mut found) = (0u64, 0u32, Vec::new());
-    // where each track's media ends so far (None: nothing of it yet)
-    let mut ends: Vec<Option<u64>> = i.tracks.iter().map(|t| (t.samples > 0).then_some(t.end_ticks)).collect();
-    let mut boxes = 0u64;
-    // one sample at a time: at most the largest sample in memory, never the whole fragment's data
-    let mut sample = Vec::new();
-    while let Some((size, t)) = box_at(f, at, len) {
-        boxes += 1;
-        if boxes > crate::inspect::MAX_BOXES {
-            return Ok(found);
-        }
-        match &t {
-            b"moof" if found.is_empty() => {
-                // a published fragment is the writer's too, or the file is no recording of ours to finish (its index
-                // would be indexed and timed as it says: an empty tfdt read as "6 hours", a count of 4 billion)
-                let not_ours = || refuse(cast_core::tr("not an unfinished Kalango Cast recording"));
-                if size > MAX_INDEX {
-                    return Err(not_ours());
-                }
-                let mut b = vec![0u8; size as usize];
-                f.read_exact_at(&mut b, at)?;
-                let Some((n, runs)) = writer_fragment(&b) else { return Err(not_ours()) };
-                let total: u64 = runs.iter().flat_map(|r| r.samples.iter()).map(|s| u64::from(s.1)).sum();
-                let mdat_whole = box_at(f, at + size, len).is_some_and(|(m, k)| &k == b"mdat" && m == total + 8);
-                if n != seq.wrapping_add(1) || !mdat_whole {
-                    return Err(not_ours());
-                }
-                seq = n;
-            }
-            b"free" => {
-                if size > MAX_INDEX || found.len() >= MAX_PENDING {
-                    return Ok(found);
-                }
-                let Some((mdat_size, kind)) = box_at(f, at + size, len) else { return Ok(found) };
-                if &kind != b"mdat" || mdat_size - 8 > MAX_FRAGMENT_DATA {
-                    return Ok(found);
-                }
-                let mut b = vec![0u8; size as usize];
-                f.read_exact_at(&mut b, at)?;
-                let Some((n, trafs)) = writer_fragment(&b) else { return Ok(found) };
-                let total: u64 = trafs.iter().flat_map(|r| r.samples.iter()).map(|s| u64::from(s.1)).sum();
-                let mut ids: Vec<u32> = trafs.iter().map(|r| r.track).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                if n != seq.wrapping_add(1) || total + 8 != mdat_size || ids.len() != trafs.len() {
-                    return Ok(found);
-                }
-                let Some(new_ends) = in_time(i, &ends, &trafs) else { return Ok(found) };
-                let mut pos = at + size + 8;
-                for run in &trafs {
-                    let Some(info) = i.tracks.iter().find(|t| t.id == run.track) else { return Ok(found) };
-                    for (duration, sz, flags) in &run.samples {
-                        sample.resize(*sz as usize, 0);
-                        f.read_exact_at(&mut sample, pos)?;
-                        pos += u64::from(*sz);
-                        let ok = match info.handler.as_str() {
-                            "vide" => matches!(*flags, SYNC | NON_SYNC) && whole_access_unit(&sample, &info.codec, *flags == SYNC),
-                            // (Opus in MP4 is timed at 48 kHz)
-                            "soun" => *flags == SYNC && info.timescale == AUDIO_TIMESCALE && opus_samples(&sample) == Some(*duration),
-                            _ => false,
-                        };
-                        if !ok {
-                            return Ok(found);
-                        }
-                    }
-                }
-                ends = new_ends;
-                found.push(at);
-                seq = n;
-                at += size + mdat_size;
-                continue;
-            }
-            b"moof" => return Ok(found),
-            _ => {}
-        }
-        at += size;
-    }
-    Ok(found)
+/// The writer's bounds on time ([`in_time`]). A keyframe is forced every 2 s of media time and a fragment is cut on one,
+/// so a frame lasting longer than [`MAX_FRAME_NS`] is the last of its fragment (the next one, a keyframe, starts the next
+/// fragment); the sound goes to disk at most every 6 s (3 fragments' worth when frames stop) in packets of one length
+/// (the encoder's frame, 2.5 to 120 ms); a track's first media starts within [`FIRST_SLACK_NS`] of what the recording
+/// reached. The frames of the last fragment, whose lengths no later fragment's start proves, are each within
+/// [`LAST_FRAME_TIMES`] the middle length of its frames (at most [`LONE_FRAME_NS`] when it has one; its very last one,
+/// the picture held until a stop, up to [`LAST_HELD_NS`]), or its frames end with its sound ([`SOUND_LEAD_NS`]).
+const MAX_FRAME_NS: u64 = 2_500_000_000;
+const MAX_SOUND_RUN_NS: u64 = 6_500_000_000;
+const SOUND_PACKET: std::ops::RangeInclusive<u32> = 120..=5760;
+const SOUND_LEAD_NS: u64 = 100_000_000;
+const LAST_FRAME_TIMES: u64 = 3;
+const LONE_FRAME_NS: u64 = 100_000_000;
+const LAST_HELD_NS: u64 = 500_000_000;
+const FIRST_SLACK_NS: u64 = 30_000_000_000;
+
+/// The ends after a fragment, and whether its last frame is bounded.
+struct InTime {
+    ends: Vec<Option<u64>>,
+    /// The fragment's video frames each last no longer than [`LAST_FRAME_TIMES`] their middle length (at most
+    /// [`MAX_FRAME_NS`]; [`LONE_FRAME_NS`] for a lone one), or end within [`SOUND_LEAD_NS`] of the fragment's sound:
+    /// only then may it be the last fragment of what plays, or be followed by a gap (a later fragment's start proves
+    /// their lengths otherwise: it starts exactly where they end; a still screen's long frame then is kept).
+    last_ok: bool,
 }
 
-/// How far past what the recording reached a fragment's media may end: with its sound in it, the frames are never more
-/// than a moment ahead of the sound (both are cut together); without it (no sound came), a still screen's frame lasts
-/// until the next one.
-const IN_TIME_WITH_SOUND_NS: u64 = 5_000_000_000;
-const IN_TIME_SLACK_NS: u64 = 30_000_000_000;
-
-/// Whether an unpublished fragment's `runs` follow the recording, whose tracks' media end at `ends` (in `i`'s tracks'
-/// order; None: nothing yet); returns the ends with it. Every track it names is a track of the file; every sample lasts
-/// at least a tick; a sound track that has media goes on exactly where it ended (the writer puts its packets one after
-/// the other); a video track never goes back, and goes on exactly where it ended when the file has no sound (only the
-/// sound makes the writer leave a still screen's frame early); and no run ends more than [`IN_TIME_WITH_SOUND_NS`] past
-/// where the fragment's sound ends, or [`IN_TIME_SLACK_NS`] past what the recording reached when the fragment has no
-/// sound going on (a forged decode time "10 hours later", a duration of 13 hours: round 25).
-fn in_time(i: &Inspection, ends: &[Option<u64>], runs: &[Run]) -> Option<Vec<Option<u64>>> {
+/// Whether a fragment's `runs` follow the recording, whose `tracks` end at `ends` (None: nothing yet), the last frame
+/// before it bounded or not (`last_ok`): every run names a track of the file and has samples, each lasting at least a
+/// tick;
+/// - sound: packets of one length, 2.5 to 120 ms, at most 6.5 s of it, starting exactly where that track ended (the writer puts its
+///   packets one after the other), or, its first, within 30 s of what the recording reached;
+/// - video: every frame but the last at most 2.5 s; it starts exactly where it ended, or later only when this fragment
+///   has sound going on, the frame before was bounded and it starts within the sound (the writer leaves a still
+///   screen's frame early only for the sound), or, its first, within 30 s of what the recording reached.
+///
+/// A forged decode time ("10 hours later", back to 0), a duration of 13 hours, fragments repeated with time going back:
+/// none follows (round 26).
+fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[Run], last_ok: bool) -> Option<InTime> {
     let mut new = ends.to_vec();
-    let sound = i.audio().next().is_some();
-    let mut reach = i.tracks.iter().zip(ends).filter_map(|(t, e)| e.map(|e| ticks_to_ns(e, t.timescale))).max().unwrap_or(0);
-    let mut slack = IN_TIME_SLACK_NS;
-    // sound that goes on where it ended first: it says how far the recording reached
+    let reach = tracks.iter().zip(ends).filter_map(|(t, e)| e.map(|e| ticks_to_ns(e, t.timescale))).max().unwrap_or(0);
+    let mut sound_end: Option<u64> = None;
+    // (a fragment without frames leaves the last frame as it was)
+    let mut frame_ok = last_ok;
+    // sound first: it says how far the fragment goes
     let mut order: Vec<&Run> = runs.iter().collect();
-    order.sort_by_key(|r| i.tracks.iter().position(|t| t.id == r.track).is_none_or(|k| !(i.tracks[k].handler == "soun" && ends[k].is_some())));
+    order.sort_by_key(|r| tracks.iter().find(|t| t.id == r.track).is_none_or(|t| t.handler != "soun"));
     for run in order {
-        let k = i.tracks.iter().position(|t| t.id == run.track)?;
-        let t = &i.tracks[k];
-        if run.samples.iter().any(|s| s.0 == 0) {
+        let k = tracks.iter().position(|t| t.id == run.track)?;
+        let t = &tracks[k];
+        let ns = |ticks: u64| ticks_to_ns(ticks, t.timescale);
+        if run.samples.is_empty() || run.samples.iter().any(|s| s.0 == 0) {
             return None;
         }
         let end = run.samples.iter().try_fold(run.start, |at, s| at.checked_add(u64::from(s.0)))?;
-        match (new[k], t.handler.as_str()) {
-            (Some(e), "soun") if run.start != e => return None,
-            (Some(e), "vide") if run.start < e || (!sound && run.start != e) => return None,
-            (Some(e), _) if run.start < e => return None,
-            (Some(_), "soun") => {
-                reach = reach.max(ticks_to_ns(end, t.timescale));
-                slack = IN_TIME_WITH_SOUND_NS;
+        let first = || ns(run.start) <= reach.saturating_add(FIRST_SLACK_NS);
+        match t.handler.as_str() {
+            "soun" => {
+                let continues = match new[k] {
+                    Some(e) => run.start == e,
+                    None => first(),
+                };
+                let packet = run.samples[0].0;
+                if !continues
+                    || !SOUND_PACKET.contains(&packet)
+                    || run.samples.iter().any(|s| s.0 != packet)
+                    || ns(end) - ns(run.start) > MAX_SOUND_RUN_NS
+                {
+                    return None;
+                }
+                sound_end = Some(sound_end.unwrap_or(0).max(ns(end)));
             }
-            _ => {}
-        }
-        if ticks_to_ns(end, t.timescale) > reach.saturating_add(slack) {
-            return None;
+            "vide" => {
+                let (_, rest) = run.samples.split_last()?;
+                if rest.iter().any(|s| ns(u64::from(s.0)) > MAX_FRAME_NS) {
+                    return None;
+                }
+                let continues = match new[k] {
+                    Some(e) if run.start == e => true,
+                    Some(e) => run.start > e && last_ok && sound_end.is_some_and(|s| ns(run.start) <= s),
+                    None => first(),
+                };
+                if !continues {
+                    return None;
+                }
+                // (no later fragment proves these frames' lengths: each is within a few of the usual one)
+                let mut lengths: Vec<u64> = run.samples.iter().map(|s| ns(u64::from(s.0))).collect();
+                lengths.sort_unstable();
+                let most = if lengths.len() < 2 { LONE_FRAME_NS } else { (lengths[lengths.len() / 2] * LAST_FRAME_TIMES).min(MAX_FRAME_NS) };
+                // (the very last may be the picture held until the recording was stopped: up to half a second)
+                let regular =
+                    rest.iter().all(|s| ns(u64::from(s.0)) <= most) && ns(u64::from(run.samples[run.samples.len() - 1].0)) <= most.max(LAST_HELD_NS);
+                frame_ok = regular || sound_end.is_some_and(|s| ns(end) <= s.saturating_add(SOUND_LEAD_NS));
+            }
+            _ => return None,
         }
         new[k] = Some(end);
     }
-    Some(new)
+    Some(InTime { ends: new, last_ok: frame_ok })
 }
 
 /// The most of a torn tail kept, in bytes actually stored (a real tail is one fragment at most: the writer flushes before
