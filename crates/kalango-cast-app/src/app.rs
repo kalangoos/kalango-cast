@@ -78,6 +78,8 @@ pub(crate) struct Widgets {
     pub(crate) next_scene: gtk::DrawingArea,
     /// Every profile's scenes (kept in a private file).
     pub(crate) scenes: Rc<RefCell<crate::scenes::Scenes>>,
+    /// What reading the scenes' file lost and where the file as it was is kept (said once, when the window opens).
+    pub(crate) scenes_note: Option<String>,
     pub(crate) scene_editor: Rc<crate::scene_editor::Editor>,
     pub(crate) sources_list: gtk::ListBox,
     /// The first use's list of what the compositor offers (filled with the Studio's, never selectable).
@@ -312,6 +314,10 @@ fn build(application: &gtk::Application) {
         status_busy: Arc::new(AtomicBool::new(false)),
     });
     app.wire();
+    if let Some(note) = app.w.scenes_note.clone() {
+        eprintln!("kalango-cast-app: {note}");
+        app.model.borrow_mut().notice = Some(note);
+    }
     app.render();
     app.start_service();
     {

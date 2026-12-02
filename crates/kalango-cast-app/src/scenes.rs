@@ -330,17 +330,54 @@ pub fn store_path() -> PathBuf {
     gtk::glib::user_config_dir().join("kalango").join("cast").join("cenas.json")
 }
 
-/// The scenes kept (none when the file is missing, not a plain file of a sane size, or not ours).
-pub fn load_from(path: &Path) -> Scenes {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return Scenes::default() };
-    if !meta.is_file() || meta.len() > 256 << 10 {
-        return Scenes::default();
+/// What reading the scenes' file gave.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Loaded {
+    pub scenes: Scenes,
+    /// The file is there and nothing of it could be read (not JSON, not a plain file of a sane size).
+    pub unreadable: bool,
+    /// Parts that could not be read even leniently and were left out (a collection, a scene or a layer each).
+    pub left_out: usize,
+    /// Where the file as it was is kept when something of it was lost (or why it could not be kept).
+    pub kept: Option<Result<PathBuf, String>>,
+}
+
+impl Loaded {
+    /// What to tell the person (None: everything was read).
+    pub fn message(&self) -> Option<String> {
+        let kept = match self.kept.as_ref()? {
+            Ok(p) => crate::app::tilde(p),
+            Err(why) => return Some(trf("The scenes file could not be read, nor kept aside: {why}", &[("why", why.clone())])),
+        };
+        Some(if self.unreadable {
+            trf("The scenes file could not be read: the scenes start over, and the file as it was is kept as {file}", &[("file", kept)])
+        } else {
+            trf(
+                "Part of the scenes file could not be read and was left out ({n}); the file as it was is kept as {file}",
+                &[("n", self.left_out.to_string()), ("file", kept)],
+            )
+        })
     }
-    let mut s: Scenes = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    // what the engine would refuse is trimmed here (a hand-edited file)
-    for c in s.collections.values_mut() {
+}
+
+/// The scenes kept in `path`. Read leniently: a number out of range (a hand-edited file) is brought into it, and what
+/// still cannot be read is left out alone (a layer, a scene, a collection), never the whole file. When anything is
+/// lost, the file as it was is kept aside first (`cenas.json.invalido`, owner-only, never over an earlier one), and
+/// [`Loaded::message`] says so.
+pub fn load(path: &Path) -> Loaded {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return Loaded::default() };
+    let text = (meta.is_file() && meta.len() <= 256 << 10).then(|| std::fs::read_to_string(path).ok()).flatten();
+    let mut out = match text.as_deref().map(serde_json::from_str::<Value>) {
+        Some(Ok(v)) => lenient(v),
+        _ => Loaded { unreadable: true, ..Loaded::default() },
+    };
+    // what the engine would refuse is trimmed here (a hand-edited file): numbers brought into range, and what is
+    // beyond its limits left out
+    for c in out.scenes.collections.values_mut() {
+        out.left_out += c.scenes.len().saturating_sub(MAX_SCENES);
         c.scenes.truncate(MAX_SCENES);
         for sc in &mut c.scenes {
+            out.left_out += sc.layers.len().saturating_sub(MAX_LAYERS);
             sc.layers.truncate(MAX_LAYERS);
             for l in &mut sc.layers {
                 sanitize(l);
@@ -348,7 +385,111 @@ pub fn load_from(path: &Path) -> Scenes {
         }
         c.transition_ms = c.transition_ms.min(5000);
     }
-    s
+    if out.unreadable || out.left_out > 0 {
+        out.kept = Some(keep_aside(path).map_err(|e| e.to_string()));
+    }
+    out
+}
+
+/// The scenes in `v`, each part read on its own: what cannot be read is counted and left out.
+fn lenient(mut v: Value) -> Loaded {
+    let mut out = Loaded::default();
+    let Some(collections) = v.get_mut("collections") else {
+        // a file without collections has nothing to lose (an object), or is not ours at all
+        out.unreadable = !v.is_object();
+        return out;
+    };
+    let Some(collections) = collections.as_object_mut() else {
+        out.unreadable = true;
+        return out;
+    };
+    for (key, c) in collections.iter_mut() {
+        unsigned(c, &["selected", "transition_ms"], u64::from(u32::MAX));
+        if c.get("transition").is_some_and(|t| serde_json::from_value::<TransitionKind>(t.clone()).is_err()) {
+            c.as_object_mut().map(|o| o.remove("transition"));
+        }
+        let mut scenes = Vec::new();
+        for mut s in c.get_mut("scenes").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default() {
+            let mut layers = Vec::new();
+            for mut l in s.get_mut("layers").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default() {
+                for (part, keys) in [
+                    ("place", &["x", "y", "width", "height"][..]),
+                    ("crop", &["x", "y", "width", "height"]),
+                    ("trim", &["top", "right", "bottom", "left"]),
+                    ("mask", &["radius", "feather"]),
+                ] {
+                    if let Some(p) = l.get_mut(part) {
+                        unsigned(p, keys, u64::from(u32::MAX));
+                    }
+                }
+                if let Some(color) = l.get_mut("chroma_key").and_then(|k| k.get_mut("color")).and_then(Value::as_array_mut) {
+                    for c in color.iter_mut() {
+                        clamp_unsigned(c, 255);
+                    }
+                }
+                match serde_json::from_value::<SceneLayer>(l) {
+                    Ok(l) => layers.push(l),
+                    Err(_) => out.left_out += 1,
+                }
+            }
+            if let Some(o) = s.as_object_mut() {
+                o.insert("layers".into(), json!([]));
+            }
+            match serde_json::from_value::<SceneDef>(s) {
+                Ok(s) => scenes.push(SceneDef { layers, ..s }),
+                Err(_) => out.left_out += 1 + layers.len(),
+            }
+        }
+        if let Some(o) = c.as_object_mut() {
+            o.insert("scenes".into(), json!([]));
+        }
+        match serde_json::from_value::<Collection>(c.clone()) {
+            Ok(mut c) => {
+                c.scenes = scenes;
+                out.scenes.collections.insert(key.clone(), c);
+            }
+            Err(_) => out.left_out += 1 + scenes.len(),
+        }
+    }
+    out
+}
+
+/// The numbers under `keys` of object `v` made whole numbers from 0 to `max` (−20 → 0, 12.6 → 13).
+fn unsigned(v: &mut Value, keys: &[&str], max: u64) {
+    if let Some(o) = v.as_object_mut() {
+        for k in keys {
+            if let Some(n) = o.get_mut(*k) {
+                clamp_unsigned(n, max);
+            }
+        }
+    }
+}
+
+fn clamp_unsigned(n: &mut Value, max: u64) {
+    if let Some(f) = n.as_f64() {
+        let f = if f.is_finite() { f.round().clamp(0.0, max as f64) } else { 0.0 };
+        *n = json!(f as u64);
+    }
+}
+
+/// Keeps the file at `path` as it is, aside (`<name>.invalido`, then `.invalido.2`…; never over an earlier one),
+/// owner-only. A hard link: nothing is copied, and the next save puts a new file in place without touching it.
+fn keep_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for i in 1..=50 {
+        let aside = path.with_file_name(if i == 1 { format!("{name}.invalido") } else { format!("{name}.invalido.{i}") });
+        match std::fs::hard_link(path, &aside) {
+            Ok(()) => {
+                if std::fs::symlink_metadata(&aside).is_ok_and(|m| m.is_file()) {
+                    std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o600))?;
+                }
+                return Ok(aside);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(tr("too many earlier copies kept aside")))
 }
 
 /// A layer kept in what the engine takes (a hand-edited file, or a value typed out of range).
@@ -694,7 +835,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kalango-cast-cenas-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("cast").join("cenas.json");
-        assert_eq!(load_from(&path), Scenes::default(), "nothing kept yet");
+        assert_eq!(load(&path).scenes, Scenes::default(), "nothing kept yet");
         let mut s = Scenes::default();
         let c = s.collection(Profile::Work, || Some(mon("DP-1")));
         c.scenes.push(SceneDef { name: c.new_name(), layers: vec![] });
@@ -702,7 +843,7 @@ mod tests {
         save_to(&path, &s).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(load_from(&path), s);
+        assert_eq!(load(&path).scenes, s);
         assert_eq!(s.collections["work"].scenes[1].name, trf("Scene {n}", &[("n", "2".into())]));
         // a hand-edited file: too many layers, a bad opacity, a long transition
         let mut odd = s.clone();
@@ -710,7 +851,7 @@ mod tests {
         c.scenes[0].layers = vec![SceneLayer { opacity: 7.0, ..full(mon("DP-1")) }; MAX_LAYERS + 3];
         c.transition_ms = 99_999;
         save_to(&path, &odd).unwrap();
-        let back = load_from(&path);
+        let back = load(&path).scenes;
         let c = &back.collections["work"];
         assert_eq!(c.scenes[0].layers.len(), MAX_LAYERS);
         assert_eq!(c.scenes[0].layers[0].opacity, 1.0);
@@ -718,8 +859,72 @@ mod tests {
         // not a plain file: ignored
         let _ = std::fs::remove_file(&path);
         std::os::unix::fs::symlink("/etc/hostname", &path).unwrap();
-        assert_eq!(load_from(&path), Scenes::default());
+        assert_eq!(load(&path).scenes, Scenes::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("cenas.json")
+    }
+
+    #[test]
+    fn a_value_out_of_range_is_brought_in_and_never_costs_the_other_scenes() {
+        let path = scratch("cenas-leniente");
+        // the critic's file: one layer at x −20 (made every scene the default "Tela" before)
+        let text = json!({"collections": {"work": {"selected": 1, "transition": "fade", "transition_ms": 800, "scenes": [
+            {"name": "Tela", "layers": [{"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": -20, "y": 0.6, "width": 1920, "height": 1080}}]},
+            {"name": "Azul", "layers": [{"source": {"kind": "monitor", "connector": "HDMI-1"}, "place": {"x": 0, "y": 0, "width": 960, "height": 540}, "mask": {"shape": "rect", "radius": -3}}]},
+        ]}}});
+        std::fs::write(&path, text.to_string()).unwrap();
+        let got = load(&path);
+        let c = &got.scenes.collections["work"];
+        assert_eq!(c.scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Tela", "Azul"]);
+        assert_eq!((c.selected, c.transition, c.transition_ms), (1, TransitionKind::Fade, 800));
+        assert_eq!(c.scenes[0].layers[0].place, Rect { x: 0, y: 1, width: 1920, height: 1080 });
+        assert_eq!(c.scenes[1].layers[0].mask, Mask::Rect { radius: 0, feather: 0 });
+        assert_eq!((got.unreadable, got.left_out, got.kept.clone(), got.message()), (false, 0, None, None), "nothing lost, nothing to say");
+        // a layer that cannot be read at all: it alone is left out, the file as it was is kept aside, and said
+        let text = text.to_string().replace("\"connector\":\"HDMI-1\"", "\"connector\":7");
+        std::fs::write(&path, &text).unwrap();
+        let got = load(&path);
+        let c = &got.scenes.collections["work"];
+        assert_eq!((c.scenes.len(), c.scenes[0].layers.len(), c.scenes[1].layers.len()), (2, 1, 0));
+        assert_eq!(got.left_out, 1);
+        let aside = path.with_file_name("cenas.json.invalido");
+        assert_eq!(got.kept, Some(Ok(aside.clone())));
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), text, "kept as it was");
+        assert_eq!(std::fs::metadata(&aside).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(got.message().unwrap().contains("cenas.json.invalido"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_scenes_file_is_kept_aside_and_never_over_an_earlier_copy() {
+        let path = scratch("cenas-ilegivel");
+        std::fs::write(&path, "{\"collections\": {\"work\": ").unwrap();
+        let got = load(&path);
+        assert!(got.unreadable);
+        assert_eq!(got.scenes, Scenes::default());
+        let first = path.with_file_name("cenas.json.invalido");
+        assert_eq!(got.kept, Some(Ok(first.clone())));
+        assert!(got.message().unwrap().contains("cenas.json.invalido"));
+        // the app then saves its scenes in place: the copy aside stays as it was
+        let mut s = Scenes::default();
+        s.collection(Profile::Work, || Some(mon("DP-1")));
+        save_to(&path, &s).unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "{\"collections\": {\"work\": ");
+        assert_eq!(load(&path).scenes, s);
+        // another unreadable file later: a second copy, the first one untouched
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load(&path).kept, Some(Ok(path.with_file_name("cenas.json.invalido.2"))));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "{\"collections\": {\"work\": ");
+        assert_eq!(std::fs::read_to_string(path.with_file_name("cenas.json.invalido.2")).unwrap(), "not json");
+        // nothing there yet: nothing to say
+        assert_eq!(load(&path.with_file_name("nada.json")), Loaded::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

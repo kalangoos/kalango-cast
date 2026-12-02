@@ -1143,7 +1143,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // going live goes out on the app's registered connection (the app answers it)
     let (live_ask_tx, live_ask_rx) = async_channel::bounded::<crate::broadcast::Ask>(1);
     // every profile's scenes (kept in a private file), shared by the Studio's column and the scene editor
-    let scenes_state = std::rc::Rc::new(std::cell::RefCell::new(crate::scenes::load_from(&crate::scenes::store_path())));
+    let loaded = crate::scenes::load(&crate::scenes::store_path());
+    let scenes_note = loaded.message();
+    let scenes_state = std::rc::Rc::new(std::cell::RefCell::new(loaded.scenes));
     let mut scene_editor: Option<std::rc::Rc<crate::scene_editor::Editor>> = None;
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
@@ -1300,6 +1302,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         preview_name: preview_name.clone(),
         next_scene,
         scenes: scenes_state.clone(),
+        scenes_note,
         scene_editor: scene_editor.expect("the scene editor page"),
         sources_list,
         first_sources,
