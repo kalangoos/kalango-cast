@@ -322,14 +322,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A stand-in daemon in bash: reads its end of the pair (its standard input) before saying ready (to see whether
-    /// anything was written early), says ready (or not), reads the secret, then waits so /proc can be inspected.
+    /// A stand-in daemon in bash: reads its end of the pair, on the descriptor its `--secret-fd` names (`$2`), before saying
+    /// ready (to see whether anything was written early), says ready (or not), reads the secret, then waits so /proc can be
+    /// inspected. (The real daemon too finds the pair where its argument says: a pair put on another descriptor fails.)
     fn stand_in(dir: &std::path::Path, say_ready: bool) -> Command {
         let script = if say_ready {
-            r#"read -t 0.4 -n 64 early; echo -n "${#early}" > "$0.early"; printf R >&0; read -n 64 got; echo -n "$got" > "$0"; sleep 30; :"#
+            r#"read -t 0.4 -n 64 early <&"$2"; echo -n "${#early}" > "$0.early"; printf R >&"$2"; read -n 64 got <&"$2"; echo -n "$got" > "$0"; sleep 30; :"#
         } else {
             // never ready: tries to read the secret anyway, after the app has given up
-            r#"sleep 1; read -t 1 -n 64 got; echo -n "${got}" > "$0"; echo -n done > "$0.end"; sleep 30"#
+            r#"sleep 1; read -t 1 -n 64 got <&"$2"; echo -n "${got}" > "$0"; echo -n done > "$0.end"; sleep 30"#
         };
         let mut cmd = Command::new("/bin/bash");
         cmd.arg("-c").arg(script).arg(dir.join("seen"));
@@ -396,7 +397,11 @@ mod tests {
         let sock = dir.join("kalango").join("cast.sock");
         // our "daemon": says ready, takes the secret, and stays without ever binding the socket
         let child = dir.join("castd-stand-in.sh");
-        std::fs::write(&child, "#!/bin/bash\nprintf R >&0\ncat >/dev/null\nexec sleep 30\n").unwrap();
+        std::fs::write(
+            &child,
+            "#!/bin/bash\n# its arguments: --socket PATH --secret-fd N\nprintf R >&\"$4\"\ncat <&\"$4\" >/dev/null\nexec sleep 30\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
         // the other process: a daemon in this test process, which takes the path a moment after the child started
         let impostor = {
