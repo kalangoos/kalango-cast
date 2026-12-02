@@ -105,6 +105,18 @@ ele se marca não despejável, então `smaps` fica fechado).
   são o estado do driver (CUDA). Os contextos GL, as texturas, os codificadores e o display EGL são todos fechados
   (`eglTerminate` pelo último usuário).
 
+### Atraso das legendas queimadas (modelo real)
+
+Medido em 2026-12-02 com o LFM3-Audio-2B (Q4_K_M, llama-server iniciado pelo app) num PipeWire privado do app (a única
+fonte é uma virtual alimentada por um trecho do LibriSpeech, CC BY 4.0), RTX 3090, `--release`, duas rodadas do e2e das
+legendas (16:9 + 9:16 + 1:1, 33,5–33,9 s, 981–985 quadros por formato, sem buracos). O atraso é o do primeiro texto novo na
+faixa do vídeo depois do começo de cada fala:
+
+- falas 2 a 4 de cada rodada: **1,13–1,24 s** (rodada 1: 1,18 / 1,24 / 1,14 s; rodada 2: 1,16 / 1,19 / 1,13 s);
+- a primeira fala da gravação: 4,1–4,2 s (o primeiro pedaço inteiro de 4 s);
+- a frase inteira de cada pedaço chega 0,11–0,24 s depois do fim do pedaço;
+- modelo frio (o primeiro texto no editor depois de ligar as legendas): 6,6–6,8 s.
+
 ## 2. Como medir
 
 Faça os testes pelo diretório de alvo persistente (`CARGO_TARGET_DIR`) e em `debug`; use `--release` só para
