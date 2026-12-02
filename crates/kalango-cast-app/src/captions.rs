@@ -506,7 +506,7 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
     let within = pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).within();
     // (its own start, not the file's: a model that could not even start is not slow)
     let out = run_within(
-        std::process::Command::new(bin)
+        closing_inherited(&mut std::process::Command::new(bin))
             .args(["--json", "transcrever"])
             .arg(&file)
             .env("LANG", locale_for(language))
@@ -547,6 +547,30 @@ fn failure_of(stderr: &[u8]) -> String {
         Some(l) => l.chars().take(200).collect(),
         None => tr("The voice model (kalango-agente) failed without saying why: the next pieces try again").to_string(),
     }
+}
+
+/// Makes `cmd`'s program start with only its standard input, output and error: every other descriptor this process
+/// holds without close-on-exec (the GTK renderer's `/dev/udmabuf`, a `memfd:lp_dma_buf`) is closed at its exec. The
+/// kalango-agente starts the model's server, which runs on and would keep them all. Steps added after this one (a
+/// script's descriptor kept open) still run after it.
+pub(crate) fn closing_inherited(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: between fork and exec only close_range, getrlimit and fcntl run (async-signal-safe, no allocation)
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) == 0 {
+                return Ok(());
+            }
+            // (a kernel before 5.11): each descriptor up to the limit
+            let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let top = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 { lim.rlim_cur.min(65_536) as i32 } else { 1024 };
+            for fd in 3..top {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+    cmd
 }
 
 /// The longest the voice model may take for one piece, however slow it has been: a piece it cannot do in that time is
@@ -1358,6 +1382,25 @@ mod tests {
         assert_eq!(failure_of(b"loading\nerro: o servidor caiu\n\n  \n"), "erro: o servidor caiu");
         let silent = failure_of(b"");
         assert!(!silent.is_empty() && silent == failure_of(b"\n \n"), "{silent}");
+    }
+
+    /// What the kalango-agente is started with: its standard descriptors only, whatever this process holds open without
+    /// close-on-exec.
+    #[test]
+    fn the_voice_model_inherits_no_descriptor() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        let f = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: dup of our own valid descriptor (without close-on-exec, as a library's might be)
+        let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(f.as_raw_fd())) };
+        let list = |cmd: &mut std::process::Command| -> Vec<String> {
+            let out = cmd.args(["-c", "ls /proc/$$/fd"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect()
+        };
+        let plain = list(&mut std::process::Command::new("/bin/sh"));
+        assert!(plain.contains(&leaky.as_raw_fd().to_string()), "(without it, the child has it: {plain:?})");
+        let fds = list(closing_inherited(&mut std::process::Command::new("/bin/sh")));
+        assert_eq!(fds, ["0", "1", "2"]);
+        drop(leaky);
     }
 
     /// A piece that is not clearly speech gets a second answer, 250 ms later, and its caption only if the two agree; a

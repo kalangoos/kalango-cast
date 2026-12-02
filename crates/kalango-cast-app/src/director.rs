@@ -122,6 +122,8 @@ fn program_command(program: &std::fs::File, bin: &Path, args: &[&str]) -> Comman
     let fd = program.as_raw_fd();
     let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
     cmd.arg0(bin).args(args);
+    // (first: the steps below run after it, and the script's descriptor is kept)
+    crate::captions::closing_inherited(&mut cmd);
     let mut head = [0u8; 4];
     let elf = program.read_at(&mut head, 0).is_ok_and(|n| n == 4) && head == *b"\x7fELF";
     if elf {
@@ -1292,6 +1294,24 @@ mod tests {
         assert!(status.success());
         let fds = std::fs::read_to_string(&out).unwrap();
         assert!(!fds.contains("memfd"), "{fds}");
+        // nor anything else this process holds without close-on-exec (the GTK renderer's /dev/udmabuf…): a program
+        // starts with 0, 1 and 2; a script with its own descriptor too (its interpreter reads it by name)
+        {
+            use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+            let null = std::fs::File::open("/dev/null").unwrap();
+            // SAFETY: dup of our own valid descriptor (without close-on-exec, as a library's might be)
+            let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(null.as_raw_fd())) };
+            let listed = |mut cmd: Command| -> Vec<String> {
+                let out = cmd.output().unwrap();
+                String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect()
+            };
+            assert_eq!(listed(program_command(&sh, Path::new("/bin/sh"), &["-c", "ls /proc/$$/fd"])), ["0", "1", "2"]);
+            let script = sealed_copy(b"#!/bin/sh\nls /proc/$$/fd\n").unwrap();
+            let fds = listed(program_command(&script, Path::new("kalango-agente"), &[]));
+            assert!(!fds.contains(&leaky.as_raw_fd().to_string()), "{fds:?}");
+            assert!(fds.len() <= 5, "0, 1, 2, the script and the interpreter's own copy of it: {fds:?}");
+            drop(leaky);
+        }
         // the mark across the boundary between two pieces
         let edge = dir.join("borda");
         let mut data = vec![b'x'; (1 << 20) - 10];
