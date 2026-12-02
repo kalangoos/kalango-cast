@@ -364,6 +364,13 @@ pub fn the_one<'c>(cameras: &'c [Camera], node: &str, shown: &str) -> Result<&'c
     }
 }
 
+/// Whether a camera node called `node` is offered now, by the registry's properties only (no device is opened, no
+/// format asked for): a camera lost during a recording that is plugged again is a new node of the same name.
+pub fn offered(node: &str) -> Result<bool, CaptureError> {
+    let (found, _) = look(false)?;
+    Ok(found.iter().any(|(f, _)| f.name == node))
+}
+
 /// The camera node of serial `serial` (resolved when the person approved camera `node`), still a camera now, or why
 /// not: gone, it is never another of the same name.
 pub fn by_serial(serial: u64, node: &str) -> Result<CameraNode, CaptureError> {

@@ -110,6 +110,7 @@ const DENY_ID: u64 = 3;
 const RESUME_ID: u64 = 4;
 const LIVE_ID: u64 = 5;
 const SWITCH_ID: u64 = 6;
+const RELINK_ID: u64 = 7;
 
 /// Where the reply to `live.start` goes (one at a time).
 type LiveReply = Arc<Mutex<Option<async_channel::Sender<Result<Value, String>>>>>;
@@ -151,6 +152,14 @@ impl EventLink {
         let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
         writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": SWITCH_ID, "method": "scene.switch", "params": {"index": index, "transition": transition}}))
             .map_err(|e| e.to_string())
+    }
+
+    /// Captures again the sources the recording lost that are back now: on this connection (what is captured is the
+    /// handler's to ask); the answer comes as `Msg::Relinked`.
+    pub fn relink(&self) -> Result<(), String> {
+        let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
+        let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
+        writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": RELINK_ID, "method": "scene.relink", "params": {}})).map_err(|e| e.to_string())
     }
 
     /// Goes live: on this connection too (sending the screen out is the person's decision, taken in this app); the
@@ -202,6 +211,10 @@ pub fn spawn_events(socket: PathBuf, tx: Sender<Msg>, secret: Arc<Mutex<Option<S
                         let Ok(line) = line else { break };
                         if let Some(r) = reply_of(&line, SWITCH_ID) {
                             let _ = tx.send_blocking(Msg::SceneSwitched(r.map(|_| ())));
+                            continue;
+                        }
+                        if let Some(r) = reply_of(&line, RELINK_ID) {
+                            let _ = tx.send_blocking(Msg::Relinked(r));
                             continue;
                         }
                         if let Some(r) = live_reply_of(&line) {

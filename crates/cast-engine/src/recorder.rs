@@ -579,6 +579,56 @@ pub struct Recorder {
     format_counters: Vec<Arc<OutputCounters>>,
 }
 
+/// How often a scene recording tries to capture again a source it lost (while one is lost).
+pub const RELINK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// While the recording runs (its capture neither halted nor gone), every [`RELINK_EVERY`] that a source is lost, the
+/// sources that are back are captured again, each in its place ([`crate::scene::SceneCapture::relink`]): a monitor
+/// plugged again, a window shown again, without the person doing anything. The thread holds the capture only while it
+/// tries, and ends by itself with the recording.
+fn watch_lost(capture: std::sync::Weak<Capture>, lost: crate::scene::LostSources) {
+    let spawned = std::thread::Builder::new().name("cast-relink".into()).spawn(move || {
+        let step = std::time::Duration::from_millis(100);
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            std::thread::sleep(step);
+            let Some(c) = capture.upgrade() else { return };
+            if c.halted.load(Ordering::Acquire) {
+                return;
+            }
+            waited += step;
+            if waited < RELINK_EVERY {
+                continue;
+            }
+            waited = std::time::Duration::ZERO;
+            if lost.now().is_empty() {
+                continue;
+            }
+            for r in relink_now(&c, false).unwrap_or_default().into_iter().filter(|r| r.back) {
+                eprintln!("{} {:?}", tr("A source the recording had lost is back in it:"), r.source);
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("{}: {e}", tr("A lost source will come back only when asked"));
+    }
+}
+
+/// Captures again the lost sources of a scene recording's capture that are back (`now`: the person asked, whatever
+/// the wait after failed tries); the wait for their first picture holds nothing (switches go on meanwhile). None: no
+/// scene is captured (any more).
+fn relink_now(capture: &Capture, now: bool) -> Option<Vec<crate::scene::Relinked>> {
+    let r = match lock(&capture.video).as_mut() {
+        Some(VideoInput::Scene(s)) => s.relink_begin(now),
+        _ => return None,
+    };
+    r.wait(crate::scene::RELINK_WAIT);
+    match lock(&capture.video).as_mut() {
+        Some(VideoInput::Scene(s)) => Some(s.relink_end(r)),
+        _ => None,
+    }
+}
+
 /// The live picture: the frame scaled down (on the GPU when the frame is there, on the CPU otherwise) into the shared
 /// region, at most [`PREVIEW_EVERY_NS`] apart and only while the app looks. Its buffers are reused.
 struct PreviewTap {
@@ -2373,18 +2423,23 @@ impl Recorder {
             }
             (audio, why)
         };
+        let audio_tracks = if audio.is_some() { targets.len() as u32 } else { 0 };
+        let capture = Arc::new(Capture {
+            video: Mutex::new(Some(video)),
+            audio: Mutex::new(audio),
+            stream: Mutex::new(stream),
+            halted: std::sync::atomic::AtomicBool::new(false),
+        });
+        if options.scene.is_some() {
+            watch_lost(Arc::downgrade(&capture), lost.clone());
+        }
         Ok(Recorder {
-            audio_tracks: if audio.is_some() { targets.len() as u32 } else { 0 },
+            audio_tracks,
             placeable,
             options,
             counters,
             output: ours.and_then(|f| f.try_clone().ok()),
-            capture: Arc::new(Capture {
-                video: Mutex::new(Some(video)),
-                audio: Mutex::new(audio),
-                stream: Mutex::new(stream),
-                halted: std::sync::atomic::AtomicBool::new(false),
-            }),
+            capture,
             mux_tx,
             mux: Some(mux),
             info,
@@ -2439,7 +2494,13 @@ impl Recorder {
         lock(&self.live).as_ref().map(|l| l.status()).unwrap_or_default()
     }
 
-    /// Pauses: frames and sound are left out until [`Recorder::resume`]; the file has no gap.
+    /// Captures again the sources the recording lost that are back now ([`crate::scene::SceneCapture::relink`]): what
+    /// became of each (none lost: empty). The recording does this by itself every [`RELINK_EVERY`] while a source is
+    /// lost; this asks now.
+    pub fn relink(&self) -> Result<Vec<crate::scene::Relinked>, String> {
+        relink_now(&self.capture, true).ok_or_else(|| tr("This recording has no scenes").into())
+    }
+
     /// Puts scene `index` of the collection on the air with `transition` (a scene recording only).
     pub fn switch_scene(&self, index: usize, transition: crate::scene::Transition) -> Result<(), String> {
         let scene = self.options.collection.get(index).ok_or_else(|| tr("No such scene in this recording").to_string())?;

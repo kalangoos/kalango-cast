@@ -377,6 +377,9 @@ pub enum Msg {
     },
     /// The daemon's answer to a scene switch.
     SceneSwitched(Result<(), String>),
+    /// The daemon's answer to "Relink" (capture again the sources the recording lost that are back): what became of
+    /// each.
+    Relinked(Result<Value, String>),
     /// The person asked to see the source before recording.
     PreviewClicked,
     /// The source or the cursor changed while the preview shows: it is asked for again (a new approval).
@@ -477,6 +480,11 @@ pub struct Model {
     /// The sources of the scene recording that were lost and not captured again (the recording goes on without them):
     /// the engine's source and what the person reads for it. Emptied as the engine's list empties.
     pub lost: Vec<(Value, String)>,
+    /// Why some of them cannot come back by themselves (a camera plugged again is a new device: it needs a new
+    /// approval), as the engine says it, by source.
+    pub lost_why: Vec<(Value, String)>,
+    /// What the last "Relink" found (said under the lost sources until the list changes).
+    pub relink_said: Option<String>,
 }
 
 /// The preview before a recording: `Off → Asking → AwaitingConsent → Asking → On`; a recording ends it (it shows
@@ -511,8 +519,18 @@ impl Default for Model {
             held: Vec::new(),
             preview_since: None,
             lost: Vec::new(),
+            lost_why: Vec::new(),
+            relink_said: None,
         }
     }
+}
+
+/// What the Studio says of sources the recording had lost that are back in it.
+fn back_text(names: &[String]) -> String {
+    sentence(match names {
+        [one] => trf("{source} is back in the recording", &[("source", one.clone())]),
+        _ => trf("{sources} are back in the recording", &[("sources", names.join(", "))]),
+    })
 }
 
 /// `s` with its first letter a capital (the daemon's name of a source, said mid-sentence, starts this one).
@@ -582,10 +600,36 @@ impl Model {
             return None;
         }
         let names: Vec<&str> = self.lost.iter().map(|(_, n)| n.as_str()).collect();
-        Some(sentence(match names.as_slice() {
+        let mut text = sentence(match names.as_slice() {
             [one] => trf("{source} was lost: the recording goes on without it", &[("source", one.to_string())]),
             _ => trf("{sources} were lost: the recording goes on without them", &[("sources", names.join(", "))]),
-        }))
+        });
+        // what happens next: back by itself when it is there again (the same monitor, the same window), unless it came
+        // back as another device than the one approved
+        let by_itself = self.lost.iter().filter(|(s, _)| !self.lost_why.iter().any(|(w, _)| w == s)).count();
+        if by_itself > 0 {
+            text.push_str(". ");
+            text.push_str(if by_itself == 1 && names.len() == 1 {
+                tr("It comes back into the recording by itself as soon as it is there again (Relink tries now)")
+            } else {
+                tr("Each comes back into the recording by itself as soon as it is there again (Relink tries now)")
+            });
+        }
+        for (_, why) in &self.lost_why {
+            text.push_str(". ");
+            text.push_str(why);
+        }
+        if let Some(said) = &self.relink_said {
+            text.push_str(". ");
+            text.push_str(said);
+        }
+        text.push('.');
+        Some(text)
+    }
+
+    /// Whether a lost source may come back by itself or by "Relink" (one that needs a new approval does not).
+    pub fn can_relink(&self) -> bool {
+        self.phase == Phase::Recording && self.lost.iter().any(|(s, _)| !self.lost_why.iter().any(|(w, _)| w == s))
     }
 
     /// What the person reads for an engine's source the recording lost (when the daemon's own words did not come).
@@ -697,6 +741,28 @@ impl Model {
                 }
             }
             Msg::SceneSwitched(Err(why)) => self.notice = Some(why),
+            Msg::Relinked(Err(why)) => self.relink_said = Some(why),
+            Msg::Relinked(Ok(v)) => {
+                let list = v["relinked"].as_array().cloned().unwrap_or_default();
+                let name = |src: &Value| self.lost.iter().find(|(s, _)| s == src).map(|(_, n)| n.clone()).unwrap_or_else(|| self.lost_name(src));
+                let back: Vec<String> = list.iter().filter(|r| r["back"].as_bool() == Some(true)).map(|r| name(&r["source"])).collect();
+                let missing: Vec<String> = list
+                    .iter()
+                    .filter(|r| r["back"].as_bool() != Some(true) && r["needs_approval"].as_bool() != Some(true))
+                    .map(|r| name(&r["source"]))
+                    .collect();
+                let mut said = Vec::new();
+                if !back.is_empty() {
+                    said.push(back_text(&back));
+                }
+                if !missing.is_empty() {
+                    said.push(sentence(match missing.as_slice() {
+                        [one] => trf("{source} is not there yet", &[("source", one.clone())]),
+                        _ => trf("{sources} are not there yet", &[("sources", missing.join(", "))]),
+                    }));
+                }
+                self.relink_said = (!said.is_empty()).then(|| said.join(". "));
+            }
             Msg::SceneSwitched(Ok(())) => {}
             Msg::PreviewClicked => {
                 if self.can_preview() {
@@ -759,6 +825,8 @@ impl Model {
                     self.started_at = Some(at);
                     self.own_request = None;
                     self.lost.clear();
+                    self.lost_why.clear();
+                    self.relink_said = None;
                     self.stats = Stats::from_json(&status);
                     // the sound was asked for and could not start: say so while the video records
                     self.notice = status["audio_error"].as_str().map(str::to_string);
@@ -933,8 +1001,14 @@ impl Model {
                         self.notice = Some(tr("The recording ended outside this app.").to_string());
                     } else {
                         self.stats = Stats::from_json(&v);
-                        // the engine's list of lost sources: what it no longer lists was captured again
+                        // the engine's list of lost sources: what it no longer lists was captured again (said)
                         if let Some(list) = v["lost_sources"].as_array() {
+                            let back: Vec<String> =
+                                self.lost.iter().filter(|(s, _)| !list.iter().any(|l| l["source"] == *s)).map(|(_, n)| n.clone()).collect();
+                            if !back.is_empty() {
+                                self.notice = Some(back_text(&back));
+                                self.relink_said = None;
+                            }
                             self.lost.retain(|(s, _)| list.iter().any(|l| l["source"] == *s));
                             for l in list {
                                 if !self.lost.iter().any(|(s, _)| *s == l["source"]) {
@@ -942,6 +1016,11 @@ impl Model {
                                     self.lost.push((l["source"].clone(), name));
                                 }
                             }
+                            self.lost_why = list
+                                .iter()
+                                .filter(|l| l["needs_approval"].as_bool() == Some(true))
+                                .map(|l| (l["source"].clone(), cast_core::text::escape_unsafe(l["error"].as_str().unwrap_or("").trim())))
+                                .collect();
                         }
                     }
                 }
@@ -1394,11 +1473,27 @@ mod tests {
         m.update(Msg::Started { at: t0, status: json!({}) });
         // the daemon's event names it (its words, made safe)
         m.update(Msg::SourceLost { source: json!({"kind": "window", "id": 7}), what: "janela 7 (\"org.example.Editor\": \"Doc\")".into() });
+        // what happens next is said too: it comes back by itself (Relink tries now)
+        let by_itself = |base: String, several: bool| {
+            let next = if several {
+                tr("Each comes back into the recording by itself as soon as it is there again (Relink tries now)")
+            } else {
+                tr("It comes back into the recording by itself as soon as it is there again (Relink tries now)")
+            };
+            format!("{base}. {next}.")
+        };
         let one = m.lost_text().expect("said");
         assert_eq!(
             one,
-            sentence(trf("{source} was lost: the recording goes on without it", &[("source", "janela 7 (\"org.example.Editor\": \"Doc\")".into())]))
+            by_itself(
+                sentence(trf(
+                    "{source} was lost: the recording goes on without it",
+                    &[("source", "janela 7 (\"org.example.Editor\": \"Doc\")".into())]
+                )),
+                false
+            )
         );
+        assert!(m.can_relink());
         assert!(one.starts_with("Janela 7"), "a sentence starts with a capital: {one}");
         // the status lists it and one the app did not hear of (named from the sources it knows)
         let both = json!({"recording": true, "lost_sources": [
@@ -1411,14 +1506,36 @@ mod tests {
         assert!(two.contains("Janela 7") && two.contains(&trf("Camera {name} (from a program)", &[("name", "OBS".into())])), "{two}");
         assert_eq!(
             two,
-            sentence(trf(
-                "{sources} were lost: the recording goes on without them",
-                &[("sources", m.lost.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>().join(", "))]
-            ))
+            by_itself(
+                sentence(trf(
+                    "{sources} were lost: the recording goes on without them",
+                    &[("sources", m.lost.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>().join(", "))]
+                )),
+                true
+            )
         );
-        // the window captured again (a switch): only the camera is said
+        // "Relink": what it found is said under them
+        m.update(Msg::Relinked(Ok(json!({"relinked": [{"source": {"kind": "window", "id": 7}, "back": false}]}))));
+        assert!(m.lost_text().unwrap().ends_with(&format!(
+            "{}.",
+            sentence(trf("{source} is not there yet", &[("source", "janela 7 (\"org.example.Editor\": \"Doc\")".into())]))
+        )));
+        // the window captured again (by itself, or a switch): said back, only the camera is said lost
         m.update(Msg::Status(json!({"recording": true, "lost_sources": [{"source": {"kind": "camera", "node": "obs-cam"}, "error": "gone"}]})));
         assert_eq!(m.lost.len(), 1);
+        assert_eq!(
+            m.notice,
+            Some(sentence(trf("{source} is back in the recording", &[("source", "janela 7 (\"org.example.Editor\": \"Doc\")".into())])))
+        );
+        assert!(m.relink_said.is_none(), "the list changed: the old answer goes");
+        // the camera plugged again is a new device: the engine says why it does not come back, Relink is not offered
+        let why = "The camera obs-cam came back as a new device";
+        m.update(Msg::Status(
+            json!({"recording": true, "lost_sources": [{"source": {"kind": "camera", "node": "obs-cam"}, "error": why, "needs_approval": true}]}),
+        ));
+        let cam = m.lost_text().unwrap();
+        assert!(cam.contains(why) && !cam.contains(tr("Relink")), "{cam}");
+        assert!(!m.can_relink());
         // a status without the field (an older engine) changes nothing; an empty list clears it
         m.update(Msg::Status(json!({"recording": true})));
         assert_eq!(m.lost.len(), 1);
@@ -1428,10 +1545,10 @@ mod tests {
         m.update(Msg::SourceLost { source: json!({"kind": "monitor", "connector": "DP-1"}), what: String::new() });
         assert_eq!(
             m.lost_text(),
-            Some(sentence(trf(
-                "{source} was lost: the recording goes on without it",
-                &[("source", trf("Screen {name}", &[("name", "DP-1".into())]))]
-            )))
+            Some(by_itself(
+                sentence(trf("{source} was lost: the recording goes on without it", &[("source", trf("Screen {name}", &[("name", "DP-1".into())]))])),
+                false
+            ))
         );
         m.update(Msg::StopClicked);
         assert_eq!(m.lost_text(), None, "only while it records");

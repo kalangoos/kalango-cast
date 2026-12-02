@@ -374,6 +374,10 @@ pub trait Running: Send {
     fn live_status(&self) -> Vec<crate::live::DestStatus> {
         Vec::new()
     }
+    /// Captures again the sources the recording lost that are back now: what became of each.
+    fn relink(&self) -> Result<Vec<crate::scene::Relinked>, String> {
+        Err(tr("This recording has no scenes").into())
+    }
     /// Puts scene `index` of the recording's collection on the air.
     fn switch_scene(&self, _index: usize, _transition: crate::scene::Transition) -> Result<(), String> {
         Err(tr("This recording has no scenes").into())
@@ -391,6 +395,9 @@ impl Running for Recorder {
     }
     fn switch_scene(&self, index: usize, transition: crate::scene::Transition) -> Result<(), String> {
         Recorder::switch_scene(self, index, transition)
+    }
+    fn relink(&self) -> Result<Vec<crate::scene::Relinked>, String> {
+        Recorder::relink(self)
     }
     fn refresh_picture(&self, path: &std::path::Path) -> Result<usize, String> {
         Recorder::refresh_picture(self, path)
@@ -2520,6 +2527,16 @@ impl Daemon {
                     _ => Err(app(tr("No recording is running").into())),
                 }
             }
+            "scene.relink" => {
+                // what is captured changes (within what the person approved, held to the same identity): only the
+                // registered handler (the app the person uses) asks it
+                self.may_switch(ctx)?;
+                let slot = lock(&self.core.slot);
+                match &*slot {
+                    Slot::Running { rec, .. } => Ok(json!({"relinked": rec.relink().map_err(app)?})),
+                    _ => Err(app(tr("No recording is running").into())),
+                }
+            }
             "record.pause" | "record.resume" => {
                 // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
                 // the registered handler (the app the person uses) may take it, never another program of the user
@@ -2895,6 +2912,9 @@ mod tests {
     }
 
     impl Running for Fake {
+        fn relink(&self) -> Result<Vec<crate::scene::Relinked>, String> {
+            Ok(vec![crate::scene::Relinked { source: Source::Monitor { connector: "DP-1".into() }, back: true, error: None, needs_approval: false }])
+        }
         fn switch_scene(&self, index: usize, transition: crate::scene::Transition) -> Result<(), String> {
             if index > 2 {
                 return Err("no such scene".into());
@@ -3593,6 +3613,12 @@ mod tests {
         assert_eq!(call_from(&d, &ui, "scene.switch", json!({}))["error"]["code"], -32602);
         assert_eq!(call_from(&d, &ui, "scene.switch", json!({"index": 1, "transition": {"kind": "spin"}}))["error"]["code"], -32602);
         assert_eq!(switches.lock().unwrap().len(), 2);
+        // capturing again the sources it lost: the same rule (the person's app only), and what came of it is said
+        assert_eq!(call_from(&d, &other, "scene.relink", json!({}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call(&d, "scene.relink", json!({}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call_from(&d, &ui, "scene.relink", json!({}))["result"]["relinked"][0]["back"], true);
+        *lock(&d.core.slot) = Slot::Idle;
+        assert_eq!(call_from(&d, &ui, "scene.relink", json!({}))["error"]["message"], tr("No recording is running"));
     }
 
     #[test]

@@ -64,6 +64,7 @@ pub(crate) struct Widgets {
     pub(crate) banner_box: gtk::Box,
     pub(crate) banner_label: gtk::Label,
     pub(crate) banner_dismiss: gtk::Button,
+    pub(crate) banner_relink: gtk::Button,
     pub(crate) profile_btns: Vec<(Profile, gtk::ToggleButton)>,
     /// The collection's scenes (rebuilt from `scenes`), its "+", and the collection's and transition's choices.
     pub(crate) scene_list: gtk::Box,
@@ -430,6 +431,12 @@ impl App {
         self.w.record_btn.connect_clicked(move |_| app.on_record_clicked());
         let app = self.clone();
         self.w.banner_dismiss.connect_clicked(move |_| app.dispatch(Msg::DismissError));
+        let app = self.clone();
+        self.w.banner_relink.connect_clicked(move |_| {
+            if let Err(e) = app.link.relink() {
+                app.dispatch(Msg::Relinked(Err(e)));
+            }
+        });
         for (p, b) in &self.w.profile_btns {
             let (app, p) = (self.clone(), *p);
             b.connect_toggled(move |b| {
@@ -1437,6 +1444,7 @@ impl App {
             w.banner_box.remove_css_class("error");
         }
         w.banner_dismiss.set_visible(error);
+        w.banner_relink.set_visible(!error && m.lost_text().is_some() && m.can_relink());
         w.banner.set_reveal_child(text.is_some());
     }
 

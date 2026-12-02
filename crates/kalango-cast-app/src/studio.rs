@@ -674,12 +674,16 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     banner_label.set_max_width_chars(1);
     line_height(&banner_label, 15);
     let banner_dismiss = gtk::Button::builder().label(tr("Got it")).css_classes(["banner-ok"]).valign(gtk::Align::Start).build();
+    // a source the recording lost: try to capture it again now (it also comes back by itself)
+    let banner_relink = gtk::Button::builder().label(tr("Relink")).css_classes(["banner-ok"]).valign(gtk::Align::Start).visible(false).build();
+    banner_relink.set_tooltip_text(Some(tr("Capture again now the lost sources that are back (the same monitor, the same window)")));
     let banner_box = hbox(10);
     banner_box.add_css_class("banner");
     let banner_icon = icon("alert", 16, &["banner-icon"]);
     banner_icon.set_valign(gtk::Align::Start);
     banner_box.append(&banner_icon);
     banner_box.append(&banner_label);
+    banner_box.append(&banner_relink);
     banner_box.append(&banner_dismiss);
     let banner = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_box).build();
 
@@ -1367,6 +1371,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         banner_box,
         banner_label,
         banner_dismiss,
+        banner_relink,
         profile_btns,
         scene_list,
         add_scene: add_scene.clone(),

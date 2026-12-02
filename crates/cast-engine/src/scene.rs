@@ -398,6 +398,7 @@ struct LayerShared {
     ready: Option<Fence>,
     reading: Option<usize>,
     released: [Option<Fence>; 3],
+    /// Frames its capture handed (a picture counts as one: it is there once read).
     frames: u64,
     /// A picture's pixels, until the compositor uploads them (into `bufs[0]`, then its `front` for good).
     picture: Option<cast_core::picture::Picture>,
@@ -419,8 +420,58 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct LostSource {
     /// The source as it is captured (an area's monitor, for an area: one capture serves the monitor and its areas).
     pub source: Source,
-    /// Why, as the capture says it.
+    /// Why, as the capture says it (or why it cannot come back by itself).
     pub error: String,
+    /// It is back, but as another device than the one the person approved (a camera plugged again is a new node): it
+    /// is not captured again without a new approval.
+    #[serde(skip_serializing_if = "is_false")]
+    pub needs_approval: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// How long a relink waits for the first picture of a source captured again.
+pub const RELINK_WAIT: Duration = Duration::from_millis(1500);
+/// How long a source captured again in vain waits before it is tried again by itself (doubled each time, at most
+/// [`RELINK_BACKOFF_MAX`]: a source back after a few seconds is not kept waiting long).
+const RELINK_BACKOFF: Duration = Duration::from_secs(2);
+const RELINK_BACKOFF_MAX: Duration = Duration::from_secs(8);
+
+/// A relink under way ([`SceneCapture::relink_begin`]): the sources captured anew, each waiting for its first picture,
+/// and what is already known of the others.
+pub struct Relinking {
+    tried: Vec<(usize, Arc<Mutex<LayerShared>>)>,
+    done: Vec<Relinked>,
+}
+
+impl Relinking {
+    /// Waits (at most `max`) until every source captured anew sent its first picture or was lost again. Holds nothing
+    /// of the capture: it runs while switches and the compositor go on.
+    pub fn wait(&self, max: Duration) {
+        let until = std::time::Instant::now() + max;
+        while self.tried.iter().any(|(_, sh)| {
+            let l = lock(sh);
+            l.frames == 0 && !l.lost
+        }) && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// What [`SceneCapture::relink`] did with a source the recording had lost.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Relinked {
+    pub source: Source,
+    /// Captured again: back in the recording.
+    pub back: bool,
+    /// Why not (None: it is not there yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub needs_approval: bool,
 }
 
 /// Who is told at once that a scene's source was lost (the daemon: an event for the person's app). Its `Debug` says
@@ -466,6 +517,13 @@ impl LostSources {
     /// `source` is captured again.
     fn found(&self, source: &Source) {
         lock(&self.list).retain(|o| &o.source != source);
+    }
+
+    /// Why `source`, still lost, cannot come back by itself now (nobody is told again: the status says it).
+    fn note(&self, source: &Source, error: String, needs_approval: bool) {
+        if let Some(l) = lock(&self.list).iter_mut().find(|l| &l.source == source) {
+            (l.error, l.needs_approval) = (error, needs_approval);
+        }
     }
 }
 
@@ -514,7 +572,7 @@ impl LayerSink {
 fn lose_layer(shared: &Mutex<LayerShared>, lost: &LostSources, source: &Source, why: &str) {
     lock(shared).lost = true;
     eprintln!("{} {source:?}: {why}", tr("A source of the scene was lost, the recording goes on without it:"));
-    lost.lose(LostSource { source: source.clone(), error: why.to_string() });
+    lost.lose(LostSource { source: source.clone(), error: why.to_string(), needs_approval: false });
 }
 
 impl VideoSink for LayerSink {
@@ -700,6 +758,10 @@ struct Slot {
     /// The source as it is captured (an area's monitor).
     source: Source,
     feed: Option<Feed>,
+    /// Lost, captured again in vain this many times in a row: the next try by itself waits until `retry_at` (longer
+    /// each time), so a source that keeps failing is not captured again and again.
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
 }
 
 /// How the background blur of one source goes (`record.status`).
@@ -1058,8 +1120,14 @@ impl SceneCapture {
         if self.slots[i].feed.is_some() && !self.slot_lost(i) {
             return Ok(i);
         }
+        let was_lost = self.slot_lost(i);
         match self.recapture(i) {
-            Ok(()) => Ok(i),
+            Ok(()) => {
+                if was_lost {
+                    self.lost.found(&self.slots[i].source);
+                }
+                Ok(i)
+            }
             Err(e) if self.slot_lost(i) => {
                 eprintln!("{} {:?}: {e}", tr("A source of the scene was lost, the recording goes on without it:"), self.slots[i].source);
                 Ok(i)
@@ -1074,8 +1142,9 @@ impl SceneCapture {
     }
 
     /// Stops slot `i`'s feed (a capture's thread is waited for) and lets go of everything it held: its textures and
-    /// fences go to the compositor to delete, its segmentation worker is told to stop.
-    fn stop_slot(&mut self, i: usize) {
+    /// fences go to the compositor to delete; its segmentation worker is told to stop too unless it is captured again
+    /// at once (`and_workers` false: the new capture feeds the same one).
+    fn stop_slot(&mut self, i: usize, and_workers: bool) {
         if let Some(f) = self.slots[i].feed.take() {
             f.stop();
         }
@@ -1102,6 +1171,9 @@ impl SceneCapture {
             l.seg = None;
             l.retired = true;
         }
+        if !and_workers {
+            return;
+        }
         let mut workers = Vec::new();
         for list in [&mut self.blurring, &mut self.parked] {
             while let Some(k) = list.iter().position(|(s, _)| *s == i) {
@@ -1115,10 +1187,10 @@ impl SceneCapture {
     }
 
     /// Captures slot `i`'s source anew in the same slot (its feed stopped or ended on its own: let go first), under the
-    /// same checks as at the start. A lost source captured again leaves the lost list.
+    /// same checks as at the start. A lost source stays listed: the caller says when it is back.
     fn recapture(&mut self, i: usize) -> Result<(), String> {
         let was_lost = self.slot_lost(i);
-        self.stop_slot(i);
+        self.stop_slot(i, false);
         let source = self.slots[i].source.clone();
         let Some(sh) = lock(&self.shared).get(i).cloned() else { return Err(tr("No such source").into()) };
         {
@@ -1130,8 +1202,9 @@ impl SceneCapture {
         match self.start_feed(&source, &sh) {
             Ok(feed) => {
                 self.slots[i].feed = Some(feed);
-                if was_lost {
-                    self.lost.found(&source);
+                // a layer on the air blurs it: its segmentation is fed by the new capture
+                if let Some((_, w)) = self.blurring.iter().find(|(s, _)| *s == i) {
+                    lock(&sh).seg = Some(w.seg.clone());
                 }
                 Ok(())
             }
@@ -1151,7 +1224,7 @@ impl SceneCapture {
         // the compositor's list and ours keep the same indexes
         let mut shared = lock(&self.shared);
         shared.push(sh);
-        self.slots.push(Slot { key, source: captured, feed: Some(feed) });
+        self.slots.push(Slot { key, source: captured, feed: Some(feed), failures: 0, retry_at: None });
         Ok(self.slots.len() - 1)
     }
 
@@ -1160,7 +1233,9 @@ impl SceneCapture {
     fn start_feed(&self, captured: &Source, sh: &Arc<Mutex<LayerShared>>) -> Result<Feed, String> {
         if let Source::Image { path } = captured {
             let picture = cast_core::picture::load(path)?;
-            lock(sh).picture = Some(picture);
+            let mut l = lock(sh);
+            l.picture = Some(picture);
+            l.frames = 1;
             return Ok(Feed::Picture);
         }
         let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
@@ -1245,8 +1320,113 @@ impl SceneCapture {
             if used.contains(&i) || self.slots[i].feed.is_none() || self.kept.contains(&self.slots[i].key) {
                 continue;
             }
-            self.stop_slot(i);
+            self.stop_slot(i, true);
         }
+    }
+
+    /// Captures again the sources this recording lost that are back now, each in its place in the scenes (the same
+    /// slot), under the same checks as at the start: a monitor by its connector, a window by its id while it is still
+    /// the approved app's, a camera by the very node approved (a camera plugged again is a new node: it is not
+    /// captured, and is listed as needing a new approval). A source is back once its first picture came
+    /// ([`RELINK_WAIT`] at most); one that does not send one is let go again and stays lost. See
+    /// [`SceneCapture::relink_begin`] for the steps (the wait needs no hold on the capture).
+    pub fn relink(&mut self) -> Vec<Relinked> {
+        let r = self.relink_begin(true);
+        r.wait(RELINK_WAIT);
+        self.relink_end(r)
+    }
+
+    /// The first step of a relink: the compositor and PipeWire are asked first, once, which of the lost sources are
+    /// there now (one still missing costs no capture attempt), and those are captured anew. Unless `now` (the person
+    /// asked), a source whose last tries failed is tried again only once its wait is over (2 s, 4 s, then 8 s).
+    pub fn relink_begin(&mut self, now: bool) -> Relinking {
+        let at = std::time::Instant::now();
+        let lost: Vec<usize> =
+            (0..self.slots.len()).filter(|&i| self.slot_lost(i) && (now || self.slots[i].retry_at.is_none_or(|t| t <= at))).collect();
+        let mut out = Relinking { tried: Vec::new(), done: Vec::new() };
+        if lost.is_empty() {
+            return out;
+        }
+        let screens = lost
+            .iter()
+            .any(|&i| matches!(self.slots[i].source, Source::Monitor { .. } | Source::Window { .. }))
+            .then(|| ScreenCast::connect(self.dbus_address.as_deref()).and_then(|c| c.sources()).ok())
+            .flatten();
+        for i in lost {
+            let source = self.slots[i].source.clone();
+            let there = match &source {
+                Source::Monitor { connector } => screens.as_ref().is_some_and(|s| s.monitors.iter().any(|m| &m.connector == connector)),
+                Source::Window { id } => screens.as_ref().is_some_and(|s| s.windows.iter().any(|w| w.id == *id)),
+                Source::Camera { node } => cast_capture::cameras::offered(node).unwrap_or(false),
+                _ => true,
+            };
+            if !there {
+                out.done.push(Relinked { source, back: false, error: None, needs_approval: false });
+                continue;
+            }
+            match self.recapture(i) {
+                Ok(()) => {
+                    let sh = lock(&self.shared)[i].clone();
+                    out.tried.push((i, sh));
+                }
+                Err(e) => {
+                    // a camera of that name that is not the node approved: plugged again, a new device
+                    let (error, needs_approval) = match &source {
+                        Source::Camera { node } => (
+                            trf(
+                                "The camera {name} came back as a new device: it needs your approval again (stop and record again to use it)",
+                                &[("name", node.clone())],
+                            ),
+                            true,
+                        ),
+                        _ => (e, false),
+                    };
+                    self.lost.note(&source, error.clone(), needs_approval);
+                    self.failed_again(i);
+                    out.done.push(Relinked { source, back: false, error: Some(error), needs_approval });
+                }
+            }
+        }
+        out
+    }
+
+    /// The last step of a relink: a source captured anew that sent its first picture is back (it leaves the lost
+    /// list); one that did not, or that was lost again, is let go again and stays lost.
+    pub fn relink_end(&mut self, r: Relinking) -> Vec<Relinked> {
+        let mut out = r.done;
+        for (i, sh) in r.tried {
+            let source = self.slots[i].source.clone();
+            let (frames, lost_again) = {
+                let l = lock(&sh);
+                (l.frames, l.lost)
+            };
+            if frames > 0 && !lost_again {
+                self.slots[i].failures = 0;
+                self.slots[i].retry_at = None;
+                self.lost.found(&source);
+                out.push(Relinked { source, back: true, error: None, needs_approval: false });
+                continue;
+            }
+            let why = if lost_again {
+                self.lost.now().into_iter().find(|l| l.source == source).map(|l| l.error).unwrap_or_default()
+            } else {
+                tr("It is listed again but sent no picture").to_string()
+            };
+            self.stop_slot(i, false);
+            lock(&sh).lost = true;
+            self.lost.note(&source, why.clone(), false);
+            self.failed_again(i);
+            out.push(Relinked { source, back: false, error: Some(why), needs_approval: false });
+        }
+        out
+    }
+
+    /// Slot `i` was captured again in vain: its next try by itself waits longer.
+    fn failed_again(&mut self, i: usize) {
+        let s = &mut self.slots[i];
+        s.failures = s.failures.saturating_add(1);
+        let wait = RELINK_BACKOFF.saturating_mul(1 << (s.failures - 1).min(2)).min(RELINK_BACKOFF_MAX);
+        s.retry_at = Some(std::time::Instant::now() + wait);
     }
 
     /// Whether a layer's capture hands DMA-BUF frames.
@@ -2345,6 +2525,32 @@ mod tests {
         let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
         assert_eq!(px(&canvas, 48), (0, 255), "nothing of the lost layer");
         assert_eq!(lost.now().len(), 1);
+        // back (here: the file is there): relinked in its place without a switch, out of the list
+        let r = capture.relink();
+        assert_eq!(r, vec![Relinked { source: blue_source.clone(), back: true, error: None, needs_approval: false }]);
+        assert!(lost.now().is_empty());
+        let canvas = canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
+        assert_eq!(px(&canvas, 48), (255, 0), "blue again, in its place");
+        assert_eq!(capture.slots.len(), 2);
+        assert!(capture.relink().is_empty(), "nothing lost: nothing to do");
+        // lost again; captured anew but no picture comes (a stream that does not start): let go again, still lost,
+        // and not tried again by itself before its wait is over (the person's Relink tries at once)
+        lose_layer(&sh, &lost, &blue_source, "the stream was disconnected");
+        let r = capture.relink_begin(false);
+        lock(&sh).frames = 0;
+        let r = capture.relink_end(r);
+        assert_eq!(r.len(), 1);
+        assert!(!r[0].back && r[0].error.as_deref() == Some(tr("It is listed again but sent no picture")), "{r:?}");
+        assert!(capture.slot_lost(1) && capture.slots[1].feed.is_none(), "let go again");
+        assert_eq!(lost.now().len(), 1, "still lost");
+        assert_eq!(capture.slots[1].failures, 1);
+        assert!(capture.relink_begin(false).tried.is_empty(), "waits before it tries by itself again");
+        let r = capture.relink_begin(true);
+        assert_eq!(r.tried.len(), 1, "the person's Relink tries at once");
+        lock(&sh).frames = 0;
+        capture.relink_end(r);
+        assert_eq!(capture.slots[1].failures, 2, "a longer wait each time");
+        canvas_after(&capture, &out, capture.frames.load(Ordering::Relaxed));
         // a switch to a scene that shows it: captured anew in its slot (the dead one let go, its texture with it),
         // drawn again, no longer lost
         capture.switch(&scene, Transition::Cut).unwrap();
@@ -2567,11 +2773,23 @@ mod tests {
         lose_layer(&Mutex::new(LayerShared::default()), &lost, &window, "closed");
         assert_eq!(
             lost.now(),
-            vec![LostSource { source: monitor.clone(), error: "gone".into() }, LostSource { source: window.clone(), error: "closed".into() }]
+            vec![
+                LostSource { source: monitor.clone(), error: "gone".into(), needs_approval: false },
+                LostSource { source: window.clone(), error: "closed".into(), needs_approval: false }
+            ]
         );
         assert_eq!(lock(&told).len(), 3, "each loss told at once");
         lost.found(&window);
-        assert_eq!(lost.now(), vec![LostSource { source: monitor, error: "gone".into() }]);
+        assert_eq!(lost.now(), vec![LostSource { source: monitor.clone(), error: "gone".into(), needs_approval: false }]);
+        // why it cannot come back by itself: noted, nobody told again
+        lost.note(&monitor, "a new device".into(), true);
+        assert_eq!(lost.now()[0].error, "a new device");
+        assert!(lost.now()[0].needs_approval);
+        assert_eq!(lock(&told).len(), 3);
+        assert_eq!(
+            serde_json::to_value(&lost.now()[0]).unwrap(),
+            json!({"source": {"kind": "monitor", "connector": "DP-1"}, "error": "a new device", "needs_approval": true})
+        );
         // what the status and the event say of it
         assert_eq!(
             serde_json::to_value(&lock(&told)[0]).unwrap(),
