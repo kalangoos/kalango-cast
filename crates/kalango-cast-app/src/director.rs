@@ -473,10 +473,7 @@ fn off_note() -> &'static str {
 /// While it looks (`pending`), what is said is kept; then `after(true)` (it is on: the judging starts) or
 /// `after(false)` (it stays off: what was kept is dropped).
 fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label, turning: &Rc<Turning>, after: &After) {
-    // this pick is the latest: a check still running for an earlier one decides nothing
-    let me = turning.latest.get().wrapping_add(1);
-    turning.latest.set(me);
-    turning.pending.set(false);
+    let me = turning.pick();
     if level == Autonomy::Manual {
         select(Autonomy::Manual);
         note.set_label(off_note());
@@ -490,11 +487,10 @@ fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label, tu
     let decided = {
         let (select, note, turning, after) = (select.clone(), note.clone(), turning.clone(), after.clone());
         move |yes: bool| {
-            if turning.latest.get() != me {
+            if !turning.decides(me) {
                 // the person picked another level meanwhile (Manual, another one): theirs stands
                 return;
             }
-            turning.pending.set(false);
             if yes {
                 select(level);
                 note.set_label("");
@@ -510,7 +506,7 @@ fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label, tu
     };
     // looked at off the GTK thread every time a level is picked (a program that was found without the command and was
     // updated since is seen: its file changed); what is said while it looks is kept (the person turned it on)
-    turning.pending.set(true);
+    turning.looking(me);
     note.set_label(tr("Looking at the local model (kalango-agente)…"));
     off_thread(move || director_support(&bin), decided);
 }
@@ -521,6 +517,39 @@ fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label, tu
 struct Turning {
     pending: Cell<bool>,
     latest: Cell<u64>,
+}
+
+impl Turning {
+    /// A level is picked: its number. It is the latest pick: a check still running for an earlier one decides nothing,
+    /// and what is said is no more kept for it.
+    fn pick(&self) -> u64 {
+        let me = self.latest.get().wrapping_add(1);
+        self.latest.set(me);
+        self.pending.set(false);
+        me
+    }
+
+    /// The check for pick `me` starts: what is said meanwhile is kept (the person turned it on).
+    fn looking(&self, me: u64) {
+        if self.latest.get() == me {
+            self.pending.set(true);
+        }
+    }
+
+    /// The check for pick `me` answered: whether its answer decides (it is still the latest pick).
+    fn decides(&self, me: u64) -> bool {
+        let latest = self.latest.get() == me;
+        if latest {
+            self.pending.set(false);
+        }
+        latest
+    }
+
+    /// Whether a line heard now is kept: the page is still shown (`alive`), and the Director is on (`level`) or being
+    /// turned on.
+    fn keeps_lines(&self, alive: bool, level: Autonomy) -> bool {
+        alive && (level != Autonomy::Manual || self.pending.get())
+    }
 }
 
 /// What happens once the Director was found on or off.
@@ -896,7 +925,7 @@ pub fn page() -> gtk::Box {
         let (done, no_done, autonomy, turning, alive) = (done.clone(), no_done.clone(), autonomy.clone(), turning.clone(), alive.clone());
         crate::captions::on_line(move |id, recording, at, text| {
             // off (and not being turned on), or the page is gone: what is said is not even kept
-            if alive.upgrade().is_none() || (autonomy.get() == Autonomy::Manual && !turning.pending.get()) {
+            if !turning.keeps_lines(alive.upgrade().is_some(), autonomy.get()) {
                 return;
             }
             {
@@ -1494,6 +1523,33 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    /// Only the latest pick decides (no display needed): "Proposes" then "Manual" before the look answers stays off and
+    /// keeps nothing; a page that is gone keeps nothing.
+    #[test]
+    fn only_the_latest_pick_decides() {
+        let t = Turning::default();
+        let proposes = t.pick();
+        t.looking(proposes);
+        assert!(t.keeps_lines(true, Autonomy::Manual), "being turned on: what is said is kept");
+        let manual = t.pick();
+        assert!(!t.keeps_lines(true, Autonomy::Manual), "Manual picked: nothing is kept any more");
+        assert!(!t.decides(proposes), "the late look of Proposes decides nothing");
+        assert!(!t.keeps_lines(true, Autonomy::Manual));
+        let _ = manual;
+        // a new pick that is the latest decides, and then nothing is pending
+        let acts = t.pick();
+        t.looking(acts);
+        assert!(t.decides(acts));
+        assert!(!t.keeps_lines(true, Autonomy::Manual), "decided off: nothing kept");
+        assert!(t.keeps_lines(true, Autonomy::Acts));
+        assert!(!t.keeps_lines(false, Autonomy::Acts), "the page is gone");
+        // a look that starts after a newer pick does not make it pending
+        let old = t.pick();
+        let _new = t.pick();
+        t.looking(old);
+        assert!(!t.keeps_lines(true, Autonomy::Manual));
     }
 
     #[test]
