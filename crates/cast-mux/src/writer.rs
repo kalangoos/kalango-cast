@@ -456,6 +456,19 @@ impl Writer {
         let first_audio = self.tracks.iter().position(|t| !t.video).unwrap_or(self.tracks.len());
         let Some(t) = self.tracks.get_mut(first_audio + index) else { return Ok(()) };
         let at = if t.count == 0 { ns_to_ticks(pts_ns, AUDIO_TIMESCALE) } else { t.end_ticks };
+        // sound that starts late (the desktop's came 9 s in) is preceded by silent packets from the recording's start,
+        // so the track starts at it as the video does: players add a track's late start to its length (37.47 s read as
+        // 46.56: round 28). A 20 ms CELT packet with an empty frame (its TOC byte only, stereo as the sound) is silence.
+        let video = self.tracks.iter().any(|t| t.video);
+        let t = &mut self.tracks[first_audio + index];
+        if t.count == 0 && video && duration == 960 && at >= 960 {
+            let silence = [0xf8 | data.first().map_or(0, |toc| toc & 0x04)];
+            let mut from = at % 960;
+            while from < at {
+                t.push(from, 960, FLAGS_SYNC, &silence);
+                from += 960;
+            }
+        }
         t.push(at, duration, FLAGS_SYNC, data);
         if self.video_index().is_none() {
             // no video to cut fragments on keyframes: cut on time

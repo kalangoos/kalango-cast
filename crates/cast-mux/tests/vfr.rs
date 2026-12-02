@@ -284,3 +284,45 @@ fn a_late_first_frame_is_recovered_in_full() {
         }
     }
 }
+
+/// Sound that starts late (the desktop's came 9 s in): silent packets precede it from the start, so both tracks start
+/// at 0 and a player reads the recording's length (round 28: 37.47 s read as 46.56).
+#[test]
+fn late_sound_starts_with_the_recording() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vfr").join("late-sound.mp4");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let config = Config {
+        video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
+        audio: vec![AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }],
+        fragment_ns: 2_000_000_000,
+        sync: false,
+    };
+    let mut w = Writer::create(&path, &config, false).unwrap();
+    let mut sample = Vec::new();
+    let mut audio_at = 9_110_333_333u64;
+    for i in 0..20 * 30u64 {
+        let pts = i * 1_000_000_000 / 30;
+        while audio_at <= pts {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe, 1], audio_at, 960).unwrap();
+            audio_at += 20_000_000;
+        }
+        let key = i % 60 == 0;
+        let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+        au.extend([3u8; 30]);
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, pts, key).unwrap();
+    }
+    w.finish().unwrap();
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    let sound = i.audio().next().unwrap();
+    assert!(sound.first_ticks.unwrap() < 960, "{i:?}");
+    // the real sound is where it was: its first packet at 9.11 s (silence before it)
+    assert!(sound.samples as u64 > 9_110 / 20, "{}", sound.samples);
+    if let Ok(out) =
+        std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(&path).output()
+    {
+        let read: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(f64::NAN);
+        assert!((read - i.duration_s()).abs() < 0.03, "ffprobe {read} s, the file {} s", i.duration_s());
+    }
+}
