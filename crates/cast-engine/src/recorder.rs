@@ -91,6 +91,9 @@ pub struct RecordOptions {
     /// The scenes this recording may switch to (`scene.switch`): their sources are approved with it.
     #[serde(default)]
     pub collection: Vec<crate::scene::Scene>,
+    /// The windows of the scenes as approved: (id, app). A window is captured only while it is still that app's.
+    #[serde(skip)]
+    pub approved_windows: Vec<(u64, String)>,
 }
 
 /// The longest replay buffer, seconds.
@@ -131,6 +134,7 @@ impl RecordOptions {
             preview: None,
             scene: None,
             collection: Vec::new(),
+            approved_windows: Vec::new(),
         }
     }
 
@@ -1587,9 +1591,14 @@ impl Recorder {
             after_pause: false,
         };
         let video = match (options.scene.clone(), stream.as_ref()) {
-            (Some(scene), _) => VideoInput::Scene(crate::scene::SceneCapture::start(scene, options.dbus_address.clone(), cursor, fps, move |gl| {
-                Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>)
-            })?),
+            (Some(scene), _) => VideoInput::Scene(crate::scene::SceneCapture::start(
+                scene,
+                options.dbus_address.clone(),
+                options.approved_windows.clone(),
+                cursor,
+                fps,
+                move |gl| Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>),
+            )?),
             (None, Some(stream)) => VideoInput::Single(
                 VideoCapture::start(stream.node_id, move || {
                     // the GPU context lives on this (the capture) thread; without one, only shared memory frames

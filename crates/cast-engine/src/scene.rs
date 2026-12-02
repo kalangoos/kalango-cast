@@ -282,6 +282,8 @@ pub struct SceneCapture {
     node: String,
     cursor: u32,
     dbus_address: Option<String>,
+    /// The scenes' windows as approved: (id, app).
+    approved_windows: Vec<(u64, String)>,
     canvas: (u32, u32),
     stop: Arc<AtomicBool>,
     compositor: Option<JoinHandle<()>>,
@@ -294,7 +296,14 @@ impl SceneCapture {
     /// Starts the compositor (its context; `make_sink` builds the encoder's side on its thread with it), then a
     /// capture of every layer's source through the compositor at `dbus_address` (with the cursor when `cursor` says
     /// so), drawn at `fps`.
-    pub fn start<F>(scene: Scene, dbus_address: Option<String>, cursor: u32, fps: u32, make_sink: F) -> Result<SceneCapture, String>
+    pub fn start<F>(
+        scene: Scene,
+        dbus_address: Option<String>,
+        approved_windows: Vec<(u64, String)>,
+        cursor: u32,
+        fps: u32,
+        make_sink: F,
+    ) -> Result<SceneCapture, String>
     where
         F: FnOnce(GlContext) -> Result<Box<dyn SceneSink>, String> + Send + 'static,
     {
@@ -348,6 +357,7 @@ impl SceneCapture {
             node,
             cursor,
             dbus_address,
+            approved_windows,
             canvas: (w, h),
             stop,
             compositor: Some(compositor),
@@ -380,6 +390,11 @@ impl SceneCapture {
             return Ok(i);
         }
         let cast = ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
+        // a window is captured only while it is still the window the person approved (its app): an id the
+        // compositor reuses, or a window gone, is refused rather than captured
+        if let Source::Window { id } = &captured {
+            check_window(*id, &self.approved_windows, &cast.sources().map_err(|e| e.0)?.windows)?;
+        }
         let stream = match &captured {
             Source::Monitor { connector } | Source::Area { connector, .. } => cast.record_monitor(connector, self.cursor),
             Source::Window { id } => cast.record_window(*id, self.cursor),
@@ -470,6 +485,18 @@ impl SceneCapture {
 impl Drop for SceneCapture {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Whether window `id` may be captured: approved (as its app) and still open as that app's.
+pub fn check_window(id: u64, approved: &[(u64, String)], open: &[cast_capture::screencast::Window]) -> Result<(), String> {
+    let Some((_, app)) = approved.iter().find(|(i, _)| *i == id) else {
+        return Err(trf("Window {id} was not approved for this recording", &[("id", id.to_string())]));
+    };
+    match open.iter().find(|w| w.id == id) {
+        Some(w) if &w.app_id == app => Ok(()),
+        Some(_) => Err(trf("Window {id} is not the one approved any more", &[("id", id.to_string())])),
+        None => Err(trf("Window {id} is not open", &[("id", id.to_string())])),
     }
 }
 
@@ -646,6 +673,16 @@ mod tests {
         // a crop on an area stays inside it
         assert_eq!(layer_crop(&area, Some(c(10, 20, 5000, 5000))), Some(Some(c(110, 70, 790, 580))));
         assert_eq!(layer_crop(&area, Some(c(900, 0, 10, 10))), None, "a crop off the area shows nothing");
+    }
+
+    #[test]
+    fn a_window_is_captured_only_while_it_is_the_approved_apps() {
+        let open = |id: u64, app: &str| cast_capture::screencast::Window { id, title: "t".into(), app_id: app.into() };
+        let approved = vec![(7, "org.gnome.TextEditor".to_string())];
+        assert!(check_window(7, &approved, &[open(7, "org.gnome.TextEditor")]).is_ok());
+        assert!(check_window(7, &approved, &[open(7, "org.mozilla.firefox")]).is_err(), "another app under the same id");
+        assert!(check_window(7, &approved, &[]).is_err(), "gone");
+        assert!(check_window(8, &approved, &[open(8, "org.gnome.TextEditor")]).is_err(), "never approved");
     }
 
     #[test]

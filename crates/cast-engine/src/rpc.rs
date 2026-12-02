@@ -1001,6 +1001,16 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
             }
         }
     }
+    // the approval lists every source the recording may show: a bounded list
+    let mut distinct: Vec<&Source> = Vec::new();
+    for l in scene.iter().chain(collection.iter()).flat_map(|sc| sc.layers.iter()) {
+        if !distinct.contains(&&l.source) {
+            distinct.push(&l.source);
+        }
+    }
+    if distinct.len() > MAX_SCENE_SOURCES {
+        return Err(bad(trf("At most {n} different sources in a recording", &[("n", MAX_SCENE_SOURCES.to_string())])));
+    }
     let mut o = RecordOptions::new(source, path);
     o.scene = scene;
     o.collection = collection;
@@ -1045,6 +1055,8 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
 
 /// At most this many scenes a recording may switch between.
 const MAX_SCENES: usize = 16;
+/// At most this many different sources in a scene recording (its scene and the ones it may switch to).
+const MAX_SCENE_SOURCES: usize = 16;
 
 /// A random one-time code from the kernel (128 bits, hex).
 fn new_token() -> Result<String, RpcError> {
@@ -1359,6 +1371,17 @@ impl Daemon {
         Err((CONSENT_REQUIRED, format!("consent_required{ID_MARK}{id}")))
     }
 
+    /// The sources on offer now (the compositor's; tests plug a fixed list in).
+    fn listed(&self) -> Result<cast_capture::Sources, String> {
+        match &self.sources {
+            Some(list) => list(),
+            None => {
+                let cast = cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
+                cast.sources().map_err(|e| e.0)
+            }
+        }
+    }
+
     /// The app and title of window `id`, as the compositor says (None when it cannot be asked: the person is then
     /// shown the id only).
     fn window_info(&self, id: u64) -> Option<(String, String)> {
@@ -1446,13 +1469,7 @@ impl Daemon {
                 "consent_handler": self.core.handler.lock().map(|h| h.is_some()).unwrap_or(false),
             })),
             "sources.list" => {
-                let s = match &self.sources {
-                    Some(list) => list().map_err(app)?,
-                    None => {
-                        let cast = cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| app(e.0))?;
-                        cast.sources().map_err(|e| app(e.0))?
-                    }
-                };
+                let s = self.listed().map_err(app)?;
                 // window titles say what the person is doing: only the app that spawned this daemon (it holds the secret),
                 // or a daemon that was told to allow everything, hands them out
                 let s = self.filter_sources(params, s);
@@ -1482,17 +1499,30 @@ impl Daemon {
                     Source::Window { id } => self.window_info(*id),
                     _ => None,
                 };
-                // a scene's windows are named in the approval like a single window is (app and title)
-                let scene_windows: Vec<(u64, (String, String))> = o
-                    .scene
-                    .iter()
-                    .chain(o.collection.iter())
-                    .flat_map(|sc| sc.layers.iter())
-                    .filter_map(|l| match &l.source {
-                        Source::Window { id } => self.window_info(*id).map(|w| (*id, w)),
-                        _ => None,
-                    })
-                    .collect();
+                // a scene recording: every source it may show is there now (a scene switched to later captures a source
+                // then: it must be the one approved now), and its windows are named in the approval like a single
+                // window is (app and title); the windows' apps are kept to check them again at each switch
+                let scene_windows: Vec<(u64, (String, String))> = if o.scene.is_some() {
+                    let now = self.listed().map_err(app)?;
+                    let mut found = Vec::new();
+                    for l in o.scene.iter().chain(o.collection.iter()).flat_map(|sc| sc.layers.iter()) {
+                        match &l.source {
+                            Source::Window { id } => match now.windows.iter().find(|w| w.id == *id) {
+                                Some(w) => found.push((*id, (w.app_id.clone(), w.title.clone()))),
+                                None => return Err(app(trf("Window {id} of the scenes is not open", &[("id", id.to_string())]))),
+                            },
+                            Source::Monitor { connector } | Source::Area { connector, .. } => {
+                                if !now.monitors.iter().any(|m| &m.connector == connector) {
+                                    return Err(app(trf("Monitor {name} of the scenes is not connected", &[("name", quote_short(connector))])));
+                                }
+                            }
+                        }
+                    }
+                    found
+                } else {
+                    Vec::new()
+                };
+                o.approved_windows = scene_windows.iter().map(|(id, (a, _))| (*id, a.clone())).collect();
                 let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str())), &scene_windows));
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
                 let failed = {
@@ -2418,6 +2448,19 @@ mod tests {
         let recs = Arc::new(AtomicUsize::new(0));
         let r2 = recs.clone();
         let (d, log) = daemon(Consent::Ask);
+        // the monitors on offer (a scene recording checks its sources are there)
+        let mon = |c: &str| cast_capture::Monitor {
+            connector: c.into(),
+            name: c.into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60.0,
+            x: 0,
+            y: 0,
+            scale: 1.0,
+        };
+        let monitors = vec![mon("DP-1"), mon("HDMI-1")];
+        let d = d.with_sources(Arc::new(move || Ok(cast_capture::Sources { monitors: monitors.clone(), windows: vec![] })));
         let d = d.with_previewer(fake_previewer(shown.clone(), stops.clone())).with_starter(Arc::new(move |_, _| {
             r2.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Fake { path: "/home/me/Videos/p.mp4".into(), ..Fake::default() }) as Box<dyn Running>)
@@ -2446,6 +2489,14 @@ mod tests {
                 {"source": {"kind": "monitor", "connector": "DP-1"}, "place": {"x": 0, "y": 0, "width": 1280, "height": 720}},
                 {"source": {"kind": "monitor", "connector": "HDMI-1"}, "place": {"x": 640, "y": 360, "width": 640, "height": 360}}]}});
         assert_eq!(call(&d, "record.start", scene)["error"]["code"], CONSENT_REQUIRED, "a scene is never covered by a preview's approval");
+        let gone = json!({"path": "/home/me/Videos/p.mp4", "secret": SECRET,
+            "scene": {"width": 1280, "height": 720, "layers": [{"source": {"kind": "window", "id": 99}, "place": {"x": 0, "y": 0, "width": 1280, "height": 720}}]}});
+        let r = call(&d, "record.start", gone);
+        assert_eq!(
+            r["error"]["message"],
+            trf("Window {id} of the scenes is not open", &[("id", "99".into())]),
+            "a source not there now is refused: {r}"
+        );
         assert_eq!(recs.load(Ordering::SeqCst), 0);
         // the app recording exactly what the preview shows: no question, and the preview's capture stops first
         let r = call(&d, "record.start", with("DP-1", true, true));
