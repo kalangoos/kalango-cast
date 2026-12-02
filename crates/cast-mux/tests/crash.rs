@@ -747,10 +747,10 @@ fn only_an_empty_recording_is_set_aside() {
     let _ = std::fs::remove_dir_all(&keep);
 }
 
-/// A torn tail larger than any fragment (70 MB of data that is no box) is cut whole, but only its first 64 MB are kept:
-/// a recording's tail is one fragment at most, and the disk is not filled with a copy of anything larger.
+/// A torn tail larger than any fragment (70 MB of data that is no box) is kept whole: nothing cut from a recording is
+/// ever lost (round 27: a 73 MB tail kept only 64 MB).
 #[test]
-fn at_most_64_mb_of_a_tail_is_kept() {
+fn a_tail_larger_than_a_fragment_is_kept_whole() {
     use std::os::unix::fs::MetadataExt;
     let path = scratch("kept-cap-base.mp4");
     record(&path, 5).finish().unwrap();
@@ -773,7 +773,8 @@ fn at_most_64_mb_of_a_tail_is_kept() {
     let kept = std::fs::metadata(r.kept.as_ref().unwrap()).unwrap();
     assert_eq!(kept.len(), 70 << 20, "the tail's length");
     let stored = kept.blocks() * 512;
-    assert!(((64 << 20)..(65 << 20)).contains(&stored), "{stored} bytes stored");
+    assert!(stored >= 70 << 20, "{stored} bytes stored");
+    assert!(std::fs::read(r.kept.as_ref().unwrap()).unwrap().iter().all(|b| *b == 0x5a), "every byte of it");
     let _ = std::fs::remove_file(r.kept.unwrap());
     let _ = std::fs::remove_file(&p);
 }

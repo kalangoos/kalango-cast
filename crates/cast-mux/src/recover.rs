@@ -379,6 +379,11 @@ fn finish_steps(f: &File, path: &Path, keep_dir: &Path, plan: &Plan, steps: usiz
     // with the recording untouched)
     let kept_file = if cut > 0 {
         let d = keep_folder(keep_dir)?;
+        // the whole tail is kept (its data: holes stay holes), or nothing is written
+        let data: u64 = data_runs(f, plan.good, plan.len).iter().map(|(a, b)| b - a).sum();
+        if free_space(&d)? < data.saturating_add(SPARE_BYTES) {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, cast_core::tr("no room on the disk to keep the torn end")));
+        }
         let name = format!("{}.cauda", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         Some(create_kept(&d, keep_dir, &name)?)
     } else {
@@ -706,40 +711,58 @@ fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[R
     Some(InTime { ends: new, last_ok: frame_ok })
 }
 
-/// The most of a torn tail kept, in bytes actually stored (a real tail is one fragment at most: the writer flushes before
-/// 48 MB).
-const MAX_KEPT: u64 = 64 << 20;
-
-/// Copies `f`'s bytes from `from` to `to` into `out` (at the same offsets from `from`), its holes left holes (a sparse
-/// file's 4 GB of nothing is not 4 GB written: round 24) and at most [`MAX_KEPT`] bytes of data; `out` has the tail's
-/// length (holes after what was kept).
-fn copy_tail(f: &File, from: u64, to: u64, out: &File) -> io::Result<()> {
-    let mut buf = vec![0u8; 4 << 20];
-    let (mut pos, mut kept) = (from, 0u64);
-    while pos < to && kept < MAX_KEPT {
+/// The data (not the holes of a sparse file) of `f` between `from` and `to`, as runs (start, end).
+fn data_runs(f: &File, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let mut runs = Vec::new();
+    let mut pos = from;
+    while pos < to {
         // SAFETY: lseek on a descriptor we own; SEEK_DATA/SEEK_HOLE only move its offset (reads here are positional)
         let data = unsafe { libc::lseek(f.as_raw_fd(), pos as libc::off_t, libc::SEEK_DATA) };
-        if data < 0 {
+        if data < 0 || data as u64 >= to {
             // ENXIO: no data after `pos` (the rest is a hole)
             break;
         }
         let data = data as u64;
         // SAFETY: as above
         let hole = unsafe { libc::lseek(f.as_raw_fd(), data as libc::off_t, libc::SEEK_HOLE) };
-        // this run of data, as much of it as may still be kept
-        let end = if hole < 0 { to } else { (hole as u64).min(to) }.min(data + (MAX_KEPT - kept));
-        let mut at = data;
+        let end = if hole < 0 { to } else { (hole as u64).min(to) };
+        runs.push((data, end));
+        pos = end;
+    }
+    runs
+}
+
+/// Copies `f`'s bytes from `from` to `to` into `out` (at the same offsets from `from`), all of its data and its holes
+/// left holes (a sparse file's 4 GB of nothing is not 4 GB written: round 24); `out` has the tail's length. Nothing of a
+/// recording is ever cut without being kept whole (round 27: a 73 MB tail kept only 64 MB).
+fn copy_tail(f: &File, from: u64, to: u64, out: &File) -> io::Result<()> {
+    let mut buf = vec![0u8; 4 << 20];
+    for (start, end) in data_runs(f, from, to) {
+        let mut at = start;
         while at < end {
             let n = ((end - at) as usize).min(buf.len());
             f.read_exact_at(&mut buf[..n], at)?;
             out.write_all_at(&buf[..n], at - from)?;
             at += n as u64;
-            kept += n as u64;
         }
-        pos = end;
     }
     out.set_len(to - from)
 }
+
+/// Bytes the filesystem holding `dir` has free for this user.
+fn free_space(dir: &File) -> io::Result<u64> {
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: fstatvfs fills `st` from an open descriptor we own
+    if unsafe { libc::fstatvfs(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatvfs succeeded: `st` is filled
+    let st = unsafe { st.assume_init() };
+    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+/// Room left on the disk after keeping a tail, so the copy never fills it.
+const SPARE_BYTES: u64 = 64 << 20;
 
 /// The largest file that can be only a header (the writer's is a few kB).
 const MAX_HEADER: u64 = 64 << 10;
