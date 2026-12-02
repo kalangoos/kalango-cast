@@ -411,7 +411,18 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
         return Err(std::io::Error::other("no password (the system gave no randomness)"));
     }
     let bind = if s.lan { "0.0.0.0" } else { "127.0.0.1" };
-    let listener = TcpListener::bind((bind, s.port))?;
+    // a copy of the socket a library's own fork in this process took (the GPU driver starting, outside
+    // cast_core::fork) lives until that child's exec: a port just freed may be busy for a moment, so up to 1 s
+    let mut tries = 0;
+    let listener = loop {
+        match TcpListener::bind((bind, s.port)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && s.port != 0 && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => break r?,
+        }
+    };
     #[cfg(test)]
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
@@ -658,7 +669,11 @@ mod tests {
             .flat_map(|t| {
                 t.lines()
                     .filter(|l| l.split_whitespace().nth(1).is_some_and(|a| format!("{a} ").ends_with(&hex)))
-                    .filter_map(|l| l.split_whitespace().nth(9).map(str::to_string))
+                    .filter_map(|l| {
+                        let f: Vec<&str> = l.split_whitespace().collect();
+                        // the inode, and the state (0A: listening, 06: time-wait, 01: connected)
+                        Some(format!("{} state {}", f.get(9)?, f.get(3)?))
+                    })
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -669,7 +684,7 @@ mod tests {
             let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
             for fd in fds.flatten() {
                 let link = std::fs::read_link(fd.path()).map(|l| l.display().to_string()).unwrap_or_default();
-                if inodes.iter().any(|i| link == format!("socket:[{i}]")) {
+                if inodes.iter().any(|i| i.split(' ').next().is_some_and(|i| link == format!("socket:[{i}]"))) {
                     let cmd = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default().replace('\0', " ");
                     who.push(format!(
                         "{pid} ({}{})",
