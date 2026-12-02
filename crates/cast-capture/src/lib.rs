@@ -27,12 +27,31 @@ impl std::error::Error for CaptureError {}
 
 impl From<zbus::Error> for CaptureError {
     fn from(e: zbus::Error) -> Self {
-        CaptureError(format!("D-Bus: {e}"))
+        match &e {
+            zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => {
+                CaptureError(cast_core::tr("The compositor did not answer in time").into())
+            }
+            _ => CaptureError(format!("D-Bus: {e}")),
+        }
     }
 }
 
 impl From<pipewire::Error> for CaptureError {
     fn from(e: pipewire::Error) -> Self {
         CaptureError(format!("PipeWire: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call the compositor never answered (zbus's method timeout) is said as such; any other D-Bus error as it is.
+    #[test]
+    fn a_call_that_timed_out_says_the_compositor_did_not_answer() {
+        let late = CaptureError::from(zbus::Error::from(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out")));
+        assert_eq!(late.0, cast_core::tr("The compositor did not answer in time"));
+        let other = CaptureError::from(zbus::Error::from(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused")));
+        assert!(other.0.starts_with("D-Bus: "), "{}", other.0);
     }
 }

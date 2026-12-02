@@ -81,14 +81,18 @@ type MonitorInfo = (MonitorSpec, Vec<Mode>, HashMap<String, OwnedValue>);
 type LogicalMonitor = (i32, i32, f64, u32, bool, Vec<MonitorSpec>, HashMap<String, OwnedValue>);
 type CurrentState = (u32, Vec<MonitorInfo>, Vec<LogicalMonitor>, HashMap<String, OwnedValue>);
 
+/// How long a call to the compositor may take (D-Bus's own default): one that never answers is an error, not a wait
+/// for good (the command line's search for a monitor, the service's list of sources).
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(25);
+
 impl ScreenCast {
-    /// The session bus (`DBUS_SESSION_BUS_ADDRESS`), or the bus at `address`.
+    /// The session bus (`DBUS_SESSION_BUS_ADDRESS`), or the bus at `address`; its calls give up after [`CALL_TIMEOUT`].
     pub fn connect(address: Option<&str>) -> Result<ScreenCast, CaptureError> {
-        let conn = match address {
-            Some(a) => zbus::blocking::connection::Builder::address(a)?.build()?,
-            None => Connection::session()?,
+        let builder = match address {
+            Some(a) => zbus::blocking::connection::Builder::address(a)?,
+            None => zbus::blocking::connection::Builder::session()?,
         };
-        Ok(ScreenCast { conn })
+        Ok(ScreenCast { conn: builder.method_timeout(CALL_TIMEOUT).build()? })
     }
 
     /// Monitors and windows that can be recorded.
