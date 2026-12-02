@@ -1310,7 +1310,7 @@ mod tests {
         let sh = sealed_copy(&std::fs::read("/bin/sh").unwrap()).unwrap();
         let out = dir.join("fds");
         let script = format!("ls -l /proc/$$/fd > '{0}'; sh -c 'ls -l /proc/$$/fd' >> '{0}'", out.display());
-        let status = program_command(&sh, Path::new("/bin/sh"), &["-c", &script]).status().unwrap();
+        let status = cast_core::fork::status(&mut program_command(&sh, Path::new("/bin/sh"), &["-c", &script])).unwrap();
         assert!(status.success());
         let fds = std::fs::read_to_string(&out).unwrap();
         assert!(!fds.contains("memfd"), "{fds}");
@@ -1322,7 +1322,7 @@ mod tests {
             // SAFETY: dup of our own valid descriptor (without close-on-exec, as a library's might be)
             let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(null.as_raw_fd())) };
             let listed = |mut cmd: Command| -> Vec<String> {
-                let out = cmd.output().unwrap();
+                let out = cast_core::fork::output(&mut cmd).unwrap();
                 String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect()
             };
             assert_eq!(listed(program_command(&sh, Path::new("/bin/sh"), &["-c", "ls /proc/$$/fd"])), ["0", "1", "2"]);

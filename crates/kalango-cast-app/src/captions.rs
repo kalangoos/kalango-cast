@@ -1547,7 +1547,7 @@ mod tests {
         // SAFETY: dup of our own valid descriptor (without close-on-exec, as a library's might be)
         let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(f.as_raw_fd())) };
         let list = |cmd: &mut std::process::Command| -> Vec<String> {
-            let out = cmd.args(["-c", "ls /proc/$$/fd"]).output().unwrap();
+            let out = cast_core::fork::output(cmd.args(["-c", "ls /proc/$$/fd"])).unwrap();
             String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect()
         };
         let plain = list(&mut std::process::Command::new("/bin/sh"));

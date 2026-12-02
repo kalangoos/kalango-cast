@@ -13,18 +13,19 @@ const PARAMS: &[u8] =
 
 #[test]
 fn a_publication_reaches_an_rtmp_server_with_video_and_audio() {
-    assert!(Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()), "ffmpeg is required (package ffmpeg)");
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert!(cast_core::fork::output(Command::new("ffmpeg").arg("-version")).is_ok_and(|o| o.status.success()), "ffmpeg is required (package ffmpeg)");
+    let port = quiet_port();
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-rtmp");
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("received.flv");
     let _ = std::fs::remove_file(&out);
-    let mut server = Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/live/test-key"), "-c", "copy", "-f", "flv"])
-        .arg(&out)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut server = cast_core::fork::spawn(
+        Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/live/test-key"), "-c", "copy", "-f", "flv"])
+            .arg(&out)
+            .stdin(Stdio::null()),
+    )
+    .unwrap();
     let target = parse_url(&format!("rtmp://127.0.0.1:{port}/live")).unwrap();
     let t0 = Instant::now();
     let mut p = loop {
@@ -74,7 +75,9 @@ fn a_publication_reaches_an_rtmp_server_with_video_and_audio() {
     }
     let _ = server.kill();
     let _ = server.wait();
-    let probe = Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0"]).arg(&out).output().unwrap();
+    let probe =
+        cast_core::fork::output(Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0"]).arg(&out))
+            .unwrap();
     let streams = String::from_utf8_lossy(&probe.stdout).to_string();
     assert!(streams.contains("h264"), "streams: {streams:?}");
     assert!(streams.contains("aac"), "streams: {streams:?}");
@@ -117,7 +120,8 @@ fn test_tls(dir: &std::path::Path) -> (std::sync::Arc<rustls::ServerConfig>, rus
     // a test authority and a server certificate signed by it (a self-signed one is an authority, never a server's)
     let (ca, ca_key, cert, key, ext) = (dir.join("ca.pem"), dir.join("ca.key"), dir.join("cert.pem"), dir.join("key.pem"), dir.join("ext.cnf"));
     std::fs::write(&ext, "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n").unwrap();
-    let ssl = |args: &[&str]| Command::new("openssl").args(args).current_dir(dir).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let ssl =
+        |args: &[&str]| cast_core::fork::status(Command::new("openssl").args(args).current_dir(dir).stderr(Stdio::null())).is_ok_and(|s| s.success());
     let ok = ssl(&[
         "req",
         "-x509",
@@ -202,13 +206,14 @@ fn rtmps_checks_the_certificate_and_publishes_over_tls() {
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("received.flv");
     let _ = std::fs::remove_file(&out);
-    let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut server = Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{backend}/live/test-key"), "-c", "copy", "-f", "flv"])
-        .arg(&out)
-        .stdin(Stdio::null())
-        .spawn()
-        .expect("ffmpeg");
+    let backend = quiet_port();
+    let mut server = cast_core::fork::spawn(
+        Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{backend}/live/test-key"), "-c", "copy", "-f", "flv"])
+            .arg(&out)
+            .stdin(Stdio::null()),
+    )
+    .expect("ffmpeg");
     let (front, roots) = tls_front(&dir, backend);
     let target = parse_url(&format!("rtmps://localhost:{front}/live")).unwrap();
     // the system does not trust a self-signed certificate: refused before anything is sent
@@ -249,11 +254,12 @@ fn rtmps_checks_the_certificate_and_publishes_over_tls() {
     }
     let _ = server.kill();
     let _ = server.wait();
-    let probe = Command::new("ffprobe")
-        .args(["-v", "error", "-count_packets", "-show_entries", "stream=codec_name,nb_read_packets", "-of", "csv=p=0"])
-        .arg(&out)
-        .output()
-        .unwrap();
+    let probe = cast_core::fork::output(
+        Command::new("ffprobe")
+            .args(["-v", "error", "-count_packets", "-show_entries", "stream=codec_name,nb_read_packets", "-of", "csv=p=0"])
+            .arg(&out),
+    )
+    .unwrap();
     let streams = String::from_utf8_lossy(&probe.stdout).to_string();
     assert!(streams.starts_with("h264,"), "received over TLS: {streams:?}");
 }
@@ -318,4 +324,17 @@ fn a_silent_server_is_given_up_on_in_words() {
     assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(e.to_string(), cast_core::tr("the server did not answer in time"));
+}
+
+/// A free port below the system's range for the ports it hands out (a bind to port 0, a connection's own end): picked
+/// here and then listened on by ffmpeg, it is never given to another socket in between, as one from that range can be.
+fn quiet_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+    let low: u16 = range.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(32768);
+    let base = low.saturating_sub(6000) + (std::process::id() % 1000) as u16;
+    (0..1000)
+        .map(|_| base + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000)
+        .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+        .expect("a free port")
 }

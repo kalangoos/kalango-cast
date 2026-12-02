@@ -13,16 +13,17 @@ const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    quiet_port()
 }
 
 fn server(port: u16, out: &std::path::Path) -> Child {
-    Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/live/test-key"), "-c", "copy", "-f", "flv", "-y"])
-        .arg(out)
-        .stdin(Stdio::null())
-        .spawn()
-        .expect("ffmpeg is required (package ffmpeg)")
+    cast_core::fork::spawn(
+        Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/live/test-key"), "-c", "copy", "-f", "flv", "-y"])
+            .arg(out)
+            .stdin(Stdio::null()),
+    )
+    .expect("ffmpeg is required (package ffmpeg)")
 }
 
 /// Feeds `seconds` of frames (30 a second) and two sound tracks, at the pace of a live.
@@ -65,8 +66,10 @@ fn wait_exit(mut child: Child) {
 }
 
 fn streams(path: &std::path::Path) -> String {
-    let o =
-        Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name,channels", "-of", "csv=p=0"]).arg(path).output().unwrap();
+    let o = cast_core::fork::output(
+        Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name,channels", "-of", "csv=p=0"]).arg(path),
+    )
+    .unwrap();
     String::from_utf8_lossy(&o.stdout).to_string()
 }
 
@@ -372,4 +375,17 @@ fn a_failed_attempt_lets_go_of_its_socket_at_once() {
     let (closed, after) = rx.recv_timeout(Duration::from_secs(8)).expect("the server saw the end");
     assert!(closed && after < Duration::from_millis(500), "the failed attempt's socket went at once, not at the next try: {after:?}");
     live.stop();
+}
+
+/// A free port below the system's range for the ports it hands out (a bind to port 0, a connection's own end): picked
+/// here and then listened on by ffmpeg, it is never given to another socket in between, as one from that range can be.
+fn quiet_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+    let low: u16 = range.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(32768);
+    let base = low.saturating_sub(6000) + (std::process::id() % 1000) as u16;
+    (0..1000)
+        .map(|_| base + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000)
+        .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+        .expect("a free port")
 }
