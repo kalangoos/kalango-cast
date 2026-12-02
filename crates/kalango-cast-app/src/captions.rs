@@ -84,15 +84,41 @@ const AGREE: f32 = 0.75;
 /// and end are free: the later cut loses the first words, or the model leaves a start out of one answer). 0 when the
 /// shorter is under half the longer. (The words' F1 was weaker: two inventions share "the", "is", "de", "que".)
 fn agreement(a: &str, b: &str) -> f32 {
-    let letters = |t: &str| -> Vec<char> { t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() };
     let (a, b) = (letters(a), letters(b));
     let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
     if short.is_empty() || short.len() * 2 < long.len() {
         return 0.0;
     }
+    found_in(&short, &long)
+}
+
+/// A first answer is part of a fuller second one: the model left out a start the later cut still has ("You can build
+/// complex multi-step" / "Zoom and human in the loop interrupts. You can build complex multi-stack"). The first, of
+/// [`PART_MIN_LETTERS`] or more, found inside the longer second at [`PART_OF`] or more.
+fn part_of(first: &str, later: &str) -> bool {
+    let (first, later) = (letters(first), letters(later));
+    first.len() >= PART_MIN_LETTERS && first.len() < later.len() && found_in(&first, &later) >= PART_OF
+}
+
+/// A first answer found inside a longer second at this or more is part of it ([`part_of`]).
+const PART_OF: f32 = 0.9;
+/// …when it has at least this many letters ("Thank you." is not found to be part of anything).
+const PART_MIN_LETTERS: usize = 12;
+
+/// The letters and digits of `t`, lower case.
+fn letters(t: &str) -> Vec<char> {
+    t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// How well `short` is found inside `long`, 0 to 1: 1 minus the edit distance over `short`'s length, `long`'s start and
+/// end free.
+fn found_in(short: &[char], long: &[char]) -> f32 {
+    if short.is_empty() {
+        return 0.0;
+    }
     let mut row: Vec<usize> = (0..=short.len()).collect();
     let mut best = short.len();
-    for x in &long {
+    for x in long {
         let mut diag = row[0];
         row[0] = 0;
         for (j, y) in short.iter().enumerate() {
@@ -111,7 +137,8 @@ type Captioned = (Option<String>, Duration, Option<Option<String>>);
 /// The caption of a piece in which the gate `heard` speech: the model's answer (`transcribe`), unless it looks made
 /// up; and, when the piece is not clearly speech ([`Hearing::is_clearly_speech`]), only if a second answer, on the
 /// piece from [`SECOND_CUT_MS`] later, agrees with it ([`AGREE`]): what the model makes up out of sound nobody can make
-/// out (a TV through a wall, a door) changes from one try to the next; what was said does not. Returns the caption,
+/// out (a TV through a wall, a door) changes from one try to the next; what was said does not. A first answer that is
+/// part of a fuller second one also stands ([`part_of`]). Returns the caption,
 /// the time taken and the second answer when one was asked for.
 fn caption_of(
     piece: &[f32],
@@ -123,7 +150,7 @@ fn caption_of(
     let skip = (SECOND_CUT_MS as usize * RATE / 1000) * CHANNELS;
     let (Some(first), false, true) = (&text, heard.is_clearly_speech(), piece.len() >= 4 * skip) else { return Ok((text, took, None)) };
     let (again, more) = transcribe(&piece[skip..])?;
-    let agrees = again.as_deref().is_some_and(|t| agreement(first, t) >= AGREE);
+    let agrees = again.as_deref().is_some_and(|t| agreement(first, t) >= AGREE || part_of(first, t));
     Ok((agrees.then_some(text).flatten(), took + more, Some(again)))
 }
 
@@ -1413,6 +1440,30 @@ mod tests {
         // (the later cut lost the first words; or the model left a start out of the first answer)
         assert!(agreement("Are you from Morocco too? No, I'm not. I'm from Costa Rica.", "No, I'm not. I'm from Costa Rica.") > 0.95);
         assert_eq!(agreement("Okay.", "Okay, now click that background. Welcome, boys."), 0.0, "under half: not the same");
+        // the threshold, on answers the model gave (rounds 12 and 13): two tries at real speech agree; two inventions
+        // out of muffled speech or a TV through a wall, that share a start or a few words, do not
+        for (a, b) in [
+            ("Esse é o meu filho amado.", "Este é o meu filho amado."),
+            ("Ao amanhecer, no primeiro dia da semana, as mulheres", "Para amanhecer no primeiro dia da semana, as mulheres"),
+            ("Congratulations! You have received soul shots.", "Congratulations, you have received soul shots."),
+        ] {
+            assert!(agreement(a, b) >= AGREE, "{a} / {b}: {}", agreement(a, b));
+        }
+        for (a, b) in [
+            ("E vamos, então, aprova o pedido em favor dos senhores.", "E como eu aprovo, pido um favor do Senhor."),
+            ("Oh, I'm feeling, I can't even hear at the moment.", "Oh, I'm feeling, I can't even feel what's going on."),
+            ("De todos os homens, é possível, no favor de Deus.", "De todos os meus propósitos, em favor de Deus."),
+            ("Este é o meu filho.", "Este é o next video."),
+            ("This is the difference between the two.", "This is the position of the student."),
+        ] {
+            assert!(agreement(a, b) < AGREE, "{a} / {b}: {}", agreement(a, b));
+            assert!(!part_of(a, b) && !part_of(b, a));
+        }
+        // a partial first answer, a fuller second: it stands; a short stock answer inside a long one does not
+        assert!(part_of("You can build complex multi-step", "Zoom and human in the loop interrupts. You can build complex multi-stack"));
+        assert!(part_of("Daniel San. Google to", "Separately on craigsdotio. Daniel San. Google the"));
+        assert!(!part_of("Thank you.", "Thank you for watching, see you in the next video."));
+        assert!(!part_of("Zoom and human in the loop interrupts. You can build complex multi-stack", "You can build complex multi-step"));
         let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false };
         let unclear = Hearing { boosted: true, ..clear };
         assert!(clear.is_clearly_speech() && !unclear.is_clearly_speech() && !SURE.is_clearly_speech() && !UNSURE.is_clearly_speech());
@@ -1433,6 +1484,9 @@ mod tests {
         assert_eq!(calls, [piece.len(), piece.len() - RATE * CHANNELS / 4], "the second from 250 ms later");
         let ((text, _, _), _) = ask(vec!["Okay, now click that background. Welcome, boys.", "Eu tenho a certeza de que vai dar certo"]);
         assert_eq!(text, None, "they do not agree: made up");
+        let ((text, _, _), _) =
+            ask(vec!["You can build complex multi-step", "Zoom and human in the loop interrupts. You can build complex multi-stack"]);
+        assert_eq!(text.as_deref(), Some("You can build complex multi-step"), "part of the fuller second");
         let ((text, _, _), _) = ask(vec!["O nosso foco é a justiça e a paz", ""]);
         assert_eq!(text, None, "nothing the second time");
         // clearly speech: one answer

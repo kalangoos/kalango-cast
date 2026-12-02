@@ -98,8 +98,11 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   fala: 3 s ou mais de fala de que o detector teve certeza, sem o ganho. Qualquer outro pedaço é transcrito de novo a
   partir de 250 ms depois, e a legenda só fica se as duas respostas dizem o mesmo: a mais curta achada dentro da mais
   longa (as letras e os dígitos, distância de edição, o começo e o fim da mais longa livres) com 75% ou mais, e a mais
-  curta com pelo menos metade do tamanho da outra. O que o modelo inventa de um som que ninguém entende (uma TV do
-  outro lado da parede, alguém atrás de uma porta) muda de uma tentativa para a outra; o que foi dito não.
+  curta com pelo menos metade do tamanho da outra; ou a primeira, de 12 letras ou mais, achada a 90% ou mais dentro de
+  uma segunda mais longa (o modelo deixou de fora um começo que o corte posterior ainda tem: "You can build complex
+  multi-step" / "Zoom and human in the loop interrupts. You can build complex multi-stack"). O que o modelo inventa de
+  um som que ninguém entende (uma TV do outro lado da parede, alguém atrás de uma porta) muda de uma tentativa para a
+  outra; o que foi dito não.
 
 O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
 detector tem certeza: só os incertos.
@@ -318,6 +321,25 @@ O que custa, dito claramente:
   respostas com texto do r13 pediram a segunda (66%; por família de 40, de 11 — chiado −45, TV atrás — a 38 —
   notebook, baixa com chiado); no conjunto todo, 2 034 de 3 174 respostas. A segunda pergunta custou em média 0,07 s a mais por pedaço (uma
   chamada: 0,10 s; duas: 0,17 s, com o servidor do modelo já de pé), bem dentro dos 4 s de cada pedaço.
+
+### Rodada 14: a primeira resposta parte de uma segunda mais completa; o limiar preso por teste
+
+O 14º crítico achou que a regra "a mais curta com pelo menos metade da outra" valia para os dois lados: uma primeira
+resposta certa e parcial com uma segunda mais completa dava 0 e caía (6 das 7 legendas na própria língua que a regra
+derrubava no corpus dele). Agora a primeira, de 12 letras ou mais, achada a 90% dentro de uma segunda mais longa,
+fica (`part_of`). Medido com o modelo real no corpus do 14º crítico (refeito com o gerador dele), própria língua:
+
+| Fala | Rodada 13 | Agora |
+|---|---|---|
+| limpa (24) | 22 | 24 |
+| com música a 0 dB (24) | 22 | 24 |
+| baixa a −54 dBFS (24) | 22 | 22 (a primeira termina numa palavra que a segunda não tem: 0,83 e 0,89, abaixo de 0,9) |
+| cortada, salão, LP 1,5 kHz, telefone com perdas | 23 / 15 / 24 / 15 | iguais |
+| total | 143 / 150 | 147 / 150 |
+
+Invenções: as mesmas 11 (nenhuma a mais); nas 2 034 segundas respostas da rodada 13, a regra nova não muda nenhuma.
+O limiar de 0,75 agora está preso por um teste com pares que o modelo deu: com 0,3 (o mutante do crítico, que passava
+nos testes e levava as invenções de 9 para 34) ou com 0,97, o teste cai.
 
 ### Limites conhecidos do detector (medidos na rodada 11)
 
