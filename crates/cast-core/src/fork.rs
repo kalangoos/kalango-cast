@@ -102,6 +102,28 @@ mod tests {
         t.join().unwrap();
     }
 
+    /// A program busy for a moment (open for writing somewhere: "text file busy") is started once it is not: the start
+    /// waits, it does not fail.
+    #[test]
+    fn a_program_busy_for_a_moment_is_started_when_it_is_free() {
+        let dir = std::env::temp_dir().join(format!("cast-core-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("busy");
+        write_program(&p, "#!/bin/sh\necho free\n").unwrap();
+        // held open for writing (as another thread's fork would, until its exec)
+        let writing = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        assert_eq!(Command::new(&p).spawn().err().and_then(|e| e.raw_os_error()), Some(libc::ETXTBSY), "(busy, as set up)");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(writing);
+        });
+        let out = output(&mut Command::new(&p)).expect("started once free");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "free");
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A program written with write_program runs at once, from many threads that write and run their own at the same
     /// time (the "text file busy" of a program still open for writing in another thread's fork is waited out).
     #[test]
