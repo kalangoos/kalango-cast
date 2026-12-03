@@ -762,6 +762,9 @@ struct MuxExtras {
     /// The replacement may take the old recording's place only once this is set: the start was published (a start
     /// still under way can be cancelled, and then the old one stays). None: at once.
     placeable: Option<Arc<AtomicBool>>,
+    /// The media time now (None while paused): when nothing comes for a moment the writer is told the time goes on
+    /// ([`Writer::tick`]: a still screen without sound still reaches the disk).
+    media_now: Option<MediaNow>,
     /// Test seam: the writer fails after this many frames (a disk that fills up).
     #[cfg(test)]
     fail_after_frames: Option<u32>,
@@ -769,6 +772,12 @@ struct MuxExtras {
     #[cfg(test)]
     fail_after_packets: Option<u32>,
 }
+
+/// The media time now, None while paused.
+type MediaNow = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// How long the mux waits for something before telling the writer the time goes on.
+const MUX_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn mux_thread(
     open: Opener,
@@ -785,7 +794,7 @@ fn mux_thread(
     let (fail_after, mut frames_in) = (extras.fail_after_frames, 0u32);
     #[cfg(test)]
     let (fail_after_packets, mut packets_in) = (extras.fail_after_packets, 0u32);
-    let MuxExtras { mut replay, iso_paths, mut swap, markers, placeable, .. } = extras;
+    let MuxExtras { mut replay, iso_paths, mut swap, markers, placeable, media_now, .. } = extras;
     let may_place = || placeable.as_ref().is_none_or(|p| p.load(Ordering::Acquire));
     let markers = markers.as_deref();
     // sound reached the file (a recording whose encoder lost every frame still has its sound)
@@ -807,7 +816,25 @@ fn mux_thread(
     let mut fragments_seen = 0;
     let mut discard = false;
     // After a failure the loop keeps draining, so the capture side never blocks and buffers keep cycling.
-    for msg in rx {
+    let mut last_tick = std::time::Instant::now();
+    loop {
+        // when nothing has come for a moment (or every moment while things come), the time goes on for the writer
+        let msg = rx.recv_timeout(MUX_TICK);
+        if last_tick.elapsed() >= MUX_TICK || msg.is_err() {
+            last_tick = std::time::Instant::now();
+            if let (Some(w), Some(now)) = (writer.as_mut(), media_now.as_ref().and_then(|f| f())) {
+                if failure.is_none() {
+                    if let Err(e) = w.tick(now) {
+                        fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
+                    }
+                }
+            }
+        }
+        let msg = match msg {
+            Ok(m) => m,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if failure.is_some() {
             match msg {
                 MuxMsg::Finish => break,
@@ -1305,6 +1332,10 @@ impl Recorder {
         let mux_notify = notify.clone();
         let vnotify = notify.clone();
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let media_now: MediaNow = {
+            let pauses = pauses.clone();
+            Arc::new(move || pauses.media_ns(&clock, monotonic_ns()).and_then(|n| u64::try_from(n).ok()))
+        };
         let placeable = closed_gate();
         let p2 = placeable.clone();
         let mux = std::thread::Builder::new()
@@ -1327,6 +1358,7 @@ impl Recorder {
                             swap,
                             markers: Some(mux_markers),
                             placeable: Some(p2),
+                            media_now: Some(media_now),
                             #[cfg(test)]
                             fail_after_frames: None,
                             #[cfg(test)]

@@ -12,6 +12,10 @@ const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
 const S: u64 = 1_000_000_000;
+const TICK: u64 = 250_000_000;
+/// The most a crash loses once frames came: what was still in memory, about a fragment (2 s), and the frame interval
+/// and a tick.
+const MOST_LOST: u64 = 4 * S + S / 2;
 
 fn dir(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("writer-recovery").join(name);
@@ -50,6 +54,9 @@ enum Screen {
     Constant(u64),
     Desktop,
     Still,
+    /// Bursts of motion at 30 fps (1 to 5 s), then the source stops sending for 5 to 60 s (niri on an unchanged
+    /// screen sends nothing).
+    Stops,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +77,13 @@ fn next_frame(screen: Screen, pts: u64, rng: &mut Rng) -> u64 {
             _ => 500_000_000 + rng.below(3_500_000_000),
         },
         Screen::Still => 2 * S + rng.below(6 * S),
+        Screen::Stops => {
+            if rng.below(90) == 0 {
+                5 * S + rng.below(55 * S)
+            } else {
+                S / 30
+            }
+        }
     }
 }
 
@@ -97,7 +111,13 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> Vec<(u64, Pa
     let (mut pts, mut last_key, mut i) = (sc.first_frame, None::<u64>, 0u64);
     let end = sc.secs * S;
     let mut now = 0u64;
+    // the mux tells the writer the time goes on every 250 ms (`Writer::tick`)
+    let mut next_tick = TICK;
     while now < end {
+        if now >= next_tick {
+            w.tick(now).unwrap();
+            next_tick = now + TICK;
+        }
         // what reached the writer by `now`: the sound packets (late by their lag), then the frame due
         for (k, s) in sc.sounds.iter().enumerate() {
             while audio[k] + s.lag <= now && s.stops.is_none_or(|stop| audio[k] < stop) {
@@ -129,7 +149,7 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> Vec<(u64, Pa
         // the next thing to happen: a frame, a sound packet, a crash
         let next_audio =
             sc.sounds.iter().enumerate().filter(|(k, s)| s.stops.is_none_or(|stop| audio[*k] < stop)).map(|(k, s)| audio[k] + s.lag).min();
-        now = [Some(pts), next_audio, pending.first().copied()].into_iter().flatten().min().unwrap().max(now + 1);
+        now = [Some(pts), next_audio, pending.first().copied(), Some(next_tick)].into_iter().flatten().min().unwrap().max(now + 1);
     }
     drop(w);
     out
@@ -142,7 +162,14 @@ fn judge(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) {
         let keep = p.with_extension("keep");
         let r = cast_mux::recover::finish_interrupted(&p, &keep);
         match r {
-            Ok(r) => assert!((r.duration_s - on_disk).abs() < 1e-6, "{name} {sc:?} crash {c}: {} s recovered, {on_disk} s on disk", r.duration_s),
+            Ok(r) => {
+                assert!((r.duration_s - on_disk).abs() < 1e-6, "{name} {sc:?} crash {c}: {} s recovered, {on_disk} s on disk", r.duration_s);
+                // a still screen or a source that stops loses no more than a moving one (round 30: 31.7 s of 40)
+                if c >= sc.first_frame + 3 * S {
+                    let lost = c as f64 / 1e9 - r.duration_s;
+                    assert!(lost <= MOST_LOST as f64 / 1e9, "{name} {sc:?} crash {c}: {lost:.2} s lost");
+                }
+            }
             // nothing on disk yet: set aside, never finished
             Err(e) => assert!(on_disk == 0.0, "{name} {sc:?} crash {c}: refused ({e}) with {on_disk} s on disk"),
         }
@@ -154,8 +181,9 @@ fn judge(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) {
 fn whatever_the_writer_makes_is_recovered_in_full() {
     let mut rng = Rng(0x5eed_2929_0000_0001);
     for n in 0..120 {
-        let screen = match rng.below(3) {
+        let screen = match rng.below(4) {
             0 => Screen::Constant([24, 30, 60, 120][rng.below(4) as usize]),
+            3 => Screen::Stops,
             1 => Screen::Desktop,
             _ => Screen::Still,
         };
@@ -245,4 +273,46 @@ fn a_still_frame_sent_early_then_silence_then_motion() {
         let r = cast_mux::recover::finish_interrupted(&crash, &crash.with_extension("keep")).unwrap();
         assert!((r.duration_s - on_disk).abs() < 1e-6 && on_disk > 30.0, "stop {stop}: {} s recovered, {on_disk} s on disk", r.duration_s);
     }
+}
+
+/// A still screen without sound (no frames for 30 s, nothing else to close a fragment), and a source that stops: a
+/// crash loses at most about a fragment (round 30: the last 31.7 s of 40 were lost).
+#[test]
+fn a_still_screen_without_sound_loses_at_most_a_fragment() {
+    for (screen, first) in [(Screen::Still, 0), (Screen::Stops, 0), (Screen::Still, 3 * S)] {
+        let sc = Scenario { screen, sounds: vec![], first_frame: first, secs: 120 };
+        judge("still-no-sound", &sc, 11, &[9 * S, 21 * S, 40 * S, 77 * S, 119 * S]);
+    }
+    // the source stops at 9.5 s, the crash at 40 s (the critic's real case)
+    let d = dir("stops-at-9.5");
+    let p = d.join("rec.mp4");
+    let config = Config {
+        video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
+        audio: vec![],
+        fragment_ns: 2 * S,
+        sync: false,
+    };
+    let mut w = Writer::create(&p, &config, true).unwrap();
+    let mut sample = Vec::new();
+    let mut last_key = None::<u64>;
+    let mut now = 0;
+    while now < 40 * S {
+        if now < 9_500_000_000 && now % (S / 30) < TICK {
+            let key = last_key.is_none_or(|k| now >= k + 2 * S);
+            if key {
+                last_key = Some(now);
+            }
+            let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+            au.extend([3u8; 40]);
+            avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+            w.write_video(&sample, now, key).unwrap();
+        }
+        w.tick(now).unwrap();
+        now += S / 30;
+    }
+    let crash = d.join("crash.mp4");
+    std::fs::copy(&p, &crash).unwrap();
+    drop(w);
+    let r = cast_mux::recover::finish_interrupted(&crash, &crash.with_extension("keep")).unwrap();
+    assert!(40.0 - r.duration_s <= 2.5, "{r:?}");
 }

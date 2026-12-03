@@ -365,6 +365,9 @@ pub struct Writer {
     keyframes: Vec<(u64, u64)>,
     /// Fragments on disk that hold video (a recording with one has a picture).
     video_fragments: u32,
+    /// Where on disk the last video sample's duration is, and when that sample starts (ticks): a still picture's length
+    /// grows there while nothing comes ([`Writer::tick`]).
+    last_video_duration: Option<(u64, u64)>,
 }
 
 impl Writer {
@@ -403,6 +406,7 @@ impl Writer {
             mehd_duration_at: mehd_at as u64,
             keyframes: Vec::new(),
             video_fragments: 0,
+            last_video_duration: None,
         };
         w.file.write_all(&head)?;
         w.end = head.len() as u64;
@@ -527,6 +531,38 @@ impl Writer {
         t.early_key = key;
     }
 
+    /// Time goes on with nothing coming (`now_ns`, media time): a still screen sends no frames, and without sound
+    /// nothing else would close a fragment, so a crash would lose all the still time (round 30: 31.7 s of 40). The
+    /// picture on screen goes to disk once it has been there half a fragment's length, lasting until now; and then, while
+    /// nothing comes, its length on disk grows to now (its duration rewritten in place, every half fragment). A crash
+    /// then loses at most about a fragment. Call it every fraction of a second when nothing else comes.
+    pub fn tick(&mut self, now_ns: u64) -> io::Result<()> {
+        let Some(vi) = self.video_index() else { return Ok(()) };
+        let fragment = ns_to_ticks(self.fragment_ns, VIDEO_TIMESCALE);
+        let now = ns_to_ticks(now_ns, VIDEO_TIMESCALE);
+        let t = &self.tracks[vi];
+        if let Some((held, _)) = t.held {
+            if now >= held.saturating_add(fragment / 2) {
+                // (push_held_video ends the picture 200 ms before what it is given: it is given now + 200 ms)
+                self.push_held_video(now_ns.saturating_add(200_000_000));
+                self.flush()?;
+            }
+            return Ok(());
+        }
+        // the picture already on disk, the last thing of its track there, and nothing since
+        if t.early && t.samples.is_empty() && now >= t.end_ticks.saturating_add(fragment / 2) {
+            if let Some((at, start)) = self.last_video_duration {
+                let duration = now.saturating_sub(start).clamp(1, u64::from(u32::MAX)) as u32;
+                self.file.write_all_at(&duration.to_be_bytes(), at)?;
+                if self.sync {
+                    self.file.sync_data()?;
+                }
+                self.tracks[vi].end_ticks = start + u64::from(duration);
+            }
+        }
+        Ok(())
+    }
+
     /// The recording was stopped at `ns` (media time): the picture on screen then lasts until it (a still screen at the
     /// end is not cut short to one frame).
     pub fn end_at(&mut self, ns: u64) {
@@ -548,6 +584,8 @@ impl Writer {
         boxes::u32(m, self.seq);
         close(m, mfhd);
         let mut data_offsets = Vec::with_capacity(self.tracks.len());
+        // (the last video sample's duration: where in the index, and when that sample starts)
+        let mut last_video: Option<(usize, u64)> = None;
         for t in self.tracks.iter().filter(|t| !t.samples.is_empty()) {
             let traf = open(m, b"traf");
             // default-base-is-moof: data offsets count from the moof's first byte
@@ -562,7 +600,10 @@ impl Writer {
             boxes::u32(m, t.samples.len() as u32);
             data_offsets.push(m.len());
             boxes::u32(m, 0);
-            for s in &t.samples {
+            for (k, s) in t.samples.iter().enumerate() {
+                if t.video && k + 1 == t.samples.len() {
+                    last_video = Some((m.len(), t.end_ticks - u64::from(s.duration)));
+                }
                 boxes::u32(m, s.duration);
                 boxes::u32(m, s.size);
                 boxes::u32(m, s.flags);
@@ -594,6 +635,9 @@ impl Writer {
             // the index is on disk too before the fragment counts (a recording replacing another takes its place on the
             // first one: a power cut right after must find it, not a tail to recover)
             self.file.sync_data()?;
+        }
+        if let Some((at, start)) = last_video {
+            self.last_video_duration = Some((moof_at + at as u64, start));
         }
         self.end += (moof_len + 8 + data_len) as u64;
         if let Some(vi) = self.video_index() {
