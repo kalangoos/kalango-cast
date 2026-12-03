@@ -1032,3 +1032,25 @@ fn times_players_read_otherwise_do_not_play() {
     assert!(matches!(case(&alone, 1_000_000_000), Verdict::Finishable(_)), "31 years in");
     assert!(matches!(case(&alone, 5_000_000_000), Verdict::Refused(_)), "158 years in: past what players hold");
 }
+
+/// A published fragment whose sound packet lasts what no Opus packet can (100 ticks, 2 ms; the rest consistent: it is
+/// the last fragment, nothing follows it): it does not play, what came before does (round 29: the check was untested).
+#[test]
+fn a_sound_packet_no_opus_packet_lasts_is_cut() {
+    let mut d = recording("named-opus-length.mp4", true, 6, false);
+    let moofs: Vec<(usize, usize)> = top_level(&d).iter().filter(|b| &b.2 == b"moof").map(|b| (b.0, b.1)).collect();
+    let (m, size) = *moofs.last().unwrap();
+    let traf = children_of(&d, m + 8, m + size).into_iter().filter(|k| &k.0 == b"traf").nth(1).unwrap();
+    let trun = children_of(&d, traf.1 + 8, traf.1 + traf.2).into_iter().find(|k| &k.0 == b"trun").unwrap().1;
+    let n = be32_at(&d, trun + 12) as usize;
+    put32(&mut d, trun + 20 + (n - 1) * 12, 100);
+    let path = dir().join("opus-length.mp4");
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, &d).unwrap();
+    let keep = dir().join(".recuperação-opus-length");
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = cast_mux::recover::finish_interrupted(&path, &keep).unwrap();
+    assert!(r.cut_bytes > 0, "{r:?}");
+    assert_eq!(inspect_file(&path).unwrap().fragments as usize, moofs.len() - 1);
+    let _ = std::fs::remove_dir_all(&keep);
+}
