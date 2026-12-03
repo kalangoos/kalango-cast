@@ -65,6 +65,33 @@ impl OneAtATime {
     }
 }
 
+/// What a scan did, for its card to say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    /// Nothing found.
+    Clean,
+    /// At least one recording finished.
+    Finished,
+    /// Nothing finished, but files in which nothing was recorded were set aside.
+    OnlySetAside,
+    /// Nothing finished nor set aside: every file says why.
+    NothingRecovered,
+}
+
+impl Outcome {
+    fn of(found: &[Found]) -> Outcome {
+        if found.is_empty() {
+            Outcome::Clean
+        } else if found.iter().any(|f| f.nothing.is_none() && f.result.is_ok()) {
+            Outcome::Finished
+        } else if found.iter().any(|f| matches!(f.nothing, Some(Nothing::SetAside(_)))) {
+            Outcome::OnlySetAside
+        } else {
+            Outcome::NothingRecovered
+        }
+    }
+}
+
 /// A recording found unfinished, and what finishing it did.
 #[derive(Clone, Debug)]
 pub struct Found {
@@ -336,11 +363,16 @@ pub fn page(
             let body = vbox(0);
             body.add_css_class("recover-body");
             let found = found.borrow();
-            // something was recovered (finished, or set aside), or nothing was: then the card says so, with no shield
-            let recovered = found.iter().any(|f| f.result.is_ok() || matches!(f.nothing, Some(Nothing::SetAside(_))));
-            let nothing_recovered = !found.is_empty() && !recovered;
+            // what the scan did, said as it is: the shield only when something was finished
+            let outcome = Outcome::of(&found);
+            let nothing_recovered = outcome == Outcome::NothingRecovered;
+            let only_set_aside = outcome == Outcome::OnlySetAside;
             let top = hbox(12);
-            top.append(&if nothing_recovered { icon("alert", 16, &["coral-fg"]) } else { icon("shield", 16, &["teal-fg"]) });
+            top.append(&match outcome {
+                Outcome::NothingRecovered => icon("alert", 16, &["coral-fg"]),
+                Outcome::OnlySetAside => icon("folder", 16, &["text2"]),
+                _ => icon("shield", 16, &["teal-fg"]),
+            });
             let col = vbox(8);
             col.set_hexpand(true);
             let all_ok = found.iter().all(|f| f.result.is_ok());
@@ -357,6 +389,8 @@ pub fn page(
                 (
                     if nothing_recovered {
                         tr("The previous session ended suddenly: nothing could be recovered")
+                    } else if only_set_aside {
+                        tr("The previous session ended suddenly before anything was recorded")
                     } else if all_ok {
                         tr("The previous session ended suddenly: its recordings were finished up to their last saved piece")
                     } else {
@@ -365,6 +399,11 @@ pub fn page(
                     if nothing_recovered {
                         trf(
                             "{when} · the recording stopped mid way (the computer, the session or the service went down). None of these files could be finished.",
+                            &[("when", latest)],
+                        )
+                    } else if only_set_aside {
+                        trf(
+                            "{when} · the recording stopped before its first piece (the computer, the session or the service went down): nothing was recorded in these files.",
                             &[("when", latest)],
                         )
                     } else {
@@ -396,6 +435,8 @@ pub fn page(
                 foot.append(&wrap(
                     &if nothing_recovered {
                         tr("Nothing was changed in these files: each one says why it was not recovered.").to_string()
+                    } else if only_set_aside {
+                        trf("Nothing was finished: the files in which nothing was recorded stay in “{dir}” for 7 days.", &[("dir", KEEP_DIR.to_string())])
                     } else {
                         trf(
                             "The files are already finished (the index was written again, nothing re-encoded); the incomplete last pieces stay in “{dir}” for 7 days.",
@@ -435,7 +476,7 @@ pub fn page(
                 }
                 actions.append(&show);
                 // (nothing to summarize or to open when nothing was recovered)
-                if !nothing_recovered {
+                if outcome == Outcome::Finished {
                     actions.append(&ask);
                     actions.append(&open);
                 }
@@ -831,6 +872,21 @@ mod tests {
         assert!(matches!(found[0].nothing, Some(Nothing::Unreadable(_))), "{found:?}");
         assert_eq!(std::fs::read(&theirs).unwrap(), b"\0\0\0\x08ftyp");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The card says what the scan did: finished (the shield), only set aside (nothing was finished: round 29 said "the
+    /// files are already finished"), or nothing recovered.
+    #[test]
+    fn the_card_says_what_the_scan_did() {
+        let f = |result: Result<Recovered, String>, nothing: Option<Nothing>| Found { path: PathBuf::from("a.mp4"), when: 0, result, nothing };
+        let done = Recovered { duration_s: 3.0, cut_bytes: 0, kept: None };
+        let aside = || f(Err(String::new()), Some(Nothing::SetAside(PathBuf::from(".recuperação/a.mp4.vazio"))));
+        let refused = || f(Err("no".into()), None);
+        assert_eq!(Outcome::of(&[]), Outcome::Clean);
+        assert_eq!(Outcome::of(&[f(Ok(done.clone()), None), aside(), refused()]), Outcome::Finished);
+        assert_eq!(Outcome::of(&[aside()]), Outcome::OnlySetAside);
+        assert_eq!(Outcome::of(&[aside(), refused()]), Outcome::OnlySetAside);
+        assert_eq!(Outcome::of(&[refused(), f(Err("x".into()), Some(Nothing::Unreadable("x".into())))]), Outcome::NothingRecovered);
     }
 
     /// One scan at a time: asked while one runs, it waits; one more runs after it, bringing the person to the page if any
