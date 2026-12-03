@@ -1061,3 +1061,27 @@ fn what_was_set_aside_is_aged_by_when_it_got_there() {
     assert!(age < std::time::Duration::from_secs(60), "its time is when it was set aside: {age:?} ago");
     let _ = std::fs::remove_dir_all(&keep);
 }
+
+/// A video recording in which no picture reached the disk (every frame lost, the sound kept) is said to be sound only;
+/// one with pictures is not (round 30: "6.01 s playable" with no image).
+#[test]
+fn a_recording_without_pictures_is_said_to_be_sound_only() {
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-sound-only");
+    let _ = std::fs::remove_dir_all(&keep);
+    let p = scratch("sound-only-video.mp4");
+    let mut w = Writer::create(&p, &config(), true).unwrap();
+    for i in 0..300u64 {
+        for track in 0..2 {
+            w.write_audio(track, &[0xfc, 0xff, 0xfe, 1], i * 20_000_000, 960).unwrap();
+        }
+    }
+    drop(w);
+    released(&p);
+    let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
+    assert!(r.sound_only && r.duration_s > 3.0, "{r:?}");
+    let q = scratch("with-pictures.mp4");
+    drop(record(&q, 5));
+    released(&q);
+    assert!(!cast_mux::recover::finish_interrupted(&q, &keep).unwrap().sound_only);
+    let _ = std::fs::remove_dir_all(&keep);
+}

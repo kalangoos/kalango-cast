@@ -30,6 +30,8 @@ pub struct Recovered {
     pub cut_bytes: u64,
     /// Where those bytes are kept, when there were any.
     pub kept: Option<PathBuf>,
+    /// A recording with a video track in which no picture reached the disk: only its sound plays.
+    pub sound_only: bool,
 }
 
 fn refuse(m: &str) -> io::Error {
@@ -105,6 +107,8 @@ struct Plan {
     fragments: usize,
     /// Each track's (timescale, where its media starts and ends), in the file's track order.
     ends: Vec<(u32, Option<(u64, u64)>)>,
+    /// Each track's id, in the same order.
+    tracks_ids: Vec<u32>,
     /// The video track's id and its fragments that start on a keyframe: (decode time, offset of the index).
     video: Option<u32>,
     keyframes: Vec<(u64, u64)>,
@@ -198,6 +202,7 @@ fn fragments(f: &File) -> io::Result<Option<Plan>> {
         len,
         fragments: kept.len(),
         ends: tracks.iter().zip(ends.into_iter().zip(starts)).map(|(t, (e, a))| (t.timescale, e.map(|e| (a.unwrap_or(0), e)))).collect(),
+        tracks_ids: tracks.iter().map(|t| t.id).collect(),
         video,
         keyframes: kept.iter().filter_map(|k| k.keyframe.map(|t| (t, k.at))).collect(),
         durations_at: [mvhd_at, mehd_at],
@@ -402,7 +407,8 @@ fn finish_steps(f: &File, path: &Path, keep_dir: &Path, plan: &Plan, steps: usiz
     } else {
         None
     };
-    let done = Recovered { duration_s: plan.duration_s(), cut_bytes: cut, kept: kept_file.as_ref().map(|k| k.1.clone()) };
+    let sound_only = plan.video.is_some_and(|v| plan.ends.iter().zip(&plan.tracks_ids).any(|((_, e), id)| *id == v && e.is_none()));
+    let done = Recovered { duration_s: plan.duration_s(), cut_bytes: cut, kept: kept_file.as_ref().map(|k| k.1.clone()), sound_only };
     // 1. fragments whole and real in the file but not yet published (the process stopped between their data and their
     // index) are published (the file is locked: it reads as the gate read it)
     for at in &plan.pending {

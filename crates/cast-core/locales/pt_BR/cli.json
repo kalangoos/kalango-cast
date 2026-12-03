@@ -23,6 +23,7 @@
   "The held recording request was replaced by a different one; its code no longer works": "O pedido de gravação em espera foi trocado por outro; o código dele não vale mais",
   "--seconds takes a number of seconds above 0 and up to {max} (7 days)": "--seconds aceita um número de segundos acima de 0 e até {max} (7 dias)",
   "Finished: {path} · {dur} s playable": "Terminado: {path} · {dur} s que tocam",
+  " · sound only: no picture reached the disk": " · só som: nenhuma imagem chegou ao disco",
   " · its torn end ({bytes} bytes) kept in {kept}": " · o fim rasgado ({bytes} bytes) guardado em {kept}",
   "Nothing was recorded in {path} (it stopped before its first piece): moved to {kept}": "Nada foi gravado em {path} (parou antes do primeiro pedaço): movido para {kept}"
 }

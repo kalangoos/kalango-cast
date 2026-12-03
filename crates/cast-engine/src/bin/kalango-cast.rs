@@ -380,6 +380,9 @@ fn recover_file(path: &Path) -> Result<String, String> {
     }
     let r = cast_mux::recover::finish_interrupted(&path, &keep).map_err(|e| format!("{}: {e}", shown(&path)))?;
     let mut said = trf("Finished: {path} · {dur} s playable", &[("path", shown(&path)), ("dur", format!("{:.2}", r.duration_s))]);
+    if r.sound_only {
+        said.push_str(tr(" · sound only: no picture reached the disk"));
+    }
     if let Some(k) = &r.kept {
         said.push_str(&trf(" · its torn end ({bytes} bytes) kept in {kept}", &[("bytes", r.cut_bytes.to_string()), ("kept", shown(k))]));
     }

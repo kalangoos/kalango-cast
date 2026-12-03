@@ -602,6 +602,7 @@
   "Empty: nothing was recorded in it (left there; kalango-cast recover sets it aside)": "Vazio: nada foi gravado nele (ficou lá; o kalango-cast recover o põe de lado)",
   "Set aside": "Posto de lado",
   "Not read": "Não lido",
+  "The recovered files are already finished (the index was written again, nothing re-encoded); the others were left as they are; the incomplete last pieces stay in “{dir}” for 7 days.": "Os arquivos recuperados já estão consertados (o índice foi refeito, nada foi recodificado); os outros ficaram como estavam; os últimos pedaços incompletos ficam em “{dir}” por 7 dias.",
   "The previous session ended suddenly before anything was recorded": "A sessão anterior terminou de repente antes de gravar algo",
   "{when} · the recording stopped before its first piece (the computer, the session or the service went down): nothing was recorded in these files.": "{when} · a gravação parou antes do primeiro pedaço (o computador, a sessão ou o serviço caiu): nada foi gravado nestes arquivos.",
   "Nothing was finished: the files in which nothing was recorded stay in “{dir}” for 7 days.": "Nada foi terminado: os arquivos em que nada foi gravado ficam em “{dir}” por 7 dias.",

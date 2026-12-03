@@ -213,7 +213,8 @@ fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
 
 /// "01:58:12".
 pub fn clock(seconds: f64) -> String {
-    let s = seconds.max(0.0).round() as u64;
+    // (whole seconds that play: 42.59 s is 00:00:42, never more than there is)
+    let s = seconds.max(0.0).floor() as u64;
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
@@ -289,6 +290,8 @@ fn row(f: &Found) -> gtk::Box {
             Err(e) => (trf("Could not be finished: {why}", &[("why", cast_core::text::escape_unsafe(e))]), false),
         },
     };
+    // (a video recording in which no picture reached the disk plays only its sound: said)
+    let sub = if f.result.as_ref().is_ok_and(|r| r.sound_only) { format!("{sub}{}", tr(" · sound only: no picture reached the disk")) } else { sub };
     col.append(&label(&sub, &["t11", "muted"]));
     r.append(&col);
     let badge = hbox(6);
@@ -437,9 +440,15 @@ pub fn page(
                         tr("Nothing was changed in these files: each one says why it was not recovered.").to_string()
                     } else if only_set_aside {
                         trf("Nothing was finished: the files in which nothing was recorded stay in “{dir}” for 7 days.", &[("dir", KEEP_DIR.to_string())])
-                    } else {
+                    } else if all_ok {
                         trf(
                             "The files are already finished (the index was written again, nothing re-encoded); the incomplete last pieces stay in “{dir}” for 7 days.",
+                            &[("dir", KEEP_DIR.to_string())],
+                        )
+                    } else {
+                        // (some were not finished: only the ones said "recovered" are)
+                        trf(
+                            "The recovered files are already finished (the index was written again, nothing re-encoded); the others were left as they are; the incomplete last pieces stay in “{dir}” for 7 days.",
                             &[("dir", KEEP_DIR.to_string())],
                         )
                     },
@@ -619,6 +628,8 @@ mod tests {
         assert_eq!(clock(7092.4), "01:58:12");
         assert_eq!(clock(6.0), "00:00:06");
         assert_eq!(clock(-1.0), "00:00:00");
+        // whole seconds that play, never more than there is (round 30: 42.59 s said 00:00:43)
+        assert_eq!(clock(42.59), "00:00:42");
     }
 
     /// A fresh scratch folder for one test.
@@ -879,7 +890,7 @@ mod tests {
     #[test]
     fn the_card_says_what_the_scan_did() {
         let f = |result: Result<Recovered, String>, nothing: Option<Nothing>| Found { path: PathBuf::from("a.mp4"), when: 0, result, nothing };
-        let done = Recovered { duration_s: 3.0, cut_bytes: 0, kept: None };
+        let done = Recovered { duration_s: 3.0, cut_bytes: 0, kept: None, sound_only: false };
         let aside = || f(Err(String::new()), Some(Nothing::SetAside(PathBuf::from(".recuperação/a.mp4.vazio"))));
         let refused = || f(Err("no".into()), None);
         assert_eq!(Outcome::of(&[]), Outcome::Clean);
