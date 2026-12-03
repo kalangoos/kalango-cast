@@ -320,6 +320,9 @@ pub struct Gate {
     probabilities: Vec<f32>,
     /// The pieces the detector ran on (a silent one is not).
     runs: u64,
+    /// The gain the last piece was brought up by before the detector, in dB (for measuring: the corpus test prints it).
+    #[cfg(test)]
+    last_gain_db: f32,
 }
 
 impl Gate {
@@ -330,6 +333,8 @@ impl Gate {
             mono: Vec::with_capacity(frames),
             probabilities: Vec::with_capacity(frames / cast_vad::FRAME),
             runs: 0,
+            #[cfg(test)]
+            last_gain_db: 0.0,
         })
     }
 
@@ -353,6 +358,10 @@ impl Gate {
         // loudest 32 ms to -20 dBFS, at most +30 dB, and never so much that the quietest tenth (the room's noise)
         // passes -50 dBFS
         let gain_db = level_gain_db(&self.mono);
+        #[cfg(test)]
+        {
+            self.last_gain_db = gain_db;
+        }
         if gain_db > 0.0 {
             let k = 10f32.powf(gain_db / 20.0);
             self.mono.iter_mut().for_each(|x| *x = (*x * k).clamp(-1.0, 1.0));
@@ -2805,8 +2814,9 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(",");
                 println!(
-                    "{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}{error}{second}\tsure={sures}",
-                    took.as_secs_f64()
+                    "{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}{error}{second}\tsure={sures}\tgain={:.1}",
+                    took.as_secs_f64(),
+                    gate.last_gain_db
                 );
             }
         }
