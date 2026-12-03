@@ -179,18 +179,23 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   decide se alguém falou: ruído, música, sons do sistema e de jogos não vão ao modelo; uma resposta curta só vira
   legenda quando o detector teve certeza da fala, um "Obrigado."/"Thank you." sozinho só depois de um segundo de fala
   clara (o modelo os escreve a partir de sons), e respostas só de hesitações ("So uhm, uh,") ou de códigos
-  ("RKA4JL –") nunca viram. Escolha o idioma que se fala: com outro, o modelo traduz ou escreve hesitações (essas são
-  descartadas). Canto vira a letra cantada (é fala: fica). Fala tocada de trás para a frente vira texto inventado: o
+  ("RKA4JL –") nunca viram. Um pedaço que não é claramente fala (menos de 3 s de fala de que o detector teve certeza,
+  ou levantado pelo ganho) é transcrito duas vezes, a segunda a partir de 250 ms depois, e só vira legenda se as duas
+  respostas dizem o mesmo (o que o modelo inventa de um som que ninguém entende muda de uma vez para a outra). Com um
+  `kalango-agente` que diz quão seguro estava (`confianca` no `--json transcrever`, declarado pela marca ou por
+  `capacidades`), uma resposta abaixo de 0,60, ou que bateu no teto de tokens (`cortada`), nunca vira legenda.
+  Números e limites em `docs/MODELO-VAD.md`. Escolha o "Idioma falado": com outro, o modelo traduz ou escreve
+  hesitações, e muitas legendas caem; a página avisa quando as respostas vêm seguidas em outro idioma. Canto vira a letra cantada (é fala: fica). Fala tocada de trás para a frente vira texto inventado: o
   detector a ouve como fala e o modelo escreve palavras. Precisa do `kalango-agente` do KalangoOS com o modelo de voz
   (`kalango-agente transcrever`); nada sai do computador. O servidor do modelo de voz (LFM3-Audio, uns 2,5 GB de
   memória da GPU) é do `kalango-agente`, não da janela: continua rodando depois que a janela fecha. O `kalango-agente`
-  encerra os servidores de voz e visão ociosos há mais de 10 min a cada vez que roda (`encerrar_ociosos`, no
-  KalangoOS); se nada mais o chamar, o servidor fica até a sessão acabar. Se o `kalango-agente` desistir de iniciar o
+  encerra os servidores ociosos há mais de 10 min — voz, visão e, no ramo `agente-cast-seguro`, também o de texto — a
+  cada vez que roda um comando que usa modelo (`encerrar_ociosos`, no KalangoOS; consultas como `capacidades` não
+  encerram nada); se nada mais o chamar, o servidor fica até a sessão acabar. Se o `kalango-agente` desistir de iniciar o
   modelo (ele espera uns 2 min; disco ou GPU lentos levam mais), as legendas esperam 3 min antes de tentar de novo: um
   segundo começo subiria outro servidor enquanto o primeiro ainda carrega, e o primeiro ficaria sem dono (limite do
   `kalango-agente`, na lista do KalangoOS). As legendas nunca pedem dois pedaços ao mesmo tempo (um trabalhador só). Com o Diretor ligado, o servidor do modelo
-  de texto (LFM3) também fica depois que a janela fecha, e o `encerrar_ociosos` não o encerra (só os de voz e visão:
-  o KalangoOS usa o de texto o tempo todo); ele fica até a sessão acabar.
+  de texto (LFM3) também fica depois que a janela fecha, até o `encerrar_ociosos` o achar ocioso há mais de 10 min.
 - **Diretor IA** (página Diretor): desligado (Manual) até a pessoa escolher Só observa, Propõe ou Age com
   limites; então lê as legendas da gravação e pergunta ao modelo local se começou um assunto novo; propõe o capítulo,
   ou o marca sozinho se a pessoa deixou (`record.mark`), e desfaz pela própria gravação (`record.unmark`). Desligado,

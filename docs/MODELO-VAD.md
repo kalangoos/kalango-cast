@@ -352,7 +352,10 @@ Medido nas respostas dos críticos: com o idioma falado escolhido, 0 de 100 (r14
 respostas vêm em outro; com o outro escolhido, 44 de 94, 58 de 117 e 47 de 154. (As duas respostas de um pedaço em
 idiomas diferentes, o primeiro sinal tentado, eram só 7 de 150 no idioma errado: fraco demais.)
 
-### Rodada 14: a confiança do próprio modelo, quando ele disser
+### Rodada 14: a confiança do próprio modelo, quando ele disser (regra trocada na rodada 15)
+
+O que está abaixo foi a primeira versão, antes de o kalango-agente dizer a confiança; a regra em vigor e os números
+estão na rodada 15 (0,60 em toda resposta, clara ou não, e `cortada` nunca é legenda).
 
 Uma invenção que o modelo repete igual nas duas tentativas passa (9 das 11 falsas do 14º crítico: "O que é isso?",
 "Thank you." de uma voz de vocoder com 2,1 s de certeza…); proibir respostas iguais derrubaria 93 legendas de

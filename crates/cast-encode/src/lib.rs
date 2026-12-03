@@ -113,7 +113,6 @@ pub struct Capability {
     pub reason: Option<String>,
 }
 
-/// What this machine can encode with, best first.
 /// A GPU driver's library (libEGL, libnvidia-encode, libnvidia-ml, libva), loaded once for the process and never
 /// unloaded. Unloading it runs the vendor's finalisers (libGLX_nvidia's __cxa_finalize, which unregisters its fork
 /// handlers) at a moment of its own: a `fork` from another thread at the same time crashed in a handler being torn down
@@ -141,6 +140,7 @@ pub(crate) fn keep_vendor_libraries() {
     }
 }
 
+/// What this machine can encode with, best first.
 pub fn probe() -> Vec<Capability> {
     vec![nvenc::probe(), vaapi::probe(), openh264::probe()]
 }
