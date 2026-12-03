@@ -571,6 +571,9 @@ fn opus_samples(p: &[u8]) -> Option<u32> {
 /// The largest fragment index looked at (the writer's are a few kB), and the largest media data of one fragment (the
 /// writer flushes before 48 MB): anything larger is no fragment of ours and is never read whole.
 const MAX_INDEX: u64 = 1 << 20;
+// every fragment index the writer can make is read: at most MAX_FRAGMENT_SAMPLES samples of 12 bytes, and a few hundred
+// bytes a track
+const _: () = assert!(crate::writer::MAX_FRAGMENT_SAMPLES as u64 * 12 + 64 * 1024 < MAX_INDEX);
 const MAX_FRAGMENT_DATA: u64 = 64 << 20;
 /// At most this many unpublished fragments are looked at (the writer leaves one at most; a few are tolerated).
 const MAX_PENDING: usize = 4;
@@ -619,13 +622,12 @@ const OPUS_PACKET: std::ops::RangeInclusive<u32> = 120..=5760;
 /// Whether a fragment's `runs` follow the recording, whose `tracks` end at `ends` (None: nothing yet), by what the
 /// writer guarantees, and the ends after it: every run names a track of the file and has samples, each at least one
 /// byte and lasting at least a tick (the writer gives a repeated timestamp one tick, and never writes an empty sample);
-/// a track that has media goes on exactly where it ended (no time going back, no gap), except a video track in a
-/// fragment that has sound, which may go on later, never earlier (the writer leaves a still screen's frame early for the
-/// sound, and the next frame starts at its own time); sound packets last what an Opus packet can. How long frames last
-/// is not checked: a still screen holds one for as long as it is still (round 28).
+/// sound goes on exactly where it ended (the writer puts its packets one after the other: no gap, no time going back);
+/// video never goes back, and may go on later (the writer leaves a still screen's frame early when sound waits, and the
+/// next frame starts at its own time, whether or not sound still comes: round 29); sound packets last what an Opus
+/// packet can. How long frames last is not checked: a still screen holds one for as long as it is still (round 28).
 fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[Run]) -> Option<Vec<Option<u64>>> {
     let mut new = ends.to_vec();
-    let sound = runs.iter().any(|r| tracks.iter().any(|t| t.id == r.track && t.handler == "soun"));
     for run in runs {
         let k = tracks.iter().position(|t| t.id == run.track)?;
         if run.samples.is_empty() || run.samples.iter().any(|s| s.0 == 0 || s.1 == 0) {
@@ -634,7 +636,7 @@ fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[R
         let end = run.samples.iter().try_fold(run.start, |at, s| at.checked_add(u64::from(s.0)))?;
         let continues = match (new[k], tracks[k].handler.as_str()) {
             (None, _) => true,
-            (Some(e), "vide") if sound => run.start >= e,
+            (Some(e), "vide") => run.start >= e,
             (Some(e), _) => run.start == e,
         };
         let packets_ok = tracks[k].handler != "soun" || run.samples.iter().all(|s| OPUS_PACKET.contains(&s.0));

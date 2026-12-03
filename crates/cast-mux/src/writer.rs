@@ -31,6 +31,9 @@ const FLAGS_NON_SYNC: u32 = 0x0101_0000;
 
 /// A fragment is flushed early past this much pending data (a long GOP at a high bitrate).
 const MAX_PENDING_BYTES: usize = 48 << 20;
+/// At most this many samples in one fragment (all tracks): its index (12 bytes a sample) stays under what the recovery
+/// reads of one (`recover::MAX_INDEX`, 1 MiB), whatever the input (round 29: 30 min of padding in one fragment).
+pub(crate) const MAX_FRAGMENT_SAMPLES: usize = 60_000;
 
 #[derive(Clone, Debug)]
 pub struct VideoTrack {
@@ -436,7 +439,8 @@ impl Writer {
         let fragment_ticks = ns_to_ticks(self.fragment_ns, VIDEO_TIMESCALE);
         let pending = self.tracks[vi].pending_ticks();
         let pending_bytes: usize = self.tracks.iter().map(|t| t.data.len()).sum();
-        if (keyframe && pending >= fragment_ticks) || pending_bytes > MAX_PENDING_BYTES {
+        let samples: usize = self.tracks.iter().map(|t| t.samples.len()).sum();
+        if (keyframe && pending >= fragment_ticks) || pending_bytes > MAX_PENDING_BYTES || samples >= MAX_FRAGMENT_SAMPLES {
             self.flush()?;
         }
         let t = &mut self.tracks[vi];
@@ -459,17 +463,19 @@ impl Writer {
         // sound that starts late (the desktop's came 9 s in) is preceded by silent packets from the recording's start,
         // so the track starts at it as the video does: players add a track's late start to its length (37.47 s read as
         // 46.56: round 28). A 20 ms CELT packet with an empty frame (its TOC byte only, stereo as the sound) is silence.
+        // (in fragments of at most MAX_FRAGMENT_SAMPLES: an hour of it is many fragments, each one the recovery reads)
         let video = self.tracks.iter().any(|t| t.video);
-        let t = &mut self.tracks[first_audio + index];
-        if t.count == 0 && video && duration == 960 && at >= 960 {
+        if self.tracks[first_audio + index].count == 0 && video && duration == 960 && at >= 960 {
             let silence = [0xf8 | data.first().map_or(0, |toc| toc & 0x04)];
             let mut from = at % 960;
             while from < at {
-                t.push(from, 960, FLAGS_SYNC, &silence);
+                self.tracks[first_audio + index].push(from, 960, FLAGS_SYNC, &silence);
                 from += 960;
+                self.flush_if_full()?;
             }
         }
-        t.push(at, duration, FLAGS_SYNC, data);
+        self.tracks[first_audio + index].push(at, duration, FLAGS_SYNC, data);
+        self.flush_if_full()?;
         if self.video_index().is_none() {
             // no video to cut fragments on keyframes: cut on time
             if self.tracks[first_audio + index].pending_ticks() >= ns_to_ticks(self.fragment_ns, AUDIO_TIMESCALE) {
@@ -490,6 +496,14 @@ impl Writer {
             if pending_bytes > MAX_PENDING_BYTES || sound_waiting {
                 self.flush()?;
             }
+        }
+        Ok(())
+    }
+
+    /// Writes the pending samples as a fragment when they are [`MAX_FRAGMENT_SAMPLES`].
+    fn flush_if_full(&mut self) -> io::Result<()> {
+        if self.tracks.iter().map(|t| t.samples.len()).sum::<usize>() >= MAX_FRAGMENT_SAMPLES {
+            self.flush()?;
         }
         Ok(())
     }
