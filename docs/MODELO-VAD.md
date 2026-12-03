@@ -395,6 +395,46 @@ uma invenção repetida pode vir confiante ("Thank you." de um vocoder, 0,96): a
 substitui. No silêncio, o "Obrigado." confiante que o kalango-agente mediu não chega aqui: o portão (silêncio abaixo de
 −70 dBFS, o detector de fala) não manda silêncio ao modelo.
 
+### Rodada 16: um corpus novo em português, e três regras medidas nele e em todos os outros
+
+O 15º crítico trouxe um corpus que ninguém tinha visto (`gen15.py`: falas em português de filmes, podcasts e vídeos,
+limpas, com ruído rosa a 15 dB, baixas a −45 dBFS, de telefone e de sala; e, sem fala de verdade, a mesma fala
+passada por um passa-baixa de 300 Hz ou embaralhada em pedaços de 90 ms). Três achados, medidos de novo aqui com o
+kalango-agente que diz a confiança, guardando todas as respostas e o ganho do portão de cada pedaço:
+
+- **"Levantado pelo ganho" com 0,1 dB.** Um pico perto de −20 dBFS já fazia o pedaço contar como baixo, e todo pedaço
+  levantado precisa de duas respostas: "Era uma vez num tempo em que as máquinas ainda restringiam" (fala limpa, 3,4 s
+  de certeza) caiu porque a segunda resposta foi "Obrigado.". Agora só conta como levantado o pedaço que o ganho subiu
+  mais de 3 dB (`BOOSTED_DB`).
+- **"Obrigado." / "Thank you." inventados, iguais duas vezes e confiantes** (0,83 a 0,97), de fala abafada ou
+  embaralhada com 2,1 a 3,3 s de certeza. Uma dessas respostas, sozinha, agora só vira legenda de um pedaço
+  claramente fala (3 s de certeza, sem o ganho); antes bastava 1 s.
+- **Uma segunda resposta que quase nada diz vetava uma primeira longa.** Agora uma segunda que é uma dessas frases, ou
+  de uma ou duas palavras, não derruba uma primeira de 4 palavras ou mais de que o modelo teve confiança de 0,85 ou
+  mais (`RESCUE_WORDS`, `RESCUE_CONFIDENCE`).
+
+Medido nos nove corpora (r15, r14, r13, r12 com a varredura, r11, r10, r9, h9, h8b), pt e en; legendas na própria
+língua da fala / inventadas (no r15, sem a balbúrdia de três vozes, que o crítico não contou):
+
+| Regra | Fala | Inventadas |
+|---|---|---|
+| rodada 15 | 1854 | 59 |
+| ganho > 3 dB | 1860 | 61 |
+| frase de sons só em pedaço claro | 1854 | 47 |
+| segunda curta não veta (4 palavras, 0,85) | 1863 | 60 |
+| **as três** | **1868** | **50** |
+| (pedaço não claro sem certeza nenhuma não vira legenda) | 1742 | 55 |
+
+Com as três, nenhum corpus perde legenda de fala (r14 207 → 212, r10 321 → 324, r9 354 → 357, r15 115 → 118, os
+outros iguais). No r15 em português: das 205 falas, 130 passam o portão; 118 viram legenda (antes 115); dos 82
+pedaços sem fala de verdade (43 passam o portão), 5 viram legenda inventada (antes 9): "O que acontece?", "Hum, é que
+não." (sem nenhuma certeza do detector, mas duas respostas iguais), "O que você quer dizer?", "Eu sou a H.", "O que é
+isso?". As 12 falas que passam o portão e não viram legenda são quase todas de sala com eco ou de telefone, em que as
+duas respostas do modelo de fato divergem ("O senhor pode hesitar se quiser." / "Você não pode rezar se quiser.");
+exigir certeza do detector nos pedaços não claros tiraria o "Hum, é que não." mas derrubaria 126 legendas de fala, e
+ficou de fora. Os números são de uma simulação das regras sobre as respostas gravadas (as mesmas respostas, as
+mesmas confianças); o modelo varia um pouco de uma execução para outra.
+
 ### Limites conhecidos do detector (medidos na rodada 11)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a

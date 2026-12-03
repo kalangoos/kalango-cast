@@ -71,6 +71,9 @@ const SURE_MIN_MS: u32 = 250;
 /// a beep rarely gets there). An answer has at most 1 word plus [`WORDS_PER_S`] a second of it: the model writes a
 /// whole sentence out of a notification ("So, what do you think?" out of half a second of a game's jingle).
 const VOICE_THRESHOLD: f32 = 0.3;
+/// A piece brought up by more than this before the detector counts as quiet ("boosted"): a few dB is a normal
+/// microphone a little low, not speech from far away (measured: round 16; with 0, a -21 dBFS story was "boosted").
+const BOOSTED_DB: f32 = 3.0;
 /// Speech the detector is sure of for this long (and not brought up by the gain) is clearly speech: three quarters of
 /// the piece (with 1 s, a TV through a wall, loud, passed on one answer).
 const SAFE_SURE_MS: u32 = 3000;
@@ -241,14 +244,36 @@ fn caption_of(piece: &[f32], heard: Hearing, mut transcribe: impl FnMut(&[f32]) 
     let (again, more, sure_again) = transcribe(&piece[skip..])?;
     let again = again.filter(|_| !unsure(sure_again));
     let agrees = again.as_deref().is_some_and(|t| agreement(first, t) >= AGREE || part_of(first, t));
-    Ok((agrees.then_some(text).flatten(), took + more, Some(again)))
+    // a second answer that says next to nothing (a stock phrase, one or two words: "Obrigado.") does not overrule a
+    // first one of several words the model was sure of ("Era uma vez num tempo em que as máquinas…" / "Obrigado.")
+    let says_little = |t: &str| stock_phrase(t) || words_of(t).len() <= 2;
+    let rescued =
+        again.as_deref().is_some_and(says_little) && words_of(first).len() >= RESCUE_WORDS && sure.is_some_and(|s| s.mean >= RESCUE_CONFIDENCE);
+    Ok(((agrees || rescued).then_some(text).flatten(), took + more, Some(again)))
+}
+
+/// A first answer of this many words or more…
+const RESCUE_WORDS: usize = 4;
+/// …that the model was this sure of stands when the second answer says next to nothing (measured: docs/MODELO-VAD.md,
+/// round 16).
+const RESCUE_CONFIDENCE: f32 = 0.85;
+
+/// The words of `t`, lower case (letters and digits).
+fn words_of(t: &str) -> Vec<String> {
+    t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Whether `t` is, alone, one of the answers the model writes out of sounds ([`OUT_OF_SOUNDS`]).
+fn stock_phrase(t: &str) -> bool {
+    OUT_OF_SOUNDS.contains(&words_of(t).join(" ").as_str())
 }
 
 /// Fast speech (4 to 6 words a second).
 const WORDS_PER_S: u32 = 6;
 /// What the voice model writes out of a sound it took for speech (a charger's chime: "Obrigado."; music: "Thank you.",
-/// "Legendas pela comunidade Amara.org"): such an answer alone is a caption only after [`OUT_OF_SOUNDS_SURE_MS`] of
-/// speech the detector was sure of; said in a sentence it is a caption as any other.
+/// "Legendas pela comunidade Amara.org"; muffled or scrambled speech: "Obrigado." twice, 0.83 to 0.97 sure): such an
+/// answer alone is a caption only of a piece that is clearly speech ([`Hearing::is_clearly_speech`]); said in a
+/// sentence it is a caption as any other.
 const OUT_OF_SOUNDS: [&str; 13] = [
     "obrigado",
     "obrigada",
@@ -264,7 +289,6 @@ const OUT_OF_SOUNDS: [&str; 13] = [
     "legendas pela comunidade amara org",
     "subtitles by the amara org community",
 ];
-const OUT_OF_SOUNDS_SURE_MS: u32 = 1000;
 /// Hesitation sounds, and the small words said with them ("So uhm, uh,": what the model writes for speech in another
 /// language than the one chosen): an answer of these alone is not a caption.
 const HESITATIONS: [&str; 24] = [
@@ -369,7 +393,7 @@ impl Gate {
         if self.vad.probabilities(&self.mono, &mut self.probabilities).is_err() {
             return Hearing::default();
         }
-        Hearing { boosted: gain_db > 0.0, ..Hearing::of(&self.probabilities) }
+        Hearing { boosted: gain_db > BOOSTED_DB, ..Hearing::of(&self.probabilities) }
     }
 }
 
@@ -459,7 +483,7 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     if words.iter().all(|w| is(&HESITATIONS, w) || is(&WITH_HESITATIONS, w)) && words.iter().any(|w| is(&HESITATIONS, w)) {
         return true;
     }
-    if OUT_OF_SOUNDS.contains(&words.join(" ").as_str()) && heard.sure_ms < OUT_OF_SOUNDS_SURE_MS {
+    if OUT_OF_SOUNDS.contains(&words.join(" ").as_str()) && !heard.is_clearly_speech() {
         return true;
     }
     words.len() as u64 * 1000 > 1000 + u64::from(heard.voice_ms) * u64::from(WORDS_PER_S)
@@ -1754,6 +1778,20 @@ mod tests {
         let ((text, _, _), _) =
             ask(vec!["You can build complex multi-step", "Zoom and human in the loop interrupts. You can build complex multi-stack"]);
         assert_eq!(text.as_deref(), Some("You can build complex multi-step"), "part of the fuller second");
+        // a second answer that says next to nothing does not overrule a long first one the model was sure of
+        let rescue = |first: f32, second: &'static str| {
+            let mut answers = [(first, "Era uma vez num tempo em que as máquinas ainda restringiam"), (0.9, second)].into_iter();
+            caption_of(&piece, unclear, |_| {
+                let (m, t) = answers.next().unwrap();
+                Ok((Some(t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+            })
+            .unwrap()
+            .0
+        };
+        assert!(rescue(0.9, "Obrigado.").is_some(), "a stock phrase second");
+        assert!(rescue(0.9, "Nossa!").is_some(), "one word second");
+        assert!(rescue(0.7, "Obrigado.").is_none(), "a first the model was not sure enough of");
+        assert!(rescue(0.9, "Hoje vamos falar de outra coisa completamente").is_none(), "a real disagreement");
         let ((text, _, _), _) = ask(vec!["O nosso foco é a justiça e a paz", ""]);
         assert_eq!(text, None, "nothing the second time");
         // clearly speech: one answer
@@ -1902,15 +1940,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A piece brought up by a few dB is a microphone a little low, not quiet speech: "boosted" (two answers needed) only
+    /// past BOOSTED_DB.
+    #[test]
+    fn a_little_gain_is_not_quiet_speech() {
+        let mut gate = Gate::new().unwrap();
+        let at = |down_db: f32| speech().iter().map(|x| x * 10f32.powf(-down_db / 20.0)).collect::<Vec<f32>>();
+        // the level where the gain starts (the loudest 32 ms at -20 dBFS): 2 dB under it, and 12 dB
+        let start = (0..120).map(|i| i as f32 * 0.5).find(|d| {
+            gate.hear(&at(*d));
+            gate.last_gain_db > 0.0
+        });
+        let start = start.expect("the gain starts somewhere") - 0.5;
+        let h = gate.hear(&at(start + 2.0));
+        assert!(gate.last_gain_db > 0.0 && gate.last_gain_db <= BOOSTED_DB && !h.boosted, "{} dB: {h:?}", gate.last_gain_db);
+        let h = gate.hear(&at(start + 12.0));
+        assert!(gate.last_gain_db > BOOSTED_DB && h.boosted, "{} dB: {h:?}", gate.last_gain_db);
+    }
+
     /// What the model makes up is judged by its form and by how sure the detector was, never by the words: a short
     /// answer stays only where the detector was sure; one word over and over, a description in brackets or more words
     /// than fit in a piece never do.
     #[test]
     fn made_up_answers_are_judged_by_form_and_by_the_detector() {
-        for t in ["Obrigado.", "Thank you.", "python3", "Olá", "Não.", "E aí?"] {
+        for t in ["python3", "Olá", "Não.", "E aí?"] {
             assert!(!looks_made_up(t, SURE), "said, and the detector was sure: {t}");
             assert!(looks_made_up(t, UNSURE), "a short answer where it was not sure: {t}");
         }
+        // the answers the model writes out of sounds: alone, only of a piece that is clearly speech (2 s of sure speech
+        // is not: muffled speech gave "Obrigado." twice with 2.2 to 3.3 s)
+        let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false };
+        for t in ["Obrigado.", "Thank you.", "Legendas pela comunidade Amara.org"] {
+            assert!(!looks_made_up(t, clear), "clearly said: {t}");
+            assert!(looks_made_up(t, SURE) && looks_made_up(t, UNSURE), "not clearly speech: {t}");
+            assert!(looks_made_up(t, Hearing { boosted: true, ..clear }), "brought up from quiet: {t}");
+        }
+        assert!(!looks_made_up("Obrigado a todos por virem", SURE), "in a sentence, as any other");
         for t in ["E aí, tudo bem?", "Hoje eu vou mostrar a horta", "Uh, acho que sim", "Às 10h eu gravo o episódio 3", "A música de hoje é minha"]
         {
             assert!(!looks_made_up(t, SURE) && !looks_made_up(t, UNSURE), "{t}");
@@ -1933,11 +1998,11 @@ mod tests {
         // codes and symbols are no words: nothing else, made up; in a sentence, the sentence stays
         assert!(looks_made_up("RKA4JL –", SURE) && looks_made_up("–", SURE));
         assert!(!looks_made_up("o arquivo RKA4JL está pronto", SURE) && !looks_made_up("MP3 e H264", SURE), "{}", "short codes");
-        // what the model writes out of a sound: only after a second of sure speech (a charger's chime gave 0,8 s)
+        // what the model writes out of a sound: only of a piece that is clearly speech (a charger's chime gave 0,8 s)
         let chime = Hearing { speech_ms: 1056, sure_ms: 800, voice_ms: 1056, boosted: false };
         for t in ["Obrigado.", "Thank you.", "Legendas pela comunidade Amara.org"] {
             assert!(looks_made_up(t, chime), "{t}");
-            assert!(!looks_made_up(t, SURE), "said clearly: {t}");
+            assert!(!looks_made_up(t, all), "said clearly: {t}");
         }
         assert!(!looks_made_up("Obrigado a todos", chime), "in a sentence");
         // hesitations alone are not a caption; with words they are
@@ -1956,7 +2021,7 @@ mod tests {
         // shown nowhere
         let h = process_piece(&speech(), UNSURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
         assert_eq!(h.text, None);
-        let h = process_piece(&speech(), SURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
+        let h = process_piece(&speech(), all, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
         assert_eq!(h.text.as_deref(), Some("Obrigado."));
     }
 
