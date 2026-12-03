@@ -433,7 +433,8 @@ isso?". As 12 falas que passam o portão e não viram legenda são quase todas d
 duas respostas do modelo de fato divergem ("O senhor pode hesitar se quiser." / "Você não pode rezar se quiser.");
 exigir certeza do detector nos pedaços não claros tiraria o "Hum, é que não." mas derrubaria 126 legendas de fala, e
 ficou de fora. Os números são de uma simulação das regras sobre as respostas gravadas (as mesmas respostas, as
-mesmas confianças); o modelo varia um pouco de uma execução para outra.
+mesmas confianças), conferida rodando o código novo de verdade no r15 e no r14: 118 / 13 e 212 / 22, os mesmos da
+simulação.
 
 ### Limites conhecidos do detector (medidos na rodada 11)
 
