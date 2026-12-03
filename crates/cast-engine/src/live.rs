@@ -122,6 +122,12 @@ impl Bodies {
         Bodies { all: (0..n).map(|_| Arc::new(Vec::with_capacity(capacity))).collect() }
     }
 
+    /// How many bodies the pool has (it grows when a burst needs more than it had; it never shrinks).
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.all.len()
+    }
+
     /// A body filled by `fill`: one only the pool holds (no destination can see it change), or a new one.
     fn take(&mut self, fill: impl FnOnce(&mut Vec<u8>)) -> Arc<Vec<u8>> {
         let free = self.all.iter().position(|b| Arc::strong_count(b) == 1);
@@ -793,19 +799,25 @@ mod tests {
     }
 
     /// Per frame of video and 20 ms of sound, once warm, the hub allocates nothing (the AAC encoder's own buffers are
-    /// GStreamer's, out of this count).
+    /// GStreamer's, out of this count) — except to grow a pool when a burst needs more bodies than it ever had: an AAC
+    /// encoder starved by a busy machine hands many frames at once (seen with a load of 25: 58 allocations, the sound
+    /// pool going past its 32). The pool keeps those bodies: the next burst of that size allocates nothing.
     #[test]
     fn the_hub_allocates_nothing_per_frame() {
         for tracks in [0, 1] {
-            let (made, got, aac) = hub_allocations(tracks);
+            let (made, got, aac, grown) = hub_allocations(tracks);
             assert!(got >= 2000, "every frame reached both destinations: {got}");
-            assert_eq!(made, 0, "allocations in 1000 frames of video and {tracks} sound tracks (AAC encoder there: {aac})");
+            // a new body is its Arc and its Vec; the pool's own deque may grow once on top
+            assert!(
+                made <= 2 * grown + if grown > 0 { 2 } else { 0 },
+                "allocations in 1000 frames of video and {tracks} sound tracks (AAC encoder there: {aac}): {made}, pools grew by {grown}"
+            );
         }
     }
 
-    /// The allocations the hub makes in 1000 frames once warm, the messages the destinations got, and whether the AAC
-    /// encoder was there.
-    fn hub_allocations(tracks: usize) -> (u64, usize, bool) {
+    /// The allocations the hub makes in 1000 frames once warm, the messages the destinations got, whether the AAC
+    /// encoder was there, and by how many bodies its pools grew meanwhile.
+    fn hub_allocations(tracks: usize) -> (u64, usize, bool, u64) {
         let (rv, back_v) = mpsc::sync_channel(64);
         let (rp, back_p) = mpsc::sync_channel(64);
         let (mut queues, mut outs) = (Vec::new(), Vec::new());
@@ -836,9 +848,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        let before = crate::counting::allocations();
+        let pools = |hub: &Hub| (hub.video_bodies.len() + hub.audio_bodies.len()) as u64;
+        let (before, held) = (crate::counting::allocations(), pools(&hub));
         let got: usize = (k..k + 1000).map(|k| frame(&mut hub, k)).sum();
-        (crate::counting::allocations() - before, got, aac)
+        (crate::counting::allocations() - before, got, aac, pools(&hub) - held)
     }
 
     /// A connection's live starts at a keyframe (once the headers went out), at time 0 on it; the sound before that
