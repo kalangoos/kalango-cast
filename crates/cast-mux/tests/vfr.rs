@@ -326,3 +326,76 @@ fn late_sound_starts_with_the_recording() {
         assert!((read - i.duration_s()).abs() < 0.03, "ffprobe {read} s, the file {} s", i.duration_s());
     }
 }
+
+/// The silence before late sound ends exactly where the sound starts: its first real packet is at its own time to the
+/// tick, never moved up to 20 ms to fit the silence's 20 ms steps (round 30: the `pad_from0` mutant moved it unseen).
+#[test]
+fn late_sound_keeps_its_exact_time() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vfr").join("late-sound-exact.mp4");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let config = Config {
+        video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
+        audio: vec![AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }],
+        fragment_ns: 2_000_000_000,
+        sync: false,
+    };
+    let mut w = Writer::create(&path, &config, false).unwrap();
+    let mut sample = Vec::new();
+    // 3.0071 s: not a multiple of 20 ms
+    let first_sound = 3_007_100_000u64;
+    let mut audio_at = first_sound;
+    for i in 0..8 * 30u64 {
+        let pts = i * 1_000_000_000 / 30;
+        while audio_at <= pts {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe, 1], audio_at, 960).unwrap();
+            audio_at += 20_000_000;
+        }
+        let key = i % 60 == 0;
+        let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+        au.extend([3u8; 30]);
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, pts, key).unwrap();
+    }
+    w.finish().unwrap();
+    // the sound run's samples, in order: (start, size); the silence packets are 1 byte, the sound's 4
+    let d = std::fs::read(&path).unwrap();
+    let boxes = |at: usize, end: usize| {
+        let mut out = Vec::new();
+        let mut i = at;
+        while i + 8 <= end {
+            let size = u32::from_be_bytes(d[i..i + 4].try_into().unwrap()) as usize;
+            out.push((d[i + 4..i + 8].to_vec(), i, size));
+            i += size;
+        }
+        out
+    };
+    let mut first_real = None;
+    for (k, m, size) in boxes(0, d.len()) {
+        if k != b"moof" || first_real.is_some() {
+            continue;
+        }
+        for (k, t, tsize) in boxes(m + 8, m + size) {
+            if k != b"traf" {
+                continue;
+            }
+            let parts = boxes(t + 8, t + tsize);
+            let at = |kind: &[u8]| parts.iter().find(|p| p.0 == kind).unwrap().1;
+            if u32::from_be_bytes(d[at(b"tfhd") + 12..at(b"tfhd") + 16].try_into().unwrap()) != 2 {
+                continue;
+            }
+            let mut time = u64::from_be_bytes(d[at(b"tfdt") + 12..at(b"tfdt") + 20].try_into().unwrap());
+            let trun = at(b"trun");
+            let n = u32::from_be_bytes(d[trun + 12..trun + 16].try_into().unwrap()) as usize;
+            for j in 0..n {
+                let e = trun + 20 + j * 12;
+                let (dur, size) = (u32::from_be_bytes(d[e..e + 4].try_into().unwrap()), u32::from_be_bytes(d[e + 4..e + 8].try_into().unwrap()));
+                if size > 1 && first_real.is_none() {
+                    first_real = Some(time);
+                }
+                time += u64::from(dur);
+            }
+        }
+    }
+    assert_eq!(first_real, Some(cast_core::clock::ns_to_ticks(first_sound, 48_000)), "the sound at its own time");
+}

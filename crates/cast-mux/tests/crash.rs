@@ -1005,3 +1005,31 @@ fn the_verdict_on_each_kind_of_file() {
     std::fs::write(&theirs, b"\0\0\0\x08ftyp").unwrap();
     assert_eq!(verdict(&theirs).unwrap(), Verdict::NotOne);
 }
+
+/// Each protection of what was set aside, alone (round 30: one masked the other's mutant): a file moved into the keep
+/// folder keeps its old time but is aged by when it got there (its inode's time); and setting aside gives the file the
+/// time it was set aside.
+#[test]
+fn what_was_set_aside_is_aged_by_when_it_got_there() {
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-aged");
+    let _ = std::fs::remove_dir_all(&keep);
+    std::fs::create_dir_all(&keep).unwrap();
+    let weeks_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+    // moved in by a plain rename (its own time stays weeks old)
+    let outside = scratch("aged-outside.mp4.vazio");
+    std::fs::write(&outside, b"x").unwrap();
+    std::fs::OpenOptions::new().write(true).open(&outside).unwrap().set_modified(weeks_ago).unwrap();
+    let inside = keep.join("aged.mp4.vazio");
+    std::fs::rename(&outside, &inside).unwrap();
+    assert_eq!(cast_mux::recover::clean_kept(&keep, std::time::Duration::from_secs(7 * 24 * 3600)), 0);
+    assert!(inside.exists(), "aged by when it got there, not by its own time");
+    // set aside: its time is now
+    let header = scratch("aged-header.mp4");
+    drop(record_sound(&header, 0));
+    released(&header);
+    std::fs::OpenOptions::new().write(true).open(&header).unwrap().set_modified(weeks_ago).unwrap();
+    let moved = cast_mux::recover::set_aside_if_nothing(&header, &keep, false).unwrap().unwrap();
+    let age = std::fs::metadata(&moved).unwrap().modified().unwrap().elapsed().unwrap_or_default();
+    assert!(age < std::time::Duration::from_secs(60), "its time is when it was set aside: {age:?} ago");
+    let _ = std::fs::remove_dir_all(&keep);
+}
