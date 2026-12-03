@@ -160,6 +160,7 @@ fn fragments(f: &File) -> io::Result<Option<Plan>> {
     let mut kept: Vec<Fragment> = Vec::new();
     let (mut at, mut seq, mut boxes) = (header, 0u32, 0u64);
     let mut ends: Vec<Option<u64>> = vec![None; tracks.len()];
+    let mut starts: Vec<Option<u64>> = vec![None; tracks.len()];
     // one sample at a time: at most the largest sample in memory, never the whole fragment's data
     let mut sample = Vec::new();
     while let Some((size, kind)) = box_at(f, at, len) {
@@ -170,10 +171,11 @@ fn fragments(f: &File) -> io::Result<Option<Plan>> {
         if boxes > crate::inspect::MAX_BOXES || !in_turn || kept.iter().filter(|k| k.pending).count() >= MAX_PENDING {
             break;
         }
-        let Some(fragment) = fragment_at(f, at, size, len, tracks, &ends, seq, pending, &mut sample)? else { break };
+        let Some(fragment) = fragment_at(f, at, size, len, tracks, &ends, &starts, seq, pending, &mut sample)? else { break };
         at = fragment.end;
         seq = fragment.seq;
         ends = fragment.ends.clone();
+        starts = fragment.starts.clone();
         kept.push(fragment);
     }
     let good = kept.last().map_or(header, |k| k.end);
@@ -200,6 +202,8 @@ struct Fragment {
     pending: bool,
     /// Every track's media end after it.
     ends: Vec<Option<u64>>,
+    /// Every track's first media start, after it.
+    starts: Vec<Option<u64>>,
     /// Its video run's decode time, when that run starts on a keyframe.
     keyframe: Option<u64>,
 }
@@ -222,6 +226,7 @@ fn fragment_at(
     len: u64,
     tracks: &[crate::inspect::TrackInfo],
     ends: &[Option<u64>],
+    starts: &[Option<u64>],
     seq: u32,
     pending: bool,
     sample: &mut Vec<u8>,
@@ -243,7 +248,7 @@ fn fragment_at(
     if n != seq.wrapping_add(1) || total + 8 != mdat_size || ids.len() != runs.len() {
         return Ok(None);
     }
-    let Some(new_ends) = in_time(tracks, ends, &runs) else { return Ok(None) };
+    let Some((new_ends, new_starts)) = in_time(tracks, ends, starts, &runs) else { return Ok(None) };
     if pending {
         let mut pos = at + size + 8;
         for run in &runs {
@@ -266,7 +271,7 @@ fn fragment_at(
     }
     let video = tracks.iter().find(|t| t.handler == "vide").map(|t| t.id);
     let keyframe = runs.iter().find(|r| Some(r.track) == video).filter(|r| r.samples.first().is_some_and(|s| s.2 == SYNC)).map(|r| r.start);
-    Ok(Some(Fragment { at, end: at + size + mdat_size, seq: n, pending, ends: new_ends, keyframe }))
+    Ok(Some(Fragment { at, end: at + size + mdat_size, seq: n, pending, ends: new_ends, starts: new_starts, keyframe }))
 }
 
 /// The tracks are the writer's: at most one video track and sound ones, each with an id no other track has and the
@@ -632,8 +637,15 @@ const OPUS_PACKET: std::ops::RangeInclusive<u32> = 120..=5760;
 /// video never goes back, and may go on later (the writer leaves a still screen's frame early when sound waits, and the
 /// next frame starts at its own time, whether or not sound still comes: round 29); sound packets last what an Opus
 /// packet can. How long frames last is not checked: a still screen holds one for as long as it is still (round 28).
-fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[Run]) -> Option<Vec<Option<u64>>> {
+#[allow(clippy::type_complexity)]
+fn in_time(
+    tracks: &[crate::inspect::TrackInfo],
+    ends: &[Option<u64>],
+    starts: &[Option<u64>],
+    runs: &[Run],
+) -> Option<(Vec<Option<u64>>, Vec<Option<u64>>)> {
     let mut new = ends.to_vec();
+    let mut starts = starts.to_vec();
     for run in runs {
         let k = tracks.iter().position(|t| t.id == run.track)?;
         if run.samples.is_empty() || run.samples.iter().any(|s| s.0 == 0 || s.1 == 0) {
@@ -644,11 +656,10 @@ fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[R
         if ticks_to_ns(end, tracks[k].timescale) > MAX_MEDIA_NS {
             return None;
         }
+        if new[k].is_none() {
+            starts[k] = Some(run.start);
+        }
         let continues = match (new[k], tracks[k].handler.as_str()) {
-            // the first media of a track: with other tracks, at the recording's start (the writer shows the first
-            // picture from 0 and puts silence before late sound; a track starting later is read by players as that
-            // much longer: a forged 47721 s start was read as 95445 s, round 29); alone, anywhere
-            (None, _) if tracks.len() > 1 => ticks_to_ns(run.start, tracks[k].timescale) < FIRST_MEDIA_NS,
             (None, _) => true,
             (Some(e), "vide") => run.start >= e,
             (Some(e), _) => run.start == e,
@@ -659,7 +670,15 @@ fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[R
         }
         new[k] = Some(end);
     }
-    Some(new)
+    // once two tracks have media, each starts at the recording's start (the writer shows the first picture from 0 and
+    // puts silence before late sound): players read a track that starts later as that much longer (a forged 47721 s
+    // start was read as 95445 s, round 29). A track alone with media (the others empty) may start anywhere: players
+    // read it right.
+    let firsts: Vec<u64> = tracks.iter().zip(&starts).filter_map(|(t, s)| s.map(|s| ticks_to_ns(s, t.timescale))).collect();
+    if firsts.len() > 1 && firsts.iter().any(|s| *s >= FIRST_MEDIA_NS) {
+        return None;
+    }
+    Some((new, starts))
 }
 
 /// The data (not the holes of a sparse file) of `f` between `from` and `to`, as runs (start, end).

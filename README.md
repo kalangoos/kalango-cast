@@ -65,7 +65,7 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     quanto duram os quadros (tela parada, primeiro quadro atrasado, taxa de quadros variável, pausas). Só se confere o
     que o gravador garante com certeza: o cabeçalho exato do gravador, as caixas e a ordem delas, a sequência dos
     pedaços, os ids das faixas, cada faixa começando onde terminou (o som exatamente; o vídeo pode seguir mais tarde,
-    nunca antes), com outras faixas cada uma começando no início da gravação (o gravador mostra a primeira imagem
+    nunca antes), com mídia em mais de uma faixa, cada uma começando no início da gravação (o gravador mostra a primeira imagem
     desde o início e põe silêncio antes de um som que começa tarde), tempos que um player consegue ler (até 2^62 ns),
     os offsets e tamanhos dos dados, amostras de pelo menos 1 byte e 1 tique; num pedaço ainda não
     publicado (o processo parou entre os dados e o índice), também os dados: cada quadro inteiro, cada pacote Opus

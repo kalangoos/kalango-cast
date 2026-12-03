@@ -1031,6 +1031,33 @@ fn times_players_read_otherwise_do_not_play() {
     assert!(matches!(case(&alone, 47_721), Verdict::Finishable(_)), "alone, anywhere");
     assert!(matches!(case(&alone, 1_000_000_000), Verdict::Finishable(_)), "31 years in");
     assert!(matches!(case(&alone, 5_000_000_000), Verdict::Refused(_)), "158 years in: past what players hold");
+    // a sound track with no media at all (no sound came): the video is the only media, and may start anywhere (an
+    // earlier writer's recording: its first frame 0.3 s in; the critic's source, round 29)
+    let p = dir().join("empty-sound-track.mp4");
+    let _ = std::fs::remove_file(&p);
+    let config = Config {
+        video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
+        audio: vec![AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microfone".into() }],
+        fragment_ns: 2_000_000_000,
+        sync: false,
+    };
+    let mut w = Writer::create(&p, &config, false).unwrap();
+    let mut sample = Vec::new();
+    for i in 0..6 * 60u64 {
+        let mut au = vec![0, 0, 0, 1, if i % 120 == 0 { 0x65 } else { 0x41 }];
+        au.extend([5u8; 40]);
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, i * 1_000_000_000 / 60, i % 120 == 0).unwrap();
+    }
+    drop(w);
+    while cast_mux::being_recorded(&std::fs::File::open(&p).unwrap()) {}
+    let empty_sound = std::fs::read(&p).unwrap();
+    // its first frame 0.3 s in (as an earlier writer left it), the next fragments as they were
+    let mut d = empty_sound.clone();
+    let at = first_tfdt(&d);
+    d[at + 12..at + 20].copy_from_slice(&27_000u64.to_be_bytes());
+    std::fs::write(&p, &d).unwrap();
+    assert!(matches!(verdict(&p).unwrap(), Verdict::Finishable(_)), "one track with media, the other empty");
 }
 
 /// A published fragment whose sound packet lasts what no Opus packet can (100 ticks, 2 ms; the rest consistent: it is
