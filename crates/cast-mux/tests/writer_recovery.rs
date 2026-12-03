@@ -155,10 +155,24 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> Vec<(u64, Pa
     out
 }
 
+/// How long players read a file to be: the latest a track ends (its start plus its end, as players read it), from
+/// where the earliest starts.
+fn players(i: &cast_mux::inspect::Inspection) -> f64 {
+    let with = || i.tracks.iter().filter(|t| t.samples > 0);
+    let s = |ticks: u64, ts: u32| ticks as f64 / f64::from(ts.max(1));
+    let first = with().map(|t| s(t.first_ticks.unwrap_or(0), t.timescale)).fold(f64::INFINITY, f64::min);
+    let last = with().map(|t| s(t.first_ticks.unwrap_or(0), t.timescale) + s(t.end_ticks, t.timescale)).fold(0.0, f64::max);
+    if first.is_finite() {
+        last - first
+    } else {
+        0.0
+    }
+}
+
 /// Every crash of `sc` recovered with exactly what its fragments on disk play.
 fn judge(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) {
     for (c, p) in record(name, sc, seed, crashes) {
-        let on_disk = cast_mux::inspect::inspect_file(&p).unwrap().duration_s();
+        let on_disk = players(&cast_mux::inspect::inspect_file(&p).unwrap());
         let keep = p.with_extension("keep");
         let r = cast_mux::recover::finish_interrupted(&p, &keep);
         match r {

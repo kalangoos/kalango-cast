@@ -809,7 +809,7 @@ fn said_duration_is_what_ffprobe_reads() {
             .expect("ffprobe");
         let read: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(f64::NAN);
         checked += 1;
-        if read.is_nan() || (r.duration_s - read).abs() > 0.15 {
+        if read.is_nan() || (r.duration_s - read).abs() > 0.002 {
             off.push((n, r.duration_s, read));
         }
     }

@@ -102,8 +102,8 @@ struct Plan {
     len: u64,
     /// The fragments kept.
     fragments: usize,
-    /// Each track's (timescale, where its media ends), in the file's track order.
-    ends: Vec<(u32, Option<u64>)>,
+    /// Each track's (timescale, where its media starts and ends), in the file's track order.
+    ends: Vec<(u32, Option<(u64, u64)>)>,
     /// The video track's id and its fragments that start on a keyframe: (decode time, offset of the index).
     video: Option<u32>,
     keyframes: Vec<(u64, u64)>,
@@ -113,12 +113,22 @@ struct Plan {
 
 impl Plan {
     /// Seconds that play: where the longest track ends.
+    /// Seconds that play, as players read them: the latest a track ends, counted from where the earliest starts, each
+    /// track's end read as players do, as its start plus its end (a track starting late reads that much longer: the
+    /// sound's first packet starts within 20 ms of 0, and players add those ms; round 30: 6.01 s said, 6.027 read).
     fn duration_s(&self) -> f64 {
-        self.ends.iter().filter_map(|(ts, e)| e.map(|e| e as f64 / f64::from((*ts).max(1)))).fold(0.0, f64::max)
+        let s = |ticks: u64, ts: u32| ticks as f64 / f64::from(ts.max(1));
+        let first = self.ends.iter().filter_map(|(ts, e)| e.map(|(a, _)| s(a, *ts))).fold(f64::INFINITY, f64::min);
+        let last = self.ends.iter().filter_map(|(ts, e)| e.map(|(a, b)| s(a, *ts) + s(b, *ts))).fold(0.0, f64::max);
+        if first.is_finite() {
+            last - first
+        } else {
+            0.0
+        }
     }
 
     fn duration_ns(&self) -> u64 {
-        self.ends.iter().filter_map(|(ts, e)| e.map(|e| ticks_to_ns(e, *ts))).max().unwrap_or(0)
+        (self.duration_s() * 1e9).round() as u64
     }
 }
 
@@ -179,14 +189,14 @@ fn fragments(f: &File) -> io::Result<Option<Plan>> {
         kept.push(fragment);
     }
     let good = kept.last().map_or(header, |k| k.end);
-    let ends = kept.last().map_or_else(|| vec![None; tracks.len()], |k| k.ends.clone());
+    let (ends, starts) = kept.last().map_or_else(|| (vec![None; tracks.len()], vec![None; tracks.len()]), |k| (k.ends.clone(), k.starts.clone()));
     let video = first.video().map(|v| v.id);
     Ok(Some(Plan {
         pending: kept.iter().filter(|k| k.pending).map(|k| k.at).collect(),
         good,
         len,
         fragments: kept.len(),
-        ends: tracks.iter().zip(ends).map(|(t, e)| (t.timescale, e)).collect(),
+        ends: tracks.iter().zip(ends.into_iter().zip(starts)).map(|(t, (e, a))| (t.timescale, e.map(|e| (a.unwrap_or(0), e)))).collect(),
         video,
         keyframes: kept.iter().filter_map(|k| k.keyframe.map(|t| (t, k.at))).collect(),
         durations_at: [mvhd_at, mehd_at],

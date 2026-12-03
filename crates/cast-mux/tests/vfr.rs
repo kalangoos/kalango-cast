@@ -184,7 +184,7 @@ fn said_duration_is_what_ffprobe_reads() {
             let text = String::from_utf8_lossy(&out.stdout).to_string();
             let read: f64 = text.rsplit("duration=").next().and_then(|d| d.trim().parse().ok()).unwrap_or(f64::NAN);
             n += 1;
-            if read.is_nan() || (r.duration_s - read).abs() > 0.05 {
+            if read.is_nan() || (r.duration_s - read).abs() > 0.002 {
                 off.push(format!("{name} crash {c}: said {} ffprobe {text}", r.duration_s));
             }
         }
