@@ -264,10 +264,38 @@ fn an_interrupted_recording_is_finished_and_its_torn_tail_kept() {
         assert_eq!(packets, 360);
         assert!((duration - 6.0).abs() < 0.1, "ffprobe duration {duration}");
     }
-    // a second time is refused (already finished), and the kept tail goes after its age
+    // a second time is refused (already finished); the kept tail, put there by this process, stays whatever its age
     assert!(cast_mux::recover::finish_interrupted(&p, &keep).is_err());
     assert_eq!(cast_mux::recover::clean_kept(&keep, std::time::Duration::from_secs(3600)), 0);
-    assert_eq!(cast_mux::recover::clean_kept(&keep, std::time::Duration::ZERO), 1);
+    assert_eq!(cast_mux::recover::clean_kept(&keep, std::time::Duration::ZERO), 0);
+}
+
+/// Kept files go a week after they were put there, and only when that age can be trusted (round 30): a file another
+/// session put there goes once a week old; one whose time is after now (a clock wrong at boot) stays; one this process
+/// put there stays, whatever the clock says.
+#[test]
+fn kept_files_go_only_when_their_age_can_be_trusted() {
+    use cast_mux::recover::clean_kept_at;
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-ages");
+    let _ = std::fs::remove_dir_all(&keep);
+    std::fs::create_dir_all(&keep).unwrap();
+    let now = std::time::SystemTime::now();
+    // another session's (written directly, not by this process's recovery)
+    let theirs = keep.join("old.mp4.cauda");
+    std::fs::write(&theirs, b"x").unwrap();
+    assert_eq!(clean_kept_at(&keep, week, now - std::time::Duration::from_secs(3600)), 0, "its time is after that now");
+    assert!(theirs.exists());
+    assert_eq!(clean_kept_at(&keep, week, now + week / 2), 0, "half a week old");
+    assert!(theirs.exists());
+    // this process's: set aside now, then the clock says a month later
+    let header = scratch("ages-header.mp4");
+    drop(record_sound(&header, 0));
+    released(&header);
+    let moved = cast_mux::recover::set_aside_if_nothing(&header, &keep, false).unwrap().unwrap();
+    assert_eq!(clean_kept_at(&keep, week, now + 4 * week), 1, "only the other session's goes");
+    assert!(!theirs.exists() && moved.exists());
+    let _ = std::fs::remove_dir_all(&keep);
 }
 
 /// The file up to the end of the n-th fragment, its index left unpublished (`free`): the process stopped after the

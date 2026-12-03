@@ -12,6 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use cast_core::clock::{ns_to_ticks, ticks_to_ns};
 
@@ -341,7 +342,11 @@ fn create_kept(dir: &File, dir_path: &Path, name: &str) -> io::Result<(File, Pat
         };
         if fd >= 0 {
             // SAFETY: fd is a fresh, valid fd that nothing else owns.
-            return Ok((File::from(unsafe { OwnedFd::from_raw_fd(fd) }), dir_path.join(candidate)));
+            let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+            if let Ok(m) = file.metadata() {
+                kept_this_session(m.dev(), m.ino());
+            }
+            return Ok((file, dir_path.join(candidate)));
         }
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::AlreadyExists {
@@ -905,6 +910,7 @@ fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dy
             if std::fs::symlink_metadata(&moved).is_ok_and(|m| m.dev() == mine.dev() && m.ino() == mine.ino()) {
                 // (its time, when it was set aside: what the folder's list shows)
                 let _ = f.set_modified(std::time::SystemTime::now());
+                kept_this_session(mine.dev(), mine.ino());
                 return Ok(Some(moved));
             }
             // another file was put at that name meanwhile: it goes back where it was
@@ -924,6 +930,42 @@ fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dy
 /// recording's own time) from `keep_dir` (only regular files named `*.cauda*` or
 /// `*.vazio*` of this user).
 pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
+    clean_kept_at(keep_dir, max_age, std::time::SystemTime::now())
+}
+
+/// What this process put in a keep folder (device, inode): never removed by it, whatever its times say.
+static KEPT_THIS_SESSION: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+fn kept_this_session(dev: u64, ino: u64) {
+    if let Ok(mut k) = KEPT_THIS_SESSION.lock() {
+        k.push((dev, ino));
+    }
+}
+
+/// Filesystems whose inode time is no change time (vfat's and exFAT's is the creation time): what is there is never
+/// removed by its age, which cannot be trusted.
+fn ages_untrusted(dir: &Path) -> bool {
+    const MSDOS: i64 = 0x4d44;
+    const EXFAT: i64 = 0x2011_bab0;
+    let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else { return true };
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: statfs fills `st` for a NUL-terminated path
+    if unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    // SAFETY: statfs succeeded
+    let kind = unsafe { st.assume_init() }.f_type;
+    kind == MSDOS || kind == EXFAT
+}
+
+/// [`clean_kept`] as if it were `now`: for the tests that inject times (a clock wrong at boot, a time in the future).
+/// Nothing is removed whose age cannot be trusted: on a filesystem without a real change time, with a time after now,
+/// or put there by this process.
+#[doc(hidden)]
+pub fn clean_kept_at(keep_dir: &Path, max_age: std::time::Duration, now: std::time::SystemTime) -> usize {
+    if ages_untrusted(keep_dir) {
+        return 0;
+    }
     // only a real folder of this user: a link there would make this delete in the folder it points to
     // SAFETY: geteuid has no preconditions.
     let ours = std::fs::symlink_metadata(keep_dir).is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() });
@@ -933,7 +975,7 @@ pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(keep_dir) else { return 0 };
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
-    let now = std::time::SystemTime::now();
+    let mine = KEPT_THIS_SESSION.lock().map(|k| k.clone()).unwrap_or_default();
     let mut removed = 0;
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
@@ -941,7 +983,8 @@ pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
         // aged by when it was put there (moving it there changes its inode's time; its own time is the recording's, which
         // may be weeks old: round 29, a file set aside was deleted at the next scan)
         let put = std::time::UNIX_EPOCH + std::time::Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec().clamp(0, 999_999_999) as u32);
-        let old = now.duration_since(put).is_ok_and(|age| age > max_age);
+        // (a time after now: a clock that was wrong; its age is not known, it stays)
+        let old = now.duration_since(put).is_ok_and(|age| age > max_age) && !mine.contains(&(meta.dev(), meta.ino()));
         if (name.contains(".cauda") || name.contains(".vazio")) && meta.is_file() && meta.uid() == me && old && std::fs::remove_file(e.path()).is_ok()
         {
             removed += 1;
