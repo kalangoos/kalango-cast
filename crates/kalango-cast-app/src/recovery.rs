@@ -875,19 +875,33 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// The kept torn pieces older than a week go at each scan (only those).
+    /// Kept pieces are aged by when they were put there, never by the recording's own time: a torn recording of weeks
+    /// ago, set aside by a scan, is still there at the next one (round 29: it was deleted within seconds).
     #[test]
-    fn kept_pieces_older_than_a_week_go() {
+    fn a_piece_set_aside_now_stays_however_old_the_recording() {
         let d = folder("kept");
-        let keep = d.join(KEEP_DIR);
-        std::fs::create_dir_all(&keep).unwrap();
-        let (old, new) = (keep.join("a.mp4.cauda"), keep.join("b.mp4.cauda"));
-        std::fs::write(&old, b"x").unwrap();
-        std::fs::write(&new, b"y").unwrap();
-        let then = std::time::SystemTime::now() - KEEP_FOR - Duration::from_secs(3600);
-        std::fs::OpenOptions::new().write(true).open(&old).unwrap().set_modified(then).unwrap();
+        let torn = d.join("antiga.mp4");
+        drop(
+            cast_mux::Writer::create(
+                &torn,
+                &cast_mux::Config {
+                    video: None,
+                    audio: vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }],
+                    fragment_ns: 2_000_000_000,
+                    sync: false,
+                },
+                false,
+            )
+            .unwrap(),
+        );
+        released(&torn);
+        let weeks_ago = std::time::SystemTime::now() - KEEP_FOR - Duration::from_secs(14 * 24 * 3600);
+        std::fs::OpenOptions::new().write(true).open(&torn).unwrap().set_modified(weeks_ago).unwrap();
+        let found = scan_and_finish(&d, Engine::Idle);
+        let Some(Nothing::SetAside(moved)) = found.first().and_then(|f| f.nothing.clone()) else { panic!("{found:?}") };
+        assert!(moved.exists());
         let _ = scan_and_finish(&d, Engine::Busy);
-        assert!(!old.exists() && new.exists());
+        assert!(moved.exists(), "still there at the next scan");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -874,6 +874,8 @@ fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dy
         if unsafe { libc::renameat2(libc::AT_FDCWD, old.as_ptr(), d.as_raw_fd(), new.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
             let moved = keep_dir.join(&candidate);
             if std::fs::symlink_metadata(&moved).is_ok_and(|m| m.dev() == mine.dev() && m.ino() == mine.ino()) {
+                // (its time, when it was set aside: what the folder's list shows)
+                let _ = f.set_modified(std::time::SystemTime::now());
                 return Ok(Some(moved));
             }
             // another file was put at that name meanwhile: it goes back where it was
@@ -889,7 +891,8 @@ fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dy
     Err(refuse(cast_core::tr("too many kept tails with this name")))
 }
 
-/// Removes kept tails and files set aside older than `max_age` from `keep_dir` (only regular files named `*.cauda*` or
+/// Removes kept tails and files set aside more than `max_age` ago (by when they were put there, never by the
+/// recording's own time) from `keep_dir` (only regular files named `*.cauda*` or
 /// `*.vazio*` of this user).
 pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
     // only a real folder of this user: a link there would make this delete in the folder it points to
@@ -906,7 +909,10 @@ pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
-        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > max_age);
+        // aged by when it was put there (moving it there changes its inode's time; its own time is the recording's, which
+        // may be weeks old: round 29, a file set aside was deleted at the next scan)
+        let put = std::time::UNIX_EPOCH + std::time::Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec().clamp(0, 999_999_999) as u32);
+        let old = now.duration_since(put).is_ok_and(|age| age > max_age);
         if (name.contains(".cauda") || name.contains(".vazio")) && meta.is_file() && meta.uid() == me && old && std::fs::remove_file(e.path()).is_ok()
         {
             removed += 1;
