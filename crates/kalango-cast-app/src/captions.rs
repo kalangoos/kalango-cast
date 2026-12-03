@@ -587,8 +587,13 @@ pub fn locale_for(language: &str) -> &'static str {
 pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, String> {
     let dir =
         crate::client::runtime_dir().ok_or_else(|| tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set").to_string())?.join("kalango-cast");
-    let (text, took, sure) = transcribe_in(&dir, bin, pcm, language)?;
-    // (its fields are taken only from a kalango-agente that says it has them)
+    transcribe_declared(&dir, bin, pcm, language)
+}
+
+/// [`transcribe_in`], with how sure the model was taken only from a kalango-agente that says it has those fields
+/// ([`says_how_sure`]).
+fn transcribe_declared(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, String> {
+    let (text, took, sure) = transcribe_in(dir, bin, pcm, language)?;
     Ok((text, took, sure.filter(|_| says_how_sure(bin))))
 }
 
@@ -1630,6 +1635,29 @@ mod tests {
         assert!(!says_how_sure(&plain), "no mark");
         let asked = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(asked.lines().collect::<Vec<_>>(), ["--json capacidades", "--json capacidades"], "only the two with the command were asked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Through the path the worker uses: an answer's confidence fields count only when the kalango-agente says it has
+    /// them; the same answer from one that does not say so is judged as before (no confidence).
+    #[test]
+    fn confidence_counts_only_from_a_kalango_agente_that_declares_it() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-declared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let answer = r#"{"tipo":"transcricao","texto":"O nosso foco é a justiça e a paz","confianca":0.31,"prob_minima":0.02,"cortada":false}"#;
+        let agent = |name: &str, mark: &str| {
+            let p = dir.join(name);
+            cast_core::fork::write_program(&p, format!("#!/bin/sh\n{mark}\ncat > /dev/null\necho '{answer}'\n")).unwrap();
+            p
+        };
+        let silent = agent("sem-marca", "");
+        let declared = agent("declara", "# kalango-agente:transcrever:confianca");
+        let pieces = dir.join("pieces");
+        let (text, _, sure) = transcribe_declared(&pieces, &silent, &speech(), "pt").unwrap();
+        assert_eq!((text.as_deref(), sure), (Some("O nosso foco é a justiça e a paz"), None), "not declared: ignored");
+        let (_, _, sure) = transcribe_declared(&pieces, &declared, &speech(), "pt").unwrap();
+        assert_eq!(sure, Some(Sure { mean: 0.31, least: Some(0.02), cut: false }), "declared: used");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
