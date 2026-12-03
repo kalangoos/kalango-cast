@@ -448,6 +448,8 @@ struct VideoState {
     pauses: Arc<Pauses>,
     /// Frames were left out (a pause): the next one starts with a keyframe.
     after_pause: bool,
+    /// When the next frame may be kept (media ns): frames above the recording's rate are left out (round 30).
+    next_due: Option<u64>,
 }
 
 impl VideoState {
@@ -525,6 +527,11 @@ impl VideoSink for VideoState {
             return;
         };
         if pts < 0 {
+            return;
+        }
+        // the recording's rate: a source sending more frames (a 30 fps one for a 10 fps recording) has the extra ones
+        // left out by their times, so the file has the rate it says (round 30: 299 frames in 10.5 s at "10 fps")
+        if !keep_at_rate(&mut self.next_due, pts as u64, self.fps) {
             return;
         }
         if std::mem::take(&mut self.after_pause) {
@@ -771,6 +778,20 @@ struct MuxExtras {
     /// Test seam: the writer fails after this many sound packets.
     #[cfg(test)]
     fail_after_packets: Option<u32>,
+}
+
+/// Whether a frame at `pts` (media ns) is kept for a recording of `fps` frames a second, the next one due at `next_due`
+/// (moved on a frame's length when it is, on a fixed grid, so a 30 fps source at 25 keeps five frames in six; from the
+/// frame itself when the source fell behind): a frame up to a tenth of a frame early still counts as on time, so a
+/// source at exactly the rate keeps every frame.
+fn keep_at_rate(next_due: &mut Option<u64>, pts: u64, fps: u32) -> bool {
+    let interval = 1_000_000_000 / u64::from(fps.max(1));
+    if next_due.is_some_and(|due| pts + interval / 10 < due) {
+        return false;
+    }
+    let due = next_due.unwrap_or(pts);
+    *next_due = Some(if pts > due + interval { pts + interval } else { due + interval });
+    true
 }
 
 /// The media time now, None while paused.
@@ -1404,6 +1425,7 @@ impl Recorder {
                 last_key_pts: None,
                 pauses: vpauses,
                 after_pause: false,
+                next_due: None,
             };
             Ok((Box::new(st) as Box<dyn VideoSink>, modifiers))
         })
@@ -1710,6 +1732,7 @@ mod tests {
             last_key_pts: None,
             pauses,
             after_pause: false,
+            next_due: None,
         };
         (st, rx)
     }
@@ -1852,6 +1875,24 @@ mod tests {
         assert!(!keyframe_due(Some(5_000_000_000), 6_999_999_999));
         assert!(keyframe_due(Some(5_000_000_000), 7_000_000_000));
         assert_eq!(KEYFRAME_NS, 2_000_000_000);
+    }
+
+    /// The recording's rate holds whatever the source sends (round 30: a 30 fps source in a "10 fps" recording gave 299
+    /// frames in 10.5 s): a 30 fps source at 10 keeps one in three, at 25 five in six, at 30 keeps them all (even a
+    /// little early or late), a jittery 60 fps one at 30 keeps half, a source slower than the rate keeps everything.
+    #[test]
+    fn frames_above_the_rate_are_left_out() {
+        let kept = |fps: u32, times: &[u64]| {
+            let mut due = None;
+            times.iter().filter(|t| keep_at_rate(&mut due, **t, fps)).count()
+        };
+        let at = |n: u64, per_s: u64, jitter: u64| (0..n).map(|i| i * 1_000_000_000 / per_s + (i % 3) * jitter).collect::<Vec<_>>();
+        assert_eq!(kept(10, &at(300, 30, 0)), 100);
+        assert_eq!(kept(30, &at(300, 30, 0)), 300);
+        assert_eq!(kept(30, &at(300, 30, 1_000_000)), 300);
+        assert!((148..=152).contains(&kept(30, &at(300, 60, 500_000))), "{}", kept(30, &at(300, 60, 500_000)));
+        assert_eq!(kept(60, &at(50, 5, 0)), 50);
+        assert!((248..=252).contains(&kept(25, &at(300, 30, 0))), "{}", kept(25, &at(300, 30, 0)));
     }
 
     #[test]
