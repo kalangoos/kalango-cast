@@ -64,8 +64,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   - **Uma gravação nossa que um player consegue tocar é sempre recuperada inteira**: nunca é recusada nem cortada por
     quanto duram os quadros (tela parada, primeiro quadro atrasado, taxa de quadros variável, pausas). Só se confere o
     que o gravador garante com certeza: o cabeçalho exato do gravador, as caixas e a ordem delas, a sequência dos
-    pedaços, os ids das faixas, cada faixa começando onde terminou (o vídeo pode começar mais tarde num pedaço com
-    som, nunca antes), os offsets e tamanhos dos dados, amostras de pelo menos 1 byte e 1 tique; num pedaço ainda não
+    pedaços, os ids das faixas, cada faixa começando onde terminou (o som exatamente; o vídeo pode seguir mais tarde,
+    nunca antes), com outras faixas cada uma começando no início da gravação (o gravador mostra a primeira imagem
+    desde o início e põe silêncio antes de um som que começa tarde), tempos que um player consegue ler (até 2^62 ns),
+    os offsets e tamanhos dos dados, amostras de pelo menos 1 byte e 1 tique; num pedaço ainda não
     publicado (o processo parou entre os dados e o índice), também os dados: cada quadro inteiro, cada pacote Opus
     válido. O que toca para no primeiro pedaço que não segue isso.
   - **Entrada forjada ou corrompida**: nunca trava nem fica girando (limites de tempo e memória), nunca escreve num

@@ -616,6 +616,12 @@ fn whole_access_unit(sample: &[u8], codec: &str, sync: bool) -> bool {
     nals > 0 && at == sample.len() && (!sync || irap)
 }
 
+/// The longest a recording's media can last for players to read it as it says (2^62 ns: 146 years).
+const MAX_MEDIA_NS: u64 = 1 << 62;
+/// With several tracks, each starts this close to the recording's start (the writer's silence before late sound is in
+/// 20 ms packets: the first starts within one of 0).
+const FIRST_MEDIA_NS: u64 = 20_000_000;
+
 /// The lengths an Opus packet can last, at 48 kHz (2.5 to 120 ms: RFC 6716).
 const OPUS_PACKET: std::ops::RangeInclusive<u32> = 120..=5760;
 
@@ -634,7 +640,15 @@ fn in_time(tracks: &[crate::inspect::TrackInfo], ends: &[Option<u64>], runs: &[R
             return None;
         }
         let end = run.samples.iter().try_fold(run.start, |at, s| at.checked_add(u64::from(s.0)))?;
+        // a time players can hold (in microseconds, in 64 bits: ffmpeg read a forged 10^14 s as 4 s, round 29)
+        if ticks_to_ns(end, tracks[k].timescale) > MAX_MEDIA_NS {
+            return None;
+        }
         let continues = match (new[k], tracks[k].handler.as_str()) {
+            // the first media of a track: with other tracks, at the recording's start (the writer shows the first
+            // picture from 0 and puts silence before late sound; a track starting later is read by players as that
+            // much longer: a forged 47721 s start was read as 95445 s, round 29); alone, anywhere
+            (None, _) if tracks.len() > 1 => ticks_to_ns(run.start, tracks[k].timescale) < FIRST_MEDIA_NS,
             (None, _) => true,
             (Some(e), "vide") => run.start >= e,
             (Some(e), _) => run.start == e,

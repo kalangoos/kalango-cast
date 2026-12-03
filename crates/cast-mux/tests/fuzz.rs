@@ -1003,3 +1003,32 @@ fn cpu_time() -> Duration {
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
+
+/// With several tracks, each starts at the recording's start (the writer's own): a video track whose first fragment
+/// starts 47721 s in is read by players as 95445 s; it does not play. Alone, a track may start anywhere players can
+/// read; past 2^62 ns (146 years: ffmpeg read a forged 10^14 s as 4 s) it does not play either (round 29).
+#[test]
+fn times_players_read_otherwise_do_not_play() {
+    use cast_mux::recover::{verdict, Verdict};
+    let first_tfdt = |d: &[u8]| {
+        let (moof, size, _) = *top_level(d).iter().find(|b| &b.2 == b"moof").unwrap();
+        let traf = children_of(d, moof + 8, moof + size).into_iter().find(|k| &k.0 == b"traf").unwrap();
+        children_of(d, traf.1 + 8, traf.1 + traf.2).into_iter().find(|k| &k.0 == b"tfdt").unwrap().1
+    };
+    let path = dir().join("first-start.mp4");
+    let case = |d: &[u8], start_s: u64| {
+        let mut d = d.to_vec();
+        let at = first_tfdt(&d);
+        d[at + 12..at + 20].copy_from_slice(&(start_s * 90_000).to_be_bytes());
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, &d).unwrap();
+        verdict(&path).unwrap()
+    };
+    let both = recording("named-first-start.mp4", true, 6, false);
+    assert!(matches!(case(&both, 0), Verdict::Finishable(_)));
+    assert!(matches!(case(&both, 47_721), Verdict::Refused(_)), "a late start with other tracks");
+    let alone = recording_as("named-first-start-alone.mp4", Some(VideoCodec::H264), 0, 6, false);
+    assert!(matches!(case(&alone, 47_721), Verdict::Finishable(_)), "alone, anywhere");
+    assert!(matches!(case(&alone, 1_000_000_000), Verdict::Finishable(_)), "31 years in");
+    assert!(matches!(case(&alone, 5_000_000_000), Verdict::Refused(_)), "158 years in: past what players hold");
+}
