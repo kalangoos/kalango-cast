@@ -392,7 +392,7 @@ fn quiet_port() -> u16 {
         .expect("a free port")
 }
 
-/// Waits until something listens on `port` on this machine (from /proc/net/tcp, never by connecting: ffmpeg's
+/// Waits until something listens (or has taken its connection) on `port` on this machine (from /proc/net/tcp, never by connecting: ffmpeg's
 /// `-listen 1` takes one connection only), for up to a minute (a busy machine starts ffmpeg slowly).
 fn wait_listening(port: u16) {
     let hex = format!(":{port:04X}");
@@ -400,7 +400,9 @@ fn wait_listening(port: u16) {
         ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|f| std::fs::read_to_string(f).ok()).any(|t| {
             t.lines().any(|l| {
                 let f: Vec<&str> = l.split_whitespace().collect();
-                f.get(1).is_some_and(|a| a.ends_with(&hex)) && f.get(3) == Some(&"0A")
+                // listening (0A), or already connected on its side (01: `-listen 1` stops listening once it took the
+                // one connection, which a client retrying can make at once)
+                f.get(1).is_some_and(|a| a.ends_with(&hex)) && matches!(f.get(3), Some(&"0A" | &"01"))
             })
         })
     };
