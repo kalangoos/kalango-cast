@@ -288,9 +288,12 @@ fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
 pub struct Server {
     stop: Arc<AtomicBool>,
     accept: Option<std::thread::JoinHandle<()>>,
-    #[cfg(test)]
     port: u16,
 }
+
+/// The port our own server stopped listening on last, and when: only a start on that port, just after, waits for it
+/// ([`start`]).
+static LAST_CLOSED: std::sync::Mutex<Option<(u16, std::time::Instant)>> = std::sync::Mutex::new(None);
 
 impl Server {
     /// The port it listens on (the one the system gave, when started on port 0).
@@ -307,6 +310,7 @@ impl Server {
             // a program another thread was starting at that moment had a copy of the listening socket from its fork
             // until its exec: once no start is in flight, none holds it (the port is really free)
             drop(cast_core::fork::no_start_in_flight());
+            *LAST_CLOSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((self.port, std::time::Instant::now()));
         }
     }
 }
@@ -412,18 +416,23 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
     }
     let bind = if s.lan { "0.0.0.0" } else { "127.0.0.1" };
     // a copy of the socket a library's own fork in this process took (the GPU driver starting, outside
-    // cast_core::fork) lives until that child's exec: a port just freed may be busy for a moment, so up to 1 s
+    // cast_core::fork) lives until that child's exec: the port our own server freed a moment ago may be busy for a
+    // moment, so up to 1 s — only then. A port another program holds (OBS on 4455) is said at once: this runs on the
+    // GTK thread (the Control page applies the settings)
+    let just_ours = LAST_CLOSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|(port, at)| port == s.port && s.port != 0 && at.elapsed() < Duration::from_secs(2));
     let mut tries = 0;
     let listener = loop {
         match TcpListener::bind((bind, s.port)) {
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && s.port != 0 && tries < 50 => {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && just_ours && tries < 50 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }
             r => break r?,
         }
     };
-    #[cfg(test)]
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -449,12 +458,7 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
             }
         }
     })?;
-    Ok(Server {
-        stop,
-        accept: Some(accept),
-        #[cfg(test)]
-        port,
-    })
+    Ok(Server { stop, accept: Some(accept), port })
 }
 
 fn random_text() -> Option<String> {
@@ -658,6 +662,47 @@ mod tests {
             let server = start(&settings, tx.clone()).unwrap_or_else(|e| panic!("the port is free again: {e}; {}", holders(settings.port)));
             drop(server);
         }
+    }
+
+    /// Stopping waits while a program is being started elsewhere in this process (its fork holds a copy of the
+    /// listening socket until its exec): when stop returns, no child has the port.
+    #[test]
+    fn stopping_waits_for_a_program_being_started() {
+        let (tx, _rx) = async_channel::unbounded();
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
+        let mut server = start(&settings, tx).unwrap();
+        // a start in flight (as cast_core::fork::spawn holds it)
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let starting = std::thread::spawn(move || {
+            let _in_flight = cast_core::fork::spawning();
+            go.send(()).unwrap();
+            let _ = held.recv();
+        });
+        gone.recv().unwrap();
+        let (done, stopped) = std::sync::mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            server.stop();
+            done.send(()).unwrap();
+        });
+        assert!(stopped.recv_timeout(Duration::from_millis(300)).is_err(), "stop returned while a start was in flight");
+        hold.send(()).unwrap();
+        stopped.recv_timeout(Duration::from_secs(5)).expect("stopped once the start was done");
+        starting.join().unwrap();
+        stopper.join().unwrap();
+    }
+
+    /// A port another program holds (OBS on 4455) is refused at once: the start runs on the GTK thread (the Control page
+    /// applies the settings), and only the port our own server just freed is waited for.
+    #[test]
+    fn a_port_someone_else_holds_is_refused_at_once() {
+        let (tx, _rx) = async_channel::unbounded();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let settings = Settings { enabled: true, port: other.local_addr().unwrap().port(), password: "a-password-long-enough".into(), lan: false };
+        let t0 = std::time::Instant::now();
+        let e = start(&settings, tx).err().expect("busy");
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(t0.elapsed() < Duration::from_millis(200), "{:?}", t0.elapsed());
     }
 
     /// Who listens on `port` now (from /proc: the processes of this user with that socket), to say why a bind failed.
