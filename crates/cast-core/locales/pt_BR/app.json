@@ -625,5 +625,7 @@
   "Moved to “{dir}” (nothing was recorded in them): {names}.": "Movidos para “{dir}” (nada foi gravado neles): {names}.",
   "Left where they are, empty (0 bytes; kalango-cast recover sets them aside): {names}.": "Deixados onde estão, vazios (0 bytes; o kalango-cast recover os põe de lado): {names}.",
   "Left as they were (each one says why): {names}.": "Deixados como estavam (cada um diz por quê): {names}.",
-  "{names} and {n} more": "{names} e mais {n}"
+  "{names} and {n} more": "{names} e mais {n}",
+  "Not looked yet: the recording service is writing": "Ainda não procurou: o serviço de gravação está gravando",
+  "A recording runs, starts, stops or is being finished on disk: {dir} is looked at as soon as it is done.": "Uma gravação está rodando, começando, parando ou terminando no disco: {dir} é olhada assim que ela acabar."
 }

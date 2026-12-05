@@ -79,6 +79,9 @@ impl OneAtATime {
     }
 }
 
+/// How soon a scan that could not look (the service was writing a file) looks again.
+const NOT_YET_AGAIN: Duration = Duration::from_secs(3);
+
 /// What a scan did, for its card to say.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Outcome {
@@ -123,17 +126,34 @@ impl Outcome {
     }
 }
 
-/// The card's title and what it says under it, from what the scan did (`folder`: where it looked; `scanning`: a scan
-/// is still under way).
-fn heading(found: &[Found], folder: &Path, scanning: bool) -> (String, String) {
+/// Where the scans are: one runs (or is due), the last could not look yet (the service may be writing a file), or done.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Looking {
+    Now,
+    NotYet,
+    Done,
+}
+
+/// The card's title and what it says under it, from what the scan did (`folder`: where it looked; `looking`: where the
+/// scans are).
+fn heading(found: &[Found], folder: &Path, looking: Looking) -> (String, String) {
     let ours: Vec<&Found> = found.iter().filter(|f| !f.unreadable()).collect();
     // (newest first: the scan sorted them so)
     let latest = || ours.first().map(|f| when_text(f.when)).unwrap_or_default();
     match Outcome::of_all(found) {
         // nothing found yet, and still looking: never "no interrupted recording" before the scan ends (round 35)
-        Outcome::Clean if scanning => (
+        Outcome::Clean if looking == Looking::Now => (
             tr("Looking for interrupted recordings…").to_string(),
             trf("Kalango Cast is looking at the recordings in {dir}.", &[("dir", cast_core::text::escape_unsafe(&folder.display().to_string()))]),
+        ),
+        // it could not look (the service is writing a file): never "no interrupted recording" of a folder not looked at
+        // (round 36); it looks again in a moment
+        Outcome::Clean if looking == Looking::NotYet => (
+            tr("Not looked yet: the recording service is writing").to_string(),
+            trf(
+                "A recording runs, starts, stops or is being finished on disk: {dir} is looked at as soon as it is done.",
+                &[("dir", cast_core::text::escape_unsafe(&folder.display().to_string()))],
+            ),
         ),
         Outcome::Clean => (
             tr("At most the last piece is lost").to_string(),
@@ -238,11 +258,12 @@ fn engine_state(socket: Option<&Path>) -> Engine {
 }
 
 /// Finishes the interrupted Kalango Cast recordings of `folder` (top level, `*.mp4`) and drops kept pieces older than
-/// a week. Returns nothing while the engine may be writing. Off the GTK thread. Each file within its budget (the reads
+/// a week. `None` while the engine may be writing: it did not look (round 36: that was said "no interrupted
+/// recording"). Off the GTK thread. Each file within its budget (the reads
 /// of `cast_mux::recover` are bounded by size: at most a million boxes walked, 1 MB of index and one sample in memory,
 /// 64 MB of tail copied) and on its own: one that breaks the reading (a panic) is said for that file, and the others
 /// are still looked at.
-pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
+pub fn scan_and_finish(folder: &Path, engine: Engine) -> Option<Vec<Found>> {
     scan_and_finish_with(folder, engine, QUIET_FOR)
 }
 
@@ -258,11 +279,11 @@ fn written_now(path: &Path) -> bool {
 }
 
 /// [`scan_and_finish`] with how long a file must stay unchanged to count as quiet (the tests make it short).
-fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Vec<Found> {
+fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Option<Vec<Found>> {
     let keep = folder.join(KEEP_DIR);
     recover::clean_kept(&keep, KEEP_FOR);
     if engine == Engine::Busy {
-        return Vec::new();
+        return None;
     }
     // the markers a write left behind when its process ended with its disk holding the write (round 35): adopted
     cast_core::markers::adopt_leftovers_in(folder);
@@ -316,7 +337,7 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Vec<F
         }
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.when));
-    found
+    Some(found)
 }
 
 /// What the scan does with one file: set aside (nothing recorded in it), said (empty), finished, said with why it is
@@ -581,11 +602,13 @@ pub fn page(
     // one scan at a time: asked again while one runs (the page shown again and again), one more runs after it, never a
     // pile of them; while one runs or is due, the card says it is looking
     let one = Rc::new(OneAtATime::default());
+    // the last scan could not look (the service was writing a file): said so, and it looks again in a moment
+    let not_yet = Rc::new(std::cell::Cell::new(false));
     let win: gtk::Window = window.clone().upcast();
     let open_after: Rc<dyn Fn()> = Rc::new(open_after);
     let render: Rc<dyn Fn()> = {
         let (holder, found, kept_for, win, open_after) = (holder.clone(), found.clone(), kept_for.clone(), win.clone(), open_after.clone());
-        let one = one.clone();
+        let (one, not_yet) = (one.clone(), not_yet.clone());
         let folder = folder.clone();
         Rc::new(move || {
             while let Some(c) = holder.first_child() {
@@ -608,7 +631,14 @@ pub fn page(
             let col = vbox(8);
             col.set_hexpand(true);
             // what it says is of our recordings only: the files it could not read are said apart, below them
-            let (t, s) = heading(&found, &folder.borrow(), one.busy());
+            let looking = if one.busy() {
+                Looking::Now
+            } else if not_yet.get() {
+                Looking::NotYet
+            } else {
+                Looking::Done
+            };
+            let (t, s) = heading(&found, &folder.borrow(), looking);
             let tl = wrap(&t, &["t17", "semibold"]);
             line_height(&tl, 21);
             col.append(&tl);
@@ -687,6 +717,7 @@ pub fn page(
     let scan: Rc<dyn Fn(bool)> = {
         let (found, folder, render, kept_for) = (found.clone(), folder.clone(), render.clone(), kept_for.clone());
         let on_found: Rc<dyn Fn()> = Rc::new(on_found);
+        let shown = root.downgrade();
         let (one, scan_slot) = (one.clone(), scan_slot.clone());
         Rc::new(move |bring: bool| {
             if !one.start(bring) {
@@ -694,7 +725,7 @@ pub fn page(
             }
             render();
             let dir = folder.borrow().clone();
-            let (tx, rx) = async_channel::bounded::<(Vec<Found>, recover::KeptFor)>(1);
+            let (tx, rx) = async_channel::bounded::<(Option<Vec<Found>>, recover::KeptFor)>(1);
             std::thread::spawn(move || {
                 let socket = crate::client::default_socket();
                 let new = scan_and_finish(&dir, engine_state(socket.as_deref()));
@@ -702,7 +733,8 @@ pub fn page(
                 let _ = tx.send_blocking((new, recover::kept_for(&dir.join(KEEP_DIR))));
             });
             let (found, render, on_found, kept_for) = (found.clone(), render.clone(), on_found.clone(), kept_for.clone());
-            let (one, scan_slot) = (one.clone(), scan_slot.clone());
+            let (one, scan_slot, not_yet) = (one.clone(), scan_slot.clone(), not_yet.clone());
+            let shown = shown.clone();
             glib::spawn_future_local(async move {
                 let new = rx.recv().await;
                 // the one due starts now (the card keeps saying it is looking until no scan runs or is due)
@@ -717,6 +749,19 @@ pub fn page(
                     return;
                 };
                 kept_for.set(kept);
+                // it could not look (the service is writing a file): said so, and it looks again in a moment
+                not_yet.set(new.is_none());
+                let Some(new) = new else {
+                    render();
+                    // (while the card is shown: shown again later, it looks then)
+                    let again = scan_slot.borrow().clone();
+                    glib::timeout_add_local_once(NOT_YET_AGAIN, move || {
+                        if let (Some(scan), true) = (again.upgrade(), shown.upgrade().is_some_and(|r| r.is_mapped())) {
+                            scan(false);
+                        }
+                    });
+                    return;
+                };
                 let any = !new.is_empty();
                 {
                     let mut f = found.borrow_mut();
@@ -846,7 +891,7 @@ mod tests {
         let left = d.join(format!(".aula.mp4.marcadores.json.{dead}.tmp"));
         let list = serde_json::json!({"ino": ino, "marcadores": [{"at_s": 1.0, "label": "um"}, {"at_s": 2.0, "label": "dois"}]});
         std::fs::write(&left, serde_json::to_vec(&list).unwrap()).unwrap();
-        let _ = scan_and_finish_with(&d, Engine::Idle, Duration::from_millis(100));
+        let _ = scan_and_finish_with(&d, Engine::Idle, Duration::from_millis(100)).unwrap();
         assert_eq!(cast_core::markers::read(&rec).len(), 2, "adopted");
         assert!(!left.exists());
         let _ = std::fs::remove_dir_all(&d);
@@ -926,7 +971,7 @@ mod tests {
                 }
             })
         };
-        let found = scan_and_finish_with(&d, Engine::Idle, Duration::from_millis(400));
+        let found = scan_and_finish_with(&d, Engine::Idle, Duration::from_millis(400)).unwrap();
         writing.store(false, std::sync::atomic::Ordering::Release);
         appender.join().unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
@@ -940,7 +985,7 @@ mod tests {
         let other = recording(&alone.join("ao-vivo.mp4"));
         set_ahead(&alone.join("ao-vivo.mp4"));
         let t = std::time::Instant::now();
-        assert!(scan_and_finish_with(&alone, Engine::Idle, Duration::from_secs(30)).is_empty());
+        assert!(scan_and_finish_with(&alone, Engine::Idle, Duration::from_secs(30)).unwrap().is_empty());
         assert!(t.elapsed() < Duration::from_secs(20), "a file a live recorder writes is not watched: {:?}", t.elapsed());
         drop((writer, other));
     }
@@ -957,9 +1002,9 @@ mod tests {
         released(&cut);
         quiet(&cut);
         let before = std::fs::read(&cut).unwrap();
-        assert!(scan_and_finish(&d, Engine::Busy).is_empty());
+        assert!(scan_and_finish(&d, Engine::Busy).is_none(), "it did not look");
         assert_eq!(std::fs::read(&cut).unwrap(), before, "untouched while the engine may write");
-        let found = scan_and_finish(&d, Engine::Idle);
+        let found = scan_and_finish(&d, Engine::Idle).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].path == cut && found[0].result.is_ok() && finished(&cut));
         assert_eq!(std::fs::read(d.join("a.mp4")).unwrap(), b"\0\0\0\x08ftyp");
@@ -976,12 +1021,12 @@ mod tests {
         let w = recording(&live);
         quiet(&live);
         let before = std::fs::read(&live).unwrap();
-        assert!(scan_and_finish(&d, Engine::Idle).is_empty(), "a live recording is not an interrupted one");
+        assert!(scan_and_finish(&d, Engine::Idle).unwrap().is_empty(), "a live recording is not an interrupted one");
         assert_eq!(std::fs::read(&live).unwrap(), before, "not a byte written into it");
         assert!(!d.join(KEEP_DIR).exists());
         drop(w);
         released(&live);
-        let found = scan_and_finish(&d, Engine::Idle);
+        let found = scan_and_finish(&d, Engine::Idle).unwrap();
         assert_eq!(found.len(), 1, "its writer is gone: interrupted");
         assert!(finished(&live));
         std::fs::remove_dir_all(&d).unwrap();
@@ -1005,7 +1050,7 @@ mod tests {
         drop(w);
         released(&iso);
         quiet(&iso);
-        let found = scan_and_finish(&d, Engine::Idle);
+        let found = scan_and_finish(&d, Engine::Idle).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].result.as_ref().is_ok_and(|r| r.duration_s > 3.9), "{found:?}");
         let i = cast_mux::inspect::inspect_file(&iso).unwrap();
@@ -1032,7 +1077,7 @@ mod tests {
         let w = cast_mux::Writer::create(&live, &config, false).unwrap();
         quiet(&live);
         std::fs::write(d.join("outro.mp4"), b"\0\0\0\x08ftyp").unwrap();
-        let found = scan_and_finish(&d, Engine::Idle);
+        let found = scan_and_finish(&d, Engine::Idle).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         let moved = d.join(KEEP_DIR).join("aula · ISO microfone.mp4.vazio");
         assert_eq!((found[0].path.clone(), found[0].nothing.clone()), (empty.clone(), Some(Nothing::SetAside(moved.clone()))), "said where");
@@ -1066,7 +1111,7 @@ mod tests {
         let zero = d.join("zero.mp4");
         std::fs::write(&zero, b"").unwrap();
         quiet(&zero);
-        let mut found = scan_and_finish(&d, Engine::Idle);
+        let mut found = scan_and_finish(&d, Engine::Idle).unwrap();
         found.sort_by(|a, b| a.path.cmp(&b.path));
         let said: Vec<_> = found.iter().map(|f| (f.path.file_name().unwrap().to_string_lossy().to_string(), f.nothing.clone())).collect();
         let moved = d.join(KEEP_DIR).join("header.mp4.vazio");
@@ -1104,7 +1149,7 @@ mod tests {
             std::fs::write(d.join(name), bytes).unwrap();
             quiet(&d.join(name));
         }
-        let found = scan_and_finish(&d, Engine::Idle);
+        let found = scan_and_finish(&d, Engine::Idle).unwrap();
         assert!(cuts.iter().all(|c| finished(c)), "{found:?}");
         assert_eq!(found.iter().filter(|f| f.result.is_ok()).count(), 6, "{found:?}");
         let broke = found.iter().find(|f| f.path.ends_with("quebra-a-leitura.mp4")).expect("the broken one is said");
@@ -1129,7 +1174,7 @@ mod tests {
         data[moof + 20..moof + 24].copy_from_slice(&7u32.to_be_bytes());
         std::fs::write(&cut, &data).unwrap();
         quiet(&cut);
-        let found = scan_and_finish(&d, Engine::Idle);
+        let found = scan_and_finish(&d, Engine::Idle).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].result.as_ref().unwrap_err(), tr("nothing that plays was recorded in it"));
         assert_eq!(std::fs::read(&cut).unwrap(), data, "left as it is");
@@ -1146,7 +1191,7 @@ mod tests {
         std::fs::write(&theirs, b"\0\0\0\x08ftyp").unwrap();
         quiet(&theirs);
         std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let found = scan_and_finish(&d, Engine::Idle);
+        let found = scan_and_finish(&d, Engine::Idle).unwrap();
         std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(matches!(found[0].nothing, Some(Nothing::Unreadable(_))), "{found:?}");
@@ -1188,20 +1233,25 @@ mod tests {
         // only unreadable files: nothing said of a recording
         assert_eq!(Outcome::of_all(&[unreadable()]), Outcome::OnlyUnreadable);
         assert_eq!(Outcome::of(&[unreadable(), unreadable()]), Outcome::Clean, "none of ours");
-        let (t, s) = heading(&[unreadable()], folder, false);
+        let (t, s) = heading(&[unreadable()], folder, Looking::Done);
         assert_eq!(t, tr("Some files in the recordings folder could not be read"));
         assert!(!s.contains(&mid_way) && !t.contains(tr("The previous session ended suddenly")), "{t} / {s}");
         // with ours, the heading is of ours: finished all well (the unreadable one does not make it "not all well")
-        let (t, _) = heading(&[unreadable(), done()], folder, false);
+        let (t, _) = heading(&[unreadable(), done()], folder, Looking::Done);
         assert_eq!(t, tr("The previous session ended suddenly: its recordings were finished up to their last saved piece"));
         assert_eq!(Outcome::of_all(&[unreadable(), aside()]), Outcome::NothingRecorded, "not \"nothing could be recovered\"");
-        let (t, _) = heading(&[unreadable(), aside()], folder, true);
+        let (t, _) = heading(&[unreadable(), aside()], folder, Looking::Now);
         assert_eq!(t, tr("The previous session ended suddenly before anything was recorded"));
-        assert_eq!(heading(&[], folder, false).0, tr("At most the last piece is lost"));
+        assert_eq!(heading(&[], folder, Looking::Done).0, tr("At most the last piece is lost"));
         // still looking: never "no interrupted recording" before the scan ends (round 35); what it found so far is said
-        assert_eq!(heading(&[], folder, true).0, tr("Looking for interrupted recordings…"));
-        assert_ne!(heading(&[], folder, true).1, heading(&[], folder, false).1, "never said clean while looking");
-        assert_eq!(heading(&[unreadable()], folder, true).0, tr("Some files in the recordings folder could not be read"));
+        assert_eq!(heading(&[], folder, Looking::Now).0, tr("Looking for interrupted recordings…"));
+        assert_ne!(heading(&[], folder, Looking::Now).1, heading(&[], folder, Looking::Done).1, "never said clean while looking");
+        // a folder it could not look at (the service was writing a file) is never said clean (round 36)
+        let (t, sub) = heading(&[], folder, Looking::NotYet);
+        assert_eq!(t, tr("Not looked yet: the recording service is writing"));
+        assert!(sub.contains(&folder.display().to_string()), "{sub}");
+        assert_ne!(sub, heading(&[], folder, Looking::Done).1);
+        assert_eq!(heading(&[unreadable()], folder, Looking::Now).0, tr("Some files in the recordings folder could not be read"));
     }
 
     /// The claims of a footer: for each group sentence, the names it lists (None: no such sentence).
@@ -1387,7 +1437,7 @@ mod tests {
         drop(recording(&cut));
         released(&cut);
         let before = std::fs::read(&cut).unwrap();
-        assert!(scan_and_finish(&d, Engine::Idle).is_empty());
+        assert!(scan_and_finish(&d, Engine::Idle).unwrap().is_empty());
         assert_eq!(std::fs::read(&cut).unwrap(), before);
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -1400,7 +1450,7 @@ mod tests {
         recording(&done).finish().unwrap();
         quiet(&done);
         let before = std::fs::read(&done).unwrap();
-        let found = scan_and_finish(&d, Engine::Idle);
+        let found = scan_and_finish(&d, Engine::Idle).unwrap();
         assert!(found.is_empty(), "{found:?}");
         assert_eq!(std::fs::read(&done).unwrap(), before);
         std::fs::remove_dir_all(&d).unwrap();
@@ -1428,7 +1478,7 @@ mod tests {
         released(&torn);
         let weeks_ago = std::time::SystemTime::now() - KEEP_FOR - Duration::from_secs(14 * 24 * 3600);
         std::fs::OpenOptions::new().write(true).open(&torn).unwrap().set_modified(weeks_ago).unwrap();
-        let found = scan_and_finish(&d, Engine::Idle);
+        let found = scan_and_finish(&d, Engine::Idle).unwrap();
         let Some(Nothing::SetAside(moved)) = found.first().and_then(|f| f.nothing.clone()) else { panic!("{found:?}") };
         assert!(moved.exists());
         let _ = scan_and_finish(&d, Engine::Busy);
