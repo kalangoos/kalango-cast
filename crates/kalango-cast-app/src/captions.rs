@@ -265,8 +265,9 @@ type Captioned = (Option<String>, Duration, Option<Option<String>>);
 /// try to the next; what was said does not. A first answer that is part of a fuller second one also stands
 /// ([`part_of`]). An answer in another language than `language`, when another one is in it, is a translation, not a
 /// hearing: it counts as none, and earns one more try on a later cut. An answer of [`RESCUE_WORDS`] or more the model
-/// was [`RESCUE_CONFIDENCE`] sure of stands when every other one says next to nothing (a stock phrase, one or two
-/// words, a translation). Returns the caption, the time taken and the second answer when one was asked for.
+/// was [`RESCUE_CONFIDENCE`] sure of stands when every other one says next to nothing (nothing, a stock phrase, one or
+/// two words, a translation, a made-up form). Returns the caption, the time taken and the second answer when one was
+/// asked for.
 fn caption_of(
     piece: &[f32],
     heard: Hearing,
@@ -314,10 +315,12 @@ fn caption_of(
         .enumerate()
         .find_map(|(k, (_, a, _))| ours[k + 1..].iter().any(|(_, b, _)| agreement(a, b) >= AGREE || part_of(a, b)).then_some(a.to_string()));
     // one that says next to nothing does not overrule one of several words the model was sure of ("Era uma vez num
-    // tempo em que as máquinas…" / "Obrigado."; "El partido se suspendió…" / "The match was suspended…"): a stock
-    // phrase, one or two words, a translation, judged on the words the model gave; an answer of several other words —
-    // or the same ones the model was not sure of — says something else, and no caption stands
-    let says_little = |t: &Option<String>| t.as_deref().is_some_and(|t| translated(t) || stock_phrase(t) || words_of(t).len() <= 2);
+    // tempo em que as máquinas…" / "Obrigado."; "El partido se suspendió…" / "The match was suspended…"). Next to
+    // nothing is judged on the words the model gave, whatever its confidence: none, a stock phrase, one or two words,
+    // a translation, or a form nobody says ([`looks_made_up`]); an answer of several other words — or the same ones the
+    // model was not sure of — says something else, and no caption stands
+    let says_little =
+        |t: &Option<String>| t.as_deref().is_none_or(|t| translated(t) || stock_phrase(t) || words_of(t).len() <= 2 || looks_made_up(t, heard));
     let rescued = || {
         ours.iter()
             .find(|(i, t, c)| {
@@ -1980,19 +1983,32 @@ mod tests {
             ask(vec!["You can build complex multi-step", "Zoom and human in the loop interrupts. You can build complex multi-stack"]);
         assert_eq!(text.as_deref(), Some("You can build complex multi-step"), "part of the fuller second");
         // a second answer that says next to nothing does not overrule a long first one the model was sure of
-        let rescue = |first: f32, second: &'static str| {
-            let mut answers = [(first, "Era uma vez num tempo em que as máquinas ainda restringiam"), (0.9, second)].into_iter();
+        let rescue_of = |first: &'static str, sure_first: f32, second: &'static str, sure_second: f32| {
+            let mut answers = [(sure_first, first), (sure_second, second)].into_iter();
             caption_of(&piece, unclear, "pt", |_| {
                 let (m, t) = answers.next().unwrap();
-                Ok((Some(t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+                Ok(((!t.is_empty()).then(|| t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
             })
             .unwrap()
             .0
         };
+        let rescue = |first: f32, second: &'static str| rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", first, second, 0.9);
         assert!(rescue(0.9, "Obrigado.").is_some(), "a stock phrase second");
         assert!(rescue(0.9, "Nossa!").is_some(), "one word second");
+        // next to nothing, whatever form it takes: nothing at all, a made-up form, a phrase the model was not sure of
+        assert!(rescue(0.9, "").is_some(), "nothing the second time says as little as \"Nossa!\"");
+        assert!(rescue(0.9, "[Música]").is_some() && rescue(0.9, "O, o, o, o.").is_some(), "a made-up form");
+        assert!(rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", 0.9, "Obrigado.", 0.3).is_some(), "an unsure \"Obrigado.\"");
         assert!(rescue(0.7, "Obrigado.").is_none(), "a first the model was not sure enough of");
         assert!(rescue(0.9, "Hoje vamos falar de outra coisa completamente").is_none(), "a real disagreement");
+        assert!(
+            rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", 0.9, "Hoje vamos falar de outra coisa completamente", 0.2)
+                .is_none(),
+            "several other words, even ones the model was not sure of"
+        );
+        // only an answer of RESCUE_WORDS words or more is rescued: a short one is what the model makes up out of sounds
+        assert!(rescue_of("Era uma vez", 0.99, "Obrigado.", 0.9).is_none() && rescue_of("Era uma vez", 0.99, "", 0.9).is_none(), "three words");
+        assert!(rescue_of("Era uma vez assim", 0.99, "Obrigado.", 0.9).is_some(), "four words");
         let ((text, _, _), _) = ask(vec!["O nosso foco é a justiça e a paz", ""]);
         assert_eq!(text, None, "nothing the second time");
         // clearly speech: one answer
