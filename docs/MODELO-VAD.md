@@ -688,13 +688,13 @@ idioma" ligaria em 66 de 120 pedaços em português ditos com o português escol
   falado escolhido, em todos os corpora, nunca (7 127 pedaços; 3 de 6 ligava em 2, onde o modelo escreveu inglês para
   espanhol pedido em espanhol); com outro escolhido, liga em 889 de 1 337 pedaços (antes 901).
 - O teste de idioma ganhou as 50 trincas e as 56 frases de uma língua do crítico (`tests-data/frases-ie-ue-pt-en-es.tsv`,
-  `frases-ie-ue-pt-en.tsv`): nenhuma dita em outra língua, nenhuma atrás de outra; das de uma língua, 6 empatam
-  ("Fique quieto, por favor.", "Blue skies ahead.": sem palavra que só a sua língua tenha).
+  `frases-ie-ue-pt-en.tsv`): nenhuma dita em outra língua, nenhuma atrás de outra; das de uma língua, 4 empatam ("Fique quieto, por favor.", "Os
+  clientes foram pacientes.", "Blue skies ahead.", "Friends believe friends.": sem palavra que só a sua língua tenha).
 
 Medido em todos os corpora (os antigos, os da rodada 17, o do 17º crítico refeito, os do 18º e do 19º críticos, o tts19):
 primeiras respostas ditas em outro idioma com o idioma certo escolhido 119 → 38 de 7 127 (rodada 18: 41); nas frases
 com "ie"/"ue" do crítico, 48 → 0 de 120 em português e 32 → 0 de 216 em inglês; o aviso, 94 → 0. Legendas de fala
-7 440 → 7 439 (legendas de som iguais, 497): a uma a menos é errada e só existia porque "series" e "movies" contavam
+7 440 → 7 439 (legendas de som iguais, 497, nesta mudança; a seguinte da rodada, 911eee0, as levou a 491): a uma a menos é errada e só existia porque "series" e "movies" contavam
 como espanhol ("Move this series in stories.", de "Movies, series and stories."). Contra a rodada 17, peça por peça,
 continua faltando só o "Sim." parcial do r10.
 

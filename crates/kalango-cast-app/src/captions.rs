@@ -638,9 +638,9 @@ fn stock_parts(t: &str) -> (String, u32) {
     (plain[..unit].iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" "), (plain.len() / unit.max(1)) as u32)
 }
 
-/// A stock phrase, said any number of times, with one more word the model put among it ("Ah, obrigado.", "Ah, obrigado,
-/// obrigado.", "Uh, thanks, thanks, thanks.", "Thanks, thanks, thanks, sir.", "Thanks, thanks, and thanks."): what is left
-/// without that word is a stock phrase.
+/// A stock phrase, said any number of times, with one more word anywhere in it — a sound or a real word: "Ah,
+/// obrigado.", "Ah, obrigado, obrigado.", "Gracias a todos.", "Thanks, thanks, thanks, sir.": what is left without that
+/// word is a stock phrase ([`looks_made_up`] judges it as the phrase only when the piece was brought up from quiet).
 fn stock_with_a_word(t: &str) -> bool {
     let words = words_of(t);
     words.len() >= 2
@@ -3759,7 +3759,7 @@ mod tests {
 
     /// Every stock phrase (pt, en, es) alone, twice and three times, at every speed from 0.6x to 1.6x, as the real model
     /// wrote it and the detector heard it (tests-data/frases-de-sons.tsv, measured: tts18, tts19 and the 18th critic's):
-    /// said clearly it is a caption — also with a word the model put by it ("Thanks, thanks, thanks, sir.") —; muffled
+    /// said clearly it is a caption — also with a word by it ("Thanks, thanks, thanks, sir.") —; muffled
     /// where the detector was not sure of it, it is not. And the same phrase from a crowd (3.9 s of voice) or a chime
     /// (0.4 s) is not.
     #[test]
@@ -3794,7 +3794,7 @@ mod tests {
             assert!(looks_made_up(t, chime), "{t}");
         }
         // the 18th critic's: slow Spanish (0.7x: "Gracias, gracias." in 1.79 s, "Gracias." in 1.15 s), fast Portuguese
-        // (1.35x: 12 syllables in 1.47 s; 1.5x: "Muito obrigado!" in 0.7 s), and a word the model put by a phrase said
+        // (1.35x: 12 syllables in 1.47 s; 1.5x: "Muito obrigado!" in 0.7 s), and a word by a phrase said
         // over and over — captions; the same out of a voice the detector was not sure of — not
         let heard = |voice: u32, sure: u32| Hearing { speech_ms: voice, sure_ms: sure, voice_ms: voice, boosted: false, quiet: false };
         for (t, h) in [
