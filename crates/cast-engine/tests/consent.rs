@@ -604,3 +604,36 @@ fn the_terminal_hears_plain_words() {
     assert!(said.contains(&cast_core::text::os_error(libc::EACCES)) && !said.contains("os error"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The daemon's end never runs the process's teardown (where the libraries' destructors run while another thread may
+/// still be inside them: round 37's SIGSEGV), every time: a teardown of the test's own, registered in the daemon, would
+/// end it with code 77 (round 38: without `_exit` the other test caught the crash only now and then).
+#[test]
+fn the_end_runs_no_teardown() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = scratch("teardown");
+    let mut cmd = Command::new(CASTD);
+    cmd.arg("--socket")
+        .arg(dir.join("kalango").join("cast.sock"))
+        .arg("--bus")
+        .arg(format!("unix:path={}", dir.join("no-bus").display()))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("KALANGO_CASTD_TEARDOWN_PROBE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut daemon = Reaped(cmd.spawn().unwrap());
+    wait_for_socket(&dir);
+    // SAFETY: kill(2) with our own child's pid and a plain signal number.
+    unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
+    let end = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(s) = daemon.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < end, "it did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!((status.code(), status.signal()), (Some(0), None), "77: the end ran the teardown");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1501,6 +1501,7 @@ mod tests {
         m.update(Msg::ClipUnknown { id: Some(10), path: "/v/c.mp4".into() });
         let unknown = trf("Not known whether the clip was saved: the service ended before saying ({path})", &[("path", "/v/c.mp4".to_string())]);
         assert_eq!(m.clip_note, Some(unknown));
+        assert!(m.clips_finishing.is_empty(), "no longer followed: {:?}", m.clips_finishing);
     }
 
     /// The clips of a service that went away are never taken for the next one's (round 38: each service counted its ids

@@ -83,6 +83,16 @@ fn main() {
     // our memory or environment through /proc or ptrace
     // SAFETY: prctl with PR_SET_DUMPABLE and a plain integer argument.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    // (for the tests: a teardown of ours, which the end must never run, as it must never run the libraries': round 38,
+    // the end without `_exit` crashed now and then, and no test could tell it every time; this one says it by its code)
+    if std::env::var_os("KALANGO_CASTD_TEARDOWN_PROBE").is_some() {
+        extern "C" fn torn_down() {
+            // SAFETY: _exit ends the process at once; this runs only if the end went through exit()'s teardown.
+            unsafe { libc::_exit(77) }
+        }
+        // SAFETY: registers a plain function with no arguments, run at exit() only.
+        unsafe { libc::atexit(torn_down) };
+    }
     let mut socket = rpc::default_socket();
     let mut bus = None;
     let mut secret_fd: Option<i32> = None;
