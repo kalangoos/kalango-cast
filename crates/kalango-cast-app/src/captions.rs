@@ -260,7 +260,7 @@ type Captioned = (Option<String>, Duration, Option<Option<String>>);
 
 /// The caption of a piece in which the gate `heard` speech, in `language` (the one asked for): the model's answer
 /// (`transcribe`), unless it looks made up; and, when the piece is not clearly speech ([`Hearing::is_clearly_speech`]),
-/// only if a second answer, on the piece from [`SECOND_CUT_MS`] later, agrees with it
+/// only if a second answer, on the piece from [`SECOND_CUT_MS`] later (a quarter of a shorter piece), agrees with it
 /// ([`AGREE`]): what the model makes up out of sound nobody can make out (a TV through a wall, a door) changes from one
 /// try to the next; what was said does not. A first answer that is part of a fuller second one also stands
 /// ([`part_of`]). An answer in another language than `language`, when another one is in it, is a translation, not a
@@ -281,8 +281,8 @@ fn caption_of(
     // what each answer said (for the rescue: judged on its words, whatever the model's confidence)
     let mut said = vec![text.clone()];
     let text = usable(text, sure);
-    let skip = (SECOND_CUT_MS as usize * RATE / 1000) * CHANNELS;
-    if text.is_none() || heard.is_clearly_speech() || piece.len() < 4 * skip {
+    let skip = (SECOND_CUT_MS as usize * RATE / 1000).min(piece.len() / CHANNELS / 4) * CHANNELS;
+    if text.is_none() || heard.is_clearly_speech() || skip == 0 {
         return Ok((text, took, None));
     }
     let mut answers = vec![(text, sure)];
@@ -1865,6 +1865,23 @@ mod tests {
         assert_eq!(run(vec![(en, 0.9), (en, 0.9)]), (Some(en.to_string()), 2));
         let en2 = "The children made a huge sandcastle on the beach.";
         assert_eq!(run(vec![(en, 0.9), (en2, 0.9)]), (None, 2));
+    }
+
+    /// Every piece that is not clearly speech gets the second answer, a short one too (the edges of a recording, a
+    /// pause, the captions turned off): its later cut is a quarter of it in.
+    #[test]
+    fn a_short_unclear_piece_gets_its_second_answer_too() {
+        let unclear = Hearing { boosted: true, ..SURE };
+        let short = &speech()[..(RATE * CHANNELS * 6 / 10)];
+        let lens = std::cell::RefCell::new(Vec::new());
+        let mut answers = ["O nosso foco é a justiça e a paz", "Hoje vamos falar de outra coisa completamente"].into_iter();
+        let r = caption_of(short, unclear, "pt", |p| {
+            lens.borrow_mut().push(p.len());
+            Ok((answers.next().map(str::to_string), Duration::ZERO, None))
+        })
+        .unwrap();
+        assert_eq!(r.0, None, "they do not agree");
+        assert_eq!(lens.into_inner(), [short.len(), short.len() - short.len() / CHANNELS / 4 * CHANNELS]);
     }
 
     /// A failure is never an empty message: the last line that says something, or that it said nothing.
