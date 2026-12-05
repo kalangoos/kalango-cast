@@ -129,6 +129,21 @@ fn a_stuck_disk_holds_no_one_and_no_other_disk_and_never_piles_up_threads() {
     w.finish().unwrap();
     assert!(watch.ended());
 
+    // a clip (written at once, no sync on the way: a replay's) is released from the start: held in its last sync by
+    // the disk, it counts too (round 35: they did not, and each clip asked on a stuck disk left a thread)
+    let clip_config = Config { sync: false, ..config.clone() };
+    let mut clip = Writer::create(&d.join("clip.mp4"), &clip_config, true).unwrap();
+    clip.released_by(Arc::new(AtomicBool::new(true)));
+    let stuck = clip.stuck_disk();
+    stuck.store(true, Ordering::Release);
+    all.lock().unwrap().push(stuck.clone());
+    a_fragment(&mut clip);
+    let finishing = std::thread::spawn(move || clip.finish());
+    wait_until("the clip held in its last sync", || publishers_waiting_on(&d) == 1);
+    stuck.store(false, Ordering::Release);
+    assert!(finishing.join().unwrap().is_ok());
+    assert_eq!(publishers_waiting_on(&d), 0);
+
     // 16 held by this disk: no file is begun on it (not even an empty one), while another disk goes on
     let mut flags = Vec::new();
     for k in 0..16 {
@@ -147,6 +162,8 @@ fn a_stuck_disk_holds_no_one_and_no_other_disk_and_never_piles_up_threads() {
     let Err(e) = Writer::create(&d.join("17.mp4"), &config, true) else { panic!("a 17th file begun on a stuck disk") };
     assert!(!e.to_string().is_empty());
     assert!(!d.join("17.mp4").exists(), "an empty file left on the stuck disk");
+    // (a clip neither)
+    assert!(Writer::create(&d.join("17-clip.mp4"), &Config { sync: false, ..config.clone() }, true).is_err(), "a clip begun on a stuck disk");
     // (nor on a file opened there by the caller: a replacement's)
     let opened = std::fs::File::create(d.join("17-opened.mp4")).unwrap();
     assert!(Writer::from_file(opened, &config).is_err(), "a file opened on a stuck disk begun");

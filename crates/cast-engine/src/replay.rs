@@ -121,6 +121,8 @@ impl Ring {
 /// Writes a snapshot as a new recording at `path` (created exclusively in a folder of this user, as recordings are).
 pub fn write_clip(path: &Path, config: &Config, samples: &[Sample]) -> std::io::Result<Summary> {
     let mut w = Writer::create(path, config, false)?;
+    // nobody records into a clip: held by its disk while it is finished, it counts in that disk's limit (round 35)
+    w.released_by(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
     for s in samples {
         match s {
             Sample::Video { data, pts_ns, key } => w.write_video(data, *pts_ns, *key)?,

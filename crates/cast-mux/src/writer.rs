@@ -130,6 +130,18 @@ fn sync_data(file: &File, stuck: &AtomicBool) -> io::Result<()> {
     file.sync_data()
 }
 
+/// `file.sync_all()`, as [`sync_data`] (the tests' slow or stuck disk): the last sync of `finish`.
+fn sync_all(file: &File, stuck: &AtomicBool) -> io::Result<()> {
+    while stuck.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let delay = SYNC_DELAY_MS.load(Ordering::Relaxed);
+    if delay > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
+    file.sync_all()
+}
+
 /// What the publisher did: fragments published (on disk, synced), those with video, and its failure.
 #[derive(Default)]
 struct Published {
@@ -164,11 +176,9 @@ struct Publisher {
 }
 
 impl Publisher {
-    fn start(file: &File, state: Arc<Published>, stuck: Arc<AtomicBool>) -> io::Result<Publisher> {
-        let dev = file.metadata()?.dev();
+    fn start(file: &File, state: Arc<Published>, stuck: Arc<AtomicBool>, life: Arc<Lifeline>) -> io::Result<Publisher> {
         let file = file.try_clone()?;
         let (tx, rx) = mpsc::sync_channel::<(u64, bool)>(PUBLISH_QUEUE);
-        let life = Lifeline::new(dev);
         let lives = life.clone();
         let thread = std::thread::Builder::new().name("kalango-cast-publish".into()).spawn(move || {
             for (at, video) in rx {
@@ -569,6 +579,8 @@ pub struct Writer {
     published: Arc<Published>,
     /// Publishes the fragments off this thread (with `sync`).
     publisher: Option<Publisher>,
+    /// This writer's life (its publisher's, and its last sync's: [`Writer::released_by`]).
+    life: Arc<Lifeline>,
     /// For the tests: while set, this writer's syncs wait (a disk that does not finish).
     stuck: Arc<AtomicBool>,
     /// Where on disk the last video sample's duration is, and when that sample starts (ticks): a still picture's length
@@ -586,11 +598,9 @@ impl Writer {
     /// file).
     pub fn create(path: &Path, config: &Config, overwrite: bool) -> io::Result<Writer> {
         // (nothing is made on a disk that has not finished what earlier writers wrote: not even an empty file)
-        if config.sync {
-            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            if let Ok(m) = std::fs::metadata(parent) {
-                disk_free(m.dev())?;
-            }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if let Ok(m) = std::fs::metadata(parent) {
+            disk_free(m.dev())?;
         }
         Self::from_file(open_output(path, overwrite)?, config)
     }
@@ -598,10 +608,10 @@ impl Writer {
     /// Writes `ftyp` + `moov` to a file already opened for writing at its start (`create` for callers that opened
     /// the file themselves, and for tests that need a failing disk).
     pub fn from_file(file: File, config: &Config) -> io::Result<Writer> {
-        // (a disk that has not finished what earlier writers wrote: nothing is begun on it, nothing piles up)
-        if config.sync {
-            disk_free(file.metadata()?.dev())?;
-        }
+        // (a disk that has not finished what earlier writers wrote: nothing is begun on it, nothing piles up; a clip
+        // written at once, without syncs on the way, too: round 34, they were not counted)
+        let dev = file.metadata()?.dev();
+        disk_free(dev)?;
         let mut tracks = Vec::new();
         let mut id = 1;
         if config.video.is_some() {
@@ -629,6 +639,7 @@ impl Writer {
             keyframes: Vec::new(),
             published: Arc::new(Published::default()),
             publisher: None,
+            life: Lifeline::new(dev),
             stuck: Arc::new(AtomicBool::new(false)),
             last_video_duration: None,
             sound_ns: 0,
@@ -639,7 +650,7 @@ impl Writer {
         if w.sync {
             // the header synced off this thread too (an empty recording is a valid file once it is on disk): three of
             // them at a recording's start (its ISO files) held the mux back for seconds on a slow disk (round 31)
-            let p = Publisher::start(&w.file, w.published.clone(), w.stuck.clone())?;
+            let p = Publisher::start(&w.file, w.published.clone(), w.stuck.clone(), w.life.clone())?;
             if let Some(jobs) = &p.jobs {
                 let _ = jobs.send((HEADER, false));
             }
@@ -1019,11 +1030,8 @@ impl Writer {
         let movie = ns_to_ticks(duration_ns, MOVIE_TIMESCALE);
         self.file.write_all_at(&movie.to_be_bytes(), self.mvhd_duration_at)?;
         self.file.write_all_at(&movie.to_be_bytes(), self.mehd_duration_at)?;
-        // (the last sync held by the disk counts as the publisher's do, for a recording already released)
-        match self.publisher.as_ref() {
-            Some(p) => p.life.syncing(|| self.file.sync_all())?,
-            None => self.file.sync_all()?,
-        }
+        // (the last sync held by the disk counts as the publisher's do, for a recording already released, or a clip)
+        self.life.syncing(|| sync_all(&self.file, &self.stuck))?;
         Ok(Summary {
             duration_ns,
             video_frames: self.tracks.iter().filter(|t| t.video).map(|t| t.count).sum(),
@@ -1047,9 +1055,7 @@ impl Writer {
     /// own): from then on its publisher, held in a sync by the disk, counts in the disk's limit as one given up does (a
     /// stuck disk never piles up recordings stopped on it: round 34).
     pub fn released_by(&self, released: Arc<AtomicBool>) {
-        if let Some(p) = &self.publisher {
-            let _ = p.life.released.set(released);
-        }
+        let _ = self.life.released.set(released);
     }
 
     /// For the tests: a watch on this writer's publisher (None without `sync`).
@@ -1058,7 +1064,8 @@ impl Writer {
         self.publisher.as_ref().map(|p| PublisherWatch(p.life.clone()))
     }
 
-    /// For the tests: while the flag is set, this writer's syncs (off its thread) wait: a disk that does not finish.
+    /// For the tests: while the flag is set, this writer's syncs (its publisher's, and the last one of `finish`) wait: a
+    /// disk that does not finish.
     #[doc(hidden)]
     pub fn stuck_disk(&self) -> Arc<AtomicBool> {
         self.stuck.clone()
