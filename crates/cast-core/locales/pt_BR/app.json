@@ -638,5 +638,6 @@
   "{n} recording(s) in {dir} dated after now changed while they were watched: they are looked at again at {at}.": "{n} gravação(ões) em {dir} com data depois de agora mudaram enquanto eram observadas: são olhadas de novo às {at}.",
   "{n} recordings in {dir} changed a moment ago (they may still be being written): they are looked at from {at} on, once each has been still for {q} s.": "{n} gravações em {dir} mudaram há pouco (podem ainda estar sendo gravadas): são olhadas a partir das {at}, quando cada uma tiver ficado parada por {q} s.",
   "Some files in the recordings folder could not be looked at": "Alguns arquivos da pasta das gravações não puderam ser olhados",
-  "{n} file(s) in {dir} could not be looked at ({why}): they are looked at again at {at}.": "{n} arquivo(s) em {dir} não puderam ser olhados ({why}): são olhados de novo às {at}."
+  "{n} file(s) in {dir} could not be looked at ({why}): they are looked at again at {at}.": "{n} arquivo(s) em {dir} não puderam ser olhados ({why}): são olhados de novo às {at}.",
+  "Still looking at the recordings in {dir}…": "Ainda olhando as gravações em {dir}…"
 }

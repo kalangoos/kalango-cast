@@ -192,8 +192,13 @@ fn heading(found: &[Found], folder: &Path, scanning: bool, unjudged: &[Unjudged]
     // (newest first: the scan sorted them so)
     let latest = || ours.first().map(|f| when_text(f.when)).unwrap_or_default();
     let dir = cast_core::text::escape_unsafe(&folder.display().to_string());
-    // what is still to be judged, said after what was found
-    let pending = unjudged.first().filter(|_| !scanning).map(|u| unjudged_line(u, &dir, at));
+    // what is still to be judged, every reason (round 38: a recent file hid a future-dated one), said after what was
+    // found; and while a scan runs with something found already, that it is still looking
+    let pending = if scanning {
+        (!found.is_empty()).then(|| trf("Still looking at the recordings in {dir}…", &[("dir", dir.clone())]))
+    } else {
+        (!unjudged.is_empty()).then(|| unjudged.iter().map(|u| unjudged_line(u, &dir, at)).collect::<Vec<_>>().join(" "))
+    };
     let with_pending = |sub: String| match &pending {
         Some(p) => format!("{sub} {p}"),
         None => sub,
@@ -1773,10 +1778,15 @@ mod tests {
                     let clean = found.is_empty() && unjudged.is_empty() && !scanning;
                     assert_eq!(sub == none, clean, "{unjudged:?} scanning {scanning} found {} → {t} / {sub}", found.len());
                     assert_eq!(t == tr("At most the last piece is lost"), clean, "{t}");
-                    if let (Some(u), false) = (unjudged.first(), scanning) {
-                        assert!(sub.contains(&unjudged_line(u, &folder.display().to_string(), "12:00:05")), "said: {sub}");
-                        assert!(sub.contains("12:00:05"), "when: {sub}");
+                    // every reason, with when (round 38: only the first was said)
+                    if !scanning {
+                        for u in unjudged {
+                            assert!(sub.contains(&unjudged_line(u, &folder.display().to_string(), "12:00:05")), "said {u:?}: {sub}");
+                        }
                     }
+                    // a scan under way with something found already: said to be still looking (round 38)
+                    let still = trf("Still looking at the recordings in {dir}…", &[("dir", folder.display().to_string())]);
+                    assert_eq!(sub.contains(&still), scanning && !found.is_empty(), "{sub}");
                 }
             }
         }
