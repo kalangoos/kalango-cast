@@ -838,6 +838,21 @@ enum Tell {
     Clip,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: on this thread, no thread can be made to finish a file (a process out of threads).
+    static NO_FINISHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A thread to finish a file on.
+fn spawn_finisher(work: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(test)]
+    if NO_FINISHER.with(std::cell::Cell::get) {
+        return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    std::thread::Builder::new().name("cast-finish".into()).spawn(work)
+}
+
 /// How many clips' ends `record.status` keeps saying.
 const CLIPS_KEPT: usize = 16;
 
@@ -1086,11 +1101,19 @@ impl Core {
                 .unwrap_or_else(|p| Err(if failed { String::new() } else { cast_capture::guard::panic_text(&*p) }));
             me.finished(id, path, tell, r, &d2);
         };
-        if let Err(e) = std::thread::Builder::new().name("cast-finish".into()).spawn(work) {
-            // no thread to finish it on: what it recorded is where the recovery finds it, and the person is told
-            let (path, failed) = lock(&self.finishing).iter().find(|f| f.id == id).map(|f| (f.path.clone(), f.error.clone())).unwrap_or_default();
-            let tell = failed.map_or(Tell::Stopped { notified: false }, |error| Tell::Failed { error });
-            self.finished(id, path, tell, Err(e.to_string()), &done);
+        if let Err(e) = spawn_finisher(work) {
+            // no thread to finish it on: what it recorded is where the recovery finds it, and the person is told, as
+            // what it is (round 36: a clip was told as a recording stopped)
+            let (path, failed, clip) =
+                lock(&self.finishing).iter().find(|f| f.id == id).map(|f| (f.path.clone(), f.error.clone(), f.clip)).unwrap_or_default();
+            let tell = match (clip, failed) {
+                (true, _) => Tell::Clip,
+                (false, Some(error)) => Tell::Failed { error },
+                (false, None) => Tell::Stopped { notified: false },
+            };
+            let why = trf("no thread could be made to finish it ({why})", &[("why", e.to_string())]);
+            let why = if clip { format!("{}: {why}", tr("The clip could not be saved")) } else { why };
+            self.finished(id, path, tell, Err(why), &done);
         }
         done
     }
@@ -3871,6 +3894,33 @@ mod tests {
         for text in [r["error"]["message"].as_str().unwrap().to_string(), said["error"].as_str().unwrap().to_string(), told] {
             assert!(text.contains(&plain) && !text.contains("os error"), "{text}");
         }
+    }
+
+    /// With no thread to finish a clip on, it is told as a clip that failed: `replay_failed`, never `recording_stopped`
+    /// (round 36); and a recording stopped with none is told as a recording that failed.
+    #[test]
+    fn with_no_thread_to_finish_on_each_is_told_as_what_it_is() {
+        let dir = std::env::temp_dir().join(format!("cast-rpc-no-thread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let clip = replay.2.display().to_string();
+        let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+        NO_FINISHER.with(|n| n.set(true));
+        let r = call(&d, "record.replay", json!({}));
+        assert!(r["error"]["message"].as_str().is_some_and(|m| m.starts_with(tr("The clip could not be saved"))), "{r}");
+        let stop = call(&d, "record.stop", json!({}));
+        NO_FINISHER.with(|n| n.set(false));
+        assert!(stop.get("error").is_some(), "{stop}");
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|e| matches!(e, Event::ReplayFailed { path, .. } if *path == clip)), "{log:?}");
+        assert!(!log.iter().any(|e| matches!(e, Event::RecordingStopped { path, .. } if *path == clip)), "{log:?}");
+        assert!(log.iter().any(|e| matches!(e, Event::RecordingFailed { .. })), "{log:?}");
+        drop(log);
+        assert_eq!(call(&d, "record.status", json!({}))["result"]["clips"][0]["saved"], false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A stopped recording whose file cannot be finished in the end is told as failed (round 35: no test said so).

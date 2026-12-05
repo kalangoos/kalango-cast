@@ -166,5 +166,6 @@
   "the folder is not empty": "a pasta não está vazia",
   "it is on another disk": "está em outro disco",
   "the connection was cut": "a conexão caiu",
-  "nothing answered the connection": "nada atendeu a conexão"
+  "nothing answered the connection": "nada atendeu a conexão",
+  "no thread could be made to finish it ({why})": "não foi possível criar um fio para terminá-lo ({why})"
 }
