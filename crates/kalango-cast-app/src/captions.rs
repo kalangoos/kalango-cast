@@ -76,11 +76,21 @@ const VOICE_THRESHOLD: f32 = 0.3;
 /// Speech at -18 dBFS is brought up by 7 to 10 dB and needs two answers; with the language pinned (round 17) Spanish
 /// there loses nothing, and 6, 9 or 12 dB here add invented captions (r12: 4 → 6).
 const BOOSTED_DB: f32 = 3.0;
-/// A stock phrase said clearly takes at most this much voice ("Muito obrigados.", "Thanks for watching.": 1.1 to 1.3 s,
-/// measured: docs/MODELO-VAD.md, round 17)…
-const SHORT_PHRASE_MS: u32 = 1600;
-/// …and the detector is sure of this share of it, in percent.
-const SHORT_PHRASE_SURE_SHARE: u32 = 80;
+/// A phrase said takes at least this much voice per syllable (fast speech, 7 a second: "Obrigado, obrigado." in
+/// 1.09 s; the power plug's sound the model heard as "Obrigado." twice took 0.48 s, 120 a syllable)…
+const SYLLABLE_MIN_MS: u32 = 130;
+/// …and each word at most this much per syllable, or [`WORD_MS`] (a long one-syllable word, slowly: "Thanks", "Bye"),
+/// whichever is more, with [`WORD_GAP_MS`] between words and [`PHRASE_PAUSE_MS`] around them.
+const SYLLABLE_MAX_MS: u32 = 250;
+const WORD_MS: u32 = 550;
+const WORD_GAP_MS: u32 = 300;
+const PHRASE_PAUSE_MS: u32 = 600;
+/// Of a phrase said clearly the detector is sure of all of its voice but this much (its ramp at the start and the end:
+/// most of a one-syllable word)…
+const SURE_RAMP_MS: u32 = 250;
+/// …or this share of it, in percent, when that is more (the pauses between the repetitions of a long phrase: "Thanks, thanks, thanks." slowly, 15% unsure).
+const UNSURE_SHARE: u32 = 18;
+
 /// Speech the detector is sure of for this long (and not brought up by the gain) is clearly speech: three quarters of
 /// the piece (with 1 s, a TV through a wall, loud, passed on one answer).
 const SAFE_SURE_MS: u32 = 3000;
@@ -387,29 +397,41 @@ fn words_of(t: &str) -> Vec<String> {
     t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
+/// The syllables of `t`: in each word, each run of vowels (a "y" after the first letter is one), at least one a word
+/// ("Obrigado" 4, "gracias" 2, "thank you" 2, "bye" 1, "muito" 2).
+fn syllables(t: &str) -> u32 {
+    words_of(t)
+        .iter()
+        .map(|w| {
+            let vowel = |(i, c): (usize, char)| "aeiouáéíóúâêôãõàü".contains(c) || (c == 'y' && i > 0);
+            let flags: Vec<bool> = w.chars().enumerate().map(vowel).collect();
+            let runs = flags.iter().enumerate().filter(|(i, v)| **v && (*i == 0 || !flags[i - 1])).count() as u32;
+            runs.max(1)
+        })
+        .sum()
+}
+
 /// Whether `t` is, alone, one of the answers the model writes out of sounds ([`OUT_OF_SOUNDS`]), in any of its forms
 /// ([`stock_form`]): "Obrigados.", "Muito obrigada!", "THANK YOU", "Thank you very much.", "Tchau, tchau.".
 fn stock_phrase(t: &str) -> bool {
     OUT_OF_SOUNDS.contains(&stock_form(t).as_str())
 }
 
-/// One form for the ways a stock phrase is written: its words in lower case, the plural and the feminine of
-/// "obrigado" folded ([`FOLDED`]), the words that only make it stronger left out ([`STRONGER`]: all of them when that
-/// is all there is), and a word said twice in a row once.
+/// One form for the ways a stock phrase is written: its words in lower case, the plural and the feminine folded
+/// ([`FOLDED`]), the words that only make it stronger left out ([`STRONGER`]: all of them when that is all there is),
+/// and a phrase said over and over once ("Thank you, thank you.", "Gracias, gracias, gracias.", "Muito obrigado, muito
+/// obrigado.").
 fn stock_form(t: &str) -> String {
     let words: Vec<String> = words_of(t).into_iter().map(|w| FOLDED.iter().find(|(f, _)| *f == w).map_or(w, |(_, to)| (*to).to_string())).collect();
     let plain: Vec<&String> = words.iter().filter(|w| !STRONGER.contains(&w.as_str())).collect();
-    let mut form: Vec<&str> = Vec::new();
-    for w in if plain.is_empty() { words.iter().collect() } else { plain } {
-        if form.last() != Some(&w.as_str()) {
-            form.push(w);
-        }
-    }
-    form.join(" ")
+    let plain = if plain.is_empty() { words.iter().collect() } else { plain };
+    // the shortest run of words the whole is that run over and over
+    let unit = (1..=plain.len()).find(|n| plain.len() % n == 0 && plain.chunks(*n).all(|c| c == &plain[..*n])).unwrap_or(plain.len());
+    plain[..unit].iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" ")
 }
 
 /// The forms of a word folded into one ([`stock_form`]).
-const FOLDED: [(&str, &str); 3] = [("obrigada", "obrigado"), ("obrigados", "obrigado"), ("obrigadas", "obrigado")];
+const FOLDED: [(&str, &str); 4] = [("obrigada", "obrigado"), ("obrigados", "obrigado"), ("obrigadas", "obrigado"), ("valeus", "valeu")];
 /// Words that only make a stock phrase stronger ("Muito obrigado.", "Thank you so much.", "Thanks a lot.", "Muchas
 /// gracias.").
 const STRONGER: [&str; 9] = ["muito", "muitíssimo", "very", "much", "so", "a", "lot", "muchas", "muchísimas"];
@@ -482,13 +504,30 @@ impl Hearing {
         !self.boosted && self.sure_ms >= SAFE_SURE_MS
     }
 
-    /// A short phrase said clearly ("Obrigado.", "Thank you.", "Gracias." alone): the detector was sure of most of the
-    /// voice it heard ([`SHORT_PHRASE_SURE_SHARE`]), and that voice is no longer than such a phrase takes
-    /// ([`SHORT_PHRASE_MS`]). What the model makes a stock phrase out of is either a voice the detector is not sure of
-    /// (through a wall, muffled, vocoded: 0 to 70% sure) or a long one (a crowd, music, a sentence it did not make
-    /// out: 2 to 4 s).
-    pub fn says_a_short_phrase_clearly(&self) -> bool {
-        self.voice_ms > 0 && self.voice_ms <= SHORT_PHRASE_MS && self.sure_ms * 100 >= self.voice_ms * SHORT_PHRASE_SURE_SHARE
+    /// The voice heard fits the words of `text`: no shorter than [`SYLLABLE_MIN_MS`] a syllable, and not longer than
+    /// they take ([`Hearing::outlasts`]).
+    pub fn fits(&self, text: &str) -> bool {
+        self.voice_ms >= SYLLABLE_MIN_MS * syllables(text) && !self.outlasts(text)
+    }
+
+    /// The voice heard is longer than the words of `text` take, slowly said: each word its syllables at
+    /// [`SYLLABLE_MAX_MS`] or [`WORD_MS`], whichever is more, [`WORD_GAP_MS`] between words, [`PHRASE_PAUSE_MS`]
+    /// around them.
+    pub fn outlasts(&self, text: &str) -> bool {
+        let words = words_of(text);
+        let take: u32 = words.iter().map(|w| (SYLLABLE_MAX_MS * syllables(w)).max(WORD_MS)).sum();
+        let gaps = WORD_GAP_MS * (words.len() as u32).saturating_sub(1);
+        self.voice_ms > PHRASE_PAUSE_MS + take + gaps
+    }
+
+    /// The words of `text` said clearly ("Obrigado.", "Thank you, thank you.", "Gracias, gracias, gracias." alone): a
+    /// voice that fits them ([`Hearing::fits`]), and the detector sure of all of it but its ramp ([`SURE_RAMP_MS`]) or
+    /// [`UNSURE_SHARE`] of it. What the model makes a stock phrase out of is a voice the detector is not sure of
+    /// (through a wall, muffled, vocoded), one too long for it (a crowd, music, a sentence it did not make out), or one
+    /// too short (a chime).
+    pub fn says_clearly(&self, text: &str) -> bool {
+        let unsure = SURE_RAMP_MS.max(self.voice_ms * UNSURE_SHARE / 100);
+        self.sure_ms > 0 && self.voice_ms <= self.sure_ms + unsure && self.fits(text)
     }
 }
 
@@ -625,6 +664,10 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     if words.is_empty() || (words.len() <= 2 && !heard.is_sure()) {
         return true;
     }
+    // a stock phrase (said once or over and over) is judged by how clearly it was said, never by its repetitions
+    if stock_phrase(text) {
+        return !heard.says_clearly(text);
+    }
     if repeats_a_phrase(&words) {
         return true;
     }
@@ -639,9 +682,6 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     }
     let is = |list: &[&str], w: &String| list.contains(&w.as_str());
     if words.iter().all(|w| is(&HESITATIONS, w) || is(&WITH_HESITATIONS, w)) && words.iter().any(|w| is(&HESITATIONS, w)) {
-        return true;
-    }
-    if stock_phrase(text) && !heard.says_a_short_phrase_clearly() {
         return true;
     }
     words.len() as u64 * 1000 > 1000 + u64::from(heard.voice_ms) * u64::from(WORDS_PER_S)
@@ -2601,18 +2641,25 @@ mod tests {
             assert!(!looks_made_up(t, SURE), "said, and the detector was sure: {t}");
             assert!(looks_made_up(t, UNSURE), "a short answer where it was not sure: {t}");
         }
-        // the answers the model writes out of sounds: alone, only when said clearly — a voice as long as such a phrase,
-        // the detector sure of most of it ("Obrigado." at -6 or -18 dBFS: 0.77 to 0.83 s of voice, 92% sure). Not out of
-        // a voice it was not sure of (muffled speech, through a wall: "Obrigado." two and three times), nor out of a
-        // long one (a crowd: a lone "Obrigada." out of 3.9 s; 2 s of sure speech of 2.2 s is a sentence, not "Thank you.")
+        // the answers the model writes out of sounds: alone, only when said clearly — a voice that fits its syllables,
+        // the detector sure of all of it but its ramp ("Obrigado." at -6 or -18 dBFS: 0.77 to 0.83 s of voice, 92%
+        // sure). Not out of a voice it was not sure of (muffled speech, through a wall: "Obrigado." two and three times),
+        // nor out of a long one (a crowd: a lone "Obrigada." out of 3.9 s; 2 s of sure speech of 2.2 s is a sentence,
+        // not "Thank you."), nor out of one too short for it (14 syllables in 0.8 s)
         let said = Hearing { speech_ms: 832, sure_ms: 768, voice_ms: 832, boosted: false };
         let crowd = Hearing { speech_ms: 3904, sure_ms: 3392, voice_ms: 3904, boosted: false };
         let muffled = Hearing { speech_ms: 1700, sure_ms: 990, voice_ms: 1700, boosted: true };
-        for t in ["Obrigado.", "Thank you.", "Legendas pela comunidade Amara.org"] {
+        for t in ["Obrigado.", "Thank you."] {
             assert!(!looks_made_up(t, said), "clearly said: {t}");
             assert!(!looks_made_up(t, Hearing { boosted: true, ..said }), "said clearly at -18 dBFS (brought up): the second answer judges it: {t}");
             assert!(looks_made_up(t, SURE) && looks_made_up(t, UNSURE) && looks_made_up(t, crowd) && looks_made_up(t, muffled), "{t}");
         }
+        let amara = "Legendas pela comunidade Amara.org";
+        assert!(looks_made_up(amara, said) && looks_made_up(amara, UNSURE) && looks_made_up(amara, muffled), "{amara}");
+        assert!(
+            !looks_made_up(amara, Hearing { speech_ms: 2600, sure_ms: 2500, voice_ms: 2700, boosted: false }),
+            "said clearly: 2.7 s for 14 syllables"
+        );
         assert!(!looks_made_up("Obrigado a todos por virem", SURE), "in a sentence, as any other");
         for t in ["E aí, tudo bem?", "Hoje eu vou mostrar a horta", "Uh, acho que sim", "Às 10h eu gravo o episódio 3", "A música de hoje é minha"]
         {
@@ -2638,7 +2685,7 @@ mod tests {
         assert!(!looks_made_up("o arquivo RKA4JL está pronto", SURE) && !looks_made_up("MP3 e H264", SURE), "{}", "short codes");
         // what the model writes out of a sound: a charger's chime gave 0,8 s sure of 1,06 s (76%)
         let chime = Hearing { speech_ms: 1056, sure_ms: 800, voice_ms: 1056, boosted: false };
-        for t in ["Obrigado.", "Thank you.", "Legendas pela comunidade Amara.org"] {
+        for t in ["Obrigado.", "Thank you."] {
             assert!(looks_made_up(t, chime), "{t}");
             assert!(looks_made_up(t, all), "a lone stock phrase out of 4 s of voice: {t}");
         }
@@ -2661,6 +2708,44 @@ mod tests {
         assert_eq!(h.text, None);
         let h = process_piece(&speech(), said, None, "pt", |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
         assert_eq!(h.text.as_deref(), Some("Obrigado."));
+    }
+
+    /// Every stock phrase (pt, en, es) alone, twice and three times, slow, normal and fast, as the real model wrote it
+    /// and the detector heard it (tests-data/frases-de-sons.tsv, measured: tts18): said clearly it is a caption — "Muito
+    /// obrigado, muito obrigado." (2 s), "Gracias, gracias, gracias.", "Bye, bye, bye." used to be made up —; muffled
+    /// where the detector was not sure of it, it is not. And the same phrase from a crowd (3.9 s of voice) or a chime
+    /// (0.4 s) is not.
+    #[test]
+    fn every_stock_phrase_said_clearly_is_a_caption_and_one_heard_unsurely_is_not() {
+        let data = include_str!("../tests-data/frases-de-sons.tsv");
+        let (mut said, mut made, mut wrong) = (0, 0, Vec::new());
+        for line in data.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let n = |i: usize| f[i].parse::<u32>().unwrap();
+            let heard = Hearing { speech_ms: n(4), sure_ms: n(5), voice_ms: n(6), boosted: f[7] == "1" };
+            assert!(stock_phrase(f[3]), "a stock phrase: {}", f[3]);
+            let expected = f[1] == "made";
+            if looks_made_up(f[3], heard) != expected {
+                wrong.push(line.to_string());
+            }
+            if expected {
+                made += 1;
+            } else {
+                said += 1;
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), said + made, wrong.join("\n"));
+        assert!(said >= 300 && made >= 40, "{said} said, {made} made");
+        // a crowd's 3.9 s of voice holds no lone "Obrigada." (it does hold "Muito obrigado, muito obrigado.": 12
+        // syllables, said slowly in 2.4 s); a chime's 0.4 s holds no stock phrase at all
+        let crowd = Hearing { speech_ms: 3904, sure_ms: 3392, voice_ms: 3904, boosted: false };
+        let chime = Hearing { speech_ms: 400, sure_ms: 380, voice_ms: 400, boosted: false };
+        for t in ["Obrigada.", "Gracias.", "Thank you.", "Bye."] {
+            assert!(looks_made_up(t, crowd), "{t}");
+        }
+        for t in ["Obrigado.", "Muito obrigado, muito obrigado.", "Gracias, gracias, gracias.", "Thank you, thank you."] {
+            assert!(looks_made_up(t, chime), "{t}");
+        }
     }
 
     /// A stock phrase is one in any of the ways it is written: plural, feminine, case, punctuation, a stronger word, a

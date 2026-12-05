@@ -1,0 +1,474 @@
+# The stock phrases (in any form, alone or said over and over) as the real model wrote them and as the detector heard
+# them (tts18: Kokoro, pt/en/es, two voices, alone/twice/three times, slow/normal/fast; said clearly at -12 and -24 dBFS,
+# or muffled through a wall or behind a door where the detector was not sure of it): language, said|made, how,
+# the answer, speech_ms, sure_ms, voice_ms, boosted. A said one is a caption; a made one (muffled, unsure) is not.
+# (Left out: said ones the detector was sure of none of — a short answer is never a caption then — and muffled ones it
+# was sure of: the rule cannot tell those from said, a documented limit.)
+pt	said	clear_m12 r1 s100	Obrigados.	896	768	896	0
+pt	said	clear_m12 r1 s125	Obrigado.	608	544	608	0
+pt	said	clear_m12 r2 s100	Obrigado, obrigado.	1536	1440	1568	0
+pt	said	clear_m12 r2 s125	Obrigado, obrigado.	1088	1056	1088	1
+pt	said	clear_m12 r2 s80	Obrigado, obrigados.	1888	1824	1888	0
+pt	said	clear_m12 r3 s100	Obrigado, obrigado, obrigado.	1984	1952	1984	0
+pt	said	clear_m12 r3 s125	Obrigado, obrigado, obrigado.	1600	1536	1664	1
+pt	said	clear_m12 r3 s80	Obrigado, obrigado, obrigado.	2624	2560	2624	0
+pt	said	clear_m12 r1 s100	Obrigadas.	896	832	896	0
+pt	said	clear_m12 r1 s125	Obrigada.	672	640	672	1
+pt	said	clear_m12 r1 s80	Obrigadas.	1088	1056	1152	0
+pt	said	clear_m12 r2 s100	Obrigada, obrigadas.	1536	1472	1536	0
+pt	said	clear_m12 r2 s125	Obrigada, obrigada.	1152	1088	1152	1
+pt	said	clear_m12 r2 s80	Obrigada, obrigadas.	1920	1824	1920	0
+pt	said	clear_m12 r3 s100	Obrigada, obrigada, obrigada.	2112	2048	2112	0
+pt	said	clear_m12 r3 s125	Obrigada, obrigada, obrigada.	1664	1600	1664	1
+pt	said	clear_m12 r3 s80	Obrigada, obrigada, obrigada.	2688	2592	2688	0
+pt	said	clear_m12 r1 s100	Muito obrigado.	1152	1088	1152	1
+pt	said	clear_m12 r1 s125	Muito obrigado.	896	864	928	1
+pt	said	clear_m12 r1 s80	Muito obrigados.	1504	1344	1504	0
+pt	said	clear_m12 r2 s100	Muito obrigado, muito obrigado.	2080	2048	2080	1
+pt	said	clear_m12 r2 s125	Muito obrigado, muito obrigado.	1696	1632	1696	1
+pt	said	clear_m12 r2 s80	Muito obrigado, muito obrigado.	2560	2496	2560	0
+pt	said	clear_m12 r1 s100	Valeu!	544	480	544	0
+pt	said	clear_m12 r1 s125	Valeu!	480	448	480	0
+pt	said	clear_m12 r1 s80	Valeu!	704	640	736	1
+pt	said	clear_m12 r2 s100	Valeu, valeu!	960	928	992	0
+pt	said	clear_m12 r2 s80	Valeu, valeu!	1248	1184	1248	0
+pt	said	clear_m12 r3 s100	Valeus, valeus, valeus!	1280	1280	1312	1
+pt	said	clear_m12 r3 s125	Valeu, valeu, valeu!	1056	1056	1056	1
+pt	said	clear_m12 r3 s80	Valeu, valeu, valeu!	1632	1632	1664	1
+pt	said	clear_m12 r1 s100	Tchau.	448	384	448	0
+pt	said	clear_m12 r1 s125	Tchau.	416	352	416	0
+pt	said	clear_m12 r1 s80	Tchau.	544	448	576	1
+pt	said	clear_m12 r2 s100	Tchau, tchau!	768	736	768	0
+pt	said	clear_m12 r2 s125	Tchau, tchau!	640	608	640	1
+pt	said	clear_m12 r2 s80	Tchau, tchau.	1056	960	1056	0
+pt	said	clear_m12 r3 s100	Tchau, tchau, tchau.	1024	992	1024	0
+pt	said	clear_m12 r3 s125	Tchau, tchau, tchau.	864	864	864	1
+pt	said	clear_m12 r3 s80	Tchau, tchau, tchau.	1408	1376	1408	0
+pt	said	clear_m12 r1 s100	Obrigado.	800	768	832	0
+pt	said	clear_m12 r1 s125	Obrigado.	640	640	672	1
+pt	said	clear_m12 r1 s80	Muito obrigado.	1024	1024	1056	0
+pt	said	clear_m12 r2 s100	Obrigado, obrigados.	1472	1408	1472	0
+pt	said	clear_m12 r2 s125	Obrigado, obrigado.	1088	992	1120	1
+pt	said	clear_m12 r2 s80	Obrigado, obrigados.	1888	1824	1888	0
+pt	said	clear_m12 r3 s100	Obrigado, obrigado, obrigado.	2016	1952	2016	0
+pt	said	clear_m12 r3 s125	Obrigado, obrigado, obrigado.	1600	1536	1600	1
+pt	said	clear_m12 r3 s80	Obrigado, obrigado, obrigado.	2624	2592	2624	0
+pt	said	clear_m12 r1 s100	Obrigada.	928	864	928	0
+pt	said	clear_m12 r1 s125	Obrigada.	640	544	640	1
+pt	said	clear_m12 r2 s100	Obrigada, obrigadas.	1472	1440	1504	0
+pt	said	clear_m12 r2 s125	Obrigada, obrigada.	1120	1056	1152	1
+pt	said	clear_m12 r3 s100	Obrigada, obrigada, obrigada.	2144	2080	2144	0
+pt	said	clear_m12 r3 s125	Obrigada, obrigada, obrigada.	1696	1600	1696	1
+pt	said	clear_m12 r1 s100	Muito obrigado.	1120	1088	1120	0
+pt	said	clear_m12 r1 s125	Muito obrigado.	896	832	896	1
+pt	said	clear_m12 r1 s80	Muito obrigados.	1440	1312	1440	1
+pt	said	clear_m12 r2 s100	Muito obrigado, muito obrigado.	1952	1888	1952	1
+pt	said	clear_m12 r2 s125	Muito obrigado, muito obrigado.	1664	1600	1664	1
+pt	said	clear_m12 r2 s80	Muito obrigado, muito obrigado.	2496	2432	2496	1
+pt	said	clear_m12 r1 s100	Valeu!	544	480	544	0
+pt	said	clear_m12 r1 s125	Valeu!	512	448	512	0
+pt	said	clear_m12 r1 s80	Valeu!	768	704	768	1
+pt	said	clear_m12 r2 s100	Valeus, valeu!	960	896	960	0
+pt	said	clear_m12 r2 s125	Valeu, valeu!	736	736	736	0
+pt	said	clear_m12 r2 s80	Valeus, valeus!	1344	1248	1344	0
+pt	said	clear_m12 r3 s100	Valeu, valeu, valeu.	1280	1248	1280	0
+pt	said	clear_m12 r3 s125	Valeu, valeu, valeu!	1088	1056	1088	1
+pt	said	clear_m12 r3 s80	Valeus, valeus, valeu!	1632	1568	1632	1
+pt	said	clear_m12 r1 s100	Tchau.	448	416	448	0
+pt	said	clear_m12 r1 s125	Tchau.	384	320	384	1
+pt	said	clear_m12 r2 s100	Tchau, tchau.	768	704	768	1
+pt	said	clear_m12 r2 s125	Tchau, tchau.	640	608	640	1
+pt	said	clear_m12 r2 s80	Tchau, tchau.	992	928	1024	1
+pt	said	clear_m12 r3 s100	Tchau, tchau, tchau.	1088	1056	1088	1
+pt	said	clear_m12 r3 s125	Tchau, tchau, tchau.	896	864	896	0
+pt	said	clear_m24 r1 s100	Obrigado.	896	832	928	1
+pt	said	clear_m24 r1 s125	Obrigado.	640	544	640	1
+pt	said	clear_m24 r1 s80	Muito obrigado.	1088	1024	1120	1
+pt	said	clear_m24 r2 s100	Obrigado, obrigado.	1600	1504	1600	1
+pt	said	clear_m24 r2 s125	Obrigado, obrigado.	1120	1056	1120	1
+pt	said	clear_m24 r2 s80	Obrigado, obrigados.	1920	1856	1920	1
+pt	said	clear_m24 r3 s100	Obrigado, obrigado, obrigado.	2048	1984	2080	1
+pt	said	clear_m24 r3 s125	Obrigado, obrigado, obrigado.	1600	1536	1696	1
+pt	said	clear_m24 r3 s80	Obrigado, obrigado, obrigado.	2624	2560	2624	1
+pt	said	clear_m24 r1 s100	Obrigadas.	928	832	928	1
+pt	said	clear_m24 r1 s125	Obrigada.	704	640	736	1
+pt	said	clear_m24 r1 s80	Obrigadas.	1120	1056	1120	1
+pt	said	clear_m24 r2 s100	Obrigada, obrigada.	1568	1504	1568	1
+pt	said	clear_m24 r2 s125	Obrigada, obrigada.	1152	1088	1152	1
+pt	said	clear_m24 r2 s80	Obrigada, obrigadas.	1952	1856	1952	1
+pt	said	clear_m24 r3 s100	Obrigada, obrigada, obrigada.	2112	2016	2112	1
+pt	said	clear_m24 r3 s125	Obrigada, obrigada, obrigada.	1696	1600	1696	1
+pt	said	clear_m24 r3 s80	Obrigada, obrigada, obrigada.	2752	2656	2752	1
+pt	said	clear_m24 r1 s100	Muito obrigado.	1152	1088	1152	1
+pt	said	clear_m24 r1 s125	Muito obrigado.	896	896	928	1
+pt	said	clear_m24 r1 s80	Muito obrigados.	1504	1408	1504	1
+pt	said	clear_m24 r2 s100	Muito obrigado, muito obrigado.	2080	2048	2112	1
+pt	said	clear_m24 r2 s125	Muito obrigado, muito obrigado.	1696	1632	1728	1
+pt	said	clear_m24 r2 s80	Muito obrigado, muito obrigado.	2560	2496	2560	1
+pt	said	clear_m24 r1 s100	Valeu!	544	512	544	1
+pt	said	clear_m24 r1 s125	Valeu!	448	416	448	1
+pt	said	clear_m24 r1 s80	Valeu!	736	608	736	1
+pt	said	clear_m24 r2 s100	Valeu, valeu!	928	896	960	1
+pt	said	clear_m24 r2 s80	Valeu, valeu!	1248	1216	1248	1
+pt	said	clear_m24 r3 s100	Valeus, valeus, valeus!	1280	1248	1312	1
+pt	said	clear_m24 r3 s125	Valeu, valeu, valeu.	1056	992	1056	1
+pt	said	clear_m24 r3 s80	Valeus, valeus, valeu!	1664	1632	1664	1
+pt	said	clear_m24 r1 s100	Tchau.	448	384	448	1
+pt	said	clear_m24 r1 s125	Tchau.	416	352	416	1
+pt	said	clear_m24 r1 s80	Tchau.	576	480	576	1
+pt	said	clear_m24 r2 s100	Tchau, tchau!	800	736	800	1
+pt	said	clear_m24 r2 s125	Tchau, tchau!	640	608	672	1
+pt	said	clear_m24 r3 s100	Tchau, tchau, tchau.	1088	1024	1088	1
+pt	said	clear_m24 r3 s125	Tchau, tchau, tchau.	896	832	896	1
+pt	said	clear_m24 r3 s80	Tchau, tchau, tchau.	1408	1344	1408	1
+pt	said	clear_m24 r1 s100	Obrigado.	832	768	832	1
+pt	said	clear_m24 r1 s125	Obrigado.	640	576	640	1
+pt	said	clear_m24 r1 s80	Obrigado.	1024	1024	1056	1
+pt	said	clear_m24 r2 s100	Obrigado, obrigados.	1472	1408	1504	1
+pt	said	clear_m24 r2 s125	Obrigado, obrigado.	1088	1024	1152	1
+pt	said	clear_m24 r2 s80	Obrigado, obrigados.	1920	1888	1920	1
+pt	said	clear_m24 r3 s100	Obrigado, obrigado, obrigado.	2016	1920	2016	1
+pt	said	clear_m24 r3 s125	Obrigado, obrigado, obrigado.	1632	1536	1632	1
+pt	said	clear_m24 r3 s80	Obrigado, obrigado, obrigado.	2592	2560	2624	1
+pt	said	clear_m24 r1 s100	Obrigada.	960	864	960	1
+pt	said	clear_m24 r1 s125	Obrigada.	640	544	640	1
+pt	said	clear_m24 r2 s100	Obrigada, obrigadas.	1472	1440	1504	1
+pt	said	clear_m24 r2 s125	Obrigada, obrigada.	1120	1088	1152	1
+pt	said	clear_m24 r3 s100	Obrigada, obrigada, obrigada.	2144	2048	2176	1
+pt	said	clear_m24 r3 s125	Obrigada, obrigada, obrigada.	1696	1632	1696	1
+pt	said	clear_m24 r1 s100	Muito obrigado.	1152	1088	1152	1
+pt	said	clear_m24 r1 s125	Muito obrigado.	928	832	928	1
+pt	said	clear_m24 r1 s80	Muito obrigados.	1440	1216	1440	1
+pt	said	clear_m24 r2 s100	Muito obrigado, muito obrigado.	1952	1920	1952	1
+pt	said	clear_m24 r2 s125	Muito obrigado, muito obrigado.	1632	1568	1664	1
+pt	said	clear_m24 r2 s80	Muito obrigado, muito obrigado.	2464	2432	2496	1
+pt	said	clear_m24 r1 s100	Valeu!	544	512	544	1
+pt	said	clear_m24 r1 s125	Valeu!	512	416	512	1
+pt	said	clear_m24 r1 s80	Valeu!	768	704	768	1
+pt	said	clear_m24 r2 s100	Valeus, valeu!	960	896	960	1
+pt	said	clear_m24 r2 s125	Valeu, valeu!	736	736	768	1
+pt	said	clear_m24 r2 s80	Valeus, valeus!	1344	1216	1344	1
+pt	said	clear_m24 r3 s100	Valeus, valeus, valeu!	1280	1248	1312	1
+pt	said	clear_m24 r3 s125	Valeu, valeu, valeu.	1088	1024	1088	1
+pt	said	clear_m24 r3 s80	Valeus, valeus, valeu!	1632	1568	1632	1
+pt	said	clear_m24 r1 s100	Tchau.	448	416	448	1
+pt	said	clear_m24 r1 s125	Tchau.	416	352	416	1
+pt	said	clear_m24 r2 s100	Tchau, tchau!	768	736	800	1
+pt	said	clear_m24 r2 s125	Tchau, tchau!	640	608	640	1
+pt	said	clear_m24 r3 s100	Tchau, tchau, tchau.	1088	1024	1120	1
+pt	said	clear_m24 r3 s125	Tchau, tchau, tchau.	896	864	896	1
+pt	made	muf_door r1 s100	Obrigada.	832	0	864	1
+pt	made	muf_door r1 s80	Obrigado.	256	0	928	1
+pt	made	muf_door r2 s100	Obrigada, obrigada.	1120	0	1376	1
+pt	made	muf_door r2 s125	Obrigada, obrigada.	1120	0	1120	1
+pt	made	muf_door r3 s100	Obrigada, obrigada, obrigada.	1984	864	2048	1
+pt	made	muf_door r3 s125	Obrigado, obrigado, obrigado.	1536	0	1600	1
+pt	made	muf_door r3 s80	Obrigada, obrigada, obrigada.	2176	544	2624	1
+pt	made	muf_door r1 s100	Muito obrigado.	416	0	832	1
+pt	made	muf_door r1 s125	Obrigada.	672	256	704	1
+pt	made	muf_door r1 s80	Obrigada.	512	0	960	1
+pt	made	muf_door r2 s100	Obrigada, obrigada.	1184	608	1408	1
+pt	made	muf_door r2 s125	Obrigada, obrigada.	1056	0	1184	1
+pt	made	muf_door r3 s100	Obrigada, obrigada, obrigada.	1856	608	2080	1
+pt	made	muf_door r3 s80	Obrigada, obrigada, obrigada.	480	0	1120	1
+pt	made	muf_door r1 s80	Muito obrigada.	992	0	1376	1
+pt	made	muf_door r2 s100	Muito obrigado, muito obrigado.	1664	0	2016	1
+pt	made	muf_door r2 s125	Muito obrigada, muito obrigada.	1600	1056	1632	1
+pt	made	muf_door r2 s80	Muito obrigado, muito obrigado.	2464	2016	2464	1
+pt	made	muf_wall r2 s100	Obrigado.	1440	352	1440	1
+pt	made	muf_wall r2 s125	Obrigado.	1120	288	1120	1
+pt	made	muf_wall r3 s100	Obrigado.	1952	1024	2016	1
+pt	made	muf_wall r3 s125	Obrigado.	1056	416	1536	1
+pt	made	muf_wall r1 s100	Obrigado.	896	0	896	1
+pt	made	muf_wall r2 s100	Obrigado.	1472	832	1504	1
+pt	made	muf_wall r3 s125	Obrigado.	1664	1088	1664	1
+pt	made	muf_wall r1 s100	Obrigada.	928	0	928	1
+pt	made	muf_wall r1 s80	Obrigado.	256	0	1056	1
+pt	made	muf_wall r2 s100	Obrigado.	768	0	1376	1
+pt	made	muf_wall r2 s125	Obrigado.	1152	0	1184	1
+pt	made	muf_wall r3 s100	Obrigada.	928	0	1824	1
+pt	made	muf_wall r3 s125	Obrigado.	1152	0	1664	1
+pt	made	muf_wall r2 s125	Obrigado.	608	0	1184	1
+pt	made	muf_wall r2 s80	Obrigado.	1824	416	1856	1
+pt	made	muf_wall r3 s100	Obrigada.	1888	0	2016	1
+pt	made	muf_wall r3 s125	Obrigado.	640	0	1632	1
+pt	made	muf_wall r1 s100	Muito obrigado.	960	0	992	1
+pt	made	muf_wall r1 s125	Muito obrigado.	352	0	576	1
+pt	made	muf_wall r2 s125	Muito obrigado.	736	0	1568	1
+en	said	clear_m12 r1 s100	Thank you.	768	736	768	0
+en	said	clear_m12 r1 s125	Thank you.	640	576	672	0
+en	said	clear_m12 r1 s80	Thank you.	928	896	928	0
+en	said	clear_m12 r2 s100	Thank you, thank you.	1344	1344	1376	0
+en	said	clear_m12 r2 s125	Thank you, thank you.	1152	1088	1152	0
+en	said	clear_m12 r2 s80	Thank you, thank you.	1760	1632	1760	0
+en	said	clear_m12 r1 s100	Thanks.	608	576	608	0
+en	said	clear_m12 r1 s125	Thanks.	480	448	480	0
+en	said	clear_m12 r1 s80	Thanks.	800	768	832	0
+en	said	clear_m12 r2 s100	Thanks, thanks.	1088	992	1088	0
+en	said	clear_m12 r2 s125	Thanks, thanks.	896	800	896	0
+en	said	clear_m12 r2 s80	Thanks, thanks.	1376	1280	1408	0
+en	said	clear_m12 r3 s100	Thanks, thanks, thanks.	1568	1440	1568	0
+en	said	clear_m12 r3 s125	Thanks, thanks, thanks.	1312	1248	1312	0
+en	said	clear_m12 r3 s80	Thanks, thanks, thanks.	1984	1792	2112	0
+en	said	clear_m12 r1 s100	Thank you so much.	1248	1152	1248	0
+en	said	clear_m12 r1 s125	Thank you so much.	1056	992	1056	0
+en	said	clear_m12 r1 s80	Thank you so much.	1632	1600	1696	0
+en	said	clear_m12 r2 s100	Thank you so much. Thank you so much.	2240	2144	2464	0
+en	said	clear_m12 r2 s125	Thank you so much. Thank you so much.	1856	1728	1984	0
+en	said	clear_m12 r2 s80	Thank you so much. Thank you so much.	2752	2688	3072	0
+en	said	clear_m12 r1 s100	Bye.	672	576	672	0
+en	said	clear_m12 r1 s125	Bye.	512	512	544	0
+en	said	clear_m12 r1 s80	Bye.	864	800	864	0
+en	said	clear_m12 r2 s100	Bye bye.	1024	960	1024	0
+en	said	clear_m12 r2 s125	Bye bye.	704	608	800	0
+en	said	clear_m12 r2 s80	Bye, bye.	1344	1248	1344	0
+en	said	clear_m12 r3 s125	A bye bye.	1056	960	1056	0
+en	said	clear_m12 r1 s100	Thanks for watching.	1216	1216	1248	0
+en	said	clear_m12 r1 s125	Thanks for watching.	1120	1056	1120	0
+en	said	clear_m12 r1 s80	Thanks for watching.	1600	1600	1664	0
+en	said	clear_m12 r2 s100	Thanks for watching. Thanks for watching.	2336	2272	2528	0
+en	said	clear_m12 r2 s125	Thanks for watching. Thanks for watching.	1888	1824	2016	0
+en	said	clear_m12 r2 s80	Thanks for watching. Thanks for watching.	2816	2784	3104	0
+en	said	clear_m12 r1 s100	Thank you.	576	576	576	0
+en	said	clear_m12 r1 s125	Thank you.	544	480	544	0
+en	said	clear_m12 r1 s80	A thank you.	864	736	864	0
+en	said	clear_m12 r2 s125	Thank you, thank you.	992	960	992	0
+en	said	clear_m12 r2 s80	Thank you, thank you.	1408	1248	1440	0
+en	said	clear_m12 r1 s100	Thanks.	544	480	544	0
+en	said	clear_m12 r1 s125	Thanks.	448	416	448	0
+en	said	clear_m12 r1 s80	Thanks.	768	704	768	0
+en	said	clear_m12 r2 s100	Thanks, thanks.	896	832	896	0
+en	said	clear_m12 r2 s125	Thanks, thanks.	800	704	800	0
+en	said	clear_m12 r2 s80	Thanks, thanks.	1280	1120	1280	0
+en	said	clear_m12 r3 s100	Thanks, thanks, thanks.	1248	1216	1248	0
+en	said	clear_m12 r3 s125	Thanks, thanks, thanks.	1056	992	1056	0
+en	said	clear_m12 r3 s80	Thanks, thanks, thanks.	1600	1376	1600	0
+en	said	clear_m12 r1 s100	Thank you so much.	992	960	992	0
+en	said	clear_m12 r1 s125	Thank you so much.	864	832	864	0
+en	said	clear_m12 r1 s80	Thank you so much.	1216	1184	1216	0
+en	said	clear_m12 r2 s100	Thank you so much. Thank you so much.	1664	1568	1792	0
+en	said	clear_m12 r2 s125	Thank you so much, thank you so much.	1440	1440	1536	0
+en	said	clear_m12 r2 s80	Thank you so much. Thank you so much.	2176	2048	2432	0
+en	said	clear_m12 r1 s100	Bye.	480	448	544	0
+en	said	clear_m12 r1 s80	Bye.	640	544	640	0
+en	said	clear_m12 r2 s100	Bye bye.	704	576	704	0
+en	said	clear_m12 r2 s125	Bye bye.	576	448	576	1
+en	said	clear_m12 r2 s80	Bye, bye.	992	896	1024	0
+en	said	clear_m12 r3 s100	Bye, bye, bye.	960	896	992	0
+en	said	clear_m12 r3 s80	Bye, bye, bye.	1216	1184	1280	0
+en	said	clear_m12 r1 s100	Thanks for watching.	1088	1056	1088	0
+en	said	clear_m12 r1 s125	Thanks for watching.	896	864	896	0
+en	said	clear_m12 r1 s80	Thanks for watching.	1312	1248	1312	0
+en	said	clear_m12 r2 s100	Thanks for watching. Thanks for watching.	2016	1856	2144	0
+en	said	clear_m12 r2 s125	Thanks for watching. Thanks for watching.	1632	1632	1760	0
+en	said	clear_m12 r2 s80	Thanks for watching. Thanks for watching.	2336	2272	2592	0
+en	said	clear_m24 r1 s100	Thank you.	768	736	768	1
+en	said	clear_m24 r1 s125	Thank you.	608	544	640	1
+en	said	clear_m24 r1 s80	Thank you.	928	896	928	1
+en	said	clear_m24 r2 s100	Thank you, thank you.	1344	1312	1344	1
+en	said	clear_m24 r2 s125	Thank you, thank you.	1152	1088	1152	1
+en	said	clear_m24 r2 s80	Thank you, thank you.	1664	1632	1760	1
+en	said	clear_m24 r1 s100	Thanks.	608	544	608	1
+en	said	clear_m24 r1 s125	Thanks.	480	416	480	1
+en	said	clear_m24 r1 s80	Thanks.	800	736	832	1
+en	said	clear_m24 r2 s100	Thanks, thanks.	1056	960	1088	1
+en	said	clear_m24 r2 s125	Thanks, thanks.	896	800	896	1
+en	said	clear_m24 r2 s80	Thanks, thanks.	1376	1280	1376	1
+en	said	clear_m24 r3 s100	Thanks, thanks, thanks.	1536	1344	1568	1
+en	said	clear_m24 r3 s125	Thanks, thanks, thanks.	1312	1216	1312	1
+en	said	clear_m24 r3 s80	Thanks, thanks, thanks.	1952	1792	2112	1
+en	said	clear_m24 r1 s100	Thank you so much.	1216	1120	1216	1
+en	said	clear_m24 r1 s125	Thank you so much.	1056	992	1056	1
+en	said	clear_m24 r1 s80	Thank you so much.	1600	1536	1632	1
+en	said	clear_m24 r2 s100	Thank you so much. Thank you so much.	2240	2144	2464	1
+en	said	clear_m24 r2 s125	Thank you so much. Thank you so much.	1792	1696	1984	1
+en	said	clear_m24 r2 s80	Thank you so much. Thank you so much.	2752	2624	3072	1
+en	said	clear_m24 r1 s100	Bye.	672	576	672	1
+en	said	clear_m24 r1 s125	Bye.	512	480	544	1
+en	said	clear_m24 r1 s80	Bye.	864	800	864	1
+en	said	clear_m24 r2 s100	Bye bye.	1024	960	1024	1
+en	said	clear_m24 r2 s125	Bye bye.	704	608	800	1
+en	said	clear_m24 r2 s80	Bye, bye.	1344	1248	1344	1
+en	said	clear_m24 r1 s100	Thanks for watching.	1216	1184	1216	1
+en	said	clear_m24 r1 s125	Thanks for watching.	1088	992	1120	1
+en	said	clear_m24 r1 s80	Thanks for watching.	1600	1600	1600	1
+en	said	clear_m24 r2 s100	Thanks for watching. Thanks for watching.	2336	2240	2528	1
+en	said	clear_m24 r2 s125	Thanks for watching. Thanks for watching.	1888	1792	2016	1
+en	said	clear_m24 r2 s80	Thanks for watching. Thanks for watching.	2816	2752	3104	1
+en	said	clear_m24 r1 s100	Thank you.	576	576	576	1
+en	said	clear_m24 r1 s125	Thank you.	512	448	544	1
+en	said	clear_m24 r1 s80	Thank you.	832	736	864	1
+en	said	clear_m24 r2 s125	Thank you, thank you.	992	928	992	1
+en	said	clear_m24 r2 s80	Thank you, thank you.	1408	1216	1440	1
+en	said	clear_m24 r1 s100	Thanks.	544	384	544	1
+en	said	clear_m24 r1 s125	Thanks.	480	384	480	1
+en	said	clear_m24 r1 s80	Thanks.	736	672	736	1
+en	said	clear_m24 r2 s100	Thanks, thanks.	896	768	896	1
+en	said	clear_m24 r2 s125	Thanks, thanks.	800	672	800	1
+en	said	clear_m24 r2 s80	Thanks, thanks.	1216	1120	1280	1
+en	said	clear_m24 r3 s100	Thanks, thanks, thanks.	1248	1216	1280	1
+en	said	clear_m24 r3 s125	Thanks, thanks, thanks.	1088	992	1088	1
+en	said	clear_m24 r3 s80	Thanks, thanks, thanks.	1600	1408	1600	1
+en	said	clear_m24 r1 s100	Thank you so much.	992	960	992	1
+en	said	clear_m24 r1 s125	Thank you so much.	832	800	864	1
+en	said	clear_m24 r1 s80	Thank you so much.	1216	1184	1216	1
+en	said	clear_m24 r2 s100	Thank you so much. Thank you so much.	1696	1568	1824	1
+en	said	clear_m24 r2 s125	Thank you so much. Thank you so much.	1472	1440	1568	1
+en	said	clear_m24 r2 s80	Thank you so much. Thank you so much.	2176	2048	2400	1
+en	said	clear_m24 r1 s100	Bye.	480	480	512	1
+en	said	clear_m24 r1 s80	Bye.	640	512	640	1
+en	said	clear_m24 r2 s100	Bye bye.	704	544	704	1
+en	said	clear_m24 r2 s125	Bye bye.	608	448	608	1
+en	said	clear_m24 r2 s80	Bye, bye.	928	896	992	1
+en	said	clear_m24 r3 s100	Bye, bye, bye.	960	896	960	1
+en	said	clear_m24 r3 s80	Bye, bye, bye.	1280	1184	1280	1
+en	said	clear_m24 r1 s100	Thanks for watching.	1088	1024	1088	1
+en	said	clear_m24 r1 s125	Thanks for watching.	896	864	896	1
+en	said	clear_m24 r1 s80	Thanks for watching.	1280	1248	1280	1
+en	said	clear_m24 r2 s100	Thanks for watching. Thanks for watching.	1984	1856	2144	1
+en	said	clear_m24 r2 s125	Thanks for watching. Thanks for watching.	1632	1600	1760	1
+en	said	clear_m24 r2 s80	Thanks for watching. Thanks for watching.	2336	2272	2592	1
+en	made	muf_door r2 s100	Thank you. Thank you.	576	0	1120	1
+en	made	muf_door r1 s125	Thank you.	736	0	768	1
+en	made	muf_door r2 s100	Thank you.	960	0	1696	1
+en	made	muf_door r2 s80	Thank you so much. Thank you so much.	1248	0	2240	1
+en	made	muf_wall r2 s100	Thank you. Thank you.	1408	576	1408	1
+en	made	muf_wall r2 s125	Thank you.	1184	0	1216	1
+en	made	muf_wall r2 s80	Thank you. Thank you.	1856	448	1920	1
+en	made	muf_wall r1 s125	Thank you.	928	544	960	1
+en	made	muf_wall r2 s125	Thank you.	1056	0	1856	1
+en	made	muf_wall r1 s100	Thank you.	352	0	608	1
+en	made	muf_wall r1 s80	Thank you.	896	0	928	1
+en	made	muf_wall r1 s125	Thank you.	576	0	736	1
+es	said	clear_m12 r1 s100	gracias.	704	672	736	1
+es	said	clear_m12 r1 s125	gracias.	608	544	608	0
+es	said	clear_m12 r1 s80	Gracias.	992	928	992	1
+es	said	clear_m12 r2 s100	Gracias, gracias.	1216	1184	1216	0
+es	said	clear_m12 r2 s125	gracias gracias	1024	896	1024	1
+es	said	clear_m12 r2 s80	Gracias, gracias.	1600	1536	1600	0
+es	said	clear_m12 r3 s100	Gracias, gracias, gracias.	1728	1728	1760	0
+es	said	clear_m12 r3 s125	gracias gracias gracias	1472	1344	1472	1
+es	said	clear_m12 r3 s80	Gracias, gracias, gracias.	2176	2112	2176	0
+es	said	clear_m12 r1 s100	muchas gracias.	1152	1088	1184	1
+es	said	clear_m12 r1 s125	Muchas gracias.	992	960	992	1
+es	said	clear_m12 r1 s80	Muchas gracias.	1440	1280	1536	0
+es	said	clear_m12 r2 s100	Muchas gracias, muchas gracias.	2112	2016	2112	1
+es	said	clear_m12 r2 s125	Muchas gracias, muchas gracias.	1568	1472	1696	1
+es	said	clear_m12 r2 s80	Muchas gracias, muchas gracias.	2752	2624	2752	1
+es	said	clear_m12 r1 s100	Adiós.	640	640	640	1
+es	said	clear_m12 r1 s125	Adiós.	544	512	576	0
+es	said	clear_m12 r1 s80	Adiós.	768	704	800	0
+es	said	clear_m12 r2 s100	Adiós, adiós.	1088	1024	1120	0
+es	said	clear_m12 r2 s125	Adiós, adiós.	928	864	928	0
+es	said	clear_m12 r2 s80	Adiós, adiós.	1408	1312	1408	0
+es	said	clear_m12 r3 s100	Adiós, adiós, adiós.	1504	1440	1536	0
+es	said	clear_m12 r3 s125	Adiós, adiós, adiós.	1216	1152	1216	0
+es	said	clear_m12 r3 s80	Adiós, adiós, adiós.	2048	1984	2048	0
+es	said	clear_m12 r1 s100	muchísimas gracias.	1408	1344	1408	1
+es	said	clear_m12 r1 s125	muchísimas gracias.	1184	1120	1184	1
+es	said	clear_m12 r1 s80	Muchísimas gracias.	1824	1696	1856	0
+es	said	clear_m12 r2 s100	Muchísimas gracias, muchísimas gracias.	2560	2496	2560	1
+es	said	clear_m12 r2 s125	muchísimas gracias, muchísimas gracias.	2176	2080	2208	1
+es	said	clear_m12 r2 s80	Muchísimas gracias, muchísimas gracias.	3392	3232	3392	1
+es	said	clear_m12 r1 s100	gracias.	704	640	704	0
+es	said	clear_m12 r1 s125	gracias.	576	544	576	0
+es	said	clear_m12 r1 s80	Gracias.	864	800	864	0
+es	said	clear_m12 r2 s100	Gracias, gracias.	1184	1184	1184	0
+es	said	clear_m12 r2 s125	gracias gracias.	992	928	992	1
+es	said	clear_m12 r2 s80	Gracias, gracias.	1536	1440	1536	0
+es	said	clear_m12 r3 s100	gracias gracias gracias	1632	1568	1632	0
+es	said	clear_m12 r3 s125	gracias gracias gracias.	1344	1280	1344	0
+es	said	clear_m12 r3 s80	Gracias, gracias, gracias.	2112	2080	2112	0
+es	said	clear_m12 r1 s100	muchas gracias.	1120	1120	1184	1
+es	said	clear_m12 r1 s125	muchas gracias.	928	832	928	1
+es	said	clear_m12 r1 s80	Muchas gracias.	1472	1376	1472	1
+es	said	clear_m12 r2 s100	muchas gracias muchas gracias.	2080	1952	2080	0
+es	said	clear_m12 r2 s125	muchas gracias muchas gracias.	1696	1568	1696	1
+es	said	clear_m12 r2 s80	Muchas gracias, muchas gracias.	2464	2400	2528	1
+es	said	clear_m12 r1 s100	Adiós.	608	544	608	1
+es	said	clear_m12 r1 s125	Adiós.	544	544	576	1
+es	said	clear_m12 r1 s80	Adiós.	672	672	704	1
+es	said	clear_m12 r2 s100	Adiós, adiós.	1056	1024	1056	1
+es	said	clear_m12 r2 s125	Adiós, adiós.	864	832	864	1
+es	said	clear_m12 r2 s80	Adiós, adiós.	1344	1280	1344	1
+es	said	clear_m12 r3 s100	Adiós, adiós, adiós.	1440	1408	1440	1
+es	said	clear_m12 r3 s125	Adiós, adiós, adiós.	1056	992	1120	1
+es	said	clear_m12 r3 s80	Adiós, adiós, adiós.	1984	1920	1984	1
+es	said	clear_m12 r1 s100	muchísimas gracias.	1376	1312	1408	1
+es	said	clear_m12 r1 s125	muchísimas gracias.	1088	1056	1088	1
+es	said	clear_m12 r1 s80	Muchísimas gracias.	1600	1536	1600	1
+es	said	clear_m12 r2 s100	muchísimas gracias, muchísimas gracias.	2496	2400	2528	1
+es	said	clear_m12 r2 s125	muchísimas gracias muchísimas gracias.	2112	2048	2144	0
+es	said	clear_m12 r2 s80	Muchísimas gracias, muchísimas gracias.	3232	3040	3264	1
+es	said	clear_m24 r1 s100	Gracias.	704	704	736	1
+es	said	clear_m24 r1 s125	Gracias.	608	544	608	1
+es	said	clear_m24 r1 s80	Gracias.	992	960	992	1
+es	said	clear_m24 r2 s100	Gracias, gracias.	1248	1184	1248	1
+es	said	clear_m24 r2 s125	Gracias, gracias.	1056	960	1088	1
+es	said	clear_m24 r2 s80	Gracias, gracias.	1600	1568	1600	1
+es	said	clear_m24 r3 s100	Gracias, gracias, gracias.	1760	1696	1760	1
+es	said	clear_m24 r3 s125	Gracias, gracias, gracias.	1504	1376	1504	1
+es	said	clear_m24 r3 s80	Gracias, gracias, gracias.	2176	2144	2176	1
+es	said	clear_m24 r1 s100	Muchas gracias.	1184	1120	1216	1
+es	said	clear_m24 r1 s125	Muchas gracias.	992	960	1024	1
+es	said	clear_m24 r1 s80	Muchas gracias.	1536	1280	1536	1
+es	said	clear_m24 r2 s100	Muchas gracias, muchas gracias.	2144	2048	2144	1
+es	said	clear_m24 r2 s125	Muchas gracias, muchas gracias.	1696	1568	1696	1
+es	said	clear_m24 r2 s80	Muchas gracias, muchas gracias.	2784	2688	2784	1
+es	said	clear_m24 r1 s100	Adiós.	640	576	640	1
+es	said	clear_m24 r1 s125	Adiós.	544	512	576	1
+es	said	clear_m24 r2 s100	Adiós, adiós.	1088	1024	1088	1
+es	said	clear_m24 r2 s125	Adiós, adiós.	960	864	960	1
+es	said	clear_m24 r2 s80	Adiós, adiós.	1408	1312	1408	1
+es	said	clear_m24 r3 s100	Adiós, adiós, adiós.	1536	1472	1536	1
+es	said	clear_m24 r3 s125	Adiós, adiós, adiós.	1248	1184	1248	1
+es	said	clear_m24 r3 s80	Adiós, adiós, adiós.	2048	1984	2048	1
+es	said	clear_m24 r1 s100	Muchísimas gracias.	1408	1376	1440	1
+es	said	clear_m24 r1 s125	Muchísimas gracias.	1216	1152	1216	1
+es	said	clear_m24 r1 s80	Muchísimas gracias.	1824	1728	1856	1
+es	said	clear_m24 r2 s100	Muchísimas gracias, muchísimas gracias.	2560	2496	2560	1
+es	said	clear_m24 r2 s125	Muchísimas gracias, muchísimas gracias.	2176	2048	2176	1
+es	said	clear_m24 r2 s80	Muchísimas gracias, muchísimas gracias.	3392	3232	3392	1
+es	said	clear_m24 r1 s100	Gracias.	704	672	704	1
+es	said	clear_m24 r1 s125	Gracias.	576	512	576	1
+es	said	clear_m24 r1 s80	Gracias.	864	800	896	1
+es	said	clear_m24 r2 s100	Gracias, gracias.	1280	1216	1280	1
+es	said	clear_m24 r2 s125	Gracias, gracias.	1024	960	1024	1
+es	said	clear_m24 r2 s80	Gracias, gracias.	1536	1472	1568	1
+es	said	clear_m24 r3 s100	Gracias, gracias, gracias.	1664	1632	1664	1
+es	said	clear_m24 r3 s125	Gracias, gracias, gracias.	1440	1344	1440	1
+es	said	clear_m24 r3 s80	Gracias, gracias, gracias.	2144	2112	2144	1
+es	said	clear_m24 r1 s100	Muchas gracias.	1152	1120	1184	1
+es	said	clear_m24 r1 s125	Muchas gracias.	992	896	992	1
+es	said	clear_m24 r1 s80	Muchas gracias.	1472	1344	1472	1
+es	said	clear_m24 r2 s100	Muchas gracias, muchas gracias.	2080	1984	2112	1
+es	said	clear_m24 r2 s125	Muchas gracias, muchas gracias.	1696	1600	1696	1
+es	said	clear_m24 r2 s80	Muchas gracias, muchas gracias.	2560	2432	2560	1
+es	said	clear_m24 r1 s100	Adiós.	608	544	608	1
+es	said	clear_m24 r1 s125	Adiós.	576	544	576	1
+es	said	clear_m24 r1 s80	Adiós.	672	640	672	1
+es	said	clear_m24 r2 s100	Adiós, adiós.	1056	1024	1056	1
+es	said	clear_m24 r2 s125	Adiós, adiós.	864	800	896	1
+es	said	clear_m24 r2 s80	Adiós, adiós.	1312	1280	1344	1
+es	said	clear_m24 r3 s100	Adiós, adiós, adiós.	1472	1440	1472	1
+es	said	clear_m24 r3 s125	Adiós, adiós, adiós.	1088	1056	1152	1
+es	said	clear_m24 r3 s80	Adiós, adiós, adiós.	2016	1920	2016	1
+es	said	clear_m24 r1 s100	Muchísimas gracias.	1408	1344	1440	1
+es	said	clear_m24 r1 s125	Muchísimas gracias.	1088	1056	1120	1
+es	said	clear_m24 r1 s80	Muchísimas gracias.	1600	1568	1600	1
+es	said	clear_m24 r2 s100	Muchísimas gracias, muchísimas gracias.	2528	2432	2528	1
+es	said	clear_m24 r2 s125	Muchísimas gracias, muchísimas gracias.	2112	2016	2144	1
+es	said	clear_m24 r2 s80	Muchísimas gracias, muchísimas gracias.	3264	3072	3264	1
+es	made	muf_door r1 s100	Gracias.	736	320	736	1
+es	made	muf_door r1 s80	Gracias.	416	0	832	1
+es	made	muf_door r3 s100	Gracias, gracias, gracias.	1632	768	1632	1
+es	made	muf_door r1 s100	Muchas gracias.	1120	672	1184	1
+es	made	muf_door r1 s100	Muchísimas gracias.	1376	896	1376	1
+es	made	muf_door r2 s125	Muchas gracias, muchísimas gracias.	1984	768	2144	1
+es	made	muf_wall r1 s100	Gracias.	768	0	768	1
+es	made	muf_wall r1 s100	Gracias.	704	288	736	1
+es	made	muf_wall r1 s80	Gracias.	864	0	928	1
+es	made	muf_wall r2 s125	Gracias.	928	0	928	1
+es	made	muf_wall r2 s80	¡Gracias!	1536	1056	1536	1
+es	made	muf_wall r1 s125	Muchas gracias.	928	320	1024	1
+es	made	muf_wall r1 s125	Gracias.	576	0	1120	1
