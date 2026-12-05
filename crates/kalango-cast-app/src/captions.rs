@@ -449,6 +449,62 @@ const RESCUE_WORDS: usize = 4;
 /// round 16).
 const RESCUE_CONFIDENCE: f32 = 0.85;
 
+/// Slurs, in the forms they are written, in the three languages: words that are slurs in nearly every use — never one
+/// that is also an everyday word, a name or part of a saying ("macaco", "bicha", "veado", "Kike" for Enrique, "a chink
+/// in the armor" stay as they are).
+const SLURS: [&str; 22] = [
+    "nigga",
+    "niggas",
+    "niggaz",
+    "nigger",
+    "niggers",
+    "faggot",
+    "faggots",
+    "retard",
+    "retards",
+    "tranny",
+    "trannies",
+    "viado",
+    "viados",
+    "traveco",
+    "travecos",
+    "maricón",
+    "maricon",
+    "maricones",
+    "sudaca",
+    "sudacas",
+    "negrata",
+    "negratas",
+];
+
+/// `text` with every slur ([`SLURS`]) masked: its first letter, then an asterisk for each other letter ("Nigga there."
+/// → "N**** there."). The voice model mishears ("Ni idea." became "Nigga there.", twice: a caption by every rule) and
+/// a live caption must never show a slur nobody said; one somebody did say is masked too, as captioning products do.
+pub fn mask_slurs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if SLURS.contains(&word.to_lowercase().as_str()) {
+            let mut chars = word.chars();
+            out.extend(chars.next());
+            out.extend(chars.map(|_| '*'));
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 /// The words of `t`, lower case: letters and digits, and an apostrophe inside a word ("I'm", "don't" are one word).
 fn words_of(t: &str) -> Vec<String> {
     t.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
@@ -1438,6 +1494,8 @@ fn process_piece(
     });
     Some(match r {
         Ok((text, took, _)) => {
+            // a slur a mishearing put there is never shown nor kept
+            let text = text.map(|t| mask_slurs(&t));
             // the language its first answer is in (when clear): another than the one picked means the model
             // transcribed what was spoken instead of writing in the language picked
             let answered_in = first.flatten().as_deref().and_then(language_of);
@@ -3195,6 +3253,23 @@ mod tests {
             n += 1;
         }
         assert!(n >= 900, "{n}");
+    }
+
+    /// A slur is masked in every caption shown or kept ("Ni idea." misheard as "Nigga there." twice, a caption by
+    /// every rule, becomes "N**** there."); an everyday word that only looks like one is left as it is.
+    #[test]
+    fn a_slur_is_never_shown() {
+        assert_eq!(mask_slurs("Nigga there."), "N**** there.");
+        assert_eq!(mask_slurs("niggas, FAGGOT! Retard?"), "n*****, F*****! R*****?");
+        assert_eq!(mask_slurs("Ese maricón y el viado."), "Ese m****** y el v****.");
+        for t in
+            ["Niger is a country.", "He sniggered.", "O macaco e o veado.", "Retardant foam.", "Ni idea.", "Kike llegó.", "A chink in the armor."]
+        {
+            assert_eq!(mask_slurs(t), t, "{t}");
+        }
+        let unclear = Hearing { boosted: true, ..SURE };
+        let h = process_piece(&speech(), unclear, None, "es", |_| Ok((Some("Nigga there.".into()), Duration::ZERO, None)), false).unwrap();
+        assert_eq!(h.text.as_deref(), Some("N**** there."), "through the worker's path");
     }
 
     /// A stock phrase is one in any of the ways it is written: plural, feminine, case, punctuation, a stronger word, a
