@@ -390,7 +390,9 @@ mod tests {
     }
 
     /// The live stays on while the page asks about it the way it does (`call`: each question on a new connection of
-    /// this process, not on the registered one), and ends, saying why, when the asking stops (the app froze).
+    /// this process, not on the registered one), and ends, saying why, when the asking stops (the app froze). The
+    /// daemon waits 2 s for a question and the page asks every 100 ms: a busy machine that holds this thread for half
+    /// a second (seen with load 17: 600 ms used to end the live while the page asked) is not a frozen app.
     #[test]
     fn the_live_stays_on_while_the_page_asks_and_ends_when_it_stops() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-live-asked", std::process::id()));
@@ -401,7 +403,7 @@ mod tests {
         let live = on.clone();
         let d = Arc::new(
             Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-app-bus".into()))
-                .with_live_watch(Duration::from_millis(50), Duration::from_millis(600))
+                .with_live_watch(Duration::from_millis(50), Duration::from_secs(2))
                 .with_consent(Consent::Allow)
                 .with_handler_secret(SECRET.into())
                 .with_starter(Arc::new(move |_, _| Ok(Box::new(LiveOnly(live.clone())) as Box<dyn rpc::Running>))),
@@ -414,15 +416,15 @@ mod tests {
         let (reply_tx, reply_rx) = async_channel::bounded(1);
         link.live_start(json!([{"name": "Local", "url": "rtmp://127.0.0.1:1/live", "key": "k"}]), reply_tx).unwrap();
         reply_rx.recv_blocking().unwrap().unwrap();
-        // the page asks every 100 ms for three times as long as the daemon waits for it: the live goes on
-        let until = Instant::now() + Duration::from_millis(1800);
+        // the page asks every 100 ms for twice as long as the daemon waits for it: the live goes on
+        let until = Instant::now() + Duration::from_secs(4);
         while Instant::now() < until {
             let v = call(&sock, "live.status", json!({}), Duration::from_secs(2)).unwrap();
             assert_eq!(v["live"][0]["state"], "live", "it went off while the page asked: {v}");
             std::thread::sleep(Duration::from_millis(100));
         }
         // the page stops asking (the app froze): the live ends, and the status says why
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(10);
         while on.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(Instant::now() < end, "the live did not end");
             std::thread::sleep(Duration::from_millis(20));
