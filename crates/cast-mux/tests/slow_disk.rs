@@ -1,4 +1,4 @@
-//! A slow disk (each fdatasync 150 ms longer) never holds the writer back: its fragments are published (data synced,
+//! A slow disk (each fdatasync 600 ms longer) never holds the writer back: its fragments are published (data synced,
 //! index made `moof`) on a thread of its own, in order (round 31: a mux with two ISO files waited six syncs a
 //! fragment and dropped half its frames). Alone in its own test binary: the delay is the process's.
 
@@ -13,7 +13,7 @@ const PARAMS: &[u8] =
 
 #[test]
 fn a_slow_disk_never_holds_the_writer_back() {
-    cast_mux::SYNC_DELAY_MS.store(150, std::sync::atomic::Ordering::Relaxed);
+    cast_mux::SYNC_DELAY_MS.store(600, std::sync::atomic::Ordering::Relaxed);
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux-slow-disk");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -21,21 +21,25 @@ fn a_slow_disk_never_holds_the_writer_back() {
     let config = Config {
         video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
         audio: vec![AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }],
-        fragment_ns: 500_000_000,
+        fragment_ns: 1_000_000_000,
         sync: true,
     };
+    // (the header too is synced off the writer's thread: three files at a recording's start held the mux for seconds)
+    let t = Instant::now();
     let mut w = Writer::create(&path, &config, true).unwrap();
+    assert!(t.elapsed() < Duration::from_millis(300), "the new file waited {:?}", t.elapsed());
     let mut sample = Vec::new();
     let start = Instant::now();
     let mut worst = Duration::ZERO;
     let mut published_late = false;
-    // 3 s at 30 fps with sound, in real time: a fragment every 0.5 s, each published 0.15 s later
+    // 3 s at 30 fps with sound, in real time: a fragment every second, each published 0.6 s later (a write that waits for
+    // a sync waits that long; the disk's own hiccups are shorter)
     for k in 0..90u64 {
         let pts = k * 1_000_000_000 / 30;
         while start.elapsed() < Duration::from_nanos(pts) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let key = k % 15 == 0;
+        let key = k % 30 == 0;
         let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
         au.extend([7u8; 50]);
         avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
@@ -52,7 +56,7 @@ fn a_slow_disk_never_holds_the_writer_back() {
         // (a fragment written is not counted until it is published)
         published_late |= key && k > 0 && w.fragments() == fragments;
     }
-    assert!(worst < Duration::from_millis(100), "a write waited {worst:?}");
+    assert!(worst < Duration::from_millis(300), "a write waited {worst:?}");
     assert!(published_late, "fragments are published after they are written");
     let summary = w.finish().unwrap();
     // all of it published, in order: no index left `free`, every fragment read

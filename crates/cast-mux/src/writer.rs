@@ -37,9 +37,22 @@ const MAX_PENDING_BYTES: usize = 48 << 20;
 /// unpublished fragments than the recovery takes, 4).
 const PUBLISH_QUEUE: usize = 2;
 
+/// The publisher's job that only syncs the header (no fragment is at the file's end).
+const HEADER: u64 = u64::MAX;
+
 /// For the tests: each fdatasync of the publisher takes this much longer (a slow disk).
 #[doc(hidden)]
 pub static SYNC_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `file.sync_data()`, [`SYNC_DELAY_MS`] longer (every sync of the writer goes through it: a test sees any that holds
+/// the writer back).
+fn sync_data(file: &File) -> io::Result<()> {
+    let delay = SYNC_DELAY_MS.load(Ordering::Relaxed);
+    if delay > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
+    file.sync_data()
+}
 
 /// What the publisher did: fragments published (on disk, synced), those with video, and its failure.
 #[derive(Default)]
@@ -76,21 +89,16 @@ impl Publisher {
     fn start(file: &File, state: Arc<Published>) -> io::Result<Publisher> {
         let file = file.try_clone()?;
         let (tx, rx) = mpsc::sync_channel::<(u64, bool)>(PUBLISH_QUEUE);
-        let sync = move |file: &File| {
-            let delay = SYNC_DELAY_MS.load(Ordering::Relaxed);
-            if delay > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-            }
-            file.sync_data()
-        };
         let thread = std::thread::Builder::new().name("kalango-cast-publish".into()).spawn(move || {
             for (at, video) in rx {
                 if state.error.lock().map_or(true, |e| e.is_some()) {
                     continue;
                 }
-                // its data on disk, then its index made the box players read
-                match sync(&file).and_then(|()| file.write_all_at(b"moof", at + 4)) {
-                    Ok(()) => state.count(video),
+                // its data on disk, then its index made the box players read (the header: on disk, nothing to publish)
+                let publish = |()| if at == HEADER { Ok(()) } else { file.write_all_at(b"moof", at + 4) };
+                match sync_data(&file).and_then(publish) {
+                    Ok(()) if at != HEADER => state.count(video),
+                    Ok(()) => {}
                     Err(e) => {
                         if let Ok(mut slot) = state.error.lock() {
                             *slot = Some((e.kind(), e.to_string()));
@@ -504,8 +512,13 @@ impl Writer {
         w.file.write_all(&head)?;
         w.end = head.len() as u64;
         if w.sync {
-            w.file.sync_data()?;
-            w.publisher = Some(Publisher::start(&w.file, w.published.clone())?);
+            // the header synced off this thread too (an empty recording is a valid file once it is on disk): three of
+            // them at a recording's start (its ISO files) held the mux back for seconds on a slow disk (round 31)
+            let p = Publisher::start(&w.file, w.published.clone())?;
+            if let Some(jobs) = &p.jobs {
+                let _ = jobs.send((HEADER, false));
+            }
+            w.publisher = Some(p);
         }
         Ok(w)
     }
