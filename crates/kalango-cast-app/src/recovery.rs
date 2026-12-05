@@ -212,6 +212,28 @@ fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
 }
 
 /// "01:58:12".
+/// The footer of a card with recordings finished: what happened to each kind of file (finished, set aside, left as it
+/// was), and how long what went to the keep folder stays there.
+fn footer(found: &[Found]) -> String {
+    let finished = found.iter().filter(|f| f.nothing.is_none() && f.result.is_ok()).count();
+    let set_aside = found.iter().any(|f| matches!(f.nothing, Some(Nothing::SetAside(_))));
+    let left = found.iter().any(|f| !(f.nothing.is_none() && f.result.is_ok()) && !matches!(f.nothing, Some(Nothing::SetAside(_))));
+    let dir = [("dir", KEEP_DIR.to_string())];
+    let mut parts = vec![if finished == found.len() {
+        tr("The files are already finished (the index was written again, nothing re-encoded).").to_string()
+    } else {
+        tr("The recovered files are already finished (the index was written again, nothing re-encoded).").to_string()
+    }];
+    if set_aside {
+        parts.push(trf("The ones in which nothing was recorded were moved to “{dir}”.", &dir));
+    }
+    if left {
+        parts.push(tr("The others were left as they are: each one says why.").to_string());
+    }
+    parts.push(trf("What goes to “{dir}” (the incomplete last pieces too) stays there for 7 days.", &dir));
+    parts.join(" ")
+}
+
 pub fn clock(seconds: f64) -> String {
     // (whole seconds that play: 42.59 s is 00:00:42, never more than there is)
     let s = seconds.max(0.0).floor() as u64;
@@ -439,18 +461,14 @@ pub fn page(
                     &if nothing_recovered {
                         tr("Nothing was changed in these files: each one says why it was not recovered.").to_string()
                     } else if only_set_aside {
-                        trf("Nothing was finished: the files in which nothing was recorded stay in “{dir}” for 7 days.", &[("dir", KEEP_DIR.to_string())])
-                    } else if all_ok {
                         trf(
-                            "The files are already finished (the index was written again, nothing re-encoded); the incomplete last pieces stay in “{dir}” for 7 days.",
+                            "Nothing was finished: the files in which nothing was recorded stay in “{dir}” for 7 days.",
                             &[("dir", KEEP_DIR.to_string())],
                         )
                     } else {
-                        // (some were not finished: only the ones said "recovered" are)
-                        trf(
-                            "The recovered files are already finished (the index was written again, nothing re-encoded); the others were left as they are; the incomplete last pieces stay in “{dir}” for 7 days.",
-                            &[("dir", KEEP_DIR.to_string())],
-                        )
+                        // what happened to each kind of file, said as it was (round 31: "the others were left as they
+                        // are" while one had been moved to the folder)
+                        footer(found.as_slice())
                     },
                     &["t11", "muted"],
                 ));
@@ -898,6 +916,32 @@ mod tests {
         assert_eq!(Outcome::of(&[aside()]), Outcome::OnlySetAside);
         assert_eq!(Outcome::of(&[aside(), refused()]), Outcome::OnlySetAside);
         assert_eq!(Outcome::of(&[refused(), f(Err("x".into()), Some(Nothing::Unreadable("x".into())))]), Outcome::NothingRecovered);
+    }
+
+    /// The footer says what happened to each kind of file: finished, moved to the keep folder, left as it was (round 31:
+    /// "the others were left as they are" while one had been moved).
+    #[test]
+    fn the_footer_says_what_happened_to_each_file() {
+        let f = |result: Result<Recovered, String>, nothing: Option<Nothing>| Found { path: PathBuf::from("a.mp4"), when: 0, result, nothing };
+        let done = || f(Ok(Recovered { duration_s: 3.0, cut_bytes: 0, kept: None, sound_only: false }), None);
+        let aside = || f(Err(String::new()), Some(Nothing::SetAside(PathBuf::from(".recuperação/curta.mp4.vazio"))));
+        let refused = || f(Err("no".into()), None);
+        let moved = trf("The ones in which nothing was recorded were moved to “{dir}”.", &[("dir", KEEP_DIR.to_string())]);
+        let left = tr("The others were left as they are: each one says why.");
+        let all = tr("The files are already finished (the index was written again, nothing re-encoded).");
+        let some = tr("The recovered files are already finished (the index was written again, nothing re-encoded).");
+        // finished and set aside: nothing was "left as it was"
+        let t = footer(&[done(), aside()]);
+        assert!(t.starts_with(some) && t.contains(&moved) && !t.contains(left), "{t}");
+        // finished, set aside, refused: each said
+        let t = footer(&[done(), aside(), refused()]);
+        assert!(t.contains(some) && t.contains(&moved) && t.contains(left), "{t}");
+        // finished and refused: nothing moved
+        let t = footer(&[done(), refused()]);
+        assert!(t.contains(some) && !t.contains(&moved) && t.contains(left), "{t}");
+        // all finished
+        let t = footer(&[done(), done()]);
+        assert!(t.starts_with(all) && !t.contains(&moved) && !t.contains(left), "{t}");
     }
 
     /// One scan at a time: asked while one runs, it waits; one more runs after it, bringing the person to the page if any

@@ -415,7 +415,6 @@
   "The engine records the computer's sound and the microphone, but has no live mixer yet (levels, voice isolation, tracks).": "O motor grava o som do computador e o microfone, mas ainda não tem mixer ao vivo (níveis, isolamento de voz, trilhas).",
   "The engine records to a file; it does not broadcast to a destination yet.": "O motor grava num arquivo; ainda não transmite para um destino.",
   "The file goes as it is, with no re-encoding.": "O arquivo vai como está, sem recodificar.",
-  "The files are already finished (the index was written again, nothing re-encoded); the incomplete last pieces stay in “{dir}” for 7 days.": "Os arquivos já estão consertados (o índice foi refeito, nada foi recodificado); os últimos pedaços incompletos ficam em “{dir}” por 7 dias.",
   "The folder {dir} cannot be used: {why}": "A pasta {dir} não pode ser usada: {why}",
   "The folder {dir} is not yours: pick one of your own (for example Videos).": "A pasta {dir} não é sua: escolha uma pasta sua (por exemplo, Vídeos).",
   "The lightest way: capture and encoding on the GPU, with no copies through the CPU": "Do jeito mais leve: captura e codificação na GPU, sem cópias pela CPU",
@@ -602,7 +601,6 @@
   "Empty: nothing was recorded in it (left there; kalango-cast recover sets it aside)": "Vazio: nada foi gravado nele (ficou lá; o kalango-cast recover o põe de lado)",
   "Set aside": "Posto de lado",
   "Not read": "Não lido",
-  "The recovered files are already finished (the index was written again, nothing re-encoded); the others were left as they are; the incomplete last pieces stay in “{dir}” for 7 days.": "Os arquivos recuperados já estão consertados (o índice foi refeito, nada foi recodificado); os outros ficaram como estavam; os últimos pedaços incompletos ficam em “{dir}” por 7 dias.",
   "The previous session ended suddenly before anything was recorded": "A sessão anterior terminou de repente antes de gravar algo",
   "{when} · the recording stopped before its first piece (the computer, the session or the service went down): nothing was recorded in these files.": "{when} · a gravação parou antes do primeiro pedaço (o computador, a sessão ou o serviço caiu): nada foi gravado nestes arquivos.",
   "Nothing was finished: the files in which nothing was recorded stay in “{dir}” for 7 days.": "Nada foi terminado: os arquivos em que nada foi gravado ficam em “{dir}” por 7 dias.",
@@ -612,5 +610,10 @@
   "Nothing was changed in these files: each one says why it was not recovered.": "Nada foi mudado nestes arquivos: cada um diz por que não foi recuperado.",
   "Empty": "Vazio",
   "PAUSED · the service is not answering…": "PAUSADO · o serviço não responde…",
-  "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed).": "O serviço de gravação que não respondia foi parado. O que ele gravou está em {path} (a página Gravação o termina, se preciso)."
+  "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed).": "O serviço de gravação que não respondia foi parado. O que ele gravou está em {path} (a página Gravação o termina, se preciso).",
+  "The files are already finished (the index was written again, nothing re-encoded).": "Os arquivos já estão consertados (o índice foi refeito, nada foi recodificado).",
+  "The recovered files are already finished (the index was written again, nothing re-encoded).": "Os arquivos recuperados já estão consertados (o índice foi refeito, nada foi recodificado).",
+  "The ones in which nothing was recorded were moved to “{dir}”.": "Os que não tinham nada gravado foram movidos para “{dir}”.",
+  "The others were left as they are: each one says why.": "Os outros ficaram como estavam: cada um diz por quê.",
+  "What goes to “{dir}” (the incomplete last pieces too) stays there for 7 days.": "O que vai para “{dir}” (os últimos pedaços incompletos também) fica lá por 7 dias."
 }

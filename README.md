@@ -59,8 +59,14 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Um relógio só**: vídeo e som são marcados no mesmo relógio monotônico; o som corrige deriva e falhas sozinho.
   A sincronia é medida com uma claquete (um clarão e um bipe) — veja `docs/DESEMPENHO.md`.
 - **MP4 fragmentado e seguro contra quedas**: um fragmento a cada ~2 s; se o computador desligar no meio, o arquivo
-  toca até o último fragmento completo. Um arquivo cortado é terminado pela página Gravação (na pasta das gravações)
-  ou por `kalango-cast recover -- ARQUIVO`, com esta regra:
+  toca até o último fragmento completo, e **nenhuma faixa (a imagem, cada som) perde mais que uns 3 s**, enquanto o
+  disco acompanha (uma tela parada também: a imagem vai para o disco e a duração dela lá acompanha o tempo, e o som vai
+  a cada fragmento). O modelo de tempo do gravador (o "agora", o que se estica e como se desfaz, quando se corta um
+  fragmento, a taxa de quadros) está em `docs/GRAVADOR-TEMPO.md`. A única escrita no meio do que já foi publicado são
+  os 4 bytes da duração do último quadro no disco (num só `pwrite`: uma queda do programa não os rasga; numa queda de
+  energia bem no meio deles, o pior caso é o fragmento seguinte não conferir o tempo e ficar inteiro na `.cauda`).
+  Um arquivo cortado é terminado pela página Gravação (na pasta das gravações) ou por `kalango-cast recover -- ARQUIVO`,
+  com esta regra:
   - **Uma gravação nossa que um player consegue tocar é sempre recuperada inteira**: nunca é recusada nem cortada por
     quanto duram os quadros (tela parada, primeiro quadro atrasado, taxa de quadros variável, pausas). Só se confere o
     que o gravador garante com certeza: o cabeçalho exato do gravador, as caixas e a ordem delas, a sequência dos
@@ -72,7 +78,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     válido. O que toca para no primeiro pedaço que não segue isso.
   - **Entrada forjada ou corrompida**: nunca trava nem fica girando (limites de tempo e memória), nunca escreve num
     arquivo que não seja provadamente nosso, nunca perde dados (tudo o que é cortado fica inteiro em
-    `.recuperação/NOME.cauda`, por 7 dias) e nunca apaga: um arquivo nosso em que nada foi gravado ou nada toca (só o
+    `.recuperação/NOME.cauda`, por 7 dias contados de quando foi para lá; nada sai por idade em vfat/exFAT, nem com o
+    relógio ainda não sincronizado; o que foi para lá com o relógio assim leva `.sem-hora` no nome, e a idade dele
+    começa quando o relógio fica certo) e nunca apaga: um arquivo nosso em que nada foi gravado ou nada toca (só o
     cabeçalho, ou o primeiro pedaço rasgado) é movido para `.recuperação/NOME.vazio`, dizendo para onde; um vazio (0
     bytes) é apontado pela página e movido para lá pelo `recover`. Uma gravação nossa que não é terminada aparece na
     página com o motivo; um arquivo que não dá para ler aparece à parte, sem dizer que é nosso.
