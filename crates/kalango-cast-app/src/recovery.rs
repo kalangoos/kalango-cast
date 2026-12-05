@@ -1165,16 +1165,31 @@ mod tests {
             mixes += 1;
         }
         assert_eq!(mixes, 728);
-        // many of one kind: six named, the rest counted
-        let many: Vec<Found> = (0..9).map(|n| make(3, n)).collect();
-        let text = footer(&many, recover::KeptFor::Week);
-        assert!(
-            text.contains(&trf(
-                "{names} and {n} more",
-                &[("names", (0..6).map(|n| format!("k3-{n}.mp4")).collect::<Vec<_>>().join(", ")), ("n", "3".into())]
-            )),
-            "{text}"
-        );
+        // at the edge of what one sentence names, for every kind, with another kind beside it: exactly NAMES_MAX all
+        // named (never "and 0 more": round 34's `<` survived); one more, NAMES_MAX named and the rest counted; and
+        // far beyond, still NAMES_MAX named
+        let more = |names: &[String], n: usize| trf("{names} and {n} more", &[("names", names.join(", ")), ("n", n.to_string())]);
+        for kind in 0..6 {
+            for size in [NAMES_MAX - 1, NAMES_MAX, NAMES_MAX + 1, NAMES_MAX + 3] {
+                let mut found: Vec<Found> = (0..size).map(|n| make(kind, n)).collect();
+                found.push(make((kind + 2) % 6, 0));
+                let text = footer(&found, recover::KeptFor::Week);
+                let names: Vec<String> = (0..size).map(|n| format!("k{kind}-{n}.mp4")).collect();
+                let shown = size.min(NAMES_MAX);
+                for name in &names[..shown] {
+                    assert!(text.contains(name.as_str()), "{kind} × {size}: {name} not named: {text}");
+                }
+                for name in &names[shown..] {
+                    assert!(!text.contains(name.as_str()), "{kind} × {size}: {name} named past {NAMES_MAX}: {text}");
+                }
+                if size > NAMES_MAX {
+                    assert!(text.contains(&more(&names[..NAMES_MAX], size - NAMES_MAX)), "{kind} × {size}: {text}");
+                } else {
+                    assert!(text.contains(&format!("{}.", names.join(", "))), "{kind} × {size}: all named, then the sentence ends: {text}");
+                    assert!(!text.contains(&more(&names[..shown], 0)), "{kind} × {size}: \"and 0 more\": {text}");
+                }
+            }
+        }
         // how long what went there stays, as it does on that disk with that clock
         let set_aside = [make(2, 0)];
         let later =
