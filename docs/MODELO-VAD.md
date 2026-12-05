@@ -143,8 +143,11 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   ou duas palavras nunca é tradução (uma contração é uma palavra: "I'm coming." são duas). Respostas todas em outro idioma são o que se falou (a pessoa fala outro idioma
   que o escolhido; a página avisa) e são comparadas como vieram. Uma resposta de 4 palavras ou mais de que o modelo
   teve 0,85 de confiança fica quando cada outra quase nada diz, julgada pelas palavras que o modelo deu, qualquer que
-  seja a confiança dele: nada, uma das frases de sons, uma ou duas palavras, uma tradução, uma forma que ninguém diz;
-  uma de várias outras palavras (ou as mesmas, sem confiança) diz outra coisa, e não fica legenda.
+  seja a confiança dele: nada, uma tradução, uma frase de sons dita uma vez (o que o modelo inventa num corte que não
+  entendeu: "Hay que regar las plantas…" / "Thank you."), ou uma ou duas outras palavras ou uma forma que ninguém diz
+  (hesitações, uma palavra repetida). Uma frase de sons repetida ou com uma palavra a mais, em qualquer forma —
+  "Obrigado, mãe.", "Oh, thanks.", "Obrigada a todos.", "Bye, bye." — diz alguma coisa (muitas vezes o que foi dito,
+  rodada 23), como várias outras palavras: não fica legenda.
 
 Toda legenda, a mostrada e a gravada no `.vtt`, passa por uma máscara de insultos (`mask_slurs`, rodada 19): o modelo
 ouviu "Ni idea." como "Nigga there." duas vezes, e isso era legenda por todas as regras. Uma palavra da lista (`SLURS`,
@@ -553,7 +556,7 @@ um quarto e metade de um pedaço curto) e a confiança de cada uma:
   mesmas 2 inventadas, e foi descartada. Ficou a regra única: legendas de borda a menos, nenhuma inventada.
 - **A segunda resposta que quase nada diz**, para o resgate de uma primeira longa e confiante, é julgada pelas
   palavras que o modelo deu: nada, uma frase de sons, uma ou duas palavras, uma tradução ou uma forma inventada
-  ("[Música]"); antes uma resposta vazia vetava e "Nossa!" não. Com o resto igual: +2 falas no
+  ("[Música]"; desde a rodada 23 uma frase de sons repetida ou com uma palavra a mais diz alguma coisa — seção 2); antes uma resposta vazia vetava e "Nossa!" não. Com o resto igual: +2 falas no
   r14 e +11 no espanhol com o pedido em inglês, inventadas iguais. Medido também: resgatar respostas de 1 palavra
   daria +40 falas e +1 inventada ("yes ma'am." de uma TV); com confiança 0,95, −12 falas e −1 inventada: ficou 4
   palavras e 0,85, presos por teste.

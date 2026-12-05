@@ -469,12 +469,17 @@ fn caption_of(
         .find_map(|(k, (_, a, _))| ours[k + 1..].iter().any(|(_, b, _)| agreement(a, b) >= AGREE || part_of(a, b)).then_some(a.to_string()));
     // one that says next to nothing does not overrule one of several words the model was sure of ("Era uma vez num
     // tempo em que as máquinas…" / "Obrigado."; "El partido se suspendió…" / "The match was suspended…"). Next to
-    // nothing is judged on the words the model gave, whatever its confidence: none, a stock phrase, one or two words,
-    // a translation, or a form nobody says ([`looks_made_up`]); an answer of several other words — or the same ones the
-    // model was not sure of — says something else, and no caption stands. A stock phrase with one more word says
-    // something too, however it was heard: "Obrigada a todos." through a wall never let "Eu digo a todos." stand
+    // nothing is judged on the words the model gave, whatever its confidence: none, a translation, a stock phrase said
+    // once (what the model writes out of a later cut it did not make out: "Hay que regar las plantas…" / "Thank you."),
+    // or one or two other words or a form nobody says ([`looks_made_up`]: hesitations, a word over and over). A stock
+    // phrase said over and over or with one more word, in any form ("Obrigado, mãe.", "Oh, thanks.", "Obrigada a
+    // todos.", "Bye, bye."), says something — what was said, often — as do several other words: no caption stands
     let says_little = |t: &Option<String>| {
-        t.as_deref().is_none_or(|t| translated(t) || stock_phrase(t) || words_of(t).len() <= 2 || (looks_made_up(t, heard) && !stock_with_a_word(t)))
+        t.as_deref().is_none_or(|t| {
+            let once = stock_phrase(t) && stock_parts(t).1 <= 1;
+            let stock = stock_phrase(t) || stock_with_a_word(t);
+            translated(t) || once || (!stock && (words_of(t).len() <= 2 || looks_made_up(t, heard)))
+        })
     };
     let rescued = || {
         ours.iter()
@@ -3030,10 +3035,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A second answer that says something — a stock phrase with one more word, the same as the first's in substance —
-    /// never lets a different first answer stand as if it said nothing: through a wall, "Obrigada a todos." (judged made
-    /// up there, as the phrase) beside "Eu digo a todos." (4 words, 0.906) is no caption. A second that says nothing
-    /// still lets a sure first one stand.
+    /// A different first answer stands only when the other one says next to nothing: every form of a second answer
+    /// beside "Eu digo a todos." (4 words, 0.906), through a wall. Says nothing — the first stands: none, a hesitation,
+    /// a translation, a stock phrase said once (the model's invention on a later cut), one or two other words. Says
+    /// something — no caption: a stock phrase said over and over or with one more word in any form ("Obrigado, mãe.",
+    /// "Valeu, irmão.", "Thanks, Mom.", "Gracias, hermano.", "Obrigada a todos.", "Ah, obrigado."), several other
+    /// words. ("A lot of thanks." / "Oh, thanks." is a caption — as in the base — by agreement, not by this: "ohthanks"
+    /// is found in "alotofthanks" at 87%.)
     #[test]
     fn a_second_answer_that_says_something_never_rescues_another() {
         let wall = Hearing { speech_ms: 1312, sure_ms: 384, voice_ms: 1344, boosted: true, muffled: true };
@@ -3044,11 +3052,25 @@ mod tests {
                 Ok((Some(t.to_string()).filter(|t| !t.is_empty()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
             }
         };
-        assert!(looks_made_up("Obrigada a todos.", wall), "the second, judged as the phrase through a wall");
-        let r = caption_of(&speech(), wall, "pt", answers("Eu digo a todos.", "Obrigada a todos.")).unwrap();
-        assert_eq!(r.0, None, "no rescue of a different first answer");
-        let r = caption_of(&speech(), wall, "pt", answers("Eu digo a todos, meus amigos.", "Hmm.")).unwrap();
-        assert_eq!(r.0.as_deref(), Some("Eu digo a todos, meus amigos."), "a second that says nothing: the sure first stands");
+        let first = "Eu digo a todos.";
+        for little in ["", "Hmm.", "Uh, um.", "Obrigado.", "Muito obrigado!", "Agora.", "Meus amigos.", "I tell everyone here."] {
+            let r = caption_of(&speech(), wall, "pt", answers(first, little)).unwrap();
+            assert_eq!(r.0.as_deref(), Some(first), "says nothing: {little:?}");
+        }
+        for something in [
+            "Obrigado, obrigado.",
+            "Obrigado, mãe.",
+            "Valeu, irmão.",
+            "Thanks, Mom.",
+            "Gracias, hermano.",
+            "Obrigada a todos.",
+            "Ah, obrigado.",
+            "Tchau, tchau, gente.",
+            "O cachorro está dormindo.",
+        ] {
+            let r = caption_of(&speech(), wall, "pt", answers(first, something)).unwrap();
+            assert_eq!(r.0, None, "says something: {something:?}");
+        }
     }
 
     /// An answer that leans to no language ("Barcelona, Madrid, Lisboa.") is not heard in the language asked: with a
