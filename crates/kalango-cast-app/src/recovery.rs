@@ -155,28 +155,73 @@ fn engine_state(socket: Option<&Path>) -> Engine {
 /// 64 MB of tail copied) and on its own: one that breaks the reading (a panic) is said for that file, and the others
 /// are still looked at.
 pub fn scan_and_finish(folder: &Path, engine: Engine) -> Vec<Found> {
+    scan_and_finish_with(folder, engine, QUIET_FOR)
+}
+
+/// What says a file changed: its size, its times, its inode.
+fn signature(meta: &std::fs::Metadata) -> (u64, i64, i64, i64, i64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), meta.ino())
+}
+
+/// Whether a live writer holds the file's recording lock (a recorder writing it now).
+fn written_now(path: &Path) -> bool {
+    std::fs::File::open(path).is_ok_and(|f| cast_mux::being_recorded(&f))
+}
+
+/// [`scan_and_finish`] with how long a file must stay unchanged to count as quiet (the tests make it short).
+fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Vec<Found> {
     let keep = folder.join(KEEP_DIR);
     recover::clean_kept(&keep, KEEP_FOR);
     if engine == Engine::Busy {
         return Vec::new();
     }
-    let now = std::time::SystemTime::now();
     let mut found = Vec::new();
+    let look = |path: &Path, meta: &std::fs::Metadata, found: &mut Vec<Found>| {
+        let when = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look_at(path, &keep, meta.len(), when)));
+        match one {
+            Ok(Some(f)) => found.push(f),
+            Ok(None) => {}
+            Err(_) => found.push(Found {
+                path: path.to_path_buf(),
+                when,
+                result: Err(tr("it could not be read (left as it is)").to_string()),
+                nothing: None,
+            }),
+        }
+    };
+    // files whose time is after now: the clock is behind (a machine without a real-time clock, before the network time)
+    // or the file came from one ahead; their age cannot be told by the clock, so they are watched instead (round 32:
+    // with the clock 30 days behind, nothing was ever recovered)
+    let mut unsure = Vec::new();
     for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = e.path();
         let is_mp4 = path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("mp4"));
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
         let Ok(modified) = meta.modified() else { continue };
-        if !is_mp4 || !meta.is_file() || now.duration_since(modified).unwrap_or_default() < QUIET_FOR {
+        if !is_mp4 || !meta.is_file() {
             continue;
         }
-        let when = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look_at(&path, &keep, meta.len(), when)));
-        match one {
-            Ok(Some(f)) => found.push(f),
-            Ok(None) => {}
-            Err(_) => {
-                found.push(Found { path: path.clone(), when, result: Err(tr("it could not be read (left as it is)").to_string()), nothing: None })
+        // a recorder writing it now holds its lock: left alone, whatever its times say
+        if written_now(&path) {
+            continue;
+        }
+        // (now as of this file's look: one changed while the folder is read is recent, never "after now")
+        match std::time::SystemTime::now().duration_since(modified) {
+            // changed a moment ago (copied in, say): looked at again later ([`rescan`])
+            Ok(age) if age < quiet => {}
+            Ok(_) => look(&path, &meta, &mut found),
+            Err(_) => unsure.push((path, signature(&meta))),
+        }
+    }
+    if !unsure.is_empty() {
+        // quiet if nothing of it changes for a while, measured on this machine's own steady clock
+        std::thread::sleep(quiet);
+        for (path, before) in unsure {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.is_file() && signature(&meta) == before && !written_now(&path) {
+                look(&path, &meta, &mut found);
             }
         }
     }
@@ -709,6 +754,53 @@ mod tests {
 
     fn finished(path: &Path) -> bool {
         cast_mux::inspect::inspect_file(path).unwrap().has_mfra
+    }
+
+    /// With the clock behind (a file's time after now: a machine whose clock is not set yet), what is being written is
+    /// told by its lock and by watching it, never by the clock: an interrupted recording that stays still is finished;
+    /// one a live recorder holds, or one that changes while watched, is left alone (round 32: with the clock 30 days
+    /// behind, nothing was recovered, every file "being written").
+    #[test]
+    fn files_from_the_future_are_judged_by_their_lock_and_by_watching_them() {
+        let d = folder("future");
+        let ahead = std::time::SystemTime::now() + Duration::from_secs(30 * 24 * 3600);
+        let set_ahead = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(ahead).unwrap();
+        // interrupted, still: finished
+        let still = d.join("parada.mp4");
+        drop(recording(&still));
+        released(&still);
+        set_ahead(&still);
+        // a live recorder holds it: left alone
+        let live = d.join("ao-vivo.mp4");
+        let writer = recording(&live);
+        set_ahead(&live);
+        let live_before = std::fs::read(&live).unwrap();
+        // interrupted, but something keeps writing to it (a copy coming in, without our lock): left alone
+        let busy = d.join("copiando.mp4");
+        drop(recording(&busy));
+        released(&busy);
+        set_ahead(&busy);
+        let busy_before = std::fs::read(&busy).unwrap();
+        let writing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let appender = {
+            let (busy, writing) = (busy.clone(), writing.clone());
+            std::thread::spawn(move || {
+                let mut f = std::fs::OpenOptions::new().append(true).open(&busy).unwrap();
+                while writing.load(std::sync::atomic::Ordering::Acquire) {
+                    std::io::Write::write_all(&mut f, b"x").unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let found = scan_and_finish_with(&d, Engine::Idle, Duration::from_millis(400));
+        writing.store(false, std::sync::atomic::Ordering::Release);
+        appender.join().unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].path == still && found[0].result.is_ok() && finished(&still), "{found:?}");
+        assert_eq!(std::fs::read(&live).unwrap(), live_before, "the live one untouched");
+        assert!(std::fs::read(&busy).unwrap().starts_with(&busy_before), "the one changing untouched");
+        assert!(!finished(&busy));
+        drop(writer);
     }
 
     /// A busy engine (recording, starting, not answering): nothing is touched, not even an interrupted recording; idle,
