@@ -1146,3 +1146,45 @@ fn a_recording_without_pictures_is_said_to_be_sound_only() {
     assert!(!cast_mux::recover::finish_interrupted(&q, &keep).unwrap().sound_only);
     let _ = std::fs::remove_dir_all(&keep);
 }
+
+/// A torn tail kept while the clock is not synchronized carries the mark too (as a file set aside does): its time then
+/// is not to be trusted.
+#[test]
+fn a_tail_kept_with_the_clock_wrong_is_marked() {
+    use cast_mux::recover::{with_clock_synced, UNSYNCED};
+    let base = scratch("clock-tail-base.mp4");
+    record(&base, 5).finish().unwrap();
+    let (mut data, _) = cut_after(&std::fs::read(&base).unwrap(), 2);
+    data.extend_from_slice(&[0x5a; 4096]);
+    let torn = scratch("clock-tail.mp4");
+    std::fs::write(&torn, &data).unwrap();
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-clock-tail");
+    let _ = std::fs::remove_dir_all(&keep);
+    let r = with_clock_synced(false, || cast_mux::recover::finish_interrupted(&torn, &keep)).unwrap();
+    let kept = r.kept.unwrap();
+    assert_eq!(kept.file_name().unwrap().to_string_lossy(), format!("clock-tail.mp4.cauda{UNSYNCED}"));
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// A marked file whose mark cannot come off (every name without it taken) stays, whatever its time says: its age is
+/// not known until the mark comes off.
+#[test]
+fn a_marked_file_whose_mark_cannot_come_off_stays() {
+    use cast_mux::recover::{clean_kept_with, UNSYNCED};
+    const EXT4: i64 = 0xef53;
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-stuck-mark");
+    let _ = std::fs::remove_dir_all(&keep);
+    std::fs::create_dir_all(&keep).unwrap();
+    let marked = keep.join(format!("a.mp4.cauda{UNSYNCED}"));
+    std::fs::write(&marked, b"tail").unwrap();
+    // every name it could take is taken (by folders: the cleaning never removes one)
+    for n in 1..100 {
+        let name = if n == 1 { "a.mp4.cauda".to_string() } else { format!("a.mp4.cauda.{n}") };
+        std::fs::create_dir(keep.join(name)).unwrap();
+    }
+    let later = std::time::SystemTime::now() + 4 * week;
+    clean_kept_with(&keep, week, later, Some(EXT4), true);
+    assert!(marked.exists(), "its age is not known: it stays");
+    let _ = std::fs::remove_dir_all(&keep);
+}

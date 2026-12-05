@@ -624,3 +624,19 @@ fn sound_keeps_its_time_when_a_packet_repeats() {
     let data = std::fs::read(&path).unwrap();
     assert!(!data.windows(4).any(|w| w == [0xfc, 0xff, 0xfe, 9]), "the repeated packet is not in the file");
 }
+
+/// A slow source whose keyframes do not come (an encoder's keyframes by count): between two of its frames, the time going
+/// on cuts the fragment once a fragment and a quarter waits (docs/GRAVADOR-TEMPO.md, item 4), not only the next frame.
+#[test]
+fn a_slow_source_is_cut_by_the_time_between_its_frames() {
+    let dir = scratch("slow-cut");
+    let path = dir.join("a.mp4");
+    let mut w = Writer::create(&path, &config(2_000_000_000), false).unwrap();
+    for (ms, key) in [(0u64, true), (900, false), (1_800, false)] {
+        w.write_video(&[(ms / 100) as u8 + 1; 100], ms * 1_000_000, key).unwrap();
+    }
+    // 2.6 s: 2.6 s wait since the fragment's start, the picture on screen only 0.8 s
+    w.tick(2_600_000_000).unwrap();
+    let data = std::fs::read(&path).unwrap();
+    assert_eq!(top_boxes(&data).iter().filter(|b| &b.0 == b"moof").count(), 1, "cut by the time, before the next frame");
+}
