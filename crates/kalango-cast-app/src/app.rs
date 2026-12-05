@@ -224,7 +224,23 @@ pub fn run() -> glib::ExitCode {
         }
         build(app);
     });
-    app.run()
+    end_now(app.run())
+}
+
+/// Ends the process once the app is done (its window closed, the service it started stopped), without the libraries'
+/// exit handlers: the NVIDIA driver's (loaded by the encoder probe) waits for its threads, which wait with deadlines on
+/// the wall clock, so a clock stepped back while one waits holds the end that long (round 33: under the critic's clock
+/// shifted 8 days ahead, only the process's view, the app never ended after its window closed; a shift of 25 s or 60 s
+/// held it that long). What the process wrote is flushed first; the kernel frees the rest.
+fn end_now(code: glib::ExitCode) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: fflush(NULL) flushes C's open streams; _exit ends the process at once (no handler runs after it)
+    unsafe {
+        libc::fflush(std::ptr::null_mut());
+        libc::_exit(code.value())
+    }
 }
 
 /// The window's style sheet: the sibling apps' sheet and the Studio's; of the first window's sheet only the consent
@@ -1695,6 +1711,51 @@ mod tests {
             assert!(seen);
         }
         assert!(!ignored(libc::SIGWINCH), "a signal at its default is not");
+    }
+
+    /// The app's end is not held by an exit handler that never returns (the NVIDIA driver's waiting on a wall-clock
+    /// deadline a clock step put far away: round 33): run in a child process, which must end at once with its code.
+    #[test]
+    fn the_end_is_not_held_by_a_stuck_exit_handler() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::ends_past_a_stuck_exit_handler", "--ignored", "--test-threads=1"])
+            .env_clear()
+            .env("KALANGO_CAST_TEST_END", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > until {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the end waited for an exit handler");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(7), "{status:?}");
+    }
+
+    /// The child of [`the_end_is_not_held_by_a_stuck_exit_handler`]: an exit handler that never returns, then the app's
+    /// end (only there: run with the other ignored tests, it does nothing).
+    #[test]
+    #[ignore]
+    fn ends_past_a_stuck_exit_handler() {
+        if std::env::var_os("KALANGO_CAST_TEST_END").is_none() {
+            return;
+        }
+        extern "C" fn stuck() {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        // SAFETY: registers a plain function with no arguments as an exit handler
+        unsafe { libc::atexit(stuck) };
+        end_now(glib::ExitCode::from(7));
     }
 
     /// [`the_dialog_buttons_follow_the_model`] on every run of the tests, without the person's display: a private X
