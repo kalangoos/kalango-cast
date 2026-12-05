@@ -1524,6 +1524,17 @@ mod tests {
         );
         m.update(Msg::ClipEnded { id: Some(2), path: "/v/b · replay 00-00-09 · incompleta.mp4".into(), said: Err("EIO".into()) });
         assert!(m.clip_note.as_deref().is_some_and(|n| n.contains("00-00-09") && !n.contains("00-00-08")), "{:?}", m.clip_note);
+        // the same when the service is found gone by not answering (round 39: only the exit was tested)
+        m.update(Msg::ClipAsked);
+        m.update(Msg::ClipAnswered(Ok(Clip { id: Some(5), path: "/v/c · replay 00-00-07.mp4".into(), finishing: false, duration_s: Some(7.0) })));
+        m.update(Msg::ClipEnded { id: Some(5), path: "/v/c · replay 00-00-07.mp4".into(), said: Ok(Some(7.0)) });
+        m.update(Msg::DaemonUnavailable("kalango-castd did not answer in time".into()));
+        assert!(m.clips_ended.is_empty(), "{:?}", m.clips_ended);
+        m.update(Msg::ClipAsked);
+        assert_eq!(
+            m.update(asked(5, "/v/d · replay 00-00-04.mp4")),
+            vec![Effect::FollowClip { id: Some(5), path: "/v/d · replay 00-00-04.mp4".into() }]
+        );
         // refused with its id: its end is known as this one's
         m.update(Msg::ClipAsked);
         m.update(Msg::ClipAnswered(Err((Some(7), "Disco cheio".into()))));
