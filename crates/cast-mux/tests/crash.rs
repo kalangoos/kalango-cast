@@ -298,6 +298,62 @@ fn kept_files_go_only_when_their_age_can_be_trusted() {
     let _ = std::fs::remove_dir_all(&keep);
 }
 
+/// On vfat or exFAT (no change time: the inode time is the creation time) or a filesystem that cannot be told, and with
+/// the clock not synchronized now, no kept file goes by its age (round 31: the vfat/exFAT protection was untested, its
+/// mutant survived); on ext4 with the clock synchronized, an old one goes.
+#[test]
+fn ages_that_cannot_be_trusted_remove_nothing() {
+    use cast_mux::recover::{clean_kept_with, EXFAT_TYPE, MSDOS_TYPE};
+    const EXT4: i64 = 0xef53;
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-fs");
+    let _ = std::fs::remove_dir_all(&keep);
+    std::fs::create_dir_all(&keep).unwrap();
+    let old = keep.join("old.mp4.cauda");
+    std::fs::write(&old, b"x").unwrap();
+    let later = std::time::SystemTime::now() + 4 * week;
+    for fs in [Some(MSDOS_TYPE), Some(EXFAT_TYPE), None] {
+        assert_eq!(clean_kept_with(&keep, week, later, fs, true), 0, "{fs:?}");
+        assert!(old.exists());
+    }
+    assert_eq!(clean_kept_with(&keep, week, later, Some(EXT4), false), 0, "the clock not synchronized");
+    assert!(old.exists());
+    assert_eq!(clean_kept_with(&keep, week, later, Some(EXT4), true), 1);
+    assert!(!old.exists());
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
+/// A file set aside while the clock was not synchronized (a machine without a real-time clock restores a saved time at
+/// boot: the file's time is then in the past, and another process would delete it early) carries a mark; nothing goes
+/// while the clock is not synchronized; the first scan with it synchronized takes the mark off (a rename: its age
+/// starts again then) and keeps it; from then on it ages.
+#[test]
+fn a_file_kept_with_the_clock_wrong_ages_from_when_the_clock_is_right() {
+    use cast_mux::recover::{clean_kept_with, with_clock_synced, UNSYNCED};
+    const EXT4: i64 = 0xef53;
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-clock");
+    let _ = std::fs::remove_dir_all(&keep);
+    std::fs::create_dir_all(&keep).unwrap();
+    let header = scratch("clock-header.mp4");
+    drop(record_sound(&header, 0));
+    released(&header);
+    let moved = with_clock_synced(false, || cast_mux::recover::set_aside_if_nothing(&header, &keep, false)).unwrap().unwrap();
+    let name = moved.file_name().unwrap().to_string_lossy().to_string();
+    assert_eq!(name, format!("clock-header.mp4.vazio{UNSYNCED}"));
+    let now = std::time::SystemTime::now();
+    let later = now + 4 * week;
+    assert_eq!(clean_kept_with(&keep, week, later, Some(EXT4), false), 0);
+    assert!(moved.exists(), "the clock still wrong: it stays, marked");
+    assert_eq!(clean_kept_with(&keep, week, later, Some(EXT4), true), 0, "the mark goes, the file stays");
+    let unmarked = keep.join("clock-header.mp4.vazio");
+    assert!(!moved.exists() && unmarked.exists());
+    assert_eq!(clean_kept_with(&keep, week, now + week / 7, Some(EXT4), true), 0, "a day after the clock was right");
+    assert!(unmarked.exists());
+    assert_eq!(clean_kept_with(&keep, week, later, Some(EXT4), true), 1, "four weeks after it");
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
 /// The file up to the end of the n-th fragment, its index left unpublished (`free`): the process stopped after the
 /// fragment's data and before its index was published.
 fn whole_unpublished(data: &[u8], nth: usize) -> Vec<u8> {

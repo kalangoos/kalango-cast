@@ -331,8 +331,10 @@ fn keep_folder(dir: &Path) -> io::Result<File> {
     Ok(d)
 }
 
-/// A new file in the keep folder (exclusive, mode 0600, never through a link); `name`, then `name.2`, `name.3`…
+/// A new file in the keep folder (exclusive, mode 0600, never through a link); `name`, then `name.2`, `name.3`… (with
+/// [`UNSYNCED`] after `name` when the clock is not synchronized: its time then is not to be trusted).
 fn create_kept(dir: &File, dir_path: &Path, name: &str) -> io::Result<(File, PathBuf)> {
+    let name = &format!("{name}{}", if clock_synced() { "" } else { UNSYNCED });
     for n in 1..100 {
         let candidate = if n == 1 { name.to_string() } else { format!("{name}.{n}") };
         let c = CString::new(candidate.as_bytes()).map_err(|_| refuse(cast_core::tr("NUL in the file name")))?;
@@ -348,9 +350,7 @@ fn create_kept(dir: &File, dir_path: &Path, name: &str) -> io::Result<(File, Pat
         if fd >= 0 {
             // SAFETY: fd is a fresh, valid fd that nothing else owns.
             let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-            if let Ok(m) = file.metadata() {
-                kept_this_session(m.dev(), m.ino());
-            }
+            kept_this_session(dir, &candidate);
             return Ok((file, dir_path.join(candidate)));
         }
         let e = io::Error::last_os_error();
@@ -905,7 +905,11 @@ fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dy
         return Ok(None);
     }
     let d = keep_folder(keep_dir)?;
-    let name = format!("{}.vazio", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let name = format!(
+        "{}.vazio{}",
+        path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        if clock_synced() { "" } else { UNSYNCED }
+    );
     let old = CString::new(path.as_os_str().as_bytes()).map_err(|_| refuse(cast_core::tr("NUL in the file name")))?;
     for n in 1..100 {
         let candidate = if n == 1 { name.clone() } else { format!("{name}.{n}") };
@@ -916,7 +920,7 @@ fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dy
             if std::fs::symlink_metadata(&moved).is_ok_and(|m| m.dev() == mine.dev() && m.ino() == mine.ino()) {
                 // (its time, when it was set aside: what the folder's list shows)
                 let _ = f.set_modified(std::time::SystemTime::now());
-                kept_this_session(mine.dev(), mine.ino());
+                kept_this_session(&d, &candidate);
                 return Ok(Some(moved));
             }
             // another file was put at that name meanwhile: it goes back where it was
@@ -939,62 +943,133 @@ pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
     clean_kept_at(keep_dir, max_age, std::time::SystemTime::now())
 }
 
-/// What this process put in a keep folder (device, inode): never removed by it, whatever its times say.
-static KEPT_THIS_SESSION: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// What this process put in a keep folder (the folder's device and inode, the file's name: never reused while the
+/// folder is there, unlike a file's inode once another is deleted): never removed by it, whatever its times say.
+static KEPT_THIS_SESSION: Mutex<Vec<(u64, u64, String)>> = Mutex::new(Vec::new());
 
-fn kept_this_session(dev: u64, ino: u64) {
-    if let Ok(mut k) = KEPT_THIS_SESSION.lock() {
-        k.push((dev, ino));
+fn kept_this_session(dir: &File, name: &str) {
+    if let (Ok(d), Ok(mut k)) = (dir.metadata(), KEPT_THIS_SESSION.lock()) {
+        k.push((d.dev(), d.ino(), name.to_string()));
     }
 }
 
-/// Filesystems whose inode time is no change time (vfat's and exFAT's is the creation time): what is there is never
-/// removed by its age, which cannot be trusted.
-fn ages_untrusted(dir: &Path) -> bool {
-    const MSDOS: i64 = 0x4d44;
-    const EXFAT: i64 = 0x2011_bab0;
-    let Ok(c) = CString::new(dir.as_os_str().as_bytes()) else { return true };
+/// After a kept file's name when it was put there with the clock not synchronized (a machine without a real-time clock
+/// restores a saved time at boot, before the network time): its inode time is not when it was put there. At the first
+/// scan with a synchronized clock it loses the mark (a rename, which makes that its time: its age starts again).
+pub const UNSYNCED: &str = ".sem-hora";
+
+thread_local! {
+    /// For the tests: whether the clock counts as synchronized on this thread (None: ask the system).
+    static CLOCK_SYNCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the clock counted as synchronized or not on this thread (the tests: a clock wrong at boot).
+#[doc(hidden)]
+pub fn with_clock_synced<R>(synced: bool, f: impl FnOnce() -> R) -> R {
+    let before = CLOCK_SYNCED.with(|c| c.replace(Some(synced)));
+    let r = f();
+    CLOCK_SYNCED.with(|c| c.set(before));
+    r
+}
+
+/// Whether the system clock is synchronized (adjtimex, only read: needs no privilege).
+fn clock_synced() -> bool {
+    if let Some(s) = CLOCK_SYNCED.with(|c| c.get()) {
+        return s;
+    }
+    // SAFETY: a zeroed timex is valid; modes 0 only reads the kernel's clock state into it.
+    let mut t: libc::timex = unsafe { std::mem::zeroed() };
+    // SAFETY: `t` is a valid, writable timex.
+    let state = unsafe { libc::adjtimex(&mut t) };
+    state >= 0 && state != libc::TIME_ERROR && t.status & libc::STA_UNSYNC == 0
+}
+
+/// The type of the filesystem `dir` is on (statfs), if it can be told.
+fn fs_type(dir: &Path) -> Option<i64> {
+    let c = CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: statfs fills `st` for a NUL-terminated path
     if unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
-        return true;
+        return None;
     }
     // SAFETY: statfs succeeded
-    let kind = unsafe { st.assume_init() }.f_type;
-    kind == MSDOS || kind == EXFAT
+    Some(unsafe { st.assume_init() }.f_type)
+}
+
+/// vfat's filesystem type (statfs).
+pub const MSDOS_TYPE: i64 = 0x4d44;
+/// exFAT's.
+pub const EXFAT_TYPE: i64 = 0x2011_bab0;
+
+/// Whether the ages of what is on a filesystem of type `kind` cannot be trusted: vfat's and exFAT's inode time is the
+/// creation time, no change time; an unknown type is not trusted either.
+fn ages_untrusted(kind: Option<i64>) -> bool {
+    kind.is_none_or(|k| k == MSDOS_TYPE || k == EXFAT_TYPE)
 }
 
 /// [`clean_kept`] as if it were `now`: for the tests that inject times (a clock wrong at boot, a time in the future).
 /// Nothing is removed whose age cannot be trusted: on a filesystem without a real change time, with a time after now,
-/// or put there by this process.
+/// put there by this process, put there while the clock was not synchronized, or with the clock not synchronized now.
 #[doc(hidden)]
 pub fn clean_kept_at(keep_dir: &Path, max_age: std::time::Duration, now: std::time::SystemTime) -> usize {
-    if ages_untrusted(keep_dir) {
+    clean_kept_with(keep_dir, max_age, now, fs_type(keep_dir), clock_synced())
+}
+
+/// [`clean_kept_at`] with the filesystem's type and the clock's state given (the tests).
+#[doc(hidden)]
+pub fn clean_kept_with(keep_dir: &Path, max_age: std::time::Duration, now: std::time::SystemTime, fs: Option<i64>, synced: bool) -> usize {
+    // (a clock not synchronized now: no age can be told)
+    if ages_untrusted(fs) || !synced {
         return 0;
     }
     // only a real folder of this user: a link there would make this delete in the folder it points to
     // SAFETY: geteuid has no preconditions.
-    let ours = std::fs::symlink_metadata(keep_dir).is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() });
-    if !ours {
+    let me = unsafe { libc::geteuid() };
+    let Ok(folder) = std::fs::symlink_metadata(keep_dir) else { return 0 };
+    if !folder.is_dir() || folder.uid() != me {
         return 0;
     }
     let Ok(entries) = std::fs::read_dir(keep_dir) else { return 0 };
-    // SAFETY: geteuid has no preconditions.
-    let me = unsafe { libc::geteuid() };
     let mine = KEPT_THIS_SESSION.lock().map(|k| k.clone()).unwrap_or_default();
     let mut removed = 0;
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+        if !((name.contains(".cauda") || name.contains(".vazio")) && meta.is_file() && meta.uid() == me) {
+            continue;
+        }
+        if name.contains(UNSYNCED) {
+            // put there with the clock wrong: from now on its time is right (the rename sets it)
+            unmark(keep_dir, &name);
+            continue;
+        }
         // aged by when it was put there (moving it there changes its inode's time; its own time is the recording's, which
         // may be weeks old: round 29, a file set aside was deleted at the next scan)
         let put = std::time::UNIX_EPOCH + std::time::Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec().clamp(0, 999_999_999) as u32);
         // (a time after now: a clock that was wrong; its age is not known, it stays)
-        let old = now.duration_since(put).is_ok_and(|age| age > max_age) && !mine.contains(&(meta.dev(), meta.ino()));
-        if (name.contains(".cauda") || name.contains(".vazio")) && meta.is_file() && meta.uid() == me && old && std::fs::remove_file(e.path()).is_ok()
-        {
+        let old = now.duration_since(put).is_ok_and(|age| age > max_age)
+            && !mine.iter().any(|(dev, ino, n)| *dev == folder.dev() && *ino == folder.ino() && *n == name);
+        if old && std::fs::remove_file(e.path()).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+/// Takes the [`UNSYNCED`] mark off a kept file's name (never replacing another file: `.2`, `.3`… if taken).
+fn unmark(keep_dir: &Path, name: &str) {
+    let Ok(d) = keep_folder(keep_dir) else { return };
+    let base = name.replacen(UNSYNCED, "", 1);
+    let Ok(old) = CString::new(name.as_bytes()) else { return };
+    for n in 1..100 {
+        let candidate = if n == 1 { base.clone() } else { format!("{base}.{n}") };
+        let Ok(new) = CString::new(candidate.as_bytes()) else { return };
+        // SAFETY: both names are NUL-terminated, `d` an open directory fd; nothing is replaced (RENAME_NOREPLACE)
+        if unsafe { libc::renameat2(d.as_raw_fd(), old.as_ptr(), d.as_raw_fd(), new.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+            return;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
+            return;
+        }
+    }
 }
