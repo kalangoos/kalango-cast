@@ -695,8 +695,7 @@ mod tests {
     #[test]
     fn the_wait_is_only_for_our_own_port() {
         let (tx, _rx) = async_channel::unbounded();
-        let other = TcpListener::bind("127.0.0.1:0").unwrap();
-        let busy = other.local_addr().unwrap().port();
+        let (_other, busy) = held_by_another_program();
         // our server stopped a moment ago, on another port
         LAST_CLOSED.lock().unwrap().push((busy.wrapping_add(1).max(1024), std::time::Instant::now()));
         let t0 = std::time::Instant::now();
@@ -738,12 +737,33 @@ mod tests {
     #[test]
     fn a_port_someone_else_holds_is_refused_at_once() {
         let (tx, _rx) = async_channel::unbounded();
-        let other = TcpListener::bind("127.0.0.1:0").unwrap();
-        let settings = Settings { enabled: true, port: other.local_addr().unwrap().port(), password: "a-password-long-enough".into(), lan: false };
+        let (_other, busy) = held_by_another_program();
+        let settings = Settings { enabled: true, port: busy, password: "a-password-long-enough".into(), lan: false };
         let t0 = std::time::Instant::now();
         let e = start(&settings, tx).err().expect("busy");
         assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
         assert!(t0.elapsed() < Duration::from_millis(200), "{:?}", t0.elapsed());
+    }
+
+    /// A port held as another program would hold it, and never one our servers of the other tests here freed lately:
+    /// the system may give that one out again, and then the wait for our own port rightly applies (seen once in 180
+    /// runs of the tests under load).
+    fn held_by_another_program() -> (TcpListener, u16) {
+        let recent = |p: u16| {
+            LAST_CLOSED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(q, at)| *q == p && at.elapsed() < Duration::from_secs(3))
+        };
+        (0..100)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .map(|l| {
+                let p = l.local_addr().unwrap().port();
+                (l, p)
+            })
+            .find(|(_, p)| !recent(*p))
+            .expect("a port no server here freed")
     }
 
     /// Who listens on `port` now (from /proc: the processes of this user with that socket), to say why a bind failed.
