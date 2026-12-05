@@ -114,12 +114,16 @@ impl DestShared {
 #[derive(Default)]
 struct Bodies {
     all: VecDeque<Arc<Vec<u8>>>,
+    /// The room a new body gets: the pool's own, or the most any body took so far. A body made in a burst only as big
+    /// as its frame grew again for the next bigger one: an allocation per frame under load, the pool not growing
+    /// (round 22: 4 in 1000 frames).
+    capacity: usize,
 }
 
 impl Bodies {
     /// A pool with `n` bodies of `capacity` bytes ready (the encoder may hand several sound frames at once).
     fn with(n: usize, capacity: usize) -> Bodies {
-        Bodies { all: (0..n).map(|_| Arc::new(Vec::with_capacity(capacity))).collect() }
+        Bodies { all: (0..n).map(|_| Arc::new(Vec::with_capacity(capacity))).collect(), capacity }
     }
 
     /// How many bodies the pool has (it grows when a burst needs more than it had; it never shrinks).
@@ -128,13 +132,21 @@ impl Bodies {
         self.all.len()
     }
 
+    /// How many bodies the pool's own list has room for (it grows by doubling).
+    #[cfg(test)]
+    fn room(&self) -> usize {
+        self.all.capacity()
+    }
+
     /// A body filled by `fill`: one only the pool holds (no destination can see it change), or a new one.
     fn take(&mut self, fill: impl FnOnce(&mut Vec<u8>)) -> Arc<Vec<u8>> {
         let free = self.all.iter().position(|b| Arc::strong_count(b) == 1);
-        let mut body = free.and_then(|i| self.all.remove(i)).unwrap_or_default();
+        let capacity = self.capacity;
+        let mut body = free.and_then(|i| self.all.remove(i)).unwrap_or_else(|| Arc::new(Vec::with_capacity(capacity)));
         if let Some(v) = Arc::get_mut(&mut body) {
             v.clear();
             fill(v);
+            self.capacity = self.capacity.max(v.capacity());
         }
         self.all.push_back(body.clone());
         body
@@ -385,6 +397,9 @@ struct Hub {
     video_bodies: Bodies,
     audio_bodies: Bodies,
     aac_frame: Vec<u8>,
+    /// The allocations made inside the AAC encoder's calls (push, pull): the encoder's, not the hub's (for the test).
+    #[cfg(test)]
+    encoder_allocations: u64,
 }
 
 impl Hub {
@@ -414,6 +429,8 @@ impl Hub {
             // AAC frames are at most 1536 bytes (6144 bits a channel) and come a few at a time
             audio_bodies: Bodies::with(32, 1600),
             aac_frame: Vec::with_capacity(1600),
+            #[cfg(test)]
+            encoder_allocations: 0,
         }
     }
 
@@ -443,11 +460,27 @@ impl Hub {
                 let _ = self.recycle_pcm.try_send(pcm);
                 let Some(enc) = self.aac.as_mut() else { return };
                 let base = &mut self.audio_base_ns;
+                #[cfg(test)]
+                let counted = &mut self.encoder_allocations;
                 self.mixer.ready(&mut |pts, pcm| {
                     base.get_or_insert(pts);
+                    #[cfg(test)]
+                    let before = crate::counting::allocations();
                     let _ = enc.push(pcm);
+                    #[cfg(test)]
+                    {
+                        *counted += crate::counting::allocations() - before;
+                    }
                 });
-                while let Some(pts) = enc.pull_into(&mut self.aac_frame) {
+                loop {
+                    #[cfg(test)]
+                    let before = crate::counting::allocations();
+                    let pulled = enc.pull_into(&mut self.aac_frame);
+                    #[cfg(test)]
+                    {
+                        self.encoder_allocations += crate::counting::allocations() - before;
+                    }
+                    let Some(pts) = pulled else { break };
                     let frame = &self.aac_frame;
                     let body = self.audio_bodies.take(|v| flv::audio_frame_into(frame, v));
                     let ms = ((self.audio_base_ns.unwrap_or(0) + pts) / 1_000_000) as u32;
@@ -798,26 +831,92 @@ mod tests {
         assert!(!format!("{:?}", d("rtmp://a/live", "secret-key")).contains("secret-key"));
     }
 
-    /// Per frame of video and 20 ms of sound, once warm, the hub allocates nothing (the AAC encoder's own buffers are
-    /// GStreamer's, out of this count) — except to grow a pool when a burst needs more bodies than it ever had: an AAC
-    /// encoder starved by a busy machine hands many frames at once (seen with a load of 25: 58 allocations, the sound
-    /// pool going past its 32). The pool keeps those bodies: the next burst of that size allocates nothing.
+    /// Per frame of video and 20 ms of sound, once warm, the hub allocates nothing — except to grow a pool when a burst
+    /// needs more bodies than it ever had: an AAC encoder starved by a busy machine hands many frames at once (seen with
+    /// a load of 25: 58 allocations, the sound pool going past its 32). Counted exactly: a new body is its Arc and its
+    /// Vec (made with room for any frame, [`a_body_made_in_a_burst_holds_any_later_frame`]), and the pool's list may
+    /// double. The pool keeps those bodies: the next burst of that size allocates nothing. The AAC encoder's own calls
+    /// are counted apart: their buffers are GStreamer's, and the one thing they allocate is the encoder's setup the
+    /// first time a frame comes out (its AudioSpecificConfig), inside the window only when a busy machine kept the
+    /// encoder from answering during the warm-up ([`an_encoder_answering_late_allocates_only_its_setup`]).
     #[test]
     fn the_hub_allocates_nothing_per_frame() {
         for tracks in [0, 1] {
-            let (made, got, aac, grown) = hub_allocations(tracks);
-            assert!(got >= 2000, "every frame reached both destinations: {got}");
-            // a new body is its Arc and its Vec; the pool's own deque may grow once on top
-            assert!(
-                made <= 2 * grown + if grown > 0 { 2 } else { 0 },
-                "allocations in 1000 frames of video and {tracks} sound tracks (AAC encoder there: {aac}): {made}, pools grew by {grown}"
+            let w = hub_allocations(tracks, false);
+            assert!(w.got >= 2000, "every frame reached both destinations: {}", w.got);
+            assert_eq!(
+                w.made - w.encoder,
+                2 * w.grown + w.doubled,
+                "the hub's allocations in 1000 frames of video and {tracks} sound tracks (AAC encoder there: {}): pools grew by \
+                 {} bodies, their lists doubled {} times; the encoder's: {} (its first frame in the window: {})",
+                w.aac,
+                w.grown,
+                w.doubled,
+                w.encoder,
+                w.first_frame_inside
             );
+            assert_eq!(w.encoder, u64::from(w.first_frame_inside), "the encoder's allocations once warm");
         }
     }
 
-    /// The allocations the hub makes in 1000 frames once warm, the messages the destinations got, whether the AAC
-    /// encoder was there, and by how many bodies its pools grew meanwhile.
-    fn hub_allocations(tracks: usize) -> (u64, usize, bool, u64) {
+    /// A machine so busy the AAC encoder had not answered during the warm-up: its first frame comes out inside the
+    /// window. Made certain here (a warm hub gets a new encoder that has not answered yet, and the window lasts until it
+    /// does): the hub's allocations are still only its pools growing, and the encoder's exactly its setup (one).
+    #[test]
+    fn an_encoder_answering_late_allocates_only_its_setup() {
+        let w = hub_allocations(1, true);
+        assert!(w.aac && w.first_frame_inside, "the new encoder answered inside the window");
+        assert_eq!(w.made - w.encoder, 2 * w.grown + w.doubled, "the hub's (pools grew by {}, doubled {})", w.grown, w.doubled);
+        assert_eq!(w.encoder, 1, "the encoder's setup");
+    }
+
+    /// A body made while a burst held every other one is made with room for any frame the pool has carried or is made
+    /// for: used again for a bigger frame it never grows (it used to be only as big as its first frame: under load, a
+    /// burst of small AAC frames grew the sound pool during the warm-up, and those bodies grew again for bigger frames,
+    /// 4 allocations in 1000 frames with the pool not growing, round 22).
+    #[test]
+    fn a_body_made_in_a_burst_holds_any_later_frame() {
+        // the sound's pool (room for the biggest AAC frame from the start) and the video's (none: as big as a frame got)
+        for (pool, small, big) in [(Bodies::with(2, 1600), 10, 1538), (Bodies::default(), 20_000, 60_000)] {
+            let mut pool = pool;
+            // a big frame once (a keyframe), then a burst: three bodies held at once, the third new, all small frames
+            drop(pool.take(|v| v.resize(big, 0)));
+            let mut held = Vec::with_capacity(3);
+            for _ in 0..3 {
+                held.push(pool.take(|v| v.resize(small, 1)));
+            }
+            held.clear();
+            assert_eq!(pool.len(), 3);
+            // then every body again, for big frames
+            let before = crate::counting::allocations();
+            for _ in 0..3 {
+                held.push(pool.take(|v| v.resize(big, 2)));
+            }
+            assert_eq!(crate::counting::allocations() - before, 0, "a body grew again ({small} then {big} bytes)");
+            assert!(held.iter().all(|b| b.len() == big));
+        }
+    }
+
+    /// What [`hub_allocations`] saw in its window.
+    struct Window {
+        /// Allocations in the window, all of them and those inside the AAC encoder's calls.
+        made: u64,
+        encoder: u64,
+        /// Messages the destinations got.
+        got: usize,
+        aac: bool,
+        /// Bodies the pools grew by, and how many times their lists doubled.
+        grown: u64,
+        doubled: u64,
+        /// The encoder's first frame came out inside the window (it had not during the warm-up).
+        first_frame_inside: bool,
+    }
+
+    /// The allocations the hub makes in 1000 frames once warm (all, and inside the encoder's calls), the messages the
+    /// destinations got, whether the AAC encoder was there, how its pools grew meanwhile, and whether the encoder's
+    /// first frame came out inside the window. The sound changes from frame to frame (silence, quiet and loud noise), so
+    /// the AAC frames do too; with `late_encoder` a new encoder takes over just before the window.
+    fn hub_allocations(tracks: usize, late_encoder: bool) -> Window {
         let (rv, back_v) = mpsc::sync_channel(64);
         let (rp, back_p) = mpsc::sync_channel(64);
         let (mut queues, mut outs) = (Vec::new(), Vec::new());
@@ -828,19 +927,28 @@ mod tests {
         }
         let mut hub = Hub::new(outs, tracks, rv, rp);
         let aac = hub.aac.is_some();
-        let (mut video, mut pcm) = (vec![0x27u8; 30_000], vec![0.1f32; SLOT_SAMPLES]);
+        let (mut video, mut pcm) = (vec![0x27u8; 30_000], vec![0.0f32; SLOT_SAMPLES]);
+        let mut seed = 0x2545_f491_u32;
         // a frame of video and 20 ms of sound; the recorder takes its buffers back (its pools), and each destination
         // sends what it got (dropping it): how many messages the destinations got
         let mut frame = |hub: &mut Hub, k: u64| {
+            let loud = [0.0, 0.02, 0.3, 0.1][(k / 7 % 4) as usize];
+            for v in pcm.iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *v = (seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * loud;
+            }
             hub.handle(LiveIn::Video { body: std::mem::take(&mut video), pts_ns: k * 20_000_000, key: k % 50 == 0 });
             hub.handle(LiveIn::Pcm { track: 0, pts_ns: k * 20_000_000, pcm: std::mem::take(&mut pcm) });
             video = back_v.try_recv().expect("the video buffer came back");
             pcm = back_p.try_recv().expect("the sound buffer came back");
             queues.iter().map(|q| q.try_iter().count()).sum::<usize>()
         };
-        // warm: 300 frames, and the encoder's first frames out (it runs on its own thread)
+        // warm: 300 frames, and the encoder's first frames out (it runs on its own thread; a busy machine may keep it
+        // waiting a long while)
         let mut k = 0;
-        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let until = std::time::Instant::now() + Duration::from_secs(60);
         while k < 300 || (aac && hub.aac.as_ref().is_some_and(|a| a.config().is_none()) && std::time::Instant::now() < until) {
             frame(&mut hub, k);
             k += 1;
@@ -849,9 +957,38 @@ mod tests {
             }
         }
         let pools = |hub: &Hub| (hub.video_bodies.len() + hub.audio_bodies.len()) as u64;
-        let (before, held) = (crate::counting::allocations(), pools(&hub));
-        let got: usize = (k..k + 1000).map(|k| frame(&mut hub, k)).sum();
-        (crate::counting::allocations() - before, got, aac, pools(&hub) - held)
+        let rooms = |hub: &Hub| [hub.video_bodies.room(), hub.audio_bodies.room()];
+        if late_encoder {
+            hub.aac = Some(cast_encode::aac::AacEncoder::new(128_000).expect("an AAC encoder"));
+        }
+        let unanswered = |hub: &Hub| hub.aac.as_ref().is_some_and(|a| a.config().is_none());
+        let first_frame_inside = unanswered(&hub);
+        let (before, held, room, encoder) = (crate::counting::allocations(), pools(&hub), rooms(&hub), hub.encoder_allocations);
+        // 1000 frames, and on until the encoder answered (when it had not yet)
+        let (mut got, end) = (0, k + 1000);
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while k < end || (first_frame_inside && unanswered(&hub) && std::time::Instant::now() < until) {
+            got += frame(&mut hub, k);
+            k += 1;
+            if k >= end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let made = crate::counting::allocations() - before;
+        // a list growing one at a time doubles (at least 4)
+        let doubled = room
+            .iter()
+            .zip(rooms(&hub))
+            .map(|(&from, to)| {
+                let (mut c, mut n) = (from, 0);
+                while c < to {
+                    c = (c * 2).max(4);
+                    n += 1;
+                }
+                n
+            })
+            .sum();
+        Window { made, encoder: hub.encoder_allocations - encoder, got, aac, grown: pools(&hub) - held, doubled, first_frame_inside }
     }
 
     /// A connection's live starts at a keyframe (once the headers went out), at time 0 on it; the sound before that
