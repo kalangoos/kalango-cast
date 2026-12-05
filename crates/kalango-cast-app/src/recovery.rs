@@ -1801,6 +1801,32 @@ mod tests {
             assert!(s.unjudged.is_empty() && s.found.len() == 1 && s.found[0].result.is_ok(), "found and finished once it can look: {s:?}");
             let _ = std::fs::remove_dir_all(&d);
         }
+        // dated after now, watched, and at the next look it cannot be looked at (the folder no longer lets one look):
+        // said, never taken for gone nor judged; once it can be, watched again from then, and judged (round 39)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let d = folder("unjudged-dated-unlooked");
+            let ahead = d.join("ahead.mp4");
+            drop(recording(&ahead));
+            released(&ahead);
+            let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+            std::fs::OpenOptions::new().write(true).open(&ahead).unwrap().set_modified(later).unwrap();
+            let watch = Duration::from_millis(300);
+            let s = scan_and_finish_with(&d, Engine::Idle, watch);
+            assert!(matches!(s.unjudged.as_slice(), [Unjudged::Watching { files: 1, .. }]), "{s:?}");
+            std::thread::sleep(watch);
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let s = scan_and_finish_with(&d, Engine::Idle, watch);
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(s.found.is_empty(), "{s:?}");
+            assert!(matches!(s.unjudged.as_slice(), [Unjudged::Unlooked { files: 1, .. }]), "{s:?}");
+            let s = scan_and_finish_with(&d, Engine::Idle, watch);
+            assert!(matches!(s.unjudged.as_slice(), [Unjudged::Watching { files: 1, .. }]), "watched again: {s:?}");
+            std::thread::sleep(watch);
+            let s = scan_and_finish_with(&d, Engine::Idle, watch);
+            assert!(s.unjudged.is_empty() && s.found.len() == 1 && s.found[0].result.is_ok(), "{s:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
         // a recording another program writes now: judged (not interrupted), nothing left unjudged
         let d = folder("unjudged-live");
         let live = recording(&d.join("live.mp4"));
