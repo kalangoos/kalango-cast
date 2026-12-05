@@ -76,13 +76,22 @@ enum Outcome {
     NothingRecorded,
     /// Nothing finished, and some file held something: every file says why.
     NothingRecovered,
+    /// Only files that could not be read: whose they are is not known, nothing is said of a recording (round 34: "the
+    /// recording stopped mid way" was said above a file the row said nobody knows whose it is).
+    OnlyUnreadable,
 }
 
 impl Outcome {
+    /// What the scan did with the recordings it knows are ours (the files it could not read are said apart).
     fn of(found: &[Found]) -> Outcome {
+        let found: Vec<&Found> = found.iter().filter(|f| !f.unreadable()).collect();
+        Self::of_ours(&found)
+    }
+
+    fn of_ours(found: &[&Found]) -> Outcome {
         if found.is_empty() {
             Outcome::Clean
-        } else if found.iter().any(Found::finished) {
+        } else if found.iter().any(|f| f.finished()) {
             Outcome::Finished
         } else if found.iter().all(|f| matches!(f.nothing, Some(Nothing::SetAside(_) | Nothing::Empty))) {
             Outcome::NothingRecorded
@@ -90,9 +99,68 @@ impl Outcome {
             Outcome::NothingRecovered
         }
     }
+
+    /// Of everything found: [`Outcome::of`], or [`Outcome::OnlyUnreadable`] when only unreadable files were.
+    fn of_all(found: &[Found]) -> Outcome {
+        match Self::of(found) {
+            Outcome::Clean if !found.is_empty() => Outcome::OnlyUnreadable,
+            o => o,
+        }
+    }
+}
+
+/// The card's title and what it says under it, from what the scan did (`folder`: where it looked).
+fn heading(found: &[Found], folder: &Path) -> (String, String) {
+    let ours: Vec<&Found> = found.iter().filter(|f| !f.unreadable()).collect();
+    // (newest first: the scan sorted them so)
+    let latest = || ours.first().map(|f| when_text(f.when)).unwrap_or_default();
+    match Outcome::of_all(found) {
+        Outcome::Clean => (
+            tr("At most the last piece is lost").to_string(),
+            trf(
+                "Every recording is a fragmented MP4: each piece is closed about every 2 s. If the system goes down, you lose at most the last piece, and Kalango Cast finishes the file the next time it opens. No interrupted recording in {dir}.",
+                &[("dir", cast_core::text::escape_unsafe(&folder.display().to_string()))],
+            ),
+        ),
+        Outcome::OnlyUnreadable => (
+            tr("Some files in the recordings folder could not be read").to_string(),
+            tr("They were left as they are: whose they are is not known, and nothing was done to them.").to_string(),
+        ),
+        Outcome::NothingRecovered => (
+            tr("The previous session ended suddenly: nothing could be recovered").to_string(),
+            trf(
+                "{when} · the recording stopped mid way (the computer, the session or the service went down). None of these files could be finished.",
+                &[("when", latest())],
+            ),
+        ),
+        Outcome::NothingRecorded => (
+            tr("The previous session ended suddenly before anything was recorded").to_string(),
+            trf(
+                "{when} · the recording stopped before its first piece (the computer, the session or the service went down): nothing was recorded in these files.",
+                &[("when", latest())],
+            ),
+        ),
+        Outcome::Finished => (
+            if ours.iter().all(|f| f.result.is_ok()) {
+                tr("The previous session ended suddenly: its recordings were finished up to their last saved piece")
+            } else {
+                tr("The previous session ended suddenly")
+            }
+            .to_string(),
+            trf(
+                "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.",
+                &[("when", latest())],
+            ),
+        ),
+    }
 }
 
 impl Found {
+    /// It could not be read: whose it is is not known (said apart).
+    fn unreadable(&self) -> bool {
+        matches!(self.nothing, Some(Nothing::Unreadable(_)))
+    }
+
     fn finished(&self) -> bool {
         self.nothing.is_none() && self.result.is_ok()
     }
@@ -501,56 +569,17 @@ pub fn page(
             let found = found.borrow();
             // what the scan did, said as it is: the shield only when something was finished
             let outcome = Outcome::of(&found);
-            let nothing_recovered = outcome == Outcome::NothingRecovered;
-            let only_set_aside = outcome == Outcome::NothingRecorded;
             let top = hbox(12);
-            top.append(&match outcome {
-                Outcome::NothingRecovered => icon("alert", 16, &["coral-fg"]),
+            top.append(&match Outcome::of_all(&found) {
+                Outcome::NothingRecovered | Outcome::OnlyUnreadable => icon("alert", 16, &["coral-fg"]),
                 Outcome::NothingRecorded => icon("folder", 16, &["text2"]),
                 _ => icon("shield", 16, &["teal-fg"]),
             });
             let col = vbox(8);
             col.set_hexpand(true);
-            let all_ok = found.iter().all(|f| f.result.is_ok());
-            let (t, s) = if found.is_empty() {
-                (
-                    tr("At most the last piece is lost"),
-                    trf(
-                        "Every recording is a fragmented MP4: each piece is closed about every 2 s. If the system goes down, you lose at most the last piece, and Kalango Cast finishes the file the next time it opens. No interrupted recording in {dir}.",
-                        &[("dir", cast_core::text::escape_unsafe(&folder.borrow().display().to_string()))],
-                    ),
-                )
-            } else {
-                let latest = found.first().map(|f| when_text(f.when)).unwrap_or_default();
-                (
-                    if nothing_recovered {
-                        tr("The previous session ended suddenly: nothing could be recovered")
-                    } else if only_set_aside {
-                        tr("The previous session ended suddenly before anything was recorded")
-                    } else if all_ok {
-                        tr("The previous session ended suddenly: its recordings were finished up to their last saved piece")
-                    } else {
-                        tr("The previous session ended suddenly")
-                    },
-                    if nothing_recovered {
-                        trf(
-                            "{when} · the recording stopped mid way (the computer, the session or the service went down). None of these files could be finished.",
-                            &[("when", latest)],
-                        )
-                    } else if only_set_aside {
-                        trf(
-                            "{when} · the recording stopped before its first piece (the computer, the session or the service went down): nothing was recorded in these files.",
-                            &[("when", latest)],
-                        )
-                    } else {
-                        trf(
-                            "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.",
-                            &[("when", latest)],
-                        )
-                    },
-                )
-            };
-            let tl = wrap(t, &["t17", "semibold"]);
+            // what it says is of our recordings only: the files it could not read are said apart, below them
+            let (t, s) = heading(&found, &folder.borrow());
+            let tl = wrap(&t, &["t17", "semibold"]);
             line_height(&tl, 21);
             col.append(&tl);
             col.append(&wrap(&s, &["t12", "text2"]));
@@ -559,7 +588,18 @@ pub fn page(
             if !found.is_empty() {
                 let list = vbox(6);
                 list.set_margin_top(18);
-                for f in found.iter() {
+                for f in found.iter().filter(|f| !f.unreadable()) {
+                    list.append(&row(f));
+                }
+                // the files it could not read, apart (whose they are is not known); under their own heading when
+                // there are recordings of ours above
+                let unreadable: Vec<&Found> = found.iter().filter(|f| f.unreadable()).collect();
+                if !unreadable.is_empty() && outcome != Outcome::Clean {
+                    let h = wrap(tr("Could not be read (whose they are is not known):"), &["t12", "text2"]);
+                    h.set_margin_top(10);
+                    list.append(&h);
+                }
+                for f in unreadable {
                     list.append(&row(f));
                 }
                 body.append(&list);
@@ -1076,6 +1116,35 @@ mod tests {
         // something in one of them, nothing finished: not "nothing was recorded"
         assert_eq!(Outcome::of(&[aside(), refused()]), Outcome::NothingRecovered);
         assert_eq!(Outcome::of(&[refused(), f(Err("x".into()), Some(Nothing::Unreadable("x".into())))]), Outcome::NothingRecovered);
+    }
+
+    /// The card's heading speaks of our recordings only; files it could not read are said apart (round 34: with only an
+    /// unreadable file, "the recording stopped mid way" was said above a row saying nobody knows whose it is).
+    #[test]
+    fn the_heading_speaks_only_of_our_recordings() {
+        let f = |result: Result<Recovered, String>, nothing: Option<Nothing>| Found { path: PathBuf::from("a.mp4"), when: 0, result, nothing };
+        let done = || f(Ok(Recovered { duration_s: 3.0, cut_bytes: 0, kept: None, sound_only: false }), None);
+        let aside = || f(Err(String::new()), Some(Nothing::SetAside(PathBuf::from(".recuperação/a.mp4.vazio"))));
+        let unreadable = || f(Err("x".into()), Some(Nothing::Unreadable("Permissão negada".into())));
+        let folder = Path::new("/home/a/Videos");
+        let stopped = trf(
+            "{when} · the recording stopped mid way (the computer, the session or the service went down). None of these files could be finished.",
+            &[("when", String::new())],
+        );
+        let mid_way = stopped.split(" (").next().unwrap().trim_start_matches(" · ").to_string();
+        // only unreadable files: nothing said of a recording
+        assert_eq!(Outcome::of_all(&[unreadable()]), Outcome::OnlyUnreadable);
+        assert_eq!(Outcome::of(&[unreadable(), unreadable()]), Outcome::Clean, "none of ours");
+        let (t, s) = heading(&[unreadable()], folder);
+        assert_eq!(t, tr("Some files in the recordings folder could not be read"));
+        assert!(!s.contains(&mid_way) && !t.contains(tr("The previous session ended suddenly")), "{t} / {s}");
+        // with ours, the heading is of ours: finished all well (the unreadable one does not make it "not all well")
+        let (t, _) = heading(&[unreadable(), done()], folder);
+        assert_eq!(t, tr("The previous session ended suddenly: its recordings were finished up to their last saved piece"));
+        assert_eq!(Outcome::of_all(&[unreadable(), aside()]), Outcome::NothingRecorded, "not \"nothing could be recovered\"");
+        let (t, _) = heading(&[unreadable(), aside()], folder);
+        assert_eq!(t, tr("The previous session ended suddenly before anything was recorded"));
+        assert_eq!(heading(&[], folder).0, tr("At most the last piece is lost"));
     }
 
     /// The claims of a footer: for each group sentence, the names it lists (None: no such sentence).
