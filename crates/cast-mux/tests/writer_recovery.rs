@@ -94,11 +94,14 @@ struct Scenario {
     encode: u64,
     /// The recording's rate (frames a second).
     rate: u32,
+    /// Runs of sound packets dropped before the mux (its queue full: a stuck disk), the ones after them at their own
+    /// times.
+    drops: bool,
 }
 
 impl Scenario {
     fn new(screen: Screen, sounds: Vec<Sound>, first_frame: u64, secs: u64) -> Scenario {
-        Scenario { screen, sounds, first_frame, secs, pauses: vec![], disk: 0, encode: MS, rate: 60 }
+        Scenario { screen, sounds, first_frame, secs, pauses: vec![], disk: 0, encode: MS, rate: 60, drops: false }
     }
 }
 
@@ -234,8 +237,16 @@ fn arrivals(sc: &Scenario, rng: &mut Rng) -> (Vec<(u64, Msg)>, Shown) {
     let end = media_reached(&sc.pauses, sc.secs * S);
     for (k, s) in sc.sounds.iter().enumerate() {
         let mut t = s.starts;
+        let mut dropping = 0;
         while s.stops.is_none_or(|stop| t < stop) && t + 20 * MS <= end {
-            msgs.push((wall_at(&sc.pauses, t + 20 * MS) + s.lag, 0, Msg::Sound { track: k, pts: t }));
+            if sc.drops && dropping == 0 && rng.below(150) == 0 {
+                dropping = 1 + rng.below(300);
+            }
+            if dropping > 0 {
+                dropping -= 1;
+            } else {
+                msgs.push((wall_at(&sc.pauses, t + 20 * MS) + s.lag, 0, Msg::Sound { track: k, pts: t }));
+            }
             t += 20 * MS;
         }
     }
@@ -251,8 +262,10 @@ fn rate_kept(name: &str, sc: &Scenario, s: &Shown) {
     let end = media_reached(&sc.pauses, sc.secs * S);
     assert!(s.shown.len() as u64 <= end * u64::from(sc.rate) / S + 2, "{name}: {} frames in {} s at {} fps", s.shown.len(), end / S, sc.rate);
     let in_pause = |from: u64, to: u64| sc.pauses.iter().any(|&(a, b)| a <= to && from < b);
+    // (a pause can put two frames of a steady source as close as it likes in media time: the one after it is held like
+    // any early frame, so the exact check is for recordings without one)
     if let Screen::Constant(fps, jitter) = sc.screen {
-        if fps <= u64::from(sc.rate) && jitter <= 30 {
+        if fps <= u64::from(sc.rate) && jitter <= 30 && sc.pauses.is_empty() {
             let want: Vec<(u64, usize)> = s.source.iter().enumerate().filter_map(|(k, w)| media(&sc.pauses, *w).map(|p| (p, k))).collect();
             assert_eq!(s.shown, want, "{name}: a source at {fps} fps (±{jitter}%) at {} fps loses no frame, moves none", sc.rate);
         }
@@ -286,7 +299,7 @@ struct Crash {
 
 /// Records `sc` through a simulated mux, copying the file at `crashes` (wall times); returns the copies, and the frames'
 /// times in the order written.
-fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>, Vec<u64>) {
+fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>, Vec<u64>, Vec<Vec<u64>>) {
     let d = dir(name);
     let path = d.join("rec.mp4");
     let config = Config {
@@ -309,6 +322,7 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
     let len = || std::fs::metadata(&path).unwrap().len();
     let mut sample = Vec::new();
     let mut written = Vec::new();
+    let mut sound_written = vec![Vec::new(); sc.sounds.len()];
     let mut out = Vec::new();
     let mut pending: Vec<u64> = crashes.to_vec();
     // the mux: held back until `free_at` (the publisher's queue full), waiting for a message since `waiting_since`; the
@@ -404,6 +418,7 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
             }
             Msg::Sound { track, pts } => {
                 w.write_audio(track, &[0xfc, 0xff, 0xfe, (pts / (20 * MS) % 200) as u8 + 1], pts, 960).unwrap();
+                sound_written[track].push(pts);
             }
         }
         waiting_since = start;
@@ -415,7 +430,7 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
     }
     take_crashes(u64::MAX, &jobs, &mut out);
     drop(w);
-    (out, written)
+    (out, written, sound_written)
 }
 
 /// How long players read a file to be: the latest a track ends (its start plus its end, as players read it), from
@@ -434,7 +449,7 @@ fn players(i: &cast_mux::inspect::Inspection) -> f64 {
 
 /// The top-level boxes of a file and, in each fragment, each track's run: (track, first tick, samples (duration,
 /// flags)).
-type Runs = Vec<(u32, u64, Vec<(u64, u32)>)>;
+type Runs = Vec<(u32, u64, Vec<(u64, u32, u32)>)>;
 
 fn fragments(p: &Path) -> Vec<([u8; 4], Runs)> {
     let d = std::fs::read(p).unwrap();
@@ -465,7 +480,9 @@ fn fragments(p: &Path) -> Vec<([u8; 4], Runs)> {
                 let id = be32(at(b"tfhd") + 12);
                 let time = u64::from_be_bytes(d[at(b"tfdt") + 12..at(b"tfdt") + 20].try_into().unwrap());
                 let trun = at(b"trun");
-                let samples = (0..be32(trun + 12) as usize).map(|j| (u64::from(be32(trun + 20 + j * 12)), be32(trun + 28 + j * 12))).collect();
+                let samples = (0..be32(trun + 12) as usize)
+                    .map(|j| (u64::from(be32(trun + 20 + j * 12)), be32(trun + 28 + j * 12), be32(trun + 24 + j * 12)))
+                    .collect();
                 runs.push((id, time, samples));
             }
         }
@@ -501,7 +518,7 @@ fn video_runs(p: &Path) -> Vec<Vec<(u64, u64, u32)>> {
             out.push(
                 samples
                     .into_iter()
-                    .map(|(duration, flags)| {
+                    .map(|(duration, flags, _)| {
                         let s = (t, duration, flags);
                         t += duration;
                         s
@@ -516,6 +533,31 @@ fn video_runs(p: &Path) -> Vec<Vec<(u64, u64, u32)>> {
 /// The video samples of a file's published fragments: (start, duration) in 90 kHz ticks, in order.
 fn video_samples(p: &Path) -> Vec<(u64, u64)> {
     video_runs(p).into_iter().flatten().map(|(start, duration, _)| (start, duration)).collect()
+}
+
+/// Every sound packet on disk is at its own time, in order (packets that never reached the writer, its queue full,
+/// are silence there, not a shift of all that came after: round 32, 10 s of sound lost and the rest ahead of the
+/// picture). The harness's packets are 4 bytes, the writer's silence 1.
+fn sound_keeps_its_times(what: &str, p: &Path, track: u32, written: &[u64]) {
+    let mut real = Vec::new();
+    for (_, runs) in fragments(p) {
+        for (id, time, samples) in runs {
+            if id != track {
+                continue;
+            }
+            let mut t = time;
+            for (duration, _, size) in samples {
+                if size > 1 {
+                    real.push(t);
+                }
+                t += duration;
+            }
+        }
+    }
+    assert!(real.len() <= written.len(), "{what}: sound {track}: {} packets on disk, {} written", real.len(), written.len());
+    for (k, (on_disk, pts)) in real.iter().zip(written).enumerate() {
+        assert_eq!(*on_disk, cast_core::clock::ns_to_ticks(*pts, 48_000), "{what}: sound {track}'s packet {k} at {pts} ns{}", describe(p));
+    }
 }
 
 /// Every frame on disk is at its own time (the first from the recording's start), each lasting until the next: no
@@ -537,12 +579,15 @@ fn frames_keep_their_times(what: &str, p: &Path, written: &[u64]) {
 /// its own time, and no track lost more than [`MOST_LOST`]. Returns how many crashes came while a fragment was being
 /// synced.
 fn judge(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> usize {
-    let (copies, written) = record(name, sc, seed, crashes);
+    let (copies, written, sound_written) = record(name, sc, seed, crashes);
     let syncing = copies.iter().filter(|c| c.syncing).count();
     for c in copies {
         let what = format!("{name} {sc:?} crash at {:.3} s", c.at as f64 / 1e9);
         let disk = cast_mux::inspect::inspect_file(&c.file).unwrap();
         frames_keep_their_times(&what, &c.file, &written);
+        for (k, pts) in sound_written.iter().enumerate() {
+            sound_keeps_its_times(&what, &c.file, k as u32 + 2, pts);
+        }
         let r = cast_mux::recover::finish_interrupted(&c.file, &c.file.with_extension("keep"));
         let recovered = match r {
             Ok(r) => {
@@ -620,7 +665,8 @@ fn random_scenario(rng: &mut Rng) -> Scenario {
     let disk = [0, 0, 800 * MS, 1_500 * MS][rng.below(4) as usize];
     let encode = [MS, 10 * MS, 40 * MS][rng.below(3) as usize];
     let rate = [10, 24, 30, 60, 60][rng.below(5) as usize];
-    Scenario { screen, sounds, first_frame, secs, pauses, disk, encode, rate }
+    let drops = rng.below(4) == 0;
+    Scenario { screen, sounds, first_frame, secs, pauses, disk, encode, rate, drops }
 }
 
 /// Randomized legitimate recordings of every class: 200 of them, each crashed at 8 points.
@@ -810,7 +856,7 @@ fn a_moving_screen_with_sound_cuts_at_keyframes() {
             0,
             40,
         );
-        let (copies, _) = record("keyframes", &sc, 7, &[39 * S]);
+        let (copies, _, _) = record("keyframes", &sc, 7, &[39 * S]);
         let runs = video_runs(&copies[0].file);
         assert!(runs.len() >= 17, "{fps} fps: {} fragments with video", runs.len());
         for (k, run) in runs.iter().enumerate() {
@@ -865,4 +911,18 @@ fn frames_behind_a_tick_keep_their_times() {
     w.finish().unwrap();
     frames_keep_their_times("stall", &p, &written);
     assert_eq!(video_samples(&p).len(), written.len());
+}
+
+/// Sound packets dropped before the mux (its queue full on a stuck disk: whole runs of them, up to 6 s): the packets
+/// after a run are at their own times, the run is silence, and the sound stays with the picture (round 32: one recording
+/// lost 10 s of sound and the rest played ahead of the picture).
+#[test]
+fn dropped_sound_leaves_silence_and_the_rest_in_time() {
+    for screen in [Screen::Constant(30, 0), Screen::Still, Screen::Damage] {
+        let sc = Scenario {
+            drops: true,
+            ..Scenario::new(screen, vec![Sound { starts: 0, stops: None, lag: 20 * MS }, Sound { starts: 3 * S, stops: None, lag: 0 }], 0, 60)
+        };
+        judge("dropped-sound", &sc, 17, &crashes_through(60));
+    }
 }

@@ -22,8 +22,11 @@ simulado) e confere cada invariante.
 1. **Cada quadro no seu tempo**: o primeiro em 0 (a tela está lá desde o começo), cada um dos outros no seu pts, cada
    um dura até o seguinte. Nenhuma duração 0, nenhum buraco que a fonte não teve, nenhum quadro empurrado para depois
    de um palpite.
-2. **Som contínuo**: cada pacote começa onde o anterior acabou; o som que começa tarde vem precedido de silêncio desde
-   0 (pacotes CELT de 1 byte), para começar com a gravação.
+2. **Som contínuo e no seu tempo**: cada pacote fica no seu tempo (a contagem de amostras da captura, que já corrige
+   deriva e falhas dela) e começa onde o anterior acabou: os pacotes que não chegaram ao gravador (a fila cheia, um disco
+   travado) viram silêncio no lugar deles, e um pacote cujo tempo já está coberto fica de fora; assim o som nunca passa
+   à frente da imagem. O som que começa tarde vem precedido de silêncio desde 0, para começar com a gravação. O
+   silêncio é um pacote CELT de 1 byte por 20 ms.
 3. **O que foi publicado não muda**, exceto **4 bytes**: a duração do último quadro no disco quando nada veio depois
    dele (a tela parada). Ela é **provisória**: o "agora" a estica; o próximo quadro a reescreve no lugar para terminar
    exatamente no pts dele (encolhe se o "agora" passou dele, cresce se ele veio depois), antes de qualquer fragmento

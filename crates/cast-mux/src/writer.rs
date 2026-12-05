@@ -641,6 +641,26 @@ impl Writer {
                 self.flush_if_full()?;
             }
         }
+        // each packet at its own time (the capture's sample count, gaps and drift corrected there): packets that never
+        // reached the writer (its queue full, a stuck disk) are silence in their place, so what comes after stays with
+        // the picture (round 32: 10 s of sound lost and the rest played ahead of it); one whose time is already covered
+        // is left out for the same reason
+        let pts = ns_to_ticks(pts_ns, AUDIO_TIMESCALE);
+        let t = &self.tracks[first_audio + index];
+        if t.count > 0 {
+            if pts.saturating_add(u64::from(duration)) <= t.end_ticks {
+                return Ok(());
+            }
+            if duration == 960 && pts >= t.end_ticks + 960 {
+                let silence = [0xf8 | data.first().map_or(0, |toc| toc & 0x04)];
+                while self.tracks[first_audio + index].end_ticks + 960 <= pts {
+                    let from = self.tracks[first_audio + index].end_ticks;
+                    self.tracks[first_audio + index].push(from, 960, FLAGS_SYNC, &silence);
+                    self.flush_if_full()?;
+                }
+            }
+        }
+        let at = if self.tracks[first_audio + index].count == 0 { at } else { self.tracks[first_audio + index].end_ticks };
         self.tracks[first_audio + index].push(at, duration, FLAGS_SYNC, data);
         self.flush_if_full()?;
         if self.video_index().is_none() {
