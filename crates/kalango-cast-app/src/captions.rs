@@ -73,6 +73,8 @@ const SURE_MIN_MS: u32 = 250;
 const VOICE_THRESHOLD: f32 = 0.3;
 /// A piece brought up by more than this before the detector counts as quiet ("boosted"): a few dB is a normal
 /// microphone a little low, not speech from far away (measured: round 16; with 0, a -21 dBFS story was "boosted").
+/// Speech at -18 dBFS is brought up by 7 to 10 dB and needs two answers; with the language pinned (round 17) Spanish
+/// there loses nothing, and 6, 9 or 12 dB here add invented captions (r12: 4 → 6).
 const BOOSTED_DB: f32 = 3.0;
 /// Speech the detector is sure of for this long (and not brought up by the gain) is clearly speech: three quarters of
 /// the piece (with 1 s, a TV through a wall, loud, passed on one answer).
@@ -175,17 +177,30 @@ const CONFIDENCE_MARK: &[u8] = b"kalango-agente:transcrever:confianca";
 /// The mark of one that answers `capacidades` (its protocols, without doing anything).
 const CAPABILITIES_MARK: &[u8] = b"kalango-agente:comando:capacidades";
 
-/// Whether the kalango-agente at `bin` says how sure it was (its `confianca`, `prob_minima`, `cortada` mean what
-/// [`confidence_of`] reads): its file has [`CONFIDENCE_MARK`], or it has [`CAPABILITIES_MARK`] and its `capacidades`
-/// say `transcrever` 2 or more. Never asked when it has neither (an unknown word would go to the general agent).
-/// Found once per file and change.
-fn says_how_sure(bin: &Path) -> bool {
-    static KNOWN: std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, u64, bool)>> = std::sync::Mutex::new(None);
-    let Ok(meta) = std::fs::metadata(bin) else { return false };
+/// What a kalango-agente says about its transcription: whether it says how sure it was (its `confianca`,
+/// `prob_minima`, `cortada` mean what [`confidence_of`] reads), and the languages it asks the voice model for.
+#[derive(Clone, Debug, PartialEq)]
+struct AgentCaptions {
+    says_how_sure: bool,
+    languages: Vec<String>,
+}
+
+/// The languages every kalango-agente transcribes in, asked by the locale: Portuguese (its catalog) and English (the
+/// rest). Another one (Spanish) only when its `capacidades` lists it in `transcrever_idiomas` (before, an "es_ES"
+/// locale asked the model for English).
+const ALWAYS_TRANSCRIBED: [&str; 2] = ["pt", "en"];
+
+/// What the kalango-agente at `bin` says ([`AgentCaptions`]): its file's marks, and `capacidades` when it has that
+/// command's mark (never asked of one without it: an unknown word would go to the general agent). Found once per file
+/// and change.
+fn agent_captions(bin: &Path) -> AgentCaptions {
+    static KNOWN: std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, u64, AgentCaptions)>> = std::sync::Mutex::new(None);
+    let basic = || AgentCaptions { says_how_sure: false, languages: ALWAYS_TRANSCRIBED.iter().map(|l| l.to_string()).collect() };
+    let Ok(meta) = std::fs::metadata(bin) else { return basic() };
     let key = (bin.to_path_buf(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
-    if let Some((p, m, l, yes)) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+    if let Some((p, m, l, known)) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
         if (p, m, l) == key {
-            return yes;
+            return known;
         }
     }
     let marks = |want: &[&[u8]]| -> Vec<bool> {
@@ -208,48 +223,111 @@ fn says_how_sure(bin: &Path) -> bool {
         found
     };
     let found = if meta.is_file() { marks(&[CONFIDENCE_MARK, CAPABILITIES_MARK]) } else { vec![false, false] };
-    let yes = found[0]
-        || (found[1]
-            && run_within(
+    let capabilities = found[1]
+        .then(|| {
+            run_within(
                 closing_inherited(std::process::Command::new(bin).args(["--json", "capacidades"]).stdin(std::process::Stdio::null())),
                 Duration::from_secs(10),
             )
             .ok()
             .filter(|(ok, _, _)| *ok)
             .and_then(|(_, out, _)| serde_json::from_slice::<Value>(&out).ok())
-            .and_then(|v| v["protocolos"]["transcrever"].as_u64())
-            .is_some_and(|n| n >= 2));
-    *KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key.0, key.1, key.2, yes));
-    yes
+        })
+        .flatten();
+    let mut known = basic();
+    known.says_how_sure = found[0] || capabilities.as_ref().and_then(|v| v["protocolos"]["transcrever"].as_u64()).is_some_and(|n| n >= 2);
+    for l in capabilities.as_ref().and_then(|v| v["transcrever_idiomas"].as_array()).into_iter().flatten().filter_map(Value::as_str) {
+        if !known.languages.iter().any(|k| k == l) {
+            known.languages.push(l.to_string());
+        }
+    }
+    *KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key.0, key.1, key.2, known.clone()));
+    known
+}
+
+/// Whether the kalango-agente at `bin` says how sure it was ([`agent_captions`]).
+fn says_how_sure(bin: &Path) -> bool {
+    agent_captions(bin).says_how_sure
+}
+
+/// Whether the kalango-agente at `bin` asks the voice model for `language` (pt, en; es only when it says so).
+pub fn transcribes_in(bin: &Path, language: &str) -> bool {
+    agent_captions(bin).languages.iter().any(|l| l == language)
 }
 
 /// A piece's caption (None: none), the time the model took, and its second answer when one was asked for.
 type Captioned = (Option<String>, Duration, Option<Option<String>>);
 
-/// The caption of a piece in which the gate `heard` speech: the model's answer (`transcribe`), unless it looks made
-/// up; and, when the piece is not clearly speech ([`Hearing::is_clearly_speech`]), only if a second answer, on the
-/// piece from [`SECOND_CUT_MS`] later, agrees with it ([`AGREE`]): what the model makes up out of sound nobody can make
-/// out (a TV through a wall, a door) changes from one try to the next; what was said does not. A first answer that is
-/// part of a fuller second one also stands ([`part_of`]). Returns the caption,
-/// the time taken and the second answer when one was asked for.
-fn caption_of(piece: &[f32], heard: Hearing, mut transcribe: impl FnMut(&[f32]) -> Result<Answer, String>) -> Result<Captioned, String> {
-    let (text, took, sure) = transcribe(piece)?;
-    let clear = heard.is_clearly_speech();
+/// The caption of a piece in which the gate `heard` speech, in `language` (the one asked for): the model's answer
+/// (`transcribe`), unless it looks made up; and, when the piece is not clearly speech ([`Hearing::is_clearly_speech`]),
+/// only if a second answer, on the piece from [`SECOND_CUT_MS`] later, agrees with it
+/// ([`AGREE`]): what the model makes up out of sound nobody can make out (a TV through a wall, a door) changes from one
+/// try to the next; what was said does not. A first answer that is part of a fuller second one also stands
+/// ([`part_of`]). An answer in another language than `language`, when another one is in it, is a translation, not a
+/// hearing: it counts as none, and earns one more try on a later cut. An answer of [`RESCUE_WORDS`] or more the model
+/// was [`RESCUE_CONFIDENCE`] sure of stands when every other one says next to nothing (a stock phrase, one or two
+/// words, a translation). Returns the caption, the time taken and the second answer when one was asked for.
+fn caption_of(
+    piece: &[f32],
+    heard: Hearing,
+    language: &str,
+    mut transcribe: impl FnMut(&[f32]) -> Result<Answer, String>,
+) -> Result<Captioned, String> {
+    let (text, mut took, sure) = transcribe(piece)?;
     // a model that says how sure it was: an answer that ran on (its cap of tokens), or one it was not sure of, is never
     // a caption
     let unsure = |c: Option<Sure>| c.is_some_and(|c| c.cut || c.mean < MIN_CONFIDENCE);
-    let text = text.filter(|t| !looks_made_up(t, heard) && !unsure(sure));
+    let usable = |t: Option<String>, c: Option<Sure>| t.filter(|t| !looks_made_up(t, heard) && !unsure(c));
+    // what each answer said (for the rescue: judged on its words, whatever the model's confidence)
+    let mut said = vec![text.clone()];
+    let text = usable(text, sure);
     let skip = (SECOND_CUT_MS as usize * RATE / 1000) * CHANNELS;
-    let (Some(first), false, true) = (&text, clear, piece.len() >= 4 * skip) else { return Ok((text, took, None)) };
+    if text.is_none() || heard.is_clearly_speech() || piece.len() < 4 * skip {
+        return Ok((text, took, None));
+    }
+    let mut answers = vec![(text, sure)];
     let (again, more, sure_again) = transcribe(&piece[skip..])?;
-    let again = again.filter(|_| !unsure(sure_again));
-    let agrees = again.as_deref().is_some_and(|t| agreement(first, t) >= AGREE || part_of(first, t));
-    // a second answer that says next to nothing (a stock phrase, one or two words: "Obrigado.") does not overrule a
-    // first one of several words the model was sure of ("Era uma vez num tempo em que as máquinas…" / "Obrigado.")
-    let says_little = |t: &str| stock_phrase(t) || words_of(t).len() <= 2;
-    let rescued =
-        again.as_deref().is_some_and(says_little) && words_of(first).len() >= RESCUE_WORDS && sure.is_some_and(|s| s.mean >= RESCUE_CONFIDENCE);
-    Ok(((agrees || rescued).then_some(text).flatten(), took + more, Some(again)))
+    took += more;
+    let second = again.clone();
+    said.push(again.clone());
+    answers.push((usable(again, sure_again), sure_again));
+    // a translation: an answer in another language when another one is in the language asked for (the model heard
+    // that language and wrote it in another); answers all in another language are what was spoken (the person speaks
+    // another language than the one picked: the page says so) and are compared as they are
+    let heard_in = |answers: &[(Option<String>, Option<Sure>)]| answers.iter().any(|(t, _)| t.as_deref().and_then(language_of) == Some(language));
+    let in_another = |t: &str| language_of(t).is_some_and(|l| l != language);
+    let mixed = |answers: &[(Option<String>, Option<Sure>)]| heard_in(answers) && answers.iter().any(|(t, _)| t.as_deref().is_some_and(in_another));
+    // a translation among the two: one more try, on a later cut
+    if mixed(&answers) && piece.len() > 2 * skip {
+        let (third, more, sure_third) = transcribe(&piece[2 * skip..])?;
+        took += more;
+        said.push(third.clone());
+        answers.push((usable(third, sure_third), sure_third));
+    }
+    let translating = heard_in(&answers);
+    let translated = |t: &str| translating && in_another(t);
+    // the answers in the language asked for, in order
+    let ours: Vec<(usize, &str, Option<Sure>)> =
+        answers.iter().enumerate().filter_map(|(i, (t, c))| t.as_deref().filter(|t| !translated(t)).map(|t| (i, t, *c))).collect();
+    let agreed = ours
+        .iter()
+        .enumerate()
+        .find_map(|(k, (_, a, _))| ours[k + 1..].iter().any(|(_, b, _)| agreement(a, b) >= AGREE || part_of(a, b)).then_some(a.to_string()));
+    // one that says next to nothing does not overrule one of several words the model was sure of ("Era uma vez num
+    // tempo em que as máquinas…" / "Obrigado."; "El partido se suspendió…" / "The match was suspended…"): a stock
+    // phrase, one or two words, a translation, judged on the words the model gave; an answer of several other words —
+    // or the same ones the model was not sure of — says something else, and no caption stands
+    let says_little = |t: &Option<String>| t.as_deref().is_some_and(|t| translated(t) || stock_phrase(t) || words_of(t).len() <= 2);
+    let rescued = || {
+        ours.iter()
+            .find(|(i, t, c)| {
+                words_of(t).len() >= RESCUE_WORDS
+                    && c.is_some_and(|c| c.mean >= RESCUE_CONFIDENCE)
+                    && said.iter().enumerate().all(|(j, o)| j == *i || says_little(o))
+            })
+            .map(|(_, t, _)| t.to_string())
+    };
+    Ok((agreed.or_else(rescued), took, Some(second)))
 }
 
 /// A first answer of this many words or more…
@@ -666,8 +744,10 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
         closing_inherited(&mut std::process::Command::new(bin))
             .args(["--json", "transcrever"])
             .arg(&file)
-            .env("LANG", locale_for(language))
+            .env("LANGUAGE", locale_for(language))
             .env("LC_ALL", locale_for(language))
+            .env("LC_MESSAGES", locale_for(language))
+            .env("LANG", locale_for(language))
             .stdin(std::process::Stdio::null()),
         within,
     );
@@ -1141,6 +1221,7 @@ fn process_piece(
     piece: &[f32],
     heard: Hearing,
     kept: Option<Kept>,
+    language: &str,
     mut transcribe: impl FnMut(&[f32]) -> Result<Answer, String>,
     write_vtt_on: bool,
 ) -> Option<Heard> {
@@ -1148,7 +1229,7 @@ fn process_piece(
         return None;
     }
     let mut first: Option<Option<String>> = None;
-    let r = caption_of(piece, heard, |p| {
+    let r = caption_of(piece, heard, language, |p| {
         let r = transcribe(p);
         if first.is_none() {
             first = Some(r.as_ref().ok().and_then(|(t, _, _)| t.clone()));
@@ -1323,6 +1404,29 @@ pub fn page() -> gtk::Box {
         });
     }
     right.append(&seg);
+    // Spanish only with a kalango-agente that asks the voice model for it (an older one asked for English): until it
+    // says so the button is off, and when it does not the page says why
+    if let Some(es) = lang_btns.iter().find(|b| b.widget_name() == "es") {
+        let why = tr("This kalango-agente does not transcribe in Spanish: update it.");
+        es.set_sensitive(false);
+        es.set_tooltip_text(Some(why));
+        let es_note = crate::ui::widgets::wrapping(why, &["t11", "muted"]);
+        es_note.set_visible(false);
+        right.append(&es_note);
+        let es = es.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(transcriber().is_some_and(|bin| transcribes_in(&bin, "es")));
+        });
+        glib::spawn_future_local(async move {
+            if rx.recv().await == Ok(true) {
+                es.set_sensitive(true);
+                es.set_tooltip_text(None);
+            } else {
+                es_note.set_visible(true);
+            }
+        });
+    }
     right.append(&label(tr("Output"), &["t13", "semibold"]));
     let vtt_check = gtk::CheckButton::builder().label(tr(".vtt file with the recording")).active(true).build();
     right.append(&vtt_check);
@@ -1395,7 +1499,7 @@ pub fn page() -> gtk::Box {
                         let _ = back_tx.try_send(piece);
                         continue;
                     }
-                    let heard = process_piece(part, hearing, kept, |p| transcribe(&bin, p, &lang), write_vtt_on);
+                    let heard = process_piece(part, hearing, kept, &lang, |p| transcribe(&bin, p, &lang), write_vtt_on);
                     let _ = back_tx.try_send(piece);
                     let Some(mut heard) = heard else { continue };
                     heard.switching = switching.see(heard.answered_in, &lang);
@@ -1536,6 +1640,7 @@ mod tests {
             &tone(220.0, 0.3),
             hears(&tone(220.0, 0.3)),
             None,
+            "pt",
             |_| {
                 asked.set(asked.get() + 1);
                 Ok((Some("x".into()), Duration::ZERO, None))
@@ -1609,7 +1714,7 @@ mod tests {
         // the piece's first answer, through process_piece
         let mut answers = ["Para morrer assim, é uma vergonha, você não acha?", "To die this way, such a shame, and it is not fair."].into_iter();
         let unclear = Hearing { boosted: true, ..SURE };
-        let h = process_piece(&speech(), unclear, None, |_| Ok((answers.next().map(str::to_string), Duration::ZERO, None)), false).unwrap();
+        let h = process_piece(&speech(), unclear, None, "pt", |_| Ok((answers.next().map(str::to_string), Duration::ZERO, None)), false).unwrap();
         assert_eq!((h.text, h.answered_in), (None, Some("pt")));
     }
 
@@ -1631,7 +1736,7 @@ mod tests {
         let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false };
         let sure = |mean: f32| Some(Sure { mean, ..Sure::default() });
         let says = |c: Option<Sure>, h: Hearing| {
-            caption_of(&speech(), h, |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c))).unwrap().0
+            caption_of(&speech(), h, "pt", |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c))).unwrap().0
         };
         assert_eq!(says(sure(0.2), unclear), None, "unsure, of an unclear piece");
         assert_eq!(says(sure(0.55), clear), None, "unsure, of a clear one too");
@@ -1640,8 +1745,9 @@ mod tests {
         assert_eq!((says(ran_on, clear), says(ran_on, unclear)), (None, None), "it ran on: never a caption");
         // unsure the second time: no agreement
         let mut c = [sure(0.99), sure(0.1)].into_iter();
-        let r = caption_of(&speech(), unclear, |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c.next().flatten())))
-            .unwrap();
+        let r =
+            caption_of(&speech(), unclear, "pt", |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c.next().flatten())))
+                .unwrap();
         assert_eq!(r.0, None);
     }
 
@@ -1660,14 +1766,21 @@ mod tests {
         };
         let marked = agent("marcado", "# kalango-agente:transcrever:confianca");
         let asks = agent("pergunta", "# kalango-agente:comando:capacidades\necho '{\"tipo\":\"capacidades\",\"protocolos\":{\"transcrever\":2}}'");
+        let spanish = agent(
+            "espanhol",
+            "# kalango-agente:comando:capacidades\necho '{\"tipo\":\"capacidades\",\"protocolos\":{\"transcrever\":3},\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]}'",
+        );
         let old = agent("antigo", "# kalango-agente:comando:capacidades\necho '{\"tipo\":\"capacidades\",\"protocolos\":{\"transcrever\":1}}'");
         let plain = agent("publicado", "echo 'general agent'");
         assert!(says_how_sure(&marked), "the mark");
+        assert!(transcribes_in(&marked, "pt") && transcribes_in(&marked, "en") && !transcribes_in(&marked, "es"), "no list: pt and en");
         assert!(says_how_sure(&asks), "its capabilities");
+        assert!(!transcribes_in(&asks, "es"), "an agent that does not list Spanish asks for English in es_ES");
+        assert!(transcribes_in(&spanish, "es") && transcribes_in(&spanish, "pt") && says_how_sure(&spanish), "it lists Spanish");
         assert!(!says_how_sure(&old), "protocol 1");
         assert!(!says_how_sure(&plain), "no mark");
         let asked = std::fs::read_to_string(&log).unwrap_or_default();
-        assert_eq!(asked.lines().collect::<Vec<_>>(), ["--json capacidades", "--json capacidades"], "only the two with the command were asked");
+        assert_eq!(asked.lines().collect::<Vec<_>>(), ["--json capacidades"; 3], "only the three with the command were asked, once each");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1692,6 +1805,66 @@ mod tests {
         let (_, _, sure) = transcribe_declared(&pieces, &declared, &speech(), "pt").unwrap();
         assert_eq!(sure, Some(Sure { mean: 0.31, least: Some(0.02), cut: false }), "declared: used");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The language asked for reaches the kalango-agente in every variable a locale is read from, LANGUAGE first (it
+    /// wins over LC_ALL in gettext's order, and a session's "LANGUAGE=pt_BR:en" used to); none is left from the
+    /// session's.
+    #[test]
+    fn the_language_asked_for_is_pinned_in_every_locale_variable() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-pinned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agente");
+        let body =
+            "cat > /dev/null\nprintf '{\"tipo\":\"transcricao\",\"texto\":\"%s %s %s %s\"}\\n' \"$LANGUAGE\" \"$LC_ALL\" \"$LC_MESSAGES\" \"$LANG\"";
+        cast_core::fork::write_program(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        for (language, locale) in [("es", "es_ES.UTF-8"), ("en", "en_US.UTF-8"), ("pt", "pt_BR.UTF-8")] {
+            let (text, _, _) = transcribe_in(&dir.join("pieces"), &bin, &speech(), language).unwrap();
+            assert_eq!(text.as_deref(), Some([locale; 4].join(" ").as_str()), "{language}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An answer in another language than the one asked for is a translation, not a second hearing: it never vetoes
+    /// the right one (LFM3-Audio, asked for Spanish, often gives the second cut in English: "El partido se suspendió por
+    /// la lluvia." / "The match was suspended because of the rain."). One more try on a later cut decides; when that
+    /// is a translation too, a confident answer in the language asked for stands.
+    #[test]
+    fn a_translated_answer_is_no_answer() {
+        let unclear = Hearing { boosted: true, ..SURE };
+        let piece = speech();
+        let es = "El partido se suspendió por la lluvia en el segundo tiempo.";
+        let en = "The match was suspended because of the rain in the second half.";
+        let run = |answers: Vec<(&'static str, f32)>| {
+            let calls = std::cell::Cell::new(0);
+            let mut it = answers.into_iter();
+            let r = caption_of(&piece, unclear, "es", |_| {
+                calls.set(calls.get() + 1);
+                let (t, m) = it.next().unwrap_or(("", 0.9));
+                Ok(((!t.is_empty()).then(|| t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+            })
+            .unwrap()
+            .0;
+            (r, calls.get())
+        };
+        // the second in English, the third in Spanish and agreeing: the Spanish one
+        assert_eq!(run(vec![(es, 0.7), (en, 0.9), (es, 0.9)]), (Some(es.to_string()), 3));
+        // second and third in English: the first, confident and long enough, stands
+        assert_eq!(run(vec![(es, 0.9), (en, 0.9), (en, 0.9)]), (Some(es.to_string()), 3));
+        // …but not one the model was not sure enough of
+        assert_eq!(run(vec![(es, 0.7), (en, 0.9), (en, 0.9)]).0, None);
+        // the first a translation, the second and third agreeing in Spanish: the Spanish caption
+        assert_eq!(run(vec![(en, 0.9), (es, 0.9), (es, 0.9)]).0, Some(es.to_string()));
+        // two answers in Spanish that agree: no third try
+        assert_eq!(run(vec![(es, 0.9), (es, 0.9)]), (Some(es.to_string()), 2));
+        // two different things in Spanish: no caption (no third try: neither is a translation)
+        let other = "Los niños hicieron un castillo de arena enorme en la playa.";
+        assert_eq!(run(vec![(es, 0.9), (other, 0.9)]), (None, 2));
+        // all in English with Spanish picked: what was spoken (no translation), compared as it is
+        assert_eq!(run(vec![(en, 0.9), (en, 0.9)]), (Some(en.to_string()), 2));
+        let en2 = "The children made a huge sandcastle on the beach.";
+        assert_eq!(run(vec![(en, 0.9), (en2, 0.9)]), (None, 2));
     }
 
     /// A failure is never an empty message: the last line that says something, or that it said nothing.
@@ -1770,8 +1943,10 @@ mod tests {
         let piece = speech();
         let ask = |answers: Vec<&'static str>| {
             let calls = std::cell::RefCell::new(Vec::new());
+            // (asked in the language of the answers: English ones in English)
+            let lang = if answers.iter().any(|a| language_of(a) == Some("en")) { "en" } else { "pt" };
             let mut next = answers.into_iter();
-            let r = caption_of(&piece, unclear, |p| {
+            let r = caption_of(&piece, unclear, lang, |p| {
                 calls.borrow_mut().push(p.len());
                 Ok((next.next().map(str::to_string), Duration::from_millis(10), None))
             })
@@ -1790,7 +1965,7 @@ mod tests {
         // a second answer that says next to nothing does not overrule a long first one the model was sure of
         let rescue = |first: f32, second: &'static str| {
             let mut answers = [(first, "Era uma vez num tempo em que as máquinas ainda restringiam"), (0.9, second)].into_iter();
-            caption_of(&piece, unclear, |_| {
+            caption_of(&piece, unclear, "pt", |_| {
                 let (m, t) = answers.next().unwrap();
                 Ok((Some(t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
             })
@@ -1805,7 +1980,7 @@ mod tests {
         assert_eq!(text, None, "nothing the second time");
         // clearly speech: one answer
         let calls = std::cell::Cell::new(0);
-        let (text, _, second) = caption_of(&piece, clear, |_| {
+        let (text, _, second) = caption_of(&piece, clear, "pt", |_| {
             calls.set(calls.get() + 1);
             Ok((Some("Obrigado a todos".to_string()), Duration::ZERO, None))
         })
@@ -1813,7 +1988,7 @@ mod tests {
         assert_eq!((text.as_deref(), second, calls.get()), (Some("Obrigado a todos"), None, 1));
         // a made-up first answer is not asked again
         let calls = std::cell::Cell::new(0);
-        let (text, _, _) = caption_of(&piece, unclear, |_| {
+        let (text, _, _) = caption_of(&piece, unclear, "pt", |_| {
             calls.set(calls.get() + 1);
             Ok((Some("RKA4JL –".to_string()), Duration::ZERO, None))
         })
@@ -2028,9 +2203,9 @@ mod tests {
         }
         // the model's answer for the piece goes through it: a short one from a piece the detector was not sure of is
         // shown nowhere
-        let h = process_piece(&speech(), UNSURE, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
+        let h = process_piece(&speech(), UNSURE, None, "pt", |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
         assert_eq!(h.text, None);
-        let h = process_piece(&speech(), all, None, |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
+        let h = process_piece(&speech(), all, None, "pt", |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
         assert_eq!(h.text.as_deref(), Some("Obrigado."));
     }
 
@@ -2483,8 +2658,9 @@ mod tests {
         std::fs::write(&rec, b"rec").unwrap();
         *CUES.lock().unwrap() = None;
         let kept = Kept { id: identity(&rec, 5), path: rec.clone(), at_s: 22.0, len_s: 2.5 };
-        let h = process_piece(&piece[..RATE * CHANNELS * 5 / 2], SURE, Some(kept), |_| Ok((Some("até logo".into()), Duration::ZERO, None)), true)
-            .unwrap();
+        let h =
+            process_piece(&piece[..RATE * CHANNELS * 5 / 2], SURE, Some(kept), "pt", |_| Ok((Some("até logo".into()), Duration::ZERO, None)), true)
+                .unwrap();
         assert!(h.unsaved.is_none());
         let (_, cues) = read_vtt(&std::fs::read_to_string(vtt_path(&rec)).unwrap()).unwrap();
         assert_eq!((cues[0].start, cues[0].end), (22.0, 24.5));
@@ -2526,7 +2702,7 @@ mod tests {
         let say = |rec: &Path| {
             let kept = Kept { id: identity(rec, S), path: rec.to_path_buf(), at_s: 3.0, len_s: 4.0 };
             *CUES.lock().unwrap() = None;
-            process_piece(&speech(), SURE, Some(kept), |_| Ok((Some("olá".into()), Duration::ZERO, None)), true).unwrap()
+            process_piece(&speech(), SURE, Some(kept), "pt", |_| Ok((Some("olá".into()), Duration::ZERO, None)), true).unwrap()
         };
         let theirs = dir.join("deles.mp4");
         std::fs::write(&theirs, b"rec").unwrap();
@@ -2638,7 +2814,7 @@ mod tests {
             let l = Look { path: rec.clone(), origin_ns: o, since_ns: o, until_ns: None, media_s: at + 4.0, at_ns: start + 4 * S };
             let piece = speech();
             let (part, kept) = to_hear(&piece, Some(start), Some(l));
-            process_piece(part, SURE, kept, |_| Ok((Some(t.to_string()), Duration::ZERO, None)), true).unwrap()
+            process_piece(part, SURE, kept, "pt", |_| Ok((Some(t.to_string()), Duration::ZERO, None)), true).unwrap()
         };
         std::fs::remove_file(vtt_path(&rec)).ok();
         *CUES.lock().unwrap() = None;
@@ -2855,11 +3031,12 @@ mod tests {
             passed += 1;
             for lang in langs.split(',') {
                 // an error (a model cut for running on, a failure) is never a caption
-                let (mut first, mut calls, mut sures) = (None, 0, Vec::new());
-                let r = caption_of(&pcm, heard, |p| {
+                let (mut first, mut calls, mut sures, mut every) = (None, 0, Vec::new(), Vec::new());
+                let r = caption_of(&pcm, heard, lang, |p| {
                     calls += 1;
                     let r = transcribe_in(&dir, &bin, p, lang);
                     sures.push(r.as_ref().ok().and_then(|(_, _, s)| *s));
+                    every.push(json!(r.as_ref().ok().map(|(t, _, s)| json!({"t": t, "c": s.map(|s| s.mean), "cut": s.map(|s| s.cut)}))));
                     if first.is_none() {
                         first = Some(r.as_ref().ok().and_then(|(t, _, _)| t.clone()));
                     }
@@ -2875,12 +3052,19 @@ mod tests {
                 errors += usize::from(error.is_some());
                 let error = error.map(|e| format!("\terror={e}")).unwrap_or_default();
                 let mut second = second.map(|t| format!("\tsecond={t:?}")).unwrap_or_default();
-                // (KALANGO_CAST_PROBE: the answer on the later cut also where none was asked, to see what it would say)
-                if second.is_empty() && text.is_some() && std::env::var_os("KALANGO_CAST_PROBE").is_some() {
-                    let skip = (SECOND_CUT_MS as usize * RATE / 1000) * CHANNELS;
-                    let (t, s) = transcribe_in(&dir, &bin, &pcm[skip..], lang).ok().map(|(t, _, s)| (t, s)).unwrap_or_default();
-                    sures.push(s);
-                    second = format!("\tprobe={t:?}");
+                // (KALANGO_CAST_PROBE: the answers on the later cuts also where none was asked, up to three in all, to see
+                // what another rule would do with them)
+                if text.is_some() && std::env::var_os("KALANGO_CAST_PROBE").is_some() {
+                    let skip = (SECOND_CUT_MS as usize * RATE / 1000).min(pcm.len() / CHANNELS / 4) * CHANNELS;
+                    while every.len() < 3 && skip > 0 {
+                        let r = transcribe_in(&dir, &bin, &pcm[every.len() * skip..], lang);
+                        let (t, s) = r.as_ref().ok().map(|(t, _, s)| (t.clone(), *s)).unwrap_or_default();
+                        every.push(json!(r.as_ref().ok().map(|(t, _, s)| json!({"t": t, "c": s.map(|s| s.mean), "cut": s.map(|s| s.cut)}))));
+                        if second.is_empty() {
+                            sures.push(s);
+                            second = format!("\tprobe={t:?}");
+                        }
+                    }
                 }
                 let sures = sures
                     .iter()
@@ -2888,9 +3072,10 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(",");
                 println!(
-                    "{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}{error}{second}\tsure={sures}\tgain={:.1}",
+                    "{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}{error}{second}\tsure={sures}\tgain={:.1}\tanswers={}",
                     took.as_secs_f64(),
-                    gate.last_gain_db
+                    gate.last_gain_db,
+                    Value::Array(every)
                 );
             }
         }
