@@ -2757,6 +2757,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The 20th critic's: Spanish picked stays picked across several looks while the kalango-agente has it; the
+    /// kalango-agente removed, the page goes back to Portuguese; a Spanish one back at the same path turns the button on
+    /// again, and the choice stays Portuguese until picked again.
+    #[test]
+    #[ignore = "needs a display"]
+    fn spanish_stays_picked_while_the_agent_has_it_and_falls_back_when_it_goes() {
+        use gtk::prelude::*;
+        crate::gtk_thread::on_gtk(|| {
+            let dir = std::env::temp_dir().join(format!("kalango-cast-spanish-stays-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let agent = |name: &str, languages: &str| {
+                let p = dir.join(name);
+                let caps = format!("{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}}{languages}}}");
+                cast_core::fork::write_program(&p, format!("#!/bin/sh\n# kalango-agente:comando:capacidades\necho '{caps}'\n")).unwrap();
+                p
+            };
+            let ctx = gtk::glib::MainContext::default();
+            let spin = |secs: f64| {
+                let t0 = Instant::now();
+                while t0.elapsed().as_secs_f64() < secs {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            fn find(w: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+                if w.widget_name() == name {
+                    return Some(w.clone());
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if let Some(f) = find(&x, name) {
+                        return Some(f);
+                    }
+                    c = x.next_sibling();
+                }
+                None
+            }
+            let before = std::env::var_os("KALANGO_AGENTE");
+            let bin = agent("com", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]");
+            // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
+            unsafe { std::env::set_var("KALANGO_AGENTE", &bin) };
+            let page = super::page();
+            spin(1.5);
+            let es = find(page.upcast_ref(), "es").expect("the Español button");
+            let pt = find(page.upcast_ref(), "pt").expect("the Português button");
+            assert!(es.is_sensitive(), "on");
+            es.downcast_ref::<gtk::Button>().unwrap().emit_clicked();
+            spin(4.5);
+            assert!(es.has_css_class("on") && !pt.has_css_class("on"), "Spanish stays picked across four looks while the agent has it");
+            assert!(es.is_sensitive());
+            // the kalango-agente removed: back to Portuguese
+            std::fs::remove_file(&bin).unwrap();
+            spin(2.5);
+            assert!(!es.is_sensitive(), "gone: off");
+            assert!(pt.has_css_class("on") && !es.has_css_class("on"), "gone: back to Portuguese");
+            // a Spanish one back at the same path: on again, the choice stays Portuguese
+            agent("com", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]");
+            spin(2.5);
+            assert!(es.is_sensitive(), "back: on again");
+            assert!(pt.has_css_class("on"), "the choice stays Portuguese until picked again");
+            drop(page);
+            // SAFETY: as above
+            unsafe {
+                match &before {
+                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
+                    None => std::env::remove_var("KALANGO_AGENTE"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
     /// The page's "Español": off, with the reason shown, for a kalango-agente that does not say it transcribes in
     /// Spanish; on for one that says so (the page looks at the one the app would use).
     #[test]
@@ -3671,6 +3744,12 @@ mod tests {
         // the phrase alone keeps its own share: 20% unsure is too much for "Obrigado, obrigado." alone
         let voice = VOICE_MIN_MS + 160 * 8 + 250;
         assert!(looks_made_up("Obrigado, obrigado.", Hearing { speech_ms: voice, sure_ms: voice - voice / 4, voice_ms: voice, boosted: false }));
+        // the share's edge, held by answers the real model gave: "Thank you, sir." out of speech muffled through a wall
+        // (37.5% unsure, made up) is not a caption; "São obrigadas." said in a small room (31%) is
+        let muffled = Hearing { speech_ms: 1024, sure_ms: 640, voice_ms: 1024, boosted: false };
+        assert!(looks_made_up("Thank you, sir.", muffled), "37.5% unsure: over the share");
+        let said = Hearing { speech_ms: 1728, sure_ms: 1184, voice_ms: 1728, boosted: false };
+        assert!(!looks_made_up("São obrigadas.", said), "31% unsure: within it");
     }
 
     /// The time bounds have room beyond what was measured (their margins): every phrase said in the table, said an eighth
