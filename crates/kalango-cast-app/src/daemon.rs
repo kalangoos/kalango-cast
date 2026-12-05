@@ -79,7 +79,7 @@ pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io:
     cmd.arg("--secret-fd").arg(SECRET_FD.to_string());
     // its standard input (posix_spawn puts it there: no fork, no code of ours in the child before exec)
     cmd.stdin(Stdio::from(std::os::fd::OwnedFd::from(child_end)));
-    let child = cmd.spawn();
+    let child = spawn_busy_text(cmd);
     // our copy of the child's end goes with the Command's stdin now: only the pair's parent end stays with the app
     cmd.stdin(Stdio::null());
     let child = child?;
@@ -95,6 +95,19 @@ pub fn spawn_with_secret(cmd: &mut Command, ready_timeout: Duration) -> std::io:
     parent.write_all(secret.as_bytes())?;
     parent.shutdown(std::net::Shutdown::Write)?;
     Ok((child, Some((secret, parent))))
+}
+
+/// [`Command::spawn`], again a while when its program is "busy" (ETXTBSY: a file open for writing somewhere; round 37, a
+/// program just written was still open in a child another thread had forked and not yet turned into its own program,
+/// and the start failed now and then): such a hold lasts until that child execs, a moment.
+fn spawn_busy_text(cmd: &mut Command) -> std::io::Result<Child> {
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+            r => return r,
+        }
+    }
 }
 
 /// When the app starts (or looks for) its service again after it went away: in 1 s, then, while starting fails or the
@@ -496,18 +509,32 @@ mod tests {
         dir
     }
 
-    /// Starts the service from a stand-in this test has just written, as the app does; again while the file is "busy":
-    /// a child another test thread starts at that moment holds a copy of the descriptor that wrote it until that child's
-    /// exec, and the kernel does not run a file open for writing (ETXTBSY). Only a test runs a program it just wrote.
+    /// Starts the service from a stand-in this test has just written, as the app does (the start itself waits a while
+    /// for a program that is "busy": [`spawn_busy_text`]; round 37, this helper matched the system's English words for
+    /// it, which the app now says in plain Portuguese, and the test failed now and then).
     fn ensure_running_written(sock: &Path, bin: &Path) -> Result<Service, String> {
-        let busy = std::io::Error::from_raw_os_error(libc::ETXTBSY).to_string();
-        let end = Instant::now() + Duration::from_secs(2);
-        loop {
-            match Service::ensure_running(sock, Some(bin)) {
-                Err(e) if e.contains(&busy) && Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
-                r => return r,
-            }
-        }
+        Service::ensure_running(sock, Some(bin))
+    }
+
+    /// A program still open for writing somewhere (a child another thread forked holds a copy of the descriptor that
+    /// wrote it, until that child's own exec) starts once it is closed, not "text file busy" (round 37).
+    #[test]
+    fn a_program_still_open_for_writing_starts_once_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("busy-text");
+        let prog = dir.join("prog.sh");
+        std::fs::write(&prog, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let held = std::fs::OpenOptions::new().write(true).open(&prog).unwrap();
+        let p2 = prog.clone();
+        let t = Instant::now();
+        let starting = std::thread::spawn(move || spawn_busy_text(&mut Command::new(&p2)).map(|mut c| c.wait()));
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+        let started = starting.join().unwrap();
+        assert!(started.is_ok_and(|w| w.is_ok_and(|s| s.success())), "it started once the file was closed");
+        assert!(t.elapsed() >= Duration::from_millis(200), "it waited for it: {:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
