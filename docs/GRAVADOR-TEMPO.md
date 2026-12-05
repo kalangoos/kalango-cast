@@ -107,15 +107,18 @@ simulado) e confere cada invariante.
    - o **clipe** ganha o nome pela memória (o da gravação e o momento) e é criado, exclusivo, no fio que o escreve:
      com o nome ocupado (dois clipes no mesmo segundo), vai para "(2)", "(3)"…, nunca por cima de nada; cada nome é
      reservado na memória do serviço antes de tentado no disco (mesmo o de um clipe que nem chegou a criar o arquivo),
-     então nunca dois clipes vão pelo mesmo nome nem dois fins são ditos de um nome; é listado em
-     `finishing` (com `clip: true` e o caminho que ganhou), como o arquivo de uma gravação: a resposta espera no máximo
-     5 s, e senão diz que está terminando (`finishing: true`); `replay_saved` (com a duração) ou `replay_failed` diz
-     quando acabou, com o caminho de verdade, e o `record.status` guarda como acabaram os últimos clipes (`clips`:
-     `saved`, a duração ou o motivo); ele conta no limite do seu disco enquanto espera o sync final (item 5). **Quem
-     diz se o clipe foi salvo é o serviço, nunca o arquivo** (rodada 36: com o `fsync` falhando, o serviço dizia "não
-     salvo" e a janela dizia "Salvo" porque o arquivo parecia inteiro): a janela ouve `replay_saved`/`replay_failed`
-     e, se o evento não chega nela (outra janela é a do serviço), lê o `clips` do status; sem uma palavra do serviço
-     (ele saiu antes), diz que não se sabe. O botão e o F9 são o mesmo pedido, e dizem o mesmo no cartão e no aviso
+     então nunca dois clipes vão pelo mesmo nome nem dois fins são ditos de um nome. **Um clipe é nomeado por um id**
+     que o serviço dá na resposta do `record.replay` e repete em tudo o que diz dele: em `finishing` (com `clip: true`),
+     em `replay_saved`/`replay_failed` e na lista `clips` do status; o caminho é só onde ele está, ou vai estar, naquele
+     momento (rodada 37: renomeado no caminho, "(2)", ele era seguido pelo nome da resposta e a janela nunca mais o
+     achava). É listado em `finishing` como o arquivo de uma gravação: a resposta espera no máximo 5 s, e senão diz que
+     está terminando (`finishing: true`); `replay_saved` (com a duração) ou `replay_failed` diz quando acabou e onde
+     ficou, e o `record.status` guarda como acabaram os últimos clipes (`clips`: o id, o caminho, `saved`, a duração ou
+     o motivo); ele conta no limite do seu disco enquanto espera o sync final (item 5). **Quem diz se o clipe foi salvo
+     é o serviço, nunca o arquivo** (rodada 36: com o `fsync` falhando, o serviço dizia "não salvo" e a janela dizia
+     "Salvo" porque o arquivo parecia inteiro): a janela segue o clipe pelo id, ouve `replay_saved`/`replay_failed` e,
+     se o evento não chega nela (outra janela é a do serviço), lê o `clips` do status, e diz o fim onde ele ficou; "não
+     se sabe" só quando o serviço não diz nada dele (saiu antes, ou começou de novo e não o conhece). O botão e o F9 são o mesmo pedido, e dizem o mesmo no cartão e no aviso
      do alto da janela. Um clipe que falha não deixa nada que pareça salvo: sem nada gravado (vazio, ou só o
      cabeçalho), o arquivo some (o nosso, pela identidade); com algo, vai para o lado com um nome que diz que está
      incompleto ("· incompleta"), nunca fica no nome do clipe, e o motivo diz onde;

@@ -189,7 +189,8 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   do replay são pedidos depois, à parte viva da gravação, que é só memória. O buffer de replay é copiado da memória
   (nunca pelo mux, que um disco preso segura); o clipe ganha o nome pela memória e é criado, exclusivo ("(2)", "(3)"…
   no mesmo segundo), e escrito num fio próprio (resposta em até 5 s, ou `finishing: true`, e `replay_saved` /
-  `replay_failed` com o caminho quando acaba; ele conta no limite do disco); o marcador é salvo por um fio próprio
+  `replay_failed` quando acaba, com o id que a resposta deu e o caminho onde ficou: a janela segue o clipe pelo id; ele
+  conta no limite do disco); o marcador é salvo por um fio próprio
   (resposta em até 1 s). A **janela tem um indicador sempre visível** (ponto vermelho, o estado e o cronômetro na
   barra do alto da janela, em **todas as páginas**, a primeira vez e Áudio incluídas, fora de qualquer rolagem), que segue **o que o próprio serviço diz** na conexão registrada (`recording_started`/`stopped`/
   `failed`): uma gravação que o serviço diz estar rodando aparece ("REC · o serviço está gravando") e pode ser parada
@@ -317,10 +318,12 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   pausada) e a **Saúde da saída** (quadros/s, perdidos, codificador, taxa de bits, tamanho, CPU e GPU, e a pasta,
   `~/Vídeos` por padrão, que precisa ser sua). Em janela estreita, Programa e Prévia viram abas, as cenas viram abas
   no alto e Mixer, Fontes, Saúde e Diretor IA viram abas embaixo. Outras páginas: Gravação (a gravação ao vivo e a
-  recuperação: o cartão diz que está procurando enquanto uma procura roda ou há outra na fila depois dela, e só
-  então o que achou; o estado é o das próprias procuras, nunca uma marca à parte; com o serviço gravando um arquivo
-  ela não mexe na pasta e diz "Ainda não procurou", nunca "nenhuma gravação interrompida", e tenta de novo a cada 3 s
-  enquanto o cartão está à vista), Pós-gravação, Áudio (medidores, mudo, ISO), Desempenho (replay), Controle (atalhos e o arquivo de
+  recuperação: o cartão diz que está procurando enquanto uma procura roda ou há outra na fila depois dela; cada procura
+  diz também o que não julgou (o serviço gravando, começando, parando, terminando um arquivo ou sem responder; a pasta
+  que não se lê; um arquivo inacabado mudado há menos de 10 s, que pode ainda estar sendo gravado), e o cartão só diz
+  "nenhuma gravação interrompida" quando ela julgou tudo; senão diz o que falta e a hora em que olha de novo, e olha
+  exatamente então, enquanto o cartão está à vista (ou, depois de o serviço voltar, para trazer a pessoa); o estado é
+  o das próprias procuras, nunca uma marca à parte), Pós-gravação, Áudio (medidores, mudo, ISO), Desempenho (replay), Controle (atalhos e o arquivo de
   configuração).
 - **A prévia não é uma imagem**: o motor ainda não manda quadros para a janela. A área diz, com o motivo real, se a
   captura está disponível, se faltam fontes ou se o serviço não está lá; durante a gravação diz o tamanho e o
