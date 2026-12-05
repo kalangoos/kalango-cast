@@ -368,6 +368,8 @@ impl RecordArgs {
 fn recover_file(path: &Path) -> Result<String, String> {
     let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
     let keep = path.parent().unwrap_or(Path::new("/")).join(".recuperação");
+    // the markers a write left behind when its process ended (a stuck disk): adopted, as the app's scan does
+    cast_core::markers::adopt_leftovers_in(path.parent().unwrap_or(Path::new("/")));
     // names as shown: escaped (a newline in a name never splits what is said)
     let shown = |p: &Path| cast_core::text::escape_unsafe(&p.display().to_string());
     // a recording in which nothing was recorded (provably only its header, or an empty `.mp4`: stopped before its first

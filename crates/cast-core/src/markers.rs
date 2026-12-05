@@ -84,6 +84,63 @@ pub fn read(recording: &Path) -> Vec<Marker> {
     out
 }
 
+/// The markers a write left in its temporary file (`.<file>.marcadores.json.<pid>.tmp`) when the process ended while
+/// its disk held the write (round 35: SIGTERM with a stuck disk lost them): ours, so for each recording in `dir`, the
+/// newest list for the recording at that name (the most markers: a list only grows) takes the markers file's place if
+/// it holds more than it; the others go (superseded, or for a file no longer at that name, or unreadable). A temporary
+/// file of a process still alive is left alone (it may be writing it now). How many lists were adopted.
+pub fn adopt_leftovers_in(dir: &Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    // per recording's name: each temporary file, and what it holds if it reads (the inode it is for, how many markers)
+    type Leftover = (PathBuf, Option<(u64, usize)>);
+    let mut by_recording: std::collections::BTreeMap<String, Vec<Leftover>> = Default::default();
+    // SAFETY: getuid has no preconditions
+    let me = unsafe { libc::getuid() };
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        // ".<recording>.marcadores.json.<pid>.tmp"
+        let Some(rest) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) else { continue };
+        let Some((sidecar_name, pid)) = rest.rsplit_once('.') else { continue };
+        let Some(recording) = sidecar_name.strip_suffix(".marcadores.json") else { continue };
+        let Ok(pid) = pid.parse::<i32>() else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+        // SAFETY: kill with signal 0 only asks whether the process exists; errno is read right after it
+        let alive = pid > 0 && unsafe { libc::kill(pid, 0) == 0 || *libc::__errno_location() == libc::EPERM };
+        if !meta.is_file() || meta.uid() != me || alive {
+            continue;
+        }
+        let parsed = (meta.len() <= MAX_FILE)
+            .then(|| std::fs::read_to_string(e.path()).ok())
+            .flatten()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| Some((v.get("ino")?.as_u64()?, v.get("marcadores")?.as_array()?.len())));
+        by_recording.entry(recording.to_string()).or_default().push((e.path(), parsed));
+    }
+    let mut adopted = 0;
+    for (recording, leftovers) in by_recording {
+        let rec = dir.join(&recording);
+        let ino = std::fs::metadata(&rec).map(|m| m.ino()).ok();
+        let have = read(&rec).len();
+        // the newest list for the file at that name, if it holds more than the markers file
+        let best = leftovers
+            .iter()
+            .filter(|(_, p)| p.is_some_and(|(i, n)| Some(i) == ino && n > have))
+            .max_by_key(|(_, p)| p.map(|(_, n)| n))
+            .map(|(path, _)| path.clone());
+        if let Some(best) = &best {
+            if std::fs::rename(best, sidecar(&rec)).is_ok() {
+                adopted += 1;
+            }
+        }
+        for (path, _) in &leftovers {
+            if Some(path) != best.as_ref() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    adopted
+}
+
 /// "01:58:12".
 pub fn clock(at_s: f64) -> String {
     let s = at_s.max(0.0).round() as u64;
@@ -108,6 +165,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// What a write left behind when its process ended with the disk holding it (round 35) is adopted: the newest
+    /// list for the recording at that name takes the markers file's place; a list for a file no longer at that name, a
+    /// shorter one and an unreadable one go; a temporary file of a process still alive is left alone.
+    #[test]
+    fn markers_left_by_a_stuck_write_are_adopted() {
+        use std::os::unix::fs::MetadataExt;
+        let d = dir("leftovers");
+        let rec = d.join("a.mp4");
+        std::fs::write(&rec, b"the recording").unwrap();
+        let ino = std::fs::metadata(&rec).unwrap().ino();
+        let m = |n: usize| (0..n).map(|k| Marker { at_s: k as f64, label: format!("m{k}") }).collect::<Vec<_>>();
+        write(&rec, ino, &m(1)).unwrap();
+        // a process that ended (its pid free now)
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let tmp = |pid: u32, n: usize, for_ino: u64| {
+            let p = d.join(format!(".a.mp4.marcadores.json.{pid}.tmp"));
+            std::fs::write(&p, serde_json::to_vec(&serde_json::json!({"ino": for_ino, "marcadores": m(n)})).unwrap()).unwrap();
+            p
+        };
+        let newest = tmp(dead, 3, ino);
+        let older = d.join(format!(".a.mp4.marcadores.json.{}.tmp", dead + 100_000));
+        std::fs::write(&older, serde_json::to_vec(&serde_json::json!({"ino": ino, "marcadores": m(2)})).unwrap()).unwrap();
+        let other_file = d.join(format!(".a.mp4.marcadores.json.{}.tmp", dead + 100_001));
+        std::fs::write(&other_file, serde_json::to_vec(&serde_json::json!({"ino": ino + 1, "marcadores": m(9)})).unwrap()).unwrap();
+        let torn = d.join(format!(".a.mp4.marcadores.json.{}.tmp", dead + 100_002));
+        std::fs::write(&torn, b"{\"ino\": 1, \"marcad").unwrap();
+        let alive = tmp(std::process::id(), 7, ino);
+        assert_eq!(adopt_leftovers_in(&d), 1);
+        assert_eq!(read(&rec).len(), 3, "the newest list for this file");
+        assert!(!newest.exists() && !older.exists() && !other_file.exists() && !torn.exists(), "the others went");
+        assert!(alive.exists(), "a process still alive may be writing it");
+        // nothing more to adopt: nothing changes
+        let _ = std::fs::remove_file(&alive);
+        assert_eq!(adopt_leftovers_in(&d), 0);
+        assert_eq!(read(&rec).len(), 3);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

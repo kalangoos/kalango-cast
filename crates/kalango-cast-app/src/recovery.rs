@@ -244,6 +244,8 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Vec<F
     if engine == Engine::Busy {
         return Vec::new();
     }
+    // the markers a write left behind when its process ended with its disk holding the write (round 35): adopted
+    cast_core::markers::adopt_leftovers_in(folder);
     let mut found = Vec::new();
     let look = |path: &Path, meta: &std::fs::Metadata, found: &mut Vec<Found>| {
         let when = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -797,6 +799,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The scan adopts the markers a write left behind when its process ended with its disk holding the write (round
+    /// 35: SIGTERM with a stuck disk lost them).
+    #[test]
+    fn the_scan_adopts_markers_left_by_a_stuck_write() {
+        use std::os::unix::fs::MetadataExt;
+        let d = folder("marks-left");
+        let rec = d.join("aula.mp4");
+        std::fs::write(&rec, b"x").unwrap();
+        let ino = std::fs::metadata(&rec).unwrap().ino();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let left = d.join(format!(".aula.mp4.marcadores.json.{dead}.tmp"));
+        let list = serde_json::json!({"ino": ino, "marcadores": [{"at_s": 1.0, "label": "um"}, {"at_s": 2.0, "label": "dois"}]});
+        std::fs::write(&left, serde_json::to_vec(&list).unwrap()).unwrap();
+        let _ = scan_and_finish_with(&d, Engine::Idle, Duration::from_millis(100));
+        assert_eq!(cast_core::markers::read(&rec).len(), 2, "adopted");
+        assert!(!left.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A Kalango Cast recording of 5 s (tiny frames, a fragment every 2 s) whose writer is still open: what a live
