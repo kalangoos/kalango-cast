@@ -493,22 +493,37 @@ impl Capture {
 }
 
 pub struct Recorder {
+    /// What is asked of it while it runs (shared: the daemon asks it with no lock held).
+    view: Arc<View>,
+    /// A handle on the output file we opened (to remove it, by identity, when nothing was recorded).
+    output: Option<std::fs::File>,
+    mux_tx: SyncSender<MuxMsg>,
+    mux: Option<JoinHandle<Result<Summary, String>>>,
+    /// Where the file was opened when it replaces an old recording (until its first frame).
+    replacement: Option<PathBuf>,
+    /// Set when it stops ([`MuxExtras::released`]).
+    released: Arc<AtomicBool>,
+}
+
+/// A running recording as it is asked about while it runs: its status, a marker, a pause, a copy of its replay
+/// buffer. All of it from memory (never the disk nor a driver: docs/GRAVADOR-TEMPO.md item 6), and shared out of the
+/// recorder, so the daemon calls it with no lock of its own held (round 36).
+pub struct View {
     /// Set once the start is published: only then may a replacement take the old recording's place.
     placeable: Arc<AtomicBool>,
     options: RecordOptions,
     counters: Arc<Counters>,
     capture: Arc<Capture>,
-    /// A handle on the output file we opened (to remove it, by identity, when nothing was recorded).
-    output: Option<std::fs::File>,
-    mux_tx: SyncSender<MuxMsg>,
-    mux: Option<JoinHandle<Result<Summary, String>>>,
     info: EncoderInfo,
     size: (u32, u32),
     audio_tracks: u32,
     /// What it captures: (the computer's sound, the microphone).
     captures: (bool, bool),
     cpu_start: u64,
-    nvml: Option<Nvml>,
+    /// What a status says that is not in memory (the process's CPU time and memory, the GPU): read by a thread of its
+    /// own each second, so a status never touches the filesystem or a driver (it is asked under the daemon's lock:
+    /// round 36).
+    sampled: Arc<Mutex<Sampled>>,
     error: Arc<Mutex<Option<String>>>,
     audio_error: Option<String>,
     markers: Arc<MarkerBook>,
@@ -516,10 +531,6 @@ pub struct Recorder {
     pauses: Arc<Pauses>,
     /// The names of the sound tracks (for the ISO files' paths).
     iso_names: Vec<String>,
-    /// Where the file was opened when it replaces an old recording (until its first frame).
-    replacement: Option<PathBuf>,
-    /// Set when it stops ([`MuxExtras::released`]).
-    released: Arc<AtomicBool>,
     /// The replay buffer (with `replay_s`).
     replay: Option<SharedReplay>,
 }
@@ -891,6 +902,38 @@ struct MuxExtras {
 /// Test seam: what is done with a writer as it opens.
 #[cfg(test)]
 type OnWriter = Arc<dyn Fn(&Writer) + Send + Sync>;
+
+/// What a status says that is not in memory, read each second by a thread of its own ([`Recorder::status`] is asked
+/// under the daemon's lock, and must never touch the filesystem nor a driver: round 36).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Sampled {
+    cpu_ns: u64,
+    rss_mb: f64,
+    gpu: Option<u32>,
+    encoder: Option<u32>,
+}
+
+impl Sampled {
+    /// Read now, and then each second by a thread that ends with the recording (when nothing holds them any more).
+    fn started() -> Arc<Mutex<Sampled>> {
+        let read = |nvml: Option<&Nvml>| {
+            let (gpu, encoder) = nvml.map(Nvml::sample).unwrap_or((None, None));
+            Sampled { cpu_ns: stats::cpu_time_ns(), rss_mb: stats::rss_mb(), gpu, encoder }
+        };
+        let shared = Arc::new(Mutex::new(read(None)));
+        let weak = Arc::downgrade(&shared);
+        let _ = std::thread::Builder::new().name("cast-sample".into()).spawn(move || {
+            let nvml = Nvml::open();
+            while let Some(s) = weak.upgrade() {
+                let now = read(nvml.as_ref());
+                *lock(&s) = now;
+                drop(s);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+        shared
+    }
+}
 
 /// The replay buffer: the mux fills it, a clip copies it. It lives in memory, shared: a copy never waits for the mux,
 /// which may be held by its disk (round 35: a clip asked on a stuck disk waited 5 s for the mux under the daemon's
@@ -1633,37 +1676,108 @@ impl Recorder {
             }
             (audio, why)
         };
-        Ok(Recorder {
+        let view = Arc::new(View {
             audio_tracks: if audio.is_some() { targets.len() as u32 } else { 0 },
             placeable,
-            released,
             replay,
             captures: captures_of(&targets, audio.is_some()),
             options,
             counters,
-            output: ours.and_then(|f| f.try_clone().ok()),
             capture: Arc::new(Capture {
                 video: Mutex::new(Some(video)),
                 audio: Mutex::new(audio),
                 stream: Mutex::new(stream),
                 halted: std::sync::atomic::AtomicBool::new(false),
             }),
-            mux_tx,
-            mux: Some(mux),
             info,
             size: (w, h),
             cpu_start: stats::cpu_time_ns(),
-            nvml: Nvml::open(),
+            sampled: Sampled::started(),
             error,
             audio_error,
             markers,
             clock,
             pauses,
             iso_names: targets.iter().map(|(_, n)| tr(n).to_string()).collect(),
-            replacement,
-        })
+        });
+        Ok(Recorder { view, released, output: ours.and_then(|f| f.try_clone().ok()), mux_tx, mux: Some(mux), replacement })
     }
 
+    /// What is asked of it while it runs, shared ([`View`]).
+    pub fn view(&self) -> Arc<View> {
+        self.view.clone()
+    }
+
+    pub fn pause(&self) -> Result<(), String> {
+        self.view.pause()
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        self.view.resume()
+    }
+
+    pub fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+        self.view.replay_snapshot()
+    }
+
+    pub fn mark(&self, label: &str) -> Result<(cast_core::markers::Marker, crate::rpc::Saving), String> {
+        self.view.mark(label)
+    }
+
+    pub fn status(&self) -> Status {
+        self.view.status()
+    }
+
+    /// The capture side, to stop it from another thread (a recording that failed) without touching the recorder.
+    pub fn capture(&self) -> Arc<Capture> {
+        self.view.capture.clone()
+    }
+
+    /// Ends a start that was cancelled: the capture halts and nothing it recorded is kept, never put in the old
+    /// recording's place; what it created (the new file, its ISO files, a hidden replacement) goes.
+    pub fn cancel(mut self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.view.capture.halt();
+        let _ = self.mux_tx.send(MuxMsg::Discard);
+        let _ = self.mux.take().map(|m| m.join());
+        if let Some(f) = &self.output {
+            undo_files(f, &self.view.options.path, self.replacement.as_deref());
+        }
+    }
+
+    /// The start is the person's now (published as running): a replacement may take the old recording's place.
+    pub fn publish(&self) {
+        self.view.publish()
+    }
+
+    /// Stops capturing, writes the last fragment and the index; returns what the file holds.
+    pub fn stop(mut self) -> Result<(Summary, Status), String> {
+        self.view.capture.halt();
+        // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
+        let summary = finish_recording(&self.view.pauses, &self.view.clock, &self.mux_tx, self.mux.take(), &self.released);
+        // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
+        let status = Status { recording: false, ..self.status() };
+        if summary.is_err() {
+            // nothing usable was written: the file we opened, empty or with our header only, does not stay behind
+            // (where it was opened, or where it went), and an old recording it was to replace is still there
+            if let Some(f) = &self.output {
+                if let Some(tmp) = &self.replacement {
+                    cast_mux::remove_if_ours_and_unrecorded(f, tmp);
+                }
+                cast_mux::remove_if_ours_and_unrecorded(f, &self.view.options.path);
+                // what was recorded is at its name but not finished (a full disk after it took its place): said so
+                if let Err(why) = &summary {
+                    if let Some(said) = unfinished_at_its_name(why, f, &self.view.options.path) {
+                        return Err(said);
+                    }
+                }
+            }
+        }
+        Ok((summary?, status))
+    }
+}
+
+impl View {
     /// Pauses: frames and sound are left out until [`Recorder::resume`]; the file has no gap.
     pub fn pause(&self) -> Result<(), String> {
         if self.pauses.pause(monotonic_ns()) {
@@ -1699,14 +1813,10 @@ impl Recorder {
             return Err(tr("The replay buffer is empty").into());
         };
         let stem = self.options.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        // its name, from memory only (never the disk: this is asked under the daemon's lock, round 36); the clip's
+        // thread makes it, exclusively, with a number after it if that name is taken
         let at = cast_core::markers::clock(self.media_s()).replace(':', "-");
-        let mut path = self.options.path.with_file_name(format!("{stem} · replay {at}.mp4"));
-        let mut n = 2;
-        while path.exists() {
-            path = self.options.path.with_file_name(format!("{stem} · replay {at} ({n}).mp4"));
-            n += 1;
-        }
-        Ok((config, samples, path))
+        Ok((config, samples, self.options.path.with_file_name(format!("{stem} · replay {at}.mp4"))))
     }
 
     /// Seconds of media so far (pauses excluded).
@@ -1733,7 +1843,7 @@ impl Recorder {
         // the recording's length: media time, the pauses left out
         let elapsed = self.media_s().max(1e-3);
         let disk_n = c.disk_samples.load(Ordering::Relaxed).max(1);
-        let (gpu, enc) = self.nvml.as_ref().map(|n| n.sample()).unwrap_or((None, None));
+        let sampled = *lock(&self.sampled);
         Status {
             recording: !self.capture.halted.load(Ordering::Acquire) && !c.failed.load(Ordering::Acquire),
             path: self.options.path.display().to_string(),
@@ -1761,10 +1871,10 @@ impl Recorder {
             latency_ms_max: c.disk_ns_max.load(Ordering::Relaxed) as f64 / 1e6,
             fragments: c.fragments.load(Ordering::Relaxed),
             // the process's CPU over the wall-clock time (a pause still spends time)
-            cpu_percent: (stats::cpu_time_ns().saturating_sub(self.cpu_start)) as f64 / 1e9 / stats::now_s(started).max(1e-3) * 100.0,
-            rss_mb: stats::rss_mb(),
-            gpu_percent: gpu,
-            gpu_encoder_percent: enc,
+            cpu_percent: (sampled.cpu_ns.saturating_sub(self.cpu_start)) as f64 / 1e9 / stats::now_s(started).max(1e-3) * 100.0,
+            rss_mb: sampled.rss_mb,
+            gpu_percent: sampled.gpu,
+            gpu_encoder_percent: sampled.encoder,
             error: lock(&self.error).clone(),
             audio_error: self.audio_error.clone(),
             origin_ns: started,
@@ -1778,52 +1888,14 @@ impl Recorder {
         }
     }
 
-    /// The capture side, to stop it from another thread (a recording that failed) without touching the recorder.
-    pub fn capture(&self) -> Arc<Capture> {
-        self.capture.clone()
-    }
-
-    /// Stops capturing, writes the last fragment and the index; returns what the file holds.
-    /// Ends a start that was cancelled: the capture halts and nothing it recorded is kept, never put in the old
-    /// recording's place; what it created (the new file, its ISO files, a hidden replacement) goes.
-    pub fn cancel(mut self) {
-        self.released.store(true, Ordering::SeqCst);
-        self.capture.halt();
-        let _ = self.mux_tx.send(MuxMsg::Discard);
-        let _ = self.mux.take().map(|m| m.join());
-        if let Some(f) = &self.output {
-            undo_files(f, &self.options.path, self.replacement.as_deref());
-        }
-    }
-
     /// The start is the person's now (published as running): a replacement may take the old recording's place.
     pub fn publish(&self) {
         self.placeable.store(true, Ordering::Release);
     }
 
-    pub fn stop(mut self) -> Result<(Summary, Status), String> {
-        self.capture.halt();
-        // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
-        let summary = finish_recording(&self.pauses, &self.clock, &self.mux_tx, self.mux.take(), &self.released);
-        // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
-        let status = Status { recording: false, ..self.status() };
-        if summary.is_err() {
-            // nothing usable was written: the file we opened, empty or with our header only, does not stay behind
-            // (where it was opened, or where it went), and an old recording it was to replace is still there
-            if let Some(f) = &self.output {
-                if let Some(tmp) = &self.replacement {
-                    cast_mux::remove_if_ours_and_unrecorded(f, tmp);
-                }
-                cast_mux::remove_if_ours_and_unrecorded(f, &self.options.path);
-                // what was recorded is at its name but not finished (a full disk after it took its place): said so
-                if let Err(why) = &summary {
-                    if let Some(said) = unfinished_at_its_name(why, f, &self.options.path) {
-                        return Err(said);
-                    }
-                }
-            }
-        }
-        Ok((summary?, status))
+    /// The flag [`View::publish`] sets (the daemon sets it with its lock held: a flag, not a call).
+    pub fn placeable(&self) -> Arc<AtomicBool> {
+        self.placeable.clone()
     }
 }
 

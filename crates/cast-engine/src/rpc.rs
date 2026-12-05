@@ -669,23 +669,34 @@ use crate::stats::lock;
 /// What saves a marker (run with no lock of the daemon held).
 pub type Saving = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
-/// A recording the daemon holds: a real [`Recorder`], or a stand-in in tests. Nothing of it is called with the
-/// daemon's lock held that may wait for the mux or the disk (round 35).
+/// A recording the daemon holds: a real [`Recorder`], or a stand-in in tests. None of it is ever called with the
+/// daemon's lock held (round 36: a replay looked at the disk under it, and every call waited behind): the locked part
+/// only decides which recording, from memory ([`Slot`]); what is asked of the recording is asked after, of its
+/// [`Live`] side, or of the recording taken out of the slot.
 pub trait Running: Send {
-    fn status(&self) -> Status;
-    /// What stops the capture, leaving the writer to `stop` (a recording that failed). It is called without the
-    /// daemon's lock held: stopping the capture joins threads and talks to the compositor.
+    /// What is asked of it while it runs, shared out of the slot.
+    fn live(&self) -> Arc<dyn Live>;
+    /// Set once the start is published (running): a replacement may now take the old recording's place. The daemon
+    /// sets it with its lock held (a flag in memory, never a call into the recording).
+    fn published_flag(&self) -> Arc<AtomicBool> {
+        Arc::default()
+    }
+    /// What stops the capture, leaving the writer to `stop` (a recording that failed): stopping the capture joins
+    /// threads and talks to the compositor.
     fn halt_handle(&self) -> Box<dyn FnOnce() + Send>;
     fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String>;
     /// Ends a start that was cancelled: nothing it recorded is kept or put in place.
     fn cancel(self: Box<Self>) {
         let _ = self.stop();
     }
-    /// The start is published (running): a replacement may now take the old recording's place.
-    fn published(&self) {}
-    /// Marks this moment of the recording.
-    /// Marks this moment: the marker (taken now, under the daemon's lock), and what saves it, to run with no lock held:
-    /// it may wait a while for the disk (round 35: a mark waited under the lock, and every call with it).
+}
+
+/// A running recording as it is asked about while it runs (a [`Running`]'s shared side): called with no lock of the
+/// daemon held, from memory (docs/GRAVADOR-TEMPO.md item 6).
+pub trait Live: Send + Sync {
+    fn status(&self) -> Status;
+    /// Marks this moment: the marker, and what saves it (it may wait a while for the disk: the answer waits for it,
+    /// no other call does).
     fn mark(&self, _label: &str) -> Result<(cast_core::markers::Marker, Saving), String> {
         Err(tr("This recording does not take markers").into())
     }
@@ -700,8 +711,11 @@ pub trait Running: Send {
 }
 
 impl Running for Recorder {
-    fn status(&self) -> Status {
-        Recorder::status(self)
+    fn live(&self) -> Arc<dyn Live> {
+        self.view()
+    }
+    fn published_flag(&self) -> Arc<AtomicBool> {
+        self.view().placeable()
     }
     fn halt_handle(&self) -> Box<dyn FnOnce() + Send> {
         let capture = self.capture();
@@ -713,21 +727,24 @@ impl Running for Recorder {
     fn cancel(self: Box<Self>) {
         Recorder::cancel(*self)
     }
-    fn published(&self) {
-        Recorder::publish(self)
+}
+
+impl Live for crate::recorder::View {
+    fn status(&self) -> Status {
+        crate::recorder::View::status(self)
     }
     fn mark(&self, label: &str) -> Result<(cast_core::markers::Marker, Saving), String> {
-        Recorder::mark(self, label)
+        crate::recorder::View::mark(self, label)
     }
     fn set_paused(&self, paused: bool) -> Result<(), String> {
         if paused {
-            Recorder::pause(self)
+            self.pause()
         } else {
-            Recorder::resume(self)
+            self.resume()
         }
     }
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
-        Recorder::replay_snapshot(self)
+        crate::recorder::View::replay_snapshot(self)
     }
 }
 
@@ -752,6 +769,8 @@ enum Slot {
     Running {
         id: u64,
         rec: Box<dyn Running>,
+        /// Its shared side: what a call asks of it is asked after the lock is let go.
+        live: Arc<dyn Live>,
         /// The `recording_failed` event went out already.
         notified: bool,
     },
@@ -840,7 +859,7 @@ struct BackToIdle<'a> {
 impl Drop for BackToIdle<'_> {
     fn drop(&mut self) {
         {
-            let mut slot = lock(&self.core.slot);
+            let mut slot = self.core.slot.lock();
             if matches!(&*slot, Slot::Stopping { id: i } if *i == self.id) {
                 *slot = Slot::Idle;
             }
@@ -849,10 +868,66 @@ impl Drop for BackToIdle<'_> {
     }
 }
 
+/// The daemon's one lock: which recording is where ([`Slot`]). What is done with it held is decided from memory only:
+/// nothing reachable from it touches the filesystem nor calls into a recording (docs/GRAVADOR-TEMPO.md item 6, round
+/// 36). It can be taken only through [`SlotLock::lock`], and in the tests every filesystem syscall made with it held is
+/// seen (`lockwatch`).
+struct SlotLock(Mutex<Slot>);
+
+/// The daemon's lock, held.
+struct SlotGuard<'a>(Option<std::sync::MutexGuard<'a, Slot>>);
+
+impl SlotLock {
+    fn lock(&self) -> SlotGuard<'_> {
+        let g = lock(&self.0);
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        crate::lockwatch::holding();
+        SlotGuard(Some(g))
+    }
+}
+
+impl SlotGuard<'_> {
+    /// Lets the lock go while `busy` holds (at most `wait`), waiting on `cv`; holds it again after.
+    fn wait_while(mut self, cv: &std::sync::Condvar, wait: Duration, busy: impl FnMut(&mut Slot) -> bool) -> Self {
+        let g = self.0.take().expect("held");
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        crate::lockwatch::released();
+        let g = match cv.wait_timeout_while(g, wait, busy) {
+            Ok((g, _)) => g,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        crate::lockwatch::holding();
+        SlotGuard(Some(g))
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            crate::lockwatch::released();
+        }
+    }
+}
+
+impl std::ops::Deref for SlotGuard<'_> {
+    type Target = Slot;
+    fn deref(&self) -> &Slot {
+        self.0.as_ref().expect("held")
+    }
+}
+
+impl std::ops::DerefMut for SlotGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Slot {
+        self.0.as_mut().expect("held")
+    }
+}
+
 /// What the recording's own threads and the trusted channels share (a recording that fails reaches the person from
 /// its writer thread, so this lives behind an `Arc`).
 struct Core {
-    slot: Mutex<Slot>,
+    slot: SlotLock,
     handler: Mutex<Option<HandlerSlot>>,
     /// Signalled when a handler registers (a request waiting for one goes on).
     handler_set: std::sync::Condvar,
@@ -886,7 +961,7 @@ struct StartedBy {
 impl Default for Core {
     fn default() -> Self {
         Core {
-            slot: Mutex::new(Slot::Idle),
+            slot: SlotLock(Mutex::new(Slot::Idle)),
             handler: Mutex::new(None),
             handler_set: std::sync::Condvar::new(),
             handler_only: AtomicBool::new(false),
@@ -935,21 +1010,22 @@ impl Core {
     /// recorded closed and kept), and the person is told why and where what was recorded is (a replacement that could
     /// not take the old one's place keeps it under a name of its own: never just the old file's name).
     fn recording_failed(self: &Arc<Self>, id: u64, error: String) {
-        let rec = {
-            let mut slot = lock(&self.slot);
+        let (rec, live) = {
+            let mut slot = self.slot.lock();
             match &mut *slot {
                 Slot::Starting { id: i, failed, .. } if *i == id => {
                     failed.get_or_insert(error.clone());
                     return;
                 }
                 Slot::Running { id: i, notified, .. } if *i == id && !*notified => match std::mem::take(&mut *slot) {
-                    Slot::Running { rec, .. } => rec,
+                    Slot::Running { rec, live, .. } => (rec, live),
                     _ => return,
                 },
                 _ => return,
             }
         };
         self.changed.notify_all();
+        drop(live);
         // finished off the writer thread, on a thread of its own: the place is free at once (a new recording may start),
         // `record.status` says it is being finished and why, and the person is told its final word when it ends
         self.finish_off(id, rec, Tell::Failed { error });
@@ -959,7 +1035,7 @@ impl Core {
     /// waits on the disk): listed in [`Core::finishing`] until it ends, then `tell` is told, and whoever waits on the
     /// returned [`Done`] wakes.
     fn finish_off(self: &Arc<Self>, id: u64, rec: Box<dyn Running>, tell: Tell) -> Arc<Done> {
-        let path = rec.status().path;
+        let path = rec.live().status().path;
         self.finish_with(id, path, tell, Box::new(move || rec.stop()))
     }
 
@@ -1017,6 +1093,8 @@ impl Core {
             }
             Tell::Nobody => r,
             Tell::Clip => {
+                // (where it really went: its name is made on its thread)
+                let path = self.finishing_path(id).unwrap_or(path);
                 match &r {
                     Ok((summary, _)) => self.emit(Event::ReplaySaved { path, duration_ms: summary.duration_ns / 1_000_000 }),
                     Err(e) => self.emit(Event::ReplayFailed { path, error: e.clone() }),
@@ -1029,6 +1107,18 @@ impl Core {
         *lock(&done.result) = Some(r);
         done.ended.notify_all();
         self.changed.notify_all();
+    }
+
+    /// Where the file being finished as `id` really goes (a clip, once its name is made).
+    fn renamed(&self, id: u64, path: String) {
+        if let Some(f) = lock(&self.finishing).iter_mut().find(|f| f.id == id) {
+            f.path = path;
+        }
+    }
+
+    /// Where the file being finished as `id` goes, while it is listed.
+    fn finishing_path(&self, id: u64) -> Option<String> {
+        lock(&self.finishing).iter().find(|f| f.id == id).map(|f| f.path.clone())
     }
 
     /// What is being finished on disk, for `record.status`: the paths, and of a recording that failed, why.
@@ -1328,6 +1418,17 @@ impl Daemon {
             tr("This recording was started by another program: only it, or Kalango Cast, may pause, resume, mark, save a replay of or stop it")
                 .to_string(),
         ))
+    }
+
+    /// The running recording's shared side, if `ctx` may control it: decided with the lock, from memory; whatever is
+    /// asked of it is asked after, with no lock held (round 36).
+    fn running_live(&self, ctx: Option<&ConnCtx>, exe: Option<&Exe>) -> Result<Arc<dyn Live>, RpcError> {
+        let slot = self.core.slot.lock();
+        self.may_control(&slot, ctx, exe)?;
+        match &*slot {
+            Slot::Running { live, .. } => Ok(live.clone()),
+            _ => Err((-32000, tr("No recording is running").into())),
+        }
     }
 
     /// Whether `requester` is the window: the app that started this daemon, or the registered handler's own process.
@@ -2360,30 +2461,36 @@ impl Daemon {
                         (describe_request(&facts.program, &o, shown, exists), facts)
                     }
                 };
-                // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
-                let failed = {
-                    let mut slot = lock(&self.core.slot);
-                    match std::mem::take(&mut *slot) {
+                // a recording that failed is over: tell, then make room for a new one (stopped outside the lock).
+                // Whether it failed is asked of it with no lock held; it is taken out if it is still the one there
+                let running = {
+                    let slot = self.core.slot.lock();
+                    match &*slot {
                         Slot::Idle => None,
-                        s @ Slot::Starting { .. } => {
-                            *slot = s;
-                            return Err(app(tr("A recording is already starting").into()));
-                        }
-                        s @ Slot::Stopping { .. } => {
-                            *slot = s;
+                        Slot::Starting { .. } => return Err(app(tr("A recording is already starting").into())),
+                        Slot::Stopping { .. } => {
                             return Err(app(tr("The last recording is still being stopped: try again in a moment").into()));
                         }
-                        Slot::Running { id, rec, notified } => {
-                            if rec.status().error.is_none() {
-                                *slot = Slot::Running { id, rec, notified };
-                                return Err(app(tr("A recording is already running").into()));
+                        Slot::Running { id, live, .. } => Some((*id, live.clone())),
+                    }
+                };
+                let failed = match running {
+                    None => None,
+                    Some((_, live)) if live.status().error.is_none() => return Err(app(tr("A recording is already running").into())),
+                    Some((id, _)) => {
+                        let mut slot = self.core.slot.lock();
+                        match std::mem::take(&mut *slot) {
+                            Slot::Running { id: i, rec, live, notified } if i == id => Some((id, rec, live, notified)),
+                            // finished meanwhile (its failure ended it): the place is looked at again below
+                            other => {
+                                *slot = other;
+                                None
                             }
-                            Some((id, rec, notified))
                         }
                     }
                 };
-                if let Some((id, rec, notified)) = failed {
-                    let st = rec.status();
+                if let Some((id, rec, live, notified)) = failed {
+                    let st = live.status();
                     if !notified {
                         self.emit(Event::RecordingFailed { path: st.path, error: st.error.unwrap_or_default() });
                     }
@@ -2403,7 +2510,7 @@ impl Daemon {
                 }
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
-                    let mut slot = lock(&self.core.slot);
+                    let mut slot = self.core.slot.lock();
                     // checked under the slot's lock, the same one `shutdown` takes: a start cannot slip in after it
                     if self.core.shutting_down.load(Ordering::Acquire) {
                         return Err(app(tr("The service is shutting down").into()));
@@ -2432,27 +2539,33 @@ impl Daemon {
                     None => default_start(o, notify),
                 }))
                 .unwrap_or_else(|_| Err(StartError::environment(tr("The start failed unexpectedly"))));
-                let mut slot = lock(&self.core.slot);
+                // what the slot holds of it, taken before the lock (nothing of a recording is called with it held)
+                let started = started.map(|rec| {
+                    let (live, published) = (rec.live(), rec.published_flag());
+                    (rec, live, published)
+                });
+                let mut slot = self.core.slot.lock();
                 let early_failure = match &mut *slot {
                     Slot::Starting { failed, .. } => failed.take(),
                     _ => None,
                 };
                 let cancelled = cancel.load(Ordering::Acquire);
                 let out = match started {
-                    Ok(rec) if cancelled => {
+                    Ok((rec, live, _)) if cancelled => {
                         // the place stays taken while it is undone (the daemon's end waits for it)
                         *slot = Slot::Stopping { id };
                         drop(slot);
+                        drop(live);
                         let back = BackToIdle { core: &self.core, id };
                         rec.cancel();
                         drop(back);
                         Err(app(tr("The start was cancelled").into()))
                     }
-                    Ok(rec) => {
-                        let status = rec.status();
-                        rec.published();
-                        *slot = Slot::Running { id, rec, notified: false };
+                    Ok((rec, live, published)) => {
+                        published.store(true, Ordering::Release);
+                        *slot = Slot::Running { id, rec, live: live.clone(), notified: false };
                         drop(slot);
+                        let status = live.status();
                         // a new recording: the last one's failure is no longer what the status says
                         *lock(&self.core.last_failed) = None;
                         self.emit(Event::RecordingStarted { path });
@@ -2484,50 +2597,41 @@ impl Daemon {
                     }
                     Some(_) => return Err((-32602, format!("label: {}", tr("expected text")))),
                 };
-                // the marker is taken with the lock; it is saved without it (that may wait a while for the disk)
-                let (m, save) = {
-                    let slot = lock(&self.core.slot);
-                    self.may_control(&slot, ctx, exe.as_ref())?;
-                    match &*slot {
-                        Slot::Running { rec, .. } => rec.mark(&label).map_err(app)?,
-                        _ => return Err(app(tr("No recording is running").into())),
-                    }
-                };
+                // which recording, with the lock; the marker taken and saved without it (saving may wait a while for
+                // the disk)
+                let (m, save) = self.running_live(ctx, exe.as_ref())?.mark(&label).map_err(app)?;
                 save().map_err(app)?;
                 Ok(json!({"at_s": m.at_s, "label": m.label}))
             }
             "record.replay" => {
-                // the copy is taken under the lock, from memory (never the mux, which a stuck disk may hold: round
-                // 35); the clip is written after it, with no lock held
-                let (config, samples, path) = {
-                    let slot = lock(&self.core.slot);
-                    self.may_control(&slot, ctx, exe.as_ref())?;
-                    match &*slot {
-                        Slot::Running { rec, .. } => rec.replay_snapshot().map_err(app)?,
-                        _ => return Err(app(tr("No recording is running").into())),
-                    }
-                };
+                // which recording, with the lock; the copy taken without it, from memory (never the mux, which a stuck
+                // disk may hold: round 35, nor the disk: round 36); the clip is written after it, on a thread of its own
+                let (config, samples, path) = self.running_live(ctx, exe.as_ref())?.replay_snapshot().map_err(app)?;
                 // written on a thread of its own and listed as being finished, like a recording's file: the answer
                 // waits a while for it, never for a disk that does not finish; a clip still being written is said so,
                 // and `replay_saved` or `replay_failed` says when it ends
-                let shown = path.display().to_string();
                 let id = self.core.next_id.fetch_add(1, Ordering::AcqRel) + 1;
+                let meant = path.display().to_string();
                 #[cfg(test)]
                 let stuck = self.clip_stuck.clone();
+                let core = self.core.clone();
                 let write: Finishing = Box::new(move || {
                     #[cfg(test)]
                     while stuck.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    crate::replay::write_clip(&path, &config, &samples)
-                        .map(|summary| (summary, Status::default()))
+                    // its name made here, off the lock (a free one: never over a file, never two clips at one name)
+                    let named = |p: &Path| core.renamed(id, p.display().to_string());
+                    crate::replay::write_clip(&path, &config, &samples, named)
+                        .map(|(summary, at)| (summary, Status { path: at.display().to_string(), ..Status::default() }))
                         .map_err(|e| format!("{}: {e}", tr("The clip could not be saved")))
                 });
-                let done = self.core.finish_with(id, shown.clone(), Tell::Clip, write);
+                let done = self.core.finish_with(id, meant.clone(), Tell::Clip, write);
                 match done.wait(STOP_ANSWER_WAIT) {
-                    Some(Ok((summary, _))) => Ok(json!({"path": shown, "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes})),
+                    Some(Ok((summary, at))) => Ok(json!({"path": at.path, "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes})),
                     Some(Err(e)) => Err(app(e)),
-                    None => Ok(json!({"path": shown, "finishing": true})),
+                    // still being written: where it goes (made by now, or the name it is to have)
+                    None => Ok(json!({"path": self.core.finishing_path(id).unwrap_or(meant), "finishing": true})),
                 }
             }
             "record.pause" | "record.resume" => {
@@ -2536,15 +2640,8 @@ impl Daemon {
                 if method == "record.resume" {
                     self.may_resume(ctx)?;
                 }
-                let slot = lock(&self.core.slot);
-                self.may_control(&slot, ctx, exe.as_ref())?;
-                match &*slot {
-                    Slot::Running { rec, .. } => {
-                        rec.set_paused(method == "record.pause").map_err(app)?;
-                        Ok(json!({"paused": method == "record.pause"}))
-                    }
-                    _ => Err(app(tr("No recording is running").into())),
-                }
+                self.running_live(ctx, exe.as_ref())?.set_paused(method == "record.pause").map_err(app)?;
+                Ok(json!({"paused": method == "record.pause"}))
             }
             "record.status" => {
                 // the last recording's failure stays said until the next start: a client that only polls learns it
@@ -2552,16 +2649,23 @@ impl Daemon {
                 // what is being finished on disk (and, of a recording that failed, why), whatever runs now
                 let finishing = self.core.finishing_json();
                 let failing = lock(&self.core.finishing).iter().rev().find_map(|f| f.error.clone());
-                let slot = lock(&self.core.slot);
-                let mut v = match &*slot {
-                    Slot::Idle => match (failing, last_error) {
-                        (Some(e), _) => json!({"recording": false, "error": e}),
-                        (None, Some(e)) => json!({"recording": false, "last_error": e}),
-                        (None, None) => json!({"recording": false}),
-                    },
-                    Slot::Starting { .. } => json!({"recording": false, "starting": true}),
-                    Slot::Stopping { .. } => json!({"recording": false, "stopping": true}),
-                    Slot::Running { rec, .. } => serde_json::to_value(rec.status()).map_err(|e| app(e.to_string()))?,
+                // which recording, with the lock; its status asked without it
+                let said = {
+                    let slot = self.core.slot.lock();
+                    match &*slot {
+                        Slot::Idle => Err(match (failing, last_error) {
+                            (Some(e), _) => json!({"recording": false, "error": e}),
+                            (None, Some(e)) => json!({"recording": false, "last_error": e}),
+                            (None, None) => json!({"recording": false}),
+                        }),
+                        Slot::Starting { .. } => Err(json!({"recording": false, "starting": true})),
+                        Slot::Stopping { .. } => Err(json!({"recording": false, "stopping": true})),
+                        Slot::Running { live, .. } => Ok(live.clone()),
+                    }
+                };
+                let mut v = match said {
+                    Ok(live) => serde_json::to_value(live.status()).map_err(|e| app(e.to_string()))?,
+                    Err(v) => v,
                 };
                 if let (Some(f), Some(o)) = (finishing, v.as_object_mut()) {
                     o.insert("finishing".into(), f);
@@ -2569,8 +2673,8 @@ impl Daemon {
                 Ok(v)
             }
             "record.stop" => {
-                let (id, rec, notified) = {
-                    let mut slot = lock(&self.core.slot);
+                let (id, rec, live, notified) = {
+                    let mut slot = self.core.slot.lock();
                     self.may_control(&slot, ctx, exe.as_ref())?;
                     match std::mem::take(&mut *slot) {
                         Slot::Idle => {
@@ -2589,7 +2693,7 @@ impl Daemon {
                         s @ Slot::Stopping { .. } => {
                             // already being stopped (by another call): this one waits for it too
                             *slot = s;
-                            let _ = self.core.changed.wait_timeout_while(slot, FINISH_WAIT, |s| matches!(s, Slot::Stopping { .. }));
+                            drop(slot.wait_while(&self.core.changed, FINISH_WAIT, |s| matches!(s, Slot::Stopping { .. })));
                             return Err(app(tr("The recording was already being stopped").into()));
                         }
                         s @ Slot::Starting { .. } => {
@@ -2600,9 +2704,9 @@ impl Daemon {
                             *slot = s;
                             return Ok(json!({"cancelled": true}));
                         }
-                        Slot::Running { id, rec, notified } => {
+                        Slot::Running { id, rec, live, notified } => {
                             *slot = Slot::Stopping { id };
-                            (id, rec, notified)
+                            (id, rec, live, notified)
                         }
                     }
                 };
@@ -2610,7 +2714,8 @@ impl Daemon {
                 // taken meanwhile, and is given back as the file goes to be finished on a thread of its own: no call
                 // waits on the disk (round 34: a stuck disk held this answer, and every start on any disk, for good)
                 let back = BackToIdle { core: &self.core, id };
-                let status = Status { recording: false, ..rec.status() };
+                let status = Status { recording: false, ..live.status() };
+                drop(live);
                 (rec.halt_handle())();
                 let done = self.core.finish_off(id, rec, Tell::Stopped { notified });
                 drop(back);
@@ -2779,7 +2884,7 @@ impl Daemon {
     /// [`SHUTDOWN_WAIT`]), so the file it opened is closed, or removed when empty, before the process goes.
     pub fn shutdown(&self) {
         let rec = {
-            let mut slot = lock(&self.core.slot);
+            let mut slot = self.core.slot.lock();
             self.core.shutting_down.store(true, Ordering::Release);
             match std::mem::take(&mut *slot) {
                 s @ Slot::Starting { .. } => {
@@ -2787,20 +2892,21 @@ impl Daemon {
                         cancel.store(true, Ordering::Release);
                     }
                     *slot = s;
-                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| matches!(s, Slot::Starting { .. } | Slot::Stopping { .. }));
+                    drop(slot.wait_while(&self.core.changed, SHUTDOWN_WAIT, |s| matches!(s, Slot::Starting { .. } | Slot::Stopping { .. })));
                     None
                 }
                 s @ Slot::Stopping { .. } => {
                     // a recording being stopped: its capture halts, then its file is being finished (waited for below)
                     *slot = s;
-                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| matches!(s, Slot::Starting { .. } | Slot::Stopping { .. }));
+                    drop(slot.wait_while(&self.core.changed, SHUTDOWN_WAIT, |s| matches!(s, Slot::Starting { .. } | Slot::Stopping { .. })));
                     None
                 }
-                Slot::Running { id, rec, notified } => Some((id, rec, notified)),
+                Slot::Running { id, rec, live, notified } => Some((id, rec, live, notified)),
                 Slot::Idle => None,
             }
         };
-        if let Some((id, rec, notified)) = rec {
+        if let Some((id, rec, live, notified)) = rec {
+            drop(live);
             (rec.halt_handle())();
             self.core.finish_off(id, rec, Tell::Stopped { notified });
         }
@@ -2962,9 +3068,13 @@ mod tests {
         }
     }
 
-    /// A recording that is not real: counts what is done to it.
-    #[derive(Default)]
+    /// A recording that is not real: counts what is done to it. Its live side is a copy sharing its state.
+    #[derive(Default, Clone)]
     struct Fake {
+        /// Every call into it looks at this folder first (a real recording's disk: never with the daemon's lock held).
+        touches: Option<PathBuf>,
+        /// Only its end (stop, cancel) does, as a real one's: the rest is memory, and the compositor.
+        quiet: bool,
         path: String,
         error: Arc<Mutex<Option<String>>>,
         halted: Arc<AtomicUsize>,
@@ -2977,7 +3087,7 @@ mod tests {
         stop_takes: Duration,
         stop_panics: bool,
         cancels: Arc<AtomicUsize>,
-        published: Arc<AtomicUsize>,
+        published: Arc<AtomicBool>,
         /// While set, its stop does not end (its disk does not finish anything).
         stuck: Option<Arc<AtomicBool>>,
         /// How long saving a marker takes (its disk), and what it says when it fails.
@@ -2987,25 +3097,43 @@ mod tests {
         replay: Option<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf)>,
     }
 
+    impl Fake {
+        fn touch(&self) {
+            if let Some(dir) = &self.touches {
+                let _ = std::fs::metadata(dir);
+            }
+        }
+        fn touch_unless_quiet(&self) {
+            if !self.quiet {
+                self.touch();
+            }
+        }
+    }
+
     impl Running for Fake {
-        fn status(&self) -> Status {
-            Status { recording: true, path: self.path.clone(), error: self.error.lock().unwrap().clone(), ..Status::default() }
+        fn live(&self) -> Arc<dyn Live> {
+            self.touch_unless_quiet();
+            Arc::new(self.clone())
+        }
+        fn published_flag(&self) -> Arc<AtomicBool> {
+            self.touch_unless_quiet();
+            self.published.clone()
         }
         fn halt_handle(&self) -> Box<dyn FnOnce() + Send> {
+            self.touch_unless_quiet();
             let (halted, takes) = (self.halted.clone(), self.halt_takes);
             Box::new(move || {
                 std::thread::sleep(takes);
                 halted.fetch_add(1, Ordering::SeqCst);
             })
         }
-        fn published(&self) {
-            self.published.fetch_add(1, Ordering::SeqCst);
-        }
         fn cancel(self: Box<Self>) {
+            self.touch();
             std::thread::sleep(self.stop_takes);
             self.cancels.fetch_add(1, Ordering::SeqCst);
         }
         fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String> {
+            self.touch();
             std::thread::sleep(self.stop_takes);
             while self.stuck.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
                 std::thread::sleep(Duration::from_millis(5));
@@ -3017,7 +3145,15 @@ mod tests {
             }
             Ok((cast_mux::Summary { duration_ns: 2_500_000_000, ..Default::default() }, Status { path: self.path.clone(), ..Status::default() }))
         }
+    }
+
+    impl Live for Fake {
+        fn status(&self) -> Status {
+            self.touch_unless_quiet();
+            Status { recording: true, path: self.path.clone(), error: self.error.lock().unwrap().clone(), ..Status::default() }
+        }
         fn set_paused(&self, paused: bool) -> Result<(), String> {
+            self.touch_unless_quiet();
             let was = self.paused.swap(paused, Ordering::SeqCst);
             if was == paused {
                 return Err(if paused { "already paused" } else { "not paused" }.into());
@@ -3025,6 +3161,7 @@ mod tests {
             Ok(())
         }
         fn mark(&self, label: &str) -> Result<(cast_core::markers::Marker, Saving), String> {
+            self.touch_unless_quiet();
             let mut m = self.marks.lock().unwrap();
             m.push(label.to_string());
             let (takes, fails) = (self.mark_takes, self.mark_fails.clone());
@@ -3035,6 +3172,7 @@ mod tests {
             Ok((cast_core::markers::Marker { at_s: m.len() as f64, label: label.to_string() }, save))
         }
         fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+            self.touch_unless_quiet();
             self.replay.clone().ok_or_else(|| tr("This recording has no replay buffer").into())
         }
     }
@@ -3060,7 +3198,7 @@ mod tests {
         let paused = Arc::new(AtomicBool::new(false));
         let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
         let rec = Box::new(Fake { path: "/home/me/Videos/h.mp4".into(), paused: paused.clone(), ..Fake::default() }) as Box<dyn Running>;
-        *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
         let me = my_uid();
         let (ui, _ui_in) = conn(1, me);
         let (other, _other_in) = conn(2, me);
@@ -3083,7 +3221,7 @@ mod tests {
         }));
         // the recording runs (put in place as an approved start would)
         let rec = Box::new(Fake { path: "/home/me/Videos/n.mp4".into(), paused: paused.clone(), ..Fake::default() }) as Box<dyn Running>;
-        *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
         let (anyone, _in) = conn(7, my_uid());
         *lock(&d.core.started_by) = Some(StartedBy { requester: requester_of(Some(&anyone)), exe: None, window: false });
         assert_eq!(call_from(&d, &anyone, "record.pause", json!({}))["result"]["paused"], true);
@@ -3146,7 +3284,7 @@ mod tests {
 
     #[test]
     fn status_and_stop_answer_while_a_start_is_under_way() {
-        let (stopped, cancels, published) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (stopped, cancels, published) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let fake = Fake {
             path: "/home/me/Videos/a.mp4".into(),
             stopped: stopped.clone(),
@@ -3186,7 +3324,7 @@ mod tests {
         let r = starter.join().unwrap();
         assert_eq!(r["error"]["message"], tr("The start was cancelled"), "{r}");
         assert_eq!((cancels.load(Ordering::SeqCst), stopped.load(Ordering::SeqCst)), (1, 0));
-        assert_eq!(published.load(Ordering::SeqCst), 0, "a cancelled start is never published (its replacement never in place)");
+        assert!(!published.load(Ordering::SeqCst), "a cancelled start is never published (its replacement never in place)");
         assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
     }
 
@@ -3473,6 +3611,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Nothing reachable with the daemon's lock held touches the filesystem (round 36: a replay looked whether its clip's
+    /// name was taken, with the lock held, and with the disk's metadata stalled every call waited 6 s behind it). Every
+    /// call into these recordings looks at their folder first (as a real one may, at its disk); a seccomp filter on the
+    /// threads of this test sees every filesystem syscall, and one made with the lock held fails it. Each way through
+    /// the daemon goes: start, status, mark, pause, resume, replay, a start over a recording that failed, a failure
+    /// from the writer, stop, and the end.
+    #[test]
+    fn nothing_touches_the_disk_with_the_daemons_lock_held() {
+        let dir = std::env::temp_dir().join(format!("cast-rpc-lockwatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d2 = dir.clone();
+        let (seen, under_lock) = std::thread::spawn(move || {
+            let dir = d2;
+            let w = crate::lockwatch::watch_this_thread().expect("seccomp's user notification (the test needs it)");
+            let error = Arc::new(Mutex::new(None));
+            let fake = |name: &str| Fake { path: dir.join(name).display().to_string(), touches: Some(dir.clone()), ..Fake::default() };
+            let fakes =
+                vec![Fake { replay: Some(a_replay(&dir)), error: error.clone(), ..fake("a.mp4") }, fake("b.mp4"), fake("c.mp4"), fake("e.mp4")];
+            let (d, log, out) = daemon_of(fakes);
+            // the watch sees what is done with the lock held
+            {
+                let _held = d.core.slot.lock();
+                let _ = std::fs::metadata(&dir);
+            }
+            assert!(!w.under_lock.lock().unwrap().is_empty(), "the watch sees a call made with the lock held");
+            w.under_lock.lock().unwrap().clear();
+            let ok = |method: &str, params: Value| {
+                let r = call(&d, method, params);
+                assert!(r.get("result").is_some(), "{method}: {r}");
+                r
+            };
+            ok("record.start", start_params(&dir.join("a.mp4")));
+            ok("record.status", json!({}));
+            ok("record.mark", json!({"label": "x"}));
+            ok("record.pause", json!({}));
+            ok("record.resume", json!({}));
+            assert!(ok("record.replay", json!({}))["result"]["bytes"].as_u64().is_some_and(|b| b > 0));
+            // it failed: a new start takes its place
+            *error.lock().unwrap() = Some("Disco cheio".into());
+            ok("record.start", start_params(&dir.join("b.mp4")));
+            ok("record.stop", json!({}));
+            // a failure told by the writer
+            ok("record.start", start_params(&dir.join("c.mp4")));
+            let notify = out.lock().unwrap().clone().unwrap();
+            notify("Disco cheio".into());
+            ok("record.status", json!({}));
+            // the end, with one running
+            ok("record.start", start_params(&dir.join("e.mp4")));
+            d.shutdown();
+            assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplaySaved { .. })));
+            let under_lock = w.under_lock.lock().unwrap().clone();
+            (w.seen.load(Ordering::Relaxed), under_lock)
+        })
+        .join()
+        .unwrap();
+        assert!(seen > 20, "the watch saw the recordings' filesystem calls ({seen})");
+        assert!(under_lock.is_empty(), "filesystem syscalls (number, thread) with the daemon's lock held: {under_lock:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every filesystem syscall stalled (a disk that does not answer, its metadata too: the critic's round-36 shim):
+    /// a replay says at its bound that its clip is being finished, a stop says so of its file, and a status and a mark
+    /// asked meanwhile answer at once; when the disk comes back both end and are told.
+    #[test]
+    fn every_call_keeps_its_bound_with_every_filesystem_call_stalled() {
+        let dir = std::env::temp_dir().join(format!("cast-rpc-stalled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d2 = dir.clone();
+        std::thread::spawn(move || {
+            let dir = d2;
+            let w = crate::lockwatch::watch_this_thread().expect("seccomp's user notification (the test needs it)");
+            let path = dir.join("a.mp4");
+            let fake =
+                Fake { path: path.display().to_string(), touches: Some(dir.clone()), quiet: true, replay: Some(a_replay(&dir)), ..Fake::default() };
+            let (d, log, _out) = daemon_of(vec![fake]);
+            assert!(call(&d, "record.start", start_params(&path)).get("result").is_some());
+            w.stuck.store(true, Ordering::Release);
+            let timed = |method: &str, within: Duration| {
+                let t0 = Instant::now();
+                let r = call(&d, method, json!({}));
+                assert!(t0.elapsed() < within, "{method} took {:?}: {r}", t0.elapsed());
+                r
+            };
+            let d3 = d.clone();
+            let replaying = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                (call(&d3, "record.replay", json!({})), t0.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let quick = Duration::from_millis(300);
+            let st = timed("record.status", quick);
+            assert_eq!(st["result"]["finishing"][0]["clip"], true, "{st}");
+            assert!(timed("record.mark", quick).get("result").is_some());
+            let stop = timed("record.stop", STOP_ANSWER_WAIT + Duration::from_secs(1));
+            assert_eq!(stop["result"]["finishing"], true, "{stop}");
+            assert!(timed("record.status", quick).get("result").is_some());
+            let (r, took) = replaying.join().unwrap();
+            assert!(took < STOP_ANSWER_WAIT + Duration::from_secs(1), "the replay took {took:?}: {r}");
+            assert_eq!(r["result"]["finishing"], true, "{r}");
+            // the disk comes back
+            w.stuck.store(false, Ordering::Release);
+            let end = Instant::now() + Duration::from_secs(10);
+            let told = || {
+                let log = log.lock().unwrap();
+                log.iter().any(|e| matches!(e, Event::ReplaySaved { .. })) && log.iter().any(|e| matches!(e, Event::RecordingStopped { .. }))
+            };
+            while !told() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(told(), "{:?}", log.lock().unwrap());
+        })
+        .join()
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A stopped recording whose file cannot be finished in the end is told as failed (round 35: no test said so).
     #[test]
     fn a_stopped_file_whose_end_fails_is_told_failed() {
@@ -3504,7 +3760,7 @@ mod tests {
         let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
         let weak: Arc<std::sync::OnceLock<std::sync::Weak<Daemon>>> = Arc::default();
         let (seen2, weak2) = (seen.clone(), weak.clone());
-        let published = Arc::new(AtomicUsize::new(0));
+        let published = Arc::new(AtomicBool::new(false));
         let fake = Arc::new(Mutex::new(Some(Fake { path: "/x/a.mp4".into(), published: published.clone(), ..Fake::default() })));
         let d = Arc::new(
             Daemon::default()
@@ -3522,7 +3778,7 @@ mod tests {
         );
         let _ = weak.set(Arc::downgrade(&d));
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
-        assert_eq!(published.load(Ordering::SeqCst), 1, "a started recording is published (its replacement may take the place)");
+        assert!(published.load(Ordering::SeqCst), "a started recording is published (its replacement may take the place)");
         assert!(call(&d, "record.stop", json!({})).get("result").is_some());
         assert!(seen.lock().unwrap().iter().any(|(k, held)| k == "stopped" && *held), "{:?}", seen.lock().unwrap());
         // an answer being written holds the end
@@ -3887,7 +4143,7 @@ mod tests {
         let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), ..Fake::default() };
         let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
-        poison(&d.core.slot);
+        poison(&d.core.slot.0);
         poison(&d.core.handler);
         poison(&d.pending);
         let st = call(&d, "record.status", json!({}));
@@ -5087,7 +5343,7 @@ mod tests {
             std::thread::spawn(move || call_from(&d, &ui, "record.start", params))
         };
         let end = Instant::now() + Duration::from_secs(5);
-        while !matches!(*lock(&d.core.slot), Slot::Starting { .. }) {
+        while !matches!(*d.core.slot.lock(), Slot::Starting { .. }) {
             assert!(Instant::now() < end, "the start never began");
             std::thread::sleep(Duration::from_millis(1));
         }

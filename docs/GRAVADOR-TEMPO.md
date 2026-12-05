@@ -88,16 +88,25 @@ simulado) e confere cada invariante.
    e, de uma gravação que falhou, o motivo), a trava de gravação do arquivo continua com o serviço (a recuperação e
    uma gravação nova no mesmo nome não mexem nele). Uma gravação que falhou termina do mesmo jeito, sem segurar o
    lugar. O fim do serviço espera o que está terminando até 30 s; o que não terminou fica para a recuperação.
-   **Com a trava do serviço nada espera o gravador nem o disco** (rodada 35: um clipe pedido com o disco preso
-   esperava o mux 5 s com a trava, dizia falsamente "o buffer de replay está vazio", e status, marcador e stop
-   esperavam atrás dele). Com a trava só se toma o que está na memória; o resto vem depois, sem ela:
+   **Com a trava do serviço só se decide qual gravação, pela memória** (rodada 35: um clipe pedido com o disco preso
+   esperava o mux 5 s com a trava; rodada 36: o clipe ainda olhava no disco se o nome estava livre, com a trava, e
+   com os metadados do disco parados status, marcador e stop esperavam 6 s atrás dele). A trava guarda só o estado
+   do lugar (livre, começando, gravando, parando), com cada gravação em duas partes: o **dono** (que para, cancela,
+   solta a captura: tirado da trava antes de usado) e a **parte viva** (status, marcador, pausa, cópia do replay:
+   compartilhada, e chamada depois de soltar a trava). Nada alcançável com a trava segura chama a gravação nem toca
+   no sistema de arquivos (abrir, olhar metadados, criar, renomear, sincronizar, fechar); a única coisa que muda nela
+   além do lugar é uma bandeira na memória (a gravação publicada). Os testes vigiam isso: um filtro seccomp nos fios
+   do teste vê cada chamada de arquivos, e uma feita com a trava segura reprova (`lockwatch`); com todas elas paradas,
+   cada chamada cumpre o seu limite. E a parte viva da gravação de verdade também é só memória: o status lê CPU,
+   memória e GPU de uma cópia que um fio próprio atualiza a cada segundo; o resto vem depois, fora dela:
    - o **buffer de replay** vive na memória, dividido entre o mux (que o enche) e o gravador (que o copia): a cópia
      nunca passa pelo mux, que um disco preso pode segurar (a fila do publicador cheia); "vazio" só quando está;
-   - o **clipe** é escrito num fio próprio e listado em `finishing` (com `clip: true`), como o arquivo de uma
-     gravação: a resposta espera no máximo 5 s, e senão diz que está terminando (`finishing: true`);
-     `replay_saved` (com a duração) ou `replay_failed` diz quando acabou; ele conta no limite do seu disco enquanto
-     espera o sync final (item 5);
-   - o **marcador** é tomado com a trava (o momento, na lista em memória) e salvo sem ela, por um fio próprio dos
+   - o **clipe** ganha o nome pela memória (o da gravação e o momento) e é criado, exclusivo, no fio que o escreve:
+     com o nome ocupado (dois clipes no mesmo segundo), vai para "(2)", "(3)"…, nunca por cima de nada; é listado em
+     `finishing` (com `clip: true` e o caminho que ganhou), como o arquivo de uma gravação: a resposta espera no máximo
+     5 s, e senão diz que está terminando (`finishing: true`); `replay_saved` (com a duração) ou `replay_failed` diz
+     quando acabou, com o caminho de verdade; ele conta no limite do seu disco enquanto espera o sync final (item 5);
+   - o **marcador** é tomado na parte viva (o momento, na lista em memória) e salvo por um fio próprio dos
      marcadores: a resposta espera no máximo 1 s pelo disco, e diz se não deu para escrever; a lista vai para o disco
      quando ele termina, e com o arquivo, no fim.
 
