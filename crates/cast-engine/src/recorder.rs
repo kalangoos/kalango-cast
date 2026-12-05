@@ -719,9 +719,11 @@ fn fail_mux(
         slot.get_or_insert_with(|| e.clone());
     }
     failure.get_or_insert(e.clone());
-    *writer = None;
-    // the person is told now, not when they stop (the daemon also stops the capture)
+    // the person is told now, not when they stop (the daemon also stops the capture), before anything of the writer
+    // goes: nothing here waits for the disk (round 32: told 4 s late, never with a stuck disk)
     notify(e);
+    // given up: what its publisher was given goes on alone, never waited for (`cast_mux::Writer`'s publisher)
+    drop(writer.take());
 }
 
 /// A start whose file is open ([`Recorder::prepare`]) and whose slow part ([`Starting::start`]) is still to come.
@@ -3251,6 +3253,8 @@ mod tests {
         file: Arc<Mutex<Option<std::fs::File>>>,
         opened: Receiver<()>,
         notified: Arc<Mutex<Vec<String>>>,
+        /// While set, the writer's syncs wait (a disk that does not finish them).
+        stuck: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
     }
 
     fn rig(open_dev_full: bool) -> Rig {
@@ -3262,6 +3266,8 @@ mod tests {
         let file = Arc::new(Mutex::new(None));
         let (otx, opened) = mpsc::channel();
         let slot = file.clone();
+        let stuck = Arc::new(Mutex::new(None));
+        let stuck_slot = stuck.clone();
         let open: Opener = Box::new(move |config| {
             let f = if open_dev_full {
                 std::fs::OpenOptions::new().write(true).open("/dev/full")?
@@ -3274,6 +3280,9 @@ mod tests {
             };
             *slot.lock().unwrap() = Some(f.try_clone()?);
             let w = Writer::from_file(f, config);
+            if let Ok(w) = &w {
+                *stuck_slot.lock().unwrap() = Some(w.stuck_disk());
+            }
             let _ = otx.send(());
             w
         });
@@ -3282,7 +3291,7 @@ mod tests {
         let log = notified.clone();
         let notify: FailNotify = Arc::new(move |e| log.lock().unwrap().push(e));
         let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, e2, notify, MuxExtras::default()));
-        Rig { tx, mux, counters, error, file, opened, notified }
+        Rig { tx, mux, counters, error, file, opened, notified, stuck }
     }
 
     fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -3319,11 +3328,22 @@ mod tests {
         assert_eq!(r.counters.audio_dropped.load(Ordering::Relaxed), 50);
     }
 
+    /// A write error while the disk still has the writer's earlier syncs (a disk that does not finish them): the
+    /// person is told at once, nothing on the way waits for the disk, and the queue keeps draining (round 32: told 4 s
+    /// after the error with a slow disk, never with a stuck one; this test was flaky with the notice after the drop).
     #[test]
     fn a_write_error_midway_is_reported_and_the_queue_keeps_draining() {
         let r = rig(false);
         r.tx.send(MuxMsg::Start(track())).unwrap();
         r.opened.recv_timeout(Duration::from_secs(5)).unwrap();
+        let stuck = r.stuck.lock().unwrap().clone().unwrap();
+        let len = || r.file.lock().unwrap().as_ref().unwrap().metadata().unwrap().len();
+        let header = len();
+        // a first fragment (a keyframe 2.1 s on closes it) goes to the publisher, whose disk does not finish it
+        stuck.store(true, Ordering::Release);
+        r.tx.send(video(0, true)).unwrap();
+        r.tx.send(video(2_100, true)).unwrap();
+        wait_for("the first fragment written", || (len() > header).then_some(()));
         // the disk stops accepting data (a sealed memfd refuses writes, like a full disk)
         {
             let f = r.file.lock().unwrap();
@@ -3331,18 +3351,22 @@ mod tests {
             // SAFETY: F_ADD_SEALS on a memfd we own, with a plain int argument.
             assert_eq!(unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(f.as_ref().unwrap()), libc::F_ADD_SEALS, seals) }, 0);
         }
-        // a keyframe after 2.1 s closes the first fragment, which must now be written
-        r.tx.send(video(0, true)).unwrap();
-        r.tx.send(video(2_100, true)).unwrap();
+        // the next keyframe closes the second fragment, which cannot be written
+        r.tx.send(video(4_200, true)).unwrap();
         let why = wait_for("the error", || r.error.lock().unwrap().clone());
         assert!(!why.is_empty());
-        // the failure is announced the moment it happens, with no stop in sight
-        assert_eq!(*r.notified.lock().unwrap(), vec![why.clone()], "told once, now");
+        // the failure is announced the moment it happens, with no stop in sight and the disk still stuck
+        let told = wait_for("the notice", || r.notified.lock().unwrap().first().cloned());
+        assert_eq!(told, why);
+        assert!(stuck.load(Ordering::Acquire), "told while the disk still had the first fragment");
+        assert_eq!(r.notified.lock().unwrap().len(), 1, "told once");
         assert!(r.counters.failed.load(Ordering::Acquire), "capture is told to stop");
         flood_must_not_block(r.tx.clone());
         r.tx.send(MuxMsg::Finish).unwrap();
         let res = r.mux.join().unwrap();
         assert_eq!(res.unwrap_err(), why, "stop() reports the same error");
+        // the disk comes back: the publisher given up ends on its own
+        stuck.store(false, Ordering::Release);
     }
 
     #[test]

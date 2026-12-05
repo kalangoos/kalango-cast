@@ -143,5 +143,6 @@
   "the folder is not a folder": "a pasta não é uma pasta",
   "the folder cannot be opened: {why}": "a pasta não pode ser aberta: {why}",
   "the folder {path} is not yours: record into a folder you own (for example ~/Videos)": "a pasta {path} não é sua: grave numa pasta sua (por exemplo ~/Vídeos)",
-  "The area {w}×{h} is too small for the encoder {encoder}: choose a larger area": "A área {w}×{h} é pequena demais para o codificador {encoder}: escolha uma área maior"
+  "The area {w}×{h} is too small for the encoder {encoder}: choose a larger area": "A área {w}×{h} é pequena demais para o codificador {encoder}: escolha uma área maior",
+  "the disk has not finished what earlier recordings wrote": "o disco não terminou o que gravações anteriores escreveram"
 }

@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use cast_core::clock::ns_to_ticks;
@@ -44,9 +44,18 @@ const HEADER: u64 = u64::MAX;
 #[doc(hidden)]
 pub static SYNC_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
-/// `file.sync_data()`, [`SYNC_DELAY_MS`] longer (every sync of the writer goes through it: a test sees any that holds
-/// the writer back).
-fn sync_data(file: &File) -> io::Result<()> {
+/// Publishers given up while their disk still had their syncs (a writer dropped after a failure): they end on their
+/// own, never waited for. Past [`MAX_ABANDONED`] of them still waiting (a disk that does not finish anything), no new
+/// file is begun: the threads never pile up.
+static ABANDONED: AtomicUsize = AtomicUsize::new(0);
+const MAX_ABANDONED: usize = 16;
+
+/// `file.sync_data()`, [`SYNC_DELAY_MS`] longer, and waiting while `stuck` (the tests' disk that does not finish): every
+/// sync of the writer goes through it, so a test sees any that holds the writer back.
+fn sync_data(file: &File, stuck: &AtomicBool) -> io::Result<()> {
+    while stuck.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     let delay = SYNC_DELAY_MS.load(Ordering::Relaxed);
     if delay > 0 {
         std::thread::sleep(std::time::Duration::from_millis(delay));
@@ -79,16 +88,25 @@ impl Published {
 /// made `moof` (docs/GRAVADOR-TEMPO.md; that goes to disk with the next fragment's sync, or the end's: until then a
 /// crash leaves it `free` over data on disk, which the recovery publishes). A slow disk never holds the writer back
 /// (round 31: a mux with two ISO files waited six fdatasyncs a fragment and dropped half the frames); at most
-/// [`PUBLISH_QUEUE`] wait.
+/// [`PUBLISH_QUEUE`] wait. Dropped without [`Publisher::drain`] (the writer given up after a failure), it is never
+/// waited for: it publishes what it was given and ends on its own, holding the file's recording lock until then.
 struct Publisher {
     jobs: Option<mpsc::SyncSender<(u64, bool)>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// [`RUNNING`], [`GIVEN_UP`] (dropped while running: counted in [`ABANDONED`]) or [`ENDED`].
+    life: Arc<AtomicU8>,
 }
 
+const RUNNING: u8 = 0;
+const GIVEN_UP: u8 = 1;
+const ENDED: u8 = 2;
+
 impl Publisher {
-    fn start(file: &File, state: Arc<Published>) -> io::Result<Publisher> {
+    fn start(file: &File, state: Arc<Published>, stuck: Arc<AtomicBool>) -> io::Result<Publisher> {
         let file = file.try_clone()?;
         let (tx, rx) = mpsc::sync_channel::<(u64, bool)>(PUBLISH_QUEUE);
+        let life = Arc::new(AtomicU8::new(RUNNING));
+        let ends = life.clone();
         let thread = std::thread::Builder::new().name("kalango-cast-publish".into()).spawn(move || {
             for (at, video) in rx {
                 if state.error.lock().map_or(true, |e| e.is_some()) {
@@ -96,7 +114,7 @@ impl Publisher {
                 }
                 // its data on disk, then its index made the box players read (the header: on disk, nothing to publish)
                 let publish = |()| if at == HEADER { Ok(()) } else { file.write_all_at(b"moof", at + 4) };
-                match sync_data(&file).and_then(publish) {
+                match sync_data(&file, &stuck).and_then(publish) {
                     Ok(()) if at != HEADER => state.count(video),
                     Ok(()) => {}
                     Err(e) => {
@@ -106,11 +124,14 @@ impl Publisher {
                     }
                 }
             }
+            if ends.swap(ENDED, Ordering::AcqRel) == GIVEN_UP {
+                ABANDONED.fetch_sub(1, Ordering::AcqRel);
+            }
         })?;
-        Ok(Publisher { jobs: Some(tx), thread: Some(thread) })
+        Ok(Publisher { jobs: Some(tx), thread: Some(thread), life })
     }
 
-    /// Waits until everything sent is published.
+    /// Waits until everything sent is published (the end of a recording: its seek index and durations come after).
     fn drain(&mut self) {
         drop(self.jobs.take());
         if let Some(t) = self.thread.take() {
@@ -120,9 +141,24 @@ impl Publisher {
 }
 
 impl Drop for Publisher {
+    /// Never waits (round 32: a writer dropped after a failure waited for its disk's pending syncs before the person was
+    /// told, 4 s with a slow disk, forever with a stuck one): what it was given goes on alone.
     fn drop(&mut self) {
-        self.drain();
+        drop(self.jobs.take());
+        if self.thread.take().is_some() {
+            ABANDONED.fetch_add(1, Ordering::AcqRel);
+            if self.life.compare_exchange(RUNNING, GIVEN_UP, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                // it had ended already
+                ABANDONED.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
     }
+}
+
+/// Publishers given up whose disk has not finished their syncs yet (the tests).
+#[doc(hidden)]
+pub fn abandoned_publishers() -> usize {
+    ABANDONED.load(Ordering::Acquire)
 }
 /// At most this many samples in one fragment (all tracks): its index (12 bytes a sample) stays under what the recovery
 /// reads of one (`recover::MAX_INDEX`, 1 MiB), whatever the input (round 29: 30 min of padding in one fragment).
@@ -458,6 +494,8 @@ pub struct Writer {
     published: Arc<Published>,
     /// Publishes the fragments off this thread (with `sync`).
     publisher: Option<Publisher>,
+    /// For the tests: while set, this writer's syncs wait (a disk that does not finish).
+    stuck: Arc<AtomicBool>,
     /// Where on disk the last video sample's duration is, and when that sample starts (ticks): a still picture's length
     /// grows there while nothing comes ([`Writer::tick`]).
     last_video_duration: Option<(u64, u64)>,
@@ -478,6 +516,10 @@ impl Writer {
     /// Writes `ftyp` + `moov` to a file already opened for writing at its start (`create` for callers that opened
     /// the file themselves, and for tests that need a failing disk).
     pub fn from_file(file: File, config: &Config) -> io::Result<Writer> {
+        // (a disk that has not finished what earlier writers wrote: nothing is begun on it, nothing piles up)
+        if config.sync && ABANDONED.load(Ordering::Acquire) >= MAX_ABANDONED {
+            return Err(io::Error::other(cast_core::tr("the disk has not finished what earlier recordings wrote")));
+        }
         let mut tracks = Vec::new();
         let mut id = 1;
         if config.video.is_some() {
@@ -505,6 +547,7 @@ impl Writer {
             keyframes: Vec::new(),
             published: Arc::new(Published::default()),
             publisher: None,
+            stuck: Arc::new(AtomicBool::new(false)),
             last_video_duration: None,
             sound_ns: 0,
             picture_came: None,
@@ -514,7 +557,7 @@ impl Writer {
         if w.sync {
             // the header synced off this thread too (an empty recording is a valid file once it is on disk): three of
             // them at a recording's start (its ISO files) held the mux back for seconds on a slow disk (round 31)
-            let p = Publisher::start(&w.file, w.published.clone())?;
+            let p = Publisher::start(&w.file, w.published.clone(), w.stuck.clone())?;
             if let Some(jobs) = &p.jobs {
                 let _ = jobs.send((HEADER, false));
             }
@@ -874,6 +917,12 @@ impl Writer {
     /// Fragments published (on disk; sound alone counts).
     pub fn fragments(&self) -> u32 {
         self.published.fragments.load(Ordering::Acquire)
+    }
+
+    /// For the tests: while the flag is set, this writer's syncs (off its thread) wait: a disk that does not finish.
+    #[doc(hidden)]
+    pub fn stuck_disk(&self) -> Arc<AtomicBool> {
+        self.stuck.clone()
     }
 
     /// Waits (up to `max`) until every fragment written is published; whether they are (the tests).

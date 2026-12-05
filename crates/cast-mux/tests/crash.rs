@@ -170,6 +170,8 @@ fn an_unfinished_recording_is_readable() {
     let path = scratch("unfinished.mp4");
     let w = record(&path, 7);
     drop(w);
+    // (what its publisher was given is published on its own, the file's lock held until then)
+    released(&path);
     let i = inspect_file(&path).unwrap();
     assert!(!i.has_mfra);
     assert_eq!(i.movie_duration_ms, 0);

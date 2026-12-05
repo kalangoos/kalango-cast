@@ -42,8 +42,12 @@ simulado) e confere cada invariante.
    - 48 MB pendentes, ou 60 000 amostras.
 5. **Publicação**: o índice de cada fragmento vai como `free`, depois os dados; um fio próprio do gravador (o
    publicador), na ordem, faz o `fdatasync` dos dados e então troca o índice para `moof` (que vai para o disco com o
-   sync seguinte, ou com o do fim). O mux nunca espera um sync: só espera quando 3 fragmentos aguardam publicação. A
-   recuperação aceita até 4 fragmentos finais ainda `free`, conferindo os dados de cada um. Um fragmento só conta
+   sync seguinte, ou com o do fim). O mux nunca espera um sync, nem gravando nem quando falha: só espera quando 3
+   fragmentos aguardam publicação. Numa falha ele avisa primeiro e depois larga o gravador; o publicador largado termina
+   sozinho o que recebeu (ninguém o espera; ele segura a trava de gravação do arquivo até lá), e com 16 deles ainda
+   esperando um disco que não termina nada, nenhum arquivo novo é começado (os fios não se acumulam). Só o fim da
+   gravação espera o disco: `finish` espera o publicador e o sync final, para o arquivo ficar terminado. A recuperação
+   aceita até 4 fragmentos finais ainda `free`, conferindo os dados de cada um. Um fragmento só conta
    (`video_fragments`, o que põe uma substituição no lugar da gravação antiga) depois de publicado.
 
 ## Perda numa queda
