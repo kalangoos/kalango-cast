@@ -686,7 +686,7 @@ impl VideoSink for VideoState {
             self.counters.encode_errors.fetch_add(1, Ordering::Relaxed);
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             if self.counters.encode_errors.load(Ordering::Relaxed) == 1 {
-                eprintln!("{}: {e}", tr("encode failed"));
+                eprintln!("{}", cast_core::text::humane(&format!("{}: {e}", tr("encode failed"))));
             }
             enc.force_keyframe();
             return None;
@@ -1467,7 +1467,7 @@ fn note_replace_error(error: &Mutex<Option<String>>, at: &std::path::Path, e: &s
 
 /// An ISO sound file that could not be written: said in the status (the recording itself goes on).
 fn note_iso_error(_error: &Mutex<Option<String>>, counters: &Counters, why: String) {
-    eprintln!("{}: {why}", tr("ISO sound track"));
+    eprintln!("{}", cast_core::text::humane(&format!("{}: {why}", tr("ISO sound track"))));
     {
         let mut slot = lock(&counters.iso_error);
         slot.get_or_insert(why);
@@ -1700,7 +1700,7 @@ impl Recorder {
             };
             let (audio, why) = audio_outcome(AudioCapture::start(targets.iter().map(|(t, _)| t.clone()).collect(), Box::new(state)));
             if let Some(why) = &why {
-                eprintln!("{why}");
+                eprintln!("{}", cast_core::text::humane(why));
             }
             (audio, why)
         };

@@ -579,3 +579,28 @@ fn the_end_is_clean_with_capabilities_in_flight() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// What the daemon says on its terminal is in plain words, never "os error N" (round 37: "…cast.sock: Permission
+/// denied (os error 13)"): a socket in a folder it may not write.
+#[test]
+fn the_terminal_hears_plain_words() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("words");
+    let shut = dir.join("shut");
+    std::fs::create_dir_all(&shut).unwrap();
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let out = Command::new(CASTD)
+        .arg("--socket")
+        .arg(shut.join("kalango").join("cast.sock"))
+        .arg("--bus")
+        .arg(format!("unix:path={}", dir.join("no-bus").display()))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains(&cast_core::text::os_error(libc::EACCES)) && !said.contains("os error"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

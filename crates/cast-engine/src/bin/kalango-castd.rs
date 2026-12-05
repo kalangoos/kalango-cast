@@ -18,10 +18,11 @@ use std::sync::Arc;
 use cast_core::{tr, trf};
 use cast_engine::rpc::{self, Daemon, Event};
 
-/// Writes to the terminal and ignores a failure (a closed or full stderr must not panic the daemon).
+/// Writes to the terminal and ignores a failure (a closed or full stderr must not panic the daemon); the system's errors
+/// in plain words, never "os error N" (round 37: "…cast.sock: Permission denied (os error 13)").
 macro_rules! say {
     ($($arg:tt)*) => {{
-        let _ = writeln!(std::io::stderr(), $($arg)*);
+        let _ = writeln!(std::io::stderr(), "{}", cast_core::text::humane(&format!($($arg)*)));
     }};
 }
 
@@ -74,7 +75,7 @@ fn event_line(e: &Event) -> String {
 
 /// Prints an event; a terminal that cannot take it (closed, full) is ignored, never a panic in the daemon's thread.
 fn print_event(out: &mut dyn Write, e: &Event) {
-    let _ = writeln!(out, "kalango-castd: {}", event_line(e));
+    let _ = writeln!(out, "kalango-castd: {}", cast_core::text::humane(&event_line(e)));
 }
 
 fn main() {
