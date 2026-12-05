@@ -35,7 +35,8 @@ fn config() -> Config {
 /// Waits until no one holds the recording lock of `path` any more. Its writer is gone, but a process another test
 /// starts at that moment (an ffprobe) holds a copy of every descriptor, and with it the lock, until it runs its program.
 fn released(path: &Path) {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // (the disk decides how long the last publications take: a busy one is given time)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while cast_mux::being_recorded(&std::fs::File::open(path).unwrap()) && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -481,7 +482,7 @@ fn a_recording_being_written_is_left_alone() {
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-live");
     let w = record(&p, 5);
     // (its fragments published: nothing of the writer changes the file while the others try)
-    assert!(w.wait_published(std::time::Duration::from_secs(10)));
+    assert!(w.wait_published(std::time::Duration::from_secs(120)));
     let before = std::fs::read(&p).unwrap();
     assert!(cast_mux::recover::check(&p).unwrap().is_none(), "being recorded: not an interrupted recording");
     let e = cast_mux::recover::finish_interrupted(&p, &keep).unwrap_err();

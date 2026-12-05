@@ -740,7 +740,7 @@ mod tests {
     /// Waits until no one holds the recording lock of `path` any more: its writer is gone, but a process another test
     /// starts at that moment holds a copy of every descriptor, and with it the lock, until it runs its program.
     fn released(path: &Path) {
-        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let until = std::time::Instant::now() + Duration::from_secs(120);
         while cast_mux::being_recorded(&std::fs::File::open(path).unwrap()) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }

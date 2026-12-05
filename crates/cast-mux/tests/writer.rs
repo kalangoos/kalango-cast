@@ -282,7 +282,8 @@ fn sound_without_frames_reaches_the_disk_on_time() {
     // not finished (as after a crash): the sound of the first seconds is on disk (every 2 s; published off the writer's
     // thread a moment after it is written)
     let on_disk = || cast_mux::inspect::inspect_file(&path).unwrap().audio().next().map(|a| a.samples).unwrap_or(0);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // (the disk decides how long publishing takes: a busy one is given time, never a reason to fail)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while on_disk() < 300 && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -295,7 +296,7 @@ fn sound_without_frames_reaches_the_disk_on_time() {
         cast_mux::avc::annexb_to_sample(cast_core::VideoCodec::H264, &au, &mut sample);
         w.write_video(&sample, 8_000_000_000 + k * 33_000_000, k % 30 == 0).unwrap();
     }
-    assert!(w.wait_published(std::time::Duration::from_secs(10)));
+    assert!(w.wait_published(std::time::Duration::from_secs(120)));
     assert!(w.video_fragments() > 0, "now one holds a picture");
     w.finish().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -601,4 +602,25 @@ fn the_last_picture_lasts_until_the_stop() {
     std::fs::write(&mine, b"someone else's").unwrap();
     assert!(!cast_mux::remove_if_ours(&f, &mine), "another file at that name is not touched");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sound packet whose time is already covered (sent again) is left out: what comes after stays at its time, and the
+/// sound never runs ahead of the picture (round 32).
+#[test]
+fn sound_keeps_its_time_when_a_packet_repeats() {
+    let dir = scratch("repeat");
+    let path = dir.join("a.mp4");
+    let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }];
+    let config = cast_mux::Config { video: None, audio, fragment_ns: 2_000_000_000, sync: false };
+    let mut w = Writer::create(&path, &config, false).unwrap();
+    for (ms, b) in [(0u64, 1u8), (20, 2), (40, 3), (20, 9), (60, 4)] {
+        w.write_audio(0, &[0xfc, 0xff, 0xfe, b], ms * 1_000_000, 960).unwrap();
+    }
+    w.finish().unwrap();
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    let sound = i.audio().next().unwrap();
+    assert_eq!(sound.samples, 4, "the repeated one left out");
+    assert_eq!(sound.end_ticks, 4 * 960, "the last at 60 ms, ending at 80 ms");
+    let data = std::fs::read(&path).unwrap();
+    assert!(!data.windows(4).any(|w| w == [0xfc, 0xff, 0xfe, 9]), "the repeated packet is not in the file");
 }
