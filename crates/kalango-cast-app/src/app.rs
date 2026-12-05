@@ -540,9 +540,9 @@ impl App {
             match &msg {
                 Msg::DaemonReady => {
                     if self.lifecycle.borrow_mut().restarts.ready(Instant::now()) {
-                        // the service is back: what the one that went away left unfinished is finished (once no one can
-                        // be writing it any more)
-                        glib::timeout_add_local_once(crate::recovery::QUIET_FOR + Duration::from_secs(1), crate::recovery::rescan);
+                        // the service is back: what the one that went away left unfinished is finished (looked at now;
+                        // a file changed a moment ago is looked at again exactly when it has been still long enough)
+                        crate::recovery::rescan();
                     }
                     let ours = self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::started_by_app));
                     self.model.borrow_mut().service_is_ours = ours;
