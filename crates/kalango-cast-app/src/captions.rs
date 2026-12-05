@@ -3114,6 +3114,8 @@ mod tests {
     /// KALANGO_CAST_LANGS (`pt,en,es`; pt when unset). One line per piece and language: what the detector heard, the
     /// model's answer and whether it is a caption ([`looks_made_up`]).
     /// `KALANGO_CAST_CORPUS=… KALANGO_AGENTE=… cargo test -p kalango-cast-app corpus -- --ignored --nocapture`.
+    /// With KALANGO_CAST_PROBE every answer of up to three cuts is printed (`answers=`), for
+    /// [`recorded_answers_through_the_rule`].
     #[test]
     #[ignore = "needs a corpus (KALANGO_CAST_CORPUS), kalango-agente and the LFM3-Audio model"]
     fn a_corpus_through_the_gate_and_the_model() {
@@ -3194,5 +3196,55 @@ mod tests {
             files.len()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rule as it is now over answers the real model gave before (the corpus test's `answers=` lines, with
+    /// KALANGO_CAST_PROBE): each piece's hearing, language and answers on its cuts go through [`caption_of`] again,
+    /// the answers handed back in the order it asks for them. One line per piece and language: its name, language,
+    /// caption (`-`: none; `!`: it asked for an answer that was not recorded) and the language of its first answer
+    /// ([`language_of`], `-`: not clear). KALANGO_CAST_REPLAY: the logs, separated
+    /// by `:`, each with `=seconds` when its pieces are not 4 s (only a short piece's cut depends on it). Every rule can
+    /// so be measured on every corpus the critics and the builder recorded, by the code itself.
+    #[test]
+    #[ignore = "needs recorded answers (KALANGO_CAST_REPLAY)"]
+    fn recorded_answers_through_the_rule() {
+        let logs = std::env::var("KALANGO_CAST_REPLAY").expect("KALANGO_CAST_REPLAY");
+        let hearing = |s: &str| {
+            let n = |k: &str| s.split(&format!("{k}: ")).nth(1).and_then(|r| r.split([',', ' ', '}']).next()).unwrap_or("0").to_string();
+            Hearing {
+                speech_ms: n("speech_ms").parse().unwrap(),
+                sure_ms: n("sure_ms").parse().unwrap(),
+                voice_ms: n("voice_ms").parse().unwrap(),
+                boosted: n("boosted") == "true",
+            }
+        };
+        for spec in logs.split(':') {
+            let (path, secs) = spec.split_once('=').map_or((spec, 4.0), |(p, s)| (p, s.parse::<f64>().unwrap()));
+            let piece = vec![0.0f32; (secs * RATE as f64) as usize * CHANNELS];
+            let text = std::fs::read_to_string(path).unwrap();
+            for line in text.lines().filter(|l| l.contains("\tgate=true\t") && l.contains("\tanswers=")) {
+                let f: Vec<&str> = line.rsplit(" ... ").next().unwrap().split('\t').collect();
+                let (name, heard, lang) = (f[0], hearing(f[2]), f[3]);
+                let answers: Vec<Value> = serde_json::from_str(line.split("\tanswers=").nth(1).unwrap()).unwrap();
+                // the language its first answer is in, as the page's warning reads it
+                let first_in = answers.first().and_then(|a| a["t"].as_str()).and_then(language_of).unwrap_or("-");
+                let mut next = answers.into_iter();
+                let r = caption_of(&piece, heard, lang, |_| {
+                    let a = next.next().ok_or_else(|| "not recorded".to_string())?;
+                    if a.is_null() {
+                        return Err("an error".to_string());
+                    }
+                    let sure = a["c"].as_f64().map(|m| Sure { mean: m as f32, least: None, cut: a["cut"].as_bool().unwrap_or(false) });
+                    Ok((a["t"].as_str().map(str::to_string), Duration::ZERO, sure))
+                });
+                let caption = match r {
+                    Ok((Some(t), _, _)) => t,
+                    Ok((None, _, _)) => "-".to_string(),
+                    Err(e) if e == "not recorded" => "!".to_string(),
+                    Err(_) => "-".to_string(),
+                };
+                println!("{path}\t{name}\t{lang}\t{caption}\t{first_in}");
+            }
+        }
     }
 }
