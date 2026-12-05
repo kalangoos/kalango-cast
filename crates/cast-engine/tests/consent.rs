@@ -637,3 +637,25 @@ fn the_end_runs_no_teardown() {
     assert_eq!((status.code(), status.signal()), (Some(0), None), "77: the end ran the teardown");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two lives of the real daemon, one after the other in the same place (a restart, as the window sees it), and a third:
+/// the numbers their ids begin at are never the same (round 39: the only test ran two daemons in one process, where a
+/// counter of the process alone told them apart, and a random part made constant passed it), each under 2^53 (exact in
+/// any JSON) with the ids' own count below it.
+#[test]
+fn ids_differ_between_daemon_processes() {
+    let dir = scratch("ids-processes");
+    let mut from = Vec::new();
+    for _ in 0..3 {
+        let (daemon, _) = castd(&dir, None);
+        wait_for_socket(&dir);
+        let caps = call(&dir, "capabilities", json!({}));
+        from.push(caps["result"]["ids_from"].as_u64().unwrap_or_else(|| panic!("{caps}")));
+        stop(daemon);
+    }
+    for (i, a) in from.iter().enumerate() {
+        assert!(*a < 1 << 53 && *a & 0xffff_ffff == 0, "{from:?}");
+        assert!(from[i + 1..].iter().all(|b| b != a), "two lives with the same ids: {from:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -392,7 +392,7 @@ target/release/kalango-cast rpc record.status
 target/release/kalango-cast rpc record.stop
 ```
 
-Métodos do serviço: `capabilities`, `sources.list`, `record.start` (`source`, `path`, e opcionais `encoder`,
+Métodos do serviço: `capabilities` (com `ids_from`: todo id deste serviço vem depois dele), `sources.list`, `record.start` (`source`, `path`, e opcionais `encoder`,
 `codec`, `fps`, `bitrate_kbps`, `desktop_audio`, `mic` (ligado, desligado ou o nome de um dispositivo), `cursor`,
 `overwrite`, `iso_audio` (um arquivo a mais por som, ao lado), `replay_s` (0 a 600: os últimos segundos guardados na
 memória) e `request_id` (o pedido em espera, perguntado de novo); um campo de tipo errado é recusado), `record.status`

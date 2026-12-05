@@ -993,6 +993,9 @@ struct Core {
     /// The daemon has a handler secret (the app started it): consent events go to the handler only, never to the hook.
     handler_only: AtomicBool,
     hook: Option<Hook>,
+    /// Where this daemon's ids begin (every id it gives is above it): said in `capabilities`, so that two lives of the
+    /// service can be told apart from outside.
+    ids_from: u64,
     next_id: AtomicU64,
     /// The daemon is exiting: no new recording starts.
     shutting_down: AtomicBool,
@@ -1026,13 +1029,15 @@ struct StartedBy {
 
 impl Default for Core {
     fn default() -> Self {
+        let ids_from = instance_base();
         Core {
             slot: SlotLock(Mutex::new(Slot::Idle)),
             handler: Mutex::new(None),
             handler_set: std::sync::Condvar::new(),
             handler_only: AtomicBool::new(false),
             hook: None,
-            next_id: AtomicU64::new(instance_base()),
+            ids_from,
+            next_id: AtomicU64::new(ids_from),
             shutting_down: AtomicBool::new(false),
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
@@ -2503,6 +2508,7 @@ impl Daemon {
                 "container": "mp4 (fragmented)",
                 "consent": match self.consent { Consent::Ask => "ask", Consent::Allow => "allow" },
                 "consent_handler": self.core.handler.lock().map(|h| h.is_some()).unwrap_or(false),
+                "ids_from": self.core.ids_from,
             })),
             "sources.list" => {
                 let s = match &self.sources {

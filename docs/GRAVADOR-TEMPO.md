@@ -111,7 +111,9 @@ simulado) e confere cada invariante.
      acaba (o arquivo dele, se ficou, segura o seu no disco), e o id é o que nomeia cada um no que se diz dele. Os ids
      nunca se repetem entre um serviço e o seguinte (rodada 38: cada serviço contava do 0, e a janela tomava o clipe
      novo pelo de um serviço anterior): começam por um número do processo, aleatório, acima dos primeiros 32 bits
-     (abaixo de 2^53, exato em qualquer JSON); a janela também esquece o que um serviço disse dos clipes quando ele vai
+     (abaixo de 2^53, exato em qualquer JSON), e o `capabilities` diz onde começam (`ids_from`), o que deixa comparar duas
+     vidas do serviço de fora (rodada 39: o único teste rodava dois serviços num processo só, onde o contador do processo
+     bastava para separá-los); a janela também esquece o que um serviço disse dos clipes quando ele vai
      embora; e a resposta de erro do `record.replay` traz o id do clipe (`data.id`), o mesmo do `replay_failed`. **Um clipe é nomeado por um id**
      que o serviço dá na resposta do `record.replay` e repete em tudo o que diz dele: em `finishing` (com `clip: true`),
      em `replay_saved`/`replay_failed` e na lista `clips` do status; o caminho é só onde ele está, ou vai estar, naquele
