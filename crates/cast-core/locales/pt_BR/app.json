@@ -333,6 +333,8 @@
   "Finishing the clip on disk: {path}…": "Terminando o clipe no disco: {path}…",
   "its disk did not finish it": "o disco não o terminou",
   "{path}: {why}": "{path}: {why}",
+  "Looking for interrupted recordings…": "Procurando gravações interrompidas…",
+  "Kalango Cast is looking at the recordings in {dir}.": "O Kalango Cast está olhando as gravações em {dir}.",
   "Saved {path} ({time})": "Salvo em {path} ({time})",
   "Saved: {path}": "Salvo: {path}",
   "Saver (battery)": "Economia (bateria)",

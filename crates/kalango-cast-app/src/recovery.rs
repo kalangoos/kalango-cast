@@ -109,12 +109,18 @@ impl Outcome {
     }
 }
 
-/// The card's title and what it says under it, from what the scan did (`folder`: where it looked).
-fn heading(found: &[Found], folder: &Path) -> (String, String) {
+/// The card's title and what it says under it, from what the scan did (`folder`: where it looked; `scanning`: a scan
+/// is still under way).
+fn heading(found: &[Found], folder: &Path, scanning: bool) -> (String, String) {
     let ours: Vec<&Found> = found.iter().filter(|f| !f.unreadable()).collect();
     // (newest first: the scan sorted them so)
     let latest = || ours.first().map(|f| when_text(f.when)).unwrap_or_default();
     match Outcome::of_all(found) {
+        // nothing found yet, and still looking: never "no interrupted recording" before the scan ends (round 35)
+        Outcome::Clean if scanning => (
+            tr("Looking for interrupted recordings…").to_string(),
+            trf("Kalango Cast is looking at the recordings in {dir}.", &[("dir", cast_core::text::escape_unsafe(&folder.display().to_string()))]),
+        ),
         Outcome::Clean => (
             tr("At most the last piece is lost").to_string(),
             trf(
@@ -554,10 +560,13 @@ pub fn page(
     // how long what goes to the keep folder stays there: told by the scan, off the GTK thread (it opens the folder, sets
     // its times and asks its filesystem: a slow network folder must never freeze the window, round 34)
     let kept_for: Rc<std::cell::Cell<recover::KeptFor>> = Rc::new(std::cell::Cell::new(recover::KeptFor::ByHand));
+    // a scan under way (the card says it is looking until it ends)
+    let scanning: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
     let win: gtk::Window = window.clone().upcast();
     let open_after: Rc<dyn Fn()> = Rc::new(open_after);
     let render: Rc<dyn Fn()> = {
         let (holder, found, kept_for, win, open_after) = (holder.clone(), found.clone(), kept_for.clone(), win.clone(), open_after.clone());
+        let scanning = scanning.clone();
         let folder = folder.clone();
         Rc::new(move || {
             while let Some(c) = holder.first_child() {
@@ -580,7 +589,7 @@ pub fn page(
             let col = vbox(8);
             col.set_hexpand(true);
             // what it says is of our recordings only: the files it could not read are said apart, below them
-            let (t, s) = heading(&found, &folder.borrow());
+            let (t, s) = heading(&found, &folder.borrow(), scanning.get());
             let tl = wrap(&t, &["t17", "semibold"]);
             line_height(&tl, 21);
             col.append(&tl);
@@ -661,12 +670,15 @@ pub fn page(
     let scan_slot: Rc<RefCell<WeakScan>> = Rc::new(RefCell::new(std::rc::Weak::<Box<dyn Fn(bool)>>::new()));
     let scan: Rc<dyn Fn(bool)> = {
         let (found, folder, render, kept_for) = (found.clone(), folder.clone(), render.clone(), kept_for.clone());
+        let scanning = scanning.clone();
         let on_found: Rc<dyn Fn()> = Rc::new(on_found);
         let (one, scan_slot) = (one.clone(), scan_slot.clone());
         Rc::new(move |bring: bool| {
             if !one.start(bring) {
                 return;
             }
+            scanning.set(true);
+            render();
             let dir = folder.borrow().clone();
             let (tx, rx) = async_channel::bounded::<(Vec<Found>, recover::KeptFor)>(1);
             std::thread::spawn(move || {
@@ -676,6 +688,7 @@ pub fn page(
                 let _ = tx.send_blocking((new, recover::kept_for(&dir.join(KEEP_DIR))));
             });
             let (found, render, on_found, kept_for) = (found.clone(), render.clone(), on_found.clone(), kept_for.clone());
+            let scanning = scanning.clone();
             let (one, scan_slot) = (one.clone(), scan_slot.clone());
             glib::spawn_future_local(async move {
                 let new = rx.recv().await;
@@ -685,7 +698,11 @@ pub fn page(
                         next(bring);
                     }
                 }
-                let Ok((new, kept)) = new else { return };
+                scanning.set(false);
+                let Ok((new, kept)) = new else {
+                    render();
+                    return;
+                };
                 kept_for.set(kept);
                 let any = !new.is_empty();
                 {
@@ -1158,16 +1175,20 @@ mod tests {
         // only unreadable files: nothing said of a recording
         assert_eq!(Outcome::of_all(&[unreadable()]), Outcome::OnlyUnreadable);
         assert_eq!(Outcome::of(&[unreadable(), unreadable()]), Outcome::Clean, "none of ours");
-        let (t, s) = heading(&[unreadable()], folder);
+        let (t, s) = heading(&[unreadable()], folder, false);
         assert_eq!(t, tr("Some files in the recordings folder could not be read"));
         assert!(!s.contains(&mid_way) && !t.contains(tr("The previous session ended suddenly")), "{t} / {s}");
         // with ours, the heading is of ours: finished all well (the unreadable one does not make it "not all well")
-        let (t, _) = heading(&[unreadable(), done()], folder);
+        let (t, _) = heading(&[unreadable(), done()], folder, false);
         assert_eq!(t, tr("The previous session ended suddenly: its recordings were finished up to their last saved piece"));
         assert_eq!(Outcome::of_all(&[unreadable(), aside()]), Outcome::NothingRecorded, "not \"nothing could be recovered\"");
-        let (t, _) = heading(&[unreadable(), aside()], folder);
+        let (t, _) = heading(&[unreadable(), aside()], folder, true);
         assert_eq!(t, tr("The previous session ended suddenly before anything was recorded"));
-        assert_eq!(heading(&[], folder).0, tr("At most the last piece is lost"));
+        assert_eq!(heading(&[], folder, false).0, tr("At most the last piece is lost"));
+        // still looking: never "no interrupted recording" before the scan ends (round 35); what it found so far is said
+        assert_eq!(heading(&[], folder, true).0, tr("Looking for interrupted recordings…"));
+        assert_ne!(heading(&[], folder, true).1, heading(&[], folder, false).1, "never said clean while looking");
+        assert_eq!(heading(&[unreadable()], folder, true).0, tr("Some files in the recordings folder could not be read"));
     }
 
     /// The claims of a footer: for each group sentence, the names it lists (None: no such sentence).
