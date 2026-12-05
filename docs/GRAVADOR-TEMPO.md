@@ -87,10 +87,19 @@ simulado) e confere cada invariante.
    quando acabou de verdade. Enquanto isso o `record.status` lista o que está terminando (`finishing`, com o caminho
    e, de uma gravação que falhou, o motivo), a trava de gravação do arquivo continua com o serviço (a recuperação e
    uma gravação nova no mesmo nome não mexem nele). Uma gravação que falhou termina do mesmo jeito, sem segurar o
-   lugar. O fim do serviço espera o que está terminando até 30 s; o que não terminou fica para a recuperação. Um
-   marcador (`record.mark`, pedido com a trava do serviço) é escrito por um fio próprio: a resposta espera no máximo
-   1 s, a lista fica na memória e vai para o disco quando ele termina (e com o arquivo, no fim); um clipe
-   (`record.replay`) é escrito num fio próprio e a resposta espera no máximo 5 s.
+   lugar. O fim do serviço espera o que está terminando até 30 s; o que não terminou fica para a recuperação.
+   **Com a trava do serviço nada espera o gravador nem o disco** (rodada 35: um clipe pedido com o disco preso
+   esperava o mux 5 s com a trava, dizia falsamente "o buffer de replay está vazio", e status, marcador e stop
+   esperavam atrás dele). Com a trava só se toma o que está na memória; o resto vem depois, sem ela:
+   - o **buffer de replay** vive na memória, dividido entre o mux (que o enche) e o gravador (que o copia): a cópia
+     nunca passa pelo mux, que um disco preso pode segurar (a fila do publicador cheia); "vazio" só quando está;
+   - o **clipe** é escrito num fio próprio e listado em `finishing` (com `clip: true`), como o arquivo de uma
+     gravação: a resposta espera no máximo 5 s, e senão diz que está terminando (`finishing: true`);
+     `replay_saved` (com a duração) ou `replay_failed` diz quando acabou; ele conta no limite do seu disco enquanto
+     espera o sync final (item 5);
+   - o **marcador** é tomado com a trava (o momento, na lista em memória) e salvo sem ela, por um fio próprio dos
+     marcadores: a resposta espera no máximo 1 s pelo disco, e diz se não deu para escrever; a lista vai para o disco
+     quando ele termina, e com o arquivo, no fim.
 
 ## Perda numa queda
 
