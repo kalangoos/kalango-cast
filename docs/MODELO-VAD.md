@@ -432,8 +432,10 @@ travado nunca atrasar uma legenda. A página olha o espanhol de novo a cada 20 s
 20): o arquivo trocado por um sem espanhol — outra data, outro tamanho ou outro inode, mesmo renomeado por cima com a
 mesma data e o mesmo tamanho — desliga o botão, e a página que estava em espanhol volta ao português. Um arquivo
 trocado cujo `capacidades` não responde (10 s, um erro) não conta como "sem espanhol": fica o que aquele caminho
-respondeu por último, até ele responder de verdade (rodada 21); e os 10 s são 10 s — um programa que o kalango-agente
-deixou com a saída aberta não segura mais a resposta depois do limite.
+respondeu por último, até ele responder de verdade (rodada 21); e os 10 s são 10 s: as saídas do programa são lidas
+sem bloquear, e depois que ele termina — no limite ou antes, respondendo — o que resta nelas é lido por no máximo
+250 ms; um programa que ele deixou com a saída aberta (um modelo que ele iniciou, um `sleep` sob um shell) não segura
+mais nada (rodada 22; antes, um kalango-agente que respondia e deixava um filho assim levava 30 s).
 
 Medido com esse kalango-agente nos oito corpora dos críticos (r14, r13, r12 com a varredura de chiado, r11, r10, r9,
 h9, h8b), pt e en, guardando a confiança de toda resposta (e da resposta do corte posterior também nos pedaços claros).

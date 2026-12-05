@@ -486,7 +486,7 @@ const RESCUE_CONFIDENCE: f32 = 0.85;
 
 /// Slurs, in the forms they are written, in the three languages: words that are slurs in every use — never one that is
 /// also an everyday word, a name or part of a saying ("macaco", "bicha", "veado", "Kike" for Enrique, "a chink in the
-/// armor" stay as they are; the three that are both are in [`SLURS_UNLESS`]).
+/// armor" stay as they are; the four that are both are in [`SLURS_UNLESS`]).
 const SLURS: [&str; 26] = [
     "viadinho",
     "viadinhos",
@@ -1272,44 +1272,53 @@ fn says_starting(err: &[u8]) -> bool {
 /// started another).
 fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
     use std::process::Stdio;
-    use std::sync::atomic::{AtomicBool, Ordering};
     // (the input is the caller's to set: none for the voice model, the question for the Director)
     let mut child = cast_core::fork::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|e| e.to_string())?;
-    let read = |r: Option<Box<dyn std::io::Read + Send>>, status: Option<std::sync::Arc<AtomicBool>>| {
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            if let Some(r) = r {
-                let mut r = r.take(64 << 10);
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match r.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            out.extend_from_slice(&chunk[..n]);
-                            if let Some(s) = status.as_ref().filter(|_| says_starting(&out)) {
-                                s.store(true, Ordering::Release);
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
+    // the pipes are read without blocking, here: a program that ends leaving a child that holds them open (a model it
+    // started, a `sleep` under a shell) never keeps this waiting
+    let mut pipes: Vec<Box<dyn std::io::Read>> = Vec::new();
+    for fd in [child.stdout.as_ref().map(|o| o.as_raw_fd()), child.stderr.as_ref().map(|e| e.as_raw_fd())].into_iter().flatten() {
+        // SAFETY: `fd` is a pipe this process opened for the child and still owns (closed only when the pipe is
+        // dropped, below); F_GETFL/F_SETFL only change how reading it waits
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
+    }
+    pipes.extend(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read>));
+    let has_err = child.stderr.is_some();
+    pipes.extend(child.stderr.take().map(|e| Box::new(e) as Box<dyn std::io::Read>));
+    let mut bufs = vec![Vec::new(); pipes.len()];
+    let mut open = vec![true; pipes.len()];
+    // what is there to read now, at most 64 KiB of each (the rest is read and dropped: a full pipe never blocks it)
+    let pump = |pipes: &mut [Box<dyn std::io::Read>], bufs: &mut [Vec<u8>], open: &mut [bool]| {
+        let mut chunk = [0u8; 4096];
+        for ((p, buf), open) in pipes.iter_mut().zip(bufs.iter_mut()).zip(open.iter_mut()).filter(|(_, o)| **o) {
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) => {
+                        *open = false;
+                        break;
+                    }
+                    Ok(n) => buf.extend_from_slice(&chunk[..n.min((64 << 10) - buf.len().min(64 << 10))]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        *open = false;
+                        break;
                     }
                 }
-                // the rest is read and dropped, so the program never blocks on a full pipe
-                let _ = std::io::copy(&mut r.into_inner(), &mut std::io::sink());
             }
-            out
-        })
+        }
     };
-    let loading = std::sync::Arc::new(AtomicBool::new(false));
-    let out = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), None);
-    let err = read(child.stderr.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), Some(loading.clone()));
     let t0 = Instant::now();
-    let limit = || if loading.load(Ordering::Acquire) { within.max(starting) } else { within };
+    let mut loading = false;
     let status = loop {
+        pump(&mut pipes, &mut bufs, &mut open);
+        loading = loading || (has_err && says_starting(bufs.last().map_or(&[][..], Vec::as_slice)));
+        let limit = if loading { within.max(starting) } else { within };
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if t0.elapsed() < limit() => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if t0.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1317,13 +1326,27 @@ fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Dura
             }
         }
     };
+    // ended: what is left in the pipes, until they close or PIPES_GRACE has passed; then they are closed
+    let end = Instant::now() + PIPES_GRACE;
+    while open.iter().any(|o| *o) && Instant::now() < end {
+        pump(&mut pipes, &mut bufs, &mut open);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(pipes);
+    let err = if has_err { bufs.pop().unwrap_or_default() } else { Vec::new() };
+    let out = bufs.pop().unwrap_or_default();
     match status {
-        Some(s) => Ok((s.success(), out.join().unwrap_or_default(), err.join().unwrap_or_default())),
-        // killed: never waiting for the pipes, which a program it started may still hold open (a `sleep` under a shell
-        // kept them 5 s past the limit); the readers end when they close
-        None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", limit().as_secs().to_string())])),
+        Some(s) => Ok((s.success(), out, err)),
+        None => {
+            let limit = if loading { within.max(starting) } else { within };
+            Err(trf("The voice model took longer than {s} s for one piece", &[("s", limit.as_secs().to_string())]))
+        }
     }
 }
+
+/// After a program ends, how long what is still in its pipes is read: a child it left holding them open is not waited
+/// for.
+const PIPES_GRACE: Duration = Duration::from_millis(250);
 
 /// The worker's rest: pieces the model wasted one after another (an answer cut for running on, nothing usable, a
 /// failure) mean a sound the gate let through that may not be speech (a game's engine, a siren): the GPU is not kept
@@ -2767,6 +2790,37 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls.get(), 2, "no third try");
+    }
+
+    /// The limit is the limit, however the program ends: one that answers and exits leaving a child holding its output
+    /// (a model it started) is read and done within a moment of its end (it was 30 s); one killed at the limit too; and
+    /// one that writes on and on is read no further than 64 KiB.
+    #[test]
+    fn a_program_is_never_waited_for_past_its_end() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-pipes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let leaves = dir.join("deixa");
+        cast_core::fork::write_program(&leaves, "#!/bin/sh\necho '{\"ok\":true}'\necho '· done' >&2\nsleep 30 &\nexit 0\n").unwrap();
+        let t0 = Instant::now();
+        let (ok, out, err) = run_within(std::process::Command::new(&leaves).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "answered and gone: {:?}", t0.elapsed());
+        assert!(ok && String::from_utf8_lossy(&out).contains("\"ok\":true") && String::from_utf8_lossy(&err).contains("done"));
+        let hangs = dir.join("trava");
+        cast_core::fork::write_program(&hangs, "#!/bin/sh\nsleep 30\n").unwrap();
+        let t0 = Instant::now();
+        assert!(run_within(std::process::Command::new(&hangs).stdin(std::process::Stdio::null()), Duration::from_secs(1)).is_err());
+        assert!(t0.elapsed() < Duration::from_secs(2), "killed at its limit: {:?}", t0.elapsed());
+        // what is still written in the pipes just after the end, within the grace, is read
+        let late = dir.join("tarde");
+        cast_core::fork::write_program(&late, "#!/bin/sh\necho first\n(sleep 0.05; echo late) &\nexit 0\n").unwrap();
+        let (_, out, _) = run_within(std::process::Command::new(&late).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("late"), "{}", String::from_utf8_lossy(&out));
+        let floods = dir.join("enche");
+        cast_core::fork::write_program(&floods, "#!/bin/sh\nhead -c 2000000 /dev/zero\n").unwrap();
+        let (_, out, _) = run_within(std::process::Command::new(&floods).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
+        assert_eq!(out.len(), 64 << 10, "read no further than 64 KiB, and never blocked");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A kalango-agente file that changed, whose `capacidades` does not answer in time, keeps what that path last
