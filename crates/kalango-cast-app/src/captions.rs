@@ -90,6 +90,9 @@ const PHRASE_PAUSE_MS: u32 = 600;
 const SURE_RAMP_MS: u32 = 250;
 /// …or this share of it, in percent, when that is more (the pauses between the repetitions of a long phrase: "Thanks, thanks, thanks." slowly, 15% unsure).
 const UNSURE_SHARE: u32 = 18;
+/// An answer of this many words or fewer that cannot fill the speech heard ([`Hearing::outlasts`]) is not what was said
+/// ("Okay." out of 3.3 s of muffled speech in another language).
+const FEW_WORDS: usize = 1;
 
 /// Speech the detector is sure of for this long (and not brought up by the gain) is clearly speech: three quarters of
 /// the piece (with 1 s, a TV through a wall, loud, passed on one answer).
@@ -667,6 +670,12 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     // a stock phrase (said once or over and over) is judged by how clearly it was said, never by its repetitions
     if stock_phrase(text) {
         return !heard.says_clearly(text);
+    }
+    // a word that cannot fill the speech heard ("Okay." out of 3 s of a muffled sentence in another language): the
+    // speech the detector heard, not the voice's span (a word said between other sounds is still that word)
+    let speech = Hearing { voice_ms: heard.speech_ms, ..heard };
+    if words.len() <= FEW_WORDS && speech.outlasts(text) {
+        return true;
     }
     if repeats_a_phrase(&words) {
         return true;
@@ -1872,6 +1881,8 @@ mod tests {
 
     /// A piece the detector was sure of, and one it was not sure of.
     const SURE: Hearing = Hearing { speech_ms: 2000, sure_ms: 2000, voice_ms: 2200, boosted: false };
+    /// One word said, and the detector sure of it ("olá": 0.6 s).
+    const SAID_WORD: Hearing = Hearing { speech_ms: 640, sure_ms: 576, voice_ms: 704, boosted: false };
     const UNSURE: Hearing = Hearing { speech_ms: 400, sure_ms: 0, voice_ms: 1200, boosted: false };
 
     /// Real speech: 3,1 s of someone reading (Common Voice, CC0; crates/cast-vad/testdata), as the capture gives it
@@ -2638,9 +2649,15 @@ mod tests {
     #[test]
     fn made_up_answers_are_judged_by_form_and_by_the_detector() {
         for t in ["python3", "Olá", "Não.", "E aí?"] {
-            assert!(!looks_made_up(t, SURE), "said, and the detector was sure: {t}");
+            assert!(!looks_made_up(t, SAID_WORD), "said, and the detector was sure: {t}");
             assert!(looks_made_up(t, UNSURE), "a short answer where it was not sure: {t}");
         }
+        // one word cannot fill seconds of speech: "Okay." out of 3.3 s of muffled speech in another language
+        let much = Hearing { speech_ms: 3328, sure_ms: 3168, voice_ms: 3360, boosted: true };
+        for t in ["Okay.", "Okay!", "Sim.", "Nossa!"] {
+            assert!(looks_made_up(t, much), "{t}");
+        }
+        assert!(!looks_made_up("E aí, tudo bem com você hoje?", much), "a sentence fills it");
         // the answers the model writes out of sounds: alone, only when said clearly — a voice that fits its syllables,
         // the detector sure of all of it but its ramp ("Obrigado." at -6 or -18 dBFS: 0.77 to 0.83 s of voice, 92%
         // sure). Not out of a voice it was not sure of (muffled speech, through a wall: "Obrigado." two and three times),
@@ -2694,7 +2711,7 @@ mod tests {
         for t in ["So uhm, uh,", "Uh.", "Hmm.", "um, uh, uh,", "É... hã"] {
             assert!(looks_made_up(t, SURE), "{t}");
         }
-        assert!(!looks_made_up("So, uh, vamos lá", SURE) && !looks_made_up("Então tá", SURE) && !looks_made_up("Ok.", SURE));
+        assert!(!looks_made_up("So, uh, vamos lá", SURE) && !looks_made_up("Então tá", SURE) && !looks_made_up("Ok.", SAID_WORD));
         // a phrase said over and over
         for t in ["It is the truth. It is the truth. It is the truth.", "eu acho que sim eu acho que sim", "de novo e de novo e de novo"] {
             assert!(looks_made_up(t, SURE), "{t}");
@@ -3275,7 +3292,7 @@ mod tests {
         let say = |rec: &Path| {
             let kept = Kept { id: identity(rec, S), path: rec.to_path_buf(), at_s: 3.0, len_s: 4.0 };
             *CUES.lock().unwrap() = None;
-            process_piece(&speech(), SURE, Some(kept), "pt", |_| Ok((Some("olá".into()), Duration::ZERO, None)), true).unwrap()
+            process_piece(&speech(), SAID_WORD, Some(kept), "pt", |_| Ok((Some("olá".into()), Duration::ZERO, None)), true).unwrap()
         };
         let theirs = dir.join("deles.mp4");
         std::fs::write(&theirs, b"rec").unwrap();
@@ -3387,7 +3404,7 @@ mod tests {
             let l = Look { path: rec.clone(), origin_ns: o, since_ns: o, until_ns: None, media_s: at + 4.0, at_ns: start + 4 * S };
             let piece = speech();
             let (part, kept) = to_hear(&piece, Some(start), Some(l));
-            process_piece(part, SURE, kept, "pt", |_| Ok((Some(t.to_string()), Duration::ZERO, None)), true).unwrap()
+            process_piece(part, SAID_WORD, kept, "pt", |_| Ok((Some(t.to_string()), Duration::ZERO, None)), true).unwrap()
         };
         std::fs::remove_file(vtt_path(&rec)).ok();
         *CUES.lock().unwrap() = None;
