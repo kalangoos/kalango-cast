@@ -3472,6 +3472,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stopped recording whose file cannot be finished in the end is told as failed (round 35: no test said so).
+    #[test]
+    fn a_stopped_file_whose_end_fails_is_told_failed() {
+        let fake = Fake { path: "/x/a.mp4".into(), stop_error: Some("Disco cheio".into()), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        let stop = call(&d, "record.stop", json!({}));
+        assert_eq!(stop["error"]["message"], "Disco cheio", "{stop}");
+        let told =
+            log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingFailed { path, error } if path == "/x/a.mp4" && error == "Disco cheio"));
+        assert!(told, "{:?}", log.lock().unwrap());
+        assert!(!log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingStopped { .. })), "never said stopped");
+    }
+
+    /// A mark whose markers cannot be saved says so (round 35: no test said so).
+    #[test]
+    fn a_mark_that_cannot_be_saved_says_so() {
+        let fake = Fake { path: "/x/a.mp4".into(), mark_fails: Some("Os marcadores não foram salvos: disco cheio".into()), ..Fake::default() };
+        let (d, _log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        let r = call(&d, "record.mark", json!({"label": "x"}));
+        assert_eq!(r["error"]["message"], "Os marcadores não foram salvos: disco cheio", "{r}");
+    }
+
     /// The event goes out while the finish is still listed (a SIGTERM waiting on what is being finished sees it
     /// delivered), and the daemon's end waits for the answers being written.
     #[test]

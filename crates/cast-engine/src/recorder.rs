@@ -2759,6 +2759,26 @@ mod tests {
     /// A replacement's markers wait until it is in place (the old recording keeps its chapters while the new one may
     /// still fail); in place, they are written for it, and one without markers takes the old file's away (the deleted
     /// file's inode can come back).
+    /// A marker that cannot be written says why (round 35: nothing tested it), and stays in memory.
+    #[test]
+    fn a_marker_that_cannot_be_written_says_why() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("kalango-cast-marks-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
+        std::fs::write(&path, b"x").unwrap();
+        let book = MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), true);
+        // a folder it cannot write in
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = book.add(cast_core::markers::Marker { at_s: 1.0, label: "um".into() });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = r.expect_err("a marker that could not be written");
+        assert!(e.starts_with(tr("The markers could not be saved")), "{e}");
+        assert_eq!(book.list().len(), 1, "kept in memory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A mark never waits on a disk that does not finish anything (it is asked under the daemon's lock: round 34): it
     /// answers within its wait, kept in memory, listed at once, and on disk once the disk finishes; and only the newest
     /// list is written.
