@@ -158,6 +158,10 @@ fn unjudged_line(u: &Unjudged, dir: &str, at: &str) -> String {
             "{n} recordings in {dir} changed a moment ago (they may still be being written): they are looked at from {at} on, once each has been still for {q} s.",
             &[("n", files.to_string()), ("dir", dir.to_string()), ("at", at), ("q", QUIET_FOR.as_secs().to_string())],
         ),
+        Unjudged::Watching { files, .. } => trf(
+            "{n} recording(s) in {dir} dated after now (the clock may be behind): they are looked at at {at}, if they stay the same until then.",
+            &[("n", files.to_string()), ("dir", dir.to_string()), ("at", at)],
+        ),
         Unjudged::Changing { files } => trf(
             "{n} recording(s) in {dir} dated after now changed while they were watched: they are looked at again at {at}.",
             &[("n", files.to_string()), ("dir", dir.to_string()), ("at", at)],
@@ -178,7 +182,7 @@ fn unjudged_title(u: &Unjudged) -> &'static str {
         Unjudged::Busy(Busy::Finishing) => tr("Not looked yet: a recording is being finished on disk"),
         Unjudged::Busy(Busy::NotAnswering) => tr("Not looked yet: the recording service did not answer"),
         Unjudged::Folder(_) => tr("The recordings folder could not be read"),
-        Unjudged::Recent { .. } | Unjudged::Changing { .. } => tr("Looking for interrupted recordings…"),
+        Unjudged::Recent { .. } | Unjudged::Watching { .. } | Unjudged::Changing { .. } => tr("Looking for interrupted recordings…"),
         Unjudged::Unlooked { .. } => tr("Some files in the recordings folder could not be looked at"),
     }
 }
@@ -354,6 +358,9 @@ pub enum Unjudged {
     /// Files changed a moment ago (maybe still being written): looked at once they have been quiet [`QUIET_FOR`], the
     /// soonest in `soonest`.
     Recent { files: usize, soonest: Duration },
+    /// Files dated after now (a clock behind), watched: looked at once they have stayed the same [`QUIET_FOR`] on this
+    /// machine's steady clock, the soonest in `soonest`.
+    Watching { files: usize, soonest: Duration },
     /// Files dated after now (a clock behind) that changed while they were watched.
     Changing { files: usize },
     /// Files that could not even be looked at (their metadata: why), so not known to be ours or not (round 38: a folder
@@ -369,6 +376,7 @@ impl Unjudged {
             Unjudged::Folder(_) => FOLDER_AGAIN,
             // exactly when the soonest is quiet (and a hair after: its clock and ours)
             Unjudged::Recent { soonest, .. } => *soonest + Duration::from_millis(250),
+            Unjudged::Watching { soonest, .. } => *soonest + Duration::from_millis(250),
             Unjudged::Changing { .. } => quiet,
             Unjudged::Unlooked { .. } => FOLDER_AGAIN,
         }
@@ -401,7 +409,7 @@ pub fn scan_and_finish(folder: &Path, engine: Engine) -> Scanned {
 }
 
 /// What says a file changed: its size, its times, its inode.
-fn signature(meta: &std::fs::Metadata) -> (u64, i64, i64, i64, i64, u64) {
+fn signature(meta: &std::fs::Metadata) -> Signature {
     use std::os::unix::fs::MetadataExt;
     (meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), meta.ino())
 }
@@ -425,7 +433,10 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
     // the markers a write left behind when its process ended with its disk holding the write (round 35): adopted
     cast_core::markers::adopt_leftovers_in(folder);
     let mut found = Vec::new();
-    let look = |path: &Path, meta: &std::fs::Metadata, found: &mut Vec<Found>| {
+    // a file that cannot even be looked at (its metadata: a folder that lists but does not let one look, round 38): not
+    // judged, said with why, and looked at again like any other (it may be the torn recording)
+    let mut unlooked: Vec<String> = Vec::new();
+    let look = |path: &Path, meta: &std::fs::Metadata, found: &mut Vec<Found>, _: &mut Vec<String>| {
         let when = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
         let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look_at(path, &keep, meta.len(), when)));
         match one {
@@ -439,18 +450,18 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
             }),
         }
     };
-    // files whose time is after now: the clock is behind (a machine without a real-time clock, before the network time)
-    // or the file came from one ahead; their age cannot be told by the clock, so they are watched instead (round 32:
-    // with the clock 30 days behind, nothing was ever recovered)
-    // a file that cannot even be looked at (its metadata: a folder that lists but does not let one look, round 38): not
-    // judged, said with why, and looked at again like any other (it may be the torn recording)
-    let mut unlooked: Vec<String> = Vec::new();
-    let mut not_looked = |e: std::io::Error| {
+    let not_looked = |e: std::io::Error, unlooked: &mut Vec<String>| {
         if e.kind() != std::io::ErrorKind::NotFound {
             unlooked.push(cast_core::text::humane(&e.to_string()));
         }
     };
-    let (mut unsure, mut recent) = (Vec::new(), Vec::new());
+    // files whose time is after now: the clock is behind (a machine without a real-time clock, before the network time)
+    // or the file came from one ahead; their age cannot be told by the clock, so they are watched instead (round 32:
+    // with the clock 30 days behind, nothing was ever recovered), from one scan to the next on this machine's steady
+    // clock (round 39: each scan watched them for 10 s itself, and with one that kept changing the scans ran back to
+    // back and the card never said why nor when)
+    let (mut watching, mut changing, mut dated) = (Vec::new(), 0, Vec::new());
+    let mut recent = Vec::new();
     for e in entries {
         let e = match e {
             Ok(e) => e,
@@ -464,7 +475,7 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) => {
-                not_looked(e);
+                not_looked(e, &mut unlooked);
                 continue;
             }
         };
@@ -474,7 +485,7 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
         let modified = match meta.modified() {
             Ok(m) => m,
             Err(e) => {
-                not_looked(e);
+                not_looked(e, &mut unlooked);
                 continue;
             }
         };
@@ -492,29 +503,29 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
                     recent.push(quiet - age);
                 }
             }
-            Ok(_) => look(&path, &meta, &mut found),
-            Err(_) => unsure.push((path, signature(&meta))),
+            Ok(_) => look(&path, &meta, &mut found, &mut unlooked),
+            Err(_) => match watch(&path, signature(&meta), quiet) {
+                Watch::Quiet => look(&path, &meta, &mut found, &mut unlooked),
+                Watch::Since(left) => {
+                    watching.push(left);
+                    dated.push(path);
+                }
+                Watch::Changed => {
+                    changing += 1;
+                    dated.push(path);
+                }
+            },
         }
     }
-    let mut changing = 0;
-    if !unsure.is_empty() {
-        // quiet if nothing of it changes for a while, measured on this machine's own steady clock
-        std::thread::sleep(quiet);
-        for (path, before) in unsure {
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_file() && signature(&meta) == before && !written_now(&path) => look(&path, &meta, &mut found),
-                // it changed while watched: not judged yet
-                Ok(meta) if meta.is_file() && !written_now(&path) => changing += 1,
-                // gone, being recorded now, or no longer a file
-                Ok(_) => {}
-                Err(e) => not_looked(e),
-            }
-        }
-    }
+    // (the ones no longer watched here: gone, judged, being recorded, or no longer after now)
+    forget_watched_in(folder, &dated);
     found.sort_by_key(|f| std::cmp::Reverse(f.when));
     let mut unjudged = Vec::new();
     if let Some(soonest) = recent.iter().min() {
         unjudged.push(Unjudged::Recent { files: recent.len(), soonest: *soonest });
+    }
+    if let Some(soonest) = watching.iter().min() {
+        unjudged.push(Unjudged::Watching { files: watching.len(), soonest: *soonest });
     }
     if changing > 0 {
         unjudged.push(Unjudged::Changing { files: changing });
@@ -523,6 +534,53 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
         unjudged.push(Unjudged::Unlooked { files: unlooked.len(), why: why.clone() });
     }
     Scanned { found, unjudged }
+}
+
+/// What the watch of a file dated after now says of it.
+#[derive(Debug, PartialEq, Eq)]
+enum Watch {
+    /// The same for `quiet` on the steady clock: looked at now.
+    Quiet,
+    /// The same since it was first seen: looked at once this is over.
+    Since(Duration),
+    /// Different from the last look: watched again from now.
+    Changed,
+}
+
+type Signature = (u64, i64, i64, i64, i64, u64);
+
+/// The files dated after now being watched, from one scan to the next: what each was and since when (steady clock).
+static WATCHED: std::sync::Mutex<Vec<(PathBuf, Signature, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Watches `path` (now `sig`): quiet once it has been the same for `quiet`.
+fn watch(path: &Path, sig: Signature, quiet: Duration) -> Watch {
+    let now = std::time::Instant::now();
+    let mut w = WATCHED.lock().unwrap_or_else(|p| p.into_inner());
+    match w.iter().position(|(p, _, _)| p == path) {
+        Some(i) if w[i].1 == sig => {
+            let same_for = now.duration_since(w[i].2);
+            if same_for >= quiet {
+                w.swap_remove(i);
+                Watch::Quiet
+            } else {
+                Watch::Since(quiet - same_for)
+            }
+        }
+        Some(i) => {
+            w[i] = (path.to_path_buf(), sig, now);
+            Watch::Changed
+        }
+        None => {
+            w.push((path.to_path_buf(), sig, now));
+            Watch::Since(quiet)
+        }
+    }
+}
+
+/// Stops watching the files of `folder` other than `still`.
+fn forget_watched_in(folder: &Path, still: &[PathBuf]) {
+    let mut w = WATCHED.lock().unwrap_or_else(|p| p.into_inner());
+    w.retain(|(p, _, _)| p.parent() != Some(folder) || still.contains(p));
 }
 
 /// What the scan does with one file: set aside (nothing recorded in it), said (empty), finished, said with why it is
@@ -1157,9 +1215,19 @@ mod tests {
                 }
             })
         };
-        let found = scan_and_finish_with(&d, Engine::Idle, Duration::from_millis(400)).found;
+        // watched from one scan to the next: the first judges none (and returns at once, never waiting for them)
+        let quiet = Duration::from_millis(400);
+        let t = std::time::Instant::now();
+        let first = scan_and_finish_with(&d, Engine::Idle, quiet);
+        assert!(t.elapsed() < quiet, "the scan never waits for them: {:?}", t.elapsed());
+        assert!(first.found.is_empty(), "{first:?}");
+        assert!(matches!(first.unjudged.as_slice(), [Unjudged::Watching { files: 2, soonest }] if *soonest <= quiet), "{first:?}");
+        std::thread::sleep(first.again_in(quiet).unwrap());
+        let second = scan_and_finish_with(&d, Engine::Idle, quiet);
         writing.store(false, std::sync::atomic::Ordering::Release);
         appender.join().unwrap();
+        assert_eq!(second.unjudged, vec![Unjudged::Changing { files: 1 }], "{second:?}");
+        let found = second.found;
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].path == still && found[0].result.is_ok() && finished(&still), "{found:?}");
         assert_eq!(std::fs::read(&live).unwrap(), live_before, "the live one untouched");
@@ -1683,17 +1751,31 @@ mod tests {
         released(&ahead);
         let later = std::time::SystemTime::now() + Duration::from_secs(3600);
         std::fs::OpenOptions::new().write(true).open(&ahead).unwrap().set_modified(later).unwrap();
-        let a2 = ahead.clone();
-        let toucher = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            let f = std::fs::OpenOptions::new().append(true).open(&a2).unwrap();
+        let touch = || {
+            let f = std::fs::OpenOptions::new().append(true).open(&ahead).unwrap();
             use std::io::Write as _;
             (&f).write_all(b"x").unwrap();
             f.set_modified(later).unwrap();
-        });
-        let s = scan_and_finish_with(&d, Engine::Idle, Duration::from_millis(400));
-        toucher.join().unwrap();
-        assert_eq!(s.unjudged, vec![Unjudged::Changing { files: 1 }], "{s:?}");
+        };
+        // changing from the start, every scan: each returns at once with the reason and when it looks again (round
+        // 39: the scans watched it themselves, ran back to back, and the card stayed on "Looking…" for 46 s)
+        let watch = Duration::from_millis(400);
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert!(matches!(s.unjudged.as_slice(), [Unjudged::Watching { files: 1, .. }]), "{s:?}");
+        for _ in 0..3 {
+            touch();
+            let t = std::time::Instant::now();
+            let s = scan_and_finish_with(&d, Engine::Idle, watch);
+            assert!(t.elapsed() < watch, "{:?}", t.elapsed());
+            assert_eq!(s.unjudged, vec![Unjudged::Changing { files: 1 }], "{s:?}");
+            assert_eq!(s.again_in(watch), Some(watch));
+            let (_, sub) = heading(&[], &d, false, &s.unjudged, "12:00:05");
+            assert!(sub.contains("12:00:05"), "said with when: {sub}");
+        }
+        // left alone: judged once it has stayed the same that long
+        std::thread::sleep(watch);
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert!(s.unjudged.is_empty() && s.found.len() == 1 && s.found[0].result.is_ok(), "{s:?}");
         // a finished recording, however recent (the recovery just finished it, say): judged, nothing pending
         let d = folder("unjudged-finished");
         recording(&d.join("done.mp4")).finish().unwrap();
@@ -1773,10 +1855,12 @@ mod tests {
             vec![Unjudged::Recent { files: 1, soonest: Duration::from_secs(7) }],
             vec![Unjudged::Recent { files: 3, soonest: Duration::from_secs(2) }],
             vec![Unjudged::Changing { files: 1 }],
+            vec![Unjudged::Watching { files: 2, soonest: Duration::from_secs(6) }],
             vec![Unjudged::Unlooked { files: 2, why: "você não tem permissão para isso".into() }],
             vec![Unjudged::Recent { files: 1, soonest: Duration::from_secs(4) }, Unjudged::Changing { files: 2 }],
             vec![
                 Unjudged::Recent { files: 1, soonest: Duration::from_secs(4) },
+                Unjudged::Watching { files: 1, soonest: Duration::from_secs(9) },
                 Unjudged::Changing { files: 1 },
                 Unjudged::Unlooked { files: 1, why: "você não tem permissão para isso".into() },
             ],

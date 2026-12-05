@@ -321,7 +321,8 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   recuperação: o cartão diz que está procurando enquanto uma procura roda ou há outra na fila depois dela; cada procura
   diz também o que não julgou (o serviço gravando, começando, parando, terminando um arquivo ou sem responder; a pasta
   que não se lê; arquivos que ela lista mas não deixa olhar; um arquivo inacabado mudado há menos de 10 s, que pode
-  ainda estar sendo gravado; um com data depois de agora que mudou enquanto era observado), e o cartão só diz
+  ainda estar sendo gravado; um com data depois de agora (o relógio atrasado), observado de uma procura à seguinte
+  pelo relógio contínuo da máquina até ficar 10 s sem mudar, nunca dentro de uma procura, que volta logo), e o cartão só diz
   "nenhuma gravação interrompida" quando ela julgou tudo; senão diz cada motivo que falta, com a hora em que olha de
   novo, e olha exatamente então, enquanto o cartão está à vista (ou, depois de o serviço voltar, para trazer a
   pessoa); com uma procura em andamento e algo já achado, diz que ainda está olhando; o estado é o das próprias
