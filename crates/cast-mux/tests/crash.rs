@@ -276,8 +276,9 @@ fn an_interrupted_recording_is_finished_and_its_torn_tail_kept() {
 /// Ages are told by the folder's clock (a kept file's change time) and counted by ours: with ours 8 days ahead of the
 /// folder's (round 33: the critic's LD_PRELOAD moved only the process's clock, and a file unmarked in a scan went in the
 /// same scan; a network share whose server is a week behind does the same to every file), nothing goes, no mark comes
-/// off, and the page says it stays until removed by hand. Within the hour of each other they work as before: the mark
-/// comes off, and what is older than its time goes.
+/// off, what is set aside meanwhile is marked, and the page says what the cleaning does: a week from when both clocks
+/// are right (round 34: one decision for both; the page said one thing and the cleaning did another). Within the hour
+/// of each other they work as before: the mark comes off, and what is older than its time goes.
 #[test]
 fn a_folder_whose_clock_is_not_ours_ages_nothing() {
     use cast_mux::recover::{clean_kept, kept_for, with_clock_synced, with_wall_clock_moved, KeptFor, UNSYNCED};
@@ -294,19 +295,26 @@ fn a_folder_whose_clock_is_not_ours_ages_nothing() {
         for ahead in [8 * 24 * 3600, -(8 * 24 * 3600), 2 * 3600] {
             with_wall_clock_moved(ahead, || {
                 assert_eq!(clean_kept(&keep, week), 0, "{ahead} s apart");
-                assert_eq!(kept_for(&keep), KeptFor::ByHand, "{ahead} s apart");
+                assert_eq!(kept_for(&keep), KeptFor::OnceTheClockIsSet, "{ahead} s apart");
             });
             assert!(theirs.exists() && marked.exists(), "{ahead} s apart: something went, or a mark came off");
         }
-        // half an hour apart: they agree; nothing is a week old, the mark comes off
+        // set aside while they disagree: marked, as with our clock not set
+        let header = scratch("clocks-header.mp4");
+        drop(record_sound(&header, 0));
+        released(&header);
+        let moved = with_wall_clock_moved(8 * 24 * 3600, || cast_mux::recover::set_aside_if_nothing(&header, &keep, false)).unwrap().unwrap();
+        assert!(moved.to_string_lossy().ends_with(UNSYNCED), "{}", moved.display());
+        // half an hour apart: they agree; nothing is a week old, the marks come off
         with_wall_clock_moved(1800, || {
             assert_eq!(clean_kept(&keep, week), 0);
             assert_eq!(kept_for(&keep), KeptFor::Week);
         });
-        assert!(theirs.exists() && !marked.exists() && keep.join("marked.mp4.vazio").exists());
-        // and what is older than its time goes
+        assert!(theirs.exists() && !marked.exists() && keep.join("marked.mp4.vazio").exists() && !moved.exists());
+        // and what is older than its time goes (the one this process set aside marked too: unmarked, it ages from
+        // then, as with our clock set late)
         std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(clean_kept(&keep, Duration::from_millis(1)), 2);
+        assert_eq!(clean_kept(&keep, Duration::from_millis(1)), 3);
         assert!(!theirs.exists() && !keep.join("marked.mp4.vazio").exists());
     });
     let _ = std::fs::remove_dir_all(&keep);

@@ -614,7 +614,7 @@
   "PAUSED · the service is not answering…": "PAUSADO · o serviço não responde…",
   "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed).": "O serviço de gravação que não respondia foi parado. O que ele gravou está em {path} (a página Gravação o termina, se preciso).",
   "What went to “{dir}” stays there for 7 days.": "O que foi para “{dir}” fica lá por 7 dias.",
-  "What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).": "O que foi para “{dir}” fica lá por 7 dias, contados de quando o relógio estiver certo (agora não está).",
+  "What went to “{dir}” stays there for 7 days counted from when this computer's clock is set and agrees with the disk's (it does not now).": "O que foi para “{dir}” fica lá por 7 dias contados de quando o relógio deste computador estiver certo e concordar com o do disco (agora não está).",
   "What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).": "O que foi para “{dir}” fica lá até ser apagado à mão (neste disco a idade não dá para contar).",
   "Finished (the index was written again, nothing re-encoded): {names}.": "Consertados (o índice foi refeito, nada foi recodificado): {names}.",
   "Moved to “{dir}” (nothing was recorded in them): {names}.": "Movidos para “{dir}” (nada foi gravado neles): {names}.",

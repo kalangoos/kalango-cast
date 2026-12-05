@@ -392,7 +392,7 @@ fn footer(found: &[Found], kept_for: recover::KeptFor) -> String {
         parts.push(match kept_for {
             recover::KeptFor::Week => trf("What went to “{dir}” stays there for 7 days.", &[dir()]),
             recover::KeptFor::OnceTheClockIsSet => {
-                trf("What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).", &[dir()])
+                trf("What went to “{dir}” stays there for 7 days counted from when this computer's clock is set and agrees with the disk's (it does not now).", &[dir()])
             }
             recover::KeptFor::ByHand => {
                 trf("What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).", &[dir()])
@@ -1268,7 +1268,7 @@ mod tests {
         // how long what went there stays, as it does on that disk with that clock
         let set_aside = [make(2, 0)];
         let later =
-            trf("What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).", &[("dir", KEEP_DIR.to_string())]);
+            trf("What went to “{dir}” stays there for 7 days counted from when this computer's clock is set and agrees with the disk's (it does not now).", &[("dir", KEEP_DIR.to_string())]);
         let hand = trf(
             "What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).",
             &[("dir", KEEP_DIR.to_string())],

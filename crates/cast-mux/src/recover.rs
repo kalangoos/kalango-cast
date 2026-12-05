@@ -325,9 +325,9 @@ fn keep_folder(dir: &Path) -> io::Result<File> {
 }
 
 /// A new file in the keep folder (exclusive, mode 0600, never through a link); `name`, then `name.2`, `name.3`… (with
-/// [`UNSYNCED`] after `name` when the clock is not synchronized: its time then is not to be trusted).
+/// [`UNSYNCED`] after `name` when its time is not to be trusted: [`marked_now`]).
 fn create_kept(dir: &File, dir_path: &Path, name: &str) -> io::Result<(File, PathBuf)> {
-    let name = &format!("{name}{}", if clock_synced() { "" } else { UNSYNCED });
+    let name = &format!("{name}{}", if marked_now(dir_path) { UNSYNCED } else { "" });
     for n in 1..100 {
         let candidate = if n == 1 { name.to_string() } else { format!("{name}.{n}") };
         let c = CString::new(candidate.as_bytes()).map_err(|_| refuse(cast_core::tr("NUL in the file name")))?;
@@ -901,7 +901,7 @@ fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dy
     let name = format!(
         "{}.vazio{}",
         path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-        if clock_synced() { "" } else { UNSYNCED }
+        if marked_now(keep_dir) { UNSYNCED } else { "" }
     );
     let old = CString::new(path.as_os_str().as_bytes()).map_err(|_| refuse(cast_core::tr("NUL in the file name")))?;
     for n in 1..100 {
@@ -934,13 +934,35 @@ fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dy
 /// `*.vazio*` of this user).
 pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
     let now = wall_now();
-    // an age is told by the folder's clock (a file's change time) and counted by ours: only when the two agree (a
-    // network share whose server is a week behind would make every kept file a week old at once; round 33: with only
-    // the process's clock moved 8 days ahead, a file unmarked in a scan was removed in the same scan)
-    if !clocks_agree(keep_dir, now) {
+    // only as [`aging`] decides, the one decision the page says too (round 34: the page said "7 days from when the clock
+    // is set" while this followed another rule)
+    if aging(keep_dir, now) != KeptFor::Week {
         return 0;
     }
     clean_kept_at(keep_dir, max_age, now)
+}
+
+/// How what is in `keep_dir` is aged now: the one decision [`clean_kept`] acts on, [`kept_for`] says and the marks
+/// follow ([`marked_now`]). An age is told by the folder's clock (a file's change time) and counted by ours: on a disk
+/// without change times (vfat, exFAT, one whose type cannot be told) never ([`KeptFor::ByHand`]); with our clock not
+/// synchronized, or the folder's not agreeing with ours (a network share whose server is a week behind would make
+/// every kept file a week old at once; round 33: with only the process's clock moved 8 days ahead, a file unmarked in a
+/// scan was removed in the same scan), not now: what goes there meanwhile is marked, and ages from when both are right
+/// ([`KeptFor::OnceTheClockIsSet`]).
+fn aging(keep_dir: &Path, now: std::time::SystemTime) -> KeptFor {
+    if ages_untrusted(fs_type(keep_dir)) {
+        KeptFor::ByHand
+    } else if !clock_synced() || !clocks_agree(keep_dir, now) {
+        KeptFor::OnceTheClockIsSet
+    } else {
+        KeptFor::Week
+    }
+}
+
+/// Whether what goes into `keep_dir` now is marked [`UNSYNCED`] (its time is not to be trusted): with our clock not
+/// synchronized, or the folder's not agreeing with ours ([`aging`]'s reasons, also on a disk without change times).
+fn marked_now(keep_dir: &Path) -> bool {
+    !clock_synced() || !clocks_agree(keep_dir, wall_now())
 }
 
 thread_local! {
@@ -1072,20 +1094,16 @@ fn ages_untrusted(kind: Option<i64>) -> bool {
 pub enum KeptFor {
     /// Its age is told: removed after the week.
     Week,
-    /// The clock is not synchronized now: nothing goes by age until it is, and then a week from then.
+    /// Our clock is not synchronized now, or the folder's does not agree with ours: nothing goes by age until both are
+    /// right, and then a week from then (what goes there meanwhile is marked).
     OnceTheClockIsSet,
-    /// On this disk (vfat, exFAT, one that cannot be told, one whose clock is not ours) no age is told: it stays until
-    /// removed by hand.
+    /// On this disk (vfat, exFAT, one whose type cannot be told) no age is told: it stays until removed by hand.
     ByHand,
 }
 
-/// How long what goes to `keep_dir` stays there (what [`clean_kept`] does with it).
+/// How long what goes to `keep_dir` stays there: [`aging`], what [`clean_kept`] does with it.
 pub fn kept_for(keep_dir: &Path) -> KeptFor {
-    match kept_for_with(fs_type(keep_dir), clock_synced()) {
-        // (a folder whose clock is not ours: no age is told there)
-        KeptFor::Week if !clocks_agree(keep_dir, wall_now()) => KeptFor::ByHand,
-        k => k,
-    }
+    aging(keep_dir, wall_now())
 }
 
 /// [`kept_for`] with the filesystem's type and the clock's state given (the tests).
