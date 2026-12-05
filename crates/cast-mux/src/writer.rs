@@ -155,6 +155,16 @@ impl Drop for Publisher {
     }
 }
 
+/// For the tests: whether a writer's publisher has been given up (its writer dropped while it still had work).
+#[doc(hidden)]
+pub struct PublisherWatch(Arc<AtomicU8>);
+
+impl PublisherWatch {
+    pub fn given_up(&self) -> bool {
+        self.0.load(Ordering::Acquire) == GIVEN_UP
+    }
+}
+
 /// Publishers given up whose disk has not finished their syncs yet (the tests).
 #[doc(hidden)]
 pub fn abandoned_publishers() -> usize {
@@ -937,6 +947,12 @@ impl Writer {
     /// Fragments published (on disk; sound alone counts).
     pub fn fragments(&self) -> u32 {
         self.published.fragments.load(Ordering::Acquire)
+    }
+
+    /// For the tests: a watch on this writer's publisher (None without `sync`).
+    #[doc(hidden)]
+    pub fn publisher_watch(&self) -> Option<PublisherWatch> {
+        self.publisher.as_ref().map(|p| PublisherWatch(p.life.clone()))
     }
 
     /// For the tests: while the flag is set, this writer's syncs (off its thread) wait: a disk that does not finish.

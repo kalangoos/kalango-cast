@@ -3255,6 +3255,8 @@ mod tests {
         notified: Arc<Mutex<Vec<String>>>,
         /// While set, the writer's syncs wait (a disk that does not finish them).
         stuck: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+        /// At each notice: whether the writer had already been given up (its publisher dropped).
+        given_up_when_told: Arc<Mutex<Vec<bool>>>,
     }
 
     fn rig(open_dev_full: bool) -> Rig {
@@ -3268,6 +3270,8 @@ mod tests {
         let slot = file.clone();
         let stuck = Arc::new(Mutex::new(None));
         let stuck_slot = stuck.clone();
+        let watch: Arc<Mutex<Option<cast_mux::PublisherWatch>>> = Arc::new(Mutex::new(None));
+        let watch_slot = watch.clone();
         let open: Opener = Box::new(move |config| {
             let f = if open_dev_full {
                 std::fs::OpenOptions::new().write(true).open("/dev/full")?
@@ -3282,6 +3286,7 @@ mod tests {
             let w = Writer::from_file(f, config);
             if let Ok(w) = &w {
                 *stuck_slot.lock().unwrap() = Some(w.stuck_disk());
+                *watch_slot.lock().unwrap() = w.publisher_watch();
             }
             let _ = otx.send(());
             w
@@ -3289,9 +3294,14 @@ mod tests {
         let (c2, e2) = (counters.clone(), error.clone());
         let notified = Arc::new(Mutex::new(Vec::new()));
         let log = notified.clone();
-        let notify: FailNotify = Arc::new(move |e| log.lock().unwrap().push(e));
+        let given_up_when_told = Arc::new(Mutex::new(Vec::new()));
+        let given_up = given_up_when_told.clone();
+        let notify: FailNotify = Arc::new(move |e| {
+            given_up.lock().unwrap().push(watch.lock().unwrap().as_ref().is_some_and(cast_mux::PublisherWatch::given_up));
+            log.lock().unwrap().push(e)
+        });
         let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, e2, notify, MuxExtras::default()));
-        Rig { tx, mux, counters, error, file, opened, notified, stuck }
+        Rig { tx, mux, counters, error, file, opened, notified, stuck, given_up_when_told }
     }
 
     fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -3360,6 +3370,7 @@ mod tests {
         assert_eq!(told, why);
         assert!(stuck.load(Ordering::Acquire), "told while the disk still had the first fragment");
         assert_eq!(r.notified.lock().unwrap().len(), 1, "told once");
+        assert_eq!(*r.given_up_when_told.lock().unwrap(), [false], "told before anything of the writer went");
         assert!(r.counters.failed.load(Ordering::Acquire), "capture is told to stop");
         flood_must_not_block(r.tx.clone());
         r.tx.send(MuxMsg::Finish).unwrap();

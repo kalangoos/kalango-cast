@@ -33,11 +33,24 @@ fn a_stuck_disk_never_holds_anyone_and_never_piles_up_threads() {
         sync: true,
     };
     let mut sample = Vec::new();
-    let mut flags = Vec::new();
+    let mut flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> = Vec::new();
+    // (a drop that waits for the disk would wait forever here: a watchdog lets the disk come back after 5 s, so such a
+    // drop fails the test below instead of hanging it)
+    let all: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Default::default();
+    {
+        let all = all.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            for f in all.lock().unwrap().iter() {
+                f.store(false, Ordering::Release);
+            }
+        });
+    }
     for k in 0..16 {
         let mut w = Writer::create(&d.join(format!("{k}.mp4")), &config, true).unwrap();
         let stuck = w.stuck_disk();
         stuck.store(true, Ordering::Release);
+        all.lock().unwrap().push(stuck.clone());
         // a fragment for its publisher, whose sync never returns
         for (ms, key) in [(0u64, true), (2_100, true)] {
             let au = [&[0u8, 0, 0, 1, if key { 0x65 } else { 0x41 }][..], &[3u8; 40][..]].concat();

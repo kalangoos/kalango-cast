@@ -788,6 +788,8 @@ mod tests {
                 let mut f = std::fs::OpenOptions::new().append(true).open(&busy).unwrap();
                 while writing.load(std::sync::atomic::Ordering::Acquire) {
                     std::io::Write::write_all(&mut f, b"x").unwrap();
+                    // (its time kept after now, as with the clock behind: only watching tells it changes)
+                    f.set_modified(ahead).unwrap();
                     std::thread::sleep(Duration::from_millis(20));
                 }
             })
@@ -800,7 +802,15 @@ mod tests {
         assert_eq!(std::fs::read(&live).unwrap(), live_before, "the live one untouched");
         assert!(std::fs::read(&busy).unwrap().starts_with(&busy_before), "the one changing untouched");
         assert!(!finished(&busy));
-        drop(writer);
+        // a folder where the only file from the future is one a live recorder holds: nothing to watch, no wait (its
+        // lock says it is being written)
+        let alone = folder("future-live");
+        let other = recording(&alone.join("ao-vivo.mp4"));
+        set_ahead(&alone.join("ao-vivo.mp4"));
+        let t = std::time::Instant::now();
+        assert!(scan_and_finish_with(&alone, Engine::Idle, Duration::from_secs(30)).is_empty());
+        assert!(t.elapsed() < Duration::from_secs(20), "a file a live recorder writes is not watched: {:?}", t.elapsed());
+        drop((writer, other));
     }
 
     /// A busy engine (recording, starting, not answering): nothing is touched, not even an interrupted recording; idle,
