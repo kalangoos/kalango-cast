@@ -604,8 +604,8 @@ fn for_recording(mut params: Value, recording: &Option<(PathBuf, Option<u64>)>) 
 }
 
 pub fn page() -> gtk::Box {
-    // off until the person turns it on
-    let autonomy = Rc::new(Cell::new(starting_level()));
+    // the level in use: set only by `select` below, which also shows it (one source: what is shown is what is used)
+    let autonomy = Rc::new(Cell::new(Autonomy::Manual));
     let seg = hbox(2);
     seg.add_css_class("approve-seg");
     let mut opts: Vec<gtk::Button> = Vec::new();
@@ -616,9 +616,6 @@ pub fn page() -> gtk::Box {
         (Autonomy::Acts, tr("Acts within limits")),
     ] {
         let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
-        if a == starting_level() {
-            b.add_css_class("on");
-        }
         b.set_widget_name(&format!("{}", a as u8));
         seg.append(&b);
         opts.push(b);
@@ -633,6 +630,8 @@ pub fn page() -> gtk::Box {
             autonomy.set(level);
         })
     };
+    // off until the person turns it on
+    select(starting_level());
     let root = page_root(header(
         tr("AI Director"),
         tr("Watches and proposes. It acts alone only where you allow, and everything can be undone."),
@@ -1452,11 +1451,17 @@ mod tests {
             assert!(!log.exists(), "turned on twice: still never called ({:?})", std::fs::read_to_string(&log));
             // the page goes (nothing of it keeps listening or asking)
             drop(page);
-            // one with the command: turning it on asks it
+            // one with the command: the page still starts off (Manual picked, nothing asked while captions come); turning
+            // it on asks it
             let (marked, marked_log) = logging_agente(&dir, "integracao", true);
             // SAFETY: as above
             unsafe { std::env::set_var("KALANGO_AGENTE", &marked) };
             let page = super::page();
+            assert_eq!(picked(&page), vec![tr("Manual").to_string()], "Manual is the level picked at start");
+            assert!(page_text(&page).contains(off_note()), "off at start");
+            say(28, 12);
+            spin(3.0);
+            assert!(!marked_log.exists(), "off at start, with a kalango-agente that has the command too: never asked");
             press(&page, tr("Proposes"));
             spin(2.0);
             say(40, 12);
@@ -1671,6 +1676,23 @@ mod tests {
             None
         }
         find(page.upcast_ref(), label).expect(label).emit_clicked();
+    }
+
+    /// The labels of the level buttons shown as picked (the "on" class).
+    fn picked(page: &gtk::Box) -> Vec<String> {
+        fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
+            if let Some(b) = w.downcast_ref::<gtk::Button>().filter(|b| b.has_css_class("approve-opt") && b.has_css_class("on")) {
+                out.push(b.label().unwrap_or_default().to_string());
+            }
+            let mut c = w.first_child();
+            while let Some(x) = c {
+                walk(&x, out);
+                c = x.next_sibling();
+            }
+        }
+        let mut out = Vec::new();
+        walk(page.upcast_ref(), &mut out);
+        out
     }
 
     fn texts(w: &gtk::Widget, out: &mut Vec<String>) {
