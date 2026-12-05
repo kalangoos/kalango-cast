@@ -1034,6 +1034,20 @@ fn mux_thread(
                                 result = w.write_audio(track, &data, pts, FRAME_SAMPLES as u32);
                                 wrote_audio |= result.is_ok();
                             }
+                            // where any other sound goes: its ISO file and the replay too (round 34: sound that came
+                            // before the encoder opened went to the main file only, and the ISO file started up to
+                            // half a second later)
+                            if let Some(slot) = iso.get_mut(track) {
+                                if let Some(iw) = slot.as_mut() {
+                                    if let Err(e) = iw.write_audio(0, &data, pts, FRAME_SAMPLES as u32) {
+                                        note_iso_error(&error, &counters, e.to_string());
+                                        *slot = None;
+                                    }
+                                }
+                            }
+                            if let Some(ring) = replay.as_mut() {
+                                ring.push_audio(track, &data, pts);
+                            }
                             let _ = recycle_audio.send(data);
                         }
                         match result {
@@ -2388,6 +2402,60 @@ mod tests {
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].samples, 150, "every packet of the sound, in its own file");
         assert!(i.video().is_none());
+        assert!(counters.iso_error.lock().unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sound that comes before the encoder opens (a slow encoder, a pause at the start) reaches the ISO file as it reaches
+    /// the main one: the ISO file starts with the main file's sound, at the same time (round 34: it started half a
+    /// second later once).
+    #[test]
+    fn early_sound_reaches_the_iso_file_too() {
+        let dir = std::env::temp_dir().join(format!("cast-iso-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (main, iso) = (dir.join("a.mp4"), dir.join("a · ISO microphone.mp4"));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let m2 = main.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&m2, config, false));
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let counters = Arc::new(Counters::default());
+        let c2 = counters.clone();
+        let paths = vec![iso.clone()];
+        let mux = std::thread::spawn(move || {
+            mux_thread(
+                open,
+                audio,
+                rx,
+                rv,
+                ra,
+                c2,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_| {}),
+                MuxExtras { iso_paths: paths, ..MuxExtras::default() },
+            )
+        });
+        // half a second of sound before the encoder opens
+        for i in 0..25u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe, i as u8], pts_ns: i * 20_000_000 }).unwrap();
+        }
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 25..150u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe, i as u8], pts_ns: i * 20_000_000 }).unwrap();
+            if i % 2 == 0 {
+                tx.send(video(i * 20, i == 26)).unwrap();
+            }
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let (m, i) = (cast_mux::inspect::inspect_file(&main).unwrap(), cast_mux::inspect::inspect_file(&iso).unwrap());
+        let (ms, is) = (m.audio().next().unwrap().clone(), i.audio().next().unwrap().clone());
+        assert_eq!(is.samples, 150, "every packet of the sound in the ISO file, the early ones too");
+        assert_eq!(is.samples, ms.samples, "as many as in the main file");
+        assert_eq!(is.first_ticks, Some(0), "from the recording's start");
+        assert_eq!(is.end_ticks, ms.end_ticks, "ending where the main file's sound ends");
         assert!(counters.iso_error.lock().unwrap().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
