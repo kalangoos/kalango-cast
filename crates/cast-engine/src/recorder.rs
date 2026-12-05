@@ -258,19 +258,25 @@ impl MarkerBook {
         Ok(n)
     }
 
-    fn add(&self, m: cast_core::markers::Marker) -> Result<(), String> {
+    /// Adds `m` in memory: the list to save (None: not to be saved yet, the recording not at its name).
+    fn push(&self, m: cast_core::markers::Marker) -> Result<Option<Vec<cast_core::markers::Marker>>, String> {
         use cast_core::markers::MAX_MARKERS;
-        let all = {
-            let mut st = lock(&self.state);
-            if st.0.len() >= MAX_MARKERS {
-                return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
-            }
-            st.0.push(m);
-            if !st.1 {
-                return Ok(());
-            }
-            st.0.clone()
-        };
+        let mut st = lock(&self.state);
+        if st.0.len() >= MAX_MARKERS {
+            return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
+        }
+        st.0.push(m);
+        Ok(st.1.then(|| st.0.clone()))
+    }
+
+    /// [`MarkerBook::push`], then [`MarkerBook::save`].
+    #[cfg(test)]
+    fn add(&self, m: cast_core::markers::Marker) -> Result<(), String> {
+        self.push(m)?.map_or(Ok(()), |all| self.save(all))
+    }
+
+    /// Hands `all` to the writer and waits a while for it: what writing it said, if it is done by then.
+    fn save(&self, all: Vec<cast_core::markers::Marker>) -> Result<(), String> {
         let n = self.send(all)?;
         // what writing it said, if it is done in a moment; otherwise it is kept and written when the disk finishes
         let g = lock(&self.written.0);
@@ -345,8 +351,6 @@ enum MuxMsg {
         data: Vec<u8>,
         pts_ns: u64,
     },
-    /// A copy of the replay buffer, with the file's configuration (None without a buffer or before the video track).
-    Replay(Sender<Option<(cast_mux::Config, Vec<crate::replay::Sample>)>>),
     /// The media time the recording was stopped at (the last picture lasts until it).
     EndAt(u64),
     Finish,
@@ -516,6 +520,8 @@ pub struct Recorder {
     replacement: Option<PathBuf>,
     /// Set when it stops ([`MuxExtras::released`]).
     released: Arc<AtomicBool>,
+    /// The replay buffer (with `replay_s`).
+    replay: Option<SharedReplay>,
 }
 
 struct VideoState {
@@ -858,7 +864,7 @@ impl Starting {
 /// one replaces once it has frames (temporary path, final path).
 #[derive(Default)]
 struct MuxExtras {
-    replay: Option<crate::replay::Ring>,
+    replay: Option<SharedReplay>,
     iso_paths: Vec<PathBuf>,
     swap: Option<(PathBuf, PathBuf)>,
     markers: Option<Arc<MarkerBook>>,
@@ -886,6 +892,23 @@ struct MuxExtras {
 #[cfg(test)]
 type OnWriter = Arc<dyn Fn(&Writer) + Send + Sync>;
 
+/// The replay buffer: the mux fills it, a clip copies it. It lives in memory, shared: a copy never waits for the mux,
+/// which may be held by its disk (round 35: a clip asked on a stuck disk waited 5 s for the mux under the daemon's
+/// lock, and then said, falsely, that the buffer was empty). The file's configuration is there once its video track is
+/// known.
+pub(crate) struct Replay {
+    ring: crate::replay::Ring,
+    config: Option<cast_mux::Config>,
+}
+
+pub(crate) type SharedReplay = Arc<Mutex<Replay>>;
+
+impl Replay {
+    pub(crate) fn shared(ring: crate::replay::Ring) -> SharedReplay {
+        Arc::new(Mutex::new(Replay { ring, config: None }))
+    }
+}
+
 /// The media time now, None while paused.
 type MediaNow = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
@@ -897,7 +920,7 @@ fn recording_media_now(clock: MediaClock, pauses: Arc<Pauses>) -> MediaNow {
 
 /// What a recording's mux is given besides its file and channels.
 fn recording_extras(
-    replay: Option<crate::replay::Ring>,
+    replay: Option<SharedReplay>,
     iso_paths: Vec<PathBuf>,
     swap: Option<(PathBuf, PathBuf)>,
     markers: Arc<MarkerBook>,
@@ -942,7 +965,7 @@ fn mux_thread(
     let (fail_after_packets, mut packets_in) = (extras.fail_after_packets, 0u32);
     #[cfg(test)]
     let on_iso = extras.on_iso.clone();
-    let MuxExtras { mut replay, iso_paths, mut swap, markers, placeable, media_now, released, .. } = extras;
+    let MuxExtras { replay, iso_paths, mut swap, markers, placeable, media_now, released, .. } = extras;
     let release = |w: &Writer| {
         if let Some(r) = &released {
             w.released_by(r.clone());
@@ -960,8 +983,6 @@ fn mux_thread(
     // ISO files that replace old ones (temporary, final), put in place with the main file
     let mut iso_swaps: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut open = Some(open);
-    // the file's configuration, for the replay clips
-    let mut file_config: Option<cast_mux::Config> = None;
     let mut writer: Option<Writer> = None;
     let mut failure: Option<String> = None;
     // audio that comes before the video track is known (the encoder opens on the first format)
@@ -1003,16 +1024,16 @@ fn mux_thread(
                     let _ = recycle_audio.send(data);
                 }
                 MuxMsg::Start(_) => {}
-                MuxMsg::Replay(reply) => {
-                    let _ = reply.send(None);
-                }
             }
             continue;
         }
         match msg {
             MuxMsg::Start(video) => {
                 let config = cast_mux::Config { video: Some(video), audio: audio.clone(), fragment_ns: KEYFRAME_NS, sync: true };
-                file_config = Some(config.clone());
+                // (for the replay clips: written at once, no sync of each fragment)
+                if let Some(r) = &replay {
+                    lock(r).config = Some(cast_mux::Config { sync: false, ..config.clone() });
+                }
                 for (i, p) in iso_paths.iter().enumerate() {
                     let Some(track) = audio.get(i) else { break };
                     let c = cast_mux::Config { video: None, audio: vec![track.clone()], fragment_ns: KEYFRAME_NS, sync: true };
@@ -1069,8 +1090,8 @@ fn mux_thread(
                                     }
                                 }
                             }
-                            if let Some(ring) = replay.as_mut() {
-                                ring.push_audio(track, &data, pts);
+                            if let Some(r) = &replay {
+                                lock(r).ring.push_audio(track, &data, pts);
                             }
                             let _ = recycle_audio.send(data);
                         }
@@ -1110,9 +1131,10 @@ fn mux_thread(
                         }
                         Err(e) => fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify),
                     }
-                    if let Some(ring) = replay.as_mut() {
-                        ring.push_video(&data, pts_ns, key);
-                        counters.replay_ms.store((ring.held_s() * 1000.0) as u64, Ordering::Relaxed);
+                    if let Some(r) = &replay {
+                        let mut r = lock(r);
+                        r.ring.push_video(&data, pts_ns, key);
+                        counters.replay_ms.store((r.ring.held_s() * 1000.0) as u64, Ordering::Relaxed);
                     }
                 }
                 let _ = recycle_video.send(data);
@@ -1136,8 +1158,8 @@ fn mux_thread(
                             fail_mux("injected write failure".into(), &mut failure, &error, &counters, &mut writer, &*notify);
                         }
                     }
-                    if let Some(ring) = replay.as_mut() {
-                        ring.push_audio(track, &data, pts_ns);
+                    if let Some(r) = &replay {
+                        lock(r).ring.push_audio(track, &data, pts_ns);
                     }
                     if let Some(slot) = iso.get_mut(track) {
                         if let Some(w) = slot.as_mut() {
@@ -1156,13 +1178,6 @@ fn mux_thread(
                     let _ = recycle_audio.send(data);
                 }
             },
-            MuxMsg::Replay(reply) => {
-                let snap = match (&replay, &file_config) {
-                    (Some(ring), Some(c)) => Some((cast_mux::Config { sync: false, ..c.clone() }, ring.snapshot())),
-                    _ => None,
-                };
-                let _ = reply.send(snap);
-            }
             MuxMsg::EndAt(ns) => {
                 if let Some(w) = writer.as_mut() {
                     w.end_at(ns);
@@ -1504,10 +1519,11 @@ impl Recorder {
         let swap = replacement.clone().map(|tmp| (tmp, options.path.clone()));
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(512);
         // the replay buffer, sized from the window and the bitrate (allocated once, here)
-        let ring = (options.replay_s > 0).then(|| {
+        let replay = (options.replay_s > 0).then(|| {
             let kbps = if options.bitrate_kbps > 0 { options.bitrate_kbps } else { 12_000 };
-            crate::replay::Ring::new(options.replay_s, crate::replay::Ring::bytes_for(options.replay_s, kbps))
+            Replay::shared(crate::replay::Ring::new(options.replay_s, crate::replay::Ring::bytes_for(options.replay_s, kbps)))
         });
+        let ring = replay.clone();
         let (video_pool, recycle_video) = Pool::new(256 << 10);
         let (audio_pool, recycle_audio) = Pool::new(2 << 10);
         let c2 = counters.clone();
@@ -1621,6 +1637,7 @@ impl Recorder {
             audio_tracks: if audio.is_some() { targets.len() as u32 } else { 0 },
             placeable,
             released,
+            replay,
             captures: captures_of(&targets, audio.is_some()),
             options,
             counters,
@@ -1669,27 +1686,18 @@ impl Recorder {
         if self.options.replay_s == 0 {
             return Err(tr("This recording has no replay buffer").into());
         }
-        let (tx, rx) = mpsc::channel();
-        let mut msg = Some(MuxMsg::Replay(tx));
-        // the queue may be full for a moment: a few short tries, never blocking the caller for long
-        for _ in 0..50 {
-            match self.mux_tx.try_send(msg.take().expect("message")) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(m)) => {
-                    msg = Some(m);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => return Err(tr("The recording has ended").into()),
+        // copied from memory, whatever the mux is doing (held by its disk, even): never waits for it (round 35)
+        let (config, samples) = match &self.replay {
+            Some(r) => {
+                let r = lock(r);
+                (r.config.clone(), r.ring.snapshot())
             }
-        }
-        if msg.is_some() {
-            return Err(tr("The recording is busy: try again").into());
-        }
-        let (config, samples) =
-            rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten().ok_or_else(|| tr("The replay buffer is empty").to_string())?;
-        if samples.is_empty() {
+            None => (None, Vec::new()),
+        };
+        // (truly empty: no picture yet, or nothing kept)
+        let Some(config) = config.filter(|_| !samples.is_empty()) else {
             return Err(tr("The replay buffer is empty").into());
-        }
+        };
         let stem = self.options.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let at = cast_core::markers::clock(self.media_s()).replace(':', "-");
         let mut path = self.options.path.with_file_name(format!("{stem} · replay {at}.mp4"));
@@ -1707,13 +1715,15 @@ impl Recorder {
     }
 
     /// Marks this moment (media time) with `label`; the markers file next to the recording is written again.
-    pub fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
+    /// The marker of this moment (in memory at once) and what saves it ([`crate::rpc::Saving`]: run with no lock held).
+    pub fn mark(&self, label: &str) -> Result<(cast_core::markers::Marker, crate::rpc::Saving), String> {
         use cast_core::markers::Marker;
         let m = Marker { at_s: self.media_s(), label: label.to_string() };
         // the markers carry the recording's identity (its inode): an old recording's markers, left at the same name,
         // are not shown as this one's; a replacement's are written once it is in place
-        self.markers.add(m.clone())?;
-        Ok(m)
+        let all = self.markers.push(m.clone())?;
+        let book = self.markers.clone();
+        Ok((m, Box::new(move || all.map_or(Ok(()), |all| book.save(all)))))
     }
 
     pub fn status(&self) -> Status {
@@ -2345,37 +2355,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The mux fills the replay buffer, which lives in memory: a copy is taken from it at any time, never through the
+    /// mux, so a mux held by a stuck disk (its publisher's queue full, round 35) does not hold the copy back, nor makes
+    /// it look empty.
     #[test]
-    fn the_writer_keeps_a_replay_and_hands_out_a_copy() {
+    fn the_writer_keeps_a_replay_copied_from_memory_even_when_its_disk_is_stuck() {
+        let dir = std::env::temp_dir().join(format!("cast-replay-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
         let (rv, _) = mpsc::channel();
         let (ra, _) = mpsc::channel();
-        let open: Opener = Box::new(|config| {
-            // SAFETY: memfd_create with a static NUL-terminated name; the fd is owned by the File made from it.
-            let fd = unsafe { libc::memfd_create(c"cast-replay".as_ptr(), 0) };
-            assert!(fd >= 0);
-            // SAFETY: fd is a fresh valid descriptor nothing else owns.
-            Writer::from_file(unsafe { std::fs::File::from_raw_fd(fd) }, config)
+        let stuck: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+        let (p2, s2) = (path.clone(), stuck.clone());
+        let open: Opener = Box::new(move |config| {
+            let w = Writer::create(&p2, config, false)?;
+            w.stuck_disk().store(true, Ordering::SeqCst);
+            *s2.lock().unwrap() = Some(w.stuck_disk());
+            Ok(w)
         });
         let counters = Arc::new(Counters::default());
         let c2 = counters.clone();
-        let ring = Some(crate::replay::Ring::new(10, 1 << 20));
+        let replay = Replay::shared(crate::replay::Ring::new(30, 64 << 20));
+        let r2 = replay.clone();
         let mux = std::thread::spawn(move || {
-            mux_thread(open, vec![], rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras { replay: ring, ..MuxExtras::default() })
+            mux_thread(
+                open,
+                vec![],
+                rx,
+                rv,
+                ra,
+                c2,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_| {}),
+                MuxExtras { replay: Some(r2), ..MuxExtras::default() },
+            )
         });
         tx.send(MuxMsg::Start(track())).unwrap();
-        for i in 0..10 {
-            tx.send(video(1000 + i * 100, i % 5 == 0)).unwrap();
+        // 12 s of frames, a keyframe every 2 s: fragments pile up behind the stuck disk until the mux is held
+        let feeder = std::thread::spawn(move || {
+            for i in 0..360u64 {
+                if tx.send(video(i * 33, i % 60 == 0)).is_err() {
+                    break;
+                }
+            }
+            tx
+        });
+        let end = Instant::now() + Duration::from_secs(10);
+        // (the buffer grows until the mux is held: then it stays)
+        let mut last = (0, Instant::now());
+        while Instant::now() < end {
+            let now = counters.replay_ms.load(Ordering::Relaxed);
+            if now != last.0 {
+                last = (now, Instant::now());
+            } else if now >= 2_000 && last.1.elapsed() > Duration::from_millis(500) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        let (rtx, rrx) = mpsc::channel();
-        tx.send(MuxMsg::Replay(rtx)).unwrap();
-        let (config, samples) = rrx.recv_timeout(Duration::from_secs(5)).unwrap().expect("a copy");
+        assert!(!feeder.is_finished(), "the mux is held by its disk (the frames wait in its queue)");
+        let t0 = Instant::now();
+        let (config, samples) = {
+            let r = lock(&replay);
+            (r.config.clone().expect("the file's configuration"), r.ring.snapshot())
+        };
+        assert!(t0.elapsed() < Duration::from_millis(200), "the copy waited {:?}", t0.elapsed());
         assert!(!config.sync, "a clip is written without syncing each fragment");
-        assert_eq!(samples.len(), 10);
-        assert!(matches!(samples[0], crate::replay::Sample::Video { pts_ns: 0, key: true, .. }), "from zero, on a keyframe");
-        assert!(counters.replay_ms.load(Ordering::Relaxed) >= 800);
+        assert!(samples.len() > 100, "a buffer that is not empty: {}", samples.len());
+        assert!(matches!(samples[0], crate::replay::Sample::Video { key: true, .. }), "from a keyframe");
+        // the disk comes back: everything goes on
+        stuck.lock().unwrap().as_ref().unwrap().store(false, Ordering::SeqCst);
+        let tx = feeder.join().unwrap();
         tx.send(MuxMsg::Finish).unwrap();
         assert!(mux.join().unwrap().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

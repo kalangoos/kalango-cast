@@ -473,6 +473,16 @@ pub enum Event {
         path: String,
         error: String,
     },
+    /// A replay clip is finished (on disk): how long it plays, in milliseconds.
+    ReplaySaved {
+        path: String,
+        duration_ms: u64,
+    },
+    /// A replay clip could not be finished.
+    ReplayFailed {
+        path: String,
+        error: String,
+    },
 }
 
 /// The short facts of a request, which the window keeps in view on lines of their own whatever the length of the rest:
@@ -656,7 +666,11 @@ fn default_start(o: RecordOptions, notify: FailNotify) -> Result<Box<dyn Running
 /// consistent before it can fail.
 use crate::stats::lock;
 
-/// A recording the daemon holds: a real [`Recorder`], or a stand-in in tests.
+/// What saves a marker (run with no lock of the daemon held).
+pub type Saving = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// A recording the daemon holds: a real [`Recorder`], or a stand-in in tests. Nothing of it is called with the
+/// daemon's lock held that may wait for the mux or the disk (round 35).
 pub trait Running: Send {
     fn status(&self) -> Status;
     /// What stops the capture, leaving the writer to `stop` (a recording that failed). It is called without the
@@ -670,7 +684,9 @@ pub trait Running: Send {
     /// The start is published (running): a replacement may now take the old recording's place.
     fn published(&self) {}
     /// Marks this moment of the recording.
-    fn mark(&self, _label: &str) -> Result<cast_core::markers::Marker, String> {
+    /// Marks this moment: the marker (taken now, under the daemon's lock), and what saves it, to run with no lock held:
+    /// it may wait a while for the disk (round 35: a mark waited under the lock, and every call with it).
+    fn mark(&self, _label: &str) -> Result<(cast_core::markers::Marker, Saving), String> {
         Err(tr("This recording does not take markers").into())
     }
     /// Pauses (`true`) or resumes (`false`) the recording.
@@ -700,7 +716,7 @@ impl Running for Recorder {
     fn published(&self) {
         Recorder::publish(self)
     }
-    fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
+    fn mark(&self, label: &str) -> Result<(cast_core::markers::Marker, Saving), String> {
         Recorder::mark(self, label)
     }
     fn set_paused(&self, paused: bool) -> Result<(), String> {
@@ -754,7 +770,12 @@ struct FinishingRec {
     /// The failure it ended with (a recording that failed), said while it is finished.
     error: Option<String>,
     done: Arc<Done>,
+    /// A replay clip (not a recording).
+    clip: bool,
 }
+
+/// What finishes a file (a recording's stop, a clip's writing).
+type Finishing = Box<dyn FnOnce() -> Result<(cast_mux::Summary, Status), String> + Send>;
 
 /// What a recording's finish ended with, for whoever waits on it.
 #[derive(Default)]
@@ -782,6 +803,8 @@ enum Tell {
     Failed { error: String },
     /// Nobody (the person was told already).
     Nobody,
+    /// A replay clip: `replay_saved` (with its length) or `replay_failed`.
+    Clip,
 }
 
 /// How long `record.stop` waits for the file to be finished before it answers that it is being finished on disk (a
@@ -937,18 +960,24 @@ impl Core {
     /// returned [`Done`] wakes.
     fn finish_off(self: &Arc<Self>, id: u64, rec: Box<dyn Running>, tell: Tell) -> Arc<Done> {
         let path = rec.status().path;
+        self.finish_with(id, path, tell, Box::new(move || rec.stop()))
+    }
+
+    /// Finishes `path` with `work` on a thread of its own, listed in [`Core::finishing`] until it ends (a recording's
+    /// file, or a replay clip: no call waits on the disk), then `tell` is told.
+    fn finish_with(self: &Arc<Self>, id: u64, path: String, tell: Tell, work: Finishing) -> Arc<Done> {
         let error = match &tell {
             Tell::Failed { error } => Some(error.clone()),
             _ => None,
         };
         let done = Arc::new(Done::default());
-        lock(&self.finishing).push(FinishingRec { id, path: path.clone(), error, done: done.clone() });
+        lock(&self.finishing).push(FinishingRec { id, path: path.clone(), error, done: done.clone(), clip: matches!(tell, Tell::Clip) });
         let (me, d2) = (self.clone(), done.clone());
         let failed = matches!(tell, Tell::Failed { .. });
         let work = move || {
             // a panic while finishing is the recording's failure (one that failed keeps its first reason), never a
             // recording listed for good
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || rec.stop()))
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                 .unwrap_or_else(|p| Err(if failed { String::new() } else { cast_capture::guard::panic_text(&*p) }));
             me.finished(id, path, tell, r, &d2);
         };
@@ -987,6 +1016,13 @@ impl Core {
                 r
             }
             Tell::Nobody => r,
+            Tell::Clip => {
+                match &r {
+                    Ok((summary, _)) => self.emit(Event::ReplaySaved { path, duration_ms: summary.duration_ns / 1_000_000 }),
+                    Err(e) => self.emit(Event::ReplayFailed { path, error: e.clone() }),
+                };
+                r
+            }
         };
         *lock(&done.result) = Some(r);
         done.ended.notify_all();
@@ -1000,9 +1036,10 @@ impl Core {
         (!list.is_empty()).then(|| {
             Value::Array(
                 list.iter()
-                    .map(|f| match &f.error {
-                        Some(e) => json!({"path": f.path, "error": e}),
-                        None => json!({"path": f.path}),
+                    .map(|f| match (&f.error, f.clip) {
+                        (Some(e), _) => json!({"path": f.path, "error": e}),
+                        (None, true) => json!({"path": f.path, "clip": true}),
+                        (None, false) => json!({"path": f.path}),
                     })
                     .collect(),
             )
@@ -1115,6 +1152,9 @@ pub struct Daemon {
     /// Test seam: how long the daemon's end waits for files being finished (None: [`SHUTDOWN_WAIT`]).
     #[cfg(test)]
     shutdown_wait: Option<Duration>,
+    /// Test seam: while set, a clip's writing does not end (its disk does not finish anything).
+    #[cfg(test)]
+    clip_stuck: Option<Arc<AtomicBool>>,
     /// Where the list of sources comes from (the compositor by default; tests plug a fixed list in).
     sources: Option<SourceList>,
     /// Where the list of sound devices comes from (PipeWire by default; tests plug a fixed list in).
@@ -1581,6 +1621,8 @@ fn event_json(e: &Event) -> Value {
         Event::RecordingStopped { path, duration_ms } => {
             json!({"type": "recording_stopped", "path": path, "duration_s": *duration_ms as f64 / 1000.0})
         }
+        Event::ReplaySaved { path, duration_ms } => json!({"type": "replay_saved", "path": path, "duration_s": *duration_ms as f64 / 1000.0}),
+        Event::ReplayFailed { path, error } => json!({"type": "replay_failed", "path": path, "error": error}),
         Event::RecordingFailed { path, error } => json!({"type": "recording_failed", "path": path, "error": error}),
     }
 }
@@ -2441,18 +2483,21 @@ impl Daemon {
                     }
                     Some(_) => return Err((-32602, format!("label: {}", tr("expected text")))),
                 };
-                let slot = lock(&self.core.slot);
-                self.may_control(&slot, ctx, exe.as_ref())?;
-                match &*slot {
-                    Slot::Running { rec, .. } => {
-                        let m = rec.mark(&label).map_err(app)?;
-                        Ok(json!({"at_s": m.at_s, "label": m.label}))
+                // the marker is taken with the lock; it is saved without it (that may wait a while for the disk)
+                let (m, save) = {
+                    let slot = lock(&self.core.slot);
+                    self.may_control(&slot, ctx, exe.as_ref())?;
+                    match &*slot {
+                        Slot::Running { rec, .. } => rec.mark(&label).map_err(app)?,
+                        _ => return Err(app(tr("No recording is running").into())),
                     }
-                    _ => Err(app(tr("No recording is running").into())),
-                }
+                };
+                save().map_err(app)?;
+                Ok(json!({"at_s": m.at_s, "label": m.label}))
             }
             "record.replay" => {
-                // the copy is taken under the lock; the clip is written after it (status and stop keep answering)
+                // the copy is taken under the lock, from memory (never the mux, which a stuck disk may hold: round
+                // 35); the clip is written after it, with no lock held
                 let (config, samples, path) = {
                     let slot = lock(&self.core.slot);
                     self.may_control(&slot, ctx, exe.as_ref())?;
@@ -2461,22 +2506,27 @@ impl Daemon {
                         _ => return Err(app(tr("No recording is running").into())),
                     }
                 };
-                // written on a thread of its own: the answer waits a while for it, never for a disk that does not
-                // finish (round 34); a clip still being written is said so, and is on disk when the disk finishes
-                let (tx, rx) = std::sync::mpsc::channel();
-                let p2 = path.clone();
-                std::thread::Builder::new()
-                    .name("cast-clip".into())
-                    .spawn(move || {
-                        let _ = tx.send(crate::replay::write_clip(&p2, &config, &samples));
-                    })
-                    .map_err(|e| app(format!("{}: {e}", tr("The clip could not be saved"))))?;
-                match rx.recv_timeout(STOP_ANSWER_WAIT) {
-                    Ok(Ok(summary)) => {
-                        Ok(json!({"path": path.display().to_string(), "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
+                // written on a thread of its own and listed as being finished, like a recording's file: the answer
+                // waits a while for it, never for a disk that does not finish; a clip still being written is said so,
+                // and `replay_saved` or `replay_failed` says when it ends
+                let shown = path.display().to_string();
+                let id = self.core.next_id.fetch_add(1, Ordering::AcqRel) + 1;
+                #[cfg(test)]
+                let stuck = self.clip_stuck.clone();
+                let write: Finishing = Box::new(move || {
+                    #[cfg(test)]
+                    while stuck.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+                        std::thread::sleep(Duration::from_millis(5));
                     }
-                    Ok(Err(e)) => Err(app(format!("{}: {e}", tr("The clip could not be saved")))),
-                    Err(_) => Ok(json!({"path": path.display().to_string(), "finishing": true})),
+                    crate::replay::write_clip(&path, &config, &samples)
+                        .map(|summary| (summary, Status::default()))
+                        .map_err(|e| format!("{}: {e}", tr("The clip could not be saved")))
+                });
+                let done = self.core.finish_with(id, shown.clone(), Tell::Clip, write);
+                match done.wait(STOP_ANSWER_WAIT) {
+                    Some(Ok((summary, _))) => Ok(json!({"path": shown, "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes})),
+                    Some(Err(e)) => Err(app(e)),
+                    None => Ok(json!({"path": shown, "finishing": true})),
                 }
             }
             "record.pause" | "record.resume" => {
@@ -2929,6 +2979,11 @@ mod tests {
         published: Arc<AtomicUsize>,
         /// While set, its stop does not end (its disk does not finish anything).
         stuck: Option<Arc<AtomicBool>>,
+        /// How long saving a marker takes (its disk), and what it says when it fails.
+        mark_takes: Duration,
+        mark_fails: Option<String>,
+        /// Its replay buffer's copy, and where its clip goes.
+        replay: Option<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf)>,
     }
 
     impl Running for Fake {
@@ -2968,10 +3023,18 @@ mod tests {
             }
             Ok(())
         }
-        fn mark(&self, label: &str) -> Result<cast_core::markers::Marker, String> {
+        fn mark(&self, label: &str) -> Result<(cast_core::markers::Marker, Saving), String> {
             let mut m = self.marks.lock().unwrap();
             m.push(label.to_string());
-            Ok(cast_core::markers::Marker { at_s: m.len() as f64, label: label.to_string() })
+            let (takes, fails) = (self.mark_takes, self.mark_fails.clone());
+            let save: Saving = Box::new(move || {
+                std::thread::sleep(takes);
+                fails.map_or(Ok(()), Err)
+            });
+            Ok((cast_core::markers::Marker { at_s: m.len() as f64, label: label.to_string() }, save))
+        }
+        fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+            self.replay.clone().ok_or_else(|| tr("This recording has no replay buffer").into())
         }
     }
 
@@ -3325,6 +3388,88 @@ mod tests {
         d.shutdown();
         assert!(t0.elapsed() < Duration::from_secs(2), "the end waited {:?}", t0.elapsed());
         stuck_d.store(false, Ordering::SeqCst);
+    }
+
+    /// A replay buffer's copy for a fake recording: two seconds of frames, its clip in `dir`.
+    fn a_replay(dir: &Path) -> (cast_mux::Config, Vec<crate::replay::Sample>, PathBuf) {
+        const PARAMS: &[u8] =
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let video =
+            cast_mux::VideoTrack { codec: cast_core::VideoCodec::H264, width: 640, height: 360, config: cast_mux::avc::avcc(PARAMS).unwrap() };
+        let config = cast_mux::Config { video: Some(video), audio: vec![], fragment_ns: 2_000_000_000, sync: false };
+        let samples = (0..60u64)
+            .map(|i| crate::replay::Sample::Video {
+                data: vec![0, 0, 0, 4, if i == 0 { 0x65 } else { 0x41 }, 1, 2, 3],
+                pts_ns: i * 33_333_333,
+                key: i == 0,
+            })
+            .collect();
+        (config, samples, dir.join("a · replay 00-00-02.mp4"))
+    }
+
+    /// No call waits on the recorder or the disk while another one is under way (round 35: with the disk stuck, a
+    /// replay held the daemon's lock 5 s waiting for the mux, said "the buffer is empty", and status, mark and stop
+    /// waited behind it). With a clip's disk stuck: the replay answers within its bound that the clip is being finished
+    /// (listed as such); a status, a mark, a stop and a start elsewhere asked meanwhile answer within theirs; a mark
+    /// whose save waits on its disk holds no other call; and when the disk comes back, `replay_saved` says the clip
+    /// ended, with its length.
+    #[test]
+    fn no_call_waits_behind_a_replay_or_a_mark_on_a_stuck_disk() {
+        let quick = Duration::from_millis(500);
+        let dir = std::env::temp_dir().join(format!("cast-rpc-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let clip = replay.2.display().to_string();
+        let fakes = vec![
+            Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), mark_takes: Duration::from_millis(1500), ..Fake::default() },
+            Fake { path: "/other/b.mp4".into(), ..Fake::default() },
+        ];
+        let (d, log, _out) = daemon_of(fakes);
+        let mut d = Arc::try_unwrap(d).ok().expect("one owner");
+        let stuck = Arc::new(AtomicBool::new(true));
+        d.clip_stuck = Some(stuck.clone());
+        let d = Arc::new(d);
+        let timed = |d: &Arc<Daemon>, method: &str, params: Value, within: Duration| {
+            let t0 = Instant::now();
+            let r = call(d, method, params);
+            assert!(t0.elapsed() < within, "{method} took {:?}: {r}", t0.elapsed());
+            r
+        };
+        assert!(timed(&d, "record.start", start_params(&dir.join("a.mp4")), quick).get("result").is_some());
+        // a mark whose save waits on its disk: nothing waits behind it
+        let d2 = d.clone();
+        let marking = std::thread::spawn(move || call(&d2, "record.mark", json!({"label": "x"})));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(timed(&d, "record.status", json!({}), quick)["result"]["path"], dir.join("a.mp4").display().to_string());
+        assert_eq!(marking.join().unwrap()["result"]["label"], "x");
+        // a replay on the stuck disk, and every other call while it is under way
+        let d3 = d.clone();
+        let replaying = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            (call(&d3, "record.replay", json!({})), t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let st = timed(&d, "record.status", json!({}), quick);
+        assert_eq!(st["result"]["finishing"], json!([{"path": clip, "clip": true}]), "{st}");
+        assert!(timed(&d, "record.mark", json!({"label": "y"}), Duration::from_secs(2)).get("result").is_some());
+        assert!(timed(&d, "record.stop", json!({}), quick).get("result").is_some(), "the stop waits for nothing of the clip");
+        assert!(timed(&d, "record.start", start_params(Path::new("/other/b.mp4")), quick).get("result").is_some());
+        let (r, took) = replaying.join().unwrap();
+        assert!(took < STOP_ANSWER_WAIT + Duration::from_secs(1), "the replay took {took:?}");
+        assert_eq!((r["result"]["finishing"].clone(), r["result"]["path"].clone()), (json!(true), json!(clip)), "said truly: being finished: {r}");
+        // the disk comes back: the clip is told saved, with its length, and leaves the list
+        stuck.store(false, Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(5);
+        let saved =
+            || log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplaySaved { path, duration_ms } if *path == clip && *duration_ms >= 1900));
+        while !saved() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saved(), "{:?}", log.lock().unwrap());
+        assert!(call(&d, "record.status", json!({}))["result"].get("finishing").is_none());
+        assert!(cast_mux::inspect::inspect_file(Path::new(&clip)).is_ok_and(|i| !i.is_unfinished()), "the clip finished");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The event goes out while the finish is still listed (a SIGTERM waiting on what is being finished sees it
