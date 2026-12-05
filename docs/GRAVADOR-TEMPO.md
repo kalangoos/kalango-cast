@@ -107,7 +107,8 @@ simulado) e confere cada invariante.
    - o **clipe** ganha o nome pela memória (o da gravação e o momento) e é criado, exclusivo, no fio que o escreve:
      com o nome ocupado (dois clipes no mesmo segundo), vai para "(2)", "(3)"…, nunca por cima de nada; cada nome é
      reservado na memória do serviço antes de tentado no disco (mesmo o de um clipe que nem chegou a criar o arquivo),
-     então nunca dois clipes vão pelo mesmo nome nem dois fins são ditos de um nome. **Um clipe é nomeado por um id**
+     então nunca dois clipes em andamento vão pelo mesmo nome; os nomes de um clipe voltam a ficar livres quando ele
+     acaba (o arquivo dele, se ficou, segura o seu no disco), e o id é o que nomeia cada um no que se diz dele. **Um clipe é nomeado por um id**
      que o serviço dá na resposta do `record.replay` e repete em tudo o que diz dele: em `finishing` (com `clip: true`),
      em `replay_saved`/`replay_failed` e na lista `clips` do status; o caminho é só onde ele está, ou vai estar, naquele
      momento (rodada 37: renomeado no caminho, "(2)", ele era seguido pelo nome da resposta e a janela nunca mais o

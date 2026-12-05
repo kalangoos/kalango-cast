@@ -979,9 +979,10 @@ struct Core {
     /// How the last clips ended, in the service's word (for `record.status`: a client that did not hear the event
     /// learns it there, never from the file).
     clips_ended: Mutex<std::collections::VecDeque<Value>>,
-    /// Every name a clip of this service has gone by (claimed in memory before it is tried on disk): no two clips ever
-    /// go by one name, nor are two ends ever told of one (round 36).
-    clip_names: Mutex<std::collections::HashSet<PathBuf>>,
+    /// The names the clips being made go by (claimed in memory before tried on disk), and whose (the clip's id): no two
+    /// clips at work ever go by one name (round 36); each clip's go when it ends (round 37: the set only grew), its file
+    /// at the name (if any) keeps the name taken from then on, and its id names it in what is said of it.
+    clip_names: Mutex<std::collections::HashMap<PathBuf, u64>>,
     /// Calls being handled or answered right now (the daemon's end waits for their answers to go out).
     answering: std::sync::atomic::AtomicUsize,
     /// Who started the recording that runs: the only program, with the window, that may pause, resume, mark, save a
@@ -1011,7 +1012,7 @@ impl Default for Core {
             last_failed: Mutex::new(None),
             finishing: Mutex::new(Vec::new()),
             clips_ended: Mutex::new(std::collections::VecDeque::new()),
-            clip_names: Mutex::new(std::collections::HashSet::new()),
+            clip_names: Mutex::new(std::collections::HashMap::new()),
             started_by: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1161,6 +1162,8 @@ impl Core {
                     Ok((summary, _)) => json!({"id": id, "path": path, "saved": true, "duration_s": summary.duration_ns as f64 / 1e9}),
                     Err(e) => json!({"id": id, "path": path, "saved": false, "error": e}),
                 };
+                // its names are free again (its file, if any, keeps the one it went to taken on disk)
+                lock(&self.clip_names).retain(|_, whose| *whose != id);
                 {
                     let mut ended = lock(&self.clips_ended);
                     ended.push_back(said);
@@ -2697,9 +2700,9 @@ impl Daemon {
                 // to it, it is told of by a name of its own
                 let path = {
                     let mut names = lock(&self.core.clip_names);
-                    let free = crate::replay::names(&path).find(|p| !names.contains(p));
+                    let free = crate::replay::names(&path).find(|p| !names.contains_key(p));
                     let first = free.unwrap_or(path);
-                    names.insert(first.clone());
+                    names.insert(first.clone(), id);
                     first
                 };
                 let meant = path.display().to_string();
@@ -2714,7 +2717,7 @@ impl Daemon {
                     // its name made here, off the lock: its first, or the next one free on disk that no other clip of
                     // this service went by (never over a file, never two clips at one name)
                     let claim = |p: &Path| {
-                        let mine = *p == path || lock(&core.clip_names).insert(p.to_path_buf());
+                        let mine = *lock(&core.clip_names).entry(p.to_path_buf()).or_insert(id) == id;
                         if mine {
                             core.renamed(id, p.display().to_string());
                         }
@@ -3924,6 +3927,8 @@ mod tests {
         assert_eq!(told.len(), 5, "{told:?}");
         assert_eq!(told.iter().collect::<std::collections::HashSet<_>>().len(), 5, "never two ends of one name: {told:?}");
         drop(log);
+        // ended: their names are free again (round 37: the set only grew); the files keep them taken on disk
+        assert!(lock(&d.core.clip_names).is_empty(), "{:?}", lock(&d.core.clip_names));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3947,7 +3952,7 @@ mod tests {
         d.clip_stuck = Some(stuck.clone());
         let d = Arc::new(d);
         assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
-        lock(&d.core.clip_names).insert(names[1].clone());
+        lock(&d.core.clip_names).insert(names[1].clone(), u64::MAX);
         let r = call(&d, "record.replay", json!({}));
         let id = r["result"]["id"].as_u64().unwrap_or_else(|| panic!("{r}"));
         assert_eq!((r["result"]["finishing"].clone(), r["result"]["path"].clone()), (json!(true), json!(meant.display().to_string())), "{r}");
@@ -3988,7 +3993,7 @@ mod tests {
         let (d, _log, _out) = daemon_of(vec![fake]);
         assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
         // another clip holds the second name
-        lock(&d.core.clip_names).insert(names[1].clone());
+        lock(&d.core.clip_names).insert(names[1].clone(), u64::MAX);
         let r = call(&d, "record.replay", json!({}));
         assert_eq!(r["result"]["path"], json!(names[2].display().to_string()), "{r}");
         assert!(!names[1].exists(), "the held name is not taken");
@@ -4024,6 +4029,8 @@ mod tests {
         for text in [r["error"]["message"].as_str().unwrap().to_string(), said["error"].as_str().unwrap().to_string(), told] {
             assert!(text.contains(&plain) && !text.contains("os error"), "{text}");
         }
+        // a clip that failed frees its name too
+        assert!(lock(&d.core.clip_names).is_empty(), "{:?}", lock(&d.core.clip_names));
     }
 
     /// With no thread to finish a clip on, it is told as a clip that failed: `replay_failed`, never `recording_stopped`
