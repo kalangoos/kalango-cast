@@ -94,10 +94,11 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   uma frase qualquer, que as repetições nunca derrubam: o eco e as pausas deixam o detector inseguro de fala de verdade
   ("Bye, Mom." numa sala, 37,5%, tanto quanto o "Thank you, sir." abafado que o modelo inventou; "Obrigado a todos."
   de um microfone longe, 62%), e a música em volta estica o vão da voz, nunca a fala. Através de uma parede é o que a
-  parede tira, e um microfone longe mantém: a banda das consoantes (1,5 a 4 kHz) — ela não sobe acima do chão do
-  próprio pedaço (menos de 3 dB) e, nos passos de fala, fica 22 dB ou mais abaixo da banda de 100 Hz a 1 kHz
-  (`band_rises`). Nunca o ganho: na rodada 21 a regra era "aumentado 10 dB ou mais", e fala baixa e longe de verdade
-  caía;
+  parede tira, e um microfone longe mantém: a banda das consoantes (1,5 a 4 kHz) — ela claramente não sobe acima do
+  chão do próprio pedaço (menos de 2 dB) e fica claramente 28 dB ou mais abaixo da banda de 100 Hz a 1 kHz, as
+  potências das duas somadas nos passos, cada um pesado pela certeza do detector de que é fala (`band_rises`); entre a
+  fala de verdade e isso, a regra é a da base (rodada 23). Nunca o ganho: na rodada 21 a regra era "aumentado 10 dB ou
+  mais", e fala baixa e longe de verdade caía;
 - uma resposta de uma palavra que não enche a fala ouvida ("Okay." de 3,3 s de fala abafada em outra língua): a fala
   do detector mais longa que a palavra dita devagar (a regra de tempo abaixo, com a fala no lugar da voz);
 - uma descrição entre colchetes ou parênteses ("[Música]", "(aplausos)"), olhada antes das frases de sons;
@@ -790,7 +791,54 @@ com a regra como ficou; mas a regra de derrubar tudo não entra. Nos logs, o gan
 por inteiro (o replay arredondava o ganho a uma casa: um "perdido" falso exatamente em 10,0; hoje o ganho não decide
 nada).
 
-### Limites conhecidos do detector e das regras (medidos da rodada 11 à 22)
+### Rodada 23: a parede por uma inclinação que um equalizador não vira, e só com folga
+
+O 22º crítico mostrou que a medida da rodada 22 não era estável: um realce de agudos de 1,5 dB em 2 kHz trocava o
+veredicto de 44 de 420 pedaços através de uma parede e de 1 de 960 de longe — "Thanks, Mom." numa sala de −6 dB e
+0,75 s a −36 dBFS, que a base legendava, com +1,5 dB era visto como abafado e não virava legenda. A inclinação nem
+andava junto com o realce (+1 dB → −19,6; +1,5 → −22,2; +2 → −21,9): era a mediana da inclinação de cada passo de
+fala, e um passo que entra ou sai dos de fala a move aos saltos. E em 580 de 1 282 pedaços de longe a banda das
+consoantes não sobe acima do chão: só a inclinação os separava da parede, e chegava a −20,2 no nível deles.
+
+- **Classe: a medida anda com o equalizador, e o veredicto só sai com folga.** A subida continua pela mediana (um
+  equalizador move a fala e o chão da banda juntos: ±0,5 dB a mais, a subida igual; com os equalizadores abaixo, a
+  dos pedaços através da parede mudou no máximo 2 dB). A inclinação passa a ser a das potências das duas bandas
+  somadas nos passos, cada um pesado pela certeza do detector de que é fala (nada abaixo de 0,35, inteiro de 0,65 em
+  diante): um passo incerto conta pouco e nunca entra ou sai de uma vez. Medido com realces de agudos de ±1,5 e ±3 dB
+  em 2 kHz e inclinações de ±3 dB (um realce em 500 Hz) em 2 418 pedaços de fala e 947 através de uma parede (o
+  harness da rodada 22 e o corpus do crítico refeito, `~/.cache/controle-r6/r23/crit/`, o mesmo som: as medidas
+  antigas dele saem iguais às do crítico): dos 2 403 que são fala com todos os realces, a inclinação vai para o lado
+  do realce em todos menos 1 (0,14 dB, sob chiado), e nunca mais que o ganho dele; a média simples dos passos de fala
+  ia para o outro lado em 36, até 2,6 dB. O "Thanks, Mom." de −1,5 a +2 dB: −21,7, −21,1, −20,7, −20,5, −20,3.
+- **Folga**: abafado só quando a banda das consoantes claramente não sobe (menos de 2 dB; através da parede ela sobe
+  no máximo 0,7, uma porta fina 3,5) e fica claramente 28 dB ou mais abaixo. A fala de verdade que não sobe fica no
+  máximo 21,9 dB abaixo no próprio nível (uma sala de −10 dB com quem fala de costas, a −42 dBFS) e 24,1 sob qualquer
+  desses realces — 6,1 e 3,9 dB de folga. Entre a fala de verdade e o limiar, a regra é a da base: perder uma frase
+  inventada através da parede é melhor que perder uma legenda certa. Das 947 através da parede, 596 vistas como
+  abafadas (paredes de 250 a 500 Hz quase todas; a de 650 Hz de ordem 3 e a de 400 Hz a −40 dBFS quase nenhuma, a porta
+  fina 41 de 132, as do harness a −40 dBFS nenhuma); 233 delas trocam de lado com algum dos realces — estão perto do
+  limiar, e o outro lado é o da base. Nenhuma fala de verdade é vista como abafada com nenhum deles.
+- **Teste** `a_wall_is_told_from_a_far_microphone_by_its_consonants`: com os mesmos realces (±1,5 e ±3 dB em 2 kHz,
+  ±3 dB em 500 Hz), a fala CC0 de longe nunca é abafada, e a inclinação vai sempre para o lado do realce e nunca mais
+  que o ganho dele, longe e através da parede. `far_speech_under_an_equaliser_is_never_muffled_and_keeps_a_margin`: as
+  1 062 medidas de fala de verdade mais perto do limiar (subida abaixo de 3 dB, inclinação de −17 dB para baixo, com
+  cada realce; `tests-data/fala-longe-com-equalizador.tsv`) nunca abafadas, e a 3 dB ou mais do limiar onde a banda
+  não sobe. `the_tilt_never_jumps_with_the_detectors_sureness`: um passo a 0,49 ou a 0,51 de certeza é o mesmo passo
+  (a média simples dos passos de fala saltava aí). `tests-data/frases-com-fundo.tsv` refeito com as medidas novas e o
+  corpus do crítico: 2 551 respostas que a base legendava (as oito salas de longe, a fala longe, escura e baixa, os
+  microfones baratos, o telefone, o chiado, e o "Thanks, Mom." com cada realce) ficam legenda; 25 inventadas através da
+  parede, vistas como abafadas, não.
+
+Medido em todos os corpora contra a base (51c749d), as medidas do portão gravadas de novo onde o som pôde ser refeito
+(25 conjuntos: os antigos, os harness das rodadas 21 e 22 e o corpus do 22º crítico — as salas, as paredes, a fala
+longe e escura, os de idioma trocado, o do realce): legendas de fala 15 445 → 15 438 — as 7 a menos são as de antes
+desta mudança (duas de idioma trocado e as cinco de resgate da rodada 23, acima), nenhuma pelo abafado —, de som
+1 020 → 991. Só o veredicto de abafado, nos conjuntos refeitos: 25 inventadas a menos, nenhuma legenda de fala. Cada
+pedaço agora recebe a sua própria medida: no r12–r15 o mesmo nome aparece em várias pastas, e a rodada 22 dava a todos
+a medida da última pasta (o "short" e o r12, cujos nomes não se casam um a um, ficam sem medida, como os outros que não
+puderam ser refeitos).
+
+### Limites conhecidos do detector e das regras (medidos da rodada 11 à 23)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
   −20 dBFS: a probabilidade passa de 0,5 em só 5 passos (160 ms, máximo 0,83), menos que os 250 ms do portão; mais
@@ -809,15 +857,16 @@ nada).
 - **Uma frase de sons sozinha sobre música** (rodada 21): é julgada sobre o vão da voz, que a música estica — não vira
   legenda, como na base. Medi-la sobre a fala traria 17 frases de sons abafadas inventadas (a rampa de 250 ms cobre a
   pequena diferença entre fala e voz delas).
-- **Fala de verdade vista como abafada** (rodada 22): 12 de 5 115 pedaços de fala nos corpora refeitos — fala muito
-  baixa (−45 a −55 dBFS), fala sobre um som mais agudo, pedaços cortados: a banda das consoantes não sobe acima do
-  chão (sobe menos que zero: o chão tem algo agudo). Só a frase de sons com uma palavra a mais é julgada diferente
-  num pedaço abafado, e nenhum desses tinha uma; as frases inteiras inventadas através da parede continuam passando
-  quando as duas respostas concordam (como na base).
-- **Através de uma parede, mas com o ruído da sala enchendo a banda das consoantes** (rodada 22): a −40 dBFS, com o
-  ruído da sala a −64/−68, a fala abafada já não fica 22 dB abaixo nos passos de fala; 31 de 300 pedaços abafados do
-  harness não são vistos como abafados (todos a −36 ou −40 dBFS) — a frase de sons com uma palavra a mais deles é uma
-  frase qualquer, como na base.
+- **Fala de verdade vista como abafada** (rodada 23, cada pedaço com a sua medida): 19 de 6 564 pedaços de fala nos
+  corpora refeitos — 15 da fala do r14 com passa-baixa em 1,5 kHz (a banda das consoantes cortada, como por uma
+  parede), 3 de um trecho do r15 sob ruído, baixo e numa sala, e 1 de fala sobre outro som do h9. Só a frase de sons
+  com uma palavra a mais é julgada diferente num pedaço abafado, e nenhum desses tinha uma (nenhuma legenda de fala
+  perdida); as frases inteiras inventadas através da parede continuam passando quando as duas respostas concordam
+  (como na base).
+- **Através de uma parede que deixa passar mais, ou com o ruído da sala enchendo a banda das consoantes** (rodadas 22
+  e 23): com a folga da rodada 23, 351 de 947 pedaços através da parede não são vistos como abafados — paredes de
+  650 Hz, a porta fina, os a −36/−40 dBFS — e 233 trocam de lado com um realce de ±1,5 a ±3 dB; a frase de sons com uma
+  palavra a mais deles é uma frase qualquer, como na base.
 - **Um som tão rápido quanto fala** (rodada 19): o carregador que o modelo ouviu "Obrigado." em 0,48 s cabe no mínimo
   de quem fala a 1,6x; vira legenda. Um toque de 0,4 s não.
 - **Uma palavra em até 1,9 s de fala** (rodada 19): uma resposta de uma palavra só cai quando a fala é mais longa que a

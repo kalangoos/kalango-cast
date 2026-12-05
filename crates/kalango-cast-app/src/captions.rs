@@ -76,17 +76,18 @@ const VOICE_THRESHOLD: f32 = 0.3;
 /// Speech at -18 dBFS is brought up by 7 to 10 dB and needs two answers; with the language pinned (round 17) Spanish
 /// there loses nothing, and 6, 9 or 12 dB here add invented captions (r12: 4 → 6).
 const BOOSTED_DB: f32 = 3.0;
-/// Speech through a wall or a door ([`Hearing::muffled`]): its consonants' band (1.5 to 4 kHz) rises less than this
-/// above the piece's floor ([`band_rises`])…
-const MUFFLED_RISE_DB: f32 = 3.0;
-/// …and in the speech steps it is this much or more below the low band (100 Hz to 1 kHz). Measured (round 22: the
-/// harness of far microphones and walls at the same levels, r22/, and every recorded corpus's real speech): real speech
-/// — clean, quiet, far (a direct-to-reverberant ratio down to -10 dB, a room of 0.9 s), soft, over music, noise or
-/// hiss — had its consonants at most 22 dB below its vowels (-22.0: over music) and, wherever they did not rise above
-/// the floor (a far microphone at -40 dBFS, under hiss), at most 18 dB; through a wall (low-passed at 300 to 650 Hz)
-/// they rose 0.6 dB at most, and were 22 dB or more below in 269 of 300 pieces (the rest at -40 dBFS, where the
-/// room's own noise fills the band).
-const MUFFLED_TILT_DB: f32 = -22.0;
+/// Speech through a wall or a door ([`Hearing::muffled`]): its consonants' band (1.5 to 4 kHz) clearly does not rise
+/// above the piece's floor — less than this ([`band_rises`]; through a wall it rose 0.7 dB at most, a thin door 3.5)…
+const MUFFLED_RISE_DB: f32 = 2.0;
+/// …and the speech's consonants are clearly this much or more below its low band (100 Hz to 1 kHz). Between real speech
+/// and this nothing is muffled: the rule is the base's, a made-up phrase through a wall lost rather than a real caption
+/// (round 23). Measured (round 23: the far-microphone/wall harness of round 22, r22/, and the 22nd critic's corpus made
+/// again, r23/crit/ — eight far rooms, far, dark and quiet speech, seven walls —, 2 418 pieces of real speech and 947
+/// through a wall, each at its level and under high shelves at 2 kHz of +-1.5 and +-3 dB and tilts of +-3 dB): real
+/// speech whose consonants did not rise was at most 21.9 dB below at its level and 24.1 dB under any of those
+/// equalisers (a far room of -10 dB facing away, at -42 dBFS); of the pieces through a wall, 596 of 947 are muffled
+/// by both (the rest: a thin door, walls letting more through, or -36 to -40 dBFS where the room's noise fills the band).
+const MUFFLED_TILT_DB: f32 = -28.0;
 /// The voice a phrase takes, measured over every speed from 0.6x to 1.6x (Kokoro, pt/en/es, every stock phrase alone and
 /// said two or three times, the builder's voices and the 18th critic's: 1 331 said clearly, round 19), with margins. At
 /// least [`VOICE_MIN_MS`] and this much a syllable: the line under every phrase measured is 208 + 80 a syllable (the
@@ -849,8 +850,8 @@ impl Gate {
 /// its consonants' band (1.5 to 4 kHz): the medians over the 32 ms steps the detector heard speech in
 /// ([`SPEECH_THRESHOLD`]) against those of the steps it heard none in (under 0.2; when there are fewer than three, the
 /// quietest tenth). Speech through a wall or a door loses the consonants' band — it barely rises — while a far
-/// microphone keeps it under the room's echo. And the speech steps' own tilt: their consonants' band against their low
-/// band.
+/// microphone keeps it under the room's echo. And the speech's tilt: the consonants' band's mean power against the low
+/// band's, over the speech steps (an equaliser moves it by at most its own gain, and its way).
 fn band_rises(mono: &[f32], probabilities: &[f32]) -> (f32, f32, f32) {
     const N: usize = cast_vad::FRAME;
     let hz = cast_vad::RATE as f32 / N as f32;
@@ -866,13 +867,6 @@ fn band_rises(mono: &[f32], probabilities: &[f32]) -> (f32, f32, f32) {
         let db = |e: f32| 10.0 * e.max(1e-20).log10();
         steps.push((*p, db(power(&low)), db(power(&high))));
     }
-    let median = |mut v: Vec<f32>| -> f32 {
-        if v.is_empty() {
-            return 0.0;
-        }
-        v.sort_by(f32::total_cmp);
-        v[v.len() / 2]
-    };
     let speech: Vec<&(f32, f32, f32)> = steps.iter().filter(|s| s.0 >= SPEECH_THRESHOLD).collect();
     let mut floor: Vec<&(f32, f32, f32)> = steps.iter().filter(|s| s.0 < 0.2).collect();
     if floor.len() < 3 {
@@ -883,9 +877,20 @@ fn band_rises(mono: &[f32], probabilities: &[f32]) -> (f32, f32, f32) {
     if speech.is_empty() || floor.is_empty() {
         return (0.0, 0.0, 0.0);
     }
+    // the rise from medians: a few loud steps do not lift it, and an equaliser moves a band's speech and floor alike
+    let median = |mut v: Vec<f32>| -> f32 {
+        v.sort_by(f32::total_cmp);
+        v[v.len() / 2]
+    };
     let rise = |band: fn(&(f32, f32, f32)) -> f32| median(speech.iter().map(|s| band(s)).collect()) - median(floor.iter().map(|s| band(s)).collect());
-    // and the speech steps' own tilt: their consonants' band against their low band
-    let tilt = median(speech.iter().map(|s| s.2 - s.1).collect());
+    // the tilt from the bands' powers summed over the steps, each weighed by how sure the detector was that it is
+    // speech (not at all under 0.35, fully from 0.65): a step it is unsure of counts a little and never jumps in or
+    // out, so an equaliser moves the tilt its way and by no more than its gain (round 23; the median of each speech
+    // step's own tilt went 2 dB down for a 1.5 dB high shelf up, round 22, and the plain mean over the speech steps up
+    // to 2.6 dB the wrong way)
+    let sure = |p: f32| ((p - 0.35) / 0.3).clamp(0.0, 1.0);
+    let power = |band: fn(&(f32, f32, f32)) -> f32| steps.iter().map(|s| sure(s.0) * 10f32.powf(band(s) / 10.0)).sum::<f32>();
+    let tilt = 10.0 * (power(|s| s.2).max(1e-20) / power(|s| s.1).max(1e-20)).log10();
     (rise(|s| s.1), rise(|s| s.2), tilt)
 }
 
@@ -2785,18 +2790,37 @@ mod tests {
     /// Through a wall is told from far by what a wall takes away — the consonants' band — never by how quiet it is: the
     /// same speech far (a direct-to-reverberant ratio of +3 to -10 dB, a room of 0.3 to 0.9 s) and through a wall
     /// (low-passed at 300 to 650 Hz), at the same levels (-24 to -36 dBFS) and room noise: far is never muffled, the wall
-    /// always is; and 0.5 dB more or less never changes either (the 10 dB of gain the rule of round 21 hung on flipped
-    /// on that).
+    /// always is; 0.5 dB more or less never changes either (the 10 dB of gain the rule of round 21 hung on flipped on
+    /// that), and no equaliser — a high shelf at 2 kHz of +-1.5 or +-3 dB, a broad tilt (a shelf at 500 Hz) of +-3 dB —
+    /// makes far muffled (a 1.5 dB shelf did in round 22); one may make a wall not muffled (near the threshold: an
+    /// invention lost, as in the base, never a real caption). The class under it: the tilt follows every equaliser its
+    /// way, and by no more than its gain.
     #[test]
     fn a_wall_is_told_from_a_far_microphone_by_its_consonants() {
         let mut gate = Gate::new().unwrap();
-        let mut verdict = |pcm: &[f32]| {
+        let mut verdict = |pcm: &[f32], what: &str, far: bool| {
             let h = gate.hear(pcm);
-            assert!(h.is_speech());
-            let louder: Vec<f32> = pcm.iter().map(|v| v * 10f32.powf(0.5 / 20.0)).collect();
-            let softer: Vec<f32> = pcm.iter().map(|v| v * 10f32.powf(-0.5 / 20.0)).collect();
-            let (up, down) = (gate.hear(&louder).muffled, gate.hear(&softer).muffled);
-            assert!(up == h.muffled && down == h.muffled, "0.5 dB flipped it: {h:?} {up} {down}");
+            assert!(h.is_speech(), "{what}");
+            let tilt = gate.last_bands.2;
+            let scaled = |db: f32| pcm.iter().map(|v| v * 10f32.powf(db / 20.0)).collect::<Vec<f32>>();
+            for db in [0.5, -0.5] {
+                assert_eq!(gate.hear(&scaled(db)).muffled, h.muffled, "{what}: {db} dB flipped it ({h:?})");
+            }
+            let mut last = f32::NEG_INFINITY;
+            for db in [-3.0, -1.5, 0.0, 1.5, 3.0] {
+                let e = gate.hear(&shelved(pcm, 2000.0, db));
+                let moved = gate.last_bands.2 - tilt;
+                assert!(!(far && e.muffled), "{what}: a high shelf of {db} dB made it muffled ({h:?}, tilt {tilt:.2} moved {moved:.2})");
+                assert!(gate.last_bands.2 >= last, "{what}: the tilt went the other way at {db} dB ({last:.2} → {:.2})", gate.last_bands.2);
+                assert!(moved.abs() <= db.abs(), "{what}: a shelf of {db} dB moved the tilt {moved:.2} dB");
+                last = gate.last_bands.2;
+            }
+            for db in [3.0, -3.0] {
+                let e = gate.hear(&shelved(pcm, 500.0, db));
+                let moved = gate.last_bands.2 - tilt;
+                assert!(!(far && e.muffled), "{what}: a tilt of {db} dB made it muffled ({h:?}, tilt {tilt:.2} moved {moved:.2})");
+                assert!(moved * db > 0.0 && moved.abs() <= db.abs(), "{what}: a tilt of {db} dB moved the tilt {moved:.2} dB");
+            }
             h.muffled
         };
         // (the room noise alternating between -64 and -68 dBFS)
@@ -2805,14 +2829,16 @@ mod tests {
             let far = heard_in_a_room(drr, rt60, None);
             for (j, peak) in [-24.0, -30.0, -36.0].into_iter().enumerate() {
                 let noise = noise(i + j);
-                assert!(!verdict(&at_level(&far, peak, noise)), "far ({drr} dB, {rt60} s, {peak} dBFS, noise {noise}): not a wall");
+                let what = format!("far ({drr} dB, {rt60} s, {peak} dBFS, noise {noise})");
+                assert!(!verdict(&at_level(&far, peak, noise), &what, true), "{what}: not a wall");
             }
         }
         for (i, wall) in [300.0, 450.0, 650.0].into_iter().enumerate() {
             let through = heard_in_a_room(0.0, 0.6, Some(wall));
             for (j, peak) in [-24.0, -30.0].into_iter().enumerate() {
                 let noise = noise(i + j);
-                assert!(verdict(&at_level(&through, peak, noise)), "through a wall ({wall} Hz, {peak} dBFS, noise {noise})");
+                let what = format!("through a wall ({wall} Hz, {peak} dBFS, noise {noise})");
+                assert!(verdict(&at_level(&through, peak, noise), &what, false), "{what}");
             }
         }
         // the edge of "does not rise": a voice low-passed at 1.2 kHz, its consonants 50 dB below its vowels, as a wall's;
@@ -2823,6 +2849,60 @@ mod tests {
             let (high, tilt) = (gate.last_bands.1, gate.last_bands.2);
             assert!(tilt <= MUFFLED_TILT_DB && h.muffled == wall, "low-passed over {floor} dBFS: {high} {tilt} {h:?}");
         }
+    }
+
+    /// Real speech whose consonants barely rise above the floor — the 22nd critic's far rooms, its far, dark and quiet
+    /// speech, hiss, and its far "Thanks, Mom." under a level change and shelves; the far microphones, hiss and noise of
+    /// the round-22 harness — at its level and under high shelves of +-1.5 and +-3 dB at 2 kHz and tilts of +-3 dB, as
+    /// the gate measured it (tests-data/fala-longe-com-equalizador.tsv, the measures nearest the threshold, round 23):
+    /// never muffled; and where its consonants do not rise, at least 3 dB from the tilt's threshold — the margin, where
+    /// the rule is the base's (in round 22 the threshold sat 0.1 dB from such a piece, and a 1.5 dB shelf crossed it).
+    #[test]
+    fn far_speech_under_an_equaliser_is_never_muffled_and_keeps_a_margin() {
+        let mut n = 0;
+        for line in include_str!("../tests-data/fala-longe-com-equalizador.tsv").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let (rise, tilt): (f32, f32) = (f[2].parse().unwrap(), f[3].parse().unwrap());
+            assert!(!muffled(rise, tilt), "muffled: {line}");
+            if rise < MUFFLED_RISE_DB {
+                assert!(tilt >= MUFFLED_TILT_DB + 3.0, "less than 3 dB from the threshold: {line}");
+            }
+            n += 1;
+        }
+        assert!(n >= 1000, "{n}");
+    }
+
+    /// The tilt never jumps when the detector's sureness of a step moves a little — a step at 0.49 or at 0.51 is the same
+    /// step, and an equaliser moves the detector that much: each step counts as much as the detector is sure, never
+    /// all or nothing at 0.5 (round 23: the plain mean over the speech steps went up to 2.6 dB the wrong way under a
+    /// shelf, the median of each step's tilt 2 dB). Dark steps (300 Hz) it is sure of, bright ones (3 kHz) it is not.
+    #[test]
+    fn the_tilt_never_jumps_with_the_detectors_sureness() {
+        const N: usize = cast_vad::FRAME;
+        let tone = |hz: f32, k: usize| (0..N).map(move |i| (std::f32::consts::TAU * hz * (k * N + i) as f32 / cast_vad::RATE as f32).sin() * 0.3);
+        let mono: Vec<f32> = (0..60).flat_map(|k| tone(if k % 3 == 2 { 3000.0 } else { 300.0 }, k)).collect();
+        let tilt = |unsure: f32| {
+            let p: Vec<f32> = (0..60).map(|k| if k % 3 == 2 { unsure } else { 0.9 }).collect();
+            band_rises(&mono, &p).2
+        };
+        for (a, b) in [(0.49, 0.51), (0.64, 0.66)] {
+            let (low, high) = (tilt(a), tilt(b));
+            assert!((high - low).abs() < 1.0 && high >= low, "sureness {a} → {b}: the tilt {low:.2} → {high:.2}");
+        }
+    }
+
+    /// `pcm` (48 kHz stereo) through a one-pole high shelf at `hz`: `db` above it, 0 below.
+    fn shelved(pcm: &[f32], hz: f32, db: f32) -> Vec<f32> {
+        let a = (-std::f32::consts::TAU * hz / 48000.0).exp();
+        let g = 10f32.powf(db / 20.0) - 1.0;
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        pcm.chunks(2)
+            .flat_map(|f| {
+                l = (1.0 - a) * f[0] + a * l;
+                r = (1.0 - a) * f[1] + a * r;
+                [f[0] + g * (f[0] - l), f[1] + g * (f[1] - r)]
+            })
+            .collect()
     }
 
     /// `pcm` with `other` added `db` below it (by their loudness).
@@ -4282,10 +4362,12 @@ mod tests {
 
     /// Every stock phrase, alone, with one more word or said over and over, as the real model wrote it over a background
     /// — clean, quiet, far microphones (a direct-to-reverberant ratio of +3 to -10 dB, a room of 0.3 to 0.9 s, -24 to -40
-    /// dBFS), soft, a room, noise, music — that the base rule (51c749d) captioned with that answer stays a caption; the
-    /// ones the model made up through a wall at the same levels, which the base rule captioned, are not
-    /// (tests-data/frases-com-fundo.tsv, round 22). ("Obrigado a todos." from a far microphone, 62% unsure, was lost in
-    /// round 21; "Thank you, everybody." through a wall, made up, is not a caption.)
+    /// dBFS), soft, a room, noise, music; and the 22nd critic's eight far rooms, far, dark and quiet speech, cheap
+    /// microphones, phone, hiss, and its far "Thanks, Mom." under a level change and high shelves of -1.5 to +2 dB — that
+    /// the base rule (51c749d) captioned with that answer stays a caption; the ones the model made up through a wall,
+    /// which the base rule captioned and the gate sees clearly muffled, are not (tests-data/frases-com-fundo.tsv, rounds
+    /// 22 and 23). ("Obrigado a todos." from a far microphone, 62% unsure, was lost in round 21; "Thanks, Mom." under a
+    /// 1.5 dB shelf in round 22; "Thank you, everybody." through a wall, made up, is not a caption.)
     #[test]
     fn stock_phrases_over_any_background_keep_their_captions_and_muffled_ones_do_not() {
         let (mut said, mut made, mut wrong) = (0, 0, Vec::new());
@@ -4305,7 +4387,7 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), said + made, wrong.join("\n"));
-        assert!(said >= 600 && made >= 12, "{said} said, {made} made");
+        assert!(said >= 2500 && made >= 25, "{said} said, {made} made");
     }
 
     /// The time bounds have room beyond what was measured (their margins): every phrase said in the table, said an eighth
@@ -5212,13 +5294,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Each piece (raw float stereo 48 kHz, `*.f32`) in the folders of KALANGO_CAST_CORPUS (separated by `:`) through
-    /// what makes a caption: the gate ([`Gate`]) and, when it passes, the real voice model in each language of
-    /// KALANGO_CAST_LANGS (`pt,en,es`; pt when unset). One line per piece and language: what the detector heard, the
-    /// model's answer and whether it is a caption ([`looks_made_up`]).
-    /// `KALANGO_CAST_CORPUS=… KALANGO_AGENTE=… cargo test -p kalango-cast-app corpus -- --ignored --nocapture`.
-    /// With KALANGO_CAST_PROBE every answer of up to three cuts is printed (`answers=`), for
-    /// [`recorded_answers_through_the_rule`].
+    /// The band measures of each piece of a corpus (KALANGO_CAST_CORPUS) at its level, 0.5 dB up and down, under a high
+    /// shelf at 2 kHz of +-1.5 and +-3 dB, and under a broad tilt (a shelf at 500 Hz) of +-3 dB: whether it is speech,
+    /// the verdict, the rise and the tilt ([`band_rises`]) — for measuring how an equaliser moves them.
+    #[test]
+    #[ignore = "needs a corpus (KALANGO_CAST_CORPUS)"]
+    fn bands_under_equalisers() {
+        let dirs = std::env::var("KALANGO_CAST_CORPUS").expect("KALANGO_CAST_CORPUS");
+        let mut files: Vec<PathBuf> = dirs
+            .split(':')
+            .flat_map(|d| std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "f32"))
+            .collect();
+        files.sort();
+        let mut gate = Gate::new().unwrap();
+        for p in &files {
+            let raw = std::fs::read(p).unwrap();
+            let pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let scaled = |db: f32| pcm.iter().map(|v| v * 10f32.powf(db / 20.0)).collect::<Vec<f32>>();
+            let mut line = String::new();
+            for (tag, v) in [
+                ("0", pcm.clone()),
+                ("+0.5", scaled(0.5)),
+                ("-0.5", scaled(-0.5)),
+                ("hs+1.5", shelved(&pcm, 2000.0, 1.5)),
+                ("hs-1.5", shelved(&pcm, 2000.0, -1.5)),
+                ("hs+3", shelved(&pcm, 2000.0, 3.0)),
+                ("hs-3", shelved(&pcm, 2000.0, -3.0)),
+                ("tl+3", shelved(&pcm, 500.0, 3.0)),
+                ("tl-3", shelved(&pcm, 500.0, -3.0)),
+            ] {
+                let h = gate.hear(&v);
+                line.push_str(&format!(
+                    "\t{tag}={}/{}/{:.2}/{:.2}",
+                    u8::from(h.is_speech()),
+                    u8::from(h.muffled),
+                    gate.last_bands.1,
+                    gate.last_bands.2
+                ));
+            }
+            println!("VAR\t{}{line}", p.file_stem().unwrap().to_string_lossy());
+        }
+    }
+
     /// What the gate hears in each piece of a corpus (KALANGO_CAST_CORPUS, folders of raw float stereo 48 kHz pieces, ":"
     /// between them) without the voice model: the hearing, the gain and the two bands' rises ([`band_rises`]), one line
     /// a piece — for measuring.
@@ -5242,6 +5360,13 @@ mod tests {
         }
     }
 
+    /// Each piece (raw float stereo 48 kHz, `*.f32`) in the folders of KALANGO_CAST_CORPUS (separated by `:`) through
+    /// what makes a caption: the gate ([`Gate`]) and, when it passes, the real voice model in each language of
+    /// KALANGO_CAST_LANGS (`pt,en,es`; pt when unset). One line per piece and language: what the detector heard, the
+    /// model's answer and whether it is a caption ([`looks_made_up`]).
+    /// `KALANGO_CAST_CORPUS=… KALANGO_AGENTE=… cargo test -p kalango-cast-app corpus -- --ignored --nocapture`.
+    /// With KALANGO_CAST_PROBE every answer of up to three cuts is printed (`answers=`), for
+    /// [`recorded_answers_through_the_rule`].
     #[test]
     #[ignore = "needs a corpus (KALANGO_CAST_CORPUS), kalango-agente and the LFM3-Audio model"]
     fn a_corpus_through_the_gate_and_the_model() {
