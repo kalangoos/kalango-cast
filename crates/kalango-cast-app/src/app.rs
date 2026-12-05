@@ -479,6 +479,8 @@ impl App {
         if self.closing.replace(true) {
             return;
         }
+        // no service is started from now on (the quit takes the window's own out of its hands while it finishes)
+        self.lifecycle.borrow_mut().quit();
         self.w.window.set_visible(false);
         let recording = self.model.borrow().is_recording() || self.model.borrow().service_recording.is_some();
         let svc = self.service.lock().ok().and_then(|mut s| s.take());
@@ -512,6 +514,10 @@ impl App {
 
     /// Starts (or finds) the daemon without blocking the window.
     fn start_service(self: &Rc<Self>) {
+        // (never while the window quits: its own service is finishing the file)
+        if !self.lifecycle.borrow().may_start() {
+            return;
+        }
         self.dispatch_quiet_connecting();
         // a service found running is used only at the window's very first start; after that, only its own
         let adopt = self.lifecycle.borrow_mut().starting();

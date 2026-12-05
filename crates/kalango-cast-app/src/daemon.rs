@@ -222,6 +222,9 @@ pub struct Lifecycle {
     started_once: bool,
     pub restarts: Restarts,
     forced: Option<ForcedStop>,
+    /// The window is quitting: no service is started any more (round 38: one was started 5.5 s after SIGTERM, while
+    /// the window's own was still finishing the file, because the quit had taken it out of the window's hands).
+    quitting: bool,
 }
 
 impl Lifecycle {
@@ -234,10 +237,20 @@ impl Lifecycle {
     /// Whether the service is to be started again at `now` (the due time is taken then): never while the window's own
     /// service still exists (`own_alive`, even frozen) or one is being stopped by force.
     pub fn restart_due(&mut self, now: Instant, own_alive: bool) -> bool {
-        if own_alive || self.forced.is_some() {
+        if own_alive || self.forced.is_some() || self.quitting {
             return false;
         }
         self.restarts.due(now)
+    }
+
+    /// The window quits: from now on no service is started, whatever is due.
+    pub fn quit(&mut self) {
+        self.quitting = true;
+    }
+
+    /// Whether a service may be started now (never while the window quits).
+    pub fn may_start(&self) -> bool {
+        !self.quitting
     }
 
     /// Stops `svc` by force (see [`ForcedStop`]); one at a time. Gives the service back when it is not the window's to
@@ -889,6 +902,24 @@ mod tests {
     /// The window's decisions: a running service is used only at the first start (never again: round 22's hostile
     /// program); no start again while a stop by force is under way, nor while the window's own service exists, and the
     /// due start is kept for when it may; the forced stop's end starts the restart wait.
+    /// A window that quits starts no service, whatever is due (round 38: it started a second one 5.5 s after SIGTERM,
+    /// the first still finishing its file).
+    #[test]
+    fn a_quitting_window_starts_no_service() {
+        let mut l = Lifecycle::default();
+        assert!(l.starting());
+        let t = Instant::now();
+        l.restarts.gone(t);
+        assert!(l.may_start());
+        l.quit();
+        assert!(!l.may_start());
+        assert!(!l.restart_due(t + Restarts::MOST * 2, false), "due, its own gone: still none while quitting");
+        // (the same, not quitting: started again)
+        let mut other = Lifecycle::default();
+        other.restarts.gone(t);
+        assert!(other.restart_due(t + Restarts::MOST * 2, false));
+    }
+
     #[test]
     fn the_windows_service_decisions() {
         let dir = scratch("lifecycle");
