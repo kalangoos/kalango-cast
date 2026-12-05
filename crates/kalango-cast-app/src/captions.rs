@@ -1996,6 +1996,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The page's "Español": off, with the reason shown, for a kalango-agente that does not say it transcribes in
+    /// Spanish; on for one that says so (the page looks at the one the app would use).
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the page is built)"]
+    fn the_spanish_choice_follows_the_kalango_agente() {
+        use gtk::prelude::*;
+        crate::gtk_thread::on_gtk(|| {
+            let dir = std::env::temp_dir().join(format!("kalango-cast-spanish-page-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let agent = |name: &str, languages: &str| {
+                let p = dir.join(name);
+                let caps = format!("{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}}{languages}}}");
+                cast_core::fork::write_program(&p, format!("#!/bin/sh\n# kalango-agente:comando:capacidades\necho '{caps}'\n")).unwrap();
+                p
+            };
+            let ctx = gtk::glib::MainContext::default();
+            let spin = |secs: f64| {
+                let t0 = Instant::now();
+                while t0.elapsed().as_secs_f64() < secs {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            fn find(w: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+                if w.widget_name() == name {
+                    return Some(w.clone());
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if let Some(f) = find(&x, name) {
+                        return Some(f);
+                    }
+                    c = x.next_sibling();
+                }
+                None
+            }
+            fn shown(w: &gtk::Widget, text: &str) -> bool {
+                if w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == text && l.is_visible()) {
+                    return true;
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if shown(&x, text) {
+                        return true;
+                    }
+                    c = x.next_sibling();
+                }
+                false
+            }
+            let before = std::env::var_os("KALANGO_AGENTE");
+            let why = tr("This kalango-agente does not transcribe in Spanish: update it.");
+            for (name, languages, on) in [
+                ("sem-espanhol", ",\"transcrever_idiomas\":[\"pt\",\"en\"]", false),
+                ("com-espanhol", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]", true),
+            ] {
+                let bin = agent(name, languages);
+                // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
+                unsafe { std::env::set_var("KALANGO_AGENTE", &bin) };
+                let page = super::page();
+                spin(2.0);
+                let es = find(page.upcast_ref(), "es").expect("the Español button");
+                assert_eq!(es.is_sensitive(), on, "{name}");
+                assert_eq!(shown(page.upcast_ref(), why), !on, "{name}: the reason is shown when it is off");
+                drop(page);
+                spin(0.2);
+            }
+            // SAFETY: as above
+            unsafe {
+                match &before {
+                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
+                    None => std::env::remove_var("KALANGO_AGENTE"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
     /// Through the path the worker uses: an answer's confidence fields count only when the kalango-agente says it has
     /// them; the same answer from one that does not say so is judged as before (no confidence).
     #[test]
@@ -2088,11 +2166,14 @@ mod tests {
         let piece = speech();
         let es = "El partido se suspendió por la lluvia en el segundo tiempo.";
         let en = "The match was suspended because of the rain in the second half.";
+        let cuts = std::cell::RefCell::new(Vec::new());
         let run = |answers: Vec<(&'static str, f32)>| {
             let calls = std::cell::Cell::new(0);
             let mut it = answers.into_iter();
-            let r = caption_of(&piece, unclear, "es", |_| {
+            cuts.borrow_mut().clear();
+            let r = caption_of(&piece, unclear, "es", |p| {
                 calls.set(calls.get() + 1);
+                cuts.borrow_mut().push(piece.len() - p.len());
                 let (t, m) = it.next().unwrap_or(("", 0.9));
                 Ok(((!t.is_empty()).then(|| t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
             })
@@ -2102,16 +2183,21 @@ mod tests {
         };
         // the second in English, the third in Spanish and agreeing: the Spanish one
         assert_eq!(run(vec![(es, 0.7), (en, 0.9), (es, 0.9)]), (Some(es.to_string()), 3));
+        // each try on its own cut: the whole piece, from 250 ms, from 500 ms
+        let ms = |n: usize| n / CHANNELS * 1000 / RATE;
+        assert_eq!(cuts.borrow().iter().map(|n| ms(*n)).collect::<Vec<_>>(), [0, 250, 500], "the third try on a later cut");
         // second and third in English: the first, confident and long enough, stands
         assert_eq!(run(vec![(es, 0.9), (en, 0.9), (en, 0.9)]), (Some(es.to_string()), 3));
         // …but not one the model was not sure enough of
         assert_eq!(run(vec![(es, 0.7), (en, 0.9), (en, 0.9)]).0, None);
+        // nor when the third says something else in Spanish: every other answer counts, not only the second
+        let other = "Los niños hicieron un castillo de arena enorme en la playa.";
+        assert_eq!(run(vec![(es, 0.9), (en, 0.9), (other, 0.9)]), (None, 3), "the third vetoes");
         // the first a translation, the second and third agreeing in Spanish: the Spanish caption
         assert_eq!(run(vec![(en, 0.9), (es, 0.9), (es, 0.9)]).0, Some(es.to_string()));
         // two answers in Spanish that agree: no third try
         assert_eq!(run(vec![(es, 0.9), (es, 0.9)]), (Some(es.to_string()), 2));
         // two different things in Spanish: no caption (no third try: neither is a translation)
-        let other = "Los niños hicieron un castillo de arena enorme en la playa.";
         assert_eq!(run(vec![(es, 0.9), (other, 0.9)]), (None, 2));
         // all in English with Spanish picked: what was spoken (no translation), compared as it is
         assert_eq!(run(vec![(en, 0.9), (en, 0.9)]), (Some(en.to_string()), 2));

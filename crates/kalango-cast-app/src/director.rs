@@ -1631,34 +1631,8 @@ mod tests {
         assert!(next_window(&l, 108.0).is_none(), "the last lines wait for two after them");
     }
 
-    /// Runs `f` on the one thread the page tests share, where GTK was initialised (GTK refuses a second thread): the
-    /// ignored page tests can run together. A panic in `f` fails the calling test.
-    fn on_gtk(f: impl FnOnce() + Send + 'static) {
-        type Job = Box<dyn FnOnce() + Send>;
-        static GTK: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
-        let tx = GTK
-            .get_or_init(|| {
-                let (tx, rx) = std::sync::mpsc::channel::<Job>();
-                std::thread::spawn(move || {
-                    gtk::init().expect("a display");
-                    for job in rx {
-                        job();
-                    }
-                });
-                std::sync::Mutex::new(tx)
-            })
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        tx.send(Box::new(move || {
-            let _ = done_tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
-        }))
-        .unwrap();
-        if let Err(p) = done_rx.recv().unwrap() {
-            std::panic::resume_unwind(p);
-        }
-    }
+    // the GTK thread the page tests share (GTK refuses a second thread)
+    use crate::gtk_thread::on_gtk;
 
     /// Clicks the page's button `label`.
     fn press(page: &gtk::Box, label: &str) {

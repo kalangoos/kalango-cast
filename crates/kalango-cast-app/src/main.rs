@@ -11,6 +11,8 @@ mod control;
 mod daemon;
 mod director;
 mod first_use;
+#[cfg(test)]
+mod gtk_thread;
 mod iso;
 mod model;
 mod motion;
