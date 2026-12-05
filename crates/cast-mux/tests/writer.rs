@@ -625,6 +625,34 @@ fn sound_keeps_its_time_when_a_packet_repeats() {
     assert!(!data.windows(4).any(|w| w == [0xfc, 0xff, 0xfe, 9]), "the repeated packet is not in the file");
 }
 
+/// A repeat of the last packet (the one that ends where the track ends) is left out too, mid-recording and as the very
+/// last packet: written, it would go after it and push the next one 20 ms late, or be dropped in its place (round 33:
+/// the `<=` made `<` survived, the test repeated only an earlier packet).
+#[test]
+fn sound_keeps_its_time_when_the_last_packet_repeats() {
+    let dir = scratch("repeat-last");
+    for (name, packets, kept) in [
+        ("mid", &[(0u64, 1u8), (20, 2), (40, 3), (40, 9), (60, 4)][..], &[1u8, 2, 3, 4][..]),
+        ("end", &[(0, 1), (20, 2), (40, 3), (40, 9)][..], &[1, 2, 3][..]),
+        ("twice", &[(0, 1), (0, 9), (20, 2), (20, 9), (40, 3)][..], &[1, 2, 3][..]),
+    ] {
+        let path = dir.join(format!("{name}.mp4"));
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }];
+        let config = cast_mux::Config { video: None, audio, fragment_ns: 2_000_000_000, sync: false };
+        let mut w = Writer::create(&path, &config, true).unwrap();
+        for (ms, b) in packets {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe, *b], ms * 1_000_000, 960).unwrap();
+        }
+        w.finish().unwrap();
+        let sound = cast_mux::inspect::inspect_file(&path).unwrap().audio().next().unwrap().clone();
+        assert_eq!(sound.samples, kept.len() as u64, "{name}: the repeats left out");
+        assert_eq!(sound.end_ticks, 960 * kept.len() as u64, "{name}: each at its own time");
+        let data = std::fs::read(&path).unwrap();
+        let found: Vec<u8> = data.windows(4).filter(|w| w[..3] == [0xfc, 0xff, 0xfe]).map(|w| w[3]).collect();
+        assert_eq!(found, kept, "{name}: the packets in the file, in order");
+    }
+}
+
 /// A slow source whose keyframes do not come (an encoder's keyframes by count): between two of its frames, the time going
 /// on cuts the fragment once a fragment and a quarter waits (docs/GRAVADOR-TEMPO.md, item 4), not only the next frame.
 #[test]
