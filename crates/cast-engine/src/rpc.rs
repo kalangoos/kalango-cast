@@ -3915,6 +3915,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A name another clip of this service holds (asked, its file not made yet) is never taken by the next one, even
+    /// when that one moves on from a name taken on disk: two clips never go by one name, in the list or in the events.
+    #[test]
+    fn a_name_another_clip_holds_is_never_taken() {
+        let dir = cast_core::testing::path("cast-rpc-held-name");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let meant = replay.2.clone();
+        std::fs::write(&meant, b"someone's").unwrap();
+        let names: Vec<PathBuf> = crate::replay::names(&meant).take(3).collect();
+        let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), ..Fake::default() };
+        let (d, _log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+        // another clip holds the second name
+        lock(&d.core.clip_names).insert(names[1].clone());
+        let r = call(&d, "record.replay", json!({}));
+        assert_eq!(r["result"]["path"], json!(names[2].display().to_string()), "{r}");
+        assert!(!names[1].exists(), "the held name is not taken");
+        assert_eq!(std::fs::read(&meant).unwrap(), b"someone's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A clip that cannot be written is said so: in the answer, in `replay_failed`, and in the status's list of how the
     /// last clips ended (round 36: the window judged the file, and said "Saved" of one the service said was not).
     #[test]
