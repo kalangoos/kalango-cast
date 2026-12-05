@@ -183,7 +183,8 @@ impl RecordOptions {
 /// most (round 34: a sync held the daemon's lock, and every call with it). Each change makes a new generation of the
 /// list; the writer, woken, always writes the list as it is NOW (never a copy handed to it: round 36, two marks at once
 /// could hand their copies in the wrong order, and the older one, written last, lost the newer marker), and says the
-/// generation it wrote. A mark waits for its generation (or a newer one); the end waits for the newest handed over.
+/// generation it wrote. A mark waits for its generation (or a newer one); the end has the newest written and waits for
+/// it.
 pub(crate) struct MarkerBook {
     /// The markers, whether the file is at its name, and the list's generation.
     state: Arc<Mutex<Book>>,
@@ -192,8 +193,6 @@ pub(crate) struct MarkerBook {
     ino: Option<u64>,
     /// The writer's wake-up (started at the first write).
     writer: Mutex<Option<Sender<()>>>,
-    /// The newest generation the writer was woken for.
-    wanted: std::sync::atomic::AtomicU64,
     /// The last generation written and how it went.
     written: Arc<Written>,
     /// Test seam: while set, the writer does not write (a disk that does not finish anything).
@@ -224,7 +223,6 @@ impl MarkerBook {
             path,
             ino,
             writer: Mutex::new(None),
-            wanted: std::sync::atomic::AtomicU64::new(0),
             written: Arc::new((Mutex::new((0, Ok(()))), std::sync::Condvar::new())),
             #[cfg(test)]
             stuck: Arc::new(AtomicBool::new(false)),
@@ -235,8 +233,8 @@ impl MarkerBook {
         lock(&self.state).list.clone()
     }
 
-    /// Wakes the writer (started the first time) for generation `generation`: it writes the list as it is then.
-    fn wake(&self, generation: u64) -> Result<(), String> {
+    /// Wakes the writer (started the first time): it writes the list as it is then.
+    fn wake(&self) -> Result<(), String> {
         let mut w = lock(&self.writer);
         if w.is_none() {
             let (tx, rx) = mpsc::channel::<()>();
@@ -274,7 +272,6 @@ impl MarkerBook {
                 .map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))?;
             *w = Some(tx);
         }
-        self.wanted.fetch_max(generation, Ordering::SeqCst);
         w.as_ref().map(|tx| tx.send(())).transpose().map_err(|_| tr("The markers could not be saved").to_string())?;
         Ok(())
     }
@@ -303,7 +300,7 @@ impl MarkerBook {
         if self.ino.is_none() {
             return Err(tr("The markers could not be saved").to_string());
         }
-        self.wake(generation)?;
+        self.wake()?;
         // what writing it said, if it is done in a moment; otherwise it is kept and written when the disk finishes
         let g = lock(&self.written.0);
         let (g, _) = self.written.1.wait_timeout_while(g, MARK_WAIT, |w| w.0 < generation).unwrap_or_else(|e| e.into_inner());
@@ -313,12 +310,20 @@ impl MarkerBook {
         Ok(())
     }
 
-    /// Waits until the newest generation handed to the writer is written (the end of the recording, on the thread that
-    /// finishes its file: the markers are on disk when it is).
+    /// Has the list as it is now written, and waits for it (the end of the recording, on the thread that finishes its
+    /// file: the markers are on disk when it is). By construction: the newest generation itself, never a number kept
+    /// beside it (round 36: the end waited for what was handed over, which could be an older list). Nothing to write
+    /// while the recording is not at its name (its markers stay in memory for [`MarkerBook::write_for`]).
     fn flush(&self) {
-        let n = self.wanted.load(Ordering::SeqCst);
+        let (placed, generation) = {
+            let b = lock(&self.state);
+            (b.placed, b.generation)
+        };
+        if !placed || lock(&self.written.0).0 >= generation || self.wake().is_err() {
+            return;
+        }
         let g = lock(&self.written.0);
-        drop(self.written.1.wait_while(g, |w| w.0 < n));
+        drop(self.written.1.wait_while(g, |w| w.0 < generation));
     }
 
     /// The markers written for a recording kept under another name (a replacement that did not take the old one's place).
@@ -333,13 +338,12 @@ impl MarkerBook {
     /// The recording is now at its name: its markers are written for it, or the old file's go (by the writer, in
     /// order with the marks after it).
     fn placed(&self) {
-        let generation = {
+        {
             let mut b = lock(&self.state);
             b.placed = true;
             b.generation += 1;
-            b.generation
-        };
-        let _ = self.wake(generation);
+        }
+        let _ = self.wake();
     }
 }
 
@@ -2977,6 +2981,13 @@ mod tests {
         book.flush();
         let on_disk = labels(&path);
         assert_eq!(on_disk.len(), 2 + 8 * 25, "every marker on disk");
+        // the end has the newest list written, by construction: even marks whose saving never ran
+        assert!(book.push(mark(500.0, "unsaved-1")).unwrap().is_some());
+        assert!(book.push(mark(501.0, "unsaved-2")).unwrap().is_some());
+        book.flush();
+        let at_end = labels(&path);
+        assert_eq!(at_end.len(), 2 + 8 * 25 + 2);
+        assert_eq!(at_end[at_end.len() - 2..], ["unsaved-1", "unsaved-2"]);
         for t in 0..8 {
             for k in 0..25 {
                 assert!(on_disk.contains(&format!("{t}-{k}")), "{t}-{k} lost");

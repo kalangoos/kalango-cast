@@ -123,7 +123,8 @@ simulado) e confere cada invariante.
      marcadores: a resposta espera no máximo 1 s pelo disco, e diz se não deu para escrever; a lista vai para o disco
      quando ele termina, e com o arquivo, no fim. Cada mudança da lista é uma geração nova; o fio, acordado, escreve
      sempre a lista **como está agora** (nunca uma cópia entregue a ele) e diz a geração que escreveu; um marcador
-     espera a sua (ou uma mais nova), e o fim espera a mais nova entregue. Assim dois marcadores ao mesmo tempo nunca
+     espera a sua (ou uma mais nova), e o fim manda escrever a lista como está e espera essa geração (a mais nova,
+     pela construção, mesmo a de um marcador cujo salvamento não chegou a rodar). Assim dois marcadores ao mesmo tempo nunca
      perdem um (rodada 36: cada um entregava a sua cópia, elas podiam chegar fora de ordem, e a mais velha, escrita
      por último, apagava o marcador mais novo, também no fim). Uma escrita que falha não deixa temporário vazio nem
      pela metade; um com a lista inteira cujo sync ou rename falhou fica, para a recuperação adotar se o processo
