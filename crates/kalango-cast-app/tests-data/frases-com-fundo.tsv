@@ -1,0 +1,1044 @@
+# Stock phrases alone or with one more word (a sound or a real word), as the real model wrote them and the detector
+# heard them: the round-21 harness (pt/en/es, two voices; clean, music 14/20/26 dB under the speech, pink noise, a
+# room; muffled through a wall) and the 20th critic's short real phrases (clean, noise, room, music 14/20/26), and
+# the muffled ones the model made up in earlier corpora. Columns: language, said|made, set and background, the
+# answer, speech_ms, sure_ms, voice_ms, boosted, the gain it was brought up by (dB). said: the base rule (51c749d)
+# captioned it with this answer, and it stays a caption; made: muffled, made up, the base rule captioned it, and it
+# is not a caption now. Made by table21.py (round 21).
+pt	said	s18-pt clear_m12	Obrigados.	896	768	896	0	1.1
+pt	said	s18-pt clear_m12	Obrigado.	608	544	608	0	2.9
+pt	said	s18-pt clear_m12	Obrigado, obrigado.	1536	1440	1568	0	1.9
+pt	said	s18-pt clear_m12	Obrigado, obrigado.	1088	1056	1088	1	4.2
+pt	said	s18-pt clear_m12	Obrigado, obrigados.	1888	1824	1888	0	1.3
+pt	said	s18-pt clear_m12	Obrigado, obrigado, obrigado.	1984	1952	1984	0	2.1
+pt	said	s18-pt clear_m12	Obrigado, obrigado, obrigado.	1600	1536	1664	1	3.5
+pt	said	s18-pt clear_m12	Obrigado, obrigado, obrigado.	2624	2560	2624	0	1.2
+pt	said	s18-pt clear_m12	Obrigadas.	896	832	896	0	0.2
+pt	said	s18-pt clear_m12	Obrigada.	672	640	672	1	4.5
+pt	said	s18-pt clear_m12	Obrigadas.	1088	1056	1152	0	0.0
+pt	said	s18-pt clear_m12	Obrigada, obrigadas.	1536	1472	1536	0	0.7
+pt	said	s18-pt clear_m12	Obrigada, obrigada.	1152	1088	1152	1	3.3
+pt	said	s18-pt clear_m12	Obrigada, obrigadas.	1920	1824	1920	0	0.0
+pt	said	s18-pt clear_m12	Obrigada, obrigada, obrigada.	2112	2048	2112	0	0.4
+pt	said	s18-pt clear_m12	Obrigada, obrigada, obrigada.	1664	1600	1664	1	3.1
+pt	said	s18-pt clear_m12	Obrigada, obrigada, obrigada.	2688	2592	2688	0	2.9
+pt	said	s18-pt clear_m12	Muito obrigado.	1152	1088	1152	1	4.1
+pt	said	s18-pt clear_m12	Muito obrigado.	896	864	928	1	4.4
+pt	said	s18-pt clear_m12	Muito obrigados.	1504	1344	1504	0	2.1
+pt	said	s18-pt clear_m12	Muito obrigado, muito obrigado.	2080	2048	2080	1	4.6
+pt	said	s18-pt clear_m12	Muito obrigado, muito obrigado.	1696	1632	1696	1	3.4
+pt	said	s18-pt clear_m12	Muito obrigado, muito obrigado.	2560	2496	2560	0	2.6
+pt	said	s18-pt clear_m12	Valeu!	544	480	544	0	1.6
+pt	said	s18-pt clear_m12	Valeu!	480	448	480	0	2.6
+pt	said	s18-pt clear_m12	Valeu!	704	640	736	1	3.3
+pt	said	s18-pt clear_m12	Valeu, valeu!	960	928	992	0	2.9
+pt	said	s18-pt clear_m12	Valeus, Aleu!	768	736	768	0	2.5
+pt	said	s18-pt clear_m12	Valeu, valeu!	1248	1184	1248	0	1.5
+pt	said	s18-pt clear_m12	Valeus, valeus, valeus!	1280	1280	1312	1	3.3
+pt	said	s18-pt clear_m12	Valeu, valeu, valeu!	1056	1056	1056	1	4.2
+pt	said	s18-pt clear_m12	Valeu, valeu, valeu!	1632	1632	1664	1	4.6
+pt	said	s18-pt clear_m12	Tchau.	448	384	448	0	2.5
+pt	said	s18-pt clear_m12	Tchau.	416	352	416	0	2.1
+pt	said	s18-pt clear_m12	Tchau.	544	448	576	1	3.3
+pt	said	s18-pt clear_m12	Tchau, tchau!	768	736	768	0	1.7
+pt	said	s18-pt clear_m12	Tchau, tchau!	640	608	640	1	3.0
+pt	said	s18-pt clear_m12	Tchau, tchau.	1056	960	1056	0	2.0
+pt	said	s18-pt clear_m12	Tchau, tchau, tchau.	1024	992	1024	0	2.0
+pt	said	s18-pt clear_m12	Tchau, tchau, tchau.	864	864	864	1	3.6
+pt	said	s18-pt clear_m12	Obrigado.	800	768	832	0	0.5
+pt	said	s18-pt clear_m12	Obrigado.	640	640	672	1	4.1
+pt	said	s18-pt clear_m12	Muito obrigado.	1024	1024	1056	0	0.6
+pt	said	s18-pt clear_m12	Obrigado, obrigados.	1472	1408	1472	0	0.8
+pt	said	s18-pt clear_m12	Obrigado, obrigado.	1088	992	1120	1	4.6
+pt	said	s18-pt clear_m12	Obrigado, obrigados.	1888	1824	1888	0	0.0
+pt	said	s18-pt clear_m12	Obrigado, obrigado, obrigado.	2016	1952	2016	0	0.3
+pt	said	s18-pt clear_m12	Obrigado, obrigado, obrigado.	1600	1536	1600	1	4.5
+pt	said	s18-pt clear_m12	Obrigado, obrigado, obrigado.	2624	2592	2624	0	0.0
+pt	said	s18-pt clear_m12	Obrigada.	928	864	928	0	0.2
+pt	said	s18-pt clear_m12	Obrigada.	640	544	640	1	5.7
+pt	said	s18-pt clear_m12	Obrigada, obrigadas.	1472	1440	1504	0	1.3
+pt	said	s18-pt clear_m12	Obrigada, obrigada.	1120	1056	1152	1	4.4
+pt	said	s18-pt clear_m12	Sobrigada, obrigadas.	1920	1856	1920	0	0.5
+pt	said	s18-pt clear_m12	Obrigada, obrigada, obrigada.	2144	2080	2144	0	0.7
+pt	said	s18-pt clear_m12	Obrigada, obrigada, obrigada.	1696	1600	1696	1	5.1
+pt	said	s18-pt clear_m12	Sobrigada, obrigada, obrigadas.	2720	2656	2752	0	0.6
+pt	said	s18-pt clear_m12	Muito obrigado.	1120	1088	1120	0	2.6
+pt	said	s18-pt clear_m12	Muito obrigado.	896	832	896	1	3.9
+pt	said	s18-pt clear_m12	Muito obrigados.	1440	1312	1440	1	4.4
+pt	said	s18-pt clear_m12	Muito obrigado, muito obrigado.	1952	1888	1952	1	3.9
+pt	said	s18-pt clear_m12	Muito obrigado, muito obrigado.	1664	1600	1664	1	3.3
+pt	said	s18-pt clear_m12	Muito obrigado, muito obrigado.	2496	2432	2496	1	3.7
+pt	said	s18-pt clear_m12	Valeu!	544	480	544	0	2.3
+pt	said	s18-pt clear_m12	Valeu!	512	448	512	0	1.5
+pt	said	s18-pt clear_m12	Valeu!	768	704	768	1	3.3
+pt	said	s18-pt clear_m12	Valeus, valeu!	960	896	960	0	1.9
+pt	said	s18-pt clear_m12	Valeu, valeu!	736	736	736	0	2.1
+pt	said	s18-pt clear_m12	Valeus, valeus!	1344	1248	1344	0	2.5
+pt	said	s18-pt clear_m12	Valeu, valeu, valeu.	1280	1248	1280	0	1.4
+pt	said	s18-pt clear_m12	Valeu, valeu, valeu!	1088	1056	1088	1	3.1
+pt	said	s18-pt clear_m12	Valeus, valeus, valeu!	1632	1568	1632	1	3.0
+pt	said	s18-pt clear_m12	Tchau.	448	416	448	0	3.0
+pt	said	s18-pt clear_m12	Tchau.	384	320	384	1	4.2
+pt	said	s18-pt clear_m12	Tchau, tchau.	768	704	768	1	3.6
+pt	said	s18-pt clear_m12	Tchau, tchau.	640	608	640	1	3.8
+pt	said	s18-pt clear_m12	Tchau, tchau, tchau.	1088	1056	1088	1	4.1
+pt	said	s18-pt clear_m12	Tchau, tchau, tchau.	896	864	896	0	2.3
+pt	said	s18-pt clear_m24	Obrigado.	896	832	928	1	13.1
+pt	said	s18-pt clear_m24	Obrigado.	640	544	640	1	14.9
+pt	said	s18-pt clear_m24	Muito obrigado.	1088	1024	1120	1	12.0
+pt	said	s18-pt clear_m24	Obrigado, obrigado.	1600	1504	1600	1	13.9
+pt	said	s18-pt clear_m24	Obrigado, obrigado.	1120	1056	1120	1	16.1
+pt	said	s18-pt clear_m24	Obrigado, obrigados.	1920	1856	1920	1	13.3
+pt	said	s18-pt clear_m24	Obrigado, obrigado, obrigado.	2048	1984	2080	1	14.1
+pt	said	s18-pt clear_m24	Obrigado, obrigado, obrigado.	1600	1536	1696	1	15.4
+pt	said	s18-pt clear_m24	Obrigado, obrigado, obrigado.	2624	2560	2624	1	13.2
+pt	said	s18-pt clear_m24	Obrigadas.	928	832	928	1	12.2
+pt	said	s18-pt clear_m24	Obrigada.	704	640	736	1	16.5
+pt	said	s18-pt clear_m24	Obrigadas.	1120	1056	1120	1	11.2
+pt	said	s18-pt clear_m24	Obrigada, obrigada.	1568	1504	1568	1	12.7
+pt	said	s18-pt clear_m24	Obrigada, obrigada.	1152	1088	1152	1	15.3
+pt	said	s18-pt clear_m24	Obrigada, obrigadas.	1952	1856	1952	1	11.4
+pt	said	s18-pt clear_m24	Obrigada, obrigada, obrigada.	2112	2016	2112	1	12.4
+pt	said	s18-pt clear_m24	Obrigada, obrigada, obrigada.	1696	1600	1696	1	15.1
+pt	said	s18-pt clear_m24	Obrigada, obrigada, obrigada.	2752	2656	2752	1	14.9
+pt	said	s18-pt clear_m24	Muito obrigado.	1152	1088	1152	1	16.1
+pt	said	s18-pt clear_m24	Muito obrigado.	896	896	928	1	16.4
+pt	said	s18-pt clear_m24	Muito obrigados.	1504	1408	1504	1	14.1
+pt	said	s18-pt clear_m24	Muito obrigado, muito obrigado.	2080	2048	2112	1	16.6
+pt	said	s18-pt clear_m24	Muito obrigado, muito obrigado.	1696	1632	1728	1	15.4
+pt	said	s18-pt clear_m24	Muito obrigado, muito obrigado.	2560	2496	2560	1	14.6
+pt	said	s18-pt clear_m24	Valeu!	544	512	544	1	13.6
+pt	said	s18-pt clear_m24	Valeu!	448	416	448	1	14.6
+pt	said	s18-pt clear_m24	Valeu!	736	608	736	1	15.3
+pt	said	s18-pt clear_m24	Valeu, valeu!	928	896	960	1	14.9
+pt	said	s18-pt clear_m24	Valeus, Aleu!	736	704	768	1	14.4
+pt	said	s18-pt clear_m24	Valeu, valeu!	1248	1216	1248	1	13.5
+pt	said	s18-pt clear_m24	Valeus, valeus, valeus!	1280	1248	1312	1	15.3
+pt	said	s18-pt clear_m24	Valeu, valeu, valeu.	1056	992	1056	1	16.2
+pt	said	s18-pt clear_m24	Valeus, valeus, valeu!	1664	1632	1664	1	16.6
+pt	said	s18-pt clear_m24	Tchau.	448	384	448	1	14.5
+pt	said	s18-pt clear_m24	Tchau.	416	352	416	1	14.1
+pt	said	s18-pt clear_m24	Tchau.	576	480	576	1	15.3
+pt	said	s18-pt clear_m24	Tchau, tchau!	800	736	800	1	13.7
+pt	said	s18-pt clear_m24	Tchau, tchau!	640	608	672	1	15.0
+pt	said	s18-pt clear_m24	Chau, tchau.	1056	992	1088	1	14.0
+pt	said	s18-pt clear_m24	Tchau, tchau, tchau.	1088	1024	1088	1	14.0
+pt	said	s18-pt clear_m24	Tchau, tchau, tchau.	896	832	896	1	15.6
+pt	said	s18-pt clear_m24	Tchau, tchau, tchau.	1408	1344	1408	1	13.9
+pt	said	s18-pt clear_m24	Obrigado.	832	768	832	1	12.5
+pt	said	s18-pt clear_m24	Obrigado.	640	576	640	1	16.1
+pt	said	s18-pt clear_m24	Obrigado.	1024	1024	1056	1	12.6
+pt	said	s18-pt clear_m24	Obrigado, obrigados.	1472	1408	1504	1	12.8
+pt	said	s18-pt clear_m24	Obrigado, obrigado.	1088	1024	1152	1	16.6
+pt	said	s18-pt clear_m24	Obrigado, obrigados.	1920	1888	1920	1	11.6
+pt	said	s18-pt clear_m24	Obrigado, obrigado, obrigado.	2016	1920	2016	1	12.3
+pt	said	s18-pt clear_m24	Obrigado, obrigado, obrigado.	1632	1536	1632	1	16.5
+pt	said	s18-pt clear_m24	Obrigado, obrigado, obrigado.	2592	2560	2624	1	12.0
+pt	said	s18-pt clear_m24	Obrigada.	960	864	960	1	12.2
+pt	said	s18-pt clear_m24	Obrigada.	640	544	640	1	17.7
+pt	said	s18-pt clear_m24	Obrigada, obrigadas.	1472	1440	1504	1	13.3
+pt	said	s18-pt clear_m24	Obrigada, obrigada.	1120	1088	1152	1	16.4
+pt	said	s18-pt clear_m24	Sobrigada, obrigadas.	1952	1888	1952	1	12.5
+pt	said	s18-pt clear_m24	Obrigada, obrigada, obrigada.	2144	2048	2176	1	12.7
+pt	said	s18-pt clear_m24	Obrigada, obrigada, obrigada.	1696	1632	1696	1	17.2
+pt	said	s18-pt clear_m24	Sobrigada, obrigada, obrigadas.	2752	2656	2784	1	12.6
+pt	said	s18-pt clear_m24	Muito obrigado.	1152	1088	1152	1	14.6
+pt	said	s18-pt clear_m24	Muito obrigado.	928	832	928	1	15.9
+pt	said	s18-pt clear_m24	Muito obrigados.	1440	1216	1440	1	16.4
+pt	said	s18-pt clear_m24	Muito obrigado, muito obrigado.	1952	1920	1952	1	15.9
+pt	said	s18-pt clear_m24	Muito obrigado, muito obrigado.	1632	1568	1664	1	15.3
+pt	said	s18-pt clear_m24	Muito obrigado, muito obrigado.	2464	2432	2496	1	15.7
+pt	said	s18-pt clear_m24	Valeu!	544	512	544	1	14.3
+pt	said	s18-pt clear_m24	Valeu!	512	416	512	1	13.5
+pt	said	s18-pt clear_m24	Valeu!	768	704	768	1	15.3
+pt	said	s18-pt clear_m24	Valeus, valeu!	960	896	960	1	13.9
+pt	said	s18-pt clear_m24	Valeu, valeu!	736	736	768	1	14.1
+pt	said	s18-pt clear_m24	Valeus, valeus!	1344	1216	1344	1	14.5
+pt	said	s18-pt clear_m24	Valeus, valeus, valeu!	1280	1248	1312	1	13.4
+pt	said	s18-pt clear_m24	Valeu, valeu, valeu.	1088	1024	1088	1	15.1
+pt	said	s18-pt clear_m24	Valeus, valeus, valeu!	1632	1568	1632	1	15.0
+pt	said	s18-pt clear_m24	Tchau.	416	352	416	1	16.2
+pt	said	s18-pt clear_m24	Tchau, tchau!	768	736	800	1	15.6
+pt	said	s18-pt clear_m24	Tchau, tchau!	640	608	640	1	15.8
+pt	said	s18-pt clear_m24	Tchau, tchau, tchau.	1088	1024	1120	1	16.1
+pt	said	s18-pt clear_m24	Tchau, tchau, tchau.	896	864	896	1	14.3
+pt	made	s18-pt muf_wall	Muito obrigado e muito obrigado.	1632	736	1664	1	16.2
+en	said	s18-en clear_m12	Thank you.	768	736	768	0	1.2
+en	said	s18-en clear_m12	Thank you.	640	576	672	0	1.9
+en	said	s18-en clear_m12	Thank you.	928	896	928	0	2.5
+en	said	s18-en clear_m12	Thank you, thank you.	1344	1344	1376	0	3.0
+en	said	s18-en clear_m12	Thank you, thank you.	1152	1088	1152	0	1.6
+en	said	s18-en clear_m12	Thank you, thank you.	1760	1632	1760	0	2.1
+en	said	s18-en clear_m12	Thanks.	608	576	608	0	1.1
+en	said	s18-en clear_m12	Thanks.	480	448	480	0	0.7
+en	said	s18-en clear_m12	Thanks.	800	768	832	0	0.9
+en	said	s18-en clear_m12	Thanks, thanks.	1088	992	1088	0	0.4
+en	said	s18-en clear_m12	Thanks, thanks.	896	800	896	0	1.8
+en	said	s18-en clear_m12	Thanks, thanks.	1376	1280	1408	0	0.8
+en	said	s18-en clear_m12	Thanks, thanks, thanks.	1568	1440	1568	0	1.6
+en	said	s18-en clear_m12	Thanks, thanks, thanks.	1312	1248	1312	0	0.2
+en	said	s18-en clear_m12	Thanks, thanks, thanks.	1984	1792	2112	0	0.6
+en	said	s18-en clear_m12	Thank you so much.	1248	1152	1248	0	1.0
+en	said	s18-en clear_m12	Thank you so much.	1056	992	1056	0	1.1
+en	said	s18-en clear_m12	Thank you so much.	1632	1600	1696	0	1.5
+en	said	s18-en clear_m12	Thank you so much. Thank you so much.	2240	2144	2464	0	1.3
+en	said	s18-en clear_m12	Thank you so much. Thank you so much.	1856	1728	1984	0	0.9
+en	said	s18-en clear_m12	Thank you so much. Thank you so much.	2752	2688	3072	0	1.8
+en	said	s18-en clear_m12	Bye.	672	576	672	0	1.0
+en	said	s18-en clear_m12	Bye.	512	512	544	0	1.4
+en	said	s18-en clear_m12	Bye.	864	800	864	0	0.2
+en	said	s18-en clear_m12	Bye bye.	1024	960	1024	0	1.4
+en	said	s18-en clear_m12	Bye bye.	704	608	800	0	2.5
+en	said	s18-en clear_m12	Bye, bye.	1344	1248	1344	0	0.0
+en	said	s18-en clear_m12	A bye bye.	1056	960	1056	0	0.0
+en	said	s18-en clear_m12	Thanks for watching.	1216	1216	1248	0	2.7
+en	said	s18-en clear_m12	Thanks for watching.	1120	1056	1120	0	2.4
+en	said	s18-en clear_m12	Thanks for watching.	1600	1600	1664	0	1.0
+en	said	s18-en clear_m12	Thanks for watching. Thanks for watching.	2336	2272	2528	0	0.3
+en	said	s18-en clear_m12	Thanks for watching. Thanks for watching.	1888	1824	2016	0	1.3
+en	said	s18-en clear_m12	Thanks for watching. Thanks for watching.	2816	2784	3104	0	1.1
+en	said	s18-en clear_m12	Thank you.	576	576	576	0	1.9
+en	said	s18-en clear_m12	Thank you.	544	480	544	0	0.2
+en	said	s18-en clear_m12	A thank you.	864	736	864	0	0.9
+en	said	s18-en clear_m12	Thank you is thank you.	1088	1056	1120	0	0.7
+en	said	s18-en clear_m12	Thank you, thank you.	992	960	992	0	2.0
+en	said	s18-en clear_m12	Thank you, thank you.	1408	1248	1440	0	0.1
+en	said	s18-en clear_m12	Thanks.	544	480	544	0	0.0
+en	said	s18-en clear_m12	Thanks.	448	416	448	0	0.7
+en	said	s18-en clear_m12	Thanks.	768	704	768	0	0.0
+en	said	s18-en clear_m12	Thanks, thanks.	896	832	896	0	1.1
+en	said	s18-en clear_m12	Thanks, thanks.	800	704	800	0	2.1
+en	said	s18-en clear_m12	Thanks, thanks.	1280	1120	1280	0	0.6
+en	said	s18-en clear_m12	Thanks, thanks, thanks.	1248	1216	1248	0	1.5
+en	said	s18-en clear_m12	Thanks, thanks, thanks.	1056	992	1056	0	2.5
+en	said	s18-en clear_m12	Thanks, thanks, thanks.	1600	1376	1600	0	0.0
+en	said	s18-en clear_m12	Thank you so much.	992	960	992	0	0.9
+en	said	s18-en clear_m12	Thank you so much.	864	832	864	0	1.5
+en	said	s18-en clear_m12	Thank you so much.	1216	1184	1216	0	0.1
+en	said	s18-en clear_m12	Thank you so much. Thank you so much.	1664	1568	1792	0	1.1
+en	said	s18-en clear_m12	Thank you so much, thank you so much.	1440	1440	1536	0	0.3
+en	said	s18-en clear_m12	Thank you so much. Thank you so much.	2176	2048	2432	0	1.2
+en	said	s18-en clear_m12	Bye.	480	448	544	0	0.9
+en	said	s18-en clear_m12	Bye.	640	544	640	0	0.0
+en	said	s18-en clear_m12	Bye bye.	704	576	704	0	0.7
+en	said	s18-en clear_m12	Bye bye.	576	448	576	1	3.3
+en	said	s18-en clear_m12	Bye, bye.	992	896	1024	0	0.0
+en	said	s18-en clear_m12	Bye, bye, bye.	960	896	992	0	0.6
+en	said	s18-en clear_m12	Bye, bye, bye.	1216	1184	1280	0	2.0
+en	said	s18-en clear_m12	Thanks for watching.	1088	1056	1088	0	0.2
+en	said	s18-en clear_m12	Thanks for watching.	896	864	896	0	0.9
+en	said	s18-en clear_m12	Thanks for watching.	1312	1248	1312	0	0.4
+en	said	s18-en clear_m12	Thanks for watching. Thanks for watching.	2016	1856	2144	0	1.0
+en	said	s18-en clear_m12	Thanks for watching. Thanks for watching.	1632	1632	1760	0	1.2
+en	said	s18-en clear_m12	Thanks for watching. Thanks for watching.	2336	2272	2592	0	1.2
+en	said	s18-en clear_m24	Thank you.	768	736	768	1	13.2
+en	said	s18-en clear_m24	Thank you.	608	544	640	1	13.9
+en	said	s18-en clear_m24	Thank you.	928	896	928	1	14.5
+en	said	s18-en clear_m24	Thank you, thank you.	1344	1312	1344	1	15.0
+en	said	s18-en clear_m24	Thank you, thank you.	1152	1088	1152	1	13.6
+en	said	s18-en clear_m24	Thank you, thank you.	1664	1632	1760	1	14.2
+en	said	s18-en clear_m24	Thanks.	608	544	608	1	13.1
+en	said	s18-en clear_m24	Thanks.	480	416	480	1	12.7
+en	said	s18-en clear_m24	Thanks.	800	736	832	1	12.9
+en	said	s18-en clear_m24	Thanks, thanks.	1056	960	1088	1	12.4
+en	said	s18-en clear_m24	Thanks, thanks.	896	800	896	1	13.8
+en	said	s18-en clear_m24	Thanks, thanks.	1376	1280	1376	1	12.8
+en	said	s18-en clear_m24	Thanks, thanks, thanks.	1536	1344	1568	1	13.7
+en	said	s18-en clear_m24	Thanks, thanks, thanks.	1312	1216	1312	1	12.2
+en	said	s18-en clear_m24	Thanks, thanks, thanks.	1952	1792	2112	1	12.6
+en	said	s18-en clear_m24	Thank you so much.	1216	1120	1216	1	13.0
+en	said	s18-en clear_m24	Thank you so much.	1056	992	1056	1	13.1
+en	said	s18-en clear_m24	Thank you so much.	1600	1536	1632	1	13.5
+en	said	s18-en clear_m24	Thank you so much. Thank you so much.	2240	2144	2464	1	13.3
+en	said	s18-en clear_m24	Thank you so much. Thank you so much.	1792	1696	1984	1	12.8
+en	said	s18-en clear_m24	Thank you so much. Thank you so much.	2752	2624	3072	1	13.8
+en	said	s18-en clear_m24	Bye.	672	576	672	1	13.0
+en	said	s18-en clear_m24	Bye.	512	480	544	1	13.4
+en	said	s18-en clear_m24	Bye.	864	800	864	1	12.2
+en	said	s18-en clear_m24	Bye bye.	1024	960	1024	1	13.4
+en	said	s18-en clear_m24	Bye bye.	704	608	800	1	14.6
+en	said	s18-en clear_m24	Bye, bye.	1344	1248	1344	1	11.7
+en	said	s18-en clear_m24	Not a bye-bye.	1056	928	1056	1	11.8
+en	said	s18-en clear_m24	Thanks for watching.	1216	1184	1216	1	14.7
+en	said	s18-en clear_m24	Thanks for watching.	1088	992	1120	1	14.4
+en	said	s18-en clear_m24	Thanks for watching.	1600	1600	1600	1	13.0
+en	said	s18-en clear_m24	Thanks for watching. Thanks for watching.	2336	2240	2528	1	12.3
+en	said	s18-en clear_m24	Thanks for watching. Thanks for watching.	1888	1792	2016	1	13.3
+en	said	s18-en clear_m24	Thanks for watching. Thanks for watching.	2816	2752	3104	1	13.1
+en	said	s18-en clear_m24	Thank you.	576	576	576	1	13.9
+en	said	s18-en clear_m24	Thank you.	512	448	544	1	12.2
+en	said	s18-en clear_m24	Thank you.	832	736	864	1	12.9
+en	said	s18-en clear_m24	Thank you is thank you.	1088	1024	1088	1	12.7
+en	said	s18-en clear_m24	Thank you, thank you.	992	928	992	1	14.0
+en	said	s18-en clear_m24	Thank you, thank you.	1408	1216	1440	1	12.1
+en	said	s18-en clear_m24	Thanks.	544	384	544	1	11.6
+en	said	s18-en clear_m24	Thanks.	480	384	480	1	12.7
+en	said	s18-en clear_m24	Thanks.	736	672	736	1	11.9
+en	said	s18-en clear_m24	Thanks, thanks.	896	768	896	1	13.1
+en	said	s18-en clear_m24	Thanks, thanks.	800	672	800	1	14.1
+en	said	s18-en clear_m24	Thanks, thanks.	1216	1120	1280	1	12.6
+en	said	s18-en clear_m24	Thanks, thanks, thanks.	1248	1216	1280	1	13.5
+en	said	s18-en clear_m24	Thanks, thanks, thanks.	1088	992	1088	1	14.6
+en	said	s18-en clear_m24	Thanks, thanks, thanks.	1600	1408	1600	1	12.0
+en	said	s18-en clear_m24	Thank you so much.	992	960	992	1	12.9
+en	said	s18-en clear_m24	Thank you so much.	832	800	864	1	13.5
+en	said	s18-en clear_m24	Thank you so much.	1216	1184	1216	1	12.1
+en	said	s18-en clear_m24	Thank you so much. Thank you so much.	1696	1568	1824	1	13.1
+en	said	s18-en clear_m24	Thank you so much. Thank you so much.	1472	1440	1568	1	12.3
+en	said	s18-en clear_m24	Thank you so much. Thank you so much.	2176	2048	2400	1	13.2
+en	said	s18-en clear_m24	Bye.	480	480	512	1	12.9
+en	said	s18-en clear_m24	Bye.	640	512	640	1	11.5
+en	said	s18-en clear_m24	Bye bye.	704	544	704	1	12.7
+en	said	s18-en clear_m24	Bye bye.	608	448	608	1	15.3
+en	said	s18-en clear_m24	Bye, bye.	928	896	992	1	12.0
+en	said	s18-en clear_m24	Bye, bye, bye.	960	896	960	1	12.6
+en	said	s18-en clear_m24	Bye, bye, bye.	1280	1184	1280	1	14.0
+en	said	s18-en clear_m24	Thanks for watching.	1088	1024	1088	1	12.2
+en	said	s18-en clear_m24	Thanks for watching.	896	864	896	1	12.9
+en	said	s18-en clear_m24	Thanks for watching.	1280	1248	1280	1	12.4
+en	said	s18-en clear_m24	Thanks for watching. Thanks for watching.	1984	1856	2144	1	13.0
+en	said	s18-en clear_m24	Thanks for watching. Thanks for watching.	1632	1600	1760	1	13.2
+en	said	s18-en clear_m24	Thanks for watching. Thanks for watching.	2336	2272	2592	1	13.2
+es	said	s18-es clear_m12	gracias.	704	672	736	1	3.5
+es	said	s18-es clear_m12	gracias.	608	544	608	0	1.5
+es	said	s18-es clear_m12	Gracias.	992	928	992	1	3.8
+es	said	s18-es clear_m12	Gracias, gracias.	1216	1184	1216	0	2.4
+es	said	s18-es clear_m12	gracias gracias	1024	896	1024	1	4.6
+es	said	s18-es clear_m12	Gracias, gracias.	1600	1536	1600	0	2.5
+es	said	s18-es clear_m12	Gracias, gracias, gracias.	1728	1728	1760	0	1.9
+es	said	s18-es clear_m12	gracias gracias gracias	1472	1344	1472	1	3.8
+es	said	s18-es clear_m12	Gracias, gracias, gracias.	2176	2112	2176	0	1.1
+es	said	s18-es clear_m12	muchas gracias.	1152	1088	1184	1	3.5
+es	said	s18-es clear_m12	Muchas gracias.	992	960	992	1	3.3
+es	said	s18-es clear_m12	Muchas gracias.	1440	1280	1536	0	0.8
+es	said	s18-es clear_m12	Muchas gracias, muchas gracias.	2112	2016	2112	1	4.5
+es	said	s18-es clear_m12	Muchas gracias, muchas gracias.	1568	1472	1696	1	3.8
+es	said	s18-es clear_m12	Muchas gracias, muchas gracias.	2752	2624	2752	1	3.5
+es	said	s18-es clear_m12	Adiós.	640	640	640	1	3.3
+es	said	s18-es clear_m12	Adiós.	544	512	576	0	1.2
+es	said	s18-es clear_m12	Adiós.	768	704	800	0	2.3
+es	said	s18-es clear_m12	Adiós, adiós.	1088	1024	1120	0	0.0
+es	said	s18-es clear_m12	Adiós, adiós.	928	864	928	0	2.3
+es	said	s18-es clear_m12	Adiós, adiós.	1408	1312	1408	0	1.6
+es	said	s18-es clear_m12	Adiós, adiós, adiós.	1504	1440	1536	0	0.0
+es	said	s18-es clear_m12	Adiós, adiós, adiós.	1216	1152	1216	0	0.1
+es	said	s18-es clear_m12	Adiós, adiós, adiós.	2048	1984	2048	0	2.2
+es	said	s18-es clear_m12	muchísimas gracias.	1408	1344	1408	1	4.5
+es	said	s18-es clear_m12	muchísimas gracias.	1184	1120	1184	1	4.6
+es	said	s18-es clear_m12	Muchísimas gracias.	1824	1696	1856	0	2.7
+es	said	s18-es clear_m12	Muchísimas gracias, muchísimas gracias.	2560	2496	2560	1	4.1
+es	said	s18-es clear_m12	muchísimas gracias, muchísimas gracias.	2176	2080	2208	1	3.4
+es	said	s18-es clear_m12	Muchísimas gracias, muchísimas gracias.	3392	3232	3392	1	4.9
+es	said	s18-es clear_m12	gracias.	704	640	704	0	2.1
+es	said	s18-es clear_m12	gracias.	576	544	576	0	1.8
+es	said	s18-es clear_m12	Gracias.	864	800	864	0	1.7
+es	said	s18-es clear_m12	Gracias, gracias.	1184	1184	1184	0	2.1
+es	said	s18-es clear_m12	gracias gracias.	992	928	992	1	3.3
+es	said	s18-es clear_m12	Gracias, gracias.	1536	1440	1536	0	1.8
+es	said	s18-es clear_m12	gracias gracias gracias	1632	1568	1632	0	2.5
+es	said	s18-es clear_m12	gracias gracias gracias.	1344	1280	1344	0	2.6
+es	said	s18-es clear_m12	Gracias, gracias, gracias.	2112	2080	2112	0	2.6
+es	said	s18-es clear_m12	muchas gracias.	1120	1120	1184	1	3.7
+es	said	s18-es clear_m12	muchas gracias.	928	832	928	1	3.8
+es	said	s18-es clear_m12	Muchas gracias.	1472	1376	1472	1	3.1
+es	said	s18-es clear_m12	muchas gracias muchas gracias.	2080	1952	2080	0	2.6
+es	said	s18-es clear_m12	muchas gracias muchas gracias.	1696	1568	1696	1	3.1
+es	said	s18-es clear_m12	Muchas gracias, muchas gracias.	2464	2400	2528	1	3.6
+es	said	s18-es clear_m12	Adiós.	608	544	608	1	5.1
+es	said	s18-es clear_m12	Adiós.	544	544	576	1	5.6
+es	said	s18-es clear_m12	Adiós.	672	672	704	1	3.9
+es	said	s18-es clear_m12	Adiós, adiós.	1056	1024	1056	1	4.4
+es	said	s18-es clear_m12	Adiós, adiós.	864	832	864	1	3.2
+es	said	s18-es clear_m12	Adiós, adiós.	1344	1280	1344	1	3.8
+es	said	s18-es clear_m12	Adiós, adiós, adiós.	1440	1408	1440	1	3.3
+es	said	s18-es clear_m12	Adiós, adiós, adiós.	1056	992	1120	1	4.2
+es	said	s18-es clear_m12	Adiós, adiós, adiós.	1984	1920	1984	1	3.9
+es	said	s18-es clear_m12	muchísimas gracias.	1376	1312	1408	1	3.2
+es	said	s18-es clear_m12	muchísimas gracias.	1088	1056	1088	1	3.3
+es	said	s18-es clear_m12	Muchísimas gracias.	1600	1536	1600	1	4.3
+es	said	s18-es clear_m12	muchísimas gracias, muchísimas gracias.	2496	2400	2528	1	3.2
+es	said	s18-es clear_m12	muchísimas gracias muchísimas gracias.	2112	2048	2144	0	2.6
+es	said	s18-es clear_m12	Muchísimas gracias, muchísimas gracias.	3232	3040	3264	1	3.2
+es	said	s18-es clear_m24	Gracias.	704	704	736	1	15.4
+es	said	s18-es clear_m24	Gracias.	608	544	608	1	13.5
+es	said	s18-es clear_m24	Gracias.	992	960	992	1	15.8
+es	said	s18-es clear_m24	Gracias, gracias.	1248	1184	1248	1	14.4
+es	said	s18-es clear_m24	Gracias, gracias.	1056	960	1088	1	16.6
+es	said	s18-es clear_m24	Gracias, gracias.	1600	1568	1600	1	14.5
+es	said	s18-es clear_m24	Gracias, gracias, gracias.	1760	1696	1760	1	13.9
+es	said	s18-es clear_m24	Gracias, gracias, gracias.	1504	1376	1504	1	15.8
+es	said	s18-es clear_m24	Gracias, gracias, gracias.	2176	2144	2176	1	13.1
+es	said	s18-es clear_m24	Muchas gracias.	1184	1120	1216	1	15.5
+es	said	s18-es clear_m24	Muchas gracias.	992	960	1024	1	15.3
+es	said	s18-es clear_m24	Muchas gracias.	1536	1280	1536	1	12.8
+es	said	s18-es clear_m24	Muchas gracias, muchas gracias.	2144	2048	2144	1	16.5
+es	said	s18-es clear_m24	Muchas gracias, muchas gracias.	1696	1568	1696	1	15.8
+es	said	s18-es clear_m24	Muchas gracias, muchas gracias.	2784	2688	2784	1	15.5
+es	said	s18-es clear_m24	Adiós.	640	576	640	1	15.3
+es	said	s18-es clear_m24	Adiós.	544	512	576	1	13.2
+es	said	s18-es clear_m24	Adiós, adiós.	1088	1024	1088	1	12.0
+es	said	s18-es clear_m24	Adiós, adiós.	960	864	960	1	14.4
+es	said	s18-es clear_m24	Adiós, adiós.	1408	1312	1408	1	13.6
+es	said	s18-es clear_m24	Adiós, adiós, adiós.	1536	1472	1536	1	11.9
+es	said	s18-es clear_m24	Adiós, adiós, adiós.	1248	1184	1248	1	12.1
+es	said	s18-es clear_m24	Adiós, adiós, adiós.	2048	1984	2048	1	14.2
+es	said	s18-es clear_m24	Muchísimas gracias.	1408	1376	1440	1	16.5
+es	said	s18-es clear_m24	Muchísimas gracias.	1216	1152	1216	1	16.6
+es	said	s18-es clear_m24	Muchísimas gracias.	1824	1728	1856	1	14.7
+es	said	s18-es clear_m24	Muchísimas gracias, muchísimas gracias.	2560	2496	2560	1	16.1
+es	said	s18-es clear_m24	Muchísimas gracias, muchísimas gracias.	2176	2048	2176	1	15.4
+es	said	s18-es clear_m24	Muchísimas gracias, muchísimas gracias.	3392	3232	3392	1	16.9
+es	said	s18-es clear_m24	Gracias.	704	672	704	1	14.1
+es	said	s18-es clear_m24	Gracias.	576	512	576	1	13.8
+es	said	s18-es clear_m24	Gracias.	864	800	896	1	13.7
+es	said	s18-es clear_m24	Gracias, gracias.	1280	1216	1280	1	14.1
+es	said	s18-es clear_m24	Gracias, gracias.	1024	960	1024	1	15.3
+es	said	s18-es clear_m24	Gracias, gracias.	1536	1472	1568	1	13.8
+es	said	s18-es clear_m24	Gracias, gracias, gracias.	1664	1632	1664	1	14.5
+es	said	s18-es clear_m24	Gracias, gracias, gracias.	1440	1344	1440	1	14.6
+es	said	s18-es clear_m24	Gracias, gracias, gracias.	2144	2112	2144	1	14.6
+es	said	s18-es clear_m24	Muchas gracias.	1152	1120	1184	1	15.6
+es	said	s18-es clear_m24	Muchas gracias.	992	896	992	1	15.8
+es	said	s18-es clear_m24	Muchas gracias.	1472	1344	1472	1	15.1
+es	said	s18-es clear_m24	Muchas gracias, muchas gracias.	2080	1984	2112	1	14.6
+es	said	s18-es clear_m24	Muchas gracias, muchas gracias.	1696	1600	1696	1	15.1
+es	said	s18-es clear_m24	Muchas gracias, muchas gracias.	2560	2432	2560	1	15.6
+es	said	s18-es clear_m24	Adiós.	608	544	608	1	17.1
+es	said	s18-es clear_m24	Adiós.	576	544	576	1	17.6
+es	said	s18-es clear_m24	Adiós.	672	640	672	1	15.9
+es	said	s18-es clear_m24	Adiós, adiós.	1056	1024	1056	1	16.4
+es	said	s18-es clear_m24	Adiós, adiós.	864	800	896	1	15.2
+es	said	s18-es clear_m24	Adiós, adiós.	1312	1280	1344	1	15.8
+es	said	s18-es clear_m24	Adiós, adiós, adiós.	1472	1440	1472	1	15.3
+es	said	s18-es clear_m24	Adiós, adiós, adiós.	1088	1056	1152	1	16.2
+es	said	s18-es clear_m24	Adiós, adiós, adiós.	2016	1920	2016	1	15.9
+es	said	s18-es clear_m24	Muchísimas gracias.	1408	1344	1440	1	15.2
+es	said	s18-es clear_m24	Muchísimas gracias.	1088	1056	1120	1	15.3
+es	said	s18-es clear_m24	Muchísimas gracias.	1600	1568	1600	1	16.3
+es	said	s18-es clear_m24	Muchísimas gracias, muchísimas gracias.	2528	2432	2528	1	15.2
+es	said	s18-es clear_m24	Muchísimas gracias, muchísimas gracias.	2112	2016	2144	1	14.6
+es	said	s18-es clear_m24	Muchísimas gracias, muchísimas gracias.	3264	3072	3264	1	15.2
+en	made	k18-muf-en mf400	Thank you, sir.	1024	640	1024	1	13.2
+en	made	k18-muf-en mf600	Thank you, baby.	672	0	832	1	16.7
+en	made	k18-muf-en mf600	Thank you, David.	928	0	928	1	17.6
+pt	said	h21-pt clean	Obrigados.	896	800	896	1	3.9
+pt	said	h21-pt clean	Obrigada, obrigadas.	1536	1440	1568	0	2.1
+pt	said	h21-pt clean	Ah, obrigado.	1024	992	1056	1	5.5
+pt	said	h21-pt clean	Obrigada, obrigada.	1632	1536	1632	1	3.8
+pt	said	h21-pt clean	Obrigado, pessoal.	1440	1376	1440	1	4.5
+pt	said	h21-pt clean	Obrigada, Júlia.	1184	1120	1184	1	5.0
+pt	said	h21-pt clean	Valeu, galeras!	1120	1024	1152	1	3.7
+pt	said	h21-pt clean	Muito obrigado.	800	768	800	0	3.0
+pt	said	h21-pt clean	Obrigada, obrigadas.	1472	1408	1504	0	2.8
+pt	said	h21-pt clean	Ah, obrigado.	1056	1024	1120	1	3.6
+pt	said	h21-pt clean	As obrigada, obrigadas.	1632	1536	1632	1	5.5
+pt	said	h21-pt clean	Obrigado, pessoal.	1312	1248	1312	1	3.9
+pt	said	h21-pt clean	Obrigada, Júlia.	1152	1120	1152	1	4.9
+pt	said	h21-pt clean	Tchau, gente!	928	864	928	1	4.4
+pt	said	h21-pt clean	Valeu, galeras!	1088	992	1088	1	5.6
+pt	said	h21-pt music14	Obrigada, obrigada.	1536	1472	1536	0	0.0
+pt	said	h21-pt music14	Ah, obrigados.	1056	992	1056	0	0.0
+pt	said	h21-pt music14	As obrigada, obrigada.	1600	1536	1632	0	1.6
+pt	said	h21-pt music14	Obrigado, pessoal.	1440	1376	1440	0	2.3
+pt	said	h21-pt music14	Obrigada, Júlia.	1184	1152	1824	0	0.0
+pt	said	h21-pt music14	Valeu, galeras!	1088	1056	1120	0	1.4
+pt	said	h21-pt music14	Ah, obrigado.	1088	1024	1120	0	1.4
+pt	said	h21-pt music14	Obrigado, pessoal.	1280	1248	1312	0	1.9
+pt	said	h21-pt music14	Obrigada, Júlia.	1152	1120	1184	1	3.0
+pt	said	h21-pt music14	Tchau, gente!	896	864	1792	0	0.0
+pt	said	h21-pt music14	Valeu, galeras!	1088	1024	2528	1	3.6
+pt	said	h21-pt music20	Obrigados.	928	864	928	0	1.9
+pt	said	h21-pt music20	Obrigada, obrigada.	1568	1472	1568	0	0.0
+pt	said	h21-pt music20	Ah, obrigados.	1024	992	1056	1	3.6
+pt	said	h21-pt music20	As obrigada, obrigada.	1600	1536	2176	0	1.9
+pt	said	h21-pt music20	Obrigado, pessoal.	1440	1376	1440	0	2.4
+pt	said	h21-pt music20	Obrigada, Júlia.	1184	1152	1184	1	3.1
+pt	said	h21-pt music20	Valeu, galeras!	1088	1088	1120	0	1.6
+pt	said	h21-pt music20	Ah, obrigado.	1088	1024	1088	0	1.5
+pt	said	h21-pt music20	As obrigada, obrigadas.	1568	1504	1568	1	3.5
+pt	said	h21-pt music20	Obrigado, pessoal.	1280	1248	2016	0	1.8
+pt	said	h21-pt music20	Obrigada, Júlia.	1152	1120	1184	0	3.0
+pt	said	h21-pt music20	Tchau, gente!	896	896	1824	0	2.5
+pt	said	h21-pt music20	Valeu, galeras!	1088	992	1728	1	3.5
+pt	said	h21-pt music26	Obrigada, obrigadas.	1568	1440	1568	0	0.0
+pt	said	h21-pt music26	Ah, obrigados.	1056	1024	1056	1	3.6
+pt	said	h21-pt music26	Obrigada, obrigada.	1568	1472	1632	0	1.9
+pt	said	h21-pt music26	Obrigado, pessoal.	1440	1376	1440	0	2.5
+pt	said	h21-pt music26	Obrigada, Júlia.	1184	1152	1824	1	3.0
+pt	said	h21-pt music26	Valeu, galeras!	1088	1088	1152	0	1.7
+pt	said	h21-pt music26	Muito obrigado.	832	800	832	0	1.0
+pt	said	h21-pt music26	Obrigada, obrigadas.	1472	1408	1504	0	0.8
+pt	said	h21-pt music26	Ah, obrigado.	1056	1024	1088	0	1.6
+pt	said	h21-pt music26	As obrigada, obrigadas.	1600	1504	1600	1	3.4
+pt	said	h21-pt music26	Obrigado, pessoal.	1312	1248	1312	0	1.9
+pt	said	h21-pt music26	Obrigada, Júlia.	1152	1120	1184	0	3.0
+pt	said	h21-pt music26	Tchau, gente!	896	896	992	0	2.5
+pt	said	h21-pt music26	Valeu, galeras!	1088	1024	1088	1	3.6
+pt	said	h21-pt noisy	Obrigados.	928	832	928	0	0.0
+pt	said	h21-pt noisy	Obrigada, obrigada.	1664	1472	1696	0	0.0
+pt	said	h21-pt noisy	Ah, obrigados.	1152	928	1184	0	0.0
+pt	said	h21-pt noisy	As obrigada, obrigada.	1664	1504	1696	0	0.0
+pt	said	h21-pt noisy	Obrigado, pessoal.	1472	1376	1472	0	0.0
+pt	said	h21-pt noisy	Obrigada, Júlia.	1216	1120	1248	0	0.0
+pt	said	h21-pt noisy	Valeu, galeras!	1152	1056	1184	0	0.0
+pt	said	h21-pt noisy	Muito obrigado.	896	800	928	0	0.0
+pt	said	h21-pt noisy	Obrigada, obrigadas.	1568	1440	1600	0	0.0
+pt	said	h21-pt noisy	Ah, obrigado.	1056	864	1088	0	0.0
+pt	said	h21-pt noisy	As obrigada, obrigadas.	1792	1600	1824	0	0.0
+pt	said	h21-pt noisy	Obrigado, pessoal.	1344	1216	1376	0	0.0
+pt	said	h21-pt noisy	Obrigada, Júlia.	1184	1056	1184	0	0.0
+pt	said	h21-pt noisy	Tchau, gente.	960	896	960	0	0.0
+pt	said	h21-pt noisy	Valeu, galeras!	1056	992	1088	0	0.0
+pt	said	h21-pt room	Obrigado.	896	768	928	0	2.2
+pt	said	h21-pt room	Obrigada, obrigada.	1536	1280	1536	0	1.8
+pt	said	h21-pt room	Obrigado, pessoal.	1408	1312	1440	1	3.4
+pt	said	h21-pt room	Obrigada, Júlia.	1248	1152	1248	1	6.9
+pt	said	h21-pt room	Tchau, gente!	960	864	960	1	6.5
+pt	said	h21-pt room	Valeu, galeras!	1152	1088	1184	0	2.6
+pt	said	h21-pt room	Muito obrigado.	896	704	928	1	5.9
+pt	said	h21-pt room	Obrigada, obrigadas.	1504	1344	1536	1	3.2
+pt	said	h21-pt room	Ah, obrigado.	1056	832	1088	1	4.1
+pt	said	h21-pt room	Obrigada, obrigada.	1664	1472	1696	1	5.9
+pt	said	h21-pt room	Obrigado, pessoal.	1312	1056	1344	1	6.2
+pt	said	h21-pt room	Obrigada, Júlia.	1056	864	1056	1	6.0
+pt	said	h21-pt room	Tchau, gente!	992	896	1088	1	5.0
+pt	said	h21-pt room	Valeu, galeras!	1088	992	1152	1	4.0
+en	said	h21-en clean	Thank you.	768	704	800	1	3.3
+en	said	h21-en clean	Thanks, thanks.	1056	1024	1088	1	3.9
+en	said	h21-en clean	Oh, thank you.	1120	1024	1120	1	3.5
+en	said	h21-en clean	Oh, thanks, thanks.	1408	1152	1440	0	1.9
+en	said	h21-en clean	Thank you all.	992	960	992	1	4.9
+en	said	h21-en clean	Thanks everyone.	1216	1120	1216	1	3.9
+en	said	h21-en clean	See you.	704	640	704	1	3.7
+en	said	h21-en clean	Love you.	832	704	832	0	2.2
+en	said	h21-en clean	Bye mums.	1088	1056	1120	1	4.4
+en	said	h21-en clean	Thank you.	576	576	640	1	3.4
+en	said	h21-en clean	Thanks, thanks.	864	864	896	0	1.9
+en	said	h21-en clean	Oh, thank you.	928	704	928	0	2.4
+en	said	h21-en clean	Oh thanks, thanks.	992	960	1152	1	4.1
+en	said	h21-en clean	Thank you all.	736	704	800	0	2.4
+en	said	h21-en clean	Thanks everyone.	1024	960	1024	1	8.3
+en	said	h21-en clean	See you!	512	480	512	1	4.2
+en	said	h21-en clean	Love you.	544	480	608	1	3.1
+en	said	h21-en clean	Bye, Mom.	768	736	800	1	3.2
+en	made	h21-en muffled	Only thank you.	1120	608	1152	1	18.1
+en	made	h21-en muffled	Oh, thank you.	608	0	960	1	17.9
+en	said	h21-en music14	Thank you.	768	736	768	0	0.0
+en	said	h21-en music14	Oh, thank you.	1120	1024	1120	0	1.9
+en	said	h21-en music14	Oh, thanks, thanks.	1440	1344	1440	0	0.0
+en	said	h21-en music14	Thank you all.	1024	992	1600	0	1.2
+en	said	h21-en music14	Thanks everyone.	1216	1088	1216	0	2.0
+en	said	h21-en music14	See you.	800	640	1824	0	0.0
+en	said	h21-en music14	Love you.	832	736	2240	0	0.0
+en	said	h21-en music14	Thank you.	608	576	608	0	0.0
+en	said	h21-en music14	Oh, thank you.	928	704	928	0	0.4
+en	said	h21-en music14	Oh, thanks, thanks.	1184	960	1184	0	0.0
+en	said	h21-en music14	Thank you all.	832	736	832	0	0.0
+en	said	h21-en music14	Thanks everyone.	1056	992	1056	1	6.8
+en	said	h21-en music14	See you!	512	480	1824	0	0.0
+en	said	h21-en music14	Love you.	544	480	1792	0	0.0
+en	said	h21-en music14	Bye, Mom.	768	736	768	0	1.3
+en	said	h21-en music20	Thanks, thanks.	1056	1024	1088	0	1.9
+en	said	h21-en music20	Oh, thank you.	1120	1024	1120	0	1.5
+en	said	h21-en music20	Oh, thanks, thanks.	1408	1248	1440	0	0.2
+en	said	h21-en music20	Thank you all.	1056	960	1056	0	3.0
+en	said	h21-en music20	Thanks everyone.	1216	1120	1216	0	1.8
+en	said	h21-en music20	See you.	736	640	800	0	1.5
+en	said	h21-en music20	Love you.	800	704	832	0	0.3
+en	said	h21-en music20	Bye mums.	1088	1056	1088	0	2.3
+en	said	h21-en music20	Oh, thank you.	928	704	928	0	0.4
+en	said	h21-en music20	Oh, thanks, thanks.	1024	896	2816	0	1.9
+en	said	h21-en music20	Thank you all.	896	800	2144	0	0.6
+en	said	h21-en music20	Thanks everyone.	1024	992	1024	1	6.5
+en	said	h21-en music20	See you!	512	480	1728	0	0.8
+en	said	h21-en music20	Love you.	512	480	544	0	1.2
+en	said	h21-en music20	Bye, Mom.	736	736	768	0	1.2
+en	said	h21-en music26	Thank you.	800	736	832	0	1.2
+en	said	h21-en music26	Thanks, thanks.	1088	960	1280	0	1.9
+en	said	h21-en music26	Oh, thank you.	1120	1024	1120	0	1.5
+en	said	h21-en music26	Oh, thanks, thanks.	1376	1184	1440	0	0.0
+en	said	h21-en music26	Thank you all.	1056	960	1088	0	3.0
+en	said	h21-en music26	Thanks everyone.	1216	1152	1216	0	1.9
+en	said	h21-en music26	See you.	704	640	768	0	1.7
+en	said	h21-en music26	Love you.	992	704	992	0	0.3
+en	said	h21-en music26	Bye mums.	1088	1056	1088	0	2.4
+en	said	h21-en music26	Thank you.	640	576	640	0	1.3
+en	said	h21-en music26	Thanks, thanks.	928	864	928	0	0.0
+en	said	h21-en music26	Oh, thank you.	928	704	928	0	0.4
+en	said	h21-en music26	Oh, thanks, thanks.	992	928	1184	0	2.0
+en	said	h21-en music26	Thank you all.	800	704	1344	0	0.3
+en	said	h21-en music26	Thanks everyone.	1024	896	1024	1	6.4
+en	said	h21-en music26	See you!	512	480	608	0	2.2
+en	said	h21-en music26	Love you.	512	480	544	0	1.1
+en	said	h21-en music26	Bye, Mom.	768	736	768	0	1.2
+en	said	h21-en noisy	Thank you.	800	704	800	0	0.0
+en	said	h21-en noisy	Thanks and thanks.	1088	992	1088	0	0.0
+en	said	h21-en noisy	Oh, thank you.	1120	992	1120	0	0.0
+en	said	h21-en noisy	Oh, thanks, thanks.	1152	896	1408	0	0.0
+en	said	h21-en noisy	Thank you all.	992	896	992	0	0.0
+en	said	h21-en noisy	Thanks, everyone.	1216	1056	1280	0	0.0
+en	said	h21-en noisy	See you.	704	640	736	0	0.0
+en	said	h21-en noisy	Love you.	800	704	800	0	0.0
+en	said	h21-en noisy	Bye, moms.	1120	832	1184	0	0.0
+en	said	h21-en noisy	Thank you.	672	608	672	0	0.0
+en	said	h21-en noisy	Thanks, thanks.	928	864	928	0	0.0
+en	said	h21-en noisy	Oh, thank you.	768	704	960	0	0.0
+en	said	h21-en noisy	Oh, thanks, thanks.	1056	864	1216	0	0.0
+en	said	h21-en noisy	Thank you all.	736	672	768	0	0.0
+en	said	h21-en noisy	Thanks everyone.	1056	864	1056	0	0.0
+en	said	h21-en noisy	See you.	544	512	576	0	0.0
+en	said	h21-en noisy	Bye, Mom.	800	704	800	0	0.0
+en	said	h21-en room	Thank you.	800	704	800	1	3.0
+en	said	h21-en room	Thanks and thanks.	1120	800	1120	1	4.4
+en	said	h21-en room	Oh, thank you.	960	736	1152	1	3.5
+en	said	h21-en room	Oh thanks, thanks.	1216	928	1440	1	5.3
+en	said	h21-en room	Thank you all.	1024	896	1024	1	3.7
+en	said	h21-en room	Thanks, everyone.	1248	960	1248	1	3.6
+en	said	h21-en room	See you.	672	640	704	1	3.8
+en	said	h21-en room	Love you.	800	672	832	1	4.4
+en	said	h21-en room	Thank you.	672	544	672	1	6.0
+en	said	h21-en room	Thanks, thanks.	800	608	928	1	4.7
+en	said	h21-en room	Oh, thank you.	768	608	960	1	4.2
+en	said	h21-en room	Oh, thanks, thanks.	896	384	1216	1	5.3
+en	said	h21-en room	Thank you all.	768	448	768	1	4.5
+en	said	h21-en room	Thanks everyone.	1024	864	1056	1	4.4
+en	said	h21-en room	See you.	672	512	736	1	5.5
+en	said	h21-en room	Bye, Mom.	768	480	832	1	5.3
+es	said	h21-es clean	Gracias.	736	672	736	1	5.6
+es	said	h21-es clean	Gracias, gracias.	1248	1184	1248	1	4.6
+es	said	h21-es clean	Ay, gracias.	992	896	992	1	5.4
+es	said	h21-es clean	Ay, gracias, gracias.	1472	1408	1504	1	4.4
+es	said	h21-es clean	Gracias a todos.	1152	1056	1152	1	5.2
+es	said	h21-es clean	Adiós, chicos.	1056	1024	1056	1	3.8
+es	said	h21-es clean	Muchas gracias, amigos.	1664	1632	1696	1	7.3
+es	said	h21-es clean	Gracias, mamá.	1024	992	1056	1	3.8
+es	said	h21-es clean	gracias.	704	640	704	1	4.2
+es	said	h21-es clean	Gracias, gracias.	1248	1152	1248	1	4.2
+es	said	h21-es clean	ay gracias	864	832	864	1	5.8
+es	said	h21-es clean	ay gracias gracias	1472	1440	1504	1	4.7
+es	said	h21-es clean	Gracias a todos.	1152	1088	1152	1	4.8
+es	said	h21-es clean	Adiós, chicos.	1024	960	1024	1	5.9
+es	said	h21-es clean	Muchas gracias, amigos.	1600	1536	1600	1	6.7
+es	said	h21-es clean	Gracias, mamá.	1024	928	1024	1	5.5
+es	made	h21-es muffled	Gracias a todos.	1024	288	1056	1	17.9
+es	made	h21-es muffled	Muchas gracias, amigos.	1504	864	1536	1	17.8
+es	said	h21-es music14	Gracias.	736	704	832	0	0.0
+es	said	h21-es music14	Ay, gracias.	1056	960	1056	1	3.4
+es	said	h21-es music14	Ay, gracias, gracias.	1504	1408	2848	0	0.0
+es	said	h21-es music14	Gracias a todos.	1152	1120	1248	0	1.1
+es	said	h21-es music14	Adiós, chicos.	1088	1024	1088	0	2.6
+es	said	h21-es music14	Muchas gracias, amigos.	1696	1632	2304	0	0.6
+es	said	h21-es music14	Gracias, mamá.	1088	992	1088	0	0.3
+es	said	h21-es music14	Gracias.	704	640	704	0	2.2
+es	said	h21-es music14	Ay, gracias.	864	832	1664	0	1.4
+es	said	h21-es music14	Ay, gracias, gracias.	1536	1472	1536	0	2.6
+es	said	h21-es music14	Gracias a todos.	1152	1120	1824	0	0.0
+es	said	h21-es music14	Adiós, chicos.	1024	992	2912	1	3.7
+es	said	h21-es music14	Muchas gracias, amigos.	1568	1504	1600	1	4.7
+es	said	h21-es music14	Gracias, mamá.	1056	992	1824	0	0.0
+es	said	h21-es music20	Gracias, gracias.	1248	1184	1248	0	2.7
+es	said	h21-es music20	Ay, gracias.	1056	992	1056	1	3.4
+es	said	h21-es music20	Ay, gracias, gracias.	1472	1440	1504	0	2.2
+es	said	h21-es music20	Gracias a todos.	1504	1056	2272	1	3.2
+es	said	h21-es music20	Adiós, chicos.	1088	1024	1088	0	2.2
+es	said	h21-es music20	Muchas gracias, amigos.	1664	1632	1824	1	5.2
+es	said	h21-es music20	Gracias, mamá.	1056	960	1088	0	1.9
+es	said	h21-es music20	Gracias.	672	640	704	0	2.2
+es	said	h21-es music20	Ay, gracias.	896	768	1216	1	4.0
+es	said	h21-es music20	Ay, gracias, gracias.	1536	1472	1536	0	2.7
+es	said	h21-es music20	Gracias a todos.	1152	1120	2848	0	2.6
+es	said	h21-es music20	Adiós, chicos.	1056	992	1056	1	3.9
+es	said	h21-es music20	Muchas gracias, amigos.	1600	1504	1600	1	4.7
+es	said	h21-es music20	Gracias, mamá.	1024	1024	2816	1	3.5
+es	said	h21-es music26	Gracias.	736	672	832	1	3.6
+es	said	h21-es music26	Gracias, gracias.	1216	1184	1216	0	2.6
+es	said	h21-es music26	Ay, gracias.	1056	896	1056	1	3.4
+es	said	h21-es music26	Ay, gracias, gracias.	1472	1408	1504	0	2.4
+es	said	h21-es music26	Gracias a todos.	1152	1088	1312	1	3.1
+es	said	h21-es music26	Adiós, chicos.	1088	1024	1088	0	2.0
+es	said	h21-es music26	Muchas gracias, amigos.	1696	1632	1696	1	5.3
+es	said	h21-es music26	Gracias, mamá.	1024	992	1088	0	1.9
+es	said	h21-es music26	Gracias.	704	640	704	0	2.2
+es	said	h21-es music26	Gracias, gracias.	1312	1216	1312	0	2.2
+es	said	h21-es music26	Ay, gracias.	864	800	1024	1	3.8
+es	said	h21-es music26	Ay, gracias, gracias.	1536	1472	1536	0	2.7
+es	said	h21-es music26	Gracias a todos.	1152	1120	1184	0	2.8
+es	said	h21-es music26	Adiós, chicos.	992	960	2560	1	3.9
+es	said	h21-es music26	Muchas gracias, amigos.	1600	1504	1600	1	4.7
+es	said	h21-es music26	Gracias, mamá.	1056	992	1056	1	3.5
+es	said	h21-es noisy	Gracias.	800	704	800	0	0.0
+es	said	h21-es noisy	Gracias, gracias.	1280	1184	1280	0	0.0
+es	said	h21-es noisy	Ay, gracias.	1024	896	1056	0	0.0
+es	said	h21-es noisy	Ay, gracias, gracias.	1536	1440	1600	0	0.0
+es	said	h21-es noisy	Gracias a todos.	1216	1088	1248	0	0.0
+es	said	h21-es noisy	Adiós, chicos.	1152	1024	1184	0	0.0
+es	said	h21-es noisy	Muchas gracias, amigos.	1760	1632	1760	0	0.0
+es	said	h21-es noisy	Gracias, mamá.	1056	960	1056	0	0.0
+es	said	h21-es noisy	Gracias.	768	672	768	0	0.0
+es	said	h21-es noisy	Gracias, gracias.	1344	1216	1344	0	0.0
+es	said	h21-es noisy	Ay, gracias.	992	864	992	0	0.0
+es	said	h21-es noisy	Ay, gracias, gracias.	1568	1440	1568	0	0.0
+es	said	h21-es noisy	Gracias a todos.	1216	1152	1248	0	0.0
+es	said	h21-es noisy	Adiós, chicos.	1056	960	1056	0	0.0
+es	said	h21-es noisy	Muchas gracias, amigos.	1632	1504	1664	0	0.0
+es	said	h21-es noisy	Gracias, mamá.	1088	992	1088	0	0.0
+es	said	h21-es room	Gracias.	800	736	832	1	4.9
+es	said	h21-es room	Gracias, gracias.	1280	1184	1280	1	4.6
+es	said	h21-es room	Ay, gracias.	1056	896	1056	1	5.7
+es	said	h21-es room	Ay, gracias, gracias.	1568	1440	1568	1	6.2
+es	said	h21-es room	Gracias a todos.	1248	1120	1248	1	5.6
+es	said	h21-es room	Adiós, chicos.	1120	1024	1120	1	4.1
+es	said	h21-es room	Muchas gracias, amigos.	1728	1664	1760	1	4.4
+es	said	h21-es room	Gracias, mamá.	1088	1024	1088	1	6.5
+es	said	h21-es room	Gracias.	768	672	800	1	4.6
+es	said	h21-es room	Gracias, gracias.	1344	1248	1344	1	6.8
+es	said	h21-es room	Ay, gracias.	960	800	1024	1	6.1
+es	said	h21-es room	Ay, gracias, gracias.	1536	1440	1536	1	5.2
+es	said	h21-es room	Gracias a todos.	1216	1120	1248	1	5.4
+es	said	h21-es room	Adiós, chicos.	1088	832	1088	1	4.6
+es	said	h21-es room	Muchas gracias, amigos.	1568	1376	1632	1	3.1
+es	said	h21-es room	Gracias, mamá.	1088	1024	1120	1	6.8
+pt	said	q20-rp-pt rp_pt_clean	Valeu, galeras!	1408	1344	1440	1	3.8
+pt	said	q20-rp-pt rp_pt_clean	Valeu, galeras!	1088	1088	1088	1	3.5
+pt	said	q20-rp-pt rp_pt_clean	Obrigado a todos.	1632	1600	1728	1	4.7
+pt	said	q20-rp-pt rp_pt_clean	Obrigado a todos.	1312	1248	1312	1	4.8
+pt	said	q20-rp-pt rp_pt_clean	Muito obrigado, pessoal.	2016	1888	2016	1	5.8
+pt	said	q20-rp-pt rp_pt_clean	Muito obrigado, pessoal.	1600	1536	1632	1	6.5
+pt	said	q20-rp-pt rp_pt_clean	Tchau, gente!	1280	1152	1312	0	3.0
+pt	said	q20-rp-pt rp_pt_clean	Obrigada, Júlia.	1600	1536	1600	1	4.1
+pt	said	q20-rp-pt rp_pt_clean	Obrigada, Júlia.	1184	1184	1216	1	5.8
+pt	said	q20-rp-pt rp_pt_clean	Valeu, galeras!	1472	1376	1472	0	2.7
+pt	said	q20-rp-pt rp_pt_clean	Valeu, galera!	1024	960	1024	1	3.9
+pt	said	q20-rp-pt rp_pt_clean	Obrigado a todos!	1632	1568	1696	1	3.8
+pt	said	q20-rp-pt rp_pt_clean	Obrigado a todos.	1280	1216	1280	1	5.2
+pt	said	q20-rp-pt rp_pt_clean	Muito obrigado, pessoal.	2016	1856	2048	1	5.8
+pt	said	q20-rp-pt rp_pt_clean	Muito obrigado, pessoal.	1536	1472	1536	1	5.6
+pt	said	q20-rp-pt rp_pt_clean	A tchau, gente!	1280	1120	1280	1	5.8
+pt	said	q20-rp-pt rp_pt_clean	Obrigada, Júlia.	1600	1568	1600	0	2.6
+pt	said	q20-rp-pt rp_pt_clean	Obrigada, Júlia.	1184	1120	1184	1	4.7
+pt	said	q20-rp-pt rp_pt_music	Valeu, galeras!	1376	1312	1376	0	1.8
+pt	said	q20-rp-pt rp_pt_music	Valeu, galeras!	1088	1056	1120	0	0.0
+pt	said	q20-rp-pt rp_pt_music	Obrigado a todos.	1696	1600	1728	0	1.3
+pt	said	q20-rp-pt rp_pt_music	Obrigado a todos.	1344	1280	1344	0	2.8
+pt	said	q20-rp-pt rp_pt_music	Muito obrigado, pessoal.	1952	1824	1952	0	0.0
+pt	said	q20-rp-pt rp_pt_music	Muito obrigado, pessoal.	1728	1568	1728	0	2.1
+pt	said	q20-rp-pt rp_pt_music	Tchau, gente!	1216	1184	1216	0	1.0
+pt	said	q20-rp-pt rp_pt_music	Tchau, gente!	896	864	928	0	0.0
+pt	said	q20-rp-pt rp_pt_music	Obrigada, Júlia.	1600	1536	2880	0	2.0
+pt	said	q20-rp-pt rp_pt_music	Obrigada, Júlia.	1248	1184	1248	1	3.9
+pt	said	q20-rp-pt rp_pt_music	Valeu, galeras!	1408	1344	1472	0	0.0
+pt	said	q20-rp-pt rp_pt_music	Valeu, galera!	1024	992	1056	0	1.1
+pt	said	q20-rp-pt rp_pt_music	Obrigado a todos!	1632	1568	1696	0	2.0
+pt	said	q20-rp-pt rp_pt_music	Obrigado a todos!	1312	1248	1888	0	0.0
+pt	said	q20-rp-pt rp_pt_music	Muito obrigado, pessoal!	2016	1856	2816	0	1.3
+pt	said	q20-rp-pt rp_pt_music	Muito obrigado, pessoal.	1504	1440	1536	1	3.7
+pt	said	q20-rp-pt rp_pt_music	Tchau, gente!	960	864	2592	1	3.2
+pt	said	q20-rp-pt rp_pt_music	Obrigada, Júlia.	1600	1536	1600	0	0.8
+pt	said	q20-rp-pt rp_pt_music	Obrigada, Júlia.	1152	1120	1856	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Valeu, galeras!	1440	1312	1472	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Valeu, galeras!	1184	1056	1184	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Obrigado a todos.	1760	1568	1760	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Obrigado a todos.	1376	1248	1376	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Muito obrigado, pessoal.	2016	1920	2048	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Muito obrigado, pessoal.	1664	1536	1664	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Tchau, gente!	1248	1152	1280	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Tchau, gente!	928	896	960	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Obrigada, Júlia.	1568	1472	1568	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Obrigada, Júlia.	1248	1120	1280	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Valeu, galeras!	1504	1344	1536	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Valeu, galera!	992	928	1024	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Obrigado a todos.	1664	1472	1664	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Obrigado a todos.	1280	1184	1312	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Muito obrigado, pessoal.	2048	1888	2048	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Muito obrigado, pessoal.	1600	1472	1600	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	A tchau, gente!	1344	1120	1344	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Tchau, gente.	928	864	928	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Obrigada, Júlia.	1568	1472	1600	0	0.0
+pt	said	q20-rp-pt rp_pt_noisy	Obrigada, Júlia.	1248	1152	1248	0	0.0
+pt	said	q20-rp-pt rp_pt_room	Valeu, galeras!	1440	1312	1472	0	2.7
+pt	said	q20-rp-pt rp_pt_room	Valeu, galeras!	1184	1024	1184	1	5.6
+pt	said	q20-rp-pt rp_pt_room	Obrigado a todos.	1632	1280	1696	1	6.3
+pt	said	q20-rp-pt rp_pt_room	Obrigado a todos.	1248	1120	1312	1	4.7
+pt	said	q20-rp-pt rp_pt_room	Muito obrigado, pessoal!	2016	1856	2016	1	4.2
+pt	said	q20-rp-pt rp_pt_room	Muito obrigado, pessoal.	1632	1536	1632	1	4.9
+pt	said	q20-rp-pt rp_pt_room	Tchau, gente!	1216	1152	1248	1	5.6
+pt	said	q20-rp-pt rp_pt_room	Obrigada, Júlia.	1600	1440	1600	1	5.0
+pt	said	q20-rp-pt rp_pt_room	Obrigada, Júlia.	1088	864	1248	1	5.1
+pt	said	q20-rp-pt rp_pt_room	Valeu, galeras!	1504	1312	1504	1	4.6
+pt	said	q20-rp-pt rp_pt_room	Valeu, galera!	1056	896	1056	1	5.7
+pt	said	q20-rp-pt rp_pt_room	Obrigado a todos!	1664	1248	1664	1	3.2
+pt	said	q20-rp-pt rp_pt_room	Obrigado a todos!	1152	960	1216	1	6.0
+pt	said	q20-rp-pt rp_pt_room	Muito obrigado, pessoal!	2016	1792	2016	1	3.8
+pt	said	q20-rp-pt rp_pt_room	Muito obrigado, pessoal!	1504	1376	1536	1	6.0
+pt	said	q20-rp-pt rp_pt_room	Tchau, gente!	928	736	960	1	6.2
+pt	said	q20-rp-pt rp_pt_room	Obrigada, Júlia.	1600	1536	1632	0	2.9
+pt	said	q20-rp-pt rp_pt_room	Obrigada, Júlia.	1056	800	1216	1	5.1
+en	said	q20-rp-en rp_en_clean	Thank you all.	1248	1216	1280	1	4.1
+en	said	q20-rp-en rp_en_clean	Thank you all.	896	864	928	1	4.0
+en	said	q20-rp-en rp_en_clean	Thanks, everyone.	1568	1536	1568	1	4.1
+en	said	q20-rp-en rp_en_clean	Thanks everyone.	1088	1056	1088	1	6.5
+en	said	q20-rp-en rp_en_clean	Thank you so much, guys.	2048	1984	2048	1	4.2
+en	said	q20-rp-en rp_en_clean	Thank you so much, guys.	1568	1568	1600	1	3.0
+en	said	q20-rp-en rp_en_clean	See you.	640	512	672	0	2.7
+en	said	q20-rp-en rp_en_clean	Love you.	768	704	768	0	2.8
+en	said	q20-rp-en rp_en_clean	Bye moms.	896	832	896	1	4.0
+en	said	q20-rp-en rp_en_clean	Thank you all.	1088	1024	1088	1	4.1
+en	said	q20-rp-en rp_en_clean	Thank you all.	864	832	928	1	6.4
+en	said	q20-rp-en rp_en_clean	Thanks everyone.	1344	1152	1376	1	4.1
+en	said	q20-rp-en rp_en_clean	Thanks everyone.	1024	992	1024	1	6.7
+en	said	q20-rp-en rp_en_clean	Thank you so much, guys.	1952	1824	2016	1	3.7
+en	said	q20-rp-en rp_en_clean	Thank you so much, guys.	1536	1504	1536	1	5.6
+en	said	q20-rp-en rp_en_clean	See you.	608	576	736	1	3.3
+en	said	q20-rp-en rp_en_clean	Love you.	704	640	736	1	3.4
+en	said	q20-rp-en rp_en_clean	Bye, Mom.	960	832	1056	1	4.6
+en	said	q20-rp-en rp_en_clean	Bye, Mom.	736	672	768	1	6.3
+en	said	q20-rp-en rp_en_music	Thank you all.	1216	1184	1856	0	0.0
+en	said	q20-rp-en rp_en_music	Thank you all.	992	864	992	0	0.0
+en	said	q20-rp-en rp_en_music	Thanks, everyone.	1568	1504	1568	0	2.0
+en	said	q20-rp-en rp_en_music	Thanks everyone.	1088	1088	1792	0	0.0
+en	said	q20-rp-en rp_en_music	Thank you so much, guys.	2048	1952	2400	0	0.5
+en	said	q20-rp-en rp_en_music	Thank you so much, guys.	1568	1536	1568	0	1.0
+en	said	q20-rp-en rp_en_music	See you.	672	512	1120	0	0.0
+en	said	q20-rp-en rp_en_music	Love you.	736	704	2816	0	0.0
+en	said	q20-rp-en rp_en_music	Bye moms.	896	832	896	0	2.7
+en	said	q20-rp-en rp_en_music	Thank you all.	1024	960	1792	0	0.0
+en	said	q20-rp-en rp_en_music	Thank you all.	896	768	1728	0	2.6
+en	said	q20-rp-en rp_en_music	Thanks everyone.	1216	1152	1248	0	2.1
+en	said	q20-rp-en rp_en_music	Thanks everyone.	992	960	2752	0	0.2
+en	said	q20-rp-en rp_en_music	Thank you so much, guys.	2016	1824	2720	0	1.8
+en	said	q20-rp-en rp_en_music	Thank you so much, guys.	1536	1312	1536	1	3.2
+en	said	q20-rp-en rp_en_music	See you.	736	608	2112	0	0.0
+en	said	q20-rp-en rp_en_music	Love you.	672	608	800	0	0.0
+en	said	q20-rp-en rp_en_music	Bye, Mom.	992	896	1120	0	2.7
+en	said	q20-rp-en rp_en_music	Bye mom.	704	608	704	1	4.2
+en	said	q20-rp-en rp_en_noisy	Thank you all.	832	768	864	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thanks, everyone.	1536	1408	1600	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thanks everyone.	1088	1024	1088	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thank you so much, guys.	2112	1920	2112	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thank you so much, guys.	1600	1504	1600	0	0.0
+en	said	q20-rp-en rp_en_noisy	See you.	640	512	672	0	0.0
+en	said	q20-rp-en rp_en_noisy	Love you.	768	672	768	0	0.0
+en	said	q20-rp-en rp_en_noisy	Bye moms.	832	800	896	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thank you all.	1056	928	1056	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thank you all.	800	736	832	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thanks everyone.	1280	1184	1280	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thanks everyone.	1024	928	1024	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thank you so much, guys.	1568	1472	1888	0	0.0
+en	said	q20-rp-en rp_en_noisy	Thank you so much, guys.	1344	1248	1472	0	0.0
+en	said	q20-rp-en rp_en_noisy	See you.	640	576	704	0	0.0
+en	said	q20-rp-en rp_en_noisy	Love you.	704	544	736	0	0.0
+en	said	q20-rp-en rp_en_noisy	Bye, Mom.	832	768	832	0	0.0
+en	said	q20-rp-en rp_en_noisy	Bye, Mom.	672	608	704	0	0.0
+en	said	q20-rp-en rp_en_room	Thank you all.	928	832	928	1	5.2
+en	said	q20-rp-en rp_en_room	Thanks everyone.	1600	1376	1600	1	4.5
+en	said	q20-rp-en rp_en_room	Thanks everyone.	1120	1088	1120	1	7.2
+en	said	q20-rp-en rp_en_room	Thank you so much, guys.	2112	1952	2112	1	5.1
+en	said	q20-rp-en rp_en_room	Thank you so much, guys.	1600	1536	1600	1	3.2
+en	said	q20-rp-en rp_en_room	See you.	608	544	704	1	5.4
+en	said	q20-rp-en rp_en_room	Bye, moms.	864	608	896	1	6.0
+en	said	q20-rp-en rp_en_room	Thank you all.	992	864	992	1	6.0
+en	said	q20-rp-en rp_en_room	Thank you all.	864	768	864	1	4.4
+en	said	q20-rp-en rp_en_room	Thanks, everyone.	1280	1184	1280	1	5.1
+en	said	q20-rp-en rp_en_room	Thanks, everyone.	1056	992	1088	1	6.7
+en	said	q20-rp-en rp_en_room	Thank you so much, guys.	1952	1632	1952	1	4.8
+en	said	q20-rp-en rp_en_room	Thank you so much, guys.	1568	1312	1568	1	3.5
+en	said	q20-rp-en rp_en_room	See you.	672	608	672	1	5.0
+en	said	q20-rp-en rp_en_room	Love you.	768	608	768	1	5.6
+en	said	q20-rp-en rp_en_room	Bye mom.	736	608	736	1	3.4
+es	said	q20-rp-es rp_es_clean	Gracias a todos.	1600	1568	1600	1	4.7
+es	said	q20-rp-es rp_es_clean	Gracias a todos.	1248	1216	1248	1	4.2
+es	said	q20-rp-es rp_es_clean	Muchas gracias, amigos.	2208	2176	2208	0	2.5
+es	said	q20-rp-es rp_es_clean	Muchas gracias, amigos.	1696	1664	1696	0	3.0
+es	said	q20-rp-es rp_es_clean	Adiós, chicos.	1472	1408	1472	1	3.2
+es	said	q20-rp-es rp_es_clean	Adiós, chicos.	1152	1088	1152	0	3.0
+es	said	q20-rp-es rp_es_clean	Gracias, María.	1504	1408	1504	0	2.7
+es	said	q20-rp-es rp_es_clean	Gracias, María.	1152	1088	1184	1	4.3
+es	said	q20-rp-es rp_es_clean	Gracias, mamá.	1472	1376	1472	0	2.0
+es	said	q20-rp-es rp_es_clean	Gracias, mamá.	1120	1056	1152	1	3.1
+es	said	q20-rp-es rp_es_clean	Gracias a todos.	1600	1536	1632	1	5.6
+es	said	q20-rp-es rp_es_clean	Gracias a todos.	1216	1216	1248	1	4.9
+es	said	q20-rp-es rp_es_clean	Muchas gracias, amigos.	2208	2176	2240	1	6.7
+es	said	q20-rp-es rp_es_clean	Muchas gracias, amigos.	1792	1696	1792	1	4.8
+es	said	q20-rp-es rp_es_clean	Adiós, chicos.	1408	1312	1408	1	4.2
+es	said	q20-rp-es rp_es_clean	Adiós, chicos.	1088	1024	1088	1	5.0
+es	said	q20-rp-es rp_es_clean	Gracias, María.	1440	1376	1472	1	6.9
+es	said	q20-rp-es rp_es_clean	Gracias, María.	1088	1056	1088	1	6.5
+es	said	q20-rp-es rp_es_clean	Gracias, mamá.	1344	1280	1408	1	5.7
+es	said	q20-rp-es rp_es_clean	Gracias, mamá.	992	960	1056	1	6.0
+es	said	q20-rp-es rp_es_music	Gracias a todos.	1600	1504	3040	0	0.0
+es	said	q20-rp-es rp_es_music	Gracias a todos.	1248	1216	2144	0	0.4
+es	said	q20-rp-es rp_es_music	Muchas gracias, amigos.	2208	2144	2208	0	0.5
+es	said	q20-rp-es rp_es_music	Muchas gracias, amigos.	1696	1696	2880	0	0.0
+es	said	q20-rp-es rp_es_music	Adiós, chicos.	1472	1376	2144	0	0.0
+es	said	q20-rp-es rp_es_music	Adiós, chicos.	1152	1120	1152	0	1.4
+es	said	q20-rp-es rp_es_music	Gracias, María.	1472	1408	1472	0	0.0
+es	said	q20-rp-es rp_es_music	Gracias, María.	1152	1088	1152	0	0.0
+es	said	q20-rp-es rp_es_music	Gracias, mamá.	1408	1344	1440	0	0.1
+es	said	q20-rp-es rp_es_music	Gracias, mamá.	1056	1024	1792	0	0.0
+es	said	q20-rp-es rp_es_music	Gracias a todos.	1664	1568	2624	0	2.6
+es	said	q20-rp-es rp_es_music	Gracias a todos.	1248	1216	1248	0	2.8
+es	said	q20-rp-es rp_es_music	Muchas gracias, amigos.	2272	2176	2368	0	0.2
+es	said	q20-rp-es rp_es_music	Muchas gracias, amigos.	1824	1728	1984	0	1.7
+es	said	q20-rp-es rp_es_music	Adiós, chicos.	1376	1344	1376	0	2.6
+es	said	q20-rp-es rp_es_music	Adiós, chicos.	1088	1024	1088	0	0.0
+es	said	q20-rp-es rp_es_music	Gracias, María.	1472	1344	1472	1	4.1
+es	said	q20-rp-es rp_es_music	Gracias, María.	1056	1056	1088	1	4.5
+es	said	q20-rp-es rp_es_music	Gracias, mamá.	1376	1312	1408	0	0.0
+es	said	q20-rp-es rp_es_music	Gracias, mamá.	992	960	1568	1	3.4
+es	said	q20-rp-es rp_es_noisy	Gracias a todos.	1568	1472	1632	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias a todos.	1280	1184	1312	0	0.0
+es	said	q20-rp-es rp_es_noisy	Muchas gracias, amigos.	2176	2080	2208	0	0.0
+es	said	q20-rp-es rp_es_noisy	Muchas gracias, amigos.	1696	1600	1728	0	0.0
+es	said	q20-rp-es rp_es_noisy	Adiós, chicos.	1376	1216	1440	0	0.0
+es	said	q20-rp-es rp_es_noisy	Adiós, chicos.	1088	1024	1088	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias, María.	1440	1408	1504	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias, María.	1184	1088	1184	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias, mamá.	1472	1312	1472	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias, mamá.	1120	992	1120	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias a todos.	1632	1536	1664	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias a todos.	1280	1184	1280	0	0.0
+es	said	q20-rp-es rp_es_noisy	Muchas gracias, amigos.	2240	2112	2240	0	0.0
+es	said	q20-rp-es rp_es_noisy	Muchas gracias, amigos.	1760	1632	1792	0	0.0
+es	said	q20-rp-es rp_es_noisy	Adiós, chicos.	1376	1280	1408	0	0.0
+es	said	q20-rp-es rp_es_noisy	Adiós, chicos.	1056	960	1088	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias, María.	1408	1344	1408	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias, María.	1088	1056	1088	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias, mamá.	1344	1280	1344	0	0.0
+es	said	q20-rp-es rp_es_noisy	Gracias, mamá.	1024	992	1024	0	0.0
+es	said	q20-rp-es rp_es_room	Gracias a todos.	1664	1568	1664	1	5.2
+es	said	q20-rp-es rp_es_room	Gracias a todos.	1280	1184	1280	1	3.1
+es	said	q20-rp-es rp_es_room	Muchas gracias, amigos.	2208	2048	2208	1	3.6
+es	said	q20-rp-es rp_es_room	Muchas gracias, amigos.	1760	1664	1760	1	3.5
+es	said	q20-rp-es rp_es_room	Adiós, chicos.	1472	1376	1472	1	3.7
+es	said	q20-rp-es rp_es_room	Adiós, chicos.	1152	1024	1152	1	5.4
+es	said	q20-rp-es rp_es_room	Gracias, María.	1504	1440	1536	1	5.5
+es	said	q20-rp-es rp_es_room	Gracias, María.	1184	1120	1216	1	5.2
+es	said	q20-rp-es rp_es_room	Gracias, mamá.	1440	1344	1472	1	3.4
+es	said	q20-rp-es rp_es_room	Gracias, mamá.	1120	1056	1120	1	4.6
+es	said	q20-rp-es rp_es_room	Gracias a todos.	1632	1568	1664	1	5.5
+es	said	q20-rp-es rp_es_room	Gracias a todos.	1312	1216	1312	1	6.0
+es	said	q20-rp-es rp_es_room	Muchas gracias, amigos.	2272	2144	2272	1	6.4
+es	said	q20-rp-es rp_es_room	Muchas gracias, amigos.	1792	1568	1792	1	5.4
+es	said	q20-rp-es rp_es_room	Adiós, chicos.	1376	1248	1408	1	5.1
+es	said	q20-rp-es rp_es_room	Adiós, chicos.	1120	992	1120	1	4.8
+es	said	q20-rp-es rp_es_room	Gracias, María.	1440	1376	1504	1	5.7
+es	said	q20-rp-es rp_es_room	Gracias, María.	1120	992	1120	1	4.4
+es	said	q20-rp-es rp_es_room	Gracias, mamá.	1344	1280	1440	1	6.0
+es	said	q20-rp-es rp_es_room	Gracias, mamá.	1024	928	1056	1	6.0
+pt	said	q20-rpm-pt rpm20_pt	Valeu, galeras!	1440	1312	1952	0	1.6
+pt	said	q20-rpm-pt rpm20_pt	Valeu, galeras!	1152	1056	1600	0	1.7
+pt	said	q20-rpm-pt rpm20_pt	Obrigado a todos.	1728	1600	1760	0	2.7
+pt	said	q20-rpm-pt rpm20_pt	Obrigado a todos!	1312	1248	1536	0	2.8
+pt	said	q20-rpm-pt rpm20_pt	Muito obrigado, pessoal.	2016	1888	2016	1	3.8
+pt	said	q20-rpm-pt rpm20_pt	Muito obrigado, pessoal.	1632	1536	1632	1	4.8
+pt	said	q20-rpm-pt rpm20_pt	Tchau, gente!	1312	1184	1312	0	1.1
+pt	said	q20-rpm-pt rpm20_pt	Tchau, gente!	928	896	992	0	2.7
+pt	said	q20-rpm-pt rpm20_pt	Obrigada, Júlia.	1568	1536	1600	0	2.2
+pt	said	q20-rpm-pt rpm20_pt	Obrigada, Júlia.	1216	1184	1536	1	3.8
+pt	said	q20-rpm-pt rpm20_pt	Valeu, galeras!	1472	1344	1472	0	0.8
+pt	said	q20-rpm-pt rpm20_pt	Valeu, galera!	1024	992	1024	0	1.9
+pt	said	q20-rpm-pt rpm20_pt	Obrigado a todos!	1632	1504	1664	0	1.7
+pt	said	q20-rpm-pt rpm20_pt	Obrigado a todos!	1280	1216	1312	1	3.4
+pt	said	q20-rpm-pt rpm20_pt	Muito obrigado, pessoal.	2016	1856	2048	1	3.8
+pt	said	q20-rpm-pt rpm20_pt	Muito obrigado, pessoal!	1536	1472	1536	1	3.5
+pt	said	q20-rpm-pt rpm20_pt	A tchau, gente!	1280	1152	1280	1	3.8
+pt	said	q20-rpm-pt rpm20_pt	Tchau, gente!	896	864	896	1	3.7
+pt	said	q20-rpm-pt rpm20_pt	Obrigada, Júlia.	1600	1536	1600	0	0.6
+pt	said	q20-rpm-pt rpm20_pt	Obrigada, Júlia.	1184	1152	2272	0	2.8
+pt	said	q20-rpm-pt rpm26_pt	Valeu, galeras!	1408	1344	1952	0	1.7
+pt	said	q20-rpm-pt rpm26_pt	Valeu, galeras!	1088	1088	1600	0	1.6
+pt	said	q20-rpm-pt rpm26_pt	Obrigado a todos.	1728	1600	1760	0	2.7
+pt	said	q20-rpm-pt rpm26_pt	Obrigado a todos!	1280	1216	1312	0	2.8
+pt	said	q20-rpm-pt rpm26_pt	Muito obrigado, pessoal.	2016	1888	2016	1	3.8
+pt	said	q20-rpm-pt rpm26_pt	Muito obrigado, pessoal.	1632	1536	1632	1	4.6
+pt	said	q20-rpm-pt rpm26_pt	Tchau, gente!	1248	1152	1312	0	1.0
+pt	said	q20-rpm-pt rpm26_pt	Obrigada, Júlia.	1600	1536	1600	0	2.2
+pt	said	q20-rpm-pt rpm26_pt	Obrigada, Júlia.	1184	1152	1216	1	3.8
+pt	said	q20-rpm-pt rpm26_pt	Valeu, galeras!	1472	1344	1472	0	0.7
+pt	said	q20-rpm-pt rpm26_pt	Valeu, galera!	1024	992	1024	0	1.9
+pt	said	q20-rpm-pt rpm26_pt	Obrigado a todos!	1632	1504	1664	0	1.7
+pt	said	q20-rpm-pt rpm26_pt	Obrigado a todos!	1280	1184	1312	1	3.3
+pt	said	q20-rpm-pt rpm26_pt	Muito obrigado, pessoal.	2016	1856	2048	1	3.8
+pt	said	q20-rpm-pt rpm26_pt	Muito obrigado, pessoal!	1536	1440	1536	1	3.6
+pt	said	q20-rpm-pt rpm26_pt	A tchau, gente!	1280	1184	1280	1	3.8
+pt	said	q20-rpm-pt rpm26_pt	Tchau, gente!	896	864	896	1	3.7
+pt	said	q20-rpm-pt rpm26_pt	Obrigada, Júlia.	1600	1536	1600	0	0.6
+pt	said	q20-rpm-pt rpm26_pt	Obrigada, Júlia.	1184	1152	2240	0	2.7
+en	said	q20-rpm-en rpm20_en	Thank you all.	1248	1184	1280	0	2.2
+en	said	q20-rpm-en rpm20_en	Thank you all.	896	864	896	0	2.1
+en	said	q20-rpm-en rpm20_en	Thanks, everyone.	1568	1472	1568	0	1.9
+en	said	q20-rpm-en rpm20_en	Thanks everyone.	1152	1088	1184	1	4.7
+en	said	q20-rpm-en rpm20_en	Thank you so much, guys.	2048	1984	2080	0	2.2
+en	said	q20-rpm-en rpm20_en	Thank you so much, guys.	1568	1536	1600	0	1.0
+en	said	q20-rpm-en rpm20_en	See you.	640	512	704	0	0.7
+en	said	q20-rpm-en rpm20_en	Love you.	736	704	2464	0	0.9
+en	said	q20-rpm-en rpm20_en	Bye moms.	896	832	1408	0	1.2
+en	said	q20-rpm-en rpm20_en	Thank you all.	1088	992	2400	0	2.2
+en	said	q20-rpm-en rpm20_en	Thank you all.	928	832	928	1	4.4
+en	said	q20-rpm-en rpm20_en	Thanks everyone.	1216	1184	1344	0	2.1
+en	said	q20-rpm-en rpm20_en	Thanks everyone.	1088	992	1088	1	4.5
+en	said	q20-rpm-en rpm20_en	Thank you so much, guys.	1952	1536	2016	0	1.7
+en	said	q20-rpm-en rpm20_en	Thank you so much, guys.	1536	1504	2080	1	3.8
+en	said	q20-rpm-en rpm20_en	See you.	640	608	768	0	1.7
+en	said	q20-rpm-en rpm20_en	Love you.	768	672	2496	0	1.4
+en	said	q20-rpm-en rpm20_en	Bye, Mom.	864	800	864	0	2.6
+en	said	q20-rpm-en rpm20_en	Bye, Mom.	736	704	1312	1	3.1
+en	said	q20-rpm-en rpm26_en	Thank you all.	1248	1184	1280	0	2.1
+en	said	q20-rpm-en rpm26_en	Thank you all.	896	864	896	0	2.1
+en	said	q20-rpm-en rpm26_en	Thanks, everyone.	1568	1472	1568	0	2.0
+en	said	q20-rpm-en rpm26_en	Thanks everyone.	1152	1056	1184	1	4.6
+en	said	q20-rpm-en rpm26_en	Thank you so much, guys.	2048	1984	2048	0	2.2
+en	said	q20-rpm-en rpm26_en	Thank you so much, guys.	1568	1536	1568	0	1.0
+en	said	q20-rpm-en rpm26_en	See you.	672	512	704	0	0.7
+en	said	q20-rpm-en rpm26_en	Love you.	736	704	2464	0	0.9
+en	said	q20-rpm-en rpm26_en	Bye moms.	896	832	1408	0	2.0
+en	said	q20-rpm-en rpm26_en	Thank you all.	1088	992	1216	0	2.2
+en	said	q20-rpm-en rpm26_en	Thank you all.	864	832	928	1	4.4
+en	said	q20-rpm-en rpm26_en	Thanks everyone.	1248	1152	1248	0	2.1
+en	said	q20-rpm-en rpm26_en	Thanks everyone.	1088	992	1088	1	4.6
+en	said	q20-rpm-en rpm26_en	Thank you so much, guys.	1952	1760	2016	0	1.7
+en	said	q20-rpm-en rpm26_en	Thank you so much, guys.	1536	1504	2080	1	3.7
+en	said	q20-rpm-en rpm26_en	See you.	608	608	640	0	1.5
+en	said	q20-rpm-en rpm26_en	Love you.	736	640	768	0	1.4
+en	said	q20-rpm-en rpm26_en	Bye, Mom.	896	800	896	0	2.6
+en	said	q20-rpm-en rpm26_en	Bye, Mom.	736	672	1312	1	4.2
+es	said	q20-rpm-es rpm20_es	Gracias a todos.	1632	1568	1664	0	2.9
+es	said	q20-rpm-es rpm20_es	Gracias a todos.	1248	1216	1248	0	2.2
+es	said	q20-rpm-es rpm20_es	Muchas gracias, amigos.	2208	2112	2720	0	0.5
+es	said	q20-rpm-es rpm20_es	Muchas gracias, amigos.	1696	1664	1696	0	0.8
+es	said	q20-rpm-es rpm20_es	Adiós, chicos.	1472	1376	1472	0	1.2
+es	said	q20-rpm-es rpm20_es	Adiós, chicos.	1120	1056	1120	0	1.0
+es	said	q20-rpm-es rpm20_es	Gracias, María.	1472	1440	1504	0	0.7
+es	said	q20-rpm-es rpm20_es	Gracias, María.	1152	1088	1152	0	2.4
+es	said	q20-rpm-es rpm20_es	Gracias, mamá.	1440	1376	1440	0	0.2
+es	said	q20-rpm-es rpm20_es	Gracias, mamá.	1152	1056	1280	0	1.0
+es	said	q20-rpm-es rpm20_es	Gracias a todos.	1600	1536	1728	1	3.8
+es	said	q20-rpm-es rpm20_es	Gracias a todos.	1216	1184	1216	0	2.9
+es	said	q20-rpm-es rpm20_es	Muchas gracias, amigos.	2240	2176	2272	1	4.8
+es	said	q20-rpm-es rpm20_es	Muchas gracias, amigos.	1792	1728	1824	0	2.8
+es	said	q20-rpm-es rpm20_es	Adiós, chicos.	1376	1312	1920	0	2.2
+es	said	q20-rpm-es rpm20_es	Adiós, chicos.	1088	1024	1696	0	2.8
+es	said	q20-rpm-es rpm20_es	Gracias, María.	1472	1344	1472	1	5.1
+es	said	q20-rpm-es rpm20_es	Gracias, María.	1088	1056	1536	1	4.5
+es	said	q20-rpm-es rpm20_es	Gracias, mamá.	1312	1280	1312	1	3.7
+es	said	q20-rpm-es rpm20_es	Gracias, mamá.	1024	992	1024	1	4.0
+es	said	q20-rpm-es rpm26_es	Gracias a todos.	1600	1568	1632	0	2.8
+es	said	q20-rpm-es rpm26_es	Gracias a todos.	1248	1216	1248	0	2.2
+es	said	q20-rpm-es rpm26_es	Muchas gracias, amigos.	2208	2144	2720	0	0.5
+es	said	q20-rpm-es rpm26_es	Muchas gracias, amigos.	1696	1664	1696	0	0.9
+es	said	q20-rpm-es rpm26_es	Adiós, chicos.	1472	1376	1472	0	1.2
+es	said	q20-rpm-es rpm26_es	Adiós, chicos.	1120	1088	1152	0	1.0
+es	said	q20-rpm-es rpm26_es	Gracias, María.	1504	1408	1504	0	0.7
+es	said	q20-rpm-es rpm26_es	Gracias, María.	1152	1088	1184	0	2.4
+es	said	q20-rpm-es rpm26_es	Gracias, mamá.	1440	1376	1472	0	0.1
+es	said	q20-rpm-es rpm26_es	Gracias, mamá.	1120	1056	1216	0	1.0
+es	said	q20-rpm-es rpm26_es	Gracias a todos.	1600	1536	1632	1	3.7
+es	said	q20-rpm-es rpm26_es	Gracias a todos.	1216	1184	1216	0	2.9
+es	said	q20-rpm-es rpm26_es	Muchas gracias, amigos.	2240	2176	2272	1	4.8
+es	said	q20-rpm-es rpm26_es	Muchas gracias, amigos.	1792	1728	1792	0	2.8
+es	said	q20-rpm-es rpm26_es	Adiós, chicos.	1376	1312	1920	0	2.2
+es	said	q20-rpm-es rpm26_es	Adiós, chicos.	1088	1024	1696	0	2.9
+es	said	q20-rpm-es rpm26_es	Gracias, María.	1440	1344	1472	1	5.0
+es	said	q20-rpm-es rpm26_es	Gracias, María.	1088	1024	1088	1	4.5
+es	said	q20-rpm-es rpm26_es	Gracias, mamá.	1312	1280	1344	1	3.7
+es	said	q20-rpm-es rpm26_es	Gracias, mamá.	992	992	1024	1	4.0

@@ -87,10 +87,13 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   "Obrigado.", "Thank you.", "Hmm.");
 - uma palavra repetida ("O, o, o, o.", ou uma palavra que é 60% ou mais de quatro ou mais) — menos uma frase de
   sons repetida ("Gracias, gracias, gracias.", "Bye, bye, bye."), que a regra dela julga. Uma frase de sons com uma
-  palavra que o modelo pôs no meio ou nas pontas, dita quantas vezes for ("Ah, obrigado.", "Ah, obrigado, obrigado.",
-  "Thanks, thanks, thanks, sir."), é julgada como a frase (desde a rodada 20; antes, com duas repetições ou menos, como
-  uma frase qualquer), com até 35% da voz insegura: a palavra a mais é muitas vezes um som dito baixo ("Ah", "Oh");
-  das 196 ditas com clareza em todos os corpora, a mais insegura tinha 30%;
+  palavra a mais — um som ou uma palavra de verdade, no meio ou nas pontas, dita quantas vezes for ("Ah, obrigado.",
+  "Gracias a todos.", "Thanks, thanks, thanks, sir.") — é julgada do mesmo jeito para qualquer número de repetições
+  (rodada 21): num pedaço que foi aumentado 10 dB ou mais (`quiet`: baixo como fala através de uma parede), como a
+  frase, sobre a fala que o detector achou, com até 35% dela insegura; num pedaço de nível normal, como uma frase
+  qualquer, que as repetições nunca derrubam — numa sala, sobre música, com ruído, o detector fica inseguro de fala de
+  verdade ("Bye, Mom." numa sala, 37,5%, tanto quanto o "Thank you, sir." abafado que o modelo inventou), e a música em
+  volta estica o vão da voz, nunca a fala;
 - uma resposta de uma palavra que não enche a fala ouvida ("Okay." de 3,3 s de fala abafada em outra língua): a fala
   do detector mais longa que a palavra dita devagar (a regra de tempo abaixo, com a fala no lugar da voz);
 - uma descrição entre colchetes ou parênteses ("[Música]", "(aplausos)"), olhada antes das frases de sons;
@@ -695,7 +698,38 @@ com "ie"/"ue" do crítico, 48 → 0 de 120 em português e 32 → 0 de 216 em in
 como espanhol ("Move this series in stories.", de "Movies, series and stories."). Contra a rodada 17, peça por peça,
 continua faltando só o "Sim." parcial do r10.
 
-### Limites conhecidos do detector e das regras (medidos da rodada 11 à 20)
+### Rodada 21: a frase de sons com uma palavra a mais, sobre música e numa sala
+
+O 20º crítico achou que a regra da rodada 20 (a frase de sons com uma palavra a mais julgada como a frase, a partir
+de duas palavras, pela parte da voz insegura) derrubava frases curtas de verdade sobre música: a música estica o vão da
+voz e o detector continua seguro da fala ("Gracias a todos.": 1,6 s de fala, 1,5 s seguros, 3,04 s de voz → 50%
+inseguro). Sobre música 14 dB abaixo, 64 → 45 legendas; a 20 dB, 64 → 57; a 26 dB, 63 → 58 — todas certas ("Thank you
+all.", "Love you.", "Obrigada, Júlia.", "Adiós, chicos.").
+
+- **Classe: a parte insegura medida sobre a fala que o detector achou**, nunca sobre o vão da voz. Mas medida assim
+  ainda não separava: numa sala (reverberação, nível normal) "Bye, Mom." tinha 37,5% da fala insegura, "Thank you
+  all." 42%, "Oh, thanks, thanks." 57% — e o "Thank you, sir." abafado que o modelo inventou, 37,5%. O que separa é o
+  nível: toda resposta dessas dita a um nível normal (limpa, sobre música, com ruído, numa sala) foi aumentada 9 dB ou
+  menos; as abafadas inventadas com mais de 35% inseguros, 13 dB ou mais. Então: aumentada 10 dB ou mais (`quiet`), é
+  julgada como a frase, sobre a fala, até 35% insegura; a um nível normal, é uma frase qualquer, para qualquer número de
+  repetições (a regra das repetições não a derruba).
+- **O harness** (`tests-data/frases-com-fundo.tsv`, 1 029 ditas e 8 inventadas): frases de sons sozinhas, com um som
+  e com uma palavra de verdade, uma e duas vezes, pt/en/es, duas vozes, limpas, sobre música 14/20/26 dB abaixo, com
+  ruído, numa sala e abafadas através de uma parede (`~/.cache/controle-r6/r21/`), com o LFM3-Audio de verdade; e as
+  frases curtas do crítico. O teste: toda resposta que a regra de base (51c749d) legendava continua legenda, e as
+  abafadas inventadas que ela legendava ("Thank you, sir.", "Thank you, David.", "Thank you, baby.", "Muito obrigado e
+  muito obrigado.") não. Os mutantes (a regra da rodada 20, a parte medida sobre a voz, sem o nível, o nível em 4 ou 20
+  dB, as repetições derrubando de novo, a parte em 30, 38 ou 45%) caem.
+
+Medido em todos os corpora (os antigos, os das rodadas 17 a 21 e os dos críticos 16 a 20), contra a base 51c749d:
+legendas de fala 9 114 → 9 112, de som 520 → 510. As duas de fala a menos são legendas erradas que só existiam porque
+o idioma da rodada 19 lia "ie"/"ue" como espanhol e tomava a primeira resposta por tradução ("Move this series in
+stories." de "Movies, series and stories."; "Tem também aqueles chegaram atrasados no show." de "O Matheus e a Kelly
+chegaram atrasados no show.", que o modelo deu certo na primeira resposta). As 10 de som a menos são frases de sons
+abafadas inventadas. Contra a rodada 20: fala 9 048 → 9 112 (as 64 voltaram), som 509 → 510 (um "See you." do r14 que a
+base também dava). Nas frases do crítico sobre música, 14 dB: 45 → 64 de 64; 20 dB: 57 → 64; 26 dB: 58 → 63 (a base).
+
+### Limites conhecidos do detector e das regras (medidos da rodada 11 à 21)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
   −20 dBFS: a probabilidade passa de 0,5 em só 5 passos (160 ms, máximo 0,83), menos que os 250 ms do portão; mais
@@ -711,6 +745,12 @@ continua faltando só o "Sim." parcial do r10.
   ("Eu tenho a certeza de que..." de uma TV com ventilador no r13). O mesmo com um erro de audição que se repete: "I
   live in La Nevada." de "Hay leche en la nevera." (rodadas 17 e 18), nas duas tentativas — só o texto não diz que está
   errado.
+- **Uma frase de sons sozinha sobre música** (rodada 21): é julgada sobre o vão da voz, que a música estica — não vira
+  legenda, como na base. Medi-la sobre a fala traria 17 frases de sons abafadas inventadas (a rampa de 250 ms cobre a
+  pequena diferença entre fala e voz delas).
+- **Uma frase de sons com uma palavra a mais, abafada mas pouco aumentada** (rodada 21): a menos de 10 dB de aumento é
+  uma frase qualquer — "Mmhm, thank you." de trás de uma porta (4,7 dB) e "Obrigado, Sérgio." (4,9 dB) continuam
+  legendas, como na base.
 - **Um som tão rápido quanto fala** (rodada 19): o carregador que o modelo ouviu "Obrigado." em 0,48 s cabe no mínimo
   de quem fala a 1,6x; vira legenda. Um toque de 0,4 s não.
 - **Uma palavra em até 1,9 s de fala** (rodada 19): uma resposta de uma palavra só cai quando a fala é mais longa que a

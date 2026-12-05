@@ -76,6 +76,11 @@ const VOICE_THRESHOLD: f32 = 0.3;
 /// Speech at -18 dBFS is brought up by 7 to 10 dB and needs two answers; with the language pinned (round 17) Spanish
 /// there loses nothing, and 6, 9 or 12 dB here add invented captions (r12: 4 → 6).
 const BOOSTED_DB: f32 = 3.0;
+/// A piece brought up by this much or more is as quiet as speech through a wall ([`Hearing::quiet`]). Measured (round
+/// 21): every stock phrase with one more word said at a normal level — clean, over music, in noise or a room — was
+/// brought up 9 dB or less; the muffled ones the model made up with more than [`WITH_A_WORD_UNSURE_SHARE`] unsure, 13 dB
+/// or more.
+const QUIET_DB: f32 = 10.0;
 /// The voice a phrase takes, measured over every speed from 0.6x to 1.6x (Kokoro, pt/en/es, every stock phrase alone and
 /// said two or three times, the builder's voices and the 18th critic's: 1 331 said clearly, round 19), with margins. At
 /// least [`VOICE_MIN_MS`] and this much a syllable: the line under every phrase measured is 208 + 80 a syllable (the
@@ -98,9 +103,10 @@ const SURE_RAMP_MS: u32 = 250;
 /// "Thank you, thank you." said clearly, 1.22 s with 288 ms unsure; "Bye bye." at 1.5x, 320 of 672; the most a pause
 /// took, measured over every speed, was 70 ms past the ramp)…
 const PAUSE_RAMP_MS: u32 = 100;
-/// …or, for a stock phrase with one more word the model put by it ([`stock_with_a_word`]: "Ah, thank you.", "Oh,
-/// thanks, thanks."), this share: that word is often a sound said softly the detector is less sure of (of the 196 said
-/// clearly in every corpus, the most unsure was 30%).
+/// …or, for a stock phrase with one more word ([`stock_with_a_word`]: "Ah, thank you.", "Gracias a todos.", "Thank you,
+/// sir."), this share of the speech the detector found: that word is often a sound said softly, or a name, the detector
+/// is less sure of. Measured (round 21) over the speech of the 596 such answers said in every corpus, the most unsure
+/// one the detector was sure of at all was 31% ("São obrigadas."); the muffled "Thank you, sir." it made up was 37.5%.
 const WITH_A_WORD_UNSURE_SHARE: u32 = 35;
 /// …or this share of it, in percent, when that is more (the pauses between the repetitions of a long phrase: "Thanks, thanks, thanks." slowly, 15% unsure).
 const UNSURE_SHARE: u32 = 18;
@@ -698,6 +704,8 @@ pub struct Hearing {
     /// The piece was quiet and brought up for the detector ([`level_gain_db`]): what it heard may be speech nobody can
     /// make out (a TV in another room, someone behind a door), and the voice model writes text nobody said out of it.
     pub boosted: bool,
+    /// Brought up by [`QUIET_DB`] or more: as quiet as speech through a wall.
+    pub quiet: bool,
 }
 
 impl Hearing {
@@ -803,7 +811,7 @@ impl Gate {
         if self.vad.probabilities(&self.mono, &mut self.probabilities).is_err() {
             return Hearing::default();
         }
-        Hearing { boosted: gain_db > BOOSTED_DB, ..Hearing::of(&self.probabilities) }
+        Hearing { boosted: gain_db > BOOSTED_DB, quiet: gain_db >= QUIET_DB, ..Hearing::of(&self.probabilities) }
     }
 }
 
@@ -839,6 +847,7 @@ impl Hearing {
             sure_ms: cast_vad::speech_ms(probabilities, SURE_THRESHOLD, SURE_MIN_MS),
             voice_ms: voice_span(probabilities) * cast_vad::FRAME_MS,
             boosted: false,
+            quiet: false,
         }
     }
 }
@@ -882,10 +891,18 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('(') && t.ends_with(')')) {
         return true;
     }
-    // a stock phrase (said once or over and over, also with one more word the model put among it: "Ah, obrigado,
-    // obrigado.") is judged by how clearly it was said, never by its repetitions
-    if stock_phrase(text) || stock_with_a_word(text) {
+    // a stock phrase (said once or over and over) is judged by how clearly it was said, never by its repetitions
+    if stock_phrase(text) {
         return !heard.says_clearly(text);
+    }
+    // one with one more word, a sound or a real word ("Ah, obrigado, obrigado.", "Gracias a todos.", "Thank you,
+    // sir."), said any number of times: brought up from quiet — through a wall — it is judged as the phrase is, over the
+    // speech the detector found (music around it stretches the voice's span, never the speech); at a normal level it is a
+    // sentence, never dropped for its repetitions (a room, music, noise and their pauses make the detector unsure of real
+    // speech: "Bye, Mom." in a room was 37.5% unsure, as the muffled "Thank you, sir." the model made up)
+    let with_a_word = stock_with_a_word(text);
+    if with_a_word && heard.quiet {
+        return !Hearing { voice_ms: heard.speech_ms, ..heard }.says_clearly(text);
     }
     // a word that cannot fill the speech heard ("Okay." out of 3 s of a muffled sentence in another language): the
     // speech the detector heard, not the voice's span (a word said between other sounds is still that word)
@@ -895,9 +912,9 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     }
     // a phrase over and over, one word, or one word making up most of four or more
     let most = |w: &String| words.iter().filter(|o| *o == w).count();
-    if repeats_a_phrase(&words)
+    if !with_a_word && repeats_a_phrase(&words)
         || (words.len() >= 3 && most(&words[0]) == words.len())
-        || (words.len() >= 4 && words.iter().any(|w| most(w) * 10 >= words.len() * 6))
+        || (!with_a_word && words.len() >= 4 && words.iter().any(|w| most(w) * 10 >= words.len() * 6))
     {
         return true;
     }
@@ -2522,10 +2539,10 @@ mod tests {
     }
 
     /// A piece the detector was sure of, and one it was not sure of.
-    const SURE: Hearing = Hearing { speech_ms: 2000, sure_ms: 2000, voice_ms: 2200, boosted: false };
+    const SURE: Hearing = Hearing { speech_ms: 2000, sure_ms: 2000, voice_ms: 2200, boosted: false, quiet: false };
     /// One word said, and the detector sure of it ("olá": 0.6 s).
-    const SAID_WORD: Hearing = Hearing { speech_ms: 640, sure_ms: 576, voice_ms: 704, boosted: false };
-    const UNSURE: Hearing = Hearing { speech_ms: 400, sure_ms: 0, voice_ms: 1200, boosted: false };
+    const SAID_WORD: Hearing = Hearing { speech_ms: 640, sure_ms: 576, voice_ms: 704, boosted: false, quiet: false };
+    const UNSURE: Hearing = Hearing { speech_ms: 400, sure_ms: 0, voice_ms: 1200, boosted: false, quiet: false };
 
     /// Real speech: 3,1 s of someone reading (Common Voice, CC0; crates/cast-vad/testdata), as the capture gives it
     /// (48 kHz stereo), in a 4 s piece.
@@ -2610,15 +2627,15 @@ mod tests {
     fn the_detectors_probabilities_make_the_hearing() {
         let steps = |p: f32, n: usize| vec![p; n];
         let h = Hearing::of(&steps(0.6, 10));
-        assert_eq!(h, Hearing { speech_ms: 320, sure_ms: 0, voice_ms: 320, boosted: false });
+        assert_eq!(h, Hearing { speech_ms: 320, sure_ms: 0, voice_ms: 320, boosted: false, quiet: false });
         assert!(h.is_speech() && !h.is_sure());
         assert!(!Hearing::of(&steps(0.6, 7)).is_speech(), "224 ms: too short");
         assert_eq!(
             Hearing::of(&steps(0.45, 20)),
-            Hearing { speech_ms: 0, sure_ms: 0, voice_ms: 640, boosted: false },
+            Hearing { speech_ms: 0, sure_ms: 0, voice_ms: 640, boosted: false, quiet: false },
             "under 0,5: a voice, not speech"
         );
-        assert_eq!(Hearing::of(&steps(0.96, 8)), Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256, boosted: false });
+        assert_eq!(Hearing::of(&steps(0.96, 8)), Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256, boosted: false, quiet: false });
         assert!(Hearing::of(&steps(0.96, 8)).is_sure());
         assert_eq!(Hearing::of(&steps(0.94, 20)).sure_ms, 0, "under 0,95: not sure");
         assert_eq!(Hearing::of(&steps(0.29, 20)).voice_ms, 0);
@@ -2684,7 +2701,7 @@ mod tests {
         assert_eq!(confidence_of(r#"{"texto":"oi","confianca":3}"#), None, "not a probability");
         assert_eq!(confidence_of(r#"{"texto":"oi","logprob_medio":0.5}"#), None);
         let unclear = Hearing { boosted: true, ..SURE };
-        let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false };
+        let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false, quiet: false };
         let sure = |mean: f32| Some(Sure { mean, ..Sure::default() });
         let says = |c: Option<Sure>, h: Hearing| {
             caption_of(&speech(), h, "pt", |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c))).unwrap().0
@@ -3433,7 +3450,7 @@ mod tests {
         assert!(part_of("Daniel San. Google to", "Separately on craigsdotio. Daniel San. Google the"));
         assert!(!part_of("Thank you.", "Thank you for watching, see you in the next video."));
         assert!(!part_of("Zoom and human in the loop interrupts. You can build complex multi-stack", "You can build complex multi-step"));
-        let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false };
+        let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false, quiet: false };
         let unclear = Hearing { boosted: true, ..clear };
         assert!(clear.is_clearly_speech() && !unclear.is_clearly_speech() && !SURE.is_clearly_speech() && !UNSURE.is_clearly_speech());
         let piece = speech();
@@ -3661,33 +3678,33 @@ mod tests {
             assert!(looks_made_up(t, UNSURE), "a short answer where it was not sure: {t}");
         }
         // one word cannot fill seconds of speech: "Okay." out of 3.3 s of muffled speech in another language
-        let much = Hearing { speech_ms: 3328, sure_ms: 3168, voice_ms: 3360, boosted: true };
+        let much = Hearing { speech_ms: 3328, sure_ms: 3168, voice_ms: 3360, boosted: true, quiet: false };
         for t in ["Okay.", "Okay!", "Sim.", "Nossa!"] {
             assert!(looks_made_up(t, much), "{t}");
         }
         assert!(!looks_made_up("E aí, tudo bem com você hoje?", much), "a sentence fills it");
         // the speech the detector heard counts, not the voice's span: "Próximo." said between other sounds (0.5 s of
         // speech in 2.7 s of voice) is that word
-        assert!(!looks_made_up("Próximo.", Hearing { speech_ms: 512, sure_ms: 448, voice_ms: 2688, boosted: false }));
+        assert!(!looks_made_up("Próximo.", Hearing { speech_ms: 512, sure_ms: 448, voice_ms: 2688, boosted: false, quiet: false }));
         // the answers the model writes out of sounds: alone, only when said clearly — a voice that fits its syllables,
         // the detector sure of all of it but its ramp ("Obrigado." at -6 or -18 dBFS: 0.77 to 0.83 s of voice, 92%
         // sure). Not out of a voice it was not sure of (muffled speech, through a wall: "Obrigado." two and three times),
         // nor out of a long one (a crowd: a lone "Obrigada." out of 3.9 s; 3 s of sure speech is a sentence, not "Thank
         // you.": said slowly, at 0.6x, "Thanks, thanks." took 2 s), nor out of one too short for it (14 syllables in
         // 0.8 s)
-        let said = Hearing { speech_ms: 832, sure_ms: 768, voice_ms: 832, boosted: false };
-        let crowd = Hearing { speech_ms: 3904, sure_ms: 3392, voice_ms: 3904, boosted: false };
-        let muffled = Hearing { speech_ms: 1700, sure_ms: 990, voice_ms: 1700, boosted: true };
+        let said = Hearing { speech_ms: 832, sure_ms: 768, voice_ms: 832, boosted: false, quiet: false };
+        let crowd = Hearing { speech_ms: 3904, sure_ms: 3392, voice_ms: 3904, boosted: false, quiet: false };
+        let muffled = Hearing { speech_ms: 1700, sure_ms: 990, voice_ms: 1700, boosted: true, quiet: false };
         for t in ["Obrigado.", "Thank you."] {
             assert!(!looks_made_up(t, said), "clearly said: {t}");
             assert!(!looks_made_up(t, Hearing { boosted: true, ..said }), "said clearly at -18 dBFS (brought up): the second answer judges it: {t}");
-            let sentence = Hearing { speech_ms: 3000, sure_ms: 2900, voice_ms: 3100, boosted: false };
+            let sentence = Hearing { speech_ms: 3000, sure_ms: 2900, voice_ms: 3100, boosted: false, quiet: false };
             assert!(looks_made_up(t, sentence) && looks_made_up(t, UNSURE) && looks_made_up(t, crowd) && looks_made_up(t, muffled), "{t}");
         }
         let amara = "Legendas pela comunidade Amara.org";
         assert!(looks_made_up(amara, said) && looks_made_up(amara, UNSURE) && looks_made_up(amara, muffled), "{amara}");
         assert!(
-            !looks_made_up(amara, Hearing { speech_ms: 2600, sure_ms: 2500, voice_ms: 2700, boosted: false }),
+            !looks_made_up(amara, Hearing { speech_ms: 2600, sure_ms: 2500, voice_ms: 2700, boosted: false, quiet: false }),
             "said clearly: 2.7 s for 14 syllables"
         );
         assert!(!looks_made_up("Obrigado a todos por virem", SURE), "in a sentence, as any other");
@@ -3705,16 +3722,16 @@ mod tests {
         assert!(!looks_made_up("(Risos) mas eu falei sério", SURE));
         // the words must fit the voice heard: 1 and 6 a second of it
         let words = |n: usize| (0..n).map(|i| format!("palavra{i}")).collect::<Vec<_>>().join(" ");
-        let all = Hearing { speech_ms: 4000, sure_ms: 4000, voice_ms: 4000, boosted: false };
+        let all = Hearing { speech_ms: 4000, sure_ms: 4000, voice_ms: 4000, boosted: false, quiet: false };
         assert!(!looks_made_up(&words(25), all) && looks_made_up(&words(26), all), "25 words in 4 s of voice at most");
         assert!(!looks_made_up(&words(8), UNSURE) && looks_made_up(&words(9), UNSURE), "8 in 1,2 s");
-        let jingle = Hearing { speech_ms: 512, sure_ms: 0, voice_ms: 512, boosted: false };
+        let jingle = Hearing { speech_ms: 512, sure_ms: 0, voice_ms: 512, boosted: false, quiet: false };
         assert!(looks_made_up("So, what do you think?", jingle), "a sentence out of half a second of a game's jingle");
         // codes and symbols are no words: nothing else, made up; in a sentence, the sentence stays
         assert!(looks_made_up("RKA4JL –", SURE) && looks_made_up("–", SURE));
         assert!(!looks_made_up("o arquivo RKA4JL está pronto", SURE) && !looks_made_up("MP3 e H264", SURE), "{}", "short codes");
         // what the model writes out of a sound: a charger's chime gave 0,8 s sure of 1,06 s (76%)
-        let chime = Hearing { speech_ms: 1056, sure_ms: 800, voice_ms: 1056, boosted: false };
+        let chime = Hearing { speech_ms: 1056, sure_ms: 800, voice_ms: 1056, boosted: false, quiet: false };
         for t in ["Obrigado.", "Thank you."] {
             assert!(looks_made_up(t, chime), "{t}");
             assert!(looks_made_up(t, all), "a lone stock phrase out of 4 s of voice: {t}");
@@ -3752,7 +3769,7 @@ mod tests {
         for line in data.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
             let f: Vec<&str> = line.split('\t').collect();
             let n = |i: usize| f[i].parse::<u32>().unwrap();
-            let heard = Hearing { speech_ms: n(4), sure_ms: n(5), voice_ms: n(6), boosted: f[7] == "1" };
+            let heard = Hearing { speech_ms: n(4), sure_ms: n(5), voice_ms: n(6), boosted: f[7] == "1", quiet: false };
             assert!(stock_phrase(f[3]) || (f[2].ends_with("+1") && stock_with_a_word(f[3])), "a stock phrase: {}", f[3]);
             let expected = f[1] == "made";
             if looks_made_up(f[3], heard) != expected {
@@ -3768,8 +3785,8 @@ mod tests {
         assert!(said >= 900 && made >= 120, "{said} said, {made} made");
         // a crowd's 3.9 s of voice holds no lone "Obrigada." (it does hold "Muito obrigado, muito obrigado.": 12
         // syllables, said slowly in 2.4 s); a chime's 0.4 s holds no stock phrase at all
-        let crowd = Hearing { speech_ms: 3904, sure_ms: 3392, voice_ms: 3904, boosted: false };
-        let chime = Hearing { speech_ms: 400, sure_ms: 380, voice_ms: 400, boosted: false };
+        let crowd = Hearing { speech_ms: 3904, sure_ms: 3392, voice_ms: 3904, boosted: false, quiet: false };
+        let chime = Hearing { speech_ms: 400, sure_ms: 380, voice_ms: 400, boosted: false, quiet: false };
         for t in ["Obrigada.", "Gracias.", "Thank you.", "Bye."] {
             assert!(looks_made_up(t, crowd), "{t}");
         }
@@ -3779,7 +3796,7 @@ mod tests {
         // the 18th critic's: slow Spanish (0.7x: "Gracias, gracias." in 1.79 s, "Gracias." in 1.15 s), fast Portuguese
         // (1.35x: 12 syllables in 1.47 s; 1.5x: "Muito obrigado!" in 0.7 s), and a word the model put by a phrase said
         // over and over — captions; the same out of a voice the detector was not sure of — not
-        let heard = |voice: u32, sure: u32| Hearing { speech_ms: voice, sure_ms: sure, voice_ms: voice, boosted: false };
+        let heard = |voice: u32, sure: u32| Hearing { speech_ms: voice, sure_ms: sure, voice_ms: voice, boosted: false, quiet: false };
         for (t, h) in [
             ("Gracias, gracias.", heard(1792, 1696)),
             ("Gracias.", heard(1152, 1088)),
@@ -3791,7 +3808,9 @@ mod tests {
             ("Thanks, thanks, and thanks.", heard(992, 928)),
         ] {
             assert!(!looks_made_up(t, h), "said: {t} {h:?}");
-            assert!(looks_made_up(t, Hearing { sure_ms: h.voice_ms / 2, ..h }), "unsure: {t}");
+            // heard unsurely: not, for a phrase alone at any level and one with a word brought up from quiet (through a
+            // wall)
+            assert!(looks_made_up(t, Hearing { sure_ms: h.voice_ms / 2, quiet: true, ..h }), "unsure: {t}");
         }
         // a phrase said over and over: the detector dips at each pause ("Thank you, thank you." said clearly at -6 and
         // -18 dBFS, 21 to 24% unsure — round 17 gave it, round 18 did not; "Bye bye." at 1.5x in a room; "Bye, bye, bye."
@@ -3808,39 +3827,99 @@ mod tests {
         }
     }
 
-    /// A stock phrase with one more word the model put by it is judged as the phrase is — by how clearly it was said —
-    /// however many times the phrase is said: "Ah, obrigado.", "Ah, obrigado, obrigado." (once judged as a sentence)
-    /// and "Ah, obrigado, obrigado, obrigado." alike; said clearly a caption, heard unsurely or out of a voice too short
-    /// for it not. The added word may be a soft sound the detector is less sure of: up to [`WITH_A_WORD_UNSURE_SHARE`].
+    /// A stock phrase with one more word, a sound or a real word ("Ah, obrigado.", "Gracias a todos.", "Thank you, sir."),
+    /// is judged alike however many times the phrase is said: brought up from quiet (as quiet as speech through a wall) as
+    /// the phrase is — over the speech the detector found, up to [`WITH_A_WORD_UNSURE_SHARE`] of it unsure — and at a
+    /// normal level as a sentence, never dropped for its repetitions (in a room, over music, the detector is unsure of
+    /// real speech).
     #[test]
     fn a_stock_phrase_with_a_word_is_judged_as_the_phrase_said_any_number_of_times() {
-        for (phrase, lang_word) in [("obrigado", "ah"), ("thanks", "oh"), ("thank you", "uh"), ("gracias", "sí"), ("bye", "sir")] {
+        for (phrase, added) in [("obrigado", "ah"), ("thanks", "oh"), ("thank you", "all"), ("gracias", "todos"), ("bye", "sir")] {
             for times in 1..=3 {
                 let said = vec![phrase; times].join(", ");
-                for t in [format!("{lang_word}, {said}."), format!("{said}, {lang_word}.")] {
+                for t in [format!("{added}, {said}."), format!("{said}, {added}.")] {
                     assert!(stock_with_a_word(&t), "{t}");
                     let syl = syllables(&t);
                     let words = words_of(&t).len() as u32;
-                    // said clearly, in the middle of its time bounds: a caption
-                    let voice = VOICE_MIN_MS + 160 * syl + 250 * (words - 1);
-                    let clear = Hearing { speech_ms: voice, sure_ms: voice - voice / 5, voice_ms: voice, boosted: false };
+                    // in the middle of its time bounds, 20% unsure: a caption, quiet or not
+                    let speech = VOICE_MIN_MS + 160 * syl + 250 * (words - 1);
+                    let clear = Hearing { speech_ms: speech, sure_ms: speech - speech / 5, voice_ms: speech, boosted: false, quiet: false };
                     assert!(!looks_made_up(&t, clear), "said clearly (20% unsure): {t} {clear:?}");
-                    // heard unsurely, or too short for its syllables (a chime): not
-                    assert!(looks_made_up(&t, Hearing { sure_ms: voice / 2, ..clear }), "unsure: {t}");
-                    let chime = Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256, boosted: false };
+                    assert!(!looks_made_up(&t, Hearing { quiet: true, ..clear }), "said clearly, quiet: {t}");
+                    // half of it unsure: brought up from quiet, not a caption; at a normal level (a room), a sentence
+                    let unsure = Hearing { sure_ms: speech / 2, ..clear };
+                    assert!(looks_made_up(&t, Hearing { quiet: true, ..unsure }), "unsure, through a wall: {t}");
+                    assert!(!looks_made_up(&t, unsure), "unsure, in a room: {t}");
+                    // music around it stretches the voice's span, never the speech: quiet or not, a caption
+                    let music = Hearing { voice_ms: speech * 2 + 800, ..clear };
+                    assert!(!looks_made_up(&t, music) && !looks_made_up(&t, Hearing { quiet: true, ..music }), "over music: {t}");
+                    // brought up from quiet, a voice too short for its syllables (a chime) is not
+                    let chime = Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256, boosted: true, quiet: true };
                     assert!(looks_made_up(&t, chime), "a chime: {t}");
                 }
             }
         }
-        // the phrase alone keeps its own share: 20% unsure is too much for "Obrigado, obrigado." alone
+        // the phrase alone keeps its own share, over its voice: 25% unsure is too much for "Obrigado, obrigado." alone
         let voice = VOICE_MIN_MS + 160 * 8 + 250;
-        assert!(looks_made_up("Obrigado, obrigado.", Hearing { speech_ms: voice, sure_ms: voice - voice / 4, voice_ms: voice, boosted: false }));
-        // the share's edge, held by answers the real model gave: "Thank you, sir." out of speech muffled through a wall
-        // (37.5% unsure, made up) is not a caption; "São obrigadas." said in a small room (31%) is
-        let muffled = Hearing { speech_ms: 1024, sure_ms: 640, voice_ms: 1024, boosted: false };
-        assert!(looks_made_up("Thank you, sir.", muffled), "37.5% unsure: over the share");
-        let said = Hearing { speech_ms: 1728, sure_ms: 1184, voice_ms: 1728, boosted: false };
-        assert!(!looks_made_up("São obrigadas.", said), "31% unsure: within it");
+        assert!(looks_made_up(
+            "Obrigado, obrigado.",
+            Hearing { speech_ms: voice, sure_ms: voice - voice / 4, voice_ms: voice, boosted: false, quiet: false }
+        ));
+        // the answers the real model gave: the 20th critic's short phrases over music and in a room (captions), and the
+        // muffled ones it made up through a wall (not) — "Thank you, sir." 37.5% unsure, over the share; and the share's
+        // edge from below (33%)
+        let h = |speech: u32, sure: u32, voice: u32, quiet: bool| Hearing { speech_ms: speech, sure_ms: sure, voice_ms: voice, boosted: true, quiet };
+        for (t, heard) in [
+            ("Gracias a todos.", h(1600, 1504, 3040, false)),
+            ("Love you.", h(736, 704, 2816, false)),
+            ("Thank you all.", h(1216, 1184, 1856, false)),
+            ("Obrigada, Júlia.", h(1600, 1536, 2880, false)),
+            ("Tchau, gente!", h(960, 864, 2592, false)),
+            ("Adiós, chicos.", h(1472, 1376, 2144, false)),
+            ("Bye, Mom.", h(768, 480, 832, false)),
+            ("Thank you all.", h(768, 448, 768, false)),
+            ("Oh, thanks, thanks.", h(896, 384, 1216, false)),
+            ("Oh, bye, bye.", h(992, 774, 992, true)),
+            ("Gracias, gracias, amigos.", h(1500, 1005, 1500, true)),
+        ] {
+            assert!(!looks_made_up(t, heard), "said: {t} {heard:?}");
+        }
+        for (t, heard) in [
+            ("Thank you, sir.", h(1024, 640, 1024, true)),
+            ("Thank you, David.", h(928, 0, 928, true)),
+            ("Thank you, baby.", h(672, 0, 832, true)),
+            ("Muito obrigado e muito obrigado.", h(1632, 736, 1664, true)),
+        ] {
+            assert!(looks_made_up(t, heard), "made up through a wall: {t} {heard:?}");
+        }
+    }
+
+    /// Every stock phrase, alone or with one more word, as the real model wrote it over a background — clean, music 14,
+    /// 20 and 26 dB under the speech, noise, a room (the round-21 harness and the 20th critic's short phrases,
+    /// tests-data/frases-com-fundo.tsv) — that the base rule (51c749d) captioned with that answer stays a caption; the
+    /// muffled ones the model made up through a wall, which the base rule captioned, are not. ("Gracias a todos." over
+    /// music, "Bye, Mom." in a room, 37.5% unsure, were lost in round 20; the muffled "Thank you, sir.", 37.5% too, is
+    /// not a caption.)
+    #[test]
+    fn stock_phrases_over_any_background_keep_their_captions_and_muffled_ones_do_not() {
+        let (mut said, mut made, mut wrong) = (0, 0, Vec::new());
+        for line in include_str!("../tests-data/frases-com-fundo.tsv").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let n = |i: usize| f[i].parse::<u32>().unwrap();
+            let gain: f32 = f[8].parse().unwrap();
+            let heard = Hearing { speech_ms: n(4), sure_ms: n(5), voice_ms: n(6), boosted: f[7] == "1", quiet: gain >= QUIET_DB };
+            let expected = f[1] == "made";
+            if looks_made_up(f[3], heard) != expected {
+                wrong.push(line.to_string());
+            }
+            if expected {
+                made += 1;
+            } else {
+                said += 1;
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), said + made, wrong.join("\n"));
+        assert!(said >= 1000 && made >= 8, "{said} said, {made} made");
     }
 
     /// The time bounds have room beyond what was measured (their margins): every phrase said in the table, said an eighth
@@ -3856,7 +3935,7 @@ mod tests {
             }
             let at = |pct: u32| {
                 let ms = |i: usize| f[i].parse::<u32>().unwrap() * pct / 100;
-                Hearing { speech_ms: ms(4), sure_ms: ms(5), voice_ms: ms(6), boosted: f[7] == "1" }
+                Hearing { speech_ms: ms(4), sure_ms: ms(5), voice_ms: ms(6), boosted: f[7] == "1", quiet: false }
             };
             assert!(at(112).fits(f[3]), "an eighth slower: {line}");
             assert!(at(85).fits(f[3]), "15% faster: {line}");
@@ -4333,7 +4412,7 @@ mod tests {
             Ok((_, _, sure)) => sure.is_some_and(|s| s.cut),
         };
         assert!(cut || r.as_ref().is_ok_and(|(t, _, _)| t.is_none()), "cut (by the kalango-agente or the deadline): {r:?}");
-        let unsure = Hearing { speech_ms: 4000, sure_ms: 0, voice_ms: 4000, boosted: false };
+        let unsure = Hearing { speech_ms: 4000, sure_ms: 0, voice_ms: 4000, boosted: false, quiet: false };
         let mut again = vec![r.clone()].into_iter();
         let caption = caption_of(&runaway, unsure, &lang, |_| again.next().unwrap_or_else(|| Err("no more".to_string()))).ok().and_then(|c| c.0);
         assert_eq!(caption, None, "never a caption");
@@ -4863,6 +4942,7 @@ mod tests {
                 sure_ms: n("sure_ms").parse().unwrap(),
                 voice_ms: n("voice_ms").parse().unwrap(),
                 boosted: n("boosted") == "true",
+                quiet: false,
             }
         };
         for spec in logs.split(':') {
@@ -4871,7 +4951,8 @@ mod tests {
             let text = std::fs::read_to_string(path).unwrap();
             for line in text.lines().filter(|l| l.contains("\tgate=true\t") && l.contains("\tanswers=")) {
                 let f: Vec<&str> = line.rsplit(" ... ").next().unwrap().split('\t').collect();
-                let (name, heard, lang) = (f[0], hearing(f[2]), f[3]);
+                let gain = line.split("\tgain=").nth(1).and_then(|g| g.split('\t').next()).and_then(|g| g.parse::<f32>().ok()).unwrap_or(0.0);
+                let (name, heard, lang) = (f[0], Hearing { quiet: gain >= QUIET_DB, ..hearing(f[2]) }, f[3]);
                 let answers: Vec<Value> = serde_json::from_str(line.split("\tanswers=").nth(1).unwrap()).unwrap();
                 // the language its first answer is in, as the page's warning reads it
                 let first_in = answers.first().and_then(|a| a["t"].as_str()).and_then(language_of).unwrap_or("-");
