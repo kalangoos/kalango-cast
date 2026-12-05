@@ -867,6 +867,10 @@ fn mux_thread(
                         fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
                     }
                 }
+                // (fragments are published off this thread: the first one with video may have reached the disk since)
+                if writer.as_ref().is_some_and(|w| w.video_fragments() > 0) && may_place() {
+                    put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
+                }
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

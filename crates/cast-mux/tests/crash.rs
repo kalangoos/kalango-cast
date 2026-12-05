@@ -478,6 +478,8 @@ fn a_recording_being_written_is_left_alone() {
     let p = scratch("being-written.mp4");
     let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-live");
     let w = record(&p, 5);
+    // (its fragments published: nothing of the writer changes the file while the others try)
+    assert!(w.wait_published(std::time::Duration::from_secs(10)));
     let before = std::fs::read(&p).unwrap();
     assert!(cast_mux::recover::check(&p).unwrap().is_none(), "being recorded: not an interrupted recording");
     let e = cast_mux::recover::finish_interrupted(&p, &keep).unwrap_err();

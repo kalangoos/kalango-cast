@@ -279,9 +279,14 @@ fn sound_without_frames_reaches_the_disk_on_time() {
     for i in 0..400u64 {
         w.write_audio(0, &[0xfc, 0xff, 0xfe], i * 20_000_000, 960).unwrap();
     }
-    // not finished (as after a crash): the sound of the first seconds is on disk (every 6 s at most)
-    let i = cast_mux::inspect::inspect_file(&path).unwrap();
-    assert!(i.audio().next().map(|a| a.samples).unwrap_or(0) >= 300, "{:?}", i.audio().next().map(|a| a.samples));
+    // not finished (as after a crash): the sound of the first seconds is on disk (every 2 s; published off the writer's
+    // thread a moment after it is written)
+    let on_disk = || cast_mux::inspect::inspect_file(&path).unwrap().audio().next().map(|a| a.samples).unwrap_or(0);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while on_disk() < 300 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(on_disk() >= 300, "{}", on_disk());
     assert!(w.fragments() > 0);
     assert_eq!(w.video_fragments(), 0, "no picture yet");
     let mut sample = Vec::new();
@@ -290,6 +295,7 @@ fn sound_without_frames_reaches_the_disk_on_time() {
         cast_mux::avc::annexb_to_sample(cast_core::VideoCodec::H264, &au, &mut sample);
         w.write_video(&sample, 8_000_000_000 + k * 33_000_000, k % 30 == 0).unwrap();
     }
+    assert!(w.wait_published(std::time::Duration::from_secs(10)));
     assert!(w.video_fragments() > 0, "now one holds a picture");
     w.finish().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

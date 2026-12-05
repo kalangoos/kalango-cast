@@ -1,12 +1,13 @@
 //! The real `Writer` on a simulated clock, through every class of recording its timing model covers
 //! (docs/GRAVADOR-TEMPO.md): steady sources (with jitter, slow ones), a desktop, still screens, sources that stop,
 //! damage-driven ones (a change sends a few frames, then nothing), sound that starts late, stops or comes late, several
-//! tracks, pauses, an encoder that hands frames late (now and then a second late), a disk whose fdatasync holds the mux
-//! back after each fragment (frames and sound queue meanwhile), and the mux's ticks only when its queue is drained.
+//! tracks, pauses, an encoder that hands frames late (now and then a second late), a disk whose fdatasync takes up to
+//! 1.5 s (each fragment published that much later, off the mux; the mux held back only when 3 wait), and the mux's
+//! ticks only when its queue is drained.
 //! The source's frames go through the recording's rate (`cast_core::rate`, as the video sink does: an early frame held
 //! back and handed again at its time unless a newer one came): it holds the rate, loses no frame of a source at the
 //! rate or under it (jitter up to 30%), and the last state of every change goes in within 1.3 intervals.
-//! Crashes (copies of the file, a fragment still being synced left with its index `free`) at many points; for each:
+//! Crashes (copies of the file, the fragments not yet published left with their index `free`) at many points; for each:
 //! - it is recovered with exactly what its fragments play;
 //! - every frame on disk is at its own time, each lasting until the next (none squeezed, no hole);
 //! - no track (the picture, each sound) lost more than the stated bound.
@@ -85,7 +86,8 @@ struct Scenario {
     secs: u64,
     /// Paused (wall times, in order): nothing is recorded and the media time stands still.
     pauses: Vec<(u64, u64)>,
-    /// Each fragment's fdatasync holds the mux back from 400 ms up to this (0: never).
+    /// Each fdatasync takes from 400 ms up to this (0: none): a fragment is published that much after it is written,
+    /// off the mux (the writer's publisher); the mux waits only while 3 are outstanding.
     disk: u64,
     /// A frame reaches the mux up to this long after its capture (the encoder); above 1 ms, now and then a second
     /// later (a hiccup).
@@ -309,10 +311,11 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
     let mut written = Vec::new();
     let mut out = Vec::new();
     let mut pending: Vec<u64> = crashes.to_vec();
-    // the mux: busy (a sync) until `free_at`, waiting for a message since `waiting_since`; the last fragment's sync
-    // (from, to, where its index is)
-    let (mut free_at, mut waiting_since, mut sync) = (0u64, 0u64, None::<(u64, u64, u64)>);
-    let mut take_crashes = |until: u64, sync: Option<(u64, u64, u64)>, out: &mut Vec<Crash>| {
+    // the mux: held back until `free_at` (the publisher's queue full), waiting for a message since `waiting_since`; the
+    // fragments written and not yet published (when they will be, where they are in the file)
+    let (mut free_at, mut waiting_since) = (0u64, 0u64);
+    let mut jobs: Vec<(u64, u64, u64)> = Vec::new();
+    let mut take_crashes = |until: u64, jobs: &[(u64, u64, u64)], out: &mut Vec<Crash>| {
         while pending.first().is_some_and(|c| *c <= until) {
             let c = pending.remove(0);
             let file = d.join(format!("crash-{c}.mp4"));
@@ -329,22 +332,40 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
                     Msg::Sound { track, pts } => sounds[track] = Some(pts + 20 * MS),
                 }
             }
-            let syncing = sync.is_some_and(|(from, to, _)| (from..to).contains(&c));
+            let unpublished: Vec<(u64, u64)> = jobs.iter().filter(|j| j.0 > c).map(|j| (j.1, j.2)).collect();
+            let syncing = !unpublished.is_empty();
             out.push(Crash { at: c, file: file.clone(), plays, media: media_reached(&sc.pauses, c), first_frame, sounds, syncing });
-            // a fragment still being synced: its index is still `free`
-            if let Some((_, _, at)) = sync {
-                if syncing {
-                    use std::os::unix::fs::FileExt;
-                    let f = std::fs::OpenOptions::new().read(true).write(true).open(&file).unwrap();
-                    let mut kind = [0u8; 4];
-                    f.read_exact_at(&mut kind, at + 4).unwrap();
-                    assert_eq!(&kind, b"moof");
-                    f.write_all_at(b"free", at + 4).unwrap();
+            // fragments the publisher had not published yet: their index is still `free`
+            if syncing {
+                use std::os::unix::fs::FileExt;
+                let f = std::fs::OpenOptions::new().read(true).write(true).open(&file).unwrap();
+                for (from, to) in unpublished {
+                    let mut at = from;
+                    while at + 8 <= to {
+                        let mut head = [0u8; 8];
+                        f.read_exact_at(&mut head, at).unwrap();
+                        if &head[4..8] == b"moof" {
+                            f.write_all_at(b"free", at + 4).unwrap();
+                        }
+                        at += u64::from(u32::from_be_bytes(head[..4].try_into().unwrap())).max(8);
+                    }
                 }
             }
         }
     };
-    let stall = |rng: &mut Rng| if sc.disk == 0 { 0 } else { 400 * MS + rng.below(sc.disk.saturating_sub(400 * MS) + 1) };
+    // one fdatasync (a fragment's publication)
+    let sync_takes = |rng: &mut Rng| if sc.disk == 0 { 0 } else { 400 * MS + rng.below(sc.disk.saturating_sub(400 * MS) + 1) };
+    // the fragments written from `from` to `to` at `t` go to the publisher (the writer waits while 3 are outstanding)
+    let publish = |t: u64, from: u64, to: u64, jobs: &mut Vec<(u64, u64, u64)>, rng: &mut Rng| -> u64 {
+        jobs.retain(|j| j.0 > t);
+        let mut free = t;
+        if jobs.len() >= 3 {
+            free = jobs.remove(0).0;
+        }
+        let begins = jobs.last().map_or(t, |j| j.0).max(t);
+        jobs.push((begins + sync_takes(rng), from, to));
+        free
+    };
     let mut i = 0;
     loop {
         let next_at = msgs.get(i).map_or(end, |m| m.0).min(end);
@@ -354,15 +375,14 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
             if tick_at > next_at {
                 break;
             }
-            take_crashes(tick_at, sync, &mut out);
+            take_crashes(tick_at, &jobs, &mut out);
             let before = len();
             if let Some(now) = media(&sc.pauses, tick_at) {
                 w.tick(now).unwrap();
             }
             waiting_since = tick_at;
             if len() > before {
-                free_at = tick_at + stall(&mut rng);
-                sync = Some((tick_at, free_at, before));
+                free_at = publish(tick_at, before, len(), &mut jobs, &mut rng);
                 waiting_since = free_at;
             }
         }
@@ -372,7 +392,7 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
         let start = next_at.max(free_at);
         let queued = msgs.partition_point(|m| m.0 <= start) - i;
         assert!(queued <= QUEUE, "{name}: {queued} messages queued at {start}");
-        take_crashes(start, sync, &mut out);
+        take_crashes(start, &jobs, &mut out);
         let before = len();
         match msgs[i].1 {
             Msg::Frame { pts, key } => {
@@ -388,13 +408,12 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
         }
         waiting_since = start;
         if len() > before {
-            free_at = start + stall(&mut rng);
-            sync = Some((start, free_at, before));
+            free_at = publish(start, before, len(), &mut jobs, &mut rng);
             waiting_since = free_at;
         }
         i += 1;
     }
-    take_crashes(u64::MAX, sync, &mut out);
+    take_crashes(u64::MAX, &jobs, &mut out);
     drop(w);
     (out, written)
 }
@@ -621,10 +640,11 @@ fn crashes_through(secs: u64) -> Vec<u64> {
     (1..).map(|k| k * 370 * MS).take_while(|c| *c < secs * S).collect()
 }
 
-/// A disk whose fdatasync holds the mux back 0.4 to 1.5 s after each fragment, an encoder that hands frames late (and
-/// a second late now and then): frames and sound queue, the mux ticks only when its queue is drained, and its "now"
-/// can be ahead of frames still in the encoder. Every frame keeps its time; nothing is lost beyond the bound (round 31:
-/// a 0.4 to 0.8 s fdatasync crushed 129 of 544 frames to 0 spacing).
+/// A disk whose fdatasync takes 0.4 to 1.5 s (fragments published that much later; the mux held back when 3 wait), an
+/// encoder that hands frames late (and a second late now and then): frames and sound queue, the mux ticks only when its
+/// queue is drained, and its "now" can be ahead of frames still in the encoder. Every frame keeps its time; nothing is
+/// lost beyond the bound, crashes with fragments not yet published included (round 31: a 0.4 to 0.8 s fdatasync
+/// crushed 129 of 544 frames to 0 spacing).
 #[test]
 fn a_slow_disk_and_a_late_encoder_move_no_frame() {
     for (screen, sounds) in [

@@ -40,16 +40,20 @@ simulado) e confere cada invariante.
    - o som espera 1 fragmento com a imagem já no disco ou sem vídeo, ou 1¼ com quadros esperando (assim ele nunca corta
      antes do keyframe numa tela que se move);
    - 48 MB pendentes, ou 60 000 amostras.
-5. O índice de cada fragmento vai como `free`, os dados, `fdatasync`, e só então vira `moof`. A recuperação aceita o
-   último fragmento ainda `free` se os dados dele conferem.
+5. **Publicação**: o índice de cada fragmento vai como `free`, depois os dados; um fio próprio do gravador (o
+   publicador), na ordem, faz o `fdatasync` dos dados e então troca o índice para `moof` (que vai para o disco com o
+   sync seguinte, ou com o do fim). O mux nunca espera um sync: só espera quando 3 fragmentos aguardam publicação. A
+   recuperação aceita até 4 fragmentos finais ainda `free`, conferindo os dados de cada um. Um fragmento só conta
+   (`video_fragments`, o que põe uma substituição no lugar da gravação antiga) depois de publicado.
 
 ## Perda numa queda
 
 Por trilha, o que estava pendente mais a fila do mux. Pelos cortes do item 4, cada trilha (o vídeo, cada som) perde
-**no máximo 1¼ fragmento e um tique: uns 3 s**, enquanto o disco acompanha. Um disco que trava mais que isso (um
-`fdatasync` de vários segundos) soma a sua trava; a fila do mux (512 mensagens) segura uns 4 s antes de jogar quadros
-fora. Isso vale numa queda do programa (o que foi escrito está no cache do sistema). Numa queda de energia, vale para o
-que o `fdatasync` já confirmou.
+**no máximo 1¼ fragmento e um tique: uns 3 s**. Um disco lento não soma a isso numa queda do programa: o mux não espera
+o `fdatasync` (item 5), e o que foi escrito está no cache do sistema. Um disco mais lento que os dados (um `fdatasync`
+de mais de 2 s, sempre) acaba segurando o mux (3 fragmentos à espera), a fila do mux (512 mensagens) segura uns 4 s, e
+só então a captura deixa quadros de fora. Numa queda de energia, vale para o que o `fdatasync` já confirmou: no
+máximo os 3 fragmentos que aguardavam publicação somam à perda.
 
 ## A taxa de quadros (`cast_core::rate::Rate`)
 

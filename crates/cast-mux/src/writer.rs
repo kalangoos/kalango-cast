@@ -7,6 +7,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use cast_core::clock::ns_to_ticks;
 use cast_core::VideoCodec;
@@ -31,6 +33,89 @@ const FLAGS_NON_SYNC: u32 = 0x0101_0000;
 
 /// A fragment is flushed early past this much pending data (a long GOP at a high bitrate).
 const MAX_PENDING_BYTES: usize = 48 << 20;
+/// Fragments written that may wait to be published at once (the writer waits beyond: a crash never leaves more
+/// unpublished fragments than the recovery takes, 4).
+const PUBLISH_QUEUE: usize = 2;
+
+/// For the tests: each fdatasync of the publisher takes this much longer (a slow disk).
+#[doc(hidden)]
+pub static SYNC_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// What the publisher did: fragments published (on disk, synced), those with video, and its failure.
+#[derive(Default)]
+struct Published {
+    fragments: AtomicU32,
+    video_fragments: AtomicU32,
+    error: Mutex<Option<(io::ErrorKind, String)>>,
+}
+
+impl Published {
+    fn count(&self, video: bool) {
+        self.fragments.fetch_add(1, Ordering::AcqRel);
+        if video {
+            self.video_fragments.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn failed(&self) -> Option<io::Error> {
+        self.error.lock().ok()?.as_ref().map(|(kind, text)| io::Error::new(*kind, text.clone()))
+    }
+}
+
+/// Publishes the fragments the writer wrote, in order, on a thread of its own: each one's data synced, then its index
+/// made `moof` (docs/GRAVADOR-TEMPO.md; that goes to disk with the next fragment's sync, or the end's: until then a
+/// crash leaves it `free` over data on disk, which the recovery publishes). A slow disk never holds the writer back
+/// (round 31: a mux with two ISO files waited six fdatasyncs a fragment and dropped half the frames); at most
+/// [`PUBLISH_QUEUE`] wait.
+struct Publisher {
+    jobs: Option<mpsc::SyncSender<(u64, bool)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Publisher {
+    fn start(file: &File, state: Arc<Published>) -> io::Result<Publisher> {
+        let file = file.try_clone()?;
+        let (tx, rx) = mpsc::sync_channel::<(u64, bool)>(PUBLISH_QUEUE);
+        let sync = move |file: &File| {
+            let delay = SYNC_DELAY_MS.load(Ordering::Relaxed);
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            file.sync_data()
+        };
+        let thread = std::thread::Builder::new().name("kalango-cast-publish".into()).spawn(move || {
+            for (at, video) in rx {
+                if state.error.lock().map_or(true, |e| e.is_some()) {
+                    continue;
+                }
+                // its data on disk, then its index made the box players read
+                match sync(&file).and_then(|()| file.write_all_at(b"moof", at + 4)) {
+                    Ok(()) => state.count(video),
+                    Err(e) => {
+                        if let Ok(mut slot) = state.error.lock() {
+                            *slot = Some((e.kind(), e.to_string()));
+                        }
+                    }
+                }
+            }
+        })?;
+        Ok(Publisher { jobs: Some(tx), thread: Some(thread) })
+    }
+
+    /// Waits until everything sent is published.
+    fn drain(&mut self) {
+        drop(self.jobs.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
 /// At most this many samples in one fragment (all tracks): its index (12 bytes a sample) stays under what the recovery
 /// reads of one (`recover::MAX_INDEX`, 1 MiB), whatever the input (round 29: 30 min of padding in one fragment).
 pub(crate) const MAX_FRAGMENT_SAMPLES: usize = 60_000;
@@ -361,8 +446,10 @@ pub struct Writer {
     mehd_duration_at: u64,
     /// Video fragments' (decode time, moof offset), for the `mfra` seek index.
     keyframes: Vec<(u64, u64)>,
-    /// Fragments on disk that hold video (a recording with one has a picture).
-    video_fragments: u32,
+    /// What is published (on disk): a recording with a video fragment there has a picture.
+    published: Arc<Published>,
+    /// Publishes the fragments off this thread (with `sync`).
+    publisher: Option<Publisher>,
     /// Where on disk the last video sample's duration is, and when that sample starts (ticks): a still picture's length
     /// grows there while nothing comes ([`Writer::tick`]).
     last_video_duration: Option<(u64, u64)>,
@@ -408,7 +495,8 @@ impl Writer {
             mvhd_duration_at: mvhd_at as u64,
             mehd_duration_at: mehd_at as u64,
             keyframes: Vec::new(),
-            video_fragments: 0,
+            published: Arc::new(Published::default()),
+            publisher: None,
             last_video_duration: None,
             sound_ns: 0,
             picture_came: None,
@@ -417,6 +505,7 @@ impl Writer {
         w.end = head.len() as u64;
         if w.sync {
             w.file.sync_data()?;
+            w.publisher = Some(Publisher::start(&w.file, w.published.clone())?);
         }
         Ok(w)
     }
@@ -613,10 +702,9 @@ impl Writer {
     fn set_picture_on_disk(&mut self, vi: usize, until: u64) -> io::Result<()> {
         let Some((at, start)) = self.last_video_duration else { return Ok(()) };
         let duration = until.saturating_sub(start).clamp(1, u64::from(u32::MAX)) as u32;
+        // (no sync of its own: the next fragment's, before it is published, takes this with it, so a shorter length is on
+        // disk before the frame after it; a longer one lost in a power cut is only a shorter still picture)
         self.file.write_all_at(&duration.to_be_bytes(), at)?;
-        if self.sync {
-            self.file.sync_data()?;
-        }
         self.tracks[vi].end_ticks = start + u64::from(duration);
         Ok(())
     }
@@ -685,14 +773,19 @@ impl Writer {
         for t in &self.tracks {
             self.file.write_all(&t.data)?;
         }
-        if self.sync {
-            self.file.sync_data()?;
-        }
-        self.file.write_all_at(b"moof", moof_at + 4)?;
-        if self.sync {
-            // the index is on disk too before the fragment counts (a recording replacing another takes its place on the
-            // first one: a power cut right after must find it, not a tail to recover)
-            self.file.sync_data()?;
+        let video = self.video_index().is_some_and(|vi| !self.tracks[vi].samples.is_empty());
+        match self.publisher.as_ref().and_then(|p| p.jobs.as_ref()) {
+            // synced and published off this thread, in order (waits when [`PUBLISH_QUEUE`] already wait)
+            Some(jobs) => {
+                if let Some(e) = self.published.failed() {
+                    return Err(e);
+                }
+                jobs.send((moof_at, video)).map_err(|_| self.published.failed().unwrap_or_else(|| io::Error::other("the publisher stopped")))?;
+            }
+            None => {
+                self.file.write_all_at(b"moof", moof_at + 4)?;
+                self.published.count(video);
+            }
         }
         if let Some((at, start)) = last_video {
             self.last_video_duration = Some((moof_at + at as u64, start));
@@ -702,9 +795,6 @@ impl Writer {
             let v = &self.tracks[vi];
             if v.samples.first().is_some_and(|s| s.flags == FLAGS_SYNC) {
                 self.keyframes.push((v.base_ticks.unwrap_or(0), moof_at));
-            }
-            if !v.samples.is_empty() {
-                self.video_fragments += 1;
             }
         }
         for t in &mut self.tracks {
@@ -737,6 +827,13 @@ impl Writer {
             }
         }
         self.flush()?;
+        // everything published before the seek index and the durations
+        if let Some(p) = self.publisher.as_mut() {
+            p.drain();
+        }
+        if let Some(e) = self.published.failed() {
+            return Err(e);
+        }
         if let Some(vi) = self.video_index() {
             let m = mfra_box(self.tracks[vi].id, &self.keyframes);
             self.file.write_all(&m)?;
@@ -756,14 +853,27 @@ impl Writer {
         })
     }
 
-    /// Fragments written (and, with `sync`, on disk): a recording with one is a playable file.
+    /// Fragments with video published (with `sync`, on disk): a recording with one is a playable file.
     pub fn video_fragments(&self) -> u32 {
-        self.video_fragments
+        self.published.video_fragments.load(Ordering::Acquire)
     }
 
-    /// Fragments on disk (sound alone counts).
+    /// Fragments published (on disk; sound alone counts).
     pub fn fragments(&self) -> u32 {
-        self.seq
+        self.published.fragments.load(Ordering::Acquire)
+    }
+
+    /// Waits (up to `max`) until every fragment written is published; whether they are (the tests).
+    #[doc(hidden)]
+    pub fn wait_published(&self, max: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + max;
+        while self.fragments() < self.seq {
+            if std::time::Instant::now() > until || self.published.failed().is_some() {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        true
     }
 
     /// Bytes written so far.
