@@ -76,6 +76,11 @@ const VOICE_THRESHOLD: f32 = 0.3;
 /// Speech at -18 dBFS is brought up by 7 to 10 dB and needs two answers; with the language pinned (round 17) Spanish
 /// there loses nothing, and 6, 9 or 12 dB here add invented captions (r12: 4 → 6).
 const BOOSTED_DB: f32 = 3.0;
+/// A stock phrase said clearly takes at most this much voice ("Muito obrigados.", "Thanks for watching.": 1.1 to 1.3 s,
+/// measured: docs/MODELO-VAD.md, round 17)…
+const SHORT_PHRASE_MS: u32 = 1600;
+/// …and the detector is sure of this share of it, in percent.
+const SHORT_PHRASE_SURE_SHARE: u32 = 80;
 /// Speech the detector is sure of for this long (and not brought up by the gain) is clearly speech: three quarters of
 /// the piece (with 1 s, a TV through a wall, loud, passed on one answer).
 const SAFE_SURE_MS: u32 = 3000;
@@ -344,26 +349,51 @@ fn words_of(t: &str) -> Vec<String> {
     t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
-/// Whether `t` is, alone, one of the answers the model writes out of sounds ([`OUT_OF_SOUNDS`]).
+/// Whether `t` is, alone, one of the answers the model writes out of sounds ([`OUT_OF_SOUNDS`]), in any of its forms
+/// ([`stock_form`]): "Obrigados.", "Muito obrigada!", "THANK YOU", "Thank you very much.", "Tchau, tchau.".
 fn stock_phrase(t: &str) -> bool {
-    OUT_OF_SOUNDS.contains(&words_of(t).join(" ").as_str())
+    OUT_OF_SOUNDS.contains(&stock_form(t).as_str())
 }
+
+/// One form for the ways a stock phrase is written: its words in lower case, the plural and the feminine of
+/// "obrigado" folded ([`FOLDED`]), the words that only make it stronger left out ([`STRONGER`]: all of them when that
+/// is all there is), and a word said twice in a row once.
+fn stock_form(t: &str) -> String {
+    let words: Vec<String> = words_of(t).into_iter().map(|w| FOLDED.iter().find(|(f, _)| *f == w).map_or(w, |(_, to)| (*to).to_string())).collect();
+    let plain: Vec<&String> = words.iter().filter(|w| !STRONGER.contains(&w.as_str())).collect();
+    let mut form: Vec<&str> = Vec::new();
+    for w in if plain.is_empty() { words.iter().collect() } else { plain } {
+        if form.last() != Some(&w.as_str()) {
+            form.push(w);
+        }
+    }
+    form.join(" ")
+}
+
+/// The forms of a word folded into one ([`stock_form`]).
+const FOLDED: [(&str, &str); 3] = [("obrigada", "obrigado"), ("obrigados", "obrigado"), ("obrigadas", "obrigado")];
+/// Words that only make a stock phrase stronger ("Muito obrigado.", "Thank you so much.", "Thanks a lot.", "Muchas
+/// gracias.").
+const STRONGER: [&str; 9] = ["muito", "muitíssimo", "very", "much", "so", "a", "lot", "muchas", "muchísimas"];
 
 /// Fast speech (4 to 6 words a second).
 const WORDS_PER_S: u32 = 6;
 /// What the voice model writes out of a sound it took for speech (a charger's chime: "Obrigado."; music: "Thank you.",
-/// "Legendas pela comunidade Amara.org"; muffled or scrambled speech: "Obrigado." twice, 0.83 to 0.97 sure): such an
-/// answer alone is a caption only of a piece that is clearly speech ([`Hearing::is_clearly_speech`]); said in a
-/// sentence it is a caption as any other.
-const OUT_OF_SOUNDS: [&str; 13] = [
+/// "Legendas pela comunidade Amara.org"; muffled, scrambled or vocoded speech, speech through a wall: "Obrigado." two
+/// and three times, 0.83 to 0.97 sure), in its one form ([`stock_form`]): such an answer alone is a caption only when
+/// said clearly ([`Hearing::says_a_short_phrase_clearly`]); said in a sentence it is a caption as any other.
+const OUT_OF_SOUNDS: [&str; 16] = [
     "obrigado",
-    "obrigada",
     "thank you",
     "thanks",
     "thanks for watching",
     "thank you for watching",
     "tchau",
+    "bye",
     "gracias",
+    "adiós",
+    "adios",
+    "valeu",
     "you",
     "música",
     "music",
@@ -412,6 +442,15 @@ impl Hearing {
     /// of. Its caption is taken from one answer; any other piece's needs a second one that agrees ([`caption_of`]).
     pub fn is_clearly_speech(&self) -> bool {
         !self.boosted && self.sure_ms >= SAFE_SURE_MS
+    }
+
+    /// A short phrase said clearly ("Obrigado.", "Thank you.", "Gracias." alone): the detector was sure of most of the
+    /// voice it heard ([`SHORT_PHRASE_SURE_SHARE`]), and that voice is no longer than such a phrase takes
+    /// ([`SHORT_PHRASE_MS`]). What the model makes a stock phrase out of is either a voice the detector is not sure of
+    /// (through a wall, muffled, vocoded: 0 to 70% sure) or a long one (a crowd, music, a sentence it did not make
+    /// out: 2 to 4 s).
+    pub fn says_a_short_phrase_clearly(&self) -> bool {
+        self.voice_ms > 0 && self.voice_ms <= SHORT_PHRASE_MS && self.sure_ms * 100 >= self.voice_ms * SHORT_PHRASE_SURE_SHARE
     }
 }
 
@@ -541,8 +580,8 @@ fn repeats_a_phrase(words: &[String]) -> bool {
 /// how sure the detector was. Made up: nothing but codes and symbols ("RKA4JL –"); a short answer (one or two words)
 /// where the detector was not sure anyone spoke; one word over and over ("O, o, o, o.", "Uh, uh, uh, uh, ah"); a
 /// description in brackets ("[Música]"); hesitations alone ("So uhm, uh,"); what the model writes out of sounds
-/// ([`OUT_OF_SOUNDS`]) without a second of sure speech; more words than the voice it heard could hold
-/// ([`WORDS_PER_S`]). "Obrigado.", "Thank you." or "python3" said clearly are captions.
+/// ([`OUT_OF_SOUNDS`], in any form) unless said clearly ([`Hearing::says_a_short_phrase_clearly`]); more words than the
+/// voice it heard could hold ([`WORDS_PER_S`]). "Obrigado.", "Thank you." or "python3" said clearly are captions.
 pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !code_like(w)).map(str::to_lowercase).collect();
     if words.is_empty() || (words.len() <= 2 && !heard.is_sure()) {
@@ -564,7 +603,7 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     if words.iter().all(|w| is(&HESITATIONS, w) || is(&WITH_HESITATIONS, w)) && words.iter().any(|w| is(&HESITATIONS, w)) {
         return true;
     }
-    if OUT_OF_SOUNDS.contains(&words.join(" ").as_str()) && !heard.is_clearly_speech() {
+    if stock_phrase(text) && !heard.says_a_short_phrase_clearly() {
         return true;
     }
     words.len() as u64 * 1000 > 1000 + u64::from(heard.voice_ms) * u64::from(WORDS_PER_S)
@@ -2184,13 +2223,17 @@ mod tests {
             assert!(!looks_made_up(t, SURE), "said, and the detector was sure: {t}");
             assert!(looks_made_up(t, UNSURE), "a short answer where it was not sure: {t}");
         }
-        // the answers the model writes out of sounds: alone, only of a piece that is clearly speech (2 s of sure speech
-        // is not: muffled speech gave "Obrigado." twice with 2.2 to 3.3 s)
-        let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false };
+        // the answers the model writes out of sounds: alone, only when said clearly — a voice as long as such a phrase,
+        // the detector sure of most of it ("Obrigado." at -6 or -18 dBFS: 0.77 to 0.83 s of voice, 92% sure). Not out of
+        // a voice it was not sure of (muffled speech, through a wall: "Obrigado." two and three times), nor out of a
+        // long one (a crowd: a lone "Obrigada." out of 3.9 s; 2 s of sure speech of 2.2 s is a sentence, not "Thank you.")
+        let said = Hearing { speech_ms: 832, sure_ms: 768, voice_ms: 832, boosted: false };
+        let crowd = Hearing { speech_ms: 3904, sure_ms: 3392, voice_ms: 3904, boosted: false };
+        let muffled = Hearing { speech_ms: 1700, sure_ms: 990, voice_ms: 1700, boosted: true };
         for t in ["Obrigado.", "Thank you.", "Legendas pela comunidade Amara.org"] {
-            assert!(!looks_made_up(t, clear), "clearly said: {t}");
-            assert!(looks_made_up(t, SURE) && looks_made_up(t, UNSURE), "not clearly speech: {t}");
-            assert!(looks_made_up(t, Hearing { boosted: true, ..clear }), "brought up from quiet: {t}");
+            assert!(!looks_made_up(t, said), "clearly said: {t}");
+            assert!(!looks_made_up(t, Hearing { boosted: true, ..said }), "said clearly at -18 dBFS (brought up): the second answer judges it: {t}");
+            assert!(looks_made_up(t, SURE) && looks_made_up(t, UNSURE) && looks_made_up(t, crowd) && looks_made_up(t, muffled), "{t}");
         }
         assert!(!looks_made_up("Obrigado a todos por virem", SURE), "in a sentence, as any other");
         for t in ["E aí, tudo bem?", "Hoje eu vou mostrar a horta", "Uh, acho que sim", "Às 10h eu gravo o episódio 3", "A música de hoje é minha"]
@@ -2215,11 +2258,11 @@ mod tests {
         // codes and symbols are no words: nothing else, made up; in a sentence, the sentence stays
         assert!(looks_made_up("RKA4JL –", SURE) && looks_made_up("–", SURE));
         assert!(!looks_made_up("o arquivo RKA4JL está pronto", SURE) && !looks_made_up("MP3 e H264", SURE), "{}", "short codes");
-        // what the model writes out of a sound: only of a piece that is clearly speech (a charger's chime gave 0,8 s)
+        // what the model writes out of a sound: a charger's chime gave 0,8 s sure of 1,06 s (76%)
         let chime = Hearing { speech_ms: 1056, sure_ms: 800, voice_ms: 1056, boosted: false };
         for t in ["Obrigado.", "Thank you.", "Legendas pela comunidade Amara.org"] {
             assert!(looks_made_up(t, chime), "{t}");
-            assert!(!looks_made_up(t, all), "said clearly: {t}");
+            assert!(looks_made_up(t, all), "a lone stock phrase out of 4 s of voice: {t}");
         }
         assert!(!looks_made_up("Obrigado a todos", chime), "in a sentence");
         // hesitations alone are not a caption; with words they are
@@ -2238,8 +2281,42 @@ mod tests {
         // shown nowhere
         let h = process_piece(&speech(), UNSURE, None, "pt", |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
         assert_eq!(h.text, None);
-        let h = process_piece(&speech(), all, None, "pt", |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
+        let h = process_piece(&speech(), said, None, "pt", |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
         assert_eq!(h.text.as_deref(), Some("Obrigado."));
+    }
+
+    /// A stock phrase is one in any of the ways it is written: plural, feminine, case, punctuation, a stronger word, a
+    /// word said twice ("Obrigados." used to pass where "Obrigado." did not). Only alone: in a sentence it is words.
+    #[test]
+    fn a_stock_phrase_is_known_in_any_of_its_forms() {
+        for t in [
+            "Obrigado.",
+            "Obrigada!",
+            "Obrigados.",
+            "obrigadas",
+            "Muito obrigado.",
+            "MUITO OBRIGADA!!",
+            "Thank you.",
+            "THANK YOU",
+            "Thank you very much.",
+            "Thank you so much!",
+            "Thanks.",
+            "Thanks a lot.",
+            "Tchau, tchau.",
+            "Bye.",
+            "Gracias.",
+            "Muchas gracias.",
+            "Adiós.",
+            "Valeu!",
+            "Música.",
+            "Legendas pela comunidade Amara.org",
+        ] {
+            assert!(stock_phrase(t), "{t}");
+            assert!(looks_made_up(t, UNSURE), "{t}");
+        }
+        for t in ["Obrigado pela atenção.", "Muito.", "Thank you for coming tonight.", "Gracias por venir.", "So uhm", "Muito bom."] {
+            assert!(!stock_phrase(t), "{t}");
+        }
     }
 
     /// A model that takes too long for one piece is given up on (killed), and one that writes on and on never holds it.
