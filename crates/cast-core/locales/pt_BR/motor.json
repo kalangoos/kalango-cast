@@ -167,5 +167,6 @@
   "it is on another disk": "está em outro disco",
   "the connection was cut": "a conexão caiu",
   "nothing answered the connection": "nada atendeu a conexão",
-  "no thread could be made to finish it ({why})": "não foi possível criar um fio para terminá-lo ({why})"
+  "no thread could be made to finish it ({why})": "não foi possível criar um fio para terminá-lo ({why})",
+  "{why}: nothing playable was written, and the file was removed": "{why}: nada que toque foi gravado, e o arquivo foi removido"
 }

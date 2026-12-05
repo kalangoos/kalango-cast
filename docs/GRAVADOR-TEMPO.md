@@ -120,8 +120,9 @@ simulado) e confere cada invariante.
      se o evento não chega nela (outra janela é a do serviço), lê o `clips` do status, e diz o fim onde ele ficou; "não
      se sabe" só quando o serviço não diz nada dele (saiu antes, ou começou de novo e não o conhece). O botão e o F9 são o mesmo pedido, e dizem o mesmo no cartão e no aviso
      do alto da janela. Um clipe que falha não deixa nada que pareça salvo: sem nada gravado (vazio, ou só o
-     cabeçalho), o arquivo some (o nosso, pela identidade); com algo, vai para o lado com um nome que diz que está
-     incompleto ("· incompleta"), nunca fica no nome do clipe, e o motivo diz onde;
+     cabeçalho, ou um pedaço de fragmento que nada lê), o arquivo some (o nosso, pela identidade) e o motivo diz isso; com
+     algo que toca, vai para o lado com um nome que diz que está incompleto ("· incompleta"), nunca fica no nome do
+     clipe, e o motivo diz onde;
    - o **marcador** é tomado na parte viva (o momento, na lista em memória) e salvo por um fio próprio dos
      marcadores: a resposta espera no máximo 1 s pelo disco, e diz se não deu para escrever; a lista vai para o disco
      quando ele termina, e com o arquivo, no fim. Cada mudança da lista é uma geração nova; o fio, acordado, escreve

@@ -190,10 +190,10 @@ fn write_clip_with(
     }
 }
 
-/// A clip that failed after its header (a full disk, a sync that failed): if nothing of it was recorded it goes (ours,
-/// by identity); what it holds is kept beside, under a name that says it is unfinished (never at the clip's name, which
-/// the service says was not saved), and the error says where (round 36: a failed clip left a 0- or 756-byte file, and a
-/// whole-looking one at its name).
+/// A clip that failed after its header (a full disk, a sync that failed): if nothing of it plays it goes (ours, by
+/// identity), and the error says so; what plays is kept beside, under a name that says it is unfinished (never at the
+/// clip's name, which the service says was not saved), and the error says where (round 36: a failed clip left a 0- or
+/// 756-byte file, and a whole-looking one at its name).
 fn set_aside(e: std::io::Error, ours: &std::fs::File, path: &Path) -> std::io::Error {
     if cast_mux::remove_if_ours_and_unrecorded(ours, path) {
         return e;
@@ -208,6 +208,15 @@ fn set_aside(e: std::io::Error, ours: &std::fs::File, path: &Path) -> std::io::E
     };
     if !mine {
         return e;
+    }
+    // nothing in it plays (a header and a piece of a fragment nobody can read back): it goes, and that is said (round 37:
+    // a "· incompleta" of 1 584 bytes with nothing playable was kept); the clip's pictures were in memory only
+    let plays = cast_mux::inspect::inspect_file(path).is_ok_and(|i| i.tracks.iter().any(|t| t.samples > 0));
+    if !plays && cast_mux::remove_if_ours(ours, path) {
+        return std::io::Error::new(
+            e.kind(),
+            cast_core::trf("{why}: nothing playable was written, and the file was removed", &[("why", e.to_string())]),
+        );
     }
     let kept = crate::recorder::keep_beside(path, path, cast_core::tr("unfinished")).unwrap_or_else(|| path.to_path_buf());
     std::io::Error::new(e.kind(), crate::recorder::kept_message(e.to_string(), &[kept]))
@@ -248,6 +257,44 @@ mod tests {
         let empty = dir.join("empty.mp4");
         assert!(write_clip_with(&empty, &config, &[], |_| true, fails).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the one kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed clip with nothing that plays (its header and a piece of a fragment) goes, and that is said (round 37: a
+    /// "· incompleta" of 1 584 bytes with nothing playable was kept); someone else's file at its name is never touched.
+    #[test]
+    fn a_failed_clip_with_nothing_playable_goes() {
+        let dir = cast_core::testing::path("cast-clip-nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config {
+            video: None,
+            audio: vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }],
+            fragment_ns: 2 * S,
+            sync: false,
+        };
+        let path = dir.join("clip.mp4");
+        drop(Writer::create(&path, &config, false).unwrap());
+        // a piece of a fragment after the header
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[0, 0, 3, 0x20, b'f', b'r', b'e', b'e']).unwrap();
+            f.write_all(&[7u8; 800]).unwrap();
+        }
+        let ours = std::fs::File::open(&path).unwrap();
+        assert!(!cast_mux::remove_if_ours_and_unrecorded(&ours, &path), "not provably empty: a piece is there");
+        let e = set_aside(std::io::Error::from_raw_os_error(libc::ENOSPC), &ours, &path);
+        assert!(!path.exists() && std::fs::read_dir(&dir).unwrap().count() == 0, "nothing kept");
+        let said = cast_core::trf(
+            "{why}: nothing playable was written, and the file was removed",
+            &[("why", std::io::Error::from_raw_os_error(libc::ENOSPC).to_string())],
+        );
+        assert_eq!(e.to_string(), said);
+        // someone else's file at the name: never touched
+        std::fs::write(&path, b"someone's").unwrap();
+        let _ = set_aside(std::io::Error::from_raw_os_error(libc::ENOSPC), &ours, &path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone's");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
