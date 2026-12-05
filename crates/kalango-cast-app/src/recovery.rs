@@ -131,30 +131,36 @@ impl Outcome {
     }
 }
 
-/// Whole seconds from now, rounded up (what a card says of "in N s").
-fn secs(d: Duration) -> String {
-    d.as_millis().div_ceil(1000).max(1).to_string()
+/// The time of day `wait` from now (what a card says of when it looks again: a time stays true while the card stays,
+/// a count of seconds would not).
+fn at_time(wait: Duration) -> String {
+    glib::DateTime::now_local()
+        .and_then(|now| now.add_seconds(wait.as_secs_f64().ceil()))
+        .ok()
+        .and_then(|t| t.format("%H:%M:%S").ok())
+        .map(|t| t.to_string())
+        .unwrap_or_default()
 }
 
-/// What the card says of something a scan did not judge yet, and when it looks again.
-fn unjudged_line(u: &Unjudged, dir: &str) -> String {
-    let again = secs(u.again_in(QUIET_FOR));
+/// What the card says of something a scan did not judge yet, and when it looks again (`at`: the time of day).
+fn unjudged_line(u: &Unjudged, dir: &str, at: &str) -> String {
+    let at = at.to_string();
     match u {
-        Unjudged::Busy(_) => trf("{dir} is looked at as soon as it can be: again in {s} s.", &[("dir", dir.to_string()), ("s", again)]),
+        Unjudged::Busy(_) => trf("{dir} is looked at as soon as it can be: again at {at}.", &[("dir", dir.to_string()), ("at", at)]),
         Unjudged::Folder(why) => {
-            trf("{dir} could not be read ({why}): it is tried again in {s} s.", &[("dir", dir.to_string()), ("why", why.clone()), ("s", again)])
+            trf("{dir} could not be read ({why}): it is tried again at {at}.", &[("dir", dir.to_string()), ("why", why.clone()), ("at", at)])
         }
         Unjudged::Recent { files: 1, .. } => trf(
-            "A recording in {dir} changed a moment ago (it may still be being written): it is looked at in {s} s, once it has been still for {q} s.",
-            &[("dir", dir.to_string()), ("s", again), ("q", QUIET_FOR.as_secs().to_string())],
+            "A recording in {dir} changed a moment ago (it may still be being written): it is looked at at {at}, once it has been still for {q} s.",
+            &[("dir", dir.to_string()), ("at", at), ("q", QUIET_FOR.as_secs().to_string())],
         ),
         Unjudged::Recent { files, .. } => trf(
-            "{n} recordings in {dir} changed a moment ago (they may still be being written): they are looked at from {s} s on, once each has been still for {q} s.",
-            &[("n", files.to_string()), ("dir", dir.to_string()), ("s", again), ("q", QUIET_FOR.as_secs().to_string())],
+            "{n} recordings in {dir} changed a moment ago (they may still be being written): they are looked at from {at} on, once each has been still for {q} s.",
+            &[("n", files.to_string()), ("dir", dir.to_string()), ("at", at), ("q", QUIET_FOR.as_secs().to_string())],
         ),
         Unjudged::Changing { files } => trf(
-            "{n} recording(s) in {dir} dated after now changed while they were watched: they are looked at again in {s} s.",
-            &[("n", files.to_string()), ("dir", dir.to_string()), ("s", again)],
+            "{n} recording(s) in {dir} dated after now changed while they were watched: they are looked at again at {at}.",
+            &[("n", files.to_string()), ("dir", dir.to_string()), ("at", at)],
         ),
     }
 }
@@ -173,15 +179,16 @@ fn unjudged_title(u: &Unjudged) -> &'static str {
 }
 
 /// The card's title and what it says under it, from what the scans did (`folder`: where they look; `scanning`: one
-/// runs or is due; `unjudged`: what the last one did not judge). "No interrupted recording" only when the last scan
-/// judged every file (round 37: files changed a moment ago were skipped in silence, and it was said of them).
-fn heading(found: &[Found], folder: &Path, scanning: bool, unjudged: &[Unjudged]) -> (String, String) {
+/// runs or is due; `unjudged`: what the last one did not judge, looked at again at `at`). "No interrupted recording"
+/// only when the last scan judged every file (round 37: files changed a moment ago were skipped in silence, and it was
+/// said of them).
+fn heading(found: &[Found], folder: &Path, scanning: bool, unjudged: &[Unjudged], at: &str) -> (String, String) {
     let ours: Vec<&Found> = found.iter().filter(|f| !f.unreadable()).collect();
     // (newest first: the scan sorted them so)
     let latest = || ours.first().map(|f| when_text(f.when)).unwrap_or_default();
     let dir = cast_core::text::escape_unsafe(&folder.display().to_string());
     // what is still to be judged, said after what was found
-    let pending = unjudged.first().filter(|_| !scanning).map(|u| unjudged_line(u, &dir));
+    let pending = unjudged.first().filter(|_| !scanning).map(|u| unjudged_line(u, &dir, at));
     let with_pending = |sub: String| match &pending {
         Some(p) => format!("{sub} {p}"),
         None => sub,
@@ -457,7 +464,12 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
         match std::time::SystemTime::now().duration_since(modified) {
             // changed a moment ago (copied in, or a recorder that just went away): not judged yet; looked at again
             // exactly when it has been quiet long enough
-            Ok(age) if age < quiet => recent.push(quiet - age),
+            Ok(age) if age < quiet => {
+                // a finished one is no interrupted recording, however recent (the recovery just finished it, say)
+                if !cast_mux::inspect::inspect_file(&path).is_ok_and(|i| !i.is_unfinished()) {
+                    recent.push(quiet - age);
+                }
+            }
             Ok(_) => look(&path, &meta, &mut found),
             Err(_) => unsure.push((path, signature(&meta))),
         }
@@ -754,11 +766,13 @@ pub fn page(
     // what the last scan did not judge (the service writing a file, files changed a moment ago…): said, never "none",
     // and looked at again when it can be
     let unjudged: Rc<RefCell<Vec<Unjudged>>> = Rc::new(RefCell::new(Vec::new()));
+    // when it looks again (said as a time of day)
+    let again_at: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let win: gtk::Window = window.clone().upcast();
     let open_after: Rc<dyn Fn()> = Rc::new(open_after);
     let render: Rc<dyn Fn()> = {
         let (holder, found, kept_for, win, open_after) = (holder.clone(), found.clone(), kept_for.clone(), win.clone(), open_after.clone());
-        let (one, unjudged) = (one.clone(), unjudged.clone());
+        let (one, unjudged, again_at) = (one.clone(), unjudged.clone(), again_at.clone());
         let folder = folder.clone();
         Rc::new(move || {
             while let Some(c) = holder.first_child() {
@@ -784,7 +798,7 @@ pub fn page(
             let col = vbox(8);
             col.set_hexpand(true);
             // what it says is of our recordings only: the files it could not read are said apart, below them
-            let (t, s) = heading(&found, &folder.borrow(), one.busy(), &unjudged);
+            let (t, s) = heading(&found, &folder.borrow(), one.busy(), &unjudged, &again_at.borrow());
             let tl = wrap(&t, &["t17", "semibold"]);
             line_height(&tl, 21);
             col.append(&tl);
@@ -879,7 +893,7 @@ pub fn page(
                 let _ = tx.send_blocking((new, recover::kept_for(&dir.join(KEEP_DIR))));
             });
             let (found, render, on_found, kept_for) = (found.clone(), render.clone(), on_found.clone(), kept_for.clone());
-            let (one, scan_slot, unjudged) = (one.clone(), scan_slot.clone(), unjudged.clone());
+            let (one, scan_slot, unjudged, again_at) = (one.clone(), scan_slot.clone(), unjudged.clone(), again_at.clone());
             let shown = shown.clone();
             glib::spawn_future_local(async move {
                 let new = rx.recv().await;
@@ -898,6 +912,7 @@ pub fn page(
                 // what it did not judge: said, and looked at again exactly when it can be (while the card is shown, or
                 // when this scan was to bring the person here: the service came back after a crash)
                 if let Some(wait) = new.again_in(QUIET_FOR) {
+                    *again_at.borrow_mut() = at_time(wait);
                     let again = scan_slot.borrow().clone();
                     // (a recording under way after the service came back: looked at when the page is shown again)
                     let forced = bring && !new.unjudged.iter().any(|u| matches!(u, Unjudged::Busy(b) if *b != Busy::NotAnswering));
@@ -1380,25 +1395,25 @@ mod tests {
         // only unreadable files: nothing said of a recording
         assert_eq!(Outcome::of_all(&[unreadable()]), Outcome::OnlyUnreadable);
         assert_eq!(Outcome::of(&[unreadable(), unreadable()]), Outcome::Clean, "none of ours");
-        let (t, s) = heading(&[unreadable()], folder, false, &[]);
+        let (t, s) = heading(&[unreadable()], folder, false, &[], "");
         assert_eq!(t, tr("Some files in the recordings folder could not be read"));
         assert!(!s.contains(&mid_way) && !t.contains(tr("The previous session ended suddenly")), "{t} / {s}");
         // with ours, the heading is of ours: finished all well (the unreadable one does not make it "not all well")
-        let (t, _) = heading(&[unreadable(), done()], folder, false, &[]);
+        let (t, _) = heading(&[unreadable(), done()], folder, false, &[], "");
         assert_eq!(t, tr("The previous session ended suddenly: its recordings were finished up to their last saved piece"));
         assert_eq!(Outcome::of_all(&[unreadable(), aside()]), Outcome::NothingRecorded, "not \"nothing could be recovered\"");
-        let (t, _) = heading(&[unreadable(), aside()], folder, true, &[]);
+        let (t, _) = heading(&[unreadable(), aside()], folder, true, &[], "");
         assert_eq!(t, tr("The previous session ended suddenly before anything was recorded"));
-        assert_eq!(heading(&[], folder, false, &[]).0, tr("At most the last piece is lost"));
+        assert_eq!(heading(&[], folder, false, &[], "").0, tr("At most the last piece is lost"));
         // still looking: never "no interrupted recording" before the scan ends (round 35); what it found so far is said
-        assert_eq!(heading(&[], folder, true, &[]).0, tr("Looking for interrupted recordings…"));
-        assert_ne!(heading(&[], folder, true, &[]).1, heading(&[], folder, false, &[]).1, "never said clean while looking");
+        assert_eq!(heading(&[], folder, true, &[], "").0, tr("Looking for interrupted recordings…"));
+        assert_ne!(heading(&[], folder, true, &[], "").1, heading(&[], folder, false, &[], "").1, "never said clean while looking");
         // a folder it could not look at (the service was writing a file) is never said clean (round 36)
-        let (t, sub) = heading(&[], folder, false, &[Unjudged::Busy(Busy::Recording)]);
+        let (t, sub) = heading(&[], folder, false, &[Unjudged::Busy(Busy::Recording)], "12:00:03");
         assert_eq!(t, tr("Not looked yet: a recording is under way"));
         assert!(sub.contains(&folder.display().to_string()), "{sub}");
-        assert_ne!(sub, heading(&[], folder, false, &[]).1);
-        assert_eq!(heading(&[unreadable()], folder, true, &[]).0, tr("Some files in the recordings folder could not be read"));
+        assert_ne!(sub, heading(&[], folder, false, &[], "").1);
+        assert_eq!(heading(&[unreadable()], folder, true, &[], "").0, tr("Some files in the recordings folder could not be read"));
     }
 
     /// The claims of a footer: for each group sentence, the names it lists (None: no such sentence).
@@ -1647,6 +1662,12 @@ mod tests {
         let s = scan_and_finish_with(&d, Engine::Idle, Duration::from_millis(400));
         toucher.join().unwrap();
         assert_eq!(s.unjudged, vec![Unjudged::Changing { files: 1 }], "{s:?}");
+        // a finished recording, however recent (the recovery just finished it, say): judged, nothing pending
+        let d = folder("unjudged-finished");
+        recording(&d.join("done.mp4")).finish().unwrap();
+        released(&d.join("done.mp4"));
+        let s = scan_and_finish(&d, Engine::Idle);
+        assert!(s.found.is_empty() && s.unjudged.is_empty(), "{s:?}");
         // a recording another program writes now: judged (not interrupted), nothing left unjudged
         let d = folder("unjudged-live");
         let live = recording(&d.join("live.mp4"));
@@ -1654,7 +1675,7 @@ mod tests {
         let s = scan_and_finish(&d, Engine::Idle);
         assert!(s.found.is_empty() && s.unjudged.is_empty(), "{s:?}");
         drop(live);
-        for n in ["unjudged-busy", "unjudged-gone", "unjudged-recent", "unjudged-changing", "unjudged-live"] {
+        for n in ["unjudged-busy", "unjudged-gone", "unjudged-recent", "unjudged-changing", "unjudged-live", "unjudged-finished"] {
             let _ = std::fs::remove_dir_all(folder(n));
         }
     }
@@ -1706,13 +1727,13 @@ mod tests {
         for unjudged in &reasons {
             for scanning in [false, true] {
                 for found in [vec![], vec![unreadable.clone()], vec![done.clone()], vec![aside.clone()]] {
-                    let (t, sub) = heading(&found, folder, scanning, unjudged);
+                    let (t, sub) = heading(&found, folder, scanning, unjudged, "12:00:05");
                     let clean = found.is_empty() && unjudged.is_empty() && !scanning;
                     assert_eq!(sub == none, clean, "{unjudged:?} scanning {scanning} found {} → {t} / {sub}", found.len());
                     assert_eq!(t == tr("At most the last piece is lost"), clean, "{t}");
                     if let (Some(u), false) = (unjudged.first(), scanning) {
-                        assert!(sub.contains(&unjudged_line(u, &folder.display().to_string())), "said: {sub}");
-                        assert!(sub.contains(&format!(" {} s", secs(u.again_in(QUIET_FOR)))), "when: {sub}");
+                        assert!(sub.contains(&unjudged_line(u, &folder.display().to_string(), "12:00:05")), "said: {sub}");
+                        assert!(sub.contains("12:00:05"), "when: {sub}");
                     }
                 }
             }

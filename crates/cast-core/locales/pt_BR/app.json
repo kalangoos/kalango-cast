@@ -626,15 +626,15 @@
   "Left where they are, empty (0 bytes; kalango-cast recover sets them aside): {names}.": "Deixados onde estão, vazios (0 bytes; o kalango-cast recover os põe de lado): {names}.",
   "Left as they were (each one says why): {names}.": "Deixados como estavam (cada um diz por quê): {names}.",
   "{names} and {n} more": "{names} e mais {n}",
-  "A recording in {dir} changed a moment ago (it may still be being written): it is looked at in {s} s, once it has been still for {q} s.": "Uma gravação em {dir} mudou há pouco (pode ainda estar sendo gravada): ela é olhada em {s} s, quando tiver ficado parada por {q} s.",
+  "A recording in {dir} changed a moment ago (it may still be being written): it is looked at at {at}, once it has been still for {q} s.": "Uma gravação em {dir} mudou há pouco (pode ainda estar sendo gravada): ela é olhada às {at}, quando tiver ficado parada por {q} s.",
   "Not looked yet: a recording is being finished on disk": "Ainda não procurou: uma gravação está terminando no disco",
   "Not looked yet: a recording is being stopped": "Ainda não procurou: uma gravação está parando",
   "Not looked yet: a recording is starting": "Ainda não procurou: uma gravação está começando",
   "Not looked yet: a recording is under way": "Ainda não procurou: uma gravação está em andamento",
   "Not looked yet: the recording service did not answer": "Ainda não procurou: o serviço de gravação não respondeu",
   "The recordings folder could not be read": "Não deu para ler a pasta das gravações",
-  "{dir} could not be read ({why}): it is tried again in {s} s.": "{dir} não pôde ser lida ({why}): tenta de novo em {s} s.",
-  "{dir} is looked at as soon as it can be: again in {s} s.": "{dir} é olhada assim que der: de novo em {s} s.",
-  "{n} recording(s) in {dir} dated after now changed while they were watched: they are looked at again in {s} s.": "{n} gravação(ões) em {dir} com data depois de agora mudaram enquanto eram observadas: são olhadas de novo em {s} s.",
-  "{n} recordings in {dir} changed a moment ago (they may still be being written): they are looked at from {s} s on, once each has been still for {q} s.": "{n} gravações em {dir} mudaram há pouco (podem ainda estar sendo gravadas): são olhadas a partir de {s} s, quando cada uma tiver ficado parada por {q} s."
+  "{dir} could not be read ({why}): it is tried again at {at}.": "{dir} não pôde ser lida ({why}): tenta de novo às {at}.",
+  "{dir} is looked at as soon as it can be: again at {at}.": "{dir} é olhada assim que der: de novo às {at}.",
+  "{n} recording(s) in {dir} dated after now changed while they were watched: they are looked at again at {at}.": "{n} gravação(ões) em {dir} com data depois de agora mudaram enquanto eram observadas: são olhadas de novo às {at}.",
+  "{n} recordings in {dir} changed a moment ago (they may still be being written): they are looked at from {at} on, once each has been still for {q} s.": "{n} gravações em {dir} mudaram há pouco (podem ainda estar sendo gravadas): são olhadas a partir das {at}, quando cada uma tiver ficado parada por {q} s."
 }
