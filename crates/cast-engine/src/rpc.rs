@@ -990,7 +990,7 @@ impl Core {
         done
     }
 
-    /// Recording `id`'s finish ended with `r`: the event first, then whoever waits, then it leaves the list.
+    /// Recording `id`'s finish ended with `r`: the event first, then it leaves the list, then whoever waits is answered.
     fn finished(&self, id: u64, path: String, tell: Tell, r: Result<(cast_mux::Summary, Status), String>, done: &Done) {
         let r = match tell {
             Tell::Failed { error } => {
@@ -1024,9 +1024,10 @@ impl Core {
                 r
             }
         };
+        // off the list before whoever waits is answered: a stop told how it ended never sees it listed after
+        lock(&self.finishing).retain(|f| f.id != id);
         *lock(&done.result) = Some(r);
         done.ended.notify_all();
-        lock(&self.finishing).retain(|f| f.id != id);
         self.changed.notify_all();
     }
 
