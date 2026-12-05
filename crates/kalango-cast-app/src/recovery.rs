@@ -1227,15 +1227,25 @@ mod tests {
         let t = std::time::Instant::now();
         let first = scan_and_finish_with(&d, Engine::Idle, quiet);
         assert!(t.elapsed() < quiet, "the scan never waits for them: {:?}", t.elapsed());
+        // (the one being written can be caught between a write and its time set again: changed a moment ago, then; either
+        // way not judged)
+        let pending = |s: &Scanned| -> usize {
+            s.unjudged
+                .iter()
+                .map(|u| match u {
+                    Unjudged::Watching { files, .. } | Unjudged::Changing { files } | Unjudged::Recent { files, .. } => *files,
+                    _ => 99,
+                })
+                .sum()
+        };
         assert!(first.found.is_empty(), "{first:?}");
-        assert!(matches!(first.unjudged.as_slice(), [Unjudged::Watching { files: 2, soonest }] if *soonest <= quiet), "{first:?}");
-        std::thread::sleep(first.again_in(quiet).unwrap());
+        assert!(first.unjudged.iter().any(|u| matches!(u, Unjudged::Watching { soonest, .. } if *soonest <= quiet)), "{first:?}");
+        assert_eq!(pending(&first), 2, "{first:?}");
+        std::thread::sleep(quiet);
         let second = scan_and_finish_with(&d, Engine::Idle, quiet);
         writing.store(false, std::sync::atomic::Ordering::Release);
         appender.join().unwrap();
-        // (the one changing: changed while watched, or, caught between a write and its time set again, changed a moment
-        // ago: either way not judged)
-        assert!(matches!(second.unjudged.as_slice(), [Unjudged::Changing { files: 1 }] | [Unjudged::Recent { files: 1, .. }]), "{second:?}");
+        assert_eq!(pending(&second), 1, "{second:?}");
         let found = second.found;
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].path == still && found[0].result.is_ok() && finished(&still), "{found:?}");
