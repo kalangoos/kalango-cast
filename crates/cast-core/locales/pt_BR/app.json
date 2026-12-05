@@ -603,7 +603,6 @@
   "Not read": "Não lido",
   "The previous session ended suddenly before anything was recorded": "A sessão anterior terminou de repente antes de gravar algo",
   "{when} · the recording stopped before its first piece (the computer, the session or the service went down): nothing was recorded in these files.": "{when} · a gravação parou antes do primeiro pedaço (o computador, a sessão ou o serviço caiu): nada foi gravado nestes arquivos.",
-  "Nothing was finished: the files in which nothing was recorded stay in “{dir}” for 7 days.": "Nada foi terminado: os arquivos em que nada foi gravado ficam em “{dir}” por 7 dias.",
   "{when} · the recording stopped mid way (the computer, the session or the service went down). None of these files could be finished.": "{when} · a gravação parou no meio (o computador, a sessão ou o serviço caiu). Nenhum destes arquivos pôde ser terminado.",
   "Could not be read ({why}): left as it is; whose it is is not known": "Não deu para ler ({why}): ficou como estava; não se sabe de quem é",
   "The previous session ended suddenly: nothing could be recovered": "A sessão anterior terminou de repente: nada pôde ser recuperado",
@@ -615,5 +614,7 @@
   "The recovered files are already finished (the index was written again, nothing re-encoded).": "Os arquivos recuperados já estão consertados (o índice foi refeito, nada foi recodificado).",
   "The ones in which nothing was recorded were moved to “{dir}”.": "Os que não tinham nada gravado foram movidos para “{dir}”.",
   "The others were left as they are: each one says why.": "Os outros ficaram como estavam: cada um diz por quê.",
-  "What goes to “{dir}” (the incomplete last pieces too) stays there for 7 days.": "O que vai para “{dir}” (os últimos pedaços incompletos também) fica lá por 7 dias."
+  "No recording was finished.": "Nenhuma gravação foi consertada.",
+  "The empty ones (0 bytes) were left where they are (kalango-cast recover sets them aside).": "Os vazios (0 bytes) ficaram onde estão (o kalango-cast recover os põe de lado).",
+  "What went to “{dir}” stays there for 7 days.": "O que foi para “{dir}” fica lá por 7 dias."
 }

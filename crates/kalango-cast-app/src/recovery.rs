@@ -72,9 +72,9 @@ enum Outcome {
     Clean,
     /// At least one recording finished.
     Finished,
-    /// Nothing finished, but files in which nothing was recorded were set aside.
-    OnlySetAside,
-    /// Nothing finished nor set aside: every file says why.
+    /// Nothing was recorded in any of them (set aside, or empty and left there).
+    NothingRecorded,
+    /// Nothing finished, and some file held something: every file says why.
     NothingRecovered,
 }
 
@@ -82,13 +82,19 @@ impl Outcome {
     fn of(found: &[Found]) -> Outcome {
         if found.is_empty() {
             Outcome::Clean
-        } else if found.iter().any(|f| f.nothing.is_none() && f.result.is_ok()) {
+        } else if found.iter().any(Found::finished) {
             Outcome::Finished
-        } else if found.iter().any(|f| matches!(f.nothing, Some(Nothing::SetAside(_)))) {
-            Outcome::OnlySetAside
+        } else if found.iter().all(|f| matches!(f.nothing, Some(Nothing::SetAside(_) | Nothing::Empty))) {
+            Outcome::NothingRecorded
         } else {
             Outcome::NothingRecovered
         }
+    }
+}
+
+impl Found {
+    fn finished(&self) -> bool {
+        self.nothing.is_none() && self.result.is_ok()
     }
 }
 
@@ -211,29 +217,43 @@ fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
     }
 }
 
-/// "01:58:12".
-/// The footer of a card with recordings finished: what happened to each kind of file (finished, set aside, left as it
-/// was), and how long what went to the keep folder stays there.
+/// The footer of a card: what happened to each kind of file there is (finished, set aside, empty and left there,
+/// left as it was), composed only from what was done to them (round 32: "were moved" said of an empty file left there),
+/// and how long what went to the keep folder stays there, only when something went there.
 fn footer(found: &[Found]) -> String {
-    let finished = found.iter().filter(|f| f.nothing.is_none() && f.result.is_ok()).count();
+    let finished = found.iter().filter(|f| f.finished()).count();
     let set_aside = found.iter().any(|f| matches!(f.nothing, Some(Nothing::SetAside(_))));
-    let left = found.iter().any(|f| !(f.nothing.is_none() && f.result.is_ok()) && !matches!(f.nothing, Some(Nothing::SetAside(_))));
+    let empty = found.iter().any(|f| matches!(f.nothing, Some(Nothing::Empty)));
+    let left = found.iter().any(|f| !f.finished() && !matches!(f.nothing, Some(Nothing::SetAside(_) | Nothing::Empty)));
+    // what went to the keep folder: files set aside, the torn tails of the files finished
+    let kept = set_aside || found.iter().any(|f| f.finished() && f.result.as_ref().is_ok_and(|r| r.kept.is_some()));
     let dir = [("dir", KEEP_DIR.to_string())];
+    if finished == 0 && !set_aside {
+        return tr("Nothing was changed in these files: each one says why it was not recovered.").to_string();
+    }
     let mut parts = vec![if finished == found.len() {
         tr("The files are already finished (the index was written again, nothing re-encoded).").to_string()
-    } else {
+    } else if finished > 0 {
         tr("The recovered files are already finished (the index was written again, nothing re-encoded).").to_string()
+    } else {
+        tr("No recording was finished.").to_string()
     }];
     if set_aside {
         parts.push(trf("The ones in which nothing was recorded were moved to “{dir}”.", &dir));
     }
+    if empty {
+        parts.push(tr("The empty ones (0 bytes) were left where they are (kalango-cast recover sets them aside).").to_string());
+    }
     if left {
         parts.push(tr("The others were left as they are: each one says why.").to_string());
     }
-    parts.push(trf("What goes to “{dir}” (the incomplete last pieces too) stays there for 7 days.", &dir));
+    if kept {
+        parts.push(trf("What went to “{dir}” stays there for 7 days.", &dir));
+    }
     parts.join(" ")
 }
 
+/// "01:58:12".
 pub fn clock(seconds: f64) -> String {
     // (whole seconds that play: 42.59 s is 00:00:42, never more than there is)
     let s = seconds.max(0.0).floor() as u64;
@@ -391,11 +411,11 @@ pub fn page(
             // what the scan did, said as it is: the shield only when something was finished
             let outcome = Outcome::of(&found);
             let nothing_recovered = outcome == Outcome::NothingRecovered;
-            let only_set_aside = outcome == Outcome::OnlySetAside;
+            let only_set_aside = outcome == Outcome::NothingRecorded;
             let top = hbox(12);
             top.append(&match outcome {
                 Outcome::NothingRecovered => icon("alert", 16, &["coral-fg"]),
-                Outcome::OnlySetAside => icon("folder", 16, &["text2"]),
+                Outcome::NothingRecorded => icon("folder", 16, &["text2"]),
                 _ => icon("shield", 16, &["teal-fg"]),
             });
             let col = vbox(8);
@@ -457,21 +477,8 @@ pub fn page(
             if !found.is_empty() {
                 let foot = vbox(12);
                 foot.add_css_class("recover-foot");
-                foot.append(&wrap(
-                    &if nothing_recovered {
-                        tr("Nothing was changed in these files: each one says why it was not recovered.").to_string()
-                    } else if only_set_aside {
-                        trf(
-                            "Nothing was finished: the files in which nothing was recorded stay in “{dir}” for 7 days.",
-                            &[("dir", KEEP_DIR.to_string())],
-                        )
-                    } else {
-                        // what happened to each kind of file, said as it was (round 31: "the others were left as they
-                        // are" while one had been moved to the folder)
-                        footer(found.as_slice())
-                    },
-                    &["t11", "muted"],
-                ));
+                // what happened to each kind of file, said as it was, whatever the mix (rounds 31 and 32)
+                foot.append(&wrap(&footer(found.as_slice()), &["t11", "muted"]));
                 let actions = hbox(8);
                 actions.set_halign(gtk::Align::End);
                 let btn = |text: &str, ic: &'static str, primary: bool| {
@@ -913,35 +920,59 @@ mod tests {
         let refused = || f(Err("no".into()), None);
         assert_eq!(Outcome::of(&[]), Outcome::Clean);
         assert_eq!(Outcome::of(&[f(Ok(done.clone()), None), aside(), refused()]), Outcome::Finished);
-        assert_eq!(Outcome::of(&[aside()]), Outcome::OnlySetAside);
-        assert_eq!(Outcome::of(&[aside(), refused()]), Outcome::OnlySetAside);
+        assert_eq!(Outcome::of(&[aside()]), Outcome::NothingRecorded);
+        assert_eq!(Outcome::of(&[aside(), f(Err(String::new()), Some(Nothing::Empty))]), Outcome::NothingRecorded);
+        // something in one of them, nothing finished: not "nothing was recorded"
+        assert_eq!(Outcome::of(&[aside(), refused()]), Outcome::NothingRecovered);
         assert_eq!(Outcome::of(&[refused(), f(Err("x".into()), Some(Nothing::Unreadable("x".into())))]), Outcome::NothingRecovered);
     }
 
-    /// The footer says what happened to each kind of file: finished, moved to the keep folder, left as it was (round 31:
-    /// "the others were left as they are" while one had been moved).
+    /// The footer says what happened to each kind of file there is, whatever the mix: every combination of the outcomes
+    /// a file can have (finished, finished with its torn tail kept, set aside, empty and left there, unreadable, refused)
+    /// gets exactly the sentences of the kinds in it, and "stays there for 7 days" only when something went to the keep
+    /// folder (round 31: "the others were left as they are" with one moved; round 32: "were moved" with an empty file
+    /// left there).
     #[test]
     fn the_footer_says_what_happened_to_each_file() {
         let f = |result: Result<Recovered, String>, nothing: Option<Nothing>| Found { path: PathBuf::from("a.mp4"), when: 0, result, nothing };
-        let done = || f(Ok(Recovered { duration_s: 3.0, cut_bytes: 0, kept: None, sound_only: false }), None);
-        let aside = || f(Err(String::new()), Some(Nothing::SetAside(PathBuf::from(".recuperação/curta.mp4.vazio"))));
-        let refused = || f(Err("no".into()), None);
-        let moved = trf("The ones in which nothing was recorded were moved to “{dir}”.", &[("dir", KEEP_DIR.to_string())]);
-        let left = tr("The others were left as they are: each one says why.");
+        let kinds: [Found; 6] = [
+            f(Ok(Recovered { duration_s: 3.0, cut_bytes: 0, kept: None, sound_only: false }), None),
+            f(Ok(Recovered { duration_s: 3.0, cut_bytes: 9, kept: Some(PathBuf::from(".recuperação/b.mp4.cauda")), sound_only: false }), None),
+            f(Err(String::new()), Some(Nothing::SetAside(PathBuf::from(".recuperação/curta.mp4.vazio")))),
+            f(Err(String::new()), Some(Nothing::Empty)),
+            f(Err("x".into()), Some(Nothing::Unreadable("x".into()))),
+            f(Err("no".into()), None),
+        ];
+        let dir = [("dir", KEEP_DIR.to_string())];
         let all = tr("The files are already finished (the index was written again, nothing re-encoded).");
         let some = tr("The recovered files are already finished (the index was written again, nothing re-encoded).");
-        // finished and set aside: nothing was "left as it was"
-        let t = footer(&[done(), aside()]);
-        assert!(t.starts_with(some) && t.contains(&moved) && !t.contains(left), "{t}");
-        // finished, set aside, refused: each said
-        let t = footer(&[done(), aside(), refused()]);
-        assert!(t.contains(some) && t.contains(&moved) && t.contains(left), "{t}");
-        // finished and refused: nothing moved
-        let t = footer(&[done(), refused()]);
-        assert!(t.contains(some) && !t.contains(&moved) && t.contains(left), "{t}");
-        // all finished
-        let t = footer(&[done(), done()]);
-        assert!(t.starts_with(all) && !t.contains(&moved) && !t.contains(left), "{t}");
+        let none = tr("No recording was finished.");
+        let unchanged = tr("Nothing was changed in these files: each one says why it was not recovered.");
+        let moved = trf("The ones in which nothing was recorded were moved to “{dir}”.", &dir);
+        let empties = tr("The empty ones (0 bytes) were left where they are (kalango-cast recover sets them aside).");
+        let left = tr("The others were left as they are: each one says why.");
+        let stays = trf("What went to “{dir}” stays there for 7 days.", &dir);
+        for mask in 1u32..(1 << kinds.len()) {
+            let found: Vec<Found> = (0..kinds.len()).filter(|k| mask & (1 << k) != 0).map(|k| kinds[k].clone()).collect();
+            let has = |k: usize| mask & (1 << k) != 0;
+            let finished = has(0) || has(1);
+            let changed = finished || has(2);
+            let t = footer(&found);
+            let says = |s: &str| t.contains(s);
+            if !changed {
+                assert_eq!(t, unchanged, "kinds {mask:06b}");
+                continue;
+            }
+            let only_finished = !(has(2) || has(3) || has(4) || has(5));
+            assert_eq!(says(all), only_finished, "kinds {mask:06b}: {t}");
+            assert_eq!(says(some), finished && !only_finished, "kinds {mask:06b}: {t}");
+            assert_eq!(says(none), !finished, "kinds {mask:06b}: {t}");
+            assert!(!says(unchanged), "kinds {mask:06b}: {t}");
+            assert_eq!(says(&moved), has(2), "kinds {mask:06b}: {t}");
+            assert_eq!(says(empties), has(3), "kinds {mask:06b}: {t}");
+            assert_eq!(says(left), has(4) || has(5), "kinds {mask:06b}: {t}");
+            assert_eq!(says(&stays), has(1) || has(2), "kinds {mask:06b}: {t}");
+        }
     }
 
     /// One scan at a time: asked while one runs, it waits; one more runs after it, bringing the person to the page if any
