@@ -231,6 +231,9 @@ struct TrackState {
     early: bool,
     last_duration: u32,
     count: u64,
+    /// Sound: what its packets' times are moved by (ticks, at most half of Opus's 2.5 ms either way), so that it starts
+    /// on the grid of Opus's packet lengths and silence of those lengths fills it from the recording's start exactly.
+    shift: i64,
 }
 
 impl TrackState {
@@ -631,31 +634,49 @@ impl Writer {
     }
 
     /// Adds an audio packet of audio track `index` (0-based among the audio tracks) starting at `pts_ns` and lasting
-    /// `duration` samples at 48 kHz. Packets of a track are contiguous: the first packet's time sets the track's start,
-    /// later ones follow it.
+    /// `duration` samples at 48 kHz. Each packet goes at its own time (with other tracks, all of the track's moved by
+    /// the same at most 1.25 ms: see below); later ones follow it.
     pub fn write_audio(&mut self, index: usize, data: &[u8], pts_ns: u64, duration: u32) -> io::Result<()> {
         let first_audio = self.tracks.iter().position(|t| !t.video).unwrap_or(self.tracks.len());
+        let others = self.tracks.len() > 1;
         let Some(t) = self.tracks.get_mut(first_audio + index) else { return Ok(()) };
-        let at = if t.count == 0 { ns_to_ticks(pts_ns, AUDIO_TIMESCALE) } else { t.end_ticks };
-        // sound that starts late (the desktop's came 9 s in) is preceded by silent packets from the recording's start,
-        // so the track starts at it as the video does: players add a track's late start to its length (37.47 s read as
-        // 46.56: round 28). A 20 ms CELT packet with an empty frame (its TOC byte only, stereo as the sound) is silence.
+        let own = ns_to_ticks(pts_ns, AUDIO_TIMESCALE);
+        // with other tracks (the picture, another sound), the sound starts at the recording's start as the picture
+        // does (a file of one sound, an ISO track, starts where it starts: players read it right): sound that starts later (the
+        // desktop's came 9 s in; anyone's first packet comes some ms in) is preceded by silence from 0. Players read a
+        // track that starts late as that much longer, whether it starts 9 s in (37.47 s read as 46.56: round 28) or 19
+        // ms (22.339 s of sound and picture read as 22.358: round 33), unless they never see where it starts (a still
+        // screen: then they read 22.339): only a recording whose tracks all start at 0 reads the same in all of them.
+        // Opus's packets last 2.5, 5, 10 or 20 ms (an empty CELT frame of that length, its TOC byte only, stereo as the
+        // sound, is silence): silence fills 0 to the nearest multiple of 2.5 ms to the sound's first packet, and all
+        // of the sound is moved by that, at most 1.25 ms (well under a frame), the same for all of it.
         // (in fragments of at most MAX_FRAGMENT_SAMPLES: an hour of it is many fragments, each one the recovery reads)
-        let video = self.tracks.iter().any(|t| t.video);
-        if self.tracks[first_audio + index].count == 0 && video && duration == 960 && at >= 960 {
-            let silence = [0xf8 | data.first().map_or(0, |toc| toc & 0x04)];
-            let mut from = at % 960;
-            while from < at {
-                self.tracks[first_audio + index].push(from, 960, FLAGS_SYNC, &silence);
+        if t.count == 0 && others {
+            const GRID: u64 = 120;
+            let start = (own + GRID / 2) / GRID * GRID;
+            t.shift = start as i64 - own as i64;
+            let stereo = data.first().map_or(0, |toc| toc & 0x04);
+            let mut from = 0;
+            // the part under 20 ms first (10, 5, 2.5 ms: its multiple of 2.5 ms in binary), then 20 ms packets
+            let under = start % 960 / GRID;
+            for (bit, len, config) in [(4, 480u32, 30u8), (2, 240, 29), (1, 120, 28)] {
+                if under & bit != 0 {
+                    self.tracks[first_audio + index].push(from, len, FLAGS_SYNC, &[config << 3 | stereo]);
+                    from += u64::from(len);
+                }
+            }
+            while from < start {
+                self.tracks[first_audio + index].push(from, 960, FLAGS_SYNC, &[0xf8 | stereo]);
                 from += 960;
                 self.flush_if_full()?;
             }
         }
+        let shift = self.tracks[first_audio + index].shift;
         // each packet at its own time (the capture's sample count, gaps and drift corrected there): packets that never
         // reached the writer (its queue full, a stuck disk) are silence in their place, so what comes after stays with
         // the picture (round 32: 10 s of sound lost and the rest played ahead of it); one whose time is already covered
         // is left out for the same reason
-        let pts = ns_to_ticks(pts_ns, AUDIO_TIMESCALE);
+        let pts = own.saturating_add_signed(shift);
         let t = &self.tracks[first_audio + index];
         if t.count > 0 {
             if pts.saturating_add(u64::from(duration)) <= t.end_ticks {
@@ -670,7 +691,7 @@ impl Writer {
                 }
             }
         }
-        let at = if self.tracks[first_audio + index].count == 0 { at } else { self.tracks[first_audio + index].end_ticks };
+        let at = if self.tracks[first_audio + index].count == 0 { pts } else { self.tracks[first_audio + index].end_ticks };
         self.tracks[first_audio + index].push(at, duration, FLAGS_SYNC, data);
         self.flush_if_full()?;
         if self.video_index().is_none() {
@@ -996,6 +1017,7 @@ impl TrackState {
             early: false,
             last_duration: 0,
             count: 0,
+            shift: 0,
         }
     }
 }

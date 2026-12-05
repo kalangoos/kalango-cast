@@ -25,8 +25,15 @@ simulado) e confere cada invariante.
 2. **Som contínuo e no seu tempo**: cada pacote fica no seu tempo (a contagem de amostras da captura, que já corrige
    deriva e falhas dela) e começa onde o anterior acabou: os pacotes que não chegaram ao gravador (a fila cheia, um disco
    travado) viram silêncio no lugar deles, e um pacote cujo tempo já está coberto fica de fora; assim o som nunca passa
-   à frente da imagem. O som que começa tarde vem precedido de silêncio desde 0, para começar com a gravação. O
-   silêncio é um pacote CELT de 1 byte por 20 ms.
+   à frente da imagem. Com vídeo, **toda trilha de som começa em 0**, como a imagem: o som que começa depois (o do
+   computador 9 s depois; o primeiro pacote de qualquer um, alguns ms depois) vem precedido de silêncio desde 0. Os
+   pacotes do Opus duram 2,5, 5, 10 ou 20 ms, então o som todo vai para o múltiplo de 2,5 ms mais perto do seu
+   primeiro pacote: **no máximo 1,25 ms** do seu tempo, o mesmo para a trilha inteira. Assim a duração é onde a última
+   trilha termina, e todos os players leem a mesma: o ffmpeg soma o começo de uma trilha que começa depois ao fim dela
+   (que já conta esse começo), mas só quando vê esse começo (numa tela parada não vê): uma trilha começando 19 ms
+   depois era lida 22,358 s ou 22,339 s conforme o caso (rodada 33). O silêncio é um pacote CELT de 1 byte (o TOC)
+   por pacote de 2,5, 5, 10 ou 20 ms. Gravações de antes disso, com o som começando até 20 ms depois, continuam sendo
+   recuperadas; nelas um player que veja esse começo lê até 20 ms a mais do que a página diz.
 3. **O que foi escrito não muda**, com estas exceções, todas escritas no lugar:
    - enquanto grava, **4 bytes**: a duração do último quadro no disco quando nada veio depois dele (a tela parada),
      e os 4 bytes do tipo da caixa do índice de cada fragmento (`free` → `moof`, item 5);

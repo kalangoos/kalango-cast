@@ -433,18 +433,10 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
     (out, written, sound_written)
 }
 
-/// How long players read a file to be: the latest a track ends (its start plus its end, as players read it), from
-/// where the earliest starts.
+/// How long players read a file to be: where the latest track ends, from the recording's start.
 fn players(i: &cast_mux::inspect::Inspection) -> f64 {
-    let with = || i.tracks.iter().filter(|t| t.samples > 0);
-    let s = |ticks: u64, ts: u32| ticks as f64 / f64::from(ts.max(1));
-    let first = with().map(|t| s(t.first_ticks.unwrap_or(0), t.timescale)).fold(f64::INFINITY, f64::min);
-    let last = with().map(|t| s(t.first_ticks.unwrap_or(0), t.timescale) + s(t.end_ticks, t.timescale)).fold(0.0, f64::max);
-    if first.is_finite() {
-        last - first
-    } else {
-        0.0
-    }
+    // (a track's end already counts its start: round 33, the two were added and the recovery agreed with it)
+    i.tracks.iter().filter(|t| t.samples > 0).map(cast_mux::inspect::TrackInfo::end_s).fold(0.0, f64::max)
 }
 
 /// The top-level boxes of a file and, in each fragment, each track's run: (track, first tick, samples (duration,
@@ -537,15 +529,18 @@ fn video_samples(p: &Path) -> Vec<(u64, u64)> {
 
 /// Every sound packet on disk is at its own time, in order (packets that never reached the writer, its queue full,
 /// are silence there, not a shift of all that came after: round 32, 10 s of sound lost and the rest ahead of the
-/// picture). The harness's packets are 4 bytes, the writer's silence 1.
+/// picture), all of a track moved by the same at most 1.25 ms (to Opus's 2.5 ms grid, so that silence fills it from
+/// 0), and the track starts at 0 with the picture (round 33). The harness's packets are 4 bytes, the writer's silence 1.
 fn sound_keeps_its_times(what: &str, p: &Path, track: u32, written: &[u64]) {
     let mut real = Vec::new();
+    let mut first = None;
     for (_, runs) in fragments(p) {
         for (id, time, samples) in runs {
             if id != track {
                 continue;
             }
             let mut t = time;
+            first = first.or(Some(time));
             for (duration, _, size) in samples {
                 if size > 1 {
                     real.push(t);
@@ -555,8 +550,12 @@ fn sound_keeps_its_times(what: &str, p: &Path, track: u32, written: &[u64]) {
         }
     }
     assert!(real.len() <= written.len(), "{what}: sound {track}: {} packets on disk, {} written", real.len(), written.len());
+    assert!(first.is_none_or(|f| f == 0), "{what}: sound {track} starts at {first:?}{}", describe(p));
+    let shift = real.first().map_or(0, |r| *r as i64 - cast_core::clock::ns_to_ticks(written[0], 48_000) as i64);
+    assert!(shift.abs() <= 60, "{what}: sound {track} moved by {shift} ticks{}", describe(p));
     for (k, (on_disk, pts)) in real.iter().zip(written).enumerate() {
-        assert_eq!(*on_disk, cast_core::clock::ns_to_ticks(*pts, 48_000), "{what}: sound {track}'s packet {k} at {pts} ns{}", describe(p));
+        let own = cast_core::clock::ns_to_ticks(*pts, 48_000).saturating_add_signed(shift);
+        assert_eq!(*on_disk, own, "{what}: sound {track}'s packet {k} at {pts} ns (moved by {shift}){}", describe(p));
     }
 }
 
@@ -605,7 +604,7 @@ fn judge(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> usize {
             recovered
                 .as_ref()
                 .and_then(|i| i.tracks.iter().find(|t| t.id == id && t.samples > 0))
-                .map_or(0, |t| cast_core::clock::ticks_to_ns(t.first_ticks.unwrap_or(0) + t.end_ticks, t.timescale))
+                .map_or(0, |t| cast_core::clock::ticks_to_ns(t.end_ticks, t.timescale))
         };
         let lost = |came: u64, from: u64, kept: u64| came.saturating_sub(kept.max(from)) as f64 / 1e9;
         if let Some(first) = c.first_frame {

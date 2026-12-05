@@ -117,19 +117,12 @@ struct Plan {
 }
 
 impl Plan {
-    /// Seconds that play: where the longest track ends.
-    /// Seconds that play, as players read them: the latest a track ends, counted from where the earliest starts, each
-    /// track's end read as players do, as its start plus its end (a track starting late reads that much longer: the
-    /// sound's first packet starts within 20 ms of 0, and players add those ms; round 30: 6.01 s said, 6.027 read).
+    /// Seconds that play, as players read them: where the latest track ends, from the recording's start (each track's
+    /// end is already where it ends, its start included: round 33, a sound starting 19 ms in and outlasting the picture
+    /// was counted twice from its start, 22.358 s said, 22.339 read; a track that starts late is read from 0 too).
     fn duration_s(&self) -> f64 {
         let s = |ticks: u64, ts: u32| ticks as f64 / f64::from(ts.max(1));
-        let first = self.ends.iter().filter_map(|(ts, e)| e.map(|(a, _)| s(a, *ts))).fold(f64::INFINITY, f64::min);
-        let last = self.ends.iter().filter_map(|(ts, e)| e.map(|(a, b)| s(a, *ts) + s(b, *ts))).fold(0.0, f64::max);
-        if first.is_finite() {
-            last - first
-        } else {
-            0.0
-        }
+        self.ends.iter().filter_map(|(ts, e)| e.map(|(_, end)| s(end, *ts))).fold(0.0, f64::max)
     }
 
     fn duration_ns(&self) -> u64 {
@@ -692,9 +685,9 @@ fn in_time(
         new[k] = Some(end);
     }
     // once two tracks have media, each starts at the recording's start (the writer shows the first picture from 0 and
-    // puts silence before late sound): players read a track that starts later as that much longer (a forged 47721 s
-    // start was read as 95445 s, round 29). A track alone with media (the others empty) may start anywhere: players
-    // read it right.
+    // puts silence before late sound, from 0 exactly since round 33; before, sound started up to 20 ms in): players
+    // read a track that starts later as that much longer (a forged 47721 s start was read as 95445 s, round 29). A
+    // track alone with media (the others empty) may start anywhere: players read it right.
     let firsts: Vec<u64> = tracks.iter().zip(&starts).filter_map(|(t, s)| s.map(|s| ticks_to_ns(s, t.timescale))).collect();
     if firsts.len() > 1 && firsts.iter().any(|s| *s >= FIRST_MEDIA_NS) {
         return None;
@@ -1099,5 +1092,37 @@ fn unmark(keep_dir: &Path, name: &str) {
         if io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The length is where the latest track ends: a track's end already counts where it starts (round 33: a sound
+    /// starting 19.083 ms in and ending at 22.339083 s, the picture at 21.526 s, was said and written 22.358 s). The
+    /// writer starts every track at 0 since then; a recording from before, whose sound starts some ms in, says where
+    /// its content ends.
+    #[test]
+    fn the_length_is_where_the_latest_track_ends() {
+        let plan = |ends: Vec<(u32, Option<(u64, u64)>)>| Plan {
+            pending: Vec::new(),
+            good: 0,
+            len: 0,
+            fragments: 1,
+            tracks_ids: (1..=ends.len() as u32).collect(),
+            ends,
+            video: Some(1),
+            keyframes: Vec::new(),
+            durations_at: [0, 0],
+        };
+        let late = plan(vec![(90_000, Some((0, 1_937_371))), (48_000, Some((916, 1_072_276))), (48_000, Some((122, 1_070_522)))]);
+        assert!((late.duration_s() - 22.339_083).abs() < 1e-6, "{}", late.duration_s());
+        let picture_last = plan(vec![(90_000, Some((0, 1_939_198))), (48_000, Some((584, 1_027_784))), (48_000, None)]);
+        assert!((picture_last.duration_s() - 21.546_644).abs() < 1e-6, "{}", picture_last.duration_s());
+        // one sound alone, starting 3 s in: 6.8 s, as players read it
+        let alone = plan(vec![(90_000, None), (48_000, Some((144_000, 326_400)))]);
+        assert!((alone.duration_s() - 6.8).abs() < 1e-9, "{}", alone.duration_s());
+        assert_eq!(plan(vec![(90_000, None)]).duration_s(), 0.0);
     }
 }

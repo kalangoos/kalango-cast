@@ -317,7 +317,8 @@ fn late_sound_starts_with_the_recording() {
     w.finish().unwrap();
     let i = cast_mux::inspect::inspect_file(&path).unwrap();
     let sound = i.audio().next().unwrap();
-    assert!(sound.first_ticks.unwrap() < 960, "{i:?}");
+    // from the recording's start exactly, as the picture (round 33: some ms in were read as that much longer)
+    assert_eq!(sound.first_ticks, Some(0), "{i:?}");
     // the real sound is where it was: its first packet at 9.11 s (silence before it)
     assert!(sound.samples as u64 > 9_110 / 20, "{}", sound.samples);
     if let Ok(out) =
@@ -328,8 +329,9 @@ fn late_sound_starts_with_the_recording() {
     }
 }
 
-/// The silence before late sound ends exactly where the sound starts: its first real packet is at its own time to the
-/// tick, never moved up to 20 ms to fit the silence's 20 ms steps (round 30: the `pad_from0` mutant moved it unseen).
+/// The silence before late sound ends where the sound starts: its first real packet is at its own time moved to the
+/// nearest multiple of 2.5 ms (Opus's shortest packet, the silence's steps), never more than 1.25 ms, never up to 20
+/// ms to fit 20 ms steps (round 30: the `pad_from0` mutant moved it unseen); the track starts at 0.
 #[test]
 fn late_sound_keeps_its_exact_time() {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vfr").join("late-sound-exact.mp4");
@@ -398,5 +400,9 @@ fn late_sound_keeps_its_exact_time() {
             }
         }
     }
-    assert_eq!(first_real, Some(cast_core::clock::ns_to_ticks(first_sound, 48_000)), "the sound at its own time");
+    let own = cast_core::clock::ns_to_ticks(first_sound, 48_000);
+    let first_real = first_real.unwrap();
+    assert!(first_real % 120 == 0 && first_real.abs_diff(own) <= 60, "the sound at {first_real}, its own time {own}");
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    assert_eq!(i.audio().next().unwrap().first_ticks, Some(0), "{i:?}");
 }
