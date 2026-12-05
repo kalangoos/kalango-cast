@@ -44,6 +44,11 @@ const HEADER: u64 = u64::MAX;
 #[doc(hidden)]
 pub static SYNC_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
+/// For the tests: while set, every sync of every writer of the process waits (a disk that does not finish anything,
+/// from before a writer exists: its header's sync too).
+#[doc(hidden)]
+pub static SYNC_HELD: AtomicBool = AtomicBool::new(false);
+
 /// Every publisher alive (weakly). [`waiting_on`] counts, when it is asked, those of a disk (`st_dev`) held in a sync by
 /// it that nobody records into any more: given up (the writer dropped after a failure) or released (the recording
 /// stopped and its file is being finished: [`Writer::released_by`]). They end on their own, never waited for. Past
@@ -120,7 +125,7 @@ impl Lifeline {
 /// `file.sync_data()`, [`SYNC_DELAY_MS`] longer, and waiting while `stuck` (the tests' disk that does not finish): every
 /// sync of the writer goes through it, so a test sees any that holds the writer back.
 fn sync_data(file: &File, stuck: &AtomicBool) -> io::Result<()> {
-    while stuck.load(Ordering::Acquire) {
+    while stuck.load(Ordering::Acquire) || SYNC_HELD.load(Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let delay = SYNC_DELAY_MS.load(Ordering::Relaxed);
@@ -132,7 +137,7 @@ fn sync_data(file: &File, stuck: &AtomicBool) -> io::Result<()> {
 
 /// `file.sync_all()`, as [`sync_data`] (the tests' slow or stuck disk): the last sync of `finish`.
 fn sync_all(file: &File, stuck: &AtomicBool) -> io::Result<()> {
-    while stuck.load(Ordering::Acquire) {
+    while stuck.load(Ordering::Acquire) || SYNC_HELD.load(Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let delay = SYNC_DELAY_MS.load(Ordering::Relaxed);
