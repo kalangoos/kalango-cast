@@ -2576,17 +2576,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// A replacement with frames (still only in memory) that fails: what reached the disk (its ISO sound) is kept as
-    /// "incompleta", and the message says where.
+    /// A replacement with a frame (still only in memory: it came late, after 3 s of sound) that fails: what reached
+    /// the disk (its ISO sound) is kept as "incompleta", and the message says where.
     #[test]
     fn a_failed_replacement_with_frames_is_kept_as_unfinished() {
-        let (path, old, _iso, _old_iso, _tmp, tx, mux) = iso_rig_with("replace-unfinished", None, None, Some(150));
+        let (path, old, _iso, _old_iso, _tmp, tx, mux) = iso_rig("replace-unfinished", None, Some(1));
         tx.send(MuxMsg::Start(track())).unwrap();
-        tx.send(video(0, true)).unwrap();
-        tx.send(video(33, false)).unwrap();
-        for i in 0..200u64 {
+        for i in 0..150u64 {
             tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
         }
+        tx.send(video(3_000, true)).unwrap();
         tx.send(MuxMsg::Finish).unwrap();
         let e = mux.join().unwrap().expect_err("it failed");
         let dir = path.parent().unwrap();
@@ -2769,15 +2768,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// A start cancelled after its first frames (and its first fragment on disk) never takes the old recording's place:
+    /// A start cancelled after its first frames (its picture not on disk yet; with it on disk, the start is held back
+    /// until published: `a_replacement_waits_for_the_start_to_be_published`) never takes the old recording's place:
     /// the old one and its ISO file stay as they were, and nothing hidden is left.
     #[test]
     fn a_cancelled_start_never_replaces_the_old_recording() {
         let (path, old, iso, old_iso, tmp, tx, mux) = iso_rig("cancelled", None, None);
         tx.send(MuxMsg::Start(track())).unwrap();
-        for i in 0..90u64 {
+        for i in 0..25u64 {
             tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
-            tx.send(video(i * 33, i % 30 == 0)).unwrap();
+            tx.send(video(i * 33, i == 0)).unwrap();
         }
         tx.send(MuxMsg::Discard).unwrap();
         let e = mux.join().unwrap().expect_err("cancelled");

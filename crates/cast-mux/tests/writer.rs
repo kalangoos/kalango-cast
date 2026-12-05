@@ -69,19 +69,38 @@ fn the_trun_data_offset_points_at_the_samples_bytes() {
     }
 }
 
+/// The first sample's byte of each fragment (the frames' bytes are their number from 1).
+fn fragment_starts(path: &Path) -> Vec<u8> {
+    let data = std::fs::read(path).unwrap();
+    top_boxes(&data)
+        .into_iter()
+        .filter(|b| &b.0 == b"moof")
+        .map(|(_, start, size)| {
+            let moof = &data[start..start + size];
+            let at = moof.windows(4).position(|w| w == b"trun").expect("trun");
+            data[start + u32::from_be_bytes(moof[at + 12..at + 16].try_into().unwrap()) as usize]
+        })
+        .collect()
+}
+
+/// Fragments are cut at keyframes (every fragment); without keyframes, never more than a fragment and a quarter waits
+/// (docs/GRAVADOR-TEMPO.md: the bound on a crash's loss); after such a cut, the next keyframe half a fragment on is a
+/// cut again, so the fragments are back at keyframes.
 #[test]
-fn fragments_are_cut_on_keyframes_only() {
+fn fragments_are_cut_at_keyframes_and_never_wait_long() {
     let dir = scratch("cut");
+    // 5 s at 30 fps, a keyframe every 2 s, 2 s fragments: cut at each keyframe
     let path = dir.join("a.mp4");
-    // 5 s at 30 fps with a 1 s fragment target but a single keyframe: no early cut on a non-key frame
-    write(&path, 1_000_000_000, 150, &[0]);
-    let data = std::fs::read(&path).unwrap();
-    assert_eq!(top_boxes(&data).iter().filter(|b| &b.0 == b"moof").count(), 1);
-    // a second keyframe at 2.5 s: exactly one more fragment
+    write(&path, 2_000_000_000, 150, &[0, 60, 120]);
+    assert_eq!(fragment_starts(&path), [1, 61, 121]);
+    // a single keyframe and 1 s fragments: cut every 1.27 s (38 frames), never more waiting
     let path = dir.join("b.mp4");
+    write(&path, 1_000_000_000, 150, &[0]);
+    assert_eq!(fragment_starts(&path), [1, 39, 77, 115]);
+    // a second keyframe at 2.5 s: a cut there, back on the keyframe
+    let path = dir.join("c.mp4");
     write(&path, 1_000_000_000, 150, &[0, 75]);
-    let data = std::fs::read(&path).unwrap();
-    assert_eq!(top_boxes(&data).iter().filter(|b| &b.0 == b"moof").count(), 2);
+    assert_eq!(fragment_starts(&path), [1, 39, 76, 114]);
 }
 
 #[test]
@@ -554,8 +573,8 @@ fn the_last_picture_lasts_until_the_stop() {
     w.end_at(9_500_000_000);
     w.finish().unwrap();
     assert!((end(&path) - 9.5).abs() < 0.01, "the picture lasts until the stop: {}", end(&path));
-    // the picture that went early is not a keyframe: never shown again on its own (a P-frame decoded twice would break
-    // the picture); the video ends where it went to disk
+    // the picture that went early is not a keyframe: never repeated (a P-frame decoded twice would break the picture);
+    // its own length on disk lasts until the stop
     let path = dir.join("still-sound-p.mp4");
     let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
     frame(&mut w, 0, true);
@@ -567,7 +586,7 @@ fn the_last_picture_lasts_until_the_stop() {
     w.finish().unwrap();
     let v = cast_mux::inspect::inspect_file(&path).unwrap();
     assert_eq!(v.video().map(|v| v.samples), Some(2), "no repeated P-frame");
-    assert!(end(&path) < 7.0, "{}", end(&path));
+    assert!((end(&path) - 9.5).abs() < 0.01, "{}", end(&path));
     // what a cancelled start created goes, only while it is ours
     let mine = dir.join("mine.mp4");
     let f = cast_mux::open_output(&mine, false).unwrap();

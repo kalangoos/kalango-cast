@@ -282,7 +282,7 @@ fn row(f: &Found) -> gtk::Box {
             ),
             Ok(r) => (
                 trf(
-                    "{time} recovered, up to the last piece saved (what came after it, at most about 2 s, was not on the disk)",
+                    "{time} recovered, up to the last piece saved (what came after it, at most about 3 s unless the disk stalled, was not on the disk)",
                     &[("time", clock(r.duration_s))],
                 ),
                 true,

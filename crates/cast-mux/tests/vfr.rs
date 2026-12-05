@@ -218,11 +218,12 @@ fn the_first_frame_is_on_screen_from_the_start() {
         avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
         w.write_video(&sample, pts, true).unwrap();
     }
+    w.end_at(20_000_000_000);
     w.finish().unwrap();
     let i = cast_mux::inspect::inspect_file(&path).unwrap();
     let video = i.video().unwrap();
     assert_eq!(video.first_ticks, Some(0), "{i:?}");
-    // (the last frame keeps the length the ones before had: 4 s)
+    // (the last frame lasts until the stop)
     assert!((i.duration_s() - 20.0).abs() < 0.1, "{}", i.duration_s());
     if let Ok(out) =
         std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(&path).output()

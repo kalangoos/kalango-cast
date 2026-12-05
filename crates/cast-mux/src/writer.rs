@@ -90,8 +90,6 @@ struct TrackState {
     /// The held frame went early and no frame came since: the next one is never dropped as "back in time" (a keyframe
     /// that took long to encode can be stamped a little before where the early frame was made to end).
     early: bool,
-    /// That early frame was a keyframe: it can be shown again on its own (to last until the stop).
-    early_key: bool,
     last_duration: u32,
     count: u64,
 }
@@ -368,6 +366,11 @@ pub struct Writer {
     /// Where on disk the last video sample's duration is, and when that sample starts (ticks): a still picture's length
     /// grows there while nothing comes ([`Writer::tick`]).
     last_video_duration: Option<(u64, u64)>,
+    /// How far the sound has come (media ns, the furthest of its tracks).
+    sound_ns: u64,
+    /// When the picture on screen came, in the sound's time and in its own (ticks): how long it has been there is how
+    /// far the sound went since, whatever the sound's lag behind the pictures.
+    picture_came: Option<(u64, u64)>,
 }
 
 impl Writer {
@@ -407,6 +410,8 @@ impl Writer {
             keyframes: Vec::new(),
             video_fragments: 0,
             last_video_duration: None,
+            sound_ns: 0,
+            picture_came: None,
         };
         w.file.write_all(&head)?;
         w.end = head.len() as u64;
@@ -449,14 +454,22 @@ impl Writer {
         let pending = self.tracks[vi].pending_ticks();
         let pending_bytes: usize = self.tracks.iter().map(|t| t.data.len()).sum();
         let samples: usize = self.tracks.iter().map(|t| t.samples.len()).sum();
-        if (keyframe && pending >= fragment_ticks) || pending_bytes > MAX_PENDING_BYTES || samples >= MAX_FRAGMENT_SAMPLES {
+        // a fragment at the keyframe every fragment (keyframes come every 2 s of media); after a cut elsewhere (the
+        // picture to disk when the time went on), at the next keyframe half a fragment on, so the cuts are back at
+        // keyframes; and never more than a fragment and a quarter waiting, keyframe or not (docs/GRAVADOR-TEMPO.md: the
+        // bound on what a crash loses)
+        let cut = if keyframe { pending >= fragment_ticks / 2 } else { pending >= fragment_ticks + fragment_ticks / 4 };
+        if cut || pending_bytes > MAX_PENDING_BYTES || samples >= MAX_FRAGMENT_SAMPLES {
             self.flush()?;
         }
         let t = &mut self.tracks[vi];
         // the first picture is on screen from the recording's start (a still screen sends its first frame late: its
         // track would start seconds in, and players would add that to its length: round 27)
         let first = t.count == 0 && t.base_ticks.is_none();
-        t.held = Some((if first { 0 } else { ticks.max(t.end_ticks) }, keyframe));
+        let held_at = if first { 0 } else { ticks.max(t.end_ticks) };
+        t.held = Some((held_at, keyframe));
+        self.picture_came = Some((self.sound_ns, ticks.max(held_at)));
+        let t = &mut self.tracks[vi];
         t.held_data.clear();
         t.held_data.extend_from_slice(data);
         Ok(())
@@ -491,16 +504,34 @@ impl Writer {
                 self.flush()?;
             }
         } else {
+            // the time goes on as far as the sound went since the picture on screen came (its own progress, never the
+            // mux's clock, and whatever its lag behind the pictures): that picture goes to disk, or its length there
+            // follows, as when nothing comes ([`Writer::tick`])
+            let sound_end_ns = cast_core::clock::ticks_to_ns(self.tracks[first_audio + index].end_ticks, AUDIO_TIMESCALE);
+            self.sound_ns = self.sound_ns.max(sound_end_ns);
+            // (the picture's "now", in nanoseconds: where the frame on screen ends if it goes to disk with the sound)
+            let mut picture_now_ns = sound_end_ns;
+            if let Some((sound_then, picture_then)) = self.picture_came {
+                let now = picture_then.saturating_add(ns_to_ticks(self.sound_ns.saturating_sub(sound_then), VIDEO_TIMESCALE));
+                picture_now_ns = cast_core::clock::ticks_to_ns(now, VIDEO_TIMESCALE);
+                self.time_goes_on(now)?;
+            }
             let pending_bytes: usize = self.tracks.iter().map(|t| t.data.len()).sum();
             // frames cut a fragment at a keyframe every 2 s; when they stop (a still screen, an encoder that lost them)
             // the sound goes to disk on time anyway, with the frames it waited with: it never waits in memory for frames
-            // that may not come (a crash would lose it)
-            let sound_waiting = self.tracks[first_audio + index].pending_ticks() >= 3 * ns_to_ticks(self.fragment_ns, AUDIO_TIMESCALE);
+            // that may not come (a crash would lose it). With the picture already on disk (no frame waiting: a still
+            // screen, or no frame at all), each fragment's length of it; with frames waiting, a fragment and a quarter
+            // (they cut at their keyframe every fragment, before this): a crash loses at most that of any track (round
+            // 31: up to 6 s of sound lost with the picture on disk)
+            let vi = self.video_index().unwrap_or(0);
+            let still = self.tracks[vi].held.is_none() && self.tracks[vi].samples.is_empty();
+            let fragment = ns_to_ticks(self.fragment_ns, AUDIO_TIMESCALE);
+            let waits = if still { fragment } else { fragment + fragment / 4 };
+            let sound_waiting = self.tracks[first_audio + index].pending_ticks() >= waits;
             if sound_waiting {
                 // the frame on screen (held until the next one gives its duration) goes too: a crash during a still
-                // screen does not lose the picture
-                let sound_end_ns = cast_core::clock::ticks_to_ns(self.tracks[first_audio + index].end_ticks, AUDIO_TIMESCALE);
-                self.push_held_video(sound_end_ns);
+                // screen does not lose the picture (lasting until the picture's now, for now: the next frame sets it)
+                self.push_held_video(picture_now_ns.saturating_add(200_000_000));
             }
             if pending_bytes > MAX_PENDING_BYTES || sound_waiting {
                 self.flush()?;
@@ -533,7 +564,6 @@ impl Writer {
         // (the still period is not a frame's usual duration: the last frame of the file keeps the one it had)
         t.reopen = true;
         t.early = true;
-        t.early_key = key;
     }
 
     /// Time goes on with nothing coming (`now_ns`, media time): a still screen sends no frames, and without sound
@@ -542,16 +572,21 @@ impl Writer {
     /// nothing comes, its length on disk grows to now (its duration rewritten in place, every half fragment). A crash
     /// then loses at most about a fragment. Call it every fraction of a second when nothing else comes.
     pub fn tick(&mut self, now_ns: u64) -> io::Result<()> {
+        self.time_goes_on(ns_to_ticks(now_ns, VIDEO_TIMESCALE))
+    }
+
+    /// [`Writer::tick`] with "now" in the picture's ticks.
+    fn time_goes_on(&mut self, now: u64) -> io::Result<()> {
         let Some(vi) = self.video_index() else { return Ok(()) };
         let fragment = ns_to_ticks(self.fragment_ns, VIDEO_TIMESCALE);
-        let now = ns_to_ticks(now_ns, VIDEO_TIMESCALE);
         let t = &self.tracks[vi];
         if let Some((held, _)) = t.held {
-            // the picture on screen half a fragment, or what is waiting a whole fragment (a slow source: 2 frames a
-            // second never reached the disk in 3.4 s, round 31): to disk, the picture lasting until now
-            if now >= held.saturating_add(fragment / 2) || t.base_ticks.is_some_and(|b| now >= b.saturating_add(fragment)) {
+            // the picture on screen half a fragment, or what is waiting a fragment and a quarter (a slow source whose
+            // keyframes do not come every fragment: 2 frames a second never reached the disk in 3.4 s, round 31; frames
+            // that come do cut at their keyframe every fragment, before this): to disk, the picture lasting until now
+            if now >= held.saturating_add(fragment / 2) || t.base_ticks.is_some_and(|b| now >= b.saturating_add(fragment + fragment / 4)) {
                 // (push_held_video ends the picture 200 ms before what it is given: it is given now + 200 ms)
-                self.push_held_video(now_ns.saturating_add(200_000_000));
+                self.push_held_video(cast_core::clock::ticks_to_ns(now, VIDEO_TIMESCALE).saturating_add(200_000_000));
                 self.flush()?;
             }
             return Ok(());
@@ -695,12 +730,10 @@ impl Writer {
                 let duration = stop.map_or(usual, |s| s.saturating_sub(at).clamp(u64::from(usual), u64::from(u32::MAX)) as u32);
                 let held = std::mem::take(&mut t.held_data);
                 t.push(at, duration, if key { FLAGS_SYNC } else { FLAGS_NON_SYNC }, &held);
-            } else if let Some(s) = stop.filter(|s| t.early && t.early_key && *s > t.end_ticks && !t.held_data.is_empty()) {
-                // the picture went to disk early (a still screen with sound) and nothing came since: shown again, a
-                // keyframe on its own, until the stop
-                let at = t.end_ticks;
-                let held = std::mem::take(&mut t.held_data);
-                t.push(at, (s - at).min(u64::from(u32::MAX)) as u32, FLAGS_SYNC, &held);
+            } else if let Some(s) = stop.filter(|s| t.early && t.samples.is_empty() && *s != t.end_ticks) {
+                // the picture went to disk early (a still screen) and nothing came since: it lasts until the stop (its
+                // length there rewritten, as when the time went on; decoded once, a keyframe or not)
+                self.set_picture_on_disk(vi, s)?;
             }
         }
         self.flush()?;
@@ -753,7 +786,6 @@ impl TrackState {
             held_data: Vec::with_capacity(if video { 512 << 10 } else { 0 }),
             reopen: false,
             early: false,
-            early_key: false,
             last_duration: 0,
             count: 0,
         }

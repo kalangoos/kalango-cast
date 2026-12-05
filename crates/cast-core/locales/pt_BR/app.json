@@ -556,7 +556,7 @@
   "{n} s in the buffer now": "{n} s no buffer agora",
   "{n} s recorded · each second's average encode time": "{n} s gravados · tempo médio de codificação de cada segundo",
   "{size} · {encoder}. The picture is not shown here yet: the engine records but does not send frames to this window.": "{size} · {encoder}. A imagem ainda não aparece aqui: o motor grava, mas não envia quadros a esta janela.",
-  "{time} recovered, up to the last piece saved (what came after it, at most about 2 s, was not on the disk)": "{time} recuperados, até o último pedaço salvo (o que veio depois dele, no máximo uns 2 s, não chegou ao disco)",
+  "{time} recovered, up to the last piece saved (what came after it, at most about 3 s unless the disk stalled, was not on the disk)": "{time} recuperados, até o último pedaço salvo (o que veio depois dele, no máximo uns 3 s se o disco não travou, não chegou ao disco)",
   "{time} recovered · the incomplete last piece ({size}) was kept": "{time} recuperados · o último pedaço incompleto ({size}) foi guardado",
   "{used} of {total} GB": "{used} de {total} GB",
   "{when} · the recording stopped mid way (the computer, the session or the service went down). The fragmented files were closed up to the last saved piece.": "{when} · a gravação parou no meio (o computador, a sessão ou o serviço caiu). Os arquivos fragmentados foram fechados até o último pedaço salvo.",
