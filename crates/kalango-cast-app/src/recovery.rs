@@ -1790,4 +1790,24 @@ mod tests {
         assert_eq!(engine_state(Some(&missing)), Engine::Idle);
         assert_eq!(engine_state(None), Engine::Idle);
     }
+
+    /// A service that is only (re)starting is said as what it is (round 37: the card said "the service is recording"):
+    /// one that took its socket and does not answer yet "did not answer"; a socket left by one that died is nobody
+    /// (the folder is looked at); one that answers says what it does.
+    #[test]
+    fn a_service_starting_again_is_said_as_it_is() {
+        let dir = folder("engine-restarting");
+        // took its socket, answers nothing yet
+        let quiet = dir.join("quiet.sock");
+        let _listening = std::os::unix::net::UnixListener::bind(&quiet).unwrap();
+        assert_eq!(engine_state(Some(&quiet)), Engine::Busy(Busy::NotAnswering));
+        let (t, sub) = heading(&[], &dir, false, &[Unjudged::Busy(Busy::NotAnswering)], "12:00:03");
+        assert_eq!(t, tr("Not looked yet: the recording service did not answer"));
+        assert!(!t.contains(tr("Not looked yet: a recording is under way")) && sub.contains("12:00:03"), "{t} / {sub}");
+        // the socket of one that died
+        let dead = dir.join("dead.sock");
+        drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+        assert_eq!(engine_state(Some(&dead)), Engine::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
