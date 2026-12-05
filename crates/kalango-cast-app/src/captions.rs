@@ -297,11 +297,12 @@ fn caption_of(
     let second = again.clone();
     said.push(again.clone());
     answers.push((usable(again, sure_again), sure_again));
-    // a translation: an answer in another language when another one is in the language asked for (the model heard
-    // that language and wrote it in another); answers all in another language are what was spoken (the person speaks
+    // a translation: an answer leaning to another language when another one leans to the language asked for (the
+    // model heard that language and wrote it in another), told by the answers' scores ([`leaning`]) — never given up on
+    // because one of them is not clear by itself; answers all in another language are what was spoken (the person speaks
     // another language than the one picked: the page says so) and are compared as they are
-    let heard_in = |answers: &[(Option<String>, Option<Sure>)]| answers.iter().any(|(t, _)| t.as_deref().and_then(language_of) == Some(language));
-    let in_another = |t: &str| language_of(t).is_some_and(|l| l != language);
+    let heard_in = |answers: &[(Option<String>, Option<Sure>)]| answers.iter().any(|(t, _)| t.as_deref().is_some_and(|t| leaning(t, language) > 0.0));
+    let in_another = |t: &str| leaning(t, language) < 0.0;
     let mixed = |answers: &[(Option<String>, Option<Sure>)]| heard_in(answers) && answers.iter().any(|(t, _)| t.as_deref().is_some_and(in_another));
     // a translation among the two: one more try, on a later cut
     if mixed(&answers) && piece.len() > 2 * skip {
@@ -1316,17 +1317,185 @@ struct Heard {
     switching: bool,
 }
 
-/// The language a text is in, from its most common words (pt, en, es; None: not clear).
+/// The languages the captions tell apart, in the order of [`language_scores`].
+const LANGUAGES: [&str; 3] = ["pt", "en", "es"];
+
+/// The small, frequent words of each of [`LANGUAGES`] (articles, prepositions, pronouns, the commonest verbs): a word
+/// two languages share counts for both.
+const MARKERS: [&[&str]; 3] = [
+    &[
+        "o", "a", "os", "as", "um", "uma", "uns", "umas", "de", "do", "da", "dos", "das", "no", "na", "nos", "nas", "em", "num", "numa", "ao", "aos",
+        "à", "às", "pelo", "pela", "pelos", "pelas", "por", "para", "pra", "com", "sem", "que", "se", "não", "e", "é", "são", "está", "estão",
+        "estava", "foi", "era", "eu", "você", "vocês", "ele", "ela", "eles", "elas", "nós", "meu", "minha", "meus", "minhas", "seu", "sua", "isso",
+        "isto", "esse", "essa", "este", "esta", "aquele", "aquela", "mas", "ou", "também", "muito", "muita", "mais", "já", "ainda", "quando", "onde",
+        "como", "porque", "então", "tem", "têm", "vai", "vou", "vamos", "agora", "aqui", "lá", "bem", "só", "até", "sobre", "depois", "antes",
+        "nada", "tudo", "gente", "obrigado", "obrigada", "hoje", "amanhã", "ontem", "dia", "dias", "ano", "anos", "acho", "sei", "ter", "fazer",
+        "ser",
+    ],
+    &[
+        "the",
+        "a",
+        "an",
+        "of",
+        "to",
+        "in",
+        "on",
+        "at",
+        "by",
+        "for",
+        "with",
+        "from",
+        "and",
+        "or",
+        "but",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "it",
+        "its",
+        "this",
+        "that",
+        "these",
+        "those",
+        "i",
+        "you",
+        "he",
+        "she",
+        "we",
+        "they",
+        "my",
+        "your",
+        "his",
+        "her",
+        "our",
+        "their",
+        "me",
+        "him",
+        "us",
+        "them",
+        "not",
+        "no",
+        "do",
+        "does",
+        "did",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "can",
+        "could",
+        "should",
+        "what",
+        "which",
+        "who",
+        "when",
+        "where",
+        "how",
+        "why",
+        "there",
+        "here",
+        "so",
+        "if",
+        "then",
+        "than",
+        "just",
+        "very",
+        "all",
+        "some",
+        "any",
+        "about",
+        "into",
+        "out",
+        "up",
+        "going",
+        "get",
+        "got",
+        "because",
+        "thank",
+        "thanks",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "day",
+        "year",
+        "think",
+        "know",
+        "want",
+        "after",
+        "before",
+        "every",
+        "until",
+    ],
+    &[
+        "el", "la", "los", "las", "lo", "un", "una", "unos", "unas", "de", "del", "al", "en", "por", "para", "con", "sin", "que", "se", "no", "y",
+        "es", "son", "está", "están", "estaba", "fue", "era", "yo", "tú", "usted", "ustedes", "él", "ella", "ellos", "ellas", "nosotros", "mi",
+        "mis", "tu", "tus", "su", "sus", "nuestro", "nuestra", "esto", "eso", "este", "esta", "ese", "esa", "aquel", "pero", "o", "también", "muy",
+        "mucho", "mucha", "más", "ya", "todavía", "cuando", "donde", "dónde", "como", "cómo", "qué", "porque", "entonces", "tiene", "tienen", "hay",
+        "va", "voy", "vamos", "ahora", "aquí", "allí", "bien", "solo", "hasta", "sobre", "después", "antes", "nada", "todo", "todos", "gracias",
+        "hoy", "mañana", "ayer", "día", "días", "año", "años", "creo", "sé", "tener", "hacer", "ser", "le", "les", "me", "te", "nos",
+    ],
+];
+
+/// How much `text` looks like each of [`LANGUAGES`]: a point for each of its words in that language's [`MARKERS`], and
+/// one for each word with a spelling only that language has — pt: ç, ã, õ, ê, ô, "nh", "lh"; es: ñ, "ción", and
+/// "¿" or "¡" in the text; en: "th", "w", an apostrophe inside a word ("don't", "it's").
+fn language_scores(text: &str) -> [f32; 3] {
+    let mut score = [0.0f32; 3];
+    let lower = text.to_lowercase();
+    for raw in lower.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’') {
+        let inner = raw.trim_matches(|c| c == '\'' || c == '’');
+        if inner.is_empty() {
+            continue;
+        }
+        let apostrophe = inner.contains(['\'', '’']);
+        for (l, markers) in MARKERS.iter().enumerate() {
+            if markers.contains(&inner) {
+                score[l] += 1.0;
+            }
+        }
+        let word = inner.replace(['\'', '’'], "");
+        if word.contains(['ç', 'ã', 'õ', 'ê', 'ô']) || word.contains("nh") || word.contains("lh") {
+            score[0] += 1.0;
+        }
+        if apostrophe || word.contains("th") || word.contains('w') {
+            score[1] += 1.0;
+        }
+        if word.contains('ñ') || word.contains("ción") {
+            score[2] += 1.0;
+        }
+    }
+    if text.contains(['¿', '¡']) {
+        score[2] += 1.0;
+    }
+    score
+}
+
+/// How far `text` leans to `language` against the likeliest other one ([`language_scores`]): above 0 it is that
+/// language, below 0 another, 0 when the words say nothing either way ("Okay.") or as much for both.
+fn leaning(text: &str, language: &str) -> f32 {
+    let score = language_scores(text);
+    let Some(me) = LANGUAGES.iter().position(|l| *l == language) else { return 0.0 };
+    let other = (0..LANGUAGES.len()).filter(|i| *i != me).map(|i| score[i]).fold(0.0f32, f32::max);
+    score[me] - other
+}
+
+/// The language a text is in (pt, en, es; None: not clear): the likeliest by [`language_scores`], when it has two
+/// points or more and at least one more than the next one ("Mi hermana estudia medicina en una universidad" is
+/// Spanish, "My sister studies medicine at a university" English; "Okay." is not clear, nor a stock phrase alone,
+/// "Thank you.", which the model writes out of sounds in any language).
 fn language_of(text: &str) -> Option<&'static str> {
-    const WORDS: [(&str, &[&str]); 3] = [
-        ("pt", &["não", "você", "é", "eu", "um", "uma", "isso", "os", "do", "da", "no", "na", "com", "para", "mas", "está", "ele", "ela", "também"]),
-        ("en", &["the", "and", "is", "you", "to", "of", "i", "it", "that", "this", "we", "what", "are", "was", "have", "for", "not", "with", "be"]),
-        ("es", &["el", "los", "las", "es", "y", "yo", "pero", "del", "qué", "usted", "muy", "está", "también", "una", "por", "con", "para"]),
-    ];
-    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-    let mut hits: Vec<(usize, &str)> = WORDS.iter().map(|(l, list)| (words.iter().filter(|w| list.contains(&w.as_str())).count(), *l)).collect();
-    hits.sort_unstable_by_key(|h| std::cmp::Reverse(h.0));
-    (hits[0].0 >= 2 && hits[0].0 > hits[1].0).then_some(hits[0].1)
+    // what the model writes out of sounds, in whatever language, says nothing about the one spoken
+    if stock_phrase(text) {
+        return None;
+    }
+    let score = language_scores(text);
+    let mut order: Vec<usize> = (0..LANGUAGES.len()).collect();
+    order.sort_by(|a, b| score[*b].total_cmp(&score[*a]));
+    (score[order[0]] >= 2.0 && score[order[0]] - score[order[1]] >= 1.0).then_some(LANGUAGES[order[0]])
 }
 
 /// Whether the answers keep coming in another language than the one picked: 3 of the last 6 answers whose language
@@ -1746,6 +1915,7 @@ mod tests {
         assert_eq!(language_of("Para morrer assim, é uma vergonha, você não acha?"), Some("pt"));
         assert_eq!(language_of("To die this way, such a shame, and it is not fair."), Some("en"));
         assert_eq!(language_of("Okay."), None);
+        assert_eq!(language_of("Thank you."), None, "a stock phrase alone is not clear");
         let mut s = Switching::default();
         assert!(!s.see(Some("en"), "pt") && !s.see(None, "pt") && !s.see(Some("pt"), "pt") && !s.see(Some("en"), "pt"));
         assert!(s.see(Some("en"), "pt"), "3 of the last 6");
@@ -1847,6 +2017,46 @@ mod tests {
         let (_, _, sure) = transcribe_declared(&pieces, &declared, &speech(), "pt").unwrap();
         assert_eq!(sure, Some(Sure { mean: 0.31, least: Some(0.02), cut: false }), "declared: used");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same sentence in Portuguese, English and Spanish (tests-data/frases-pt-en-es.tsv: everyday sentences, and
+    /// answers the voice model gave asked for Spanish, often the second in English): each is told to be in its own
+    /// language, and each leans to its own against the others. "Mi hermana estudia medicina en una universidad de
+    /// Barcelona." / "My sister studies medicine at a university in Barcelona." used to be "not clear" both (two of
+    /// eighteen words needed), and the translation went unseen.
+    #[test]
+    fn a_language_is_told_by_its_small_words_and_spellings() {
+        let data = include_str!("../tests-data/frases-pt-en-es.tsv");
+        let (mut told, mut leaned) = (0, 0);
+        for line in data.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let three: Vec<&str> = line.split('\t').collect();
+            assert_eq!(three.len(), 3, "{line}");
+            for (l, text) in LANGUAGES.iter().zip(&three).filter(|(_, t)| **t != "-") {
+                assert_eq!(language_of(text), Some(*l), "{text}");
+                for other in LANGUAGES.iter().filter(|o| *o != l) {
+                    assert!(leaning(text, l) > 0.0 && leaning(text, other) < 0.0, "{text}: {l} {other} {:?}", language_scores(text));
+                }
+                told += 1;
+                leaned += 2;
+            }
+        }
+        assert!(told >= 200, "{told} sentences");
+        assert!(leaned >= 400);
+        // what is not clear stays so: a single word, a stock phrase, a name
+        for t in ["Okay.", "Barcelona.", "Sim.", "Gracias.", "Show!", "Hmm."] {
+            assert_eq!(language_of(t), None, "{t}");
+        }
+        // and a translation is seen by the answers' leanings even where one alone is not clear
+        let unclear = Hearing { boosted: true, ..SURE };
+        let es = "Mi hermana estudia medicina en una universidad de Barcelona.";
+        let en = "My sister studies medicine at a university in Barcelona.";
+        let mut answers = [(es, 0.97), (en, 0.95), (es, 0.96)].into_iter();
+        let r = caption_of(&speech(), unclear, "es", |_| {
+            let (t, m) = answers.next().unwrap();
+            Ok((Some(t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+        })
+        .unwrap();
+        assert_eq!(r.0.as_deref(), Some(es), "the English one is a translation: the third try decides");
     }
 
     /// The language asked for reaches the kalango-agente in every variable a locale is read from, LANGUAGE first (it
