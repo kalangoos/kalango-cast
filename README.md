@@ -358,7 +358,8 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   na sessão niri aninhada do KalangoOS que já está rodando (descobre o socket Wayland e o barramento D-Bus dela; não
   reinicia nada). `.desktop` e ícone: `crates/kalango-cast-app/dist/` e `assets/logo-kalango-cast.png`.
 - **Atalhos** (página Controle): Ctrl+Shift+R grava/para, Alt+1…3 escolhem o perfil, M marca o momento, P pausa e
-  retoma, F9 salva o replay, Ctrl+Shift+M liga/desliga o microfone antes de gravar. Os de transmissão, pânico e
+  retoma, F9 salva o replay (o mesmo que o botão "Salvar replay": diz no cartão e no aviso do alto o que o serviço
+  disse do clipe, salvo ou por que não, nunca o que o arquivo parece), Ctrl+Shift+M liga/desliga o microfone antes de gravar. Os de transmissão, pânico e
   janelas privadas aparecem desligados, com o motivo (o motor não os tem).
 - **O que não faz**: várias fontes e cenas compostas, transmissão, Diretor IA, efeitos e volumes no Mixer (são do
   Kalango Audio, que a página Áudio abre); não mostra a imagem ao vivo; não escolhe codificador nem codec (H.264 e o

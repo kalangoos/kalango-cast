@@ -164,6 +164,8 @@ pub struct Studio {
     pub profiles: Vec<(Profile, gtk::ToggleButton)>,
     pub folder: Rc<RefCell<PathBuf>>,
     pub folder_label: gtk::Label,
+    /// The replay card's button: F9 presses it (the same word as clicking it, in the card and the banner).
+    pub replay: crate::iso::ReplayControls,
 }
 
 impl Studio {
@@ -187,6 +189,17 @@ impl Studio {
         *self.folder.borrow_mut() = c.folder.clone();
         self.folder_label.set_label(&crate::app::tilde(&c.folder));
     }
+}
+
+/// F9: the replay card's button, pressed (round 36: F9 saved a clip and said nothing; now it says what the button says,
+/// in the card and in the banner). While recording (the flag is on), and not while a clip is being asked (the button is
+/// off then). Whether the key was taken.
+fn replay_key(flag: &gtk::Button, replay: &crate::iso::ReplayControls) -> bool {
+    let recording = flag.is_sensitive();
+    if recording && replay.button.is_sensitive() {
+        replay.button.emit_clicked();
+    }
+    recording
 }
 
 /// Installs the app's shortcuts on the window.
@@ -256,20 +269,7 @@ fn install_shortcuts(st: &Rc<Studio>) {
     {
         // F9 saves the replay buffer as a clip (while recording)
         let st = st.clone();
-        add(
-            "F9",
-            Box::new(move || {
-                let ok = st.flag.is_sensitive();
-                if ok {
-                    std::thread::spawn(|| {
-                        if let Err(e) = crate::iso::save_replay() {
-                            crate::say!("{e}");
-                        }
-                    });
-                }
-                ok
-            }),
-        );
+        add("F9", Box::new(move || replay_key(&st.flag, &st.replay)));
     }
     for (i, key) in ["<Alt>1", "<Alt>2", "<Alt>3"].iter().enumerate() {
         let st = st.clone();
@@ -474,6 +474,32 @@ textview.ctl-code, textview.ctl-code text { background: @k_sunken; color: @k_tex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F9 is the replay card's button (round 36: F9 saved a clip and said nothing): pressed while recording, it clicks
+    /// it, so the card and the banner say what the button says; not again while a clip is being asked (the button is
+    /// off), nor when nothing records.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn f9_is_the_replay_button() {
+        gtk::init().expect("a display (run it under xvfb-run -a)");
+        let flag = gtk::Button::new();
+        let replay = crate::iso::ReplayControls::new();
+        let clicks = Rc::new(std::cell::Cell::new(0));
+        {
+            let clicks = clicks.clone();
+            replay.button.connect_clicked(move |_| clicks.set(clicks.get() + 1));
+        }
+        flag.set_sensitive(true);
+        assert!(replay_key(&flag, &replay));
+        assert_eq!(clicks.get(), 1);
+        replay.button.set_sensitive(false);
+        assert!(replay_key(&flag, &replay));
+        assert_eq!(clicks.get(), 1, "one being asked: not again");
+        replay.button.set_sensitive(true);
+        flag.set_sensitive(false);
+        assert!(!replay_key(&flag, &replay));
+        assert_eq!(clicks.get(), 1, "nothing records");
+    }
 
     fn base() -> Choices {
         Choices { profile: Profile::Work, desktop_audio: true, mic: true, cursor: true, folder: PathBuf::from("/home/eu/Vídeos") }

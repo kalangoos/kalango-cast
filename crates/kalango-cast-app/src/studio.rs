@@ -1278,6 +1278,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 profiles: profile_btns.clone(),
                 folder: out_folder.clone(),
                 folder_label: folder_label.clone(),
+                replay: replay.clone(),
             });
             stack.add_named(&page_scroll(&page), Some(s.key()));
         } else if s == Section::Audio {
