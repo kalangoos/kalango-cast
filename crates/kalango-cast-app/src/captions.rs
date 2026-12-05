@@ -3091,6 +3091,11 @@ mod tests {
         let hangs = dir.join("trava");
         cast_core::fork::write_program(&hangs, "#!/bin/sh\n# kalango-agente:comando:capacidades\nsleep 15\n").unwrap();
         std::fs::rename(&hangs, &bin).unwrap();
+        // the worker's read at once, before anything about the new file is known (its ask has only just begun on a
+        // thread of its own): what the path last answered — Spanish — not what the file's marks say
+        let at_once = Instant::now();
+        assert!(agent_captions_now(&bin).languages.iter().any(|l| l == "es"), "the worker's read right after the swap");
+        assert!(at_once.elapsed() < Duration::from_millis(500), "and at once");
         let asked = Instant::now();
         let now = agent_captions_at(&bin, t0);
         let took = asked.elapsed();
