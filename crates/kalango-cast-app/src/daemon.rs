@@ -372,19 +372,32 @@ impl Service {
     /// Starts (or finds) the daemon on `socket`, then makes it known to the event connection at once, with the secret
     /// when the app started it: the app registers as the consent handler right after the daemon answers (a daemon the
     /// app started holds every recording request until then, and never prints their codes). Blocking: run it off the
-    /// main loop. The service goes to `slot`; the message is what the window is told.
-    pub fn bring_up(socket: &Path, binary: Option<&Path>, adopt: bool, cred: &client::Credential, slot: &std::sync::Mutex<Option<Service>>) -> Msg {
+    /// main loop. The service goes to `slot`; the message is what the window is told. Never while the window quits
+    /// (`quitting`, round 38): nothing is started, and one started meanwhile is stopped, not kept.
+    pub fn bring_up(
+        socket: &Path,
+        binary: Option<&Path>,
+        adopt: bool,
+        cred: &client::Credential,
+        slot: &std::sync::Mutex<Option<Service>>,
+        quitting: &std::sync::atomic::AtomicBool,
+    ) -> Msg {
+        let leaving = || Msg::DaemonUnavailable(tr("Kalango Cast is closing").to_string());
+        if quitting.load(std::sync::atomic::Ordering::SeqCst) {
+            return leaving();
+        }
         match Service::ensure_running_as(socket, binary, adopt) {
             Ok(svc) => {
+                let started = svc.started_by_app();
+                let Some(trust) = Service::keep(svc, slot, quitting) else {
+                    return leaving();
+                };
                 crate::say!(
                     "kalango-cast-app: {}",
-                    if svc.started_by_app() { "started kalango-castd (stopped when the app exits)" } else { "using the running kalango-castd" }
+                    if started { "started kalango-castd (stopped when the app exits)" } else { "using the running kalango-castd" }
                 );
                 // the handler secret is kept in memory only, and the event connection goes with it now
-                cred.set(svc.credential());
-                if let Ok(mut s) = slot.lock() {
-                    *s = Some(svc);
-                }
+                cred.set(trust);
                 Msg::DaemonReady
             }
             Err(e) => {
@@ -393,6 +406,21 @@ impl Service {
                 Msg::DaemonUnavailable(e)
             }
         }
+    }
+
+    /// Puts a service just started (or found) into the window's `slot`, unless the window quits: then it is let go (one
+    /// the window started is stopped). Decided under the slot's lock, and the quit says so before it takes the slot:
+    /// either the quit takes it, or it is stopped here. Gives back the service's credential when kept.
+    fn keep(svc: Service, slot: &std::sync::Mutex<Option<Service>>, quitting: &std::sync::atomic::AtomicBool) -> Option<client::Trust> {
+        let mut s = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if quitting.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(s);
+            drop(svc);
+            return None;
+        }
+        let trust = svc.credential();
+        *s = Some(svc);
+        Some(trust)
     }
 
     /// The service this app started, gone: its process ended (it exited, crashed or was killed), said in words. The
@@ -902,6 +930,36 @@ mod tests {
     /// The window's decisions: a running service is used only at the first start (never again: round 22's hostile
     /// program); no start again while a stop by force is under way, nor while the window's own service exists, and the
     /// due start is kept for when it may; the forced stop's end starts the restart wait.
+    /// A start under way when the window quits (round 38): nothing is started once it quits, and a service started
+    /// meanwhile is stopped (SIGTERM: it finishes its file), never kept in the window's slot.
+    #[test]
+    fn a_start_under_way_when_quitting_keeps_no_service() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = scratch("quit-start");
+        let bin = dir.join("castd");
+        std::fs::write(&bin, "#!/bin/sh\ntouch \"$0.ran\"\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (slot, quitting, cred) = (std::sync::Mutex::new(None), AtomicBool::new(true), client::Credential::default());
+        let msg = Service::bring_up(&dir.join("cast.sock"), Some(&bin), false, &cred, &slot, &quitting);
+        assert!(matches!(msg, Msg::DaemonUnavailable(_)), "{msg:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.join("castd.ran").exists(), "started while quitting");
+        assert!(slot.lock().unwrap().is_none());
+        // started, then the window quits before it is kept: stopped by its SIGTERM, never kept
+        let svc = own(&dir, "trap 'echo -n bye > \"$0.bye\"; exit 0' TERM; while :; do sleep 0.05; done");
+        quitting.store(true, Ordering::SeqCst);
+        assert!(Service::keep(svc, &slot, &quitting).is_none());
+        assert!(slot.lock().unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("x.bye")).ok().as_deref(), Some("bye"), "stopped by its SIGTERM");
+        // (not quitting: kept)
+        let svc = own(&dir, "sleep 30");
+        quitting.store(false, Ordering::SeqCst);
+        assert!(Service::keep(svc, &slot, &quitting).is_some());
+        assert!(slot.lock().unwrap().take().is_some_and(|s| s.started_by_app()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A window that quits starts no service, whatever is due (round 38: it started a second one 5.5 s after SIGTERM,
     /// the first still finishing its file).
     #[test]
@@ -1081,7 +1139,7 @@ print(json.dumps({"reply": json.loads(line), "waited": time.monotonic() - asked}
         let link = client::spawn_events(sock.clone(), tx, cred.clone());
         let slot = std::sync::Mutex::new(None);
         let t0 = Instant::now();
-        let ready = Service::bring_up(&sock, Some(&bin), true, &cred, &slot);
+        let ready = Service::bring_up(&sock, Some(&bin), true, &cred, &slot, &std::sync::atomic::AtomicBool::new(false));
         let up = t0.elapsed();
         assert!(matches!(ready, Msg::DaemonReady), "{ready:?}");
         assert!(slot.lock().unwrap().as_ref().is_some_and(Service::started_by_app));

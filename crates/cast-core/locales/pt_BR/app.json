@@ -640,5 +640,6 @@
   "Some files in the recordings folder could not be looked at": "Alguns arquivos da pasta das gravações não puderam ser olhados",
   "{n} file(s) in {dir} could not be looked at ({why}): they are looked at again at {at}.": "{n} arquivo(s) em {dir} não puderam ser olhados ({why}): são olhados de novo às {at}.",
   "Still looking at the recordings in {dir}…": "Ainda olhando as gravações em {dir}…",
-  "Not every recording has been looked at yet": "Nem todas as gravações foram olhadas ainda"
+  "Not every recording has been looked at yet": "Nem todas as gravações foram olhadas ainda",
+  "Kalango Cast is closing": "O Kalango Cast está fechando"
 }

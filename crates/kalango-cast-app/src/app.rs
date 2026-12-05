@@ -138,10 +138,12 @@ struct App {
     link: EventLink,
     socket: PathBuf,
     service: Arc<Mutex<Option<Service>>>,
-    /// Starting the app's own service again after it went away (with backoff).
+    /// The window's decisions about its service: when to start it (again, with backoff), the stop by force of a frozen
+    /// one (no other is started meanwhile), and none at all once the window quits.
     lifecycle: RefCell<daemon::Lifecycle>,
-    /// The app's own service being stopped by force (taken out of `service`): no other is started meanwhile.
-    /// The window looked for its service once already (a running one is adopted only the first time).
+    /// The window quits (set before its service is taken to be stopped): a start already under way off the GTK thread
+    /// sees it, starts nothing, or stops what it started.
+    quitting: Arc<AtomicBool>,
     /// Closing: the recording and the service are being finished off the GTK thread.
     closing: Cell<bool>,
     /// That is done: the window may really close.
@@ -321,6 +323,7 @@ fn build(application: &gtk::Application) {
         socket,
         service: Arc::new(Mutex::new(None)),
         lifecycle: RefCell::new(daemon::Lifecycle::default()),
+        quitting: Arc::new(AtomicBool::new(false)),
         closing: Cell::new(false),
         closed: Cell::new(false),
         dialog_enter: Rc::new(Cell::new(false)),
@@ -479,8 +482,10 @@ impl App {
         if self.closing.replace(true) {
             return;
         }
-        // no service is started from now on (the quit takes the window's own out of its hands while it finishes)
+        // no service is started from now on (the quit takes the window's own out of its hands while it finishes); one
+        // being started off the GTK thread sees it before it takes the slot (so this either takes it below or it stops it)
         self.lifecycle.borrow_mut().quit();
+        self.quitting.store(true, Ordering::SeqCst);
         self.w.window.set_visible(false);
         let recording = self.model.borrow().is_recording() || self.model.borrow().service_recording.is_some();
         let svc = self.service.lock().ok().and_then(|mut s| s.take());
@@ -522,9 +527,10 @@ impl App {
         // a service found running is used only at the window's very first start; after that, only its own
         let adopt = self.lifecycle.borrow_mut().starting();
         let (tx, slot, socket, secret) = (self.tx.clone(), self.service.clone(), self.socket.clone(), self.secret.clone());
+        let quitting = self.quitting.clone();
         let _ = std::thread::Builder::new().name("cast-service".into()).spawn(move || {
             // the event connection (already waiting) registers the moment this knows the daemon
-            let msg = Service::bring_up(&socket, daemon::find_binary().as_deref(), adopt, &secret, &slot);
+            let msg = Service::bring_up(&socket, daemon::find_binary().as_deref(), adopt, &secret, &slot, &quitting);
             let _ = tx.send_blocking(msg);
         });
     }
