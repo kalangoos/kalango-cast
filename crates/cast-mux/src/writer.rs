@@ -583,6 +583,8 @@ pub struct Writer {
     life: Arc<Lifeline>,
     /// For the tests: while set, this writer's syncs wait (a disk that does not finish).
     stuck: Arc<AtomicBool>,
+    /// For the tests: while set, the last sync of `finish` fails (EIO: a disk that comes back with an error).
+    last_sync_fails: Arc<AtomicBool>,
     /// Where on disk the last video sample's duration is, and when that sample starts (ticks): a still picture's length
     /// grows there while nothing comes ([`Writer::tick`]).
     last_video_duration: Option<(u64, u64)>,
@@ -641,6 +643,7 @@ impl Writer {
             publisher: None,
             life: Lifeline::new(dev),
             stuck: Arc::new(AtomicBool::new(false)),
+            last_sync_fails: Arc::new(AtomicBool::new(false)),
             last_video_duration: None,
             sound_ns: 0,
             picture_came: None,
@@ -1032,6 +1035,9 @@ impl Writer {
         self.file.write_all_at(&movie.to_be_bytes(), self.mehd_duration_at)?;
         // (the last sync held by the disk counts as the publisher's do, for a recording already released, or a clip)
         self.life.syncing(|| sync_all(&self.file, &self.stuck))?;
+        if self.last_sync_fails.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         Ok(Summary {
             duration_ns,
             video_frames: self.tracks.iter().filter(|t| t.video).map(|t| t.count).sum(),
@@ -1069,6 +1075,12 @@ impl Writer {
     #[doc(hidden)]
     pub fn stuck_disk(&self) -> Arc<AtomicBool> {
         self.stuck.clone()
+    }
+
+    /// For the tests: while the flag is set, the last sync of `finish` fails (EIO).
+    #[doc(hidden)]
+    pub fn last_sync_fails(&self) -> Arc<AtomicBool> {
+        self.last_sync_fails.clone()
     }
 
     /// Waits (up to `max`) until every fragment written is published; whether they are (the tests).

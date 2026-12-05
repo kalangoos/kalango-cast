@@ -1332,7 +1332,7 @@ fn mux_thread(
 
 /// What a failed replacement says: the reason, the files that play, and the ones with only unfinished data (a torn
 /// fragment, nothing a player can show yet), each said as it is.
-fn kept_message(why: String, kept: &[PathBuf]) -> String {
+pub(crate) fn kept_message(why: String, kept: &[PathBuf]) -> String {
     if kept.is_empty() {
         return why;
     }
@@ -1371,7 +1371,7 @@ fn keep_or_remove(tmp: &std::path::Path, beside: &std::path::Path, label: &str) 
 /// Gives the hidden file `tmp` a visible name of its own next to `beside` (`<name> · <label>.mp4`, `… (2)`…), never over
 /// another file: a hard link to the free name, then the hidden one goes; where hard links are not possible (vfat,
 /// exfat), a rename that refuses to replace (RENAME_NOREPLACE). Returns where it is.
-fn keep_beside(tmp: &std::path::Path, beside: &std::path::Path, label: &str) -> Option<PathBuf> {
+pub(crate) fn keep_beside(tmp: &std::path::Path, beside: &std::path::Path, label: &str) -> Option<PathBuf> {
     keep_beside_with(tmp, beside, label, |a, b| std::fs::hard_link(a, b))
 }
 

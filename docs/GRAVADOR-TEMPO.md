@@ -113,14 +113,18 @@ simulado) e confere cada invariante.
      salvo" e a janela dizia "Salvo" porque o arquivo parecia inteiro): a janela ouve `replay_saved`/`replay_failed`
      e, se o evento não chega nela (outra janela é a do serviço), lê o `clips` do status; sem uma palavra do serviço
      (ele saiu antes), diz que não se sabe. O botão e o F9 são o mesmo pedido, e dizem o mesmo no cartão e no aviso
-     do alto da janela;
+     do alto da janela. Um clipe que falha não deixa nada que pareça salvo: sem nada gravado (vazio, ou só o
+     cabeçalho), o arquivo some (o nosso, pela identidade); com algo, vai para o lado com um nome que diz que está
+     incompleto ("· incompleta"), nunca fica no nome do clipe, e o motivo diz onde;
    - o **marcador** é tomado na parte viva (o momento, na lista em memória) e salvo por um fio próprio dos
      marcadores: a resposta espera no máximo 1 s pelo disco, e diz se não deu para escrever; a lista vai para o disco
      quando ele termina, e com o arquivo, no fim. Cada mudança da lista é uma geração nova; o fio, acordado, escreve
      sempre a lista **como está agora** (nunca uma cópia entregue a ele) e diz a geração que escreveu; um marcador
      espera a sua (ou uma mais nova), e o fim espera a mais nova entregue. Assim dois marcadores ao mesmo tempo nunca
      perdem um (rodada 36: cada um entregava a sua cópia, elas podiam chegar fora de ordem, e a mais velha, escrita
-     por último, apagava o marcador mais novo, também no fim).
+     por último, apagava o marcador mais novo, também no fim). Uma escrita que falha não deixa temporário vazio nem
+     pela metade; um com a lista inteira cujo sync ou rename falhou fica, para a recuperação adotar se o processo
+     terminar antes de uma escrita melhor.
 
 ## Perda numa queda
 

@@ -33,6 +33,20 @@ pub fn sidecar(recording: &Path) -> PathBuf {
 /// half-written file, never through a link).
 /// `ino` is the recording file's inode: [`read`] ignores markers written for another file at that name.
 pub fn write(recording: &Path, ino: u64, markers: &[Marker]) -> io::Result<()> {
+    write_with(recording, ino, markers, |f, body| f.write_all(body), |f| f.sync_all())
+}
+
+/// [`write`], with how the list goes into its temporary file (`put`) and how that is synced (the tests: a full disk).
+/// What failed is cleaned up: a temporary file not fully written goes; one fully written whose sync or rename failed
+/// stays (the whole list: the recovery adopts it once this process is gone, if no later write did better), and the next
+/// write starts over (round 36: a failed write left an empty temporary file behind).
+fn write_with(
+    recording: &Path,
+    ino: u64,
+    markers: &[Marker],
+    put: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
+    sync: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let target = sidecar(recording);
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(target.file_name().unwrap_or_default());
@@ -41,8 +55,12 @@ pub fn write(recording: &Path, ino: u64, markers: &[Marker]) -> io::Result<()> {
     let _ = std::fs::remove_file(&tmp);
     let body = serde_json::to_vec_pretty(&serde_json::json!({ "ino": ino, "marcadores": markers })).map_err(io::Error::other)?;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
-    f.write_all(&body)?;
-    f.sync_all()?;
+    if let Err(e) = put(&mut f, &body) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync(&f)?;
     std::fs::rename(&tmp, &target)
 }
 
@@ -165,6 +183,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A write that failed leaves no empty or half temporary file (round 36: a full disk left a 0-byte one); one whose
+    /// list was all written but whose sync failed keeps it, whole, for the recovery; the markers file is untouched.
+    #[test]
+    fn a_failed_write_leaves_only_a_whole_list_behind() {
+        use std::os::unix::fs::MetadataExt;
+        let d = dir("failed");
+        let rec = d.join("a.mp4");
+        std::fs::write(&rec, b"the recording").unwrap();
+        let ino = std::fs::metadata(&rec).unwrap().ino();
+        let m = |n: usize| (0..n).map(|k| Marker { at_s: k as f64, label: format!("m{k}") }).collect::<Vec<_>>();
+        write(&rec, ino, &m(1)).unwrap();
+        let tmps = || {
+            std::fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.ends_with(".tmp"))
+                .collect::<Vec<_>>()
+        };
+        let full = || io::Error::from_raw_os_error(libc::ENOSPC);
+        // nothing written
+        assert!(write_with(&rec, ino, &m(2), |_, _| Err(full()), |_| Ok(())).is_err());
+        assert!(tmps().is_empty(), "{:?}", tmps());
+        // half of it
+        assert!(write_with(&rec, ino, &m(2), |f, body| f.write_all(&body[..body.len() / 2]).and(Err(full())), |_| Ok(())).is_err());
+        assert!(tmps().is_empty(), "{:?}", tmps());
+        assert_eq!(read(&rec).len(), 1, "the markers file untouched");
+        // all of it, the sync failed: kept whole
+        assert!(write_with(&rec, ino, &m(3), |f, body| f.write_all(body), |_| Err(io::Error::from_raw_os_error(libc::EIO))).is_err());
+        let left = tmps();
+        assert_eq!(left.len(), 1, "{left:?}");
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join(&left[0])).unwrap()).unwrap();
+        assert_eq!(v["marcadores"].as_array().map(Vec::len), Some(3));
+        // the next write starts over
+        write(&rec, ino, &m(3)).unwrap();
+        assert!(tmps().is_empty());
+        assert_eq!(read(&rec).len(), 3);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// What a write left behind when its process ended with the disk holding it (round 35) is adopted: the newest
