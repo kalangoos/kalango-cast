@@ -2669,6 +2669,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each piece of the language score on its own: a word two or three languages have counts for every one of them
+    /// ("dos" once counted only for Portuguese: "El teléfono sonó dos veces." was neutral), and each spelling or ending
+    /// of one language counts for that one (none of these words is in the lists: only the spelling tells).
+    #[test]
+    fn each_shared_word_and_each_spelling_counts_for_its_languages() {
+        let of = |t: &str| {
+            let s = language_scores(t);
+            LANGUAGES.iter().zip(s).filter(|(_, v)| *v > 0.0).map(|(l, _)| *l).collect::<Vec<_>>()
+        };
+        for (t, langs) in [
+            ("a", &["pt", "en", "es"][..]),
+            ("no", &["pt", "en", "es"]),
+            ("me", &["pt", "en", "es"]),
+            ("dos", &["pt", "es"]),
+            ("como", &["pt", "es"]),
+            ("para", &["pt", "es"]),
+            ("o", &["pt", "es"]),
+            // Portuguese: the past, nh and lh, the gerund, ç ã õ ê ô à
+            ("comprei", &["pt"]),
+            ("chegou", &["pt"]),
+            ("comeu", &["pt"]),
+            ("vinho", &["pt"]),
+            ("olho", &["pt"]),
+            ("dormindo", &["pt"]),
+            ("coração", &["pt"]),
+            // Spanish: ie, ue (not "que"/"gue"), -dad, ñ, -ción, ll at the start, ¿ ¡
+            ("cielo", &["es"]),
+            ("fuego", &["es"]),
+            ("felicidad", &["es"]),
+            ("niño", &["es"]),
+            ("canción", &["es"]),
+            ("llave", &["es"]),
+            ("¿ok?", &["es"]),
+            ("¡ok!", &["es"]),
+            // English: a consonant and y at the end, th, w, an apostrophe
+            ("happy", &["en"]),
+            ("bath", &["en"]),
+            ("window", &["en"]),
+            ("don't", &["en"]),
+            // nothing
+            ("ok", &[]),
+            ("you", &["en"]),
+        ] {
+            assert_eq!(of(t), langs, "{t}");
+        }
+    }
+
     /// The same sentence in Portuguese, English and Spanish (tests-data/frases-pt-en-es.tsv: everyday sentences, and
     /// answers the voice model gave asked for Spanish, often the second in English): each is told to be in its own
     /// language, and each leans to its own against the others. "Mi hermana estudia medicina en una universidad de
