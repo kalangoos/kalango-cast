@@ -949,6 +949,9 @@ struct Core {
     /// How the last clips ended, in the service's word (for `record.status`: a client that did not hear the event
     /// learns it there, never from the file).
     clips_ended: Mutex<std::collections::VecDeque<Value>>,
+    /// Every name a clip of this service has gone by (claimed in memory before it is tried on disk): no two clips ever
+    /// go by one name, nor are two ends ever told of one (round 36).
+    clip_names: Mutex<std::collections::HashSet<PathBuf>>,
     /// Calls being handled or answered right now (the daemon's end waits for their answers to go out).
     answering: std::sync::atomic::AtomicUsize,
     /// Who started the recording that runs: the only program, with the window, that may pause, resume, mark, save a
@@ -978,6 +981,7 @@ impl Default for Core {
             last_failed: Mutex::new(None),
             finishing: Mutex::new(Vec::new()),
             clips_ended: Mutex::new(std::collections::VecDeque::new()),
+            clip_names: Mutex::new(std::collections::HashSet::new()),
             started_by: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -2630,6 +2634,15 @@ impl Daemon {
                 // waits a while for it, never for a disk that does not finish; a clip still being written is said so,
                 // and `replay_saved` or `replay_failed` says when it ends
                 let id = self.core.next_id.fetch_add(1, Ordering::AcqRel) + 1;
+                // its first name, claimed now in memory (none another clip of this service went by): whatever happens
+                // to it, it is told of by a name of its own
+                let path = {
+                    let mut names = lock(&self.core.clip_names);
+                    let free = crate::replay::names(&path).find(|p| !names.contains(p));
+                    let first = free.unwrap_or(path);
+                    names.insert(first.clone());
+                    first
+                };
                 let meant = path.display().to_string();
                 #[cfg(test)]
                 let stuck = self.clip_stuck.clone();
@@ -2639,9 +2652,16 @@ impl Daemon {
                     while stuck.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    // its name made here, off the lock (a free one: never over a file, never two clips at one name)
-                    let named = |p: &Path| core.renamed(id, p.display().to_string());
-                    crate::replay::write_clip(&path, &config, &samples, named)
+                    // its name made here, off the lock: its first, or the next one free on disk that no other clip of
+                    // this service went by (never over a file, never two clips at one name)
+                    let claim = |p: &Path| {
+                        let mine = *p == path || lock(&core.clip_names).insert(p.to_path_buf());
+                        if mine {
+                            core.renamed(id, p.display().to_string());
+                        }
+                        mine
+                    };
+                    crate::replay::write_clip(&path, &config, &samples, claim)
                         .map(|(summary, at)| (summary, Status { path: at.display().to_string(), ..Status::default() }))
                         .map_err(|e| format!("{}: {e}", tr("The clip could not be saved")))
                 });
@@ -3754,6 +3774,52 @@ mod tests {
         })
         .join()
         .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clips asked in the same second never collide (round 36: the second one failed "File exists (os error 17)", and
+    /// its name was told both failed and saved): each goes by a name of its own, made exclusively; a file already at
+    /// the name is never touched; each end is told once, by that name, and never two of one name.
+    #[test]
+    fn clips_in_the_same_second_each_go_by_a_name_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("cast-rpc-same-second-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let meant = replay.2.clone();
+        std::fs::write(&meant, b"someone's").unwrap();
+        let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+        // one after the other, then three at once (the copy names the same second each time)
+        let mut answers: Vec<Value> = (0..2).map(|_| call(&d, "record.replay", json!({}))).collect();
+        let at_once: Vec<_> = (0..3)
+            .map(|_| {
+                let d = d.clone();
+                std::thread::spawn(move || call(&d, "record.replay", json!({})))
+            })
+            .collect();
+        answers.extend(at_once.into_iter().map(|t| t.join().unwrap()));
+        let paths: Vec<String> = answers.iter().map(|r| r["result"]["path"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()).collect();
+        let distinct: std::collections::HashSet<&String> = paths.iter().collect();
+        assert_eq!(distinct.len(), 5, "{paths:?}");
+        assert!(!distinct.contains(&meant.display().to_string()), "the file already there is not the clip's");
+        assert_eq!(std::fs::read(&meant).unwrap(), b"someone's", "never touched");
+        for p in &paths {
+            assert!(cast_mux::inspect::inspect_file(Path::new(p)).is_ok_and(|i| !i.is_unfinished()), "{p}");
+        }
+        let log = log.lock().unwrap();
+        let told: Vec<&String> = log
+            .iter()
+            .filter_map(|e| match e {
+                Event::ReplaySaved { path, .. } | Event::ReplayFailed { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(!log.iter().any(|e| matches!(e, Event::ReplayFailed { .. })), "{log:?}");
+        assert_eq!(told.len(), 5, "{told:?}");
+        assert_eq!(told.iter().collect::<std::collections::HashSet<_>>().len(), 5, "never two ends of one name: {told:?}");
+        drop(log);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

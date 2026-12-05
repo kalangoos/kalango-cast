@@ -102,7 +102,9 @@ simulado) e confere cada invariante.
    - o **buffer de replay** vive na memória, dividido entre o mux (que o enche) e o gravador (que o copia): a cópia
      nunca passa pelo mux, que um disco preso pode segurar (a fila do publicador cheia); "vazio" só quando está;
    - o **clipe** ganha o nome pela memória (o da gravação e o momento) e é criado, exclusivo, no fio que o escreve:
-     com o nome ocupado (dois clipes no mesmo segundo), vai para "(2)", "(3)"…, nunca por cima de nada; é listado em
+     com o nome ocupado (dois clipes no mesmo segundo), vai para "(2)", "(3)"…, nunca por cima de nada; cada nome é
+     reservado na memória do serviço antes de tentado no disco (mesmo o de um clipe que nem chegou a criar o arquivo),
+     então nunca dois clipes vão pelo mesmo nome nem dois fins são ditos de um nome; é listado em
      `finishing` (com `clip: true` e o caminho que ganhou), como o arquivo de uma gravação: a resposta espera no máximo
      5 s, e senão diz que está terminando (`finishing: true`); `replay_saved` (com a duração) ou `replay_failed` diz
      quando acabou, com o caminho de verdade, e o `record.status` guarda como acabaram os últimos clipes (`clips`:
