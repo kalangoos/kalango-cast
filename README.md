@@ -315,7 +315,8 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   pausada) e a **Saúde da saída** (quadros/s, perdidos, codificador, taxa de bits, tamanho, CPU e GPU, e a pasta,
   `~/Vídeos` por padrão, que precisa ser sua). Em janela estreita, Programa e Prévia viram abas, as cenas viram abas
   no alto e Mixer, Fontes, Saúde e Diretor IA viram abas embaixo. Outras páginas: Gravação (a gravação ao vivo e a
-  recuperação), Pós-gravação, Áudio (medidores, mudo, ISO), Desempenho (replay), Controle (atalhos e o arquivo de
+  recuperação: o cartão diz que está procurando enquanto uma procura roda ou há outra na fila depois dela, e só
+  então o que achou; o estado é o das próprias procuras, nunca uma marca à parte), Pós-gravação, Áudio (medidores, mudo, ISO), Desempenho (replay), Controle (atalhos e o arquivo de
   configuração).
 - **A prévia não é uma imagem**: o motor ainda não manda quadros para a janela. A área diz, com o motivo real, se a
   captura está disponível, se faltam fontes ou se o serviço não está lá; durante a gravação diz o tamanho e o

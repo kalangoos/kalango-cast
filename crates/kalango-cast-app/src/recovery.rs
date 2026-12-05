@@ -41,7 +41,9 @@ pub fn rescan() {
 }
 
 /// One scan at a time: asked while one runs, it is not started; one more runs after it (bringing the person to the page
-/// when any of those asks did), never a pile of them.
+/// when any of those asks did), never a pile of them. It also says whether the card is looking ([`OneAtATime::busy`]):
+/// the scans' own state, never a flag of its own (round 36: one was cleared after the queued scan had started, and for
+/// 16 s the card said nothing was interrupted while that scan was finding the recording a crash had just torn).
 #[derive(Default)]
 struct OneAtATime {
     running: std::cell::Cell<bool>,
@@ -62,6 +64,18 @@ impl OneAtATime {
     fn done(&self) -> Option<bool> {
         self.running.set(false);
         self.again.take()
+    }
+
+    /// The scan ended: the one due after it starts (`restart`, told whether it brings the person to the page).
+    fn ended(&self, restart: impl FnOnce(bool)) {
+        if let Some(bring) = self.done() {
+            restart(bring);
+        }
+    }
+
+    /// A scan runs, or one is due after it: the card says it is looking.
+    fn busy(&self) -> bool {
+        self.running.get() || self.again.get().is_some()
     }
 }
 
@@ -561,13 +575,14 @@ pub fn page(
     // how long what goes to the keep folder stays there: told by the scan, off the GTK thread (it opens the folder, sets
     // its times and asks its filesystem: a slow network folder must never freeze the window, round 34)
     let kept_for: Rc<std::cell::Cell<recover::KeptFor>> = Rc::new(std::cell::Cell::new(recover::KeptFor::ByHand));
-    // a scan under way (the card says it is looking until it ends)
-    let scanning: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+    // one scan at a time: asked again while one runs (the page shown again and again), one more runs after it, never a
+    // pile of them; while one runs or is due, the card says it is looking
+    let one = Rc::new(OneAtATime::default());
     let win: gtk::Window = window.clone().upcast();
     let open_after: Rc<dyn Fn()> = Rc::new(open_after);
     let render: Rc<dyn Fn()> = {
         let (holder, found, kept_for, win, open_after) = (holder.clone(), found.clone(), kept_for.clone(), win.clone(), open_after.clone());
-        let scanning = scanning.clone();
+        let one = one.clone();
         let folder = folder.clone();
         Rc::new(move || {
             while let Some(c) = holder.first_child() {
@@ -590,7 +605,7 @@ pub fn page(
             let col = vbox(8);
             col.set_hexpand(true);
             // what it says is of our recordings only: the files it could not read are said apart, below them
-            let (t, s) = heading(&found, &folder.borrow(), scanning.get());
+            let (t, s) = heading(&found, &folder.borrow(), one.busy());
             let tl = wrap(&t, &["t17", "semibold"]);
             line_height(&tl, 21);
             col.append(&tl);
@@ -664,21 +679,16 @@ pub fn page(
         })
     };
     // a scan: asks the engine, then reads and finishes off the GTK thread
-    // one scan at a time: asked again while one runs (the page shown again and again), one more runs after it, never a
-    // pile of them
-    let one = Rc::new(OneAtATime::default());
     // (the scan, for itself to run once more: weak, so it does not keep itself alive)
     let scan_slot: Rc<RefCell<WeakScan>> = Rc::new(RefCell::new(std::rc::Weak::<Box<dyn Fn(bool)>>::new()));
     let scan: Rc<dyn Fn(bool)> = {
         let (found, folder, render, kept_for) = (found.clone(), folder.clone(), render.clone(), kept_for.clone());
-        let scanning = scanning.clone();
         let on_found: Rc<dyn Fn()> = Rc::new(on_found);
         let (one, scan_slot) = (one.clone(), scan_slot.clone());
         Rc::new(move |bring: bool| {
             if !one.start(bring) {
                 return;
             }
-            scanning.set(true);
             render();
             let dir = folder.borrow().clone();
             let (tx, rx) = async_channel::bounded::<(Vec<Found>, recover::KeptFor)>(1);
@@ -689,17 +699,16 @@ pub fn page(
                 let _ = tx.send_blocking((new, recover::kept_for(&dir.join(KEEP_DIR))));
             });
             let (found, render, on_found, kept_for) = (found.clone(), render.clone(), on_found.clone(), kept_for.clone());
-            let scanning = scanning.clone();
             let (one, scan_slot) = (one.clone(), scan_slot.clone());
             glib::spawn_future_local(async move {
                 let new = rx.recv().await;
-                if let Some(bring) = one.done() {
+                // the one due starts now (the card keeps saying it is looking until no scan runs or is due)
+                one.ended(|bring| {
                     let next = scan_slot.borrow().upgrade();
                     if let Some(next) = next {
                         next(bring);
                     }
-                }
-                scanning.set(false);
+                });
                 let Ok((new, kept)) = new else {
                     render();
                     return;
@@ -1332,6 +1341,7 @@ mod tests {
     #[test]
     fn one_scan_at_a_time() {
         let one = OneAtATime::default();
+        assert!(!one.busy());
         assert!(one.start(false), "the first starts");
         assert!(!one.start(false) && !one.start(true) && !one.start(false), "the others wait");
         assert_eq!(one.done(), Some(true), "one more, bringing the person there");
@@ -1340,6 +1350,30 @@ mod tests {
         assert!(one.start(false));
         assert!(!one.start(false));
         assert_eq!(one.done(), Some(false));
+    }
+
+    /// The card says it is looking while a scan runs or one is due after it, and only then (round 36: a flag of its own
+    /// was cleared after the queued scan had started, and the card said "no interrupted recording" while that scan was
+    /// finding the one a crash had just torn).
+    #[test]
+    fn the_card_looks_until_no_scan_runs_or_is_due() {
+        let one = OneAtATime::default();
+        assert!(one.start(false));
+        assert!(one.busy());
+        assert!(!one.start(true), "asked again meanwhile: due after it");
+        assert!(one.busy());
+        let mut restarted = None;
+        one.ended(|bring| {
+            restarted = Some(bring);
+            assert!(one.start(bring), "the one due starts");
+        });
+        assert_eq!(restarted, Some(true));
+        assert!(one.busy(), "the queued scan runs: still looking");
+        assert!(!one.start(false) && !one.start(false), "two more asks: one is due");
+        one.ended(|bring| assert!(one.start(bring)));
+        assert!(one.busy());
+        one.ended(|_| panic!("nothing more is due"));
+        assert!(!one.busy(), "done: what it found is said");
     }
 
     /// A file written a moment ago is left alone (someone may still be writing it, without the lock: an older engine).
