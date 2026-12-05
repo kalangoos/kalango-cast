@@ -358,8 +358,10 @@ fn agent_captions_at(bin: &Path, now: Instant) -> AgentCaptions {
     let found = file_marks(bin, &[CONFIDENCE_MARK, CAPABILITIES_MARK]);
     let capabilities = found[1]
         .then(|| {
-            run_within(
+            // (never more: a model starting meanwhile — "· " on its error output — is no reason to wait 150 s for a list)
+            run_watched(
                 closing_inherited(std::process::Command::new(bin).args(["--json", "capacidades"]).stdin(std::process::Stdio::null())),
+                CAPABILITIES_WITHIN,
                 CAPABILITIES_WITHIN,
             )
             .ok()
@@ -3064,6 +3066,24 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls.get(), 2, "no third try");
+    }
+
+    /// `capacidades` is asked within [`CAPABILITIES_WITHIN`], and never more: one that writes "· " on its error output
+    /// (a model starting) is still given up on at 10 s, not the 150 s a piece of speech gets while the model loads.
+    #[test]
+    fn capabilities_never_get_the_time_of_a_model_starting() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-caps-cold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agente");
+        cast_core::fork::write_program(&bin, "#!/bin/sh\n# kalango-agente:comando:capacidades\necho '· starting the voice model…' >&2\nsleep 30\n")
+            .unwrap();
+        let t0 = Instant::now();
+        let caps = agent_captions_at(&bin, t0);
+        let took = t0.elapsed();
+        assert!(took >= CAPABILITIES_WITHIN && took < CAPABILITIES_WITHIN + Duration::from_secs(3), "{took:?}");
+        assert!(!caps.languages.iter().any(|l| l == "es"), "not answered: what the marks say");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The limit is the limit, however the program ends: one that answers and exits leaving a child holding its output
