@@ -1,0 +1,65 @@
+# O tempo do gravador (cast-mux `Writer`, o mux, a taxa de quadros)
+
+O modelo que toda correção de gravação e recuperação segue. Um caso que o contrarie é um defeito do código ou deste
+texto, nunca uma exceção. O teste `crates/cast-mux/tests/writer_recovery.rs` simula as classes abaixo (relógio
+simulado) e confere cada invariante.
+
+## Tempos
+
+- **Tempo de mídia**: o relógio da gravação com as pausas descontadas (`Pauses::media_ns`). Um quadro recebe o seu na
+  captura (`received_ns`); o som conta amostras. As amostras levam só esse tempo, nunca o relógio de parede do mux.
+- **"Agora" do gravador**: até onde o tempo de mídia já foi, sabido por dois caminhos:
+  - o **tique** (`Writer::tick`): o mux o dá só quando a fila esvaziou de verdade (`recv_timeout` esgotou: nada veio
+    em 250 ms, nada espera). O "agora" é o tempo de mídia da captura naquele instante (`media_now`; nenhum durante a
+    pausa). Nunca antes de uma mensagem que espera na fila;
+  - o **som**: cada pacote leva o "agora" até onde o som foi desde que o quadro na tela chegou (o avanço dele, então o
+    atraso do som não importa).
+- O "agora" pode passar do próximo quadro (um quadro ainda no codificador, o mux atrás do disco). Por isso nada do que
+  ele decide é definitivo (abaixo).
+
+## Invariantes do arquivo
+
+1. **Cada quadro no seu tempo**: o primeiro em 0 (a tela está lá desde o começo), cada um dos outros no seu pts, cada
+   um dura até o seguinte. Nenhuma duração 0, nenhum buraco que a fonte não teve, nenhum quadro empurrado para depois
+   de um palpite.
+2. **Som contínuo**: cada pacote começa onde o anterior acabou; o som que começa tarde vem precedido de silêncio desde
+   0 (pacotes CELT de 1 byte), para começar com a gravação.
+3. **O que foi publicado não muda**, exceto **4 bytes**: a duração do último quadro no disco quando nada veio depois
+   dele (a tela parada). Ela é **provisória**: o "agora" a estica; o próximo quadro a reescreve no lugar para terminar
+   exatamente no pts dele (encolhe se o "agora" passou dele, cresce se ele veio depois), antes de qualquer fragmento
+   seguinte (com `sync`, confirmada antes dele). Os 4 bytes vão num só `pwrite`: uma queda do programa não os rasga.
+   Numa queda de energia bem no meio dessa escrita, com os 4 bytes cruzando um setor, a duração lida misturaria a velha
+   e a nova; o pior caso é ela passar do fragmento seguinte, que então não confere o tempo: a recuperação termina o
+   arquivo antes dele e guarda o resto inteiro na `.cauda` (nada é apagado).
+4. **Cortes de fragmento**: no keyframe, quando o que espera passa de ½ fragmento (os keyframes vêm a cada 2 s de
+   mídia: em geral cada fragmento tem 2 s; depois de um corte fora deles, o keyframe seguinte realinha). Fora disso,
+   só quando:
+   - o quadro na tela está lá há ½ fragmento: vai para o disco (esticável, item 3);
+   - o vídeo espera há 1¼ fragmento sem keyframe (fonte lenta, codificador que não deu keyframe, um corte fora do
+     keyframe antes);
+   - o som espera 1 fragmento com a imagem já no disco ou sem vídeo, ou 1¼ com quadros esperando (assim ele nunca corta
+     antes do keyframe numa tela que se move);
+   - 48 MB pendentes, ou 60 000 amostras.
+5. O índice de cada fragmento vai como `free`, os dados, `fdatasync`, e só então vira `moof`. A recuperação aceita o
+   último fragmento ainda `free` se os dados dele conferem.
+
+## Perda numa queda
+
+Por trilha, o que estava pendente mais a fila do mux. Pelos cortes do item 4, cada trilha (o vídeo, cada som) perde
+**no máximo 1¼ fragmento e um tique: uns 3 s**, enquanto o disco acompanha. Um disco que trava mais que isso (um
+`fdatasync` de vários segundos) soma a sua trava; a fila do mux (512 mensagens) segura uns 4 s antes de jogar quadros
+fora. Isso vale numa queda do programa (o que foi escrito está no cache do sistema). Numa queda de energia, vale para o
+que o `fdatasync` já confirmou.
+
+## A taxa de quadros (`cast_core::rate::Rate`)
+
+Uma fonte pode mandar mais quadros que a taxa da gravação (60 q/s para 30), ou mandar por dano (o niri só manda quando
+a tela muda). A taxa escolhe:
+
+- uma **grade fixa** de intervalo I = 1/taxa, presa ao primeiro quadro; um quadro entra se chega até 30% de I antes do
+  seu lugar (oscilação de até 25% nunca perde quadro de uma fonte na taxa ou abaixo dela); o próximo lugar é o maior
+  entre o lugar + I e o quadro + 0,7 I (um quadro atrasado não abre espaço para uma rajada; uma fonte que parou e volta
+  recomeça a grade);
+- um quadro **adiantado não é jogado fora**: fica **retido** (o buffer não volta ao compositor) até o seu lugar; se
+  outro chega antes, o mais novo toma o lugar dele; no lugar, o retido entra com o tempo do lugar. Assim **o último
+  estado de uma mudança sempre entra**, no máximo um intervalo depois (uma tecla, um slide, e a tela parada em seguida).
