@@ -4,7 +4,7 @@
 # their voices, levels, rooms and noise; and muffled). Columns: language, said|made, how, the answer, speech_ms,
 # sure_ms, voice_ms, boosted. A said one is a caption ("+1": the phrase with one word the model put by it); a made one
 # (muffled, the detector unsure of over 0.4 s of it) is not.
-# Left out: said, the detector sure of none of it: 7; said, the detector unsure of more than its share: 9; muffled, heard surely: 227 (each a documented limit).
+# Left out: said, the detector sure of none of it: 7; said, the detector unsure of more than its share: 7; muffled, heard surely: 227 (each a documented limit).
 pt	said	clear_m12 r1 s100	Obrigados.	896	768	896	0
 pt	said	clear_m12 r1 s125	Obrigado.	608	544	608	0
 pt	said	clear_m12 r2 s100	Obrigado, obrigado.	1536	1440	1568	0
@@ -744,6 +744,7 @@ en	said	r18 emma s135 L26 rv nz	Bye.	448	320	512	1
 en	said	r18 emma s07 L8	Bye, bye.	1216	1152	1216	0
 en	said	r18 emma s10 L16	Bye bye.	736	704	768	1
 en	said	r18 emma s135 L26 nz	Bye bye.	544	480	544	1
+en	said	r18 emma s15 L8 rv	Bye bye.	544	352	672	0
 en	said	r18 emma s07 L16 +1	The thanks for watching.	1888	1856	1888	1
 en	said	r18 emma s10 L26 nz	Thanks for watching.	1184	1152	1216	1
 en	said	r18 emma s135 L8	Thanks for watching.	832	800	832	0
@@ -796,6 +797,7 @@ en	said	r18 sarah s10 L16 rv	Thank you.	704	608	768	1
 en	said	r18 sarah s135 L26 nz	Thank you.	480	448	480	1
 en	said	r18 sarah s15 L8	Thank you.	480	416	480	0
 en	said	r18 sarah s07 L16	Bye, bye, bye.	1440	1408	1440	1
+en	said	r18 sarah s10 L26 rv nz	Bye, bye, bye.	832	640	992	1
 en	said	r18 sarah s135 L8	Bye, bye, bye.	672	576	672	0
 en	said	r18 sarah s07 L16 +1	And thank you for watching.	1824	1760	1824	1
 en	said	r18 sarah s10 L26 nz	Thank you for watching.	1152	1088	1152	1

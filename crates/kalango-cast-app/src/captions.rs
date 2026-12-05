@@ -94,6 +94,10 @@ const PHRASE_PAUSE_MS: u32 = 1250;
 /// Of a phrase said clearly the detector is sure of all of its voice but this much (its ramp at the start and the end:
 /// most of a one-syllable word)…
 const SURE_RAMP_MS: u32 = 250;
+/// …and this much more for each pause between the repetitions of a phrase said over and over (the detector dips there:
+/// "Thank you, thank you." said clearly, 1.22 s with 288 ms unsure; "Bye bye." at 1.5x, 320 of 672; the most a pause
+/// took, measured over every speed, was 70 ms past the ramp)…
+const PAUSE_RAMP_MS: u32 = 100;
 /// …or this share of it, in percent, when that is more (the pauses between the repetitions of a long phrase: "Thanks, thanks, thanks." slowly, 15% unsure).
 const UNSURE_SHARE: u32 = 18;
 /// An answer of this many words or fewer that cannot fill the speech heard ([`Hearing::outlasts`]) is not what was said
@@ -539,12 +543,17 @@ fn stock_phrase(t: &str) -> bool {
 /// and a phrase said over and over once ("Thank you, thank you.", "Gracias, gracias, gracias.", "Muito obrigado, muito
 /// obrigado.").
 fn stock_form(t: &str) -> String {
+    stock_parts(t).0
+}
+
+/// [`stock_form`], and how many times the phrase is said ("Muito obrigado, muito obrigado." 2, "Bye, bye, bye." 3).
+fn stock_parts(t: &str) -> (String, u32) {
     let words: Vec<String> = words_of(t).into_iter().map(|w| FOLDED.iter().find(|(f, _)| *f == w).map_or(w, |(_, to)| (*to).to_string())).collect();
     let plain: Vec<&String> = words.iter().filter(|w| !STRONGER.contains(&w.as_str())).collect();
     let plain = if plain.is_empty() { words.iter().collect() } else { plain };
     // the shortest run of words the whole is that run over and over
     let unit = (1..=plain.len()).find(|n| plain.len() % n == 0 && plain.chunks(*n).all(|c| c == &plain[..*n])).unwrap_or(plain.len());
-    plain[..unit].iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" ")
+    (plain[..unit].iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" "), (plain.len() / unit.max(1)) as u32)
 }
 
 /// A stock phrase over and over with one more word the model put among it ("Uh, thanks, thanks, thanks.", "Thanks,
@@ -647,12 +656,13 @@ impl Hearing {
     }
 
     /// The words of `text` said clearly ("Obrigado.", "Thank you, thank you.", "Gracias, gracias, gracias." alone): a
-    /// voice that fits them ([`Hearing::fits`]), and the detector sure of all of it but its ramp ([`SURE_RAMP_MS`]) or
-    /// [`UNSURE_SHARE`] of it. What the model makes a stock phrase out of is a voice the detector is not sure of
+    /// voice that fits them ([`Hearing::fits`]), and the detector sure of all of it but its ramp ([`SURE_RAMP_MS`], and
+    /// [`PAUSE_RAMP_MS`] for each pause between repetitions) or [`UNSURE_SHARE`] of it. What the model makes a stock phrase out of is a voice the detector is not sure of
     /// (through a wall, muffled, vocoded), one too long for it (a crowd, music, a sentence it did not make out), or one
     /// too short (a chime).
     pub fn says_clearly(&self, text: &str) -> bool {
-        let unsure = SURE_RAMP_MS.max(self.voice_ms * UNSURE_SHARE / 100);
+        let pauses = stock_parts(text).1.saturating_sub(1);
+        let unsure = (SURE_RAMP_MS + PAUSE_RAMP_MS * pauses).max(self.voice_ms * UNSURE_SHARE / 100);
         self.voice_ms <= self.sure_ms + unsure && self.fits(text)
     }
 }
@@ -3227,6 +3237,15 @@ mod tests {
             assert!(!looks_made_up(t, h), "said: {t} {h:?}");
             assert!(looks_made_up(t, Hearing { sure_ms: h.voice_ms / 2, ..h }), "unsure: {t}");
         }
+        // a phrase said over and over: the detector dips at each pause ("Thank you, thank you." said clearly at -6 and
+        // -18 dBFS, 21 to 24% unsure — round 17 gave it, round 18 did not; "Bye bye." at 1.5x in a room; "Bye, bye, bye."
+        // in a room with noise); a lone word is allowed no pause
+        for (t, voice, sure) in
+            [("Thank you, thank you.", 1216, 928), ("Thank you, thank you.", 1152, 896), ("Bye bye.", 672, 352), ("Bye, bye, bye.", 992, 640)]
+        {
+            assert!(!looks_made_up(t, heard(voice, sure)), "said: {t}");
+        }
+        assert!(looks_made_up("Thank you.", heard(1216, 928)), "one phrase, no pause: 288 ms unsure is too much");
         // and a word over and over that is not a stock phrase still is not a caption
         for t in ["O, o, o, o.", "Uh, uh, uh, uh, ah", "Sir, sir, sir, thanks."] {
             assert!(looks_made_up(t, heard(1600, 1504)), "{t}");
