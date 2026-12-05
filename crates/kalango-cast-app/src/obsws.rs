@@ -289,11 +289,14 @@ pub struct Server {
     stop: Arc<AtomicBool>,
     accept: Option<std::thread::JoinHandle<()>>,
     port: u16,
+    /// The address it listens on (127.0.0.1, or 0.0.0.0 with the local network allowed).
+    #[cfg(test)]
+    ip: IpAddr,
 }
 
-/// The port our own server stopped listening on last, and when: only a start on that port, just after, waits for it
+/// The ports our own servers stopped listening on lately, and when: only a start on that port, just after, waits for it
 /// ([`start`]).
-static LAST_CLOSED: std::sync::Mutex<Option<(u16, std::time::Instant)>> = std::sync::Mutex::new(None);
+static LAST_CLOSED: std::sync::Mutex<Vec<(u16, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
 impl Server {
     /// The port it listens on (the one the system gave, when started on port 0).
@@ -310,7 +313,10 @@ impl Server {
             // a program another thread was starting at that moment had a copy of the listening socket from its fork
             // until its exec: once no start is in flight, none holds it (the port is really free)
             drop(cast_core::fork::no_start_in_flight());
-            *LAST_CLOSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((self.port, std::time::Instant::now()));
+            let mut closed = LAST_CLOSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // (the recent ones only: a few seconds' worth matters)
+            closed.retain(|(p, at)| *p != self.port && at.elapsed() < Duration::from_secs(2));
+            closed.push((self.port, std::time::Instant::now()));
         }
     }
 }
@@ -422,7 +428,8 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
     let just_ours = LAST_CLOSED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some_and(|(port, at)| port == s.port && s.port != 0 && at.elapsed() < Duration::from_secs(2));
+        .iter()
+        .any(|(port, at)| *port == s.port && s.port != 0 && at.elapsed() < Duration::from_secs(2));
     let mut tries = 0;
     let listener = loop {
         match TcpListener::bind((bind, s.port)) {
@@ -434,6 +441,8 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
         }
     };
     let port = listener.local_addr()?.port();
+    #[cfg(test)]
+    let ip = listener.local_addr()?.ip();
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let (stop2, password, lan) = (stop.clone(), s.password.clone(), s.lan);
@@ -458,7 +467,13 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
             }
         }
     })?;
-    Ok(Server { stop, accept: Some(accept), port })
+    Ok(Server {
+        stop,
+        accept: Some(accept),
+        port,
+        #[cfg(test)]
+        ip,
+    })
 }
 
 fn random_text() -> Option<String> {
@@ -662,6 +677,32 @@ mod tests {
             let server = start(&settings, tx.clone()).unwrap_or_else(|e| panic!("the port is free again: {e}; {}", holders(settings.port)));
             drop(server);
         }
+    }
+
+    /// Only this machine unless the local network is allowed: the listening address is 127.0.0.1, and 0.0.0.0 only with
+    /// `lan`.
+    #[test]
+    fn it_listens_on_this_machine_unless_the_local_network_is_allowed() {
+        let (tx, _rx) = async_channel::unbounded();
+        let here = start(&Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false }, tx.clone()).unwrap();
+        assert_eq!(here.ip, IpAddr::from([127, 0, 0, 1]));
+        let lan = start(&Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: true }, tx).unwrap();
+        assert_eq!(lan.ip, IpAddr::from([0, 0, 0, 0]));
+    }
+
+    /// The wait for a port just freed is only for the port our own server stopped on: another port, busy, is refused at
+    /// once even right after a stop elsewhere.
+    #[test]
+    fn the_wait_is_only_for_our_own_port() {
+        let (tx, _rx) = async_channel::unbounded();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = other.local_addr().unwrap().port();
+        // our server stopped a moment ago, on another port
+        LAST_CLOSED.lock().unwrap().push((busy.wrapping_add(1).max(1024), std::time::Instant::now()));
+        let t0 = std::time::Instant::now();
+        let e = start(&Settings { enabled: true, port: busy, password: "a-password-long-enough".into(), lan: false }, tx).err().expect("busy");
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(t0.elapsed() < Duration::from_millis(200), "{:?}", t0.elapsed());
     }
 
     /// Stopping waits while a program is being started elsewhere in this process (its fork holds a copy of the
