@@ -251,6 +251,8 @@ impl MarkerBook {
                         }
                         // the wake-ups meanwhile are this one: the list as it is now holds all they were for
                         while rx.try_recv().is_ok() {}
+                        // the list and its generation in one take: a mark between two takes would be confirmed (its
+                        // generation said written) without being in the list written
                         let (generation, list) = {
                             let b = lock(&state);
                             (b.generation, b.list.clone())
@@ -2988,6 +2990,17 @@ mod tests {
         let at_end = labels(&path);
         assert_eq!(at_end.len(), 2 + 8 * 25 + 2);
         assert_eq!(at_end[at_end.len() - 2..], ["unsaved-1", "unsaved-2"]);
+        // the end waits for the newest list itself, never one before it (round 37: a mutant that waited for the
+        // generation before the newest survived): with the disk holding the writer, the end does not end
+        assert!(book.push(mark(502.0, "last")).unwrap().is_some());
+        book.stuck.store(true, Ordering::SeqCst);
+        let b2 = book.clone();
+        let ending = std::thread::spawn(move || b2.flush());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!ending.is_finished(), "the end came before the newest list was written");
+        book.stuck.store(false, Ordering::SeqCst);
+        ending.join().unwrap();
+        assert_eq!(labels(&path).last().map(String::as_str), Some("last"), "on disk when the end comes");
         for t in 0..8 {
             for k in 0..25 {
                 assert!(on_disk.contains(&format!("{t}-{k}")), "{t}-{k} lost");
