@@ -3932,6 +3932,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A clip's events carry its id on the wire, as the window reads them (round 37: the id is what names the clip).
+    #[test]
+    fn a_clips_events_carry_its_id() {
+        let saved = event_json(&Event::ReplaySaved { clip: 7, path: "/v/a · replay (2).mp4".into(), duration_ms: 6000 });
+        assert_eq!(
+            (saved["type"].clone(), saved["id"].clone(), saved["path"].clone()),
+            (json!("replay_saved"), json!(7), json!("/v/a · replay (2).mp4"))
+        );
+        assert_eq!(saved["duration_s"], json!(6.0));
+        let failed = event_json(&Event::ReplayFailed { clip: 8, path: "/v/b.mp4".into(), error: "x".into() });
+        assert_eq!((failed["type"].clone(), failed["id"].clone(), failed["error"].clone()), (json!("replay_failed"), json!(8), json!("x")));
+    }
+
     /// A clip is named by its id, whatever name it ends up with (round 37: the answer named it by the name it was to
     /// have, it was renamed on its thread, and the window, matching by path, never heard how it ended): the answer, the
     /// list of what is being finished, the event and the status's list of ends all carry the same id; the path is only

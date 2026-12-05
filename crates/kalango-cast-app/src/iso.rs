@@ -56,12 +56,17 @@ pub struct Clip {
 pub fn save_replay() -> Result<Clip, String> {
     let socket = crate::client::default_socket().ok_or_else(|| tr("not connected to the service").to_string())?;
     let v = crate::client::call(&socket, "record.replay", json!({}), std::time::Duration::from_secs(60)).map_err(|e| e.message())?;
-    Ok(Clip {
+    Ok(clip_of(&v))
+}
+
+/// The clip a `record.replay` answer names.
+fn clip_of(v: &Value) -> Clip {
+    Clip {
         id: v["id"].as_u64(),
         path: v.get("path").and_then(Value::as_str).unwrap_or_default().to_string(),
         finishing: v["finishing"] == json!(true),
         duration_s: v["duration_s"].as_f64(),
-    })
+    }
 }
 
 /// Whether the clip `id` / `path` is the one named (`other_id`, `other_path`): by the ids when both have one (a clip
@@ -501,6 +506,10 @@ mod tests {
     /// (the newest word of that path), and nothing at all of a clip the service does not know.
     #[test]
     fn a_clip_is_judged_by_the_services_word_never_its_file() {
+        // the answer names it by its id (and where it is, as of then)
+        let answered = clip_of(&json!({"id": 7, "path": "/v/a · replay.mp4", "finishing": true}));
+        assert_eq!(answered, Clip { id: Some(7), path: "/v/a · replay.mp4".into(), finishing: true, duration_s: None });
+        assert_eq!(clip_of(&json!({"path": "/v/b.mp4", "duration_s": 6.0})).id, None, "an older service gives none");
         // a service that gives no ids: the path names the clip
         let path = "/v/a · replay 00-01-00.mp4";
         let listed = json!({"recording": true, "finishing": [{"path": path, "clip": true}]});
