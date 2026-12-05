@@ -481,24 +481,25 @@ mod tests {
     #[test]
     #[ignore = "needs a display (headless: xvfb-run -a)"]
     fn f9_is_the_replay_button() {
-        gtk::init().expect("a display (run it under xvfb-run -a)");
-        let flag = gtk::Button::new();
-        let replay = crate::iso::ReplayControls::new();
-        let clicks = Rc::new(std::cell::Cell::new(0));
-        {
-            let clicks = clicks.clone();
-            replay.button.connect_clicked(move |_| clicks.set(clicks.get() + 1));
-        }
-        flag.set_sensitive(true);
-        assert!(replay_key(&flag, &replay));
-        assert_eq!(clicks.get(), 1);
-        replay.button.set_sensitive(false);
-        assert!(replay_key(&flag, &replay));
-        assert_eq!(clicks.get(), 1, "one being asked: not again");
-        replay.button.set_sensitive(true);
-        flag.set_sensitive(false);
-        assert!(!replay_key(&flag, &replay));
-        assert_eq!(clicks.get(), 1, "nothing records");
+        crate::on_gtk(|| {
+            let flag = gtk::Button::new();
+            let replay = crate::iso::ReplayControls::new();
+            let clicks = Rc::new(std::cell::Cell::new(0));
+            {
+                let clicks = clicks.clone();
+                replay.button.connect_clicked(move |_| clicks.set(clicks.get() + 1));
+            }
+            flag.set_sensitive(true);
+            assert!(replay_key(&flag, &replay));
+            assert_eq!(clicks.get(), 1);
+            replay.button.set_sensitive(false);
+            assert!(replay_key(&flag, &replay));
+            assert_eq!(clicks.get(), 1, "one being asked: not again");
+            replay.button.set_sensitive(true);
+            flag.set_sensitive(false);
+            assert!(!replay_key(&flag, &replay));
+            assert_eq!(clicks.get(), 1, "nothing records");
+        });
     }
 
     fn base() -> Choices {

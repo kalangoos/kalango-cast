@@ -1839,44 +1839,45 @@ mod tests {
     #[test]
     #[ignore = "needs a display (headless: xvfb-run -a)"]
     fn the_dialog_buttons_follow_the_model() {
-        gtk::init().expect("a display (run it under xvfb-run -a)");
-        let dialog = gtk::Window::new();
-        let (deny, allow) = (gtk::Button::new(), allow_widget());
-        let row = hbox(0);
-        row.append(&deny);
-        row.append(&allow);
-        dialog.set_child(Some(&row));
-        let enter = Cell::new(false);
-        let focus_is_allow = || gtk::prelude::RootExt::focus(&dialog).as_ref() == Some(allow.upcast_ref::<gtk::Widget>());
-        // the first second, whoever asked
-        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: true, allow_is_default: false }, &enter);
-        assert!(!allow.is_sensitive() && deny.is_sensitive());
-        assert!(!enter.get() && !focus_is_allow());
-        // another program's request after the second: "Allow" can be clicked, Enter never allows
-        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: false }, &enter);
-        assert!(allow.is_sensitive());
-        assert!(!enter.get() && !focus_is_allow());
-        // our own start after the second: Enter allows, and the focus is on "Allow"
-        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: true }, &enter);
-        assert!(enter.get() && focus_is_allow());
-        // an answer on its way: nothing can be pressed, and Enter is nobody's
-        apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: false, allow_is_default: false }, &enter);
-        assert!(!allow.is_sensitive() && !deny.is_sensitive());
-        assert!(!enter.get());
-        // "Allow" cannot be pressed from outside: it is not a button, has no button role, and activating it (what the
-        // accessibility bus's "click" does to a button) does nothing
-        let pressed = Rc::new(Cell::new(false));
-        let p2 = pressed.clone();
-        on_real_press(&allow, move || p2.set(true));
-        allow.set_sensitive(true);
-        assert!(!allow.is::<gtk::Button>());
-        assert_ne!(allow.accessible_role(), gtk::AccessibleRole::Button);
-        assert!(!allow.activate(), "nothing to activate");
-        assert!(!pressed.get());
-        assert!(allow.is_focusable(), "Tab reaches it");
-        dialog.destroy();
-        // (one test: GTK is started once per process, on one thread)
-        the_facts_stay_in_view();
+        crate::on_gtk(|| {
+            let dialog = gtk::Window::new();
+            let (deny, allow) = (gtk::Button::new(), allow_widget());
+            let row = hbox(0);
+            row.append(&deny);
+            row.append(&allow);
+            dialog.set_child(Some(&row));
+            let enter = Cell::new(false);
+            let focus_is_allow = || gtk::prelude::RootExt::focus(&dialog).as_ref() == Some(allow.upcast_ref::<gtk::Widget>());
+            // the first second, whoever asked
+            apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: true, allow_is_default: false }, &enter);
+            assert!(!allow.is_sensitive() && deny.is_sensitive());
+            assert!(!enter.get() && !focus_is_allow());
+            // another program's request after the second: "Allow" can be clicked, Enter never allows
+            apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: false }, &enter);
+            assert!(allow.is_sensitive());
+            assert!(!enter.get() && !focus_is_allow());
+            // our own start after the second: Enter allows, and the focus is on "Allow"
+            apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: true }, &enter);
+            assert!(enter.get() && focus_is_allow());
+            // an answer on its way: nothing can be pressed, and Enter is nobody's
+            apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: false, allow_is_default: false }, &enter);
+            assert!(!allow.is_sensitive() && !deny.is_sensitive());
+            assert!(!enter.get());
+            // "Allow" cannot be pressed from outside: it is not a button, has no button role, and activating it (what the
+            // accessibility bus's "click" does to a button) does nothing
+            let pressed = Rc::new(Cell::new(false));
+            let p2 = pressed.clone();
+            on_real_press(&allow, move || p2.set(true));
+            allow.set_sensitive(true);
+            assert!(!allow.is::<gtk::Button>());
+            assert_ne!(allow.accessible_role(), gtk::AccessibleRole::Button);
+            assert!(!allow.activate(), "nothing to activate");
+            assert!(!pressed.get());
+            assert!(allow.is_focusable(), "Tab reaches it");
+            dialog.destroy();
+            // (one test: GTK is started once per process, on one thread)
+            the_facts_stay_in_view();
+        });
     }
 
     /// The real consent dialog, laid out and drawn, with the longest request a program can make (the round-4 critic's:
