@@ -239,7 +239,7 @@ const CAPABILITIES_RETRY_MOST: Duration = Duration::from_secs(600);
 /// how long the wait after that one is.
 #[derive(Clone)]
 struct Known {
-    file: (PathBuf, std::time::SystemTime, u64),
+    file: FileKey,
     captions: AgentCaptions,
     retry: Option<(Instant, Duration)>,
 }
@@ -264,10 +264,13 @@ fn basic_captions() -> AgentCaptions {
     AgentCaptions { says_how_sure: false, languages: ALWAYS_TRANSCRIBED.iter().map(|l| l.to_string()).collect() }
 }
 
-/// A file as the cache knows it: its path, when it changed and its length.
-fn file_key(bin: &Path) -> Option<(PathBuf, std::time::SystemTime, u64)> {
+/// A file as the cache knows it: its path, when it changed, its length and its inode (another file renamed over it, even
+/// with the same time and length, is another one).
+type FileKey = (PathBuf, std::time::SystemTime, u64, u64);
+fn file_key(bin: &Path) -> Option<FileKey> {
+    use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(bin).ok()?;
-    Some((bin.to_path_buf(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len()))
+    Some((bin.to_path_buf(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), meta.ino()))
 }
 
 /// Which of `want` the file at `bin` holds (read in pieces of 1 MiB; nothing when it is not a plain file).
@@ -2294,9 +2297,11 @@ pub fn page() -> gtk::Box {
         es_note.set_visible(false);
         right.append(&es_note);
         let (es, note) = (es.downgrade(), es_note.downgrade());
+        let (picked, buttons) = (Rc::downgrade(&language), lang_btns.iter().map(|b| b.downgrade()).collect::<Vec<_>>());
         glib::spawn_future_local(async move {
-            // looked at again every 20 s while off: a kalango-agente installed or updated meanwhile, or one whose
-            // `capacidades` did not answer at first ([`agent_captions`] asks it again when its wait is over)
+            // looked at again every 20 s, on or off: a kalango-agente installed, updated or swapped meanwhile (asked again
+            // only when its file changed: [`agent_captions`] keeps what a file said), or one whose `capacidades` did not
+            // answer at first (asked again when its wait is over)
             loop {
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
@@ -2307,8 +2312,17 @@ pub fn page() -> gtk::Box {
                 es.set_sensitive(yes);
                 es.set_tooltip_text((!yes).then_some(tr("This kalango-agente does not transcribe in Spanish: update it.")));
                 note.set_visible(!yes);
-                if yes {
-                    return;
+                // Spanish picked and gone: back to Portuguese (never captions asked in a language it does not write)
+                if let Some(picked) = picked.upgrade().filter(|p| !yes && *p.borrow() == "es") {
+                    *picked.borrow_mut() = String::from("pt");
+                    let now = picked.borrow().clone();
+                    for b in buttons.iter().filter_map(|b| b.upgrade()) {
+                        if b.widget_name() == now.as_str() {
+                            b.add_css_class("on");
+                        } else {
+                            b.remove_css_class("on");
+                        }
+                    }
                 }
                 drop((es, note));
                 glib::timeout_future_seconds(SPANISH_LOOK_EVERY_S).await;
@@ -2818,6 +2832,20 @@ mod tests {
             agent("atualizado", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]");
             spin(4.0);
             assert!(es.is_sensitive(), "looked at again: on");
+            // Spanish picked, then the file swapped for one without Spanish — renamed over it with the same length and
+            // time, so only its inode tells it is another: the page looks again, turns it off and goes back to Portuguese
+            es.downcast_ref::<gtk::Button>().unwrap().emit_clicked();
+            assert!(es.has_css_class("on"));
+            let other = agent("trocado", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"xx\"]");
+            let meta = std::fs::metadata(&updated).unwrap();
+            assert_eq!(std::fs::metadata(&other).unwrap().len(), meta.len(), "the same length");
+            std::fs::File::options().write(true).open(&other).unwrap().set_modified(meta.modified().unwrap()).unwrap();
+            std::fs::rename(&other, &updated).unwrap();
+            spin(4.0);
+            assert!(!es.is_sensitive(), "swapped for one without Spanish: off");
+            assert!(!es.has_css_class("on"), "not picked");
+            let pt = find(page.upcast_ref(), "pt").expect("the Português button");
+            assert!(pt.has_css_class("on"), "back to Portuguese");
             drop(page);
             for (name, languages, on) in [
                 ("sem-espanhol", ",\"transcrever_idiomas\":[\"pt\",\"en\"]", false),
