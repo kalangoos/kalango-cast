@@ -3143,19 +3143,29 @@ mod tests {
         trf("The voice model took longer than {s} s for one piece", &[("s", String::new())]).split(' ').take(3).collect::<Vec<_>>().join(" ")
     }
 
-    /// The real model running on (KALANGO_CAST_RUNAWAY: a piece that makes it repeat one sound, e.g. a cello melody,
-    /// in KALANGO_CAST_LANG, pt when unset) is cut at the pace's deadline, and it writes the next piece (KALANGO_CAST_FALA,
-    /// speech in English) at once: it was not left working on the cut one. Both raw float stereo 48 kHz, 4 s.
+    /// A piece that makes the real model repeat one sound (KALANGO_CAST_RUNAWAY, raw float stereo 48 kHz; a 440 Hz
+    /// tone when unset: it made LFM3-Audio write "uh, uh," until its context was full) in KALANGO_CAST_LANG (pt when
+    /// unset) is cut — by the kalango-agente, which caps the tokens by the sound's length and says `cortada`, or by the
+    /// pace's deadline here (an older one) — within the deadline, and is never a caption; the next piece
+    /// (KALANGO_CAST_FALA, speech in English, 4 s) is written at once: nothing was left working on the cut one.
     #[test]
-    #[ignore = "needs kalango-agente, the LFM3-Audio model, KALANGO_CAST_RUNAWAY and KALANGO_CAST_FALA"]
-    fn the_real_model_running_on_is_cut_and_the_next_piece_is_written() {
+    #[ignore = "needs kalango-agente, the LFM3-Audio model and KALANGO_CAST_FALA"]
+    fn a_piece_the_real_model_would_run_on_is_cut_and_the_next_one_is_written() {
         let _alone = model_alone();
         let bin = transcriber().expect("kalango-agente");
-        let read = |var: &str| -> Vec<f32> {
-            let raw = std::fs::read(std::env::var(var).expect(var)).unwrap();
+        let read = |path: String| -> Vec<f32> {
+            let raw = std::fs::read(path).unwrap();
             raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
         };
-        let (runaway, speech) = (read("KALANGO_CAST_RUNAWAY"), read("KALANGO_CAST_FALA"));
+        let runaway = std::env::var("KALANGO_CAST_RUNAWAY").map(read).unwrap_or_else(|_| {
+            (0..RATE * PIECE_S)
+                .flat_map(|i| {
+                    let v = (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.3;
+                    [v, v]
+                })
+                .collect()
+        });
+        let speech = read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA"));
         let lang = std::env::var("KALANGO_CAST_LANG").unwrap_or_else(|_| "pt".into());
         let dir = std::env::temp_dir().join(format!("kalango-cast-runaway-{}", std::process::id()));
         let pace = std::sync::Mutex::new(Pace::new());
@@ -3166,10 +3176,18 @@ mod tests {
         let within = pace.lock().unwrap().within();
         let t0 = Instant::now();
         let r = transcribe_with(&dir, &bin, &runaway, &lang, &pace);
-        let cut = t0.elapsed();
-        eprintln!("running on: {r:?} after {cut:?} (deadline {within:?})");
-        assert!(r.is_err(), "it ran on and was cut: {r:?}");
-        assert!(cut < within + Duration::from_secs(1), "at the deadline: {cut:?}");
+        let took = t0.elapsed();
+        eprintln!("the piece that runs on: {r:?} after {took:?} (deadline {within:?})");
+        assert!(took < within + Duration::from_secs(1), "within the deadline: {took:?}");
+        let cut = match &r {
+            Err(_) => true,
+            Ok((_, _, sure)) => sure.is_some_and(|s| s.cut),
+        };
+        assert!(cut || r.as_ref().is_ok_and(|(t, _, _)| t.is_none()), "cut (by the kalango-agente or the deadline): {r:?}");
+        let unsure = Hearing { speech_ms: 4000, sure_ms: 0, voice_ms: 4000, boosted: false };
+        let mut again = vec![r.clone()].into_iter();
+        let caption = caption_of(&runaway, unsure, &lang, |_| again.next().unwrap_or_else(|| Err("no more".to_string()))).ok().and_then(|c| c.0);
+        assert_eq!(caption, None, "never a caption");
         let t1 = Instant::now();
         let (text, took, _) = transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap();
         eprintln!("next: {text:?} in {took:?}");
