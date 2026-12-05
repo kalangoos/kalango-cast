@@ -67,13 +67,25 @@ fn dev(p: &Path) -> u64 {
     std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(p).unwrap())
 }
 
+/// The folder [`another_disk`] made: removed when the binary ends, pass or fail (round 36: a failing run left it).
+static OTHER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// A folder on another disk than `than` (a memory one: /dev/shm, or the runtime folder), for the other recordings.
 fn another_disk(than: &Path) -> PathBuf {
+    extern "C" fn clean() {
+        if let Some(d) = OTHER.get() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
     let mut candidates = vec![PathBuf::from("/dev/shm")];
     candidates.extend(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
     for c in candidates {
         let d = c.join(format!("kalango-cast-mux-stuck-{}", std::process::id()));
         if std::fs::create_dir_all(&d).is_ok() && dev(&d) != dev(than) {
+            if OTHER.set(d.clone()).is_ok() {
+                // SAFETY: registers a plain function with no arguments, run once at the process's end
+                unsafe { libc::atexit(clean) };
+            }
             return d;
         }
         let _ = std::fs::remove_dir_all(&d);

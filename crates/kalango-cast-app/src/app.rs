@@ -1810,7 +1810,7 @@ mod tests {
         // Xvfb says its display number once it is ready
         let mut number = String::new();
         let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(xvfb.stdout.take().unwrap()), &mut number);
-        let scratch = std::env::temp_dir().join(format!("kalango-cast-app-{}-gtk", std::process::id()));
+        let scratch = cast_core::testing::path("kalango-cast-app-gtk");
         std::fs::create_dir_all(&scratch).unwrap();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "app::tests::the_dialog_buttons_follow_the_model", "--ignored", "--test-threads=1"])
@@ -1997,7 +1997,7 @@ mod tests {
     /// is not the person's is refused.
     #[test]
     fn the_folder_is_made_only_when_it_is_the_default() {
-        let base = std::env::temp_dir().join(format!("kalango-cast-app-{}-ready", std::process::id()));
+        let base = cast_core::testing::path("kalango-cast-app-ready");
         let _ = std::fs::remove_dir_all(&base);
         let videos = base.join("Videos");
         assert!(ready_folder(&videos, false).is_err(), "not the default: not made");
@@ -2012,7 +2012,7 @@ mod tests {
     fn a_folder_that_is_not_the_persons_is_refused_with_the_reason() {
         assert!(check_folder(std::path::Path::new("/tmp")).is_err(), "/tmp is the root's");
         assert!(check_folder(std::path::Path::new("/nonexistent/kalango-cast")).is_err());
-        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-folder", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-app-folder");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert!(check_folder(&dir).is_ok());

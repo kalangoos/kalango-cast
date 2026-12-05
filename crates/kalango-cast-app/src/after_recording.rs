@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn only_mp4_files_are_listed_newest_first() {
-        let d = std::env::temp_dir().join(format!("cast-after-{}", std::process::id()));
+        let d = cast_core::testing::path("cast-after");
         std::fs::create_dir_all(&d).unwrap();
         for (n, body) in [("a.mp4", "aa"), ("b.MP4", "bbbb"), ("notas.txt", "x")] {
             std::fs::write(d.join(n), body).unwrap();

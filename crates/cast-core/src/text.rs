@@ -217,7 +217,7 @@ mod tests {
     /// a real bash with a quote, `$(touch x)`, backticks, `;`, spaces and a newline.
     #[test]
     fn a_quoted_name_is_one_inert_word_on_one_line() {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-quote-{}", std::process::id()));
+        let dir = crate::testing::path("kalango-cast-quote");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for name in [

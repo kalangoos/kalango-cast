@@ -555,7 +555,7 @@ mod tests {
         assert!(manager_process("/usr/bin/wireplumber", 0, 0o100755, 1000, 1000));
         assert!(!manager_process("/usr/bin/wireplumber", 0, 0o100755, 1001, 1000), "another user's session manager");
         assert!(!manager_process("/tmp/wireplumber", 1000, 0o100755, 1000, 1000));
-        let dir = std::env::temp_dir().join(format!("cast-capture-{}-fake-wp", std::process::id()));
+        let dir = cast_core::testing::path("cast-capture-fake-wp");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("wireplumber");

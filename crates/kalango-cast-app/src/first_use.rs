@@ -580,7 +580,7 @@ mod tests {
     /// The profile chosen (on first use or later) is kept and read back; anything else in the file is no profile.
     #[test]
     fn the_chosen_profile_is_kept() {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-profile", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-app-profile");
         let _ = std::fs::remove_dir_all(&dir);
         let f = dir.join("kalango").join("cast").join("perfil");
         assert_eq!(read_profile(&f), None, "nothing chosen yet");

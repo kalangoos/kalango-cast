@@ -870,7 +870,7 @@ mod tests {
 
     /// A fresh scratch folder for one test.
     fn folder(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cast-recover-{name}-{}", std::process::id()));
+        let d = cast_core::testing::path(&format!("cast-recover-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1488,7 +1488,7 @@ mod tests {
 
     #[test]
     fn an_engine_that_is_not_there_writes_nothing() {
-        let missing = std::env::temp_dir().join(format!("cast-no-engine-{}.sock", std::process::id()));
+        let missing = cast_core::testing::path("cast-no-engine-.sock");
         assert_eq!(engine_state(Some(&missing)), Engine::Idle);
         assert_eq!(engine_state(None), Engine::Idle);
     }

@@ -179,7 +179,7 @@ mod tests {
     /// Only the socket we bound is removed: a file another daemon put at the same path since stays.
     #[test]
     fn only_our_own_socket_is_removed() {
-        let dir = std::env::temp_dir().join(format!("kalango-castd-{}-ours", std::process::id()));
+        let dir = cast_core::testing::path("kalango-castd-ours");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cast.sock");

@@ -470,7 +470,7 @@ mod tests {
     }
 
     fn serve(name: &str, hook_log: Arc<Mutex<Vec<String>>>) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-{name}", std::process::id()));
+        let dir = cast_core::testing::path(&format!("kalango-cast-app-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         let sock = dir.join("kalango").join("cast.sock");
         let listener = rpc::bind(&sock).unwrap();
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn a_daemon_with_a_secret_only_accepts_the_app_that_holds_it() {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-secret", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-app-secret");
         let _ = std::fs::remove_dir_all(&dir);
         let sock = dir.join("kalango").join("cast.sock");
         let listener = rpc::bind(&sock).unwrap();
@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn a_program_at_the_socket_that_is_not_the_service_gets_nothing() {
         use std::io::Read;
-        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-impostor", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-app-impostor");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("cast.sock");
@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn a_window_without_a_service_it_trusts_talks_to_nobody() {
         use std::io::Read;
-        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-untrusted", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-app-untrusted");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("cast.sock");
@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn the_probe_sends_nothing_to_another_process_at_the_socket() {
         use std::io::Read;
-        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-probe", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-app-probe");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("cast.sock");

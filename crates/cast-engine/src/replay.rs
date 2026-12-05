@@ -228,7 +228,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         const PARAMS: &[u8] =
             &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
-        let dir = std::env::temp_dir().join(format!("cast-clip-failed-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-clip-failed");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let video =
@@ -258,7 +258,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         const PARAMS: &[u8] =
             &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
-        let dir = std::env::temp_dir().join(format!("cast-clip-held-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-clip-held");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let video =
@@ -372,7 +372,7 @@ mod tests {
                 r.push_audio(0, &[0xfc, 0xff, 0xfe], pts);
             }
         }
-        let dir = std::env::temp_dir().join(format!("cast-replay-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-replay");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clip.mp4");
         let _ = std::fs::remove_file(&path);

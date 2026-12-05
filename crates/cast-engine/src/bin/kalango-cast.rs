@@ -1317,7 +1317,7 @@ mod tests {
     /// recordings folder) and refuses anything else.
     #[test]
     fn recover_finishes_a_cut_recording_anywhere() {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-cli-{}-recover", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-cli-recover");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fora da pasta.mp4");

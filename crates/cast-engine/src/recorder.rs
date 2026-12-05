@@ -2180,7 +2180,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-recorder-{name}-{}", std::process::id()));
+        let dir = cast_core::testing::path(&format!("kalango-cast-recorder-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2321,7 +2321,7 @@ mod tests {
     /// off its keyframe (round 31: a tick before each queued message pushed the picture to disk at every frame).
     #[test]
     fn the_mux_never_ticks_while_messages_come() {
-        let dir = std::env::temp_dir().join(format!("cast-mux-busy-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-mux-busy");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("busy.mp4");
@@ -2355,7 +2355,7 @@ mod tests {
     /// untested; without it a picture held 1.6 s would not be on disk).
     #[test]
     fn a_recordings_mux_puts_a_still_picture_on_disk() {
-        let dir = std::env::temp_dir().join(format!("cast-mux-still-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-mux-still");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("still.mp4");
@@ -2403,7 +2403,7 @@ mod tests {
     /// their own times, none squeezed, no hole (round 31: a slow fsync crushed 129 of 544 frames to 0 spacing).
     #[test]
     fn frames_queued_behind_a_tick_keep_their_times() {
-        let dir = std::env::temp_dir().join(format!("cast-mux-behind-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-mux-behind");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("behind.mp4");
@@ -2456,7 +2456,7 @@ mod tests {
     /// it look empty.
     #[test]
     fn the_writer_keeps_a_replay_copied_from_memory_even_when_its_disk_is_stuck() {
-        let dir = std::env::temp_dir().join(format!("cast-replay-stuck-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-replay-stuck");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mp4");
@@ -2530,7 +2530,7 @@ mod tests {
 
     #[test]
     fn each_sound_also_goes_to_its_iso_file() {
-        let dir = std::env::temp_dir().join(format!("cast-iso-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-iso");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let iso = dir.join("a · ISO microphone.mp4");
@@ -2641,7 +2641,7 @@ mod tests {
     /// recordings without end). Before, while it records, they do not.
     #[test]
     fn a_stopped_recordings_writers_count_in_their_disks_limit() {
-        let dir = std::env::temp_dir().join(format!("cast-released-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-released");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (main, iso) = (dir.join("a.mp4"), dir.join("a · ISO microphone.mp4"));
@@ -2707,7 +2707,7 @@ mod tests {
     /// second later once).
     #[test]
     fn early_sound_reaches_the_iso_file_too() {
-        let dir = std::env::temp_dir().join(format!("cast-iso-early-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-iso-early");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (main, iso) = (dir.join("a.mp4"), dir.join("a · ISO microphone.mp4"));
@@ -2761,7 +2761,7 @@ mod tests {
     type ReplacingRig = (PathBuf, Vec<u8>, PathBuf, SyncSender<MuxMsg>, JoinHandle<Result<Summary, String>>);
 
     fn replacing_rig(name: &str) -> ReplacingRig {
-        let dir = std::env::temp_dir().join(format!("cast-replace-{name}-{}", std::process::id()));
+        let dir = cast_core::testing::path(&format!("cast-replace-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mp4");
@@ -2839,7 +2839,7 @@ mod tests {
     /// no frame ever came.
     #[test]
     fn iso_files_follow_the_recording() {
-        let dir = std::env::temp_dir().join(format!("cast-replace-iso-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-replace-iso");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |name: &str, old_iso: bool, frames: u64| -> (PathBuf, PathBuf) {
@@ -2916,7 +2916,7 @@ mod tests {
     #[test]
     fn a_marker_that_cannot_be_written_says_why() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("kalango-cast-marks-ro-{}", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-marks-ro");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mp4");
@@ -2939,7 +2939,7 @@ mod tests {
     #[test]
     fn marks_at_once_never_lose_one() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("kalango-cast-marks-race-{}", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-marks-race");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mp4");
@@ -2991,7 +2991,7 @@ mod tests {
     #[test]
     fn a_mark_never_waits_on_a_stuck_disk() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("kalango-cast-marks-stuck-{}", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-marks-stuck");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mp4");
@@ -3106,7 +3106,7 @@ mod tests {
         fail_after_frames: Option<u32>,
         fail_after_packets: Option<u32>,
     ) -> (IsoRig, Arc<Counters>, Arc<Mutex<Option<String>>>) {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-recorder-{name}-{}", std::process::id()));
+        let dir = cast_core::testing::path(&format!("kalango-cast-recorder-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mp4");
         let iso = dir.join("a · ISO microphone.mp4");

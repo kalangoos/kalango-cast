@@ -3074,7 +3074,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         watch();
-        let dir = std::env::temp_dir().join(format!("kalango-cast-rpc-{}-{name}", std::process::id()));
+        let dir = cast_core::testing::path(&format!("kalango-cast-rpc-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -3642,7 +3642,7 @@ mod tests {
     #[test]
     fn no_call_waits_behind_a_replay_or_a_mark_on_a_stuck_disk() {
         let quick = Duration::from_millis(500);
-        let dir = std::env::temp_dir().join(format!("cast-rpc-replay-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-rpc-replay");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let replay = a_replay(&dir);
@@ -3710,7 +3710,7 @@ mod tests {
     /// from the writer, stop, and the end.
     #[test]
     fn nothing_touches_the_disk_with_the_daemons_lock_held() {
-        let dir = std::env::temp_dir().join(format!("cast-rpc-lockwatch-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-rpc-lockwatch");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let d2 = dir.clone();
@@ -3768,7 +3768,7 @@ mod tests {
     /// asked meanwhile answer at once; when the disk comes back both end and are told.
     #[test]
     fn every_call_keeps_its_bound_with_every_filesystem_call_stalled() {
-        let dir = std::env::temp_dir().join(format!("cast-rpc-stalled-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-rpc-stalled");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let d2 = dir.clone();
@@ -3825,7 +3825,7 @@ mod tests {
     /// the name is never touched; each end is told once, by that name, and never two of one name.
     #[test]
     fn clips_in_the_same_second_each_go_by_a_name_of_their_own() {
-        let dir = std::env::temp_dir().join(format!("cast-rpc-same-second-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-rpc-same-second");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let replay = a_replay(&dir);
@@ -3870,7 +3870,7 @@ mod tests {
     /// last clips ended (round 36: the window judged the file, and said "Saved" of one the service said was not).
     #[test]
     fn a_clip_that_fails_is_said_so_in_the_status_too() {
-        let gone = std::env::temp_dir().join(format!("cast-rpc-no-folder-{}", std::process::id())).join("x");
+        let gone = cast_core::testing::path("cast-rpc-no-folder").join("x");
         let (config, samples, _) = a_replay(&gone);
         let path = gone.join("a · replay 00-00-02.mp4");
         let fake = Fake { path: gone.join("a.mp4").display().to_string(), replay: Some((config, samples, path.clone())), ..Fake::default() };
@@ -3900,7 +3900,7 @@ mod tests {
     /// (round 36); and a recording stopped with none is told as a recording that failed.
     #[test]
     fn with_no_thread_to_finish_on_each_is_told_as_what_it_is() {
-        let dir = std::env::temp_dir().join(format!("cast-rpc-no-thread-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-rpc-no-thread");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let replay = a_replay(&dir);
