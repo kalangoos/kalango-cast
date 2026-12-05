@@ -48,6 +48,10 @@ pub fn rescan() {
 struct OneAtATime {
     running: std::cell::Cell<bool>,
     again: std::cell::Cell<Option<bool>>,
+    /// The look again the last scan asked for (a number each): only that one runs. Round 39: every scan set its own
+    /// timer and none was ever dropped, so two asks at the start (the page shown twice) kept two chains of scans going,
+    /// one right after the other, forever.
+    armed: std::cell::Cell<u64>,
 }
 
 impl OneAtATime {
@@ -71,6 +75,17 @@ impl OneAtATime {
         if let Some(bring) = self.done() {
             restart(bring);
         }
+    }
+
+    /// A scan asks to look again later: its number, which replaces any asked before.
+    fn arm(&self) -> u64 {
+        self.armed.set(self.armed.get() + 1);
+        self.armed.get()
+    }
+
+    /// Whether the look again numbered `armed` is still the one asked for (no scan asked for another since).
+    fn still_armed(&self, armed: u64) -> bool {
+        self.armed.get() == armed
     }
 
     /// A scan runs, or one is due after it: the card says it is looking. One is due only while one runs (an ask is
@@ -1000,12 +1015,18 @@ pub fn page(
                 kept_for.set(kept);
                 // what it did not judge: said, and looked at again exactly when it can be (while the card is shown, or
                 // when this scan was to bring the person here: the service came back after a crash)
+                // (only the last scan's: an earlier one's look again is dropped, even when this one needs none)
+                let armed = one.arm();
                 if let Some(wait) = new.again_in(QUIET_FOR) {
                     *again_at.borrow_mut() = at_time(wait);
                     let again = scan_slot.borrow().clone();
+                    let one = one.clone();
                     // (a recording under way after the service came back: looked at when the page is shown again)
                     let forced = bring && !new.unjudged.iter().any(|u| matches!(u, Unjudged::Busy(b) if *b != Busy::NotAnswering));
                     glib::timeout_add_local_once(wait, move || {
+                        if !one.still_armed(armed) {
+                            return;
+                        }
                         if let (Some(scan), true) = (again.upgrade(), forced || shown.upgrade().is_some_and(|r| r.is_mapped())) {
                             scan(bring);
                         }
@@ -1700,6 +1721,20 @@ mod tests {
         assert!(one.busy());
         one.ended(|_| panic!("nothing more is due"));
         assert!(!one.busy(), "done: what it found is said");
+    }
+
+    /// Only the last scan's look again runs (round 39: each scan set a timer of its own and none was dropped, so two
+    /// asks at the start kept two chains of scans going, back to back, forever).
+    #[test]
+    fn only_the_last_look_again_runs() {
+        let one = OneAtATime::default();
+        let first = one.arm();
+        let second = one.arm();
+        assert!(!one.still_armed(first), "replaced");
+        assert!(one.still_armed(second));
+        assert!(one.still_armed(second), "until another is asked for");
+        let third = one.arm();
+        assert!(!one.still_armed(second) && one.still_armed(third));
     }
 
     /// A file written a moment ago is left alone (someone may still be writing it, without the lock: an older engine).
