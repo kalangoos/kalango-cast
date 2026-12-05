@@ -239,39 +239,82 @@ fn agent_captions(bin: &Path) -> AgentCaptions {
     agent_captions_at(bin, Instant::now())
 }
 
+/// What is known of each kalango-agente file (one entry per path: a test's kalango-agente never pushes out another's).
+static KNOWN: std::sync::Mutex<Vec<Known>> = std::sync::Mutex::new(Vec::new());
+/// The files whose `capacidades` is being asked on a thread of its own ([`agent_captions_now`]).
+static ASKING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// What every kalango-agente transcribes in, and no confidence: what is assumed of one nothing is known of.
+fn basic_captions() -> AgentCaptions {
+    AgentCaptions { says_how_sure: false, languages: ALWAYS_TRANSCRIBED.iter().map(|l| l.to_string()).collect() }
+}
+
+/// A file as the cache knows it: its path, when it changed and its length.
+fn file_key(bin: &Path) -> Option<(PathBuf, std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(bin).ok()?;
+    Some((bin.to_path_buf(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len()))
+}
+
+/// Which of `want` the file at `bin` holds (read in pieces of 1 MiB; nothing when it is not a plain file).
+fn file_marks(bin: &Path, want: &[&[u8]]) -> Vec<bool> {
+    use std::io::Read as _;
+    let mut found = vec![false; want.len()];
+    if !std::fs::metadata(bin).is_ok_and(|m| m.is_file()) {
+        return found;
+    }
+    let longest = want.iter().map(|m| m.len()).max().unwrap_or(0);
+    let Ok(mut f) = std::fs::File::open(bin) else { return found };
+    let (mut chunk, mut carry) = (vec![0u8; 1 << 20], Vec::new());
+    while let Ok(n) = f.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        carry.extend_from_slice(&chunk[..n]);
+        for (i, m) in want.iter().enumerate() {
+            found[i] = found[i] || carry.windows(m.len()).any(|w| w == *m);
+        }
+        let keep = carry.len().saturating_sub(longest);
+        carry.drain(..keep);
+    }
+    found
+}
+
+/// [`agent_captions`] without ever waiting for `capacidades`: what is known of the file, or what its marks say, while
+/// `capacidades` — never asked yet, or due again after a failure — is asked on a thread of its own (once at a time per
+/// file). The caption worker reads this: a kalango-agente that hangs on `capacidades` ([`CAPABILITIES_WITHIN`]) never
+/// delays a caption.
+fn agent_captions_now(bin: &Path) -> AgentCaptions {
+    let Some(key) = file_key(bin) else { return basic_captions() };
+    let known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|k| k.file == key).cloned();
+    if let Some(k) = &known {
+        if k.retry.is_none_or(|(at, _)| Instant::now() < at) {
+            return k.captions.clone();
+        }
+    }
+    let mut asking = ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !asking.contains(&key.0) {
+        asking.push(key.0.clone());
+        let bin = bin.to_path_buf();
+        std::thread::spawn(move || {
+            agent_captions_at(&bin, Instant::now());
+            ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|p| *p != bin);
+        });
+    }
+    drop(asking);
+    known.map(|k| k.captions).unwrap_or_else(|| AgentCaptions { says_how_sure: file_marks(bin, &[CONFIDENCE_MARK])[0], ..basic_captions() })
+}
+
 /// [`agent_captions`] at the moment `now`.
 fn agent_captions_at(bin: &Path, now: Instant) -> AgentCaptions {
-    // one entry per path (a test's kalango-agente never pushes out another's)
-    static KNOWN: std::sync::Mutex<Vec<Known>> = std::sync::Mutex::new(Vec::new());
-    let basic = || AgentCaptions { says_how_sure: false, languages: ALWAYS_TRANSCRIBED.iter().map(|l| l.to_string()).collect() };
-    let Ok(meta) = std::fs::metadata(bin) else { return basic() };
-    let key = (bin.to_path_buf(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+    let basic = basic_captions;
+    let Some(key) = file_key(bin) else { return basic() };
     let before = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|k| k.file == key).cloned();
     if let Some(k) = &before {
         if k.retry.is_none_or(|(at, _)| now < at) {
             return k.captions.clone();
         }
     }
-    let marks = |want: &[&[u8]]| -> Vec<bool> {
-        use std::io::Read as _;
-        let mut found = vec![false; want.len()];
-        let longest = want.iter().map(|m| m.len()).max().unwrap_or(0);
-        let Ok(mut f) = std::fs::File::open(bin) else { return found };
-        let (mut chunk, mut carry) = (vec![0u8; 1 << 20], Vec::new());
-        while let Ok(n) = f.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            carry.extend_from_slice(&chunk[..n]);
-            for (i, m) in want.iter().enumerate() {
-                found[i] = found[i] || carry.windows(m.len()).any(|w| w == *m);
-            }
-            let keep = carry.len().saturating_sub(longest);
-            carry.drain(..keep);
-        }
-        found
-    };
-    let found = if meta.is_file() { marks(&[CONFIDENCE_MARK, CAPABILITIES_MARK]) } else { vec![false, false] };
+    let found = file_marks(bin, &[CONFIDENCE_MARK, CAPABILITIES_MARK]);
     let capabilities = found[1]
         .then(|| {
             run_within(
@@ -301,7 +344,9 @@ fn agent_captions_at(bin: &Path, now: Instant) -> AgentCaptions {
     known
 }
 
-/// Whether the kalango-agente at `bin` says how sure it was ([`agent_captions`]).
+/// Whether the kalango-agente at `bin` says how sure it was ([`agent_captions`]; the worker reads
+/// [`agent_captions_now`], which never waits).
+#[cfg(test)]
 fn says_how_sure(bin: &Path) -> bool {
     agent_captions(bin).says_how_sure
 }
@@ -838,7 +883,8 @@ pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, Str
 /// ([`says_how_sure`]).
 fn transcribe_declared(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, String> {
     let (text, took, sure) = transcribe_in(dir, bin, pcm, language)?;
-    Ok((text, took, sure.filter(|_| says_how_sure(bin))))
+    // (never waiting for `capacidades`: it is asked on a thread of its own when it must be)
+    Ok((text, took, sure.filter(|_| agent_captions_now(bin).says_how_sure)))
 }
 
 /// [`transcribe`] with the piece's private file in `dir`.
@@ -2309,6 +2355,56 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls.get(), 2, "no third try");
+    }
+
+    /// The caption worker never waits for `capacidades`: with a kalango-agente that hangs on it, what the file's marks
+    /// say comes at once, `capacidades` is asked once on a thread of its own (a second look meanwhile does not ask
+    /// again), and an answer it gives later is used.
+    #[test]
+    fn the_worker_never_waits_for_capabilities() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-caps-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, asked) = (dir.join("agente"), dir.join("asked"));
+        // the first `capacidades` hangs 3 s and then answers (Spanish); the confidence mark is in the file
+        let body = format!(
+            "#!/bin/sh\n# kalango-agente:comando:capacidades\n# kalango-agente:transcrever:confianca\necho x >> '{a}'\nsleep 3\n\
+             echo '{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}},\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]}}'\n",
+            a = asked.display()
+        );
+        cast_core::fork::write_program(&bin, body).unwrap();
+        // (on a thread of the test's own: a call that waited, or locked up, fails here instead of hanging the tests)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let b = bin.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((agent_captions_now(&b), agent_captions_now(&b)));
+        });
+        let (first, second) = rx.recv_timeout(Duration::from_millis(1500)).expect("at once, never waiting for `capacidades`");
+        assert!(first.says_how_sure && second.says_how_sure, "the mark in the file");
+        assert!(!first.languages.iter().any(|l| l == "es"), "Spanish not yet known");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !agent_captions_now(&bin).languages.iter().any(|l| l == "es") {
+            assert!(Instant::now() < end, "the answer is used when it comes");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().count(), 1, "asked once, on a thread of its own");
+        // and through the worker's own path: a piece is transcribed at once while a new kalango-agente's `capacidades`
+        // hangs
+        let slow = dir.join("lento");
+        cast_core::fork::write_program(
+            &slow,
+            "#!/bin/sh\n# kalango-agente:comando:capacidades\n# kalango-agente:transcrever:confianca\n\
+             [ \"$2\" = capacidades ] && { sleep 5; exit 1; }\ncat > /dev/null\necho '{\"texto\":\"olá\",\"confianca\":0.9}'\n",
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (pieces, s2) = (dir.join("pieces"), slow.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(transcribe_declared(&pieces, &s2, &speech(), "pt"));
+        });
+        let (text, _, sure) = rx.recv_timeout(Duration::from_secs(3)).expect("the piece at once").unwrap();
+        assert_eq!((text.as_deref(), sure.map(|s| s.mean)), (Some("olá"), Some(0.9)), "its confidence by the mark");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The page's "Español": off, with the reason shown, for a kalango-agente that does not say it transcribes in
