@@ -211,7 +211,12 @@ fn heading(found: &[Found], folder: &Path, scanning: bool, unjudged: &[Unjudged]
         ),
         // something it did not judge: what, and when it looks again (round 36: not looked at; round 37: changed a
         // moment ago)
-        Outcome::Clean if !unjudged.is_empty() => (unjudged_title(&unjudged[0]).to_string(), pending.clone().unwrap_or_default()),
+        // (reasons of different kinds: a title true of them all)
+        Outcome::Clean if !unjudged.is_empty() => {
+            let first = unjudged_title(&unjudged[0]);
+            let title = if unjudged.iter().all(|u| unjudged_title(u) == first) { first } else { tr("Not every recording has been looked at yet") };
+            (title.to_string(), pending.clone().unwrap_or_default())
+        }
         Outcome::Clean => (
             tr("At most the last piece is lost").to_string(),
             trf(
@@ -1770,6 +1775,11 @@ mod tests {
             vec![Unjudged::Changing { files: 1 }],
             vec![Unjudged::Unlooked { files: 2, why: "você não tem permissão para isso".into() }],
             vec![Unjudged::Recent { files: 1, soonest: Duration::from_secs(4) }, Unjudged::Changing { files: 2 }],
+            vec![
+                Unjudged::Recent { files: 1, soonest: Duration::from_secs(4) },
+                Unjudged::Changing { files: 1 },
+                Unjudged::Unlooked { files: 1, why: "você não tem permissão para isso".into() },
+            ],
         ];
         for unjudged in &reasons {
             for scanning in [false, true] {
@@ -1783,6 +1793,12 @@ mod tests {
                         for u in unjudged {
                             assert!(sub.contains(&unjudged_line(u, &folder.display().to_string(), "12:00:05")), "said {u:?}: {sub}");
                         }
+                    }
+                    // a title true of every reason (one kind: its own; several: none of one alone)
+                    if found.is_empty() && !scanning && !unjudged.is_empty() {
+                        let kinds: std::collections::BTreeSet<_> = unjudged.iter().map(unjudged_title).collect();
+                        let title = if kinds.len() == 1 { unjudged_title(&unjudged[0]) } else { tr("Not every recording has been looked at yet") };
+                        assert_eq!(t, title, "{unjudged:?}");
                     }
                     // a scan under way with something found already: said to be still looking (round 38)
                     let still = trf("Still looking at the recordings in {dir}…", &[("dir", folder.display().to_string())]);
