@@ -79,8 +79,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     válido. O que toca para no primeiro pedaço que não segue isso.
   - **Entrada forjada ou corrompida**: nunca trava nem fica girando (limites de tempo e memória), nunca escreve num
     arquivo que não seja provadamente nosso, nunca perde dados (tudo o que é cortado fica inteiro em
-    `.recuperação/NOME.cauda`, por 7 dias contados de quando foi para lá; nada sai por idade em vfat/exFAT nem num
-    disco cujo tipo de sistema de arquivos não dá para saber (o `statfs` falha): ali fica até ser apagado à mão; nem
+    `.recuperação/NOME.cauda`, por 7 dias contados de quando foi para lá; nada sai por idade em vfat/exFAT, num
+    disco cujo tipo de sistema de arquivos não dá para saber (o `statfs` falha) nem numa pasta cujo relógio (o do
+    servidor, num compartilhamento de rede) está a mais de 1 h do nosso: ali fica até ser apagado à mão; nem
     com o relógio ainda não sincronizado: o que foi para lá com o relógio assim leva `.sem-hora` no nome, e a idade
     dele começa quando o relógio fica certo) e nunca apaga: um arquivo nosso em que nada foi gravado ou nada toca (só o
     cabeçalho, ou o primeiro pedaço rasgado) é movido para `.recuperação/NOME.vazio`, dizendo para onde; um vazio (0

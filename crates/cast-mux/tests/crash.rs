@@ -273,6 +273,45 @@ fn an_interrupted_recording_is_finished_and_its_torn_tail_kept() {
     assert_eq!(cast_mux::recover::clean_kept(&keep, std::time::Duration::ZERO), 0);
 }
 
+/// Ages are told by the folder's clock (a kept file's change time) and counted by ours: with ours 8 days ahead of the
+/// folder's (round 33: the critic's LD_PRELOAD moved only the process's clock, and a file unmarked in a scan went in the
+/// same scan; a network share whose server is a week behind does the same to every file), nothing goes, no mark comes
+/// off, and the page says it stays until removed by hand. Within the hour of each other they work as before: the mark
+/// comes off, and what is older than its time goes.
+#[test]
+fn a_folder_whose_clock_is_not_ours_ages_nothing() {
+    use cast_mux::recover::{clean_kept, kept_for, with_clock_synced, with_wall_clock_moved, KeptFor, UNSYNCED};
+    use std::time::Duration;
+    let week = Duration::from_secs(7 * 24 * 3600);
+    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-clocks");
+    let _ = std::fs::remove_dir_all(&keep);
+    std::fs::create_dir_all(&keep).unwrap();
+    let theirs = keep.join("other.mp4.cauda");
+    std::fs::write(&theirs, b"x").unwrap();
+    let marked = keep.join(format!("marked.mp4.vazio{UNSYNCED}"));
+    std::fs::write(&marked, b"y").unwrap();
+    with_clock_synced(true, || {
+        for ahead in [8 * 24 * 3600, -(8 * 24 * 3600), 2 * 3600] {
+            with_wall_clock_moved(ahead, || {
+                assert_eq!(clean_kept(&keep, week), 0, "{ahead} s apart");
+                assert_eq!(kept_for(&keep), KeptFor::ByHand, "{ahead} s apart");
+            });
+            assert!(theirs.exists() && marked.exists(), "{ahead} s apart: something went, or a mark came off");
+        }
+        // half an hour apart: they agree; nothing is a week old, the mark comes off
+        with_wall_clock_moved(1800, || {
+            assert_eq!(clean_kept(&keep, week), 0);
+            assert_eq!(kept_for(&keep), KeptFor::Week);
+        });
+        assert!(theirs.exists() && !marked.exists() && keep.join("marked.mp4.vazio").exists());
+        // and what is older than its time goes
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(clean_kept(&keep, Duration::from_millis(1)), 2);
+        assert!(!theirs.exists() && !keep.join("marked.mp4.vazio").exists());
+    });
+    let _ = std::fs::remove_dir_all(&keep);
+}
+
 /// Kept files go a week after they were put there, and only when that age can be trusted (round 30): a file another
 /// session put there goes once a week old; one whose time is after now (a clock wrong at boot) stays; one this process
 /// put there stays, whatever the clock says.

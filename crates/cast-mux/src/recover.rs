@@ -933,7 +933,74 @@ fn set_aside(path: &Path, keep_dir: &Path, zero_length: bool, meanwhile: &mut dy
 /// recording's own time) from `keep_dir` (only regular files named `*.cauda*` or
 /// `*.vazio*` of this user).
 pub fn clean_kept(keep_dir: &Path, max_age: std::time::Duration) -> usize {
-    clean_kept_at(keep_dir, max_age, std::time::SystemTime::now())
+    let now = wall_now();
+    // an age is told by the folder's clock (a file's change time) and counted by ours: only when the two agree (a
+    // network share whose server is a week behind would make every kept file a week old at once; round 33: with only
+    // the process's clock moved 8 days ahead, a file unmarked in a scan was removed in the same scan)
+    if !clocks_agree(keep_dir, now) {
+        return 0;
+    }
+    clean_kept_at(keep_dir, max_age, now)
+}
+
+thread_local! {
+    /// For the tests: what this thread's wall clock is moved by, in seconds (only the process's view, as the critic's
+    /// LD_PRELOAD moved it: the files' times stay the filesystem's).
+    static WALL_MOVED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with this thread's wall clock moved by `secs` (the tests: a process clock that is not the folder's).
+#[doc(hidden)]
+pub fn with_wall_clock_moved<R>(secs: i64, f: impl FnOnce() -> R) -> R {
+    let before = WALL_MOVED.with(|c| c.replace(secs));
+    let r = f();
+    WALL_MOVED.with(|c| c.set(before));
+    r
+}
+
+fn wall_now() -> std::time::SystemTime {
+    let now = std::time::SystemTime::now();
+    let moved = WALL_MOVED.with(|c| c.get());
+    let by = std::time::Duration::from_secs(moved.unsigned_abs());
+    if moved >= 0 {
+        now + by
+    } else {
+        now - by
+    }
+}
+
+/// How far the folder's clock and ours may differ for ages to be told there.
+const CLOCKS_AGREE_WITHIN: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The folder's clock: the change time its filesystem gives a change made now (a network share's is its server's
+/// clock), by setting the folder's own times to now. None when it cannot be told (not a folder of ours, read-only…).
+fn folder_clock(dir: &Path) -> Option<std::time::SystemTime> {
+    let c = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: c is NUL-terminated; the fd returned (if any) is owned right away.
+    let raw = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: raw is a fresh, valid fd that nothing else owns.
+    let d = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    // SAFETY: geteuid has no preconditions.
+    if d.metadata().ok()?.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    // SAFETY: futimens on a descriptor we own; NULL sets both times to now (the filesystem's now)
+    if unsafe { libc::futimens(d.as_raw_fd(), std::ptr::null()) } != 0 {
+        return None;
+    }
+    let m = d.metadata().ok()?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::new(u64::try_from(m.ctime()).ok()?, m.ctime_nsec().clamp(0, 999_999_999) as u32))
+}
+
+/// Whether the folder's clock and ours (`now`) agree, within [`CLOCKS_AGREE_WITHIN`].
+fn clocks_agree(dir: &Path, now: std::time::SystemTime) -> bool {
+    folder_clock(dir).is_some_and(|t| {
+        let apart = t.duration_since(now).or_else(|_| now.duration_since(t)).unwrap_or(std::time::Duration::MAX);
+        apart <= CLOCKS_AGREE_WITHIN
+    })
 }
 
 /// What this process put in a keep folder (the folder's device and inode, the file's name: never reused while the
@@ -1007,13 +1074,18 @@ pub enum KeptFor {
     Week,
     /// The clock is not synchronized now: nothing goes by age until it is, and then a week from then.
     OnceTheClockIsSet,
-    /// On this disk (vfat, exFAT, one that cannot be told) no age is told: it stays until removed by hand.
+    /// On this disk (vfat, exFAT, one that cannot be told, one whose clock is not ours) no age is told: it stays until
+    /// removed by hand.
     ByHand,
 }
 
 /// How long what goes to `keep_dir` stays there (what [`clean_kept`] does with it).
 pub fn kept_for(keep_dir: &Path) -> KeptFor {
-    kept_for_with(fs_type(keep_dir), clock_synced())
+    match kept_for_with(fs_type(keep_dir), clock_synced()) {
+        // (a folder whose clock is not ours: no age is told there)
+        KeptFor::Week if !clocks_agree(keep_dir, wall_now()) => KeptFor::ByHand,
+        k => k,
+    }
 }
 
 /// [`kept_for`] with the filesystem's type and the clock's state given (the tests).
