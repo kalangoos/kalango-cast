@@ -123,7 +123,8 @@ simulado) e confere cada invariante.
      é o serviço, nunca o arquivo** (rodada 36: com o `fsync` falhando, o serviço dizia "não salvo" e a janela dizia
      "Salvo" porque o arquivo parecia inteiro): a janela segue o clipe pelo id, ouve `replay_saved`/`replay_failed` e,
      se o evento não chega nela (outra janela é a do serviço), lê o `clips` do status, e diz o fim onde ele ficou; "não
-     se sabe" só quando o serviço não diz nada dele (saiu antes, ou começou de novo e não o conhece). O botão e o F9 são o mesmo pedido, e dizem o mesmo no cartão e no aviso
+     se sabe" só quando o serviço não diz nada dele: saiu antes, ou o que responde agora é outro serviço, que não o
+     conhece (os ids nunca se repetem entre serviços, e a janela esquece o que um serviço disse quando ele vai embora). O botão e o F9 são o mesmo pedido, e dizem o mesmo no cartão e no aviso
      do alto da janela. Um clipe que falha não deixa nada que pareça salvo: sem nada gravado (vazio, ou só o
      cabeçalho, ou um pedaço de fragmento que nada lê), o arquivo some (o nosso, pela identidade) e o motivo diz isso; com
      algo que toca, vai para o lado com um nome que diz que está incompleto ("· incompleta"), nunca fica no nome do
