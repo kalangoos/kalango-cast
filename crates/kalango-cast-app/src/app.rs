@@ -193,8 +193,9 @@ fn ignored(sig: libc::c_int) -> bool {
 /// disk: never on the GTK thread.
 pub fn ready_folder(dir: &std::path::Path, create: bool) -> Result<(), String> {
     if create && !dir.exists() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| trf("The folder {dir} cannot be used: {why}", &[("dir", dir.display().to_string()), ("why", e.to_string())]))?;
+        std::fs::create_dir_all(dir).map_err(|e| {
+            trf("The folder {dir} cannot be used: {why}", &[("dir", dir.display().to_string()), ("why", cast_core::text::humane(&e.to_string()))])
+        })?;
     }
     check_folder(dir)
 }
@@ -202,8 +203,9 @@ pub fn ready_folder(dir: &std::path::Path, create: bool) -> Result<(), String> {
 /// Whether the folder exists and is the person's own (the engine refuses anything else), with the reason if not.
 pub fn check_folder(dir: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(dir)
-        .map_err(|e| trf("The folder {dir} cannot be used: {why}", &[("dir", dir.display().to_string()), ("why", e.to_string())]))?;
+    let meta = std::fs::metadata(dir).map_err(|e| {
+        trf("The folder {dir} cannot be used: {why}", &[("dir", dir.display().to_string()), ("why", cast_core::text::humane(&e.to_string()))])
+    })?;
     // SAFETY: getuid has no preconditions.
     let me = unsafe { libc::getuid() };
     if !meta.is_dir() || meta.uid() != me {
@@ -956,7 +958,7 @@ impl App {
         let m = self.model.borrow();
         let note = &self.w.replay.note;
         match &m.clip_note {
-            Some(text) if note.label() != text.as_str() => note.set_label(text),
+            Some(text) if note.label() != cast_core::text::humane(text).as_str() => note.set_label(&cast_core::text::humane(text)),
             None if !note.label().is_empty() && !note.label().starts_with('⏺') => note.set_label(""),
             _ => {}
         }
@@ -978,7 +980,7 @@ impl App {
             _ => (None, false, false),
         };
         if let Some(t) = &text {
-            w.banner_label.set_label(t);
+            w.banner_label.set_label(&cast_core::text::humane(t));
         }
         for (class, on) in [("error", error), ("done", done)] {
             if on {

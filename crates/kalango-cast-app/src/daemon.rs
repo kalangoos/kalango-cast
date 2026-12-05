@@ -309,7 +309,8 @@ impl Service {
         let mut cmd = Command::new(binary);
         cmd.arg("--socket").arg(socket);
         as_service(&mut cmd, socket);
-        let (mut child, handshake) = spawn_with_secret(&mut cmd, READY_TIMEOUT).map_err(|e| format!("{}: {e}", binary.display()))?;
+        let (mut child, handshake) =
+            spawn_with_secret(&mut cmd, READY_TIMEOUT).map_err(|e| format!("{}: {}", binary.display(), cast_core::text::humane(&e.to_string())))?;
         let (secret, owner) = handshake.map_or((None, None), |(s, o)| (Some(s), Some(o)));
         let end = Instant::now() + START_TIMEOUT;
         loop {

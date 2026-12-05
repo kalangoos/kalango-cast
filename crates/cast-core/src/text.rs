@@ -105,9 +105,113 @@ pub fn shell_quote(s: &str) -> String {
     out
 }
 
+/// The system's error `code` in plain words for the person (round 36: messages said "No space left on device (os
+/// error 28)"): ours for the usual ones; the others in the system's own words, in Portuguese when it has them.
+pub fn os_error(code: i32) -> String {
+    let ours = match code {
+        libc::ENOSPC => crate::tr("the disk is full"),
+        libc::EDQUOT => crate::tr("the disk space allowed to you is used up"),
+        libc::EIO => crate::tr("the disk failed to read or write (it may be failing, or was disconnected)"),
+        libc::EROFS => crate::tr("the disk can only be read, not written"),
+        libc::EACCES | libc::EPERM => crate::tr("you do not have permission for it"),
+        libc::ENOENT => crate::tr("the file or folder does not exist"),
+        libc::EEXIST => crate::tr("a file with that name already exists"),
+        libc::ENOTDIR => crate::tr("a part of the path is not a folder"),
+        libc::EISDIR => crate::tr("it is a folder, not a file"),
+        libc::ENAMETOOLONG => crate::tr("the name is too long"),
+        libc::EFBIG => crate::tr("the file is too large for this disk"),
+        libc::EMFILE | libc::ENFILE => crate::tr("too many files are open"),
+        libc::ENOMEM => crate::tr("there is not enough memory"),
+        libc::ETIMEDOUT => crate::tr("it took too long and was given up"),
+        libc::ESTALE => crate::tr("the network folder is no longer there"),
+        libc::ENODEV | libc::ENXIO => crate::tr("the device is not there"),
+        libc::EBUSY => crate::tr("the file or device is busy"),
+        libc::ELOOP => crate::tr("the path goes through a symbolic link where none is allowed"),
+        libc::ENOTEMPTY => crate::tr("the folder is not empty"),
+        libc::EXDEV => crate::tr("it is on another disk"),
+        libc::EPIPE | libc::ECONNRESET => crate::tr("the connection was cut"),
+        libc::ECONNREFUSED => crate::tr("nothing answered the connection"),
+        _ => "",
+    };
+    if !ours.is_empty() {
+        return ours.to_string();
+    }
+    let pt = crate::i18n::system_locale() == Some("pt_BR");
+    system_words(code, if pt { c"pt_BR.UTF-8" } else { c"C" }).or_else(|| system_words(code, c"C")).unwrap_or_else(|| code.to_string())
+}
+
+/// The system's words for error `code` in `locale` (None: that locale is not installed).
+fn system_words(code: i32, locale: &std::ffi::CStr) -> Option<String> {
+    unsafe extern "C" {
+        fn strerror_l(errnum: libc::c_int, locale: libc::locale_t) -> *mut libc::c_char;
+    }
+    // SAFETY: newlocale gets a NUL-terminated name and a null base; the object is freed below, after its only use.
+    let loc = unsafe { libc::newlocale(libc::LC_MESSAGES_MASK, locale.as_ptr(), std::ptr::null_mut()) };
+    if loc.is_null() {
+        return None;
+    }
+    // SAFETY: strerror_l returns a NUL-terminated string valid until the next call on this thread or freelocale;
+    // it is copied before either.
+    let words = unsafe {
+        let p = strerror_l(code, loc);
+        let w = (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned());
+        libc::freelocale(loc);
+        w
+    };
+    words.filter(|w| !w.is_empty())
+}
+
+/// `text` with every system error in it ("<the system's words> (os error N)", as an I/O error prints) said in plain
+/// words ([`os_error`]): for anything the person reads, whoever made it.
+pub fn humane(text: &str) -> String {
+    const MARK: &str = " (os error ";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(MARK) {
+        let after = &rest[i + MARK.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let code = after[..digits].parse::<i32>().ok().filter(|_| after[digits..].starts_with(')'));
+        let Some(code) = code else {
+            out.push_str(&rest[..i + MARK.len()]);
+            rest = after;
+            continue;
+        };
+        let before = &rest[..i];
+        // the system's words just before it (as this process printed them, or in English): ours in their place
+        let theirs = [Some(std::io::Error::from_raw_os_error(code).to_string().replace(&format!("{MARK}{code})"), "")), system_words(code, c"C")];
+        match theirs.iter().flatten().find(|w| !w.is_empty() && before.ends_with(w.as_str())) {
+            Some(w) => {
+                out.push_str(&before[..before.len() - w.len()]);
+                out.push_str(&os_error(code));
+            }
+            None => out.push_str(before),
+        }
+        rest = &after[digits + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No message says "os error N" (round 36): the system's words with it are said plainly, wherever they are in the
+    /// text (ours, or English from another process); anything else is left as it is.
+    #[test]
+    fn system_errors_are_said_in_plain_words() {
+        use std::io::Error;
+        let full = Error::from_raw_os_error(libc::ENOSPC).to_string();
+        assert!(full.contains("os error 28"), "{full}");
+        assert_eq!(humane(&format!("O clipe não foi salvo: {full}")), format!("O clipe não foi salvo: {}", os_error(libc::ENOSPC)));
+        let two = humane(&format!("{}; {}", Error::from_raw_os_error(libc::EIO), Error::from_raw_os_error(libc::EEXIST)));
+        assert_eq!(two, format!("{}; {}", os_error(libc::EIO), os_error(libc::EEXIST)));
+        assert_eq!(humane("a: No space left on device (os error 28)"), format!("a: {}", os_error(libc::ENOSPC)));
+        let odd = humane(&Error::from_raw_os_error(libc::EOPNOTSUPP).to_string());
+        assert!(!odd.contains("os error") && !odd.is_empty(), "{odd}");
+        assert_eq!(humane("a (os error x) b (os error 5"), "a (os error x) b (os error 5");
+        assert_eq!(humane("nada"), "nada");
+    }
 
     /// A quoted name is one shell word that gives back the name as it is, runs nothing, and stays on one line: tried in
     /// a real bash with a quote, `$(touch x)`, backticks, `;`, spaces and a newline.

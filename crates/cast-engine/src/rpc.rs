@@ -638,9 +638,21 @@ struct HandlerSlot {
 /// on its own (one kernel buffer each), and a few events would then fill the socket of a handler that reads them a
 /// moment later.
 fn send_line(out: &SharedOut, v: &Value) -> bool {
+    let mut v = v.clone();
+    plainly(&mut v);
     let mut line = v.to_string();
     line.push('\n');
     lock(out).write_all(line.as_bytes()).is_ok()
+}
+
+/// Every text the service says, with the system's errors in plain words (never "os error N": round 36).
+fn plainly(v: &mut Value) {
+    match v {
+        Value::String(s) if s.contains("(os error ") => *s = cast_core::text::humane(s),
+        Value::Array(a) => a.iter_mut().for_each(plainly),
+        Value::Object(o) => o.values_mut().for_each(plainly),
+        _ => {}
+    }
 }
 
 /// How long a pushed event may block on a handler that does not read before it is dropped as dead.
@@ -994,6 +1006,12 @@ impl Core {
     /// all: the app that started it sends its terminal to a log file other programs of the person can read. Returns
     /// whether the UI got the event.
     fn emit(&self, e: Event) -> bool {
+        // (what it says of a failure, in plain words: to the handler and to the terminal alike)
+        let e = match e {
+            Event::RecordingFailed { path, error } => Event::RecordingFailed { path, error: cast_core::text::humane(&error) },
+            Event::ReplayFailed { path, error } => Event::ReplayFailed { path, error: cast_core::text::humane(&error) },
+            e => e,
+        };
         let delivered = self.push_to_handler(&e);
         let consent = matches!(e, Event::ConsentRequested { .. } | Event::ConsentSuperseded { .. });
         if consent && (delivered || self.handler_only.load(Ordering::Acquire)) {
@@ -2090,7 +2108,7 @@ impl Daemon {
         let params = req.get("params").cloned().unwrap_or(json!({}));
         let result = self.call(ctx, method, &params);
         let id = id?;
-        Some(match result {
+        let mut reply = match result {
             Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}),
             Err((CONSENT_REQUIRED, msg)) if msg.contains(ID_MARK) => {
                 let mut parts = msg.splitn(3, ID_MARK);
@@ -2101,7 +2119,9 @@ impl Daemon {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": CONSENT_REQUIRED, "message": message, "data": data}})
             }
             Err((code, msg)) => error(&id, code, msg),
-        })
+        };
+        plainly(&mut reply);
+        Some(reply)
     }
 
     /// Holds a request until the person approves it, or lets it through when it was approved (once) or consent is
@@ -3841,6 +3861,16 @@ mod tests {
         let said = &st["result"]["clips"][0];
         assert_eq!((said["path"].clone(), said["saved"].clone()), (json!(shown), json!(false)), "{st}");
         assert!(said["error"].as_str().is_some_and(|e| !e.is_empty()));
+        // said in plain words everywhere (round 36: "No such file or directory (os error 2)")
+        let plain = cast_core::text::os_error(libc::ENOENT);
+        let error_of = |e: &Event| match e {
+            Event::ReplayFailed { error, .. } => Some(error.clone()),
+            _ => None,
+        };
+        let told = log.lock().unwrap().iter().find_map(error_of).unwrap();
+        for text in [r["error"]["message"].as_str().unwrap().to_string(), said["error"].as_str().unwrap().to_string(), told] {
+            assert!(text.contains(&plain) && !text.contains("os error"), "{text}");
+        }
     }
 
     /// A stopped recording whose file cannot be finished in the end is told as failed (round 35: no test said so).

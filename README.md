@@ -176,7 +176,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   programa que pediu começar ou a aprovação vencer; só o próprio programa que pediu pode trocá-lo, com
   `consent_superseded`.
 - **Indicador**: o daemon avisa início, fim e falha da gravação ao `Hook` (impresso no terminal do `kalango-castd`)
-  e à janela registrada. A falha é avisada **no momento em que o escritor a vê** (disco cheio, por exemplo), sem
+  e à janela registrada. O motivo de uma falha do sistema é dito em palavras ("o disco está cheio", "o disco falhou ao ler ou gravar…"),
+  nunca como "os error N": no que o serviço responde e avisa, no `kalango-cast` e na janela (as menos comuns, nas
+  palavras do próprio sistema, em português quando ele as tem). A falha é avisada **no momento em que o escritor a vê** (disco cheio, por exemplo), sem
   esperar um `record.stop`, e a captura de vídeo e de som é parada ali; descartar uma gravação falha no `record.start`
   seguinte não repete o aviso. **Nenhuma chamada espera o disco** (docs/GRAVADOR-TEMPO.md, item 6): o `record.stop` para a
   captura e responde o que o arquivo tem se ele termina em até 5 s, ou que está terminando no disco (`finishing: true`);

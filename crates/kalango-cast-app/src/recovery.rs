@@ -343,11 +343,14 @@ fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
         // would not finish is listed with why, never skipped silently (round 27)
         match recover::verdict(&path) {
             Ok(recover::Verdict::Finishable(_)) => {}
-            Ok(recover::Verdict::Refused(why)) => return Some(Found { path, when, result: Err(why), nothing: None }),
+            Ok(recover::Verdict::Refused(why)) => return Some(Found { path, when, result: Err(cast_core::text::humane(&why)), nothing: None }),
             Ok(recover::Verdict::NotOne) => return None,
-            Err(e) => return Some(Found { path, when, result: Err(e.to_string()), nothing: Some(Nothing::Unreadable(e.to_string())) }),
+            Err(e) => {
+                let why = cast_core::text::humane(&e.to_string());
+                return Some(Found { path, when, result: Err(why.clone()), nothing: Some(Nothing::Unreadable(why)) });
+            }
         }
-        let result = recover::finish_interrupted(&path, keep).map_err(|e| e.to_string());
+        let result = recover::finish_interrupted(&path, keep).map_err(|e| cast_core::text::humane(&e.to_string()));
         Some(Found { path, when, result, nothing: None })
     }
 }

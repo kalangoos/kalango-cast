@@ -431,7 +431,7 @@ pub fn page(st: Studio) -> gtk::Box {
                     let Some(path) = path else { return };
                     msg.set_label(&match std::fs::write(&path, &text) {
                         Ok(()) => trf("Saved in {path}.", &[("path", cast_core::text::escape_unsafe(&path.display().to_string()))]),
-                        Err(e) => trf("Could not save: {why}", &[("why", e.to_string())]),
+                        Err(e) => trf("Could not save: {why}", &[("why", cast_core::text::humane(&e.to_string()))]),
                     });
                 }
             });
@@ -446,9 +446,9 @@ pub fn page(st: Studio) -> gtk::Box {
                 let Some(path) = res.ok().and_then(|f| f.path()) else { return };
                 // a configuration is small: anything over 64 kB is not one
                 let text = match std::fs::metadata(&path) {
-                    Ok(m) if m.len() <= 64 * 1024 => std::fs::read_to_string(&path).map_err(|e| e.to_string()),
+                    Ok(m) if m.len() <= 64 * 1024 => std::fs::read_to_string(&path).map_err(|e| cast_core::text::humane(&e.to_string())),
                     Ok(_) => Err(tr("the file is too big for a configuration").into()),
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(cast_core::text::humane(&e.to_string())),
                 };
                 match text.and_then(|t| from_toml(&t, &st2.choices())) {
                     Ok(c) => {

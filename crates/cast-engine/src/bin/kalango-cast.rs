@@ -31,7 +31,8 @@ use cast_mux::Summary;
 /// Writes a line on stderr and ignores a failure: a terminal that closed under us (EIO) or a closed pipe is not a panic.
 macro_rules! say {
     ($($arg:tt)*) => {{
-        let _ = writeln!(std::io::stderr(), $($arg)*);
+        // (the system's errors in plain words: never "os error N")
+        let _ = writeln!(std::io::stderr(), "{}", cast_core::text::humane(&format!($($arg)*)));
     }};
 }
 
@@ -131,10 +132,19 @@ struct Console<'a> {
 
 impl Console<'_> {
     fn say(&mut self, line: impl std::fmt::Display) {
-        let _ = writeln!(self.err, "{line}");
+        let _ = writeln!(self.err, "{}", cast_core::text::humane(&line.to_string()));
     }
 
     fn answer(&mut self, v: &serde_json::Value) {
+        // (what it says of a failure in plain words: never "os error N")
+        let v = match v {
+            serde_json::Value::Object(o) => serde_json::Value::Object(
+                o.iter()
+                    .map(|(k, v)| (k.clone(), v.as_str().filter(|_| k == "error").map_or_else(|| v.clone(), |e| cast_core::text::humane(e).into())))
+                    .collect(),
+            ),
+            v => v.clone(),
+        };
         let _ = writeln!(self.out, "{v}");
         let _ = self.out.flush();
     }
@@ -1259,11 +1269,13 @@ mod tests {
             let (code, out, err) = run(&args, world);
             assert!(began.elapsed() < Duration::from_secs(5), "ended at the failure, not at 600 s: {:?}", began.elapsed());
             assert_eq!(code, 1, "{err}");
-            assert!(err.contains("os error 27") && err.contains("/x/a.mp4"), "the reason and where: {err}");
+            let plain = cast_core::text::os_error(libc::EFBIG);
+            assert!(err.contains(&plain) && err.contains("/x/a.mp4"), "the reason and where: {err}");
+            assert!(!err.contains("os error"), "in plain words: {err}");
             assert_eq!(*log.lock().unwrap(), ["start", "publish", "stop"]);
             if json {
                 let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-                assert!(v["error"].as_str().is_some_and(|e| e.contains("os error 27")), "{out}");
+                assert!(v["error"].as_str().is_some_and(|e| e.contains(&plain) && !e.contains("os error")), "{out}");
             }
         }
     }
