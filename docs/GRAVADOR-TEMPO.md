@@ -61,13 +61,16 @@ simulado) e confere cada invariante.
    sync seguinte, ou com o do fim). O mux nunca espera um sync, nem gravando nem quando falha: só espera quando 3
    fragmentos aguardam publicação. Numa falha ele avisa primeiro e depois larga o gravador; o publicador largado termina
    sozinho o que recebeu (ninguém o espera; ele segura a trava de gravação do arquivo até lá). **Conta só quem está
-   parado num sync**: um publicador largado conta, no disco dele (o `st_dev` do arquivo), enquanto está dentro de um
-   `fdatasync`, e deixa de contar quando o sync volta ou quando ele acaba (a conta é feita sob trava: largar e acabar ao
-   mesmo tempo nunca deixa um a mais). Com 16 parados num disco que não termina nada, nenhum arquivo novo é começado
-   **nesse disco** (os fios não se acumulam); gravações em outro disco seguem (rodada 33: um disco travado impedia
-   gravar em qualquer outro até reiniciar; contava todo publicador largado até acabar, também os de gravações que
-   acabaram em "nenhum quadro chegou"). Só o fim da
-   gravação espera o disco: `finish` espera o publicador e o sync final, para o arquivo ficar terminado. A recuperação
+   parado num sync**: um publicador em que ninguém mais grava (largado, ou de uma gravação já parada cujo arquivo está
+   terminando, item 6) conta, no disco dele (o `st_dev` do arquivo), enquanto está dentro de um `fdatasync` (também o
+   sync final do `finish`), e deixa de contar quando o sync volta ou quando ele acaba. A conta é feita na hora em que é
+   pedida, do estado de cada um (nada a manter: largar e acabar ao mesmo tempo nunca deixa um a mais, e uma gravação
+   parada já presa num sync conta na hora). Com 16 parados num disco que não termina nada, nenhum arquivo novo é
+   começado **nesse disco** (os fios não se acumulam); gravações em outro disco começam e terminam (o serviço não fica
+   preso no fim de nenhuma: item 6; rodada 33: um disco travado impedia gravar em qualquer outro até reiniciar; contava
+   todo publicador largado até acabar, também os de gravações que acabaram em "nenhum quadro chegou"). Só o fim da
+   gravação espera o disco, num fio próprio (item 6): `finish` espera o publicador e o sync final, para o arquivo ficar
+   terminado. A recuperação
    aceita até 4 fragmentos finais ainda `free`, conferindo os dados de cada um. Um fragmento só conta
    (`video_fragments`, o que põe uma substituição no lugar da gravação antiga) depois de publicado.
 6. **Nenhuma chamada do serviço espera o disco** (rodada 34: com os syncs presos, `record.stop` não respondia e toda

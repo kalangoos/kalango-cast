@@ -87,8 +87,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     cabeçalho, ou o primeiro pedaço rasgado) é movido para `.recuperação/NOME.vazio`, dizendo para onde; um vazio (0
     bytes) é apontado pela página e movido para lá pelo `recover`. Uma gravação nossa que não é terminada aparece na
     página com o motivo; um arquivo que não dá para ler aparece à parte, sem dizer que é nosso.
-  - **A duração dita é a que o índice do arquivo terminado diz, que é a que os players leem** (até 2 ms: toda trilha
-    começa em 0, o som no múltiplo de 2,5 ms mais perto do seu tempo, a no máximo 1,25 ms dele; numa gravação de antes
+  - **A duração dita é a que o índice do arquivo terminado diz, que é a que os players leem** (até 2 ms: num arquivo com
+    vídeo toda trilha começa em 0, o som no múltiplo de 2,5 ms mais perto do seu tempo, a no máximo 1,25 ms dele; um
+    arquivo ISO, de um som só, começa no seu próprio tempo, que os players também leem certo; numa gravação de antes
     disso, com o som começando até 20 ms depois, um player que veja esse começo lê até 20 ms a mais). Um arquivo forjado que
     seja coerente consigo mesmo pode dizer que toca muito tempo (um quadro pode durar até 13 h no índice): isso não é
     mentira, os players leem o mesmo; não se promete limitar quanto um arquivo forjado pode dizer.
