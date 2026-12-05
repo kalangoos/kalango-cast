@@ -1,6 +1,6 @@
 [package]
 name = "cast-testkit"
-description = "Kalango Cast: ferramentas de teste (sessão niri aninhada, emissor de claquete, análise de sincronia, benchmark)"
+description = "Kalango Cast: ferramentas de teste (sessão niri aninhada, emissor de claquete, fonte de vídeo por dano, análise de sincronia, benchmark)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,6 +15,10 @@ path = "src/bin/clap.rs"
 [[bin]]
 name = "kalango-cast-bench"
 path = "src/bin/bench.rs"
+
+[[bin]]
+name = "kalango-cast-damage"
+path = "src/bin/damage.rs"
 
 [dependencies]
 cast-capture.workspace = true
