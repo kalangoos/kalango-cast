@@ -62,7 +62,6 @@
   "The recording is in {path}: the old one could not be replaced ({why})": "A gravação está em {path}: a antiga não pôde ser substituída ({why})",
   "The recording is not paused": "A gravação não está pausada",
   "The recording never started": "A gravação nunca chegou a começar",
-  "The recording that failed is still being finished: try again in a moment": "A gravação que falhou ainda está sendo finalizada: tente de novo em instantes",
   "The recording was already being stopped": "A gravação já estava sendo parada",
   "The replay buffer is empty": "O buffer de replay está vazio",
   "The screencast sent no frames": "A captura de tela não enviou quadros",

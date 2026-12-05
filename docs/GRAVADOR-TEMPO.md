@@ -70,6 +70,24 @@ simulado) e confere cada invariante.
    gravação espera o disco: `finish` espera o publicador e o sync final, para o arquivo ficar terminado. A recuperação
    aceita até 4 fragmentos finais ainda `free`, conferindo os dados de cada um. Um fragmento só conta
    (`video_fragments`, o que põe uma substituição no lugar da gravação antiga) depois de publicado.
+6. **Nenhuma chamada do serviço espera o disco** (rodada 34: com os syncs presos, `record.stop` não respondia e toda
+   gravação, em qualquer disco, era recusada com "a última gravação ainda está sendo parada"). O fim de uma gravação
+   tem duas partes:
+   - **parar** (o `record.stop`, sem o disco): a captura para (os fios dela e o compositor, nunca o disco) e o
+     arquivo vai para um fio que o termina; o lugar do serviço fica livre **na hora**, e uma gravação nova começa:
+     noutro disco sempre, no mesmo enquanto ele não passa do limite do item 5;
+   - **terminar no disco** (nesse fio, quanto o disco levar): o que ainda estava na fila do mux, o publicador, o sync
+     final, a duração e o índice, os ISO, o lugar de uma substituição. A gravação parada conta no limite do seu disco
+     enquanto espera um sync, como um publicador largado.
+   A resposta do `record.stop` diz o que o arquivo tem se ele termina em até 5 s; senão diz que está terminando no
+   disco (`finishing: true`, com o caminho), e o evento `recording_stopped` (com a duração) ou `recording_failed` diz
+   quando acabou de verdade. Enquanto isso o `record.status` lista o que está terminando (`finishing`, com o caminho
+   e, de uma gravação que falhou, o motivo), a trava de gravação do arquivo continua com o serviço (a recuperação e
+   uma gravação nova no mesmo nome não mexem nele). Uma gravação que falhou termina do mesmo jeito, sem segurar o
+   lugar. O fim do serviço espera o que está terminando até 30 s; o que não terminou fica para a recuperação. Um
+   marcador (`record.mark`, pedido com a trava do serviço) é escrito por um fio próprio: a resposta espera no máximo
+   1 s, a lista fica na memória e vai para o disco quando ele termina (e com o arquivo, no fim); um clipe
+   (`record.replay`) é escrito num fio próprio e a resposta espera no máximo 5 s.
 
 ## Perda numa queda
 

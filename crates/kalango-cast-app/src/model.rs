@@ -376,6 +376,11 @@ pub enum Msg {
         duration_s: f64,
     },
     StopFailed(String),
+    /// The stop was answered before the file was finished on disk (a disk that has not confirmed it yet): it is being
+    /// finished, and the service's event says when it really ends.
+    Finishing {
+        path: String,
+    },
     Status(Value),
     /// The daemon said the recording failed.
     RecordingFailed {
@@ -395,9 +400,10 @@ pub enum Msg {
         path: String,
         at: Instant,
     },
-    /// The service said a recording stopped.
+    /// The service said a recording stopped (its file finished on disk), and how long it plays.
     ServiceStopped {
         path: String,
+        duration_s: Option<f64>,
     },
     /// A call reached another process at the service's socket, not the service: it was refused, and nothing changes
     /// but the warning (what is recording is known from the service's own word).
@@ -476,6 +482,9 @@ pub struct Model {
     /// What the service itself says it is recording (on the connection checked to be it): the indicator follows it,
     /// whatever any other reply said.
     pub service_recording: Option<(String, Instant)>,
+    /// Our recordings stopped whose files the service is still finishing on disk (the stop was answered first): the
+    /// service's event says when each really ends, or fails.
+    pub finishing: Vec<String>,
     /// Since when the service has not answered (it is there: a recording it holds goes on), and why.
     pub silent: Option<(Instant, String)>,
     /// How many status questions in a row went unanswered (the next waits longer).
@@ -520,6 +529,7 @@ impl Default for Model {
             notice: None,
             saved: None,
             service_recording: None,
+            finishing: Vec::new(),
             silent: None,
             silent_polls: 0,
             service_is_ours: false,
@@ -759,6 +769,7 @@ impl Model {
                 | Msg::Sources(Ok(_))
                 | Msg::DaemonReady
                 | Msg::Stopped { .. }
+                | Msg::Finishing { .. }
                 | Msg::Started { .. }
                 | Msg::ServiceExited(_)
                 | Msg::DaemonUnavailable(_)
@@ -1133,6 +1144,20 @@ impl Model {
                     self.fail(why);
                 }
             }
+            Msg::Finishing { path } => {
+                // stopped: a new recording may start now; the file is said as being finished until the service says
+                // it really ended (a disk that does not confirm what it was given: round 34)
+                if matches!(self.phase, Phase::Stopping | Phase::Recording) {
+                    self.phase = Phase::Idle;
+                    self.started_at = None;
+                    self.saved = None;
+                    self.notice = Some(trf(
+                        "Finishing {path} on disk: the disk has not confirmed it yet. You can record again; you will be told when it is done.",
+                        &[("path", cast_core::text::escape_unsafe(&path))],
+                    ));
+                    self.finishing.push(path);
+                }
+            }
             Msg::Status(v) => {
                 // the status is the truth, never an event: a recording the service was said (pushed) to have started
                 // before this status was asked, and that the status says is not running, is not shown as recording (a
@@ -1166,6 +1191,12 @@ impl Model {
                     }
                 }
             }
+            Msg::RecordingFailed { path, error } if self.finishing.contains(&path) => {
+                // one of ours being finished on disk failed in the end: said, whatever runs now (a new recording goes on)
+                self.finishing.retain(|p| *p != path);
+                self.saved = None;
+                self.notice = Some(trf("Recording failed ({path}): {error}", &[("path", path), ("error", error)]));
+            }
             Msg::RecordingFailed { path, error } => {
                 self.service_recording = None;
                 // also once the status said it failed: the event brings the final word (where what was recorded is)
@@ -1174,7 +1205,16 @@ impl Model {
                 }
             }
             Msg::ServiceRecording { path, at } => self.service_recording = Some((path, at)),
-            Msg::ServiceStopped { path } => {
+            Msg::ServiceStopped { path, duration_s } if self.finishing.contains(&path) => {
+                // one of ours being finished on disk is done: saved, as a stop that was answered at once says
+                self.finishing.retain(|p| *p != path);
+                if self.finishing.is_empty() && self.phase != Phase::Recording {
+                    self.notice = None;
+                }
+                let time = format_timer(duration_s.unwrap_or(0.0) as u64);
+                self.saved = Some(trf("Saved {path} ({time})", &[("path", path), ("time", time)]));
+            }
+            Msg::ServiceStopped { path, .. } => {
                 self.service_recording = None;
                 // ours, stopped by somebody else (not by our Stop, which waits for its own reply)
                 if self.phase == Phase::Recording && (self.stats.path.is_empty() || self.stats.path == path) {
@@ -1238,6 +1278,9 @@ pub fn window_row(win: &WindowInfo) -> (String, String) {
 
 /// The message for the engine's reply to `record.stop`.
 pub fn stopped(v: &serde_json::Value) -> Msg {
+    if v["finishing"] == json!(true) {
+        return Msg::Finishing { path: v["path"].as_str().unwrap_or("").to_string() };
+    }
     Msg::Stopped {
         path: v["path"].as_str().unwrap_or("").to_string(),
         duration_s: v["duration_s"].as_f64().unwrap_or(0.0),
@@ -1353,6 +1396,34 @@ mod tests {
         let mut m = Model { phase: Phase::Error("Disco cheio".into()), ..Model::default() };
         m.update(Msg::RecordingFailed { path: "/v/a.mp4".into(), error: "Disco cheio: ficou em /v/a · incompleta.mp4".into() });
         assert!(matches!(m.phase, Phase::Error(ref e) if e.contains("incompleta")));
+    }
+
+    /// A stop answered before the disk confirmed the file (round 34: a stuck disk): the window is free to record again
+    /// at once and says the file is being finished; the service's later word says how it ended, about that file only,
+    /// never about a recording that runs by then.
+    #[test]
+    fn a_stop_answered_before_the_disk_is_done_frees_the_window_and_says_the_end_later() {
+        let mut m = Model { phase: Phase::Stopping, ..Model::default() };
+        m.update(stopped(&json!({"path": "/v/a.mp4", "finishing": true, "status": {"path": "/v/a.mp4"}})));
+        assert_eq!(m.phase, Phase::Idle, "free to record again");
+        assert!(m.notice.as_deref().is_some_and(|n| n.contains("/v/a.mp4")), "{:?}", m.notice);
+        assert!(m.saved.is_none(), "not said saved before it is");
+        assert_eq!(m.finishing, ["/v/a.mp4"]);
+        // the disk confirmed it: saved, with its length
+        m.update(Msg::ServiceStopped { path: "/v/a.mp4".into(), duration_s: Some(75.0) });
+        assert_eq!(m.saved, Some(trf("Saved {path} ({time})", &[("path", "/v/a.mp4".into()), ("time", format_timer(75))])));
+        assert!(m.notice.is_none() && m.finishing.is_empty());
+        // another one is finished while a new recording runs, and fails: said, and the new recording goes on
+        let mut m = Model { phase: Phase::Stopping, ..Model::default() };
+        m.update(stopped(&json!({"path": "/v/b.mp4", "finishing": true})));
+        m.phase = Phase::Recording;
+        m.update(Msg::RecordingFailed { path: "/v/b.mp4".into(), error: "Disco cheio".into() });
+        assert_eq!(m.phase, Phase::Recording, "the new recording is not the one that failed");
+        assert!(m.notice.as_deref().is_some_and(|n| n.contains("/v/b.mp4") && n.contains("Disco cheio")), "{:?}", m.notice);
+        // and its stopped event, if it came, is not taken for the new one's
+        m.finishing.push("/v/c.mp4".into());
+        m.update(Msg::ServiceStopped { path: "/v/c.mp4".into(), duration_s: Some(3.0) });
+        assert_eq!(m.phase, Phase::Recording);
     }
 
     /// A problem at the end (the new recording could not take the old one's place) is what is said, not "Saved".
@@ -1927,7 +1998,7 @@ mod tests {
         // it ends: nothing records, nothing to say
         m.update(Msg::Status(json!({"recording": true, "captures_desktop": true, "captures_mic": false})));
         assert_eq!(m.capture_now, Some((true, false)));
-        m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into() });
+        m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into(), duration_s: None });
         assert_eq!(m.capture_now, None);
     }
 
@@ -2039,7 +2110,7 @@ mod tests {
         assert!(m.can_stop());
         assert_eq!(m.update(Msg::StopClicked), vec![Effect::StopRecording]);
         assert_eq!(m.phase, Phase::Stopping);
-        m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into() });
+        m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into(), duration_s: None });
         m.update(Msg::Stopped { path: "/v/theirs.mp4".into(), duration_s: 7.0, problem: None });
         assert_eq!(m.indicator(), (tr("Ready"), false));
         // our own recording: a reply from another program at the socket is refused (Impostor) and changes nothing
@@ -2057,7 +2128,7 @@ mod tests {
         assert!(m.indicator().1, "the service still records");
         assert!(m.can_stop());
         // the service says it stopped: only then the dot goes
-        m.update(Msg::ServiceStopped { path: "/v/ours.mp4".into() });
+        m.update(Msg::ServiceStopped { path: "/v/ours.mp4".into(), duration_s: None });
         assert!(!m.indicator().1);
         // a start refused because another program is at the socket fails, with no request labelled ours
         let mut m = ready();
@@ -2069,7 +2140,7 @@ mod tests {
         let mut m = ready();
         m.update(Msg::StartClicked);
         m.update(Msg::Started { at: t0, status: json!({"path": "/v/ours.mp4"}) });
-        m.update(Msg::ServiceStopped { path: "/v/ours.mp4".into() });
+        m.update(Msg::ServiceStopped { path: "/v/ours.mp4".into(), duration_s: None });
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.notice.is_some());
     }

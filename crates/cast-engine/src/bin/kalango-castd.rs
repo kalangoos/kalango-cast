@@ -65,7 +65,7 @@ fn event_line(e: &Event) -> String {
         }
         Event::ConsentSuperseded { .. } => tr("The held recording request was replaced by a different one; its code no longer works").to_string(),
         Event::RecordingStarted { path } => trf("RECORDING STARTED: {path}", &[("path", path.clone())]),
-        Event::RecordingStopped { path } => trf("recording stopped: {path}", &[("path", path.clone())]),
+        Event::RecordingStopped { path, .. } => trf("recording stopped: {path}", &[("path", path.clone())]),
         Event::RecordingFailed { path, error } => trf("RECORDING FAILED: {path}: {error}", &[("path", path.clone()), ("error", error.clone())]),
     }
 }
@@ -201,7 +201,7 @@ mod tests {
         let mut full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
         print_event(&mut full, &Event::RecordingFailed { path: "/a.mp4".into(), error: "x".into() });
         let mut ok = Vec::new();
-        print_event(&mut ok, &Event::RecordingStopped { path: "/a.mp4".into() });
+        print_event(&mut ok, &Event::RecordingStopped { path: "/a.mp4".into(), duration_ms: 1000 });
         assert!(String::from_utf8(ok).unwrap().contains("/a.mp4"));
     }
 

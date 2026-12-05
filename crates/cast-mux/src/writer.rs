@@ -44,26 +44,32 @@ const HEADER: u64 = u64::MAX;
 #[doc(hidden)]
 pub static SYNC_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Publishers given up (a writer dropped after a failure) that are inside a sync of their disk, per disk (`st_dev`):
-/// they end on their own, never waited for. Past [`MAX_WAITING`] of them on a disk (one that does not finish anything),
-/// no new file is begun on it, so the threads never pile up; other disks go on (round 33: the count was the process's,
-/// and one stuck disk stopped recordings on any other until a restart). One that is not in a sync does not count: it is
-/// not held by its disk (round 33: every one given up counted until it ended).
-static WAITING: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+/// Every publisher alive (weakly). [`waiting_on`] counts, when it is asked, those of a disk (`st_dev`) held in a sync by
+/// it that nobody records into any more: given up (the writer dropped after a failure) or released (the recording
+/// stopped and its file is being finished: [`Writer::released_by`]). They end on their own, never waited for. Past
+/// [`MAX_WAITING`] of them on a disk (one that does not finish anything), no new file is begun on it, so the threads never
+/// pile up; other disks go on (round 33: the count was the process's, and one stuck disk stopped recordings on any other
+/// until a restart). One that is not in a sync does not count: it is not held by its disk (round 33: every one given up
+/// counted until it ended). Counted when asked, from each one's own state, never kept: giving up as it ends never leaves
+/// one counted (round 33's M6, a race between the two), and a recording released while its publisher is already held in
+/// a sync counts at once (round 34: stopped recordings on a stuck disk were not counted at all).
+static LIVES: Mutex<Vec<std::sync::Weak<Lifeline>>> = Mutex::new(Vec::new());
 const MAX_WAITING: usize = 16;
 
-/// Given-up publishers inside a sync of disk `dev`.
+/// Publishers held in a sync of disk `dev` that nobody records into any more.
 fn waiting_on(dev: u64) -> usize {
-    WAITING.lock().map_or(0, |w| w.iter().find(|e| e.0 == dev).map_or(0, |e| e.1))
+    let Ok(mut lives) = LIVES.lock() else { return 0 };
+    lives.retain(|l| l.strong_count() > 0);
+    lives.iter().filter_map(std::sync::Weak::upgrade).filter(|l| l.dev == dev && l.waits()).count()
 }
 
-/// For the tests: given-up publishers inside a sync of the disk `path` is on.
+/// For the tests: publishers held in a sync of the disk `path` is on, that nobody records into any more.
 #[doc(hidden)]
 pub fn publishers_waiting_on(path: &Path) -> usize {
     std::fs::metadata(path).map_or(0, |m| waiting_on(m.dev()))
 }
 
-/// Refuses to begin a file on disk `dev` when [`MAX_WAITING`] given-up publishers are held by it.
+/// Refuses to begin a file on disk `dev` when [`MAX_WAITING`] publishers nobody records into are held by it.
 fn disk_free(dev: u64) -> io::Result<()> {
     if waiting_on(dev) >= MAX_WAITING {
         return Err(io::Error::other(cast_core::tr("the disk has not finished what earlier recordings wrote")));
@@ -71,47 +77,43 @@ fn disk_free(dev: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// A publisher's life: given up (its writer dropped without waiting for it), inside a sync, ended; and whether it is
-/// counted in [`WAITING`], which is "given up and inside a sync", kept true under the lock (giving up as it ends never
-/// leaves one counted: round 33's M6, a race between the two).
-#[derive(Clone, Copy, Default)]
-struct Life {
-    given_up: bool,
-    syncing: bool,
-    ended: bool,
-    counted: bool,
-}
-
+/// A publisher's life, each part its own flag (read when counted, never kept in a count): given up (its writer dropped
+/// without waiting for it), released (its recording stopped: [`Writer::released_by`]), inside a sync, ended.
 struct Lifeline {
     dev: u64,
-    life: Mutex<Life>,
+    given_up: AtomicBool,
+    released: std::sync::OnceLock<Arc<AtomicBool>>,
+    syncing: AtomicBool,
+    ended: AtomicBool,
 }
 
 impl Lifeline {
-    fn set(&self, change: impl FnOnce(&mut Life)) {
-        let Ok(mut life) = self.life.lock() else { return };
-        change(&mut life);
-        let counts = life.given_up && life.syncing;
-        if counts != life.counted {
-            life.counted = counts;
-            if let Ok(mut w) = WAITING.lock() {
-                match w.iter().position(|e| e.0 == self.dev) {
-                    Some(k) if counts => w[k].1 += 1,
-                    Some(k) => {
-                        w[k].1 = w[k].1.saturating_sub(1);
-                        if w[k].1 == 0 {
-                            w.swap_remove(k);
-                        }
-                    }
-                    None if counts => w.push((self.dev, 1)),
-                    None => {}
-                }
-            }
+    fn new(dev: u64) -> Arc<Lifeline> {
+        let l = Arc::new(Lifeline {
+            dev,
+            given_up: AtomicBool::new(false),
+            released: std::sync::OnceLock::new(),
+            syncing: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+        });
+        if let Ok(mut lives) = LIVES.lock() {
+            lives.retain(|l| l.strong_count() > 0);
+            lives.push(Arc::downgrade(&l));
         }
+        l
     }
 
-    fn get(&self) -> Life {
-        self.life.lock().map_or_else(|_| Life::default(), |l| *l)
+    /// Held in a sync by its disk with nobody recording into it.
+    fn waits(&self) -> bool {
+        self.syncing.load(Ordering::SeqCst) && (self.given_up.load(Ordering::SeqCst) || self.released.get().is_some_and(|r| r.load(Ordering::SeqCst)))
+    }
+
+    /// Runs `f` (a sync) as held by the disk.
+    fn syncing<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.syncing.store(true, Ordering::SeqCst);
+        let r = f();
+        self.syncing.store(false, Ordering::SeqCst);
+        r
     }
 }
 
@@ -166,7 +168,7 @@ impl Publisher {
         let dev = file.metadata()?.dev();
         let file = file.try_clone()?;
         let (tx, rx) = mpsc::sync_channel::<(u64, bool)>(PUBLISH_QUEUE);
-        let life = Arc::new(Lifeline { dev, life: Mutex::new(Life::default()) });
+        let life = Lifeline::new(dev);
         let lives = life.clone();
         let thread = std::thread::Builder::new().name("kalango-cast-publish".into()).spawn(move || {
             for (at, video) in rx {
@@ -175,9 +177,7 @@ impl Publisher {
                 }
                 // its data on disk, then its index made the box players read (the header: on disk, nothing to publish)
                 let publish = |()| if at == HEADER { Ok(()) } else { file.write_all_at(b"moof", at + 4) };
-                lives.set(|l| l.syncing = true);
-                let synced = sync_data(&file, &stuck);
-                lives.set(|l| l.syncing = false);
+                let synced = lives.syncing(|| sync_data(&file, &stuck));
                 match synced.and_then(publish) {
                     Ok(()) if at != HEADER => state.count(video),
                     Ok(()) => {}
@@ -188,7 +188,7 @@ impl Publisher {
                     }
                 }
             }
-            lives.set(|l| l.ended = true);
+            lives.ended.store(true, Ordering::SeqCst);
         })?;
         Ok(Publisher { jobs: Some(tx), thread: Some(thread), life })
     }
@@ -208,7 +208,7 @@ impl Drop for Publisher {
     fn drop(&mut self) {
         drop(self.jobs.take());
         if self.thread.take().is_some() {
-            self.life.set(|l| l.given_up = true);
+            self.life.given_up.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -219,13 +219,12 @@ pub struct PublisherWatch(Arc<Lifeline>);
 
 impl PublisherWatch {
     pub fn given_up(&self) -> bool {
-        let l = self.0.get();
-        l.given_up && !l.ended
+        self.0.given_up.load(Ordering::SeqCst) && !self.0.ended.load(Ordering::SeqCst)
     }
 
     /// Whether its thread has ended.
     pub fn ended(&self) -> bool {
-        self.0.get().ended
+        self.0.ended.load(Ordering::SeqCst)
     }
 }
 /// At most this many samples in one fragment (all tracks): its index (12 bytes a sample) stays under what the recovery
@@ -1015,7 +1014,11 @@ impl Writer {
         let movie = ns_to_ticks(duration_ns, MOVIE_TIMESCALE);
         self.file.write_all_at(&movie.to_be_bytes(), self.mvhd_duration_at)?;
         self.file.write_all_at(&movie.to_be_bytes(), self.mehd_duration_at)?;
-        self.file.sync_all()?;
+        // (the last sync held by the disk counts as the publisher's do, for a recording already released)
+        match self.publisher.as_ref() {
+            Some(p) => p.life.syncing(|| self.file.sync_all())?,
+            None => self.file.sync_all()?,
+        }
         Ok(Summary {
             duration_ns,
             video_frames: self.tracks.iter().filter(|t| t.video).map(|t| t.count).sum(),
@@ -1033,6 +1036,15 @@ impl Writer {
     /// Fragments published (on disk; sound alone counts).
     pub fn fragments(&self) -> u32 {
         self.published.fragments.load(Ordering::Acquire)
+    }
+
+    /// The recording into this writer stops when `released` is set (its file is then being finished, on a thread of its
+    /// own): from then on its publisher, held in a sync by the disk, counts in the disk's limit as one given up does (a
+    /// stuck disk never piles up recordings stopped on it: round 34).
+    pub fn released_by(&self, released: Arc<AtomicBool>) {
+        if let Some(p) = &self.publisher {
+            let _ = p.life.released.set(released);
+        }
     }
 
     /// For the tests: a watch on this writer's publisher (None without `sync`).

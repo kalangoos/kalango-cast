@@ -464,8 +464,10 @@ pub enum Event {
     RecordingStarted {
         path: String,
     },
+    /// Its file is finished (on disk): how long it plays, in milliseconds.
     RecordingStopped {
         path: String,
+        duration_ms: u64,
     },
     RecordingFailed {
         path: String,
@@ -737,13 +739,54 @@ enum Slot {
         /// The `recording_failed` event went out already.
         notified: bool,
     },
-    /// A recording that failed is being finished (what it recorded closed and kept): it still holds the place, its
-    /// status says why, a stop waits for it and a new recording waits until it is done.
-    Finishing { id: u64, error: String },
-    /// A recording being stopped (`record.stop`: the capture halts, the file is finished): it still holds the place,
-    /// so the daemon's end waits for it and a new recording waits until it is done.
+    /// A recording being stopped (`record.stop`): its capture halts (its threads and the compositor, never the disk);
+    /// then its file goes to be finished on a thread of its own ([`Core::finish_off`]) and the place is free. A new
+    /// recording waits only for the capture's halt.
     Stopping { id: u64 },
 }
+
+/// A recording stopped, or that failed, whose file is being finished on disk on a thread of its own (the rest of the
+/// mux's queue, the publisher, the last sync, the durations and the seek index, the ISO files, a replacement's place:
+/// docs/GRAVADOR-TEMPO.md, item 6). The daemon's place is free meanwhile.
+struct FinishingRec {
+    id: u64,
+    path: String,
+    /// The failure it ended with (a recording that failed), said while it is finished.
+    error: Option<String>,
+    done: Arc<Done>,
+}
+
+/// What a recording's finish ended with, for whoever waits on it.
+#[derive(Default)]
+struct Done {
+    result: Mutex<Option<Result<(cast_mux::Summary, Status), String>>>,
+    ended: std::sync::Condvar,
+}
+
+impl Done {
+    /// The finish's result, if it ends within `max`.
+    fn wait(&self, max: Duration) -> Option<Result<(cast_mux::Summary, Status), String>> {
+        let r = lock(&self.result);
+        let (r, _) = self.ended.wait_timeout_while(r, max, |r| r.is_none()).unwrap_or_else(|e| e.into_inner());
+        r.clone()
+    }
+}
+
+/// Whom a finish tells when it ends.
+enum Tell {
+    /// A stopped recording: `recording_stopped` (with its length), or `recording_failed` if its end failed and the person
+    /// was not told of a failure already.
+    Stopped { notified: bool },
+    /// A recording that failed: its final word (where what it recorded was kept) is the daemon's last failure, and
+    /// `recording_failed` says it.
+    Failed { error: String },
+    /// Nobody (the person was told already).
+    Nobody,
+}
+
+/// How long `record.stop` waits for the file to be finished before it answers that it is being finished on disk (a
+/// healthy disk finishes in well under a second; a stuck one never does, and no call waits on it).
+pub const STOP_ANSWER_WAIT: Duration = Duration::from_secs(5);
 
 /// A call counted while it is handled and answered.
 struct Answering<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -775,7 +818,7 @@ impl Drop for BackToIdle<'_> {
     fn drop(&mut self) {
         {
             let mut slot = lock(&self.core.slot);
-            if matches!(&*slot, Slot::Stopping { id: i } | Slot::Finishing { id: i, .. } if *i == self.id) {
+            if matches!(&*slot, Slot::Stopping { id: i } if *i == self.id) {
                 *slot = Slot::Idle;
             }
         }
@@ -800,6 +843,8 @@ struct Core {
     changed: std::sync::Condvar,
     /// The final word of the last recording that failed (where what it recorded was kept), for a stop that waited.
     last_failed: Mutex<Option<(u64, String)>>,
+    /// Recordings whose files are being finished on disk, each on a thread of its own.
+    finishing: Mutex<Vec<FinishingRec>>,
     /// Calls being handled or answered right now (the daemon's end waits for their answers to go out).
     answering: std::sync::atomic::AtomicUsize,
     /// Who started the recording that runs: the only program, with the window, that may pause, resume, mark, save a
@@ -827,6 +872,7 @@ impl Default for Core {
             shutting_down: AtomicBool::new(false),
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
+            finishing: Mutex::new(Vec::new()),
             started_by: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -873,37 +919,101 @@ impl Core {
                     failed.get_or_insert(error.clone());
                     return;
                 }
-                Slot::Running { id: i, notified, .. } if *i == id && !*notified => {
-                    match std::mem::replace(&mut *slot, Slot::Finishing { id, error: error.clone() }) {
-                        Slot::Running { rec, .. } => rec,
-                        _ => return,
-                    }
-                }
+                Slot::Running { id: i, notified, .. } if *i == id && !*notified => match std::mem::take(&mut *slot) {
+                    Slot::Running { rec, .. } => rec,
+                    _ => return,
+                },
                 _ => return,
             }
         };
-        // off the writer thread and with no lock held: stopping waits for threads, the compositor and the disk, and
-        // `record.status` must keep answering meanwhile (it says the recording is being finished, and why)
-        let me = self.clone();
+        self.changed.notify_all();
+        // finished off the writer thread, on a thread of its own: the place is free at once (a new recording may start),
+        // `record.status` says it is being finished and why, and the person is told its final word when it ends
+        self.finish_off(id, rec, Tell::Failed { error });
+    }
+
+    /// Finishes recording `id`'s file on a thread of its own (docs/GRAVADOR-TEMPO.md, item 6: no call of the daemon
+    /// waits on the disk): listed in [`Core::finishing`] until it ends, then `tell` is told, and whoever waits on the
+    /// returned [`Done`] wakes.
+    fn finish_off(self: &Arc<Self>, id: u64, rec: Box<dyn Running>, tell: Tell) -> Arc<Done> {
         let path = rec.status().path;
-        let (path2, first) = (path.clone(), error.clone());
-        let spawned = std::thread::Builder::new().name("cast-failed".into()).spawn(move || {
-            let back = BackToIdle { core: &me, id };
-            // a panic while finishing is the recording's failure, never a place taken for good
-            let error = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || rec.stop())) {
-                Ok(Err(e)) if !e.is_empty() => e,
-                _ => error,
-            };
-            *lock(&me.last_failed) = Some((id, error.clone()));
-            me.emit(Event::RecordingFailed { path, error });
-            drop(back);
-        });
-        if spawned.is_err() {
-            // no thread to finish it on: the place is given back all the same and the person told (what it recorded is
-            // where the recovery finds it)
-            *lock(&self.last_failed) = Some((id, first.clone()));
-            drop(BackToIdle { core: self, id });
-            self.emit(Event::RecordingFailed { path: path2, error: first });
+        let error = match &tell {
+            Tell::Failed { error } => Some(error.clone()),
+            _ => None,
+        };
+        let done = Arc::new(Done::default());
+        lock(&self.finishing).push(FinishingRec { id, path: path.clone(), error, done: done.clone() });
+        let (me, d2) = (self.clone(), done.clone());
+        let failed = matches!(tell, Tell::Failed { .. });
+        let work = move || {
+            // a panic while finishing is the recording's failure (one that failed keeps its first reason), never a
+            // recording listed for good
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || rec.stop()))
+                .unwrap_or_else(|p| Err(if failed { String::new() } else { cast_capture::guard::panic_text(&*p) }));
+            me.finished(id, path, tell, r, &d2);
+        };
+        if let Err(e) = std::thread::Builder::new().name("cast-finish".into()).spawn(work) {
+            // no thread to finish it on: what it recorded is where the recovery finds it, and the person is told
+            let (path, failed) = lock(&self.finishing).iter().find(|f| f.id == id).map(|f| (f.path.clone(), f.error.clone())).unwrap_or_default();
+            let tell = failed.map_or(Tell::Stopped { notified: false }, |error| Tell::Failed { error });
+            self.finished(id, path, tell, Err(e.to_string()), &done);
+        }
+        done
+    }
+
+    /// Recording `id`'s finish ended with `r`: the event first, then whoever waits, then it leaves the list.
+    fn finished(&self, id: u64, path: String, tell: Tell, r: Result<(cast_mux::Summary, Status), String>, done: &Done) {
+        let r = match tell {
+            Tell::Failed { error } => {
+                // its final word: what finishing it said (where it was kept), or the failure itself
+                let word = match r {
+                    Err(e) if !e.is_empty() => e,
+                    _ => error,
+                };
+                *lock(&self.last_failed) = Some((id, word.clone()));
+                self.emit(Event::RecordingFailed { path, error: word.clone() });
+                Err(word)
+            }
+            Tell::Stopped { notified } => {
+                match &r {
+                    Ok((summary, _)) => {
+                        self.emit(Event::RecordingStopped { path, duration_ms: summary.duration_ns / 1_000_000 });
+                    }
+                    Err(e) if !notified => {
+                        self.emit(Event::RecordingFailed { path, error: e.clone() });
+                    }
+                    Err(_) => {}
+                }
+                r
+            }
+            Tell::Nobody => r,
+        };
+        *lock(&done.result) = Some(r);
+        done.ended.notify_all();
+        lock(&self.finishing).retain(|f| f.id != id);
+        self.changed.notify_all();
+    }
+
+    /// What is being finished on disk, for `record.status`: the paths, and of a recording that failed, why.
+    fn finishing_json(&self) -> Option<Value> {
+        let list = lock(&self.finishing);
+        (!list.is_empty()).then(|| {
+            Value::Array(
+                list.iter()
+                    .map(|f| match &f.error {
+                        Some(e) => json!({"path": f.path, "error": e}),
+                        None => json!({"path": f.path}),
+                    })
+                    .collect(),
+            )
+        })
+    }
+
+    /// Waits up to `max` for every file being finished to end.
+    fn wait_finished(&self, max: Duration) {
+        let end = Instant::now() + max;
+        while !lock(&self.finishing).is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -1002,6 +1112,9 @@ pub struct Daemon {
     /// Test seam: a wait between handling a call and writing its answer (a slow write).
     #[cfg(test)]
     answer_delay: Duration,
+    /// Test seam: how long the daemon's end waits for files being finished (None: [`SHUTDOWN_WAIT`]).
+    #[cfg(test)]
+    shutdown_wait: Option<Duration>,
     /// Where the list of sources comes from (the compositor by default; tests plug a fixed list in).
     sources: Option<SourceList>,
     /// Where the list of sound devices comes from (PipeWire by default; tests plug a fixed list in).
@@ -1465,7 +1578,9 @@ fn event_json(e: &Event) -> Value {
         }
         Event::ConsentSuperseded { request_id } => json!({"type": "consent_superseded", "request_id": request_id}),
         Event::RecordingStarted { path } => json!({"type": "recording_started", "path": path}),
-        Event::RecordingStopped { path } => json!({"type": "recording_stopped", "path": path}),
+        Event::RecordingStopped { path, duration_ms } => {
+            json!({"type": "recording_stopped", "path": path, "duration_s": *duration_ms as f64 / 1000.0})
+        }
         Event::RecordingFailed { path, error } => json!({"type": "recording_failed", "path": path, "error": error}),
     }
 }
@@ -2211,10 +2326,6 @@ impl Daemon {
                             *slot = s;
                             return Err(app(tr("A recording is already starting").into()));
                         }
-                        s @ Slot::Finishing { .. } => {
-                            *slot = s;
-                            return Err(app(tr("The recording that failed is still being finished: try again in a moment").into()));
-                        }
                         s @ Slot::Stopping { .. } => {
                             *slot = s;
                             return Err(app(tr("The last recording is still being stopped: try again in a moment").into()));
@@ -2224,16 +2335,17 @@ impl Daemon {
                                 *slot = Slot::Running { id, rec, notified };
                                 return Err(app(tr("A recording is already running").into()));
                             }
-                            Some((rec, notified))
+                            Some((id, rec, notified))
                         }
                     }
                 };
-                if let Some((rec, notified)) = failed {
+                if let Some((id, rec, notified)) = failed {
                     let st = rec.status();
                     if !notified {
                         self.emit(Event::RecordingFailed { path: st.path, error: st.error.unwrap_or_default() });
                     }
-                    let _ = rec.stop();
+                    // finished on a thread of its own: the new recording never waits on the old one's disk
+                    self.core.finish_off(id, rec, Tell::Nobody);
                 }
                 // the consent step decides again, with the lock (what the gate saw may have changed meanwhile)
                 let used = {
@@ -2349,9 +2461,23 @@ impl Daemon {
                         _ => return Err(app(tr("No recording is running").into())),
                     }
                 };
-                let summary =
-                    crate::replay::write_clip(&path, &config, &samples).map_err(|e| app(format!("{}: {e}", tr("The clip could not be saved"))))?;
-                Ok(json!({"path": path.display().to_string(), "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
+                // written on a thread of its own: the answer waits a while for it, never for a disk that does not
+                // finish (round 34); a clip still being written is said so, and is on disk when the disk finishes
+                let (tx, rx) = std::sync::mpsc::channel();
+                let p2 = path.clone();
+                std::thread::Builder::new()
+                    .name("cast-clip".into())
+                    .spawn(move || {
+                        let _ = tx.send(crate::replay::write_clip(&p2, &config, &samples));
+                    })
+                    .map_err(|e| app(format!("{}: {e}", tr("The clip could not be saved"))))?;
+                match rx.recv_timeout(STOP_ANSWER_WAIT) {
+                    Ok(Ok(summary)) => {
+                        Ok(json!({"path": path.display().to_string(), "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
+                    }
+                    Ok(Err(e)) => Err(app(format!("{}: {e}", tr("The clip could not be saved")))),
+                    Err(_) => Ok(json!({"path": path.display().to_string(), "finishing": true})),
+                }
             }
             "record.pause" | "record.resume" => {
                 // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
@@ -2372,24 +2498,43 @@ impl Daemon {
             "record.status" => {
                 // the last recording's failure stays said until the next start: a client that only polls learns it
                 let last_error = lock(&self.core.last_failed).as_ref().map(|(_, e)| e.clone());
+                // what is being finished on disk (and, of a recording that failed, why), whatever runs now
+                let finishing = self.core.finishing_json();
+                let failing = lock(&self.core.finishing).iter().rev().find_map(|f| f.error.clone());
                 let slot = lock(&self.core.slot);
-                match &*slot {
-                    Slot::Idle => Ok(match last_error {
-                        Some(e) => json!({"recording": false, "last_error": e}),
-                        None => json!({"recording": false}),
-                    }),
-                    Slot::Starting { .. } => Ok(json!({"recording": false, "starting": true})),
-                    Slot::Finishing { error, .. } => Ok(json!({"recording": false, "finishing": true, "error": error})),
-                    Slot::Stopping { .. } => Ok(json!({"recording": false, "stopping": true})),
-                    Slot::Running { rec, .. } => serde_json::to_value(rec.status()).map_err(|e| app(e.to_string())),
+                let mut v = match &*slot {
+                    Slot::Idle => match (failing, last_error) {
+                        (Some(e), _) => json!({"recording": false, "error": e}),
+                        (None, Some(e)) => json!({"recording": false, "last_error": e}),
+                        (None, None) => json!({"recording": false}),
+                    },
+                    Slot::Starting { .. } => json!({"recording": false, "starting": true}),
+                    Slot::Stopping { .. } => json!({"recording": false, "stopping": true}),
+                    Slot::Running { rec, .. } => serde_json::to_value(rec.status()).map_err(|e| app(e.to_string()))?,
+                };
+                if let (Some(f), Some(o)) = (finishing, v.as_object_mut()) {
+                    o.insert("finishing".into(), f);
                 }
+                Ok(v)
             }
             "record.stop" => {
                 let (id, rec, notified) = {
                     let mut slot = lock(&self.core.slot);
                     self.may_control(&slot, ctx, exe.as_ref())?;
                     match std::mem::take(&mut *slot) {
-                        Slot::Idle => return Err(app(tr("No recording is running").into())),
+                        Slot::Idle => {
+                            drop(slot);
+                            // a recording that failed and is being finished: the stop waits for it (a while) and says
+                            // its final word (where what it recorded was kept), or why it failed while it still is
+                            let failing = lock(&self.core.finishing).iter().rev().find_map(|f| f.error.clone().map(|e| (e, f.done.clone())));
+                            if let Some((error, done)) = failing {
+                                return Err(app(match done.wait(STOP_ANSWER_WAIT) {
+                                    Some(Err(word)) => word,
+                                    _ => error,
+                                }));
+                            }
+                            return Err(app(tr("No recording is running").into()));
+                        }
                         s @ Slot::Stopping { .. } => {
                             // already being stopped (by another call): this one waits for it too
                             *slot = s;
@@ -2404,37 +2549,27 @@ impl Daemon {
                             *slot = s;
                             return Ok(json!({"cancelled": true}));
                         }
-                        s @ Slot::Finishing { .. } => {
-                            // already being finished: the stop waits for it and says its final word (where what it
-                            // recorded was kept)
-                            let (fid, error) = if let Slot::Finishing { id, error } = &s { (*id, error.clone()) } else { (0, String::new()) };
-                            *slot = s;
-                            drop(self.core.changed.wait_timeout_while(slot, FINISH_WAIT, |s| matches!(s, Slot::Finishing { .. })));
-                            let word = lock(&self.core.last_failed).as_ref().filter(|(i, _)| *i == fid).map(|(_, e)| e.clone());
-                            return Err(app(word.unwrap_or(error)));
-                        }
                         Slot::Running { id, rec, notified } => {
                             *slot = Slot::Stopping { id };
                             (id, rec, notified)
                         }
                     }
                 };
-                // the place stays taken until the file is finished (the daemon's end waits for it), then is given back
+                // the capture halts with no lock held (its threads and the compositor, never the disk); the place stays
+                // taken meanwhile, and is given back as the file goes to be finished on a thread of its own: no call
+                // waits on the disk (round 34: a stuck disk held this answer, and every start on any disk, for good)
                 let back = BackToIdle { core: &self.core, id };
-                let path = rec.status().path;
-                // (the place is given back when this ends: after the event went out)
-                let _back = back;
-                let stopped = rec.stop();
-                let (summary, status) = match stopped {
-                    Ok(x) => x,
-                    Err(e) => {
-                        if !notified {
-                            self.emit(Event::RecordingFailed { path, error: e.clone() });
-                        }
-                        return Err(app(e));
-                    }
+                let status = Status { recording: false, ..rec.status() };
+                (rec.halt_handle())();
+                let done = self.core.finish_off(id, rec, Tell::Stopped { notified });
+                drop(back);
+                // the answer: what the file holds once finished, or that it is being finished on disk (the events say
+                // when it really ends)
+                let (summary, status) = match done.wait(STOP_ANSWER_WAIT) {
+                    Some(Ok(x)) => x,
+                    Some(Err(e)) => return Err(app(e)),
+                    None => return Ok(json!({"path": status.path, "finishing": true, "status": status})),
                 };
-                self.emit(Event::RecordingStopped { path });
                 Ok(json!({
                     "path": status.path,
                     "duration_s": summary.duration_ns as f64 / 1e9,
@@ -2596,32 +2731,35 @@ impl Daemon {
             let mut slot = lock(&self.core.slot);
             self.core.shutting_down.store(true, Ordering::Release);
             match std::mem::take(&mut *slot) {
-                Slot::Running { rec, .. } => Some(rec),
                 s @ Slot::Starting { .. } => {
                     if let Slot::Starting { cancel, .. } = &s {
                         cancel.store(true, Ordering::Release);
                     }
                     *slot = s;
-                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| {
-                        matches!(s, Slot::Starting { .. } | Slot::Stopping { .. } | Slot::Finishing { .. })
-                    });
+                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| matches!(s, Slot::Starting { .. } | Slot::Stopping { .. }));
                     None
                 }
-                s @ (Slot::Finishing { .. } | Slot::Stopping { .. }) => {
-                    // a recording being stopped or finished: the process waits for it (its end, or its hidden copy, would
-                    // be lost otherwise)
+                s @ Slot::Stopping { .. } => {
+                    // a recording being stopped: its capture halts, then its file is being finished (waited for below)
                     *slot = s;
-                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| {
-                        matches!(s, Slot::Starting { .. } | Slot::Stopping { .. } | Slot::Finishing { .. })
-                    });
+                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| matches!(s, Slot::Starting { .. } | Slot::Stopping { .. }));
                     None
                 }
+                Slot::Running { id, rec, notified } => Some((id, rec, notified)),
                 Slot::Idle => None,
             }
         };
-        if let Some(r) = rec {
-            let _ = r.stop();
+        if let Some((id, rec, notified)) = rec {
+            (rec.halt_handle())();
+            self.core.finish_off(id, rec, Tell::Stopped { notified });
         }
+        // what is being finished on disk is waited for, a while (its end, or its hidden copy, would be lost otherwise);
+        // one a stuck disk holds stays for the recovery
+        #[cfg(test)]
+        let wait = self.shutdown_wait.unwrap_or(SHUTDOWN_WAIT);
+        #[cfg(not(test))]
+        let wait = SHUTDOWN_WAIT;
+        self.core.wait_finished(wait);
         // the answers of the calls under way go out before the process does (a stop's caller hears how it ended)
         let end = Instant::now() + ANSWERS_WAIT;
         while self.core.answering.load(Ordering::Acquire) > 0 && Instant::now() < end {
@@ -2789,6 +2927,8 @@ mod tests {
         stop_panics: bool,
         cancels: Arc<AtomicUsize>,
         published: Arc<AtomicUsize>,
+        /// While set, its stop does not end (its disk does not finish anything).
+        stuck: Option<Arc<AtomicBool>>,
     }
 
     impl Running for Fake {
@@ -2811,12 +2951,15 @@ mod tests {
         }
         fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String> {
             std::thread::sleep(self.stop_takes);
+            while self.stuck.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             self.stopped.fetch_add(1, Ordering::SeqCst);
             assert!(!self.stop_panics, "the stop panicked");
             if let Some(e) = &self.stop_error {
                 return Err(e.clone());
             }
-            Ok((cast_mux::Summary::default(), Status { path: self.path.clone(), ..Status::default() }))
+            Ok((cast_mux::Summary { duration_ns: 2_500_000_000, ..Default::default() }, Status { path: self.path.clone(), ..Status::default() }))
         }
         fn set_paused(&self, paused: bool) -> Result<(), String> {
             let was = self.paused.swap(paused, Ordering::SeqCst);
@@ -2907,6 +3050,22 @@ mod tests {
         d.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string()).unwrap()
     }
 
+    /// A daemon whose starts take `fakes` in turn; the last start's failure notice goes to the returned slot.
+    #[allow(clippy::type_complexity)]
+    fn daemon_of(fakes: Vec<Fake>) -> (Arc<Daemon>, Arc<Mutex<Vec<Event>>>, Arc<Mutex<Option<FailNotify>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let out: Arc<Mutex<Option<FailNotify>>> = Arc::default();
+        let (l2, o2) = (log.clone(), out.clone());
+        let fakes = Arc::new(Mutex::new(std::collections::VecDeque::from(fakes)));
+        let d = Daemon::default().with_consent(Consent::Allow).with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone()))).with_starter(
+            Arc::new(move |_, notify| {
+                *o2.lock().unwrap() = Some(notify);
+                fakes.lock().unwrap().pop_front().map(|f| Box::new(f) as Box<dyn Running>).ok_or_else(|| StartError::environment("no encoder"))
+            }),
+        );
+        (Arc::new(d), log, out)
+    }
+
     fn slow_daemon(delay: Duration, fake: Fake, notify_out: Arc<Mutex<Option<FailNotify>>>) -> (Arc<Daemon>, Arc<Mutex<Vec<Event>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
@@ -2967,34 +3126,31 @@ mod tests {
         assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
     }
 
-    /// While a failed recording is being finished, it still holds the place: the status says why, a new recording waits,
-    /// a stop waits for it, and the event carries the final word (where what was recorded was kept).
+    /// A failed recording is finished on a thread of its own and never holds the place: the status says why and that
+    /// it is being finished, a stop waits for it (a while) and says its final word (where what was recorded was kept),
+    /// the event carries that word, and a new recording starts at once (round 34: the place held until it was finished,
+    /// for good on a stuck disk).
     #[test]
-    fn a_failed_recording_being_finished_holds_its_place() {
+    fn a_failed_recording_is_finished_without_holding_the_place() {
         let error = Arc::new(Mutex::new(None));
+        let word = "Disco cheio: o que foi gravado ficou em /home/me/Videos/a · incompleta.mp4";
         let fake = Fake {
             path: "/home/me/Videos/a.mp4".into(),
             error: error.clone(),
-            stop_error: Some("Disco cheio: o que foi gravado ficou em /home/me/Videos/a · incompleta.mp4".into()),
+            stop_error: Some(word.into()),
             stop_takes: Duration::from_millis(400),
             ..Fake::default()
         };
-        let out: Arc<Mutex<Option<FailNotify>>> = Arc::default();
-        let (d, log) = slow_daemon(Duration::ZERO, fake, out.clone());
+        let (d, log, out) = daemon_of(vec![fake, Fake { path: "/home/me/Videos/b.mp4".into(), ..Fake::default() }]);
         assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/a.mp4"))).get("error").is_none());
         *error.lock().unwrap() = Some("Disco cheio".into());
         (out.lock().unwrap().clone().unwrap())("Disco cheio".into());
         let st = call(&d, "record.status", json!({}));
-        assert_eq!(st["result"]["finishing"], true, "{st}");
-        assert_eq!(st["result"]["error"], "Disco cheio", "the reason, not \"it ended elsewhere\"");
-        let again = call(&d, "record.start", start_params(Path::new("/home/me/Videos/b.mp4")));
-        assert!(again["error"].is_object(), "no new recording while this one is finished: {again}");
+        assert_eq!(st["result"]["error"], "Disco cheio", "the reason, not \"it ended elsewhere\": {st}");
+        assert_eq!(st["result"]["finishing"], json!([{"path": "/home/me/Videos/a.mp4", "error": "Disco cheio"}]), "{st}");
         let t0 = Instant::now();
         let stop = call(&d, "record.stop", json!({}));
-        assert_eq!(
-            stop["error"]["message"], "Disco cheio: o que foi gravado ficou em /home/me/Videos/a · incompleta.mp4",
-            "the stop says the final word, not the first reason"
-        );
+        assert_eq!(stop["error"]["message"], word, "the stop says the final word, not the first reason");
         assert!(t0.elapsed() >= Duration::from_millis(200), "the stop waited for the finish");
         assert!(t0.elapsed() < Duration::from_secs(3), "woken when it was done, not at the end of its wait");
         let end = Instant::now() + Duration::from_secs(5);
@@ -3008,9 +3164,23 @@ mod tests {
         while failed().is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(failed(), vec!["Disco cheio: o que foi gravado ficou em /home/me/Videos/a · incompleta.mp4".to_string()], "the final word");
-        assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
-        assert!(call(&d, "record.status", json!({}))["result"].get("finishing").is_none());
+        assert_eq!(failed(), vec![word.to_string()], "the final word");
+        let st = call(&d, "record.status", json!({}));
+        assert_eq!((st["result"]["recording"].clone(), st["result"]["last_error"].clone()), (json!(false), json!(word)), "{st}");
+        assert!(st["result"].get("finishing").is_none(), "{st}");
+        // and while one that failed is still being finished, a new recording starts at once
+        let error = Arc::new(Mutex::new(None));
+        let slow = Fake { path: "/home/me/Videos/c.mp4".into(), error: error.clone(), stop_takes: Duration::from_secs(2), ..Fake::default() };
+        let (d, _log, out) = daemon_of(vec![slow, Fake { path: "/home/me/Videos/d.mp4".into(), ..Fake::default() }]);
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/c.mp4"))).get("error").is_none());
+        *error.lock().unwrap() = Some("Disco cheio".into());
+        (out.lock().unwrap().clone().unwrap())("Disco cheio".into());
+        let t0 = Instant::now();
+        let again = call(&d, "record.start", start_params(Path::new("/home/me/Videos/d.mp4")));
+        assert!(again.get("result").is_some() && t0.elapsed() < Duration::from_secs(1), "a new one starts at once: {again}");
+        let st = call(&d, "record.status", json!({}));
+        assert_eq!(st["result"]["path"], "/home/me/Videos/d.mp4", "{st}");
+        assert_eq!(st["result"]["finishing"][0]["path"], "/home/me/Videos/c.mp4", "{st}");
     }
 
     /// The daemon's end waits for a failed recording being finished (its hidden copy would otherwise stay).
@@ -3036,13 +3206,20 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(3), "woken when it was done");
     }
 
-    /// A stop in progress holds the place: the daemon's end waits for the file to be finished, the status says it is
-    /// being stopped, and a new recording waits.
+    /// A stop holds the place only while the capture halts (never the disk): the status says it is being stopped, a new
+    /// recording and a second stop wait for that; then the file is finished on a thread of its own, listed in the
+    /// status, the stop answers what it holds, and the daemon's end waits for it.
     #[test]
-    fn a_stop_in_progress_holds_its_place() {
+    fn a_stop_holds_the_place_only_while_the_capture_halts() {
         let stopped = Arc::new(AtomicUsize::new(0));
-        let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), stop_takes: Duration::from_millis(500), ..Fake::default() };
-        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let fake = Fake {
+            path: "/x/a.mp4".into(),
+            stopped: stopped.clone(),
+            halt_takes: Duration::from_millis(500),
+            stop_takes: Duration::from_millis(800),
+            ..Fake::default()
+        };
+        let (d, log, _out) = daemon_of(vec![fake, Fake { path: "/x/b.mp4".into(), ..Fake::default() }]);
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
         let d2 = d.clone();
         let stopper = std::thread::spawn(move || call(&d2, "record.stop", json!({})));
@@ -3051,26 +3228,109 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(call(&d, "record.status", json!({}))["result"]["stopping"], true);
-        assert!(call(&d, "record.start", start_params(Path::new("/x/b.mp4")))["error"].is_object(), "a new one waits");
-        let (d3, stopped3) = (d.clone(), stopped.clone());
-        let second = std::thread::spawn(move || {
-            let r = call(&d3, "record.stop", json!({}));
-            (r, stopped3.load(Ordering::SeqCst))
-        });
+        assert!(call(&d, "record.start", start_params(Path::new("/x/b.mp4")))["error"].is_object(), "a new one waits for the halt");
+        let d3 = d.clone();
+        let second = std::thread::spawn(move || call(&d3, "record.stop", json!({})));
+        // the halt ended: the place is free while the file is finished
+        let end = Instant::now() + Duration::from_secs(2);
+        while call(&d, "record.status", json!({}))["result"]["stopping"] == true && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let st = call(&d, "record.status", json!({}));
+        assert_eq!(st["result"]["finishing"], json!([{"path": "/x/a.mp4"}]), "{st}");
+        assert_eq!(st["result"].get("stopping"), None, "the place is free while the file is finished: {st}");
+        // a new recording starts while the first stop still waits for its file
+        assert!(call(&d, "record.start", start_params(Path::new("/x/b.mp4"))).get("result").is_some(), "the place is free");
+        assert!(!stopper.is_finished(), "the first stop still waits for its file");
+        assert_eq!(second.join().unwrap()["error"]["message"], tr("The recording was already being stopped"));
+        let r = stopper.join().unwrap();
+        assert_eq!((r["result"]["path"].clone(), r["result"]["duration_s"].clone()), (json!("/x/a.mp4"), json!(2.5)), "{r}");
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingStopped { path, duration_ms: 2500 } if path == "/x/a.mp4")));
+        assert!(call(&d, "record.status", json!({}))["result"].get("finishing").is_none());
+        // the end waits for a file being finished
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/x/c.mp4".into(), stopped: stopped.clone(), stop_takes: Duration::from_millis(600), ..Fake::default() };
+        let (d, _log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(Path::new("/x/c.mp4"))).get("error").is_none());
         let t0 = Instant::now();
         d.shutdown();
         assert_eq!(stopped.load(Ordering::SeqCst), 1, "the process waited for the file to be finished");
         assert!(t0.elapsed() < Duration::from_secs(3));
-        assert!(stopper.join().unwrap().get("result").is_some(), "the stop itself ended well");
-        let (r, at_its_end) = second.join().unwrap();
-        assert_eq!(r["error"]["message"], tr("The recording was already being stopped"), "{r}");
-        assert_eq!(at_its_end, 1, "the second stop waited for the first");
     }
 
-    /// The event goes out while the place is still taken (a SIGTERM waiting on the place sees it delivered), and the
-    /// daemon's end waits for the answers being written.
+    /// No call waits on a disk that does not finish anything (round 34: `record.stop` did not answer, and every start, on
+    /// any disk, was refused "still being stopped" until the disk came back). With one recording's disk stuck: its stop
+    /// answers within its bound that it is being finished; the status answers and lists it; a recording elsewhere, and
+    /// another on the same disk (its limit is the writer's, docs/GRAVADOR-TEMPO.md item 5), start and stop at once; one
+    /// that fails on the stuck disk frees the place at once too; when the disk comes back, the person is told the file
+    /// really ended (with its length); and the daemon's end waits for what is still stuck only its bound.
     #[test]
-    fn the_event_goes_out_before_the_place_is_given_back() {
+    fn a_stuck_disk_never_holds_a_call() {
+        let quick = Duration::from_secs(1);
+        let bound = STOP_ANSWER_WAIT + Duration::from_secs(1);
+        let (stuck_a, stuck_d) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+        let error = Arc::new(Mutex::new(None));
+        let fakes = vec![
+            Fake { path: "/stuck/a.mp4".into(), stuck: Some(stuck_a.clone()), ..Fake::default() },
+            Fake { path: "/other/b.mp4".into(), ..Fake::default() },
+            Fake { path: "/stuck/c.mp4".into(), ..Fake::default() },
+            Fake { path: "/stuck/d.mp4".into(), stuck: Some(stuck_d.clone()), error: error.clone(), ..Fake::default() },
+            Fake { path: "/other/e.mp4".into(), ..Fake::default() },
+        ];
+        let (d, log, out) = daemon_of(fakes);
+        let timed = |method: &str, params: Value, within: Duration| {
+            let t0 = Instant::now();
+            let r = call(&d, method, params);
+            assert!(t0.elapsed() < within, "{method} took {:?}: {r}", t0.elapsed());
+            r
+        };
+        assert!(timed("record.start", start_params(Path::new("/stuck/a.mp4")), quick).get("result").is_some());
+        let stop = timed("record.stop", json!({}), bound);
+        assert_eq!((stop["result"]["finishing"].clone(), stop["result"]["path"].clone()), (json!(true), json!("/stuck/a.mp4")), "{stop}");
+        let st = timed("record.status", json!({}), quick);
+        assert_eq!((st["result"]["recording"].clone(), st["result"]["finishing"].clone()), (json!(false), json!([{"path": "/stuck/a.mp4"}])));
+        // elsewhere, and on the same disk
+        for path in ["/other/b.mp4", "/stuck/c.mp4"] {
+            assert!(timed("record.start", start_params(Path::new(path)), quick).get("result").is_some(), "{path}");
+            let st = timed("record.status", json!({}), quick);
+            assert_eq!((st["result"]["path"].clone(), st["result"]["finishing"][0]["path"].clone()), (json!(path), json!("/stuck/a.mp4")));
+            let stop = timed("record.stop", json!({}), quick);
+            assert_eq!(stop["result"]["path"], path, "{stop}");
+        }
+        // one that fails on the stuck disk
+        assert!(timed("record.start", start_params(Path::new("/stuck/d.mp4")), quick).get("result").is_some());
+        *error.lock().unwrap() = Some("Disco cheio".into());
+        let t0 = Instant::now();
+        (out.lock().unwrap().clone().unwrap())("Disco cheio".into());
+        assert!(t0.elapsed() < quick, "the failure notice waited");
+        let st = timed("record.status", json!({}), quick);
+        assert_eq!(st["result"]["error"], "Disco cheio", "{st}");
+        assert!(timed("record.start", start_params(Path::new("/other/e.mp4")), quick).get("result").is_some(), "a new one after a failure");
+        assert!(timed("record.stop", json!({}), quick).get("result").is_some());
+        // the disk comes back for the first: the person is told it really ended, with its length
+        stuck_a.store(false, Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(5);
+        let told = || log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingStopped { path, duration_ms: 2500 } if path == "/stuck/a.mp4"));
+        while !told() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(told(), "{:?}", log.lock().unwrap());
+        let st = timed("record.status", json!({}), quick);
+        assert_eq!(st["result"]["finishing"], json!([{"path": "/stuck/d.mp4", "error": "Disco cheio"}]), "{st}");
+        // the end waits for what is still stuck only its bound (it stays for the recovery)
+        let mut d = Arc::try_unwrap(d).ok().expect("one owner");
+        d.shutdown_wait = Some(Duration::from_millis(500));
+        let t0 = Instant::now();
+        d.shutdown();
+        assert!(t0.elapsed() < Duration::from_secs(2), "the end waited {:?}", t0.elapsed());
+        stuck_d.store(false, Ordering::SeqCst);
+    }
+
+    /// The event goes out while the finish is still listed (a SIGTERM waiting on what is being finished sees it
+    /// delivered), and the daemon's end waits for the answers being written.
+    #[test]
+    fn the_event_goes_out_before_the_finish_leaves_the_list() {
         let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
         let weak: Arc<std::sync::OnceLock<std::sync::Weak<Daemon>>> = Arc::default();
         let (seen2, weak2) = (seen.clone(), weak.clone());
@@ -3080,7 +3340,7 @@ mod tests {
             Daemon::default()
                 .with_consent(Consent::Allow)
                 .with_hook(Box::new(move |e| {
-                    let held = weak2.get().and_then(std::sync::Weak::upgrade).is_some_and(|d| !matches!(*lock(&d.core.slot), Slot::Idle));
+                    let held = weak2.get().and_then(std::sync::Weak::upgrade).is_some_and(|d| !lock(&d.core.finishing).is_empty());
                     let kind = match e {
                         Event::RecordingStopped { .. } => "stopped",
                         Event::RecordingStarted { .. } => "started",
@@ -3180,9 +3440,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A panic while a failed recording is finished gives the place back and still tells the person.
+    /// A panic while a failed recording is finished takes it off the list and still tells the person why it failed.
     #[test]
-    fn a_panic_while_finishing_gives_the_place_back() {
+    fn a_panic_while_finishing_still_ends_the_finish() {
         let error = Arc::new(Mutex::new(None));
         let fake = Fake { path: "/x/a.mp4".into(), error: error.clone(), stop_panics: true, ..Fake::default() };
         let out: Arc<Mutex<Option<FailNotify>>> = Arc::default();

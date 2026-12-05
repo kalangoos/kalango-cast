@@ -176,7 +176,11 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
 - **Indicador**: o daemon avisa início, fim e falha da gravação ao `Hook` (impresso no terminal do `kalango-castd`)
   e à janela registrada. A falha é avisada **no momento em que o escritor a vê** (disco cheio, por exemplo), sem
   esperar um `record.stop`, e a captura de vídeo e de som é parada ali; descartar uma gravação falha no `record.start`
-  seguinte não repete o aviso. A **janela tem um indicador sempre visível** (ponto vermelho, o estado e o cronômetro na
+  seguinte não repete o aviso. **Nenhuma chamada espera o disco** (docs/GRAVADOR-TEMPO.md, item 6): o `record.stop` para a
+  captura e responde o que o arquivo tem se ele termina em até 5 s, ou que está terminando no disco (`finishing: true`);
+  o lugar fica livre na hora (grava-se de novo, noutro disco ou no mesmo, até o limite de cada disco), e
+  `recording_stopped` (com a duração) ou `recording_failed` diz quando o arquivo acabou de verdade; um marcador e um
+  clipe também nunca seguram uma chamada à espera do disco. A **janela tem um indicador sempre visível** (ponto vermelho, o estado e o cronômetro na
   barra do alto da janela, em **todas as páginas**, a primeira vez e Áudio incluídas, fora de qualquer rolagem), que segue **o que o próprio serviço diz** na conexão registrada (`recording_started`/`stopped`/
   `failed`): uma gravação que o serviço diz estar rodando aparece ("REC · o serviço está gravando") e pode ser parada
   ali, também a de outro programa ou a nossa depois de uma resposta em que não dá para confiar. Durante uma gravação,
@@ -371,7 +375,8 @@ Métodos do serviço: `capabilities`, `sources.list`, `record.start` (`source`, 
 `overwrite`, `iso_audio` (um arquivo a mais por som, ao lado), `replay_s` (0 a 600: os últimos segundos guardados na
 memória) e `request_id` (o pedido em espera, perguntado de novo); um campo de tipo errado é recusado), `record.status`
 (durante um início lento responde `starting: true`, e `record.stop` cancela esse início; fora isso: quadros por segundo,
-perdidos, codificador, latência, taxa de bits, CPU, GPU, pausa, o que capta), `record.stop`, `record.pause` e
+perdidos, codificador, latência, taxa de bits, CPU, GPU, pausa, o que capta; e `finishing`, o que está terminando no
+disco), `record.stop`, `record.pause` e
 `record.resume`, `record.mark` (`label`: um marcador no arquivo de marcadores ao lado), `record.replay` (salva os
 últimos `replay_s` segundos como um clipe), e o consentimento: `consent.approve` e `consent.deny` (`token`),
 `consent.cancel` (quem perguntou retira o pedido) e `consent.handler.register` (para a janela; veja "Privacidade e

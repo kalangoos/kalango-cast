@@ -110,6 +110,25 @@ fn a_stuck_disk_holds_no_one_and_no_other_disk_and_never_piles_up_threads() {
     wait_until("it ended", || watch.ended());
     assert_eq!(publishers_waiting_on(&d), 0, "one that ended counts");
 
+    // a recording held in a sync while it still records does not count; once it is stopped (released: its file is
+    // being finished on a thread of its own) it does, at once, though its publisher's sync began before (round 34)
+    let mut w = Writer::create(&d.join("released.mp4"), &config, true).unwrap();
+    let stuck = w.stuck_disk();
+    stuck.store(true, Ordering::Release);
+    all.lock().unwrap().push(stuck.clone());
+    let released = Arc::new(AtomicBool::new(false));
+    w.released_by(released.clone());
+    a_fragment(&mut w);
+    let watch = w.publisher_watch().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(publishers_waiting_on(&d), 0, "a recording that goes on counts");
+    released.store(true, Ordering::SeqCst);
+    assert_eq!(publishers_waiting_on(&d), 1, "a stopped recording held by its disk does not count");
+    stuck.store(false, Ordering::Release);
+    wait_until("its sync came back", || publishers_waiting_on(&d) == 0);
+    w.finish().unwrap();
+    assert!(watch.ended());
+
     // 16 held by this disk: no file is begun on it (not even an empty one), while another disk goes on
     let mut flags = Vec::new();
     for k in 0..16 {

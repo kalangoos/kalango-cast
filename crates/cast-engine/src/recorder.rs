@@ -179,57 +179,136 @@ impl RecordOptions {
 /// The recording's markers, and whether its file is at its name yet. A replacement is not until its first fragment is on
 /// disk: until then the markers stay in memory, so the old recording's chapters are never overwritten by a new one that
 /// may still fail; when it takes the old one's place, its markers (or none: the old file's go) are written for it.
+/// They are written by a thread of their own, the newest list each time: a mark is asked under the daemon's lock, and
+/// a disk that does not finish anything must never hold it (round 34: a sync held the lock, and every call with it).
 pub(crate) struct MarkerBook {
     state: Mutex<(Vec<cast_core::markers::Marker>, bool)>,
     path: PathBuf,
     /// The recording file's inode (the markers carry it; None: unknown, markers cannot be saved).
     ino: Option<u64>,
+    /// The writer's queue (started at the first write), and the lists sent to it so far.
+    writer: Mutex<Option<Sender<MarkersJob>>>,
+    sent: std::sync::atomic::AtomicU64,
+    /// The last list written (its number) and how it went.
+    written: Arc<Written>,
+    /// Test seam: while set, the writer does not write (a disk that does not finish anything).
+    #[cfg(test)]
+    stuck: Arc<AtomicBool>,
 }
+
+/// A list of markers to write, and its number.
+type MarkersJob = (u64, Vec<cast_core::markers::Marker>);
+
+/// The last list of markers written (its number) and how it went; signalled at each.
+type Written = (Mutex<(u64, Result<(), String>)>, std::sync::Condvar);
+
+/// How long a mark waits for its markers to be written before it answers (kept in memory meanwhile, written when the
+/// disk finishes, and with the file at its end).
+const MARK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl MarkerBook {
     fn new(path: PathBuf, ino: Option<u64>, placed: bool) -> MarkerBook {
-        MarkerBook { state: Mutex::new((Vec::new(), placed)), path, ino }
+        MarkerBook {
+            state: Mutex::new((Vec::new(), placed)),
+            path,
+            ino,
+            writer: Mutex::new(None),
+            sent: std::sync::atomic::AtomicU64::new(0),
+            written: Arc::new((Mutex::new((0, Ok(()))), std::sync::Condvar::new())),
+            #[cfg(test)]
+            stuck: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn list(&self) -> Vec<cast_core::markers::Marker> {
         lock(&self.state).0.clone()
     }
 
-    fn save(&self, all: &[cast_core::markers::Marker]) -> Result<(), String> {
+    /// Hands `all` to the writer thread; its number.
+    fn send(&self, all: Vec<cast_core::markers::Marker>) -> Result<u64, String> {
         let ino = self.ino.ok_or_else(|| tr("The markers could not be saved").to_string())?;
-        cast_core::markers::write(&self.path, ino, all).map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))
+        let mut w = lock(&self.writer);
+        if w.is_none() {
+            let (tx, rx) = mpsc::channel::<MarkersJob>();
+            let (path, written) = (self.path.clone(), self.written.clone());
+            #[cfg(test)]
+            let stuck = self.stuck.clone();
+            std::thread::Builder::new()
+                .name("cast-markers".into())
+                .spawn(move || {
+                    while let Ok(mut job) = rx.recv() {
+                        #[cfg(test)]
+                        while stuck.load(Ordering::SeqCst) {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        // only the newest list goes (it holds the earlier ones)
+                        while let Ok(newer) = rx.try_recv() {
+                            job = newer;
+                        }
+                        let r = cast_core::markers::write(&path, ino, &job.1).map_err(|e| format!("{}: {e}", tr("The markers could not be saved")));
+                        *lock(&written.0) = (job.0, r);
+                        written.1.notify_all();
+                    }
+                })
+                .map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))?;
+            *w = Some(tx);
+        }
+        let n = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
+        w.as_ref().map(|tx| tx.send((n, all))).transpose().map_err(|_| tr("The markers could not be saved").to_string())?;
+        Ok(n)
     }
 
     fn add(&self, m: cast_core::markers::Marker) -> Result<(), String> {
         use cast_core::markers::MAX_MARKERS;
-        let mut st = lock(&self.state);
-        if st.0.len() >= MAX_MARKERS {
-            return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
-        }
-        st.0.push(m);
-        if st.1 {
-            self.save(&st.0)?;
+        let all = {
+            let mut st = lock(&self.state);
+            if st.0.len() >= MAX_MARKERS {
+                return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
+            }
+            st.0.push(m);
+            if !st.1 {
+                return Ok(());
+            }
+            st.0.clone()
+        };
+        let n = self.send(all)?;
+        // what writing it said, if it is done in a moment; otherwise it is kept and written when the disk finishes
+        let g = lock(&self.written.0);
+        let (g, _) = self.written.1.wait_timeout_while(g, MARK_WAIT, |w| w.0 < n).unwrap_or_else(|e| e.into_inner());
+        if g.0 >= n {
+            return g.1.clone();
         }
         Ok(())
+    }
+
+    /// Waits until every list handed to the writer is written (the end of the recording, on the thread that finishes
+    /// its file: the markers are on disk when it is).
+    fn flush(&self) {
+        let n = self.sent.load(Ordering::SeqCst);
+        let g = lock(&self.written.0);
+        drop(self.written.1.wait_while(g, |w| w.0 < n));
     }
 
     /// The markers written for a recording kept under another name (a replacement that did not take the old one's place).
     fn write_for(&self, kept: &std::path::Path) {
         use std::os::unix::fs::MetadataExt;
-        let st = lock(&self.state);
-        if let (false, Ok(meta)) = (st.0.is_empty(), std::fs::metadata(kept)) {
-            let _ = cast_core::markers::write(kept, meta.ino(), &st.0);
+        let list = self.list();
+        if let (false, Ok(meta)) = (list.is_empty(), std::fs::metadata(kept)) {
+            let _ = cast_core::markers::write(kept, meta.ino(), &list);
         }
     }
 
     /// The recording is now at its name: its markers are written for it, or the old file's go.
     fn placed(&self) {
-        let mut st = lock(&self.state);
-        st.1 = true;
-        if st.0.is_empty() {
+        let all = {
+            let mut st = lock(&self.state);
+            st.1 = true;
+            st.0.clone()
+        };
+        if all.is_empty() {
             cast_core::markers::forget(&self.path);
         } else {
-            let _ = self.save(&st.0);
+            let _ = self.send(all);
         }
     }
 }
@@ -426,6 +505,8 @@ pub struct Recorder {
     iso_names: Vec<String>,
     /// Where the file was opened when it replaces an old recording (until its first frame).
     replacement: Option<PathBuf>,
+    /// Set when it stops ([`MuxExtras::released`]).
+    released: Arc<AtomicBool>,
 }
 
 struct VideoState {
@@ -778,6 +859,9 @@ struct MuxExtras {
     /// The media time now (None while paused): when nothing comes for a moment the writer is told the time goes on
     /// ([`Writer::tick`]: a still screen without sound still reaches the disk).
     media_now: Option<MediaNow>,
+    /// Set when the recording stops: its writers (the file, the ISO files) are told, so that from then on, held in a
+    /// sync by their disk while the file is finished, they count in that disk's limit (`cast_mux::Writer::released_by`).
+    released: Option<Arc<AtomicBool>>,
     /// Test seam: the writer fails after this many frames (a disk that fills up).
     #[cfg(test)]
     fail_after_frames: Option<u32>,
@@ -803,6 +887,7 @@ fn recording_extras(
     markers: Arc<MarkerBook>,
     placeable: Arc<AtomicBool>,
     media_now: MediaNow,
+    released: Arc<AtomicBool>,
 ) -> MuxExtras {
     MuxExtras {
         replay,
@@ -811,6 +896,7 @@ fn recording_extras(
         markers: Some(markers),
         placeable: Some(placeable),
         media_now: Some(media_now),
+        released: Some(released),
         #[cfg(test)]
         fail_after_frames: None,
         #[cfg(test)]
@@ -836,7 +922,12 @@ fn mux_thread(
     let (fail_after, mut frames_in) = (extras.fail_after_frames, 0u32);
     #[cfg(test)]
     let (fail_after_packets, mut packets_in) = (extras.fail_after_packets, 0u32);
-    let MuxExtras { mut replay, iso_paths, mut swap, markers, placeable, media_now, .. } = extras;
+    let MuxExtras { mut replay, iso_paths, mut swap, markers, placeable, media_now, released, .. } = extras;
+    let release = |w: &Writer| {
+        if let Some(r) = &released {
+            w.released_by(r.clone());
+        }
+    };
     let may_place = || placeable.as_ref().is_none_or(|p| p.load(Ordering::Acquire));
     let markers = markers.as_deref();
     // sound reached the file (a recording whose encoder lost every frame still has its sound)
@@ -923,7 +1014,10 @@ fn mux_thread(
                         Writer::create(p, &c, false).inspect(|_| iso_created.push(p.clone()))
                     };
                     iso.push(match opened {
-                        Ok(w) => Some(w),
+                        Ok(w) => {
+                            release(&w);
+                            Some(w)
+                        }
                         Err(e) => {
                             note_iso_error(&error, &counters, format!("{}: {e}", p.display()));
                             None
@@ -933,6 +1027,7 @@ fn mux_thread(
                 let Some(open) = open.take() else { continue };
                 match open(&config) {
                     Ok(mut w) => {
+                        release(&w);
                         let mut result = Ok(());
                         for (track, data, pts) in early.drain(..) {
                             if result.is_ok() {
@@ -1064,6 +1159,13 @@ fn mux_thread(
             note_iso_error(&error, &counters, e.to_string());
         }
     }
+    // (the markers' last list on disk with the file; and once more after it takes its place, below)
+    let flush_markers = || {
+        if let Some(m) = markers {
+            m.flush();
+        }
+    };
+    flush_markers();
     let finished = match (failure, writer) {
         (Some(e), _) => Err(e),
         (None, Some(w)) => w.finish().map_err(|e| {
@@ -1077,6 +1179,7 @@ fn mux_thread(
     if finished.is_ok() && !(replacing && !wrote_frame) && (!replacing || may_place()) {
         // a short recording that ended before its first fragment: finished (on disk) now, so it takes the old one's place now
         put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
+        flush_markers();
         return finished;
     }
     // a replacement not in place (sound but no picture, or the writer failed, a full disk): the old recording and its
@@ -1377,6 +1480,8 @@ impl Recorder {
         let media_now = recording_media_now(clock, pauses.clone());
         let placeable = closed_gate();
         let p2 = placeable.clone();
+        let released = Arc::new(AtomicBool::new(false));
+        let r2 = released.clone();
         let mux = std::thread::Builder::new()
             .name("cast-mux".into())
             .spawn(move || {
@@ -1391,7 +1496,7 @@ impl Recorder {
                         c2,
                         e2,
                         n3.clone(),
-                        recording_extras(ring, iso_paths, swap, mux_markers, p2, media_now),
+                        recording_extras(ring, iso_paths, swap, mux_markers, p2, media_now, r2),
                     )
                 }))
                 .unwrap_or_else(|p| {
@@ -1477,6 +1582,7 @@ impl Recorder {
         Ok(Recorder {
             audio_tracks: if audio.is_some() { targets.len() as u32 } else { 0 },
             placeable,
+            released,
             captures: captures_of(&targets, audio.is_some()),
             options,
             counters,
@@ -1633,6 +1739,7 @@ impl Recorder {
     /// Ends a start that was cancelled: the capture halts and nothing it recorded is kept, never put in the old
     /// recording's place; what it created (the new file, its ISO files, a hidden replacement) goes.
     pub fn cancel(mut self) {
+        self.released.store(true, Ordering::SeqCst);
         self.capture.halt();
         let _ = self.mux_tx.send(MuxMsg::Discard);
         let _ = self.mux.take().map(|m| m.join());
@@ -1647,6 +1754,8 @@ impl Recorder {
     }
 
     pub fn stop(mut self) -> Result<(Summary, Status), String> {
+        // nobody records into its files any more: held by their disk from now on, they count in its limit
+        self.released.store(true, Ordering::SeqCst);
         self.capture.halt();
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
         let summary = finish_recording(&self.pauses, &self.clock, &self.mux_tx, self.mux.take());
@@ -2115,8 +2224,15 @@ mod tests {
         let (ra, _) = mpsc::channel();
         let markers = Arc::new(MarkerBook::new(path.clone(), None, true));
         let gate = Arc::new(AtomicBool::new(true));
-        let extras =
-            recording_extras(None, vec![], None, markers, gate, recording_media_now(MediaClock::starting_now(), Arc::new(Pauses::default())));
+        let extras = recording_extras(
+            None,
+            vec![],
+            None,
+            markers,
+            gate,
+            recording_media_now(MediaClock::starting_now(), Arc::new(Pauses::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
         assert!(extras.media_now.is_some());
         let mux = std::thread::spawn(move || {
             mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
@@ -2432,6 +2548,37 @@ mod tests {
     /// A replacement's markers wait until it is in place (the old recording keeps its chapters while the new one may
     /// still fail); in place, they are written for it, and one without markers takes the old file's away (the deleted
     /// file's inode can come back).
+    /// A mark never waits on a disk that does not finish anything (it is asked under the daemon's lock: round 34): it
+    /// answers within its wait, kept in memory, listed at once, and on disk once the disk finishes; and only the newest
+    /// list is written.
+    #[test]
+    fn a_mark_never_waits_on_a_stuck_disk() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-marks-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
+        std::fs::write(&path, b"x").unwrap();
+        let book = MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), true);
+        book.add(cast_core::markers::Marker { at_s: 0.5, label: "one".into() }).unwrap();
+        assert_eq!(cast_core::markers::read(&path).len(), 1, "a disk that finishes: written before the answer");
+        book.stuck.store(true, Ordering::SeqCst);
+        for (k, label) in ["two", "three"].into_iter().enumerate() {
+            let t0 = Instant::now();
+            book.add(cast_core::markers::Marker { at_s: 1.0 + k as f64, label: label.into() }).unwrap();
+            assert!(t0.elapsed() < MARK_WAIT + Duration::from_millis(500), "the mark waited {:?}", t0.elapsed());
+        }
+        let t0 = Instant::now();
+        assert_eq!(book.list().len(), 3, "listed at once");
+        assert!(t0.elapsed() < Duration::from_millis(100));
+        assert_eq!(cast_core::markers::read(&path).len(), 1, "not on disk yet");
+        book.stuck.store(false, Ordering::SeqCst);
+        book.flush();
+        let on_disk: Vec<String> = cast_core::markers::read(&path).into_iter().map(|m| m.label).collect();
+        assert_eq!(on_disk, ["one", "two", "three"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn markers_follow_the_replacement() {
         use std::os::unix::fs::MetadataExt;

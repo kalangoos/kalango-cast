@@ -326,6 +326,7 @@
   "Save the chapters": "Salvar os capítulos",
   "Save the replay (last 2 min, while recording)": "Salvar o replay (últimos 2 min, gravando)",
   "Saved in {path}.": "Salvo em {path}.",
+  "Finishing {path} on disk: the disk has not confirmed it yet. You can record again; you will be told when it is done.": "Terminando {path} no disco: o disco ainda não confirmou. Já dá para gravar de novo; avisamos quando terminar.",
   "Saved {path} ({time})": "Salvo em {path} ({time})",
   "Saved: {path}": "Salvo: {path}",
   "Saver (battery)": "Economia (bateria)",

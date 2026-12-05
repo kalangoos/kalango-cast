@@ -304,7 +304,9 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
             }),
             // the service's own word, on the connection checked to be it: the indicator follows it
             "recording_started" => Some(Msg::ServiceRecording { path: p["path"].as_str().unwrap_or("").to_string(), at: now }),
-            "recording_stopped" => Some(Msg::ServiceStopped { path: p["path"].as_str().unwrap_or("").to_string() }),
+            "recording_stopped" => {
+                Some(Msg::ServiceStopped { path: p["path"].as_str().unwrap_or("").to_string(), duration_s: p["duration_s"].as_f64() })
+            }
             _ => None,
         };
     }
@@ -519,7 +521,7 @@ mod tests {
         ));
         assert!(matches!(
             event_to_msg(r#"{"method":"event","params":{"type":"recording_stopped","path":"/a"}}"#, now),
-            Some(Msg::ServiceStopped { path }) if path == "/a"
+            Some(Msg::ServiceStopped { path, .. }) if path == "/a"
         ));
         assert!(matches!(event_to_msg(r#"{"id":5,"result":{"path":"/a","duration_s":2.0,"status":{}}}"#, now), Some(Msg::Stopped { .. })));
         assert!(matches!(event_to_msg(r#"{"id":5,"error":{"code":-32000,"message":"no"}}"#, now), Some(Msg::StopFailed(m)) if m == "no"));
