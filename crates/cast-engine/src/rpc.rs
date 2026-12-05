@@ -498,6 +498,10 @@ struct Core {
     #[cfg(test)]
     watch_exit: Mutex<Option<Box<dyn Fn() + Send>>>,
     handler: Mutex<Option<HandlerSlot>>,
+    /// The connection of a handler dropped because it could not take an event (its socket broken, or not read): the
+    /// person's app as good as gone. Its closing, or its silence, ends the live it started as if it were still the
+    /// handler; a new handler clears it.
+    lost_handler: Mutex<Option<u64>>,
     hook: Option<Hook>,
     ttl: Duration,
     next_id: AtomicU64,
@@ -519,6 +523,7 @@ impl Default for Core {
         Core {
             slot: Mutex::new(Slot::Idle),
             handler: Mutex::new(None),
+            lost_handler: Mutex::new(None),
             hook: None,
             ttl: CONSENT_TTL,
             next_id: AtomicU64::new(0),
@@ -558,6 +563,7 @@ impl Core {
         let note = json!({"jsonrpc": "2.0", "method": "event", "params": event_json(e, self.ttl)});
         let sent = send_line(&mut *lock(&h.out), &note).is_ok();
         if !sent {
+            *lock(&self.lost_handler) = Some(h.conn);
             *slot = None;
         }
         sent
@@ -580,7 +586,8 @@ impl Core {
                     let unseen = lock(&me.live_seen).is_none_or(|t| t.elapsed() > unseen_after);
                     // only a live the person's app started is expected to be asked about (without the app, or for a
                     // live a script started under Allow, nothing asks)
-                    if unseen && lock(&me.handler).is_some() && me.live_by_app.load(Ordering::Acquire) {
+                    let app_was_there = lock(&me.handler).is_some() || lock(&me.lost_handler).is_some();
+                    if unseen && app_was_there && me.live_by_app.load(Ordering::Acquire) {
                         let _ = rec.live_stop();
                         let why = trf(
                             "The live ended: Kalango Cast stopped showing it (it did not ask about it for {s} s; it may have frozen)",
@@ -809,6 +816,7 @@ impl Daemon {
             }
             let _ = lock(&ctx.out).set_write_timeout(Some(PUSH_TIMEOUT));
             *slot = Some(HandlerSlot { conn: ctx.id, process: ctx.process, out: ctx.out.clone() });
+            *lock(&self.core.lost_handler) = None;
         }
         // a request that was held before the UI registered is handed over now (the terminal's notice stands too)
         let waiting = Some(lock(&self.pending)).and_then(|p| {
@@ -832,7 +840,13 @@ impl Daemon {
             if was {
                 *slot = None;
             }
-            was
+            // (or the handler dropped earlier for an event it could not take: its connection closing now is the same)
+            let mut lost = lock(&self.core.lost_handler);
+            let was_lost = *lost == Some(id);
+            if was_lost {
+                *lost = None;
+            }
+            was || was_lost
         };
         if was_handler && self.core.live_by_app.load(Ordering::Acquire) {
             // the app the person uses is gone (closed, crashed, killed): nothing shows the live it started any more, so
@@ -3326,6 +3340,57 @@ mod tests {
             tr("The live ended: Kalango Cast closed, so nothing showed it any more"),
             "and says why"
         );
+    }
+
+    /// The person's app lost as the consent handler in any way — an event it could not take (its socket broken) as well
+    /// as its connection closing — is the app gone for the live it started: the live ends and its status says why.
+    #[test]
+    fn a_handler_that_cannot_take_an_event_is_the_app_gone() {
+        let live_stops = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let d = Arc::new(Arc::try_unwrap(d).ok().expect("one owner").with_handler_secret(SECRET.into()));
+        let (ui, ui_in) = conn(1, my_uid());
+        assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
+        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
+        // the app's end of its connection goes away: the next event cannot be sent, and the handler is dropped
+        drop(ui_in);
+        d.core.emit(Event::RecordingStarted { path: "/home/me/Videos/l.mp4".into() });
+        assert!(lock(&d.core.handler).is_none(), "(the handler is dropped, as before)");
+        // then its connection closes: the live it started ends now (it used to go on: the handler was already gone)
+        d.connection_closed(1);
+        let end = Instant::now() + Duration::from_secs(3);
+        while live_stops.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "the person's app is gone: the live ends");
+        assert!(call(&d, "live.status", json!({}))["result"]["ended"].is_string(), "and says why");
+    }
+
+    /// A handler dropped for an event it could not take, whose connection never closes and which stops asking: the
+    /// watcher still ends the live it started (it used to need a registered handler).
+    #[test]
+    fn a_lost_handler_that_goes_silent_ends_its_live() {
+        let live_stops = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/home/me/Videos/l.mp4".into(), live_stops: live_stops.clone(), ..Fake::default() };
+        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let d = Arc::new(Arc::try_unwrap(d).ok().expect("one owner").with_handler_secret(SECRET.into()));
+        let (ui, ui_in) = conn(1, my_uid());
+        assert!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET})).get("error").is_none());
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/l.mp4"))).get("error").is_none());
+        let dest = json!({"destinations": [{"name": "YouTube", "url": "rtmp://a.example/live2", "key": "k"}]});
+        assert!(call_from(&d, &ui, "live.start", dest).get("error").is_none());
+        drop(ui_in);
+        d.core.emit(Event::RecordingStarted { path: "/home/me/Videos/l.mp4".into() });
+        assert!(lock(&d.core.handler).is_none());
+        let end = Instant::now() + Duration::from_secs(5);
+        while live_stops.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(live_stops.load(Ordering::SeqCst), 1, "nothing shows it: it ended");
+        assert!(call(&d, "live.status", json!({}))["result"]["ended"].is_string());
     }
 
     /// A live the person's app stops asking about (it froze, its connections still open) ends and its status says why,
