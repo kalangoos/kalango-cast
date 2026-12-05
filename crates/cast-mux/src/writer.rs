@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use cast_core::clock::ns_to_ticks;
@@ -44,11 +44,76 @@ const HEADER: u64 = u64::MAX;
 #[doc(hidden)]
 pub static SYNC_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Publishers given up while their disk still had their syncs (a writer dropped after a failure): they end on their
-/// own, never waited for. Past [`MAX_ABANDONED`] of them still waiting (a disk that does not finish anything), no new
-/// file is begun: the threads never pile up.
-static ABANDONED: AtomicUsize = AtomicUsize::new(0);
-const MAX_ABANDONED: usize = 16;
+/// Publishers given up (a writer dropped after a failure) that are inside a sync of their disk, per disk (`st_dev`):
+/// they end on their own, never waited for. Past [`MAX_WAITING`] of them on a disk (one that does not finish anything),
+/// no new file is begun on it, so the threads never pile up; other disks go on (round 33: the count was the process's,
+/// and one stuck disk stopped recordings on any other until a restart). One that is not in a sync does not count: it is
+/// not held by its disk (round 33: every one given up counted until it ended).
+static WAITING: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+const MAX_WAITING: usize = 16;
+
+/// Given-up publishers inside a sync of disk `dev`.
+fn waiting_on(dev: u64) -> usize {
+    WAITING.lock().map_or(0, |w| w.iter().find(|e| e.0 == dev).map_or(0, |e| e.1))
+}
+
+/// For the tests: given-up publishers inside a sync of the disk `path` is on.
+#[doc(hidden)]
+pub fn publishers_waiting_on(path: &Path) -> usize {
+    std::fs::metadata(path).map_or(0, |m| waiting_on(m.dev()))
+}
+
+/// Refuses to begin a file on disk `dev` when [`MAX_WAITING`] given-up publishers are held by it.
+fn disk_free(dev: u64) -> io::Result<()> {
+    if waiting_on(dev) >= MAX_WAITING {
+        return Err(io::Error::other(cast_core::tr("the disk has not finished what earlier recordings wrote")));
+    }
+    Ok(())
+}
+
+/// A publisher's life: given up (its writer dropped without waiting for it), inside a sync, ended; and whether it is
+/// counted in [`WAITING`], which is "given up and inside a sync", kept true under the lock (giving up as it ends never
+/// leaves one counted: round 33's M6, a race between the two).
+#[derive(Clone, Copy, Default)]
+struct Life {
+    given_up: bool,
+    syncing: bool,
+    ended: bool,
+    counted: bool,
+}
+
+struct Lifeline {
+    dev: u64,
+    life: Mutex<Life>,
+}
+
+impl Lifeline {
+    fn set(&self, change: impl FnOnce(&mut Life)) {
+        let Ok(mut life) = self.life.lock() else { return };
+        change(&mut life);
+        let counts = life.given_up && life.syncing;
+        if counts != life.counted {
+            life.counted = counts;
+            if let Ok(mut w) = WAITING.lock() {
+                match w.iter().position(|e| e.0 == self.dev) {
+                    Some(k) if counts => w[k].1 += 1,
+                    Some(k) => {
+                        w[k].1 = w[k].1.saturating_sub(1);
+                        if w[k].1 == 0 {
+                            w.swap_remove(k);
+                        }
+                    }
+                    None if counts => w.push((self.dev, 1)),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn get(&self) -> Life {
+        self.life.lock().map_or_else(|_| Life::default(), |l| *l)
+    }
+}
 
 /// `file.sync_data()`, [`SYNC_DELAY_MS`] longer, and waiting while `stuck` (the tests' disk that does not finish): every
 /// sync of the writer goes through it, so a test sees any that holds the writer back.
@@ -93,20 +158,16 @@ impl Published {
 struct Publisher {
     jobs: Option<mpsc::SyncSender<(u64, bool)>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// [`RUNNING`], [`GIVEN_UP`] (dropped while running: counted in [`ABANDONED`]) or [`ENDED`].
-    life: Arc<AtomicU8>,
+    life: Arc<Lifeline>,
 }
-
-const RUNNING: u8 = 0;
-const GIVEN_UP: u8 = 1;
-const ENDED: u8 = 2;
 
 impl Publisher {
     fn start(file: &File, state: Arc<Published>, stuck: Arc<AtomicBool>) -> io::Result<Publisher> {
+        let dev = file.metadata()?.dev();
         let file = file.try_clone()?;
         let (tx, rx) = mpsc::sync_channel::<(u64, bool)>(PUBLISH_QUEUE);
-        let life = Arc::new(AtomicU8::new(RUNNING));
-        let ends = life.clone();
+        let life = Arc::new(Lifeline { dev, life: Mutex::new(Life::default()) });
+        let lives = life.clone();
         let thread = std::thread::Builder::new().name("kalango-cast-publish".into()).spawn(move || {
             for (at, video) in rx {
                 if state.error.lock().map_or(true, |e| e.is_some()) {
@@ -114,7 +175,10 @@ impl Publisher {
                 }
                 // its data on disk, then its index made the box players read (the header: on disk, nothing to publish)
                 let publish = |()| if at == HEADER { Ok(()) } else { file.write_all_at(b"moof", at + 4) };
-                match sync_data(&file, &stuck).and_then(publish) {
+                lives.set(|l| l.syncing = true);
+                let synced = sync_data(&file, &stuck);
+                lives.set(|l| l.syncing = false);
+                match synced.and_then(publish) {
                     Ok(()) if at != HEADER => state.count(video),
                     Ok(()) => {}
                     Err(e) => {
@@ -124,9 +188,7 @@ impl Publisher {
                     }
                 }
             }
-            if ends.swap(ENDED, Ordering::AcqRel) == GIVEN_UP {
-                ABANDONED.fetch_sub(1, Ordering::AcqRel);
-            }
+            lives.set(|l| l.ended = true);
         })?;
         Ok(Publisher { jobs: Some(tx), thread: Some(thread), life })
     }
@@ -146,29 +208,25 @@ impl Drop for Publisher {
     fn drop(&mut self) {
         drop(self.jobs.take());
         if self.thread.take().is_some() {
-            ABANDONED.fetch_add(1, Ordering::AcqRel);
-            if self.life.compare_exchange(RUNNING, GIVEN_UP, Ordering::AcqRel, Ordering::Acquire).is_err() {
-                // it had ended already
-                ABANDONED.fetch_sub(1, Ordering::AcqRel);
-            }
+            self.life.set(|l| l.given_up = true);
         }
     }
 }
 
 /// For the tests: whether a writer's publisher has been given up (its writer dropped while it still had work).
 #[doc(hidden)]
-pub struct PublisherWatch(Arc<AtomicU8>);
+pub struct PublisherWatch(Arc<Lifeline>);
 
 impl PublisherWatch {
     pub fn given_up(&self) -> bool {
-        self.0.load(Ordering::Acquire) == GIVEN_UP
+        let l = self.0.get();
+        l.given_up && !l.ended
     }
-}
 
-/// Publishers given up whose disk has not finished their syncs yet (the tests).
-#[doc(hidden)]
-pub fn abandoned_publishers() -> usize {
-    ABANDONED.load(Ordering::Acquire)
+    /// Whether its thread has ended.
+    pub fn ended(&self) -> bool {
+        self.0.get().ended
+    }
 }
 /// At most this many samples in one fragment (all tracks): its index (12 bytes a sample) stays under what the recovery
 /// reads of one (`recover::MAX_INDEX`, 1 MiB), whatever the input (round 29: 30 min of padding in one fragment).
@@ -523,6 +581,13 @@ impl Writer {
     /// Creates the file ([`open_output`]) and writes `ftyp` + `moov` (synced: an empty recording is already a valid
     /// file).
     pub fn create(path: &Path, config: &Config, overwrite: bool) -> io::Result<Writer> {
+        // (nothing is made on a disk that has not finished what earlier writers wrote: not even an empty file)
+        if config.sync {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            if let Ok(m) = std::fs::metadata(parent) {
+                disk_free(m.dev())?;
+            }
+        }
         Self::from_file(open_output(path, overwrite)?, config)
     }
 
@@ -530,8 +595,8 @@ impl Writer {
     /// the file themselves, and for tests that need a failing disk).
     pub fn from_file(file: File, config: &Config) -> io::Result<Writer> {
         // (a disk that has not finished what earlier writers wrote: nothing is begun on it, nothing piles up)
-        if config.sync && ABANDONED.load(Ordering::Acquire) >= MAX_ABANDONED {
-            return Err(io::Error::other(cast_core::tr("the disk has not finished what earlier recordings wrote")));
+        if config.sync {
+            disk_free(file.metadata()?.dev())?;
         }
         let mut tracks = Vec::new();
         let mut id = 1;
