@@ -242,6 +242,9 @@ struct Known {
     file: FileKey,
     captions: AgentCaptions,
     retry: Option<(Instant, Duration)>,
+    /// What `capacidades` last answered at this path, this file or one before it: kept while a changed file's has not
+    /// answered yet (a timeout is not "no Spanish").
+    answered: Option<AgentCaptions>,
 }
 
 /// What the kalango-agente at `bin` says ([`AgentCaptions`]): its file's marks, and `capacidades` when it has that
@@ -303,7 +306,11 @@ fn file_marks(bin: &Path, want: &[&[u8]]) -> Vec<bool> {
 /// delays a caption.
 fn agent_captions_now(bin: &Path) -> AgentCaptions {
     let Some(key) = file_key(bin) else { return basic_captions() };
-    let known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|k| k.file == key).cloned();
+    let (known, last) = {
+        let all = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at_path = all.iter().find(|k| k.file.0 == key.0);
+        (at_path.filter(|k| k.file == key).cloned(), at_path.and_then(|k| k.answered.clone()))
+    };
     if let Some(k) = &known {
         if k.retry.is_none_or(|(at, _)| Instant::now() < at) {
             return k.captions.clone();
@@ -319,14 +326,18 @@ fn agent_captions_now(bin: &Path) -> AgentCaptions {
         });
     }
     drop(asking);
-    known.map(|k| k.captions).unwrap_or_else(|| AgentCaptions { says_how_sure: file_marks(bin, &[CONFIDENCE_MARK])[0], ..basic_captions() })
+    known.map(|k| k.captions).or(last).unwrap_or_else(|| AgentCaptions { says_how_sure: file_marks(bin, &[CONFIDENCE_MARK])[0], ..basic_captions() })
 }
 
 /// [`agent_captions`] at the moment `now`.
 fn agent_captions_at(bin: &Path, now: Instant) -> AgentCaptions {
     let basic = basic_captions;
     let Some(key) = file_key(bin) else { return basic() };
-    let before = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|k| k.file == key).cloned();
+    let (before, last) = {
+        let all = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at_path = all.iter().find(|k| k.file.0 == key.0);
+        (at_path.filter(|k| k.file == key).cloned(), at_path.and_then(|k| k.answered.clone()))
+    };
     if let Some(k) = &before {
         if k.retry.is_none_or(|(at, _)| now < at) {
             return k.captions.clone();
@@ -356,9 +367,16 @@ fn agent_captions_at(bin: &Path, now: Instant) -> AgentCaptions {
             known.languages.push(l.to_string());
         }
     }
+    // not answered (yet): what this path last answered, when it did, until this file answers
+    let answered = if capabilities.is_some() { Some(known.clone()) } else { last };
+    if retry.is_some() {
+        if let Some(a) = &answered {
+            known = a.clone();
+        }
+    }
     let mut all = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     all.retain(|k| k.file.0 != key.0);
-    all.push(Known { file: key, captions: known.clone(), retry });
+    all.push(Known { file: key, captions: known.clone(), retry, answered });
     known
 }
 
@@ -1282,9 +1300,10 @@ fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Dura
             }
         }
     };
-    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     match status {
-        Some(s) => Ok((s.success(), out, err)),
+        Some(s) => Ok((s.success(), out.join().unwrap_or_default(), err.join().unwrap_or_default())),
+        // killed: never waiting for the pipes, which a program it started may still hold open (a `sleep` under a shell
+        // kept them 5 s past the limit); the readers end when they close
         None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", limit().as_secs().to_string())])),
     }
 }
@@ -2733,6 +2752,45 @@ mod tests {
         assert_eq!(calls.get(), 2, "no third try");
     }
 
+    /// A kalango-agente file that changed, whose `capacidades` does not answer in time, keeps what that path last
+    /// answered (Spanish, here) — a timeout is not "no Spanish" — and is asked again later; when it answers, its
+    /// answer counts (no Spanish).
+    #[test]
+    fn a_timeout_keeps_what_the_agent_last_answered() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-caps-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agente");
+        let answers = |languages: &str| {
+            format!(
+                "#!/bin/sh\n# kalango-agente:comando:capacidades\necho '{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}},\"transcrever_idiomas\":[{languages}]}}'\n"
+            )
+        };
+        cast_core::fork::write_program(&bin, answers("\"pt\",\"en\",\"es\"")).unwrap();
+        let t0 = Instant::now();
+        assert!(agent_captions_at(&bin, t0).languages.iter().any(|l| l == "es"));
+        // swapped for one whose `capacidades` hangs past CAPABILITIES_WITHIN (a new file: another inode)
+        let hangs = dir.join("trava");
+        cast_core::fork::write_program(&hangs, "#!/bin/sh\n# kalango-agente:comando:capacidades\nsleep 15\n").unwrap();
+        std::fs::rename(&hangs, &bin).unwrap();
+        let asked = Instant::now();
+        let now = agent_captions_at(&bin, t0);
+        let took = asked.elapsed();
+        assert!(took >= CAPABILITIES_WITHIN, "it was asked, and timed out");
+        assert!(
+            took < CAPABILITIES_WITHIN + Duration::from_secs(2),
+            "and the limit is the limit: {took:?} (the shell's `sleep` holds the pipes 15 s)"
+        );
+        assert!(now.languages.iter().any(|l| l == "es"), "the timeout keeps what was last answered");
+        assert!(agent_captions_now(&bin).languages.iter().any(|l| l == "es"), "the worker's read too");
+        // replaced by one that answers without Spanish: once asked (a new file), its answer counts
+        let without = dir.join("sem");
+        cast_core::fork::write_program(&without, answers("\"pt\",\"en\"")).unwrap();
+        std::fs::rename(&without, &bin).unwrap();
+        assert!(!agent_captions_at(&bin, t0).languages.iter().any(|l| l == "es"), "a real answer: no Spanish");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The caption worker never waits for `capacidades`: with a kalango-agente that hangs on it, what the file's marks
     /// say comes at once, `capacidades` is asked once on a thread of its own (a second look meanwhile does not ask
     /// again), and an answer it gives later is used.
@@ -2834,6 +2892,13 @@ mod tests {
             spin(4.5);
             assert!(es.has_css_class("on") && !pt.has_css_class("on"), "Spanish stays picked across four looks while the agent has it");
             assert!(es.is_sensitive());
+            // swapped for one whose `capacidades` hangs past its 10 s: a timeout is not "no Spanish" — still on, still
+            // picked (what the path last answered is kept)
+            let hangs = dir.join("trava");
+            cast_core::fork::write_program(&hangs, "#!/bin/sh\n# kalango-agente:comando:capacidades\nsleep 15\n").unwrap();
+            std::fs::rename(&hangs, &bin).unwrap();
+            spin(13.0);
+            assert!(es.is_sensitive() && es.has_css_class("on") && !pt.has_css_class("on"), "a timeout keeps Spanish on and picked");
             // the kalango-agente removed: back to Portuguese
             std::fs::remove_file(&bin).unwrap();
             spin(2.5);

@@ -427,7 +427,10 @@ a marca, que mandaria a palavra ao agente geral). A resposta fica guardada por a
 que já se sabe, ou as marcas do arquivo, e pede `capacidades` numa linha só dele (rodada 19), para um kalango-agente
 travado nunca atrasar uma legenda. A página olha o espanhol de novo a cada 20 s também com o "Español" ligado (rodada
 20): o arquivo trocado por um sem espanhol — outra data, outro tamanho ou outro inode, mesmo renomeado por cima com a
-mesma data e o mesmo tamanho — desliga o botão, e a página que estava em espanhol volta ao português.
+mesma data e o mesmo tamanho — desliga o botão, e a página que estava em espanhol volta ao português. Um arquivo
+trocado cujo `capacidades` não responde (10 s, um erro) não conta como "sem espanhol": fica o que aquele caminho
+respondeu por último, até ele responder de verdade (rodada 21); e os 10 s são 10 s — um programa que o kalango-agente
+deixou com a saída aberta não segura mais a resposta depois do limite.
 
 Medido com esse kalango-agente nos oito corpora dos críticos (r14, r13, r12 com a varredura de chiado, r11, r10, r9,
 h9, h8b), pt e en, guardando a confiança de toda resposta (e da resposta do corte posterior também nos pedaços claros).
