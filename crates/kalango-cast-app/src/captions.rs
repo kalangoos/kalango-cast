@@ -469,9 +469,11 @@ fn caption_of(
     // tempo em que as máquinas…" / "Obrigado."; "El partido se suspendió…" / "The match was suspended…"). Next to
     // nothing is judged on the words the model gave, whatever its confidence: none, a stock phrase, one or two words,
     // a translation, or a form nobody says ([`looks_made_up`]); an answer of several other words — or the same ones the
-    // model was not sure of — says something else, and no caption stands
-    let says_little =
-        |t: &Option<String>| t.as_deref().is_none_or(|t| translated(t) || stock_phrase(t) || words_of(t).len() <= 2 || looks_made_up(t, heard));
+    // model was not sure of — says something else, and no caption stands. A stock phrase with one more word says
+    // something too, however it was heard: "Obrigada a todos." through a wall never let "Eu digo a todos." stand
+    let says_little = |t: &Option<String>| {
+        t.as_deref().is_none_or(|t| translated(t) || stock_phrase(t) || words_of(t).len() <= 2 || (looks_made_up(t, heard) && !stock_with_a_word(t)))
+    };
     let rescued = || {
         ours.iter()
             .find(|(i, t, c)| {
@@ -2997,6 +2999,27 @@ mod tests {
         let asked = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(asked.lines().collect::<Vec<_>>(), ["--json capacidades"; 3], "only the three with the command were asked, once each");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second answer that says something — a stock phrase with one more word, the same as the first's in substance —
+    /// never lets a different first answer stand as if it said nothing: through a wall, "Obrigada a todos." (judged made
+    /// up there, as the phrase) beside "Eu digo a todos." (4 words, 0.906) is no caption. A second that says nothing
+    /// still lets a sure first one stand.
+    #[test]
+    fn a_second_answer_that_says_something_never_rescues_another() {
+        let wall = Hearing { speech_ms: 1312, sure_ms: 384, voice_ms: 1344, boosted: true, muffled: true };
+        let answers = |a: &'static str, b: &'static str| {
+            let mut it = [(a, 0.906), (b, 0.9)].into_iter();
+            move |_: &[f32]| {
+                let (t, m) = it.next().unwrap_or(("", 0.4));
+                Ok((Some(t.to_string()).filter(|t| !t.is_empty()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+            }
+        };
+        assert!(looks_made_up("Obrigada a todos.", wall), "the second, judged as the phrase through a wall");
+        let r = caption_of(&speech(), wall, "pt", answers("Eu digo a todos.", "Obrigada a todos.")).unwrap();
+        assert_eq!(r.0, None, "no rescue of a different first answer");
+        let r = caption_of(&speech(), wall, "pt", answers("Eu digo a todos, meus amigos.", "Hmm.")).unwrap();
+        assert_eq!(r.0.as_deref(), Some("Eu digo a todos, meus amigos."), "a second that says nothing: the sure first stands");
     }
 
     /// An answer that leans to no language ("Barcelona, Madrid, Lisboa.") is not heard in the language asked: with a
