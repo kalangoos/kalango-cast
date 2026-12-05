@@ -425,6 +425,11 @@ impl Writer {
     pub fn write_video(&mut self, data: &[u8], pts_ns: u64, keyframe: bool) -> io::Result<()> {
         let Some(vi) = self.video_index() else { return Ok(()) };
         let ticks = ns_to_ticks(pts_ns, VIDEO_TIMESCALE);
+        // the picture on disk ([`Writer::tick`], or left early for the sound) lasts until this frame: its length there,
+        // which was only how long it had been on screen so far (or a guess of "now" that this frame may come before: the
+        // mux behind a slow disk, round 31), becomes exactly that, so this frame keeps its own time, no gap, no frames
+        // squeezed after a guess
+        self.end_picture_on_disk(vi, ticks)?;
         let t = &mut self.tracks[vi];
         if let Some((prev, prev_key)) = t.held.take() {
             // a timestamp that does not advance still gets one tick (players reject zero durations)
@@ -542,24 +547,42 @@ impl Writer {
         let now = ns_to_ticks(now_ns, VIDEO_TIMESCALE);
         let t = &self.tracks[vi];
         if let Some((held, _)) = t.held {
-            if now >= held.saturating_add(fragment / 2) {
+            // the picture on screen half a fragment, or what is waiting a whole fragment (a slow source: 2 frames a
+            // second never reached the disk in 3.4 s, round 31): to disk, the picture lasting until now
+            if now >= held.saturating_add(fragment / 2) || t.base_ticks.is_some_and(|b| now >= b.saturating_add(fragment)) {
                 // (push_held_video ends the picture 200 ms before what it is given: it is given now + 200 ms)
                 self.push_held_video(now_ns.saturating_add(200_000_000));
                 self.flush()?;
             }
             return Ok(());
         }
-        // the picture already on disk, the last thing of its track there, and nothing since
+        // the picture already on disk, the last thing of its track there, and nothing since: it lasts until now, for
+        // now (the next frame sets its length for good, [`Writer::write_video`])
         if t.early && t.samples.is_empty() && now >= t.end_ticks.saturating_add(fragment / 2) {
-            if let Some((at, start)) = self.last_video_duration {
-                let duration = now.saturating_sub(start).clamp(1, u64::from(u32::MAX)) as u32;
-                self.file.write_all_at(&duration.to_be_bytes(), at)?;
-                if self.sync {
-                    self.file.sync_data()?;
-                }
-                self.tracks[vi].end_ticks = start + u64::from(duration);
-            }
+            self.set_picture_on_disk(vi, now)?;
         }
+        Ok(())
+    }
+
+    /// The picture on disk with nothing after it (no frame since it went: [`Writer::tick`], or left early for the
+    /// sound) ends at `ticks`, the next frame's time: its duration rewritten in place (never under a tick).
+    fn end_picture_on_disk(&mut self, vi: usize, ticks: u64) -> io::Result<()> {
+        let t = &self.tracks[vi];
+        if t.held.is_none() && t.early && t.samples.is_empty() && t.end_ticks != ticks {
+            self.set_picture_on_disk(vi, ticks)?;
+        }
+        Ok(())
+    }
+
+    /// Rewrites the duration of the last video sample on disk so it ends at `until` (in place: 4 bytes of its index).
+    fn set_picture_on_disk(&mut self, vi: usize, until: u64) -> io::Result<()> {
+        let Some((at, start)) = self.last_video_duration else { return Ok(()) };
+        let duration = until.saturating_sub(start).clamp(1, u64::from(u32::MAX)) as u32;
+        self.file.write_all_at(&duration.to_be_bytes(), at)?;
+        if self.sync {
+            self.file.sync_data()?;
+        }
+        self.tracks[vi].end_ticks = start + u64::from(duration);
         Ok(())
     }
 

@@ -797,6 +797,35 @@ fn keep_at_rate(next_due: &mut Option<u64>, pts: u64, fps: u32) -> bool {
 /// The media time now, None while paused.
 type MediaNow = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
+/// The media time of a recording now (its clock, its pauses taken off; None while paused): what the mux tells the
+/// writer when nothing comes ([`Writer::tick`]).
+fn recording_media_now(clock: MediaClock, pauses: Arc<Pauses>) -> MediaNow {
+    Arc::new(move || pauses.media_ns(&clock, monotonic_ns()).and_then(|n| u64::try_from(n).ok()))
+}
+
+/// What a recording's mux is given besides its file and channels.
+fn recording_extras(
+    replay: Option<crate::replay::Ring>,
+    iso_paths: Vec<PathBuf>,
+    swap: Option<(PathBuf, PathBuf)>,
+    markers: Arc<MarkerBook>,
+    placeable: Arc<AtomicBool>,
+    media_now: MediaNow,
+) -> MuxExtras {
+    MuxExtras {
+        replay,
+        iso_paths,
+        swap,
+        markers: Some(markers),
+        placeable: Some(placeable),
+        media_now: Some(media_now),
+        #[cfg(test)]
+        fail_after_frames: None,
+        #[cfg(test)]
+        fail_after_packets: None,
+    }
+}
+
 /// How long the mux waits for something before telling the writer the time goes on.
 const MUX_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -837,23 +866,19 @@ fn mux_thread(
     let mut fragments_seen = 0;
     let mut discard = false;
     // After a failure the loop keeps draining, so the capture side never blocks and buffers keep cycling.
-    let mut last_tick = std::time::Instant::now();
     loop {
-        // when nothing has come for a moment (or every moment while things come), the time goes on for the writer
-        let msg = rx.recv_timeout(MUX_TICK);
-        if last_tick.elapsed() >= MUX_TICK || msg.is_err() {
-            last_tick = std::time::Instant::now();
-            if let (Some(w), Some(now)) = (writer.as_mut(), media_now.as_ref().and_then(|f| f())) {
-                if failure.is_none() {
+        let msg = match rx.recv_timeout(MUX_TICK) {
+            Ok(m) => m,
+            // nothing came for a moment, nothing is waiting: the time goes on for the writer. Only then: never before a
+            // message waiting in the queue (the mux behind a slow disk is no still screen: round 31)
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let (Some(w), Some(now), None) = (writer.as_mut(), media_now.as_ref().and_then(|f| f()), failure.as_ref()) {
                     if let Err(e) = w.tick(now) {
                         fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
                     }
                 }
+                continue;
             }
-        }
-        let msg = match msg {
-            Ok(m) => m,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if failure.is_some() {
@@ -1353,10 +1378,7 @@ impl Recorder {
         let mux_notify = notify.clone();
         let vnotify = notify.clone();
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
-        let media_now: MediaNow = {
-            let pauses = pauses.clone();
-            Arc::new(move || pauses.media_ns(&clock, monotonic_ns()).and_then(|n| u64::try_from(n).ok()))
-        };
+        let media_now = recording_media_now(clock, pauses.clone());
         let placeable = closed_gate();
         let p2 = placeable.clone();
         let mux = std::thread::Builder::new()
@@ -1373,18 +1395,7 @@ impl Recorder {
                         c2,
                         e2,
                         n3.clone(),
-                        MuxExtras {
-                            replay: ring,
-                            iso_paths,
-                            swap,
-                            markers: Some(mux_markers),
-                            placeable: Some(p2),
-                            media_now: Some(media_now),
-                            #[cfg(test)]
-                            fail_after_frames: None,
-                            #[cfg(test)]
-                            fail_after_packets: None,
-                        },
+                        recording_extras(ring, iso_paths, swap, mux_markers, p2, media_now),
                     )
                 }))
                 .unwrap_or_else(|p| {
@@ -1989,6 +2000,142 @@ mod tests {
         assert_eq!((a, why), (Some(7), None));
         let status = Status { audio_error: Some("x".into()), ..Status::default() };
         assert_eq!(serde_json::to_value(&status).unwrap()["audio_error"], "x");
+    }
+
+    /// The video samples of a file's published fragments: (start, duration) in 90 kHz ticks.
+    fn video_samples(p: &std::path::Path) -> Vec<(u64, u64)> {
+        let d = std::fs::read(p).unwrap();
+        let be32 = |at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
+        let boxes = |at: usize, end: usize| {
+            let mut out = Vec::new();
+            let mut i = at;
+            while i + 8 <= end {
+                let size = be32(i) as usize;
+                if size < 8 || i + size > end {
+                    break;
+                }
+                out.push((d[i + 4..i + 8].to_vec(), i, size));
+                i += size;
+            }
+            out
+        };
+        let mut samples = Vec::new();
+        for (k, m, size) in boxes(0, d.len()) {
+            if k != b"moof" {
+                continue;
+            }
+            for (k, t, tsize) in boxes(m + 8, m + size) {
+                if k != b"traf" {
+                    continue;
+                }
+                let parts = boxes(t + 8, t + tsize);
+                let at = |kind: &[u8]| parts.iter().find(|p| p.0 == kind).unwrap().1;
+                if be32(at(b"tfhd") + 12) != 1 {
+                    continue;
+                }
+                let mut time = u64::from_be_bytes(d[at(b"tfdt") + 12..at(b"tfdt") + 20].try_into().unwrap());
+                let trun = at(b"trun");
+                for j in 0..be32(trun + 12) as usize {
+                    let dur = u64::from(be32(trun + 20 + j * 12));
+                    samples.push((time, dur));
+                    time += dur;
+                }
+            }
+        }
+        samples
+    }
+
+    /// A recording's mux as the recorder makes it ([`recording_extras`], [`recording_media_now`]): when nothing comes,
+    /// it tells the writer the time goes on, so a still screen reaches the disk (round 31: the recorder's wiring was
+    /// untested; without it a picture held 1.6 s would not be on disk).
+    #[test]
+    fn a_recordings_mux_puts_a_still_picture_on_disk() {
+        let dir = std::env::temp_dir().join(format!("cast-mux-still-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("still.mp4");
+        let p2 = path.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&p2, config, false));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let markers = Arc::new(MarkerBook::new(path.clone(), None, true));
+        let gate = Arc::new(AtomicBool::new(true));
+        let extras =
+            recording_extras(None, vec![], None, markers, gate, recording_media_now(MediaClock::starting_now(), Arc::new(Pauses::default())));
+        assert!(extras.media_now.is_some());
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(video(0, true)).unwrap();
+        // the screen still: nothing comes; within about a second the picture is on disk, lasting a second or more
+        // (waited for up to 20 s: a loaded machine syncs slowly)
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let on_disk = loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let i = cast_mux::inspect::inspect_file(&path).unwrap();
+            if i.fragments >= 1 || std::time::Instant::now() > until {
+                break i;
+            }
+        };
+        let video_end = on_disk.video().map_or(0, |v| v.end_ticks);
+        assert!(on_disk.fragments >= 1 && video_end >= 90_000, "the still picture on disk: {on_disk:?}");
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mux falls behind (frames queued while a tick's "now" is already 4.5 s): the frames that come after keep
+    /// their own times, none squeezed, no hole (round 31: a slow fsync crushed 129 of 544 frames to 0 spacing).
+    #[test]
+    fn frames_queued_behind_a_tick_keep_their_times() {
+        let dir = std::env::temp_dir().join(format!("cast-mux-behind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("behind.mp4");
+        let p2 = path.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&p2, config, false));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        // "now" as the mux sees it: set by the test
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let n2 = now.clone();
+        let media_now: MediaNow = Arc::new(move || Some(n2.load(Ordering::Acquire)));
+        let extras = MuxExtras { media_now: Some(media_now), ..MuxExtras::default() };
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        let frame = |ms: u64| video(ms, ms % 2_000 == 0);
+        let mut sent = Vec::new();
+        let mut ms = 0;
+        while ms < 3_000 {
+            tx.send(frame(ms)).unwrap();
+            sent.push(ms);
+            ms += 50;
+        }
+        // the mux is 1.5 s behind: its clock says 4.5 s and ticks (nothing queued for a moment), then the frames come
+        now.store(4_500_000_000, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(700));
+        while ms < 8_000 {
+            tx.send(frame(ms)).unwrap();
+            sent.push(ms);
+            ms += 50;
+        }
+        tx.send(MuxMsg::EndAt(8_000_000_000)).unwrap();
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let samples = video_samples(&path);
+        assert_eq!(samples.len(), sent.len());
+        for (k, (start, _)) in samples.iter().enumerate().skip(1) {
+            assert_eq!(*start, sent[k] * 90, "frame {k} at its own time");
+        }
+        for w in samples.windows(2) {
+            assert_eq!(w[0].0 + w[0].1, w[1].0, "each lasts until the next");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

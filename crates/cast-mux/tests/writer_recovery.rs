@@ -87,8 +87,11 @@ fn next_frame(screen: Screen, pts: u64, rng: &mut Rng) -> u64 {
     }
 }
 
-/// Records `sc`, copying the file at `crashes` (simulated times); returns the copies.
-fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> Vec<(u64, PathBuf)> {
+/// Records `sc`, copying the file at `crashes` (simulated times); returns the copies, and the frames' times in the
+/// order written. The writer is told the time goes on as the mux does: when nothing has come for 250 ms; and now and
+/// then (as a mux that ticked just before frames that had queued behind a slow disk) with a "now" ahead of the next
+/// frames, which must keep their own times anyway (round 31).
+fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<(u64, PathBuf)>, Vec<u64>) {
     let d = dir(name);
     let path = d.join("rec.mp4");
     let config = Config {
@@ -111,7 +114,8 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> Vec<(u64, Pa
     let (mut pts, mut last_key, mut i) = (sc.first_frame, None::<u64>, 0u64);
     let end = sc.secs * S;
     let mut now = 0u64;
-    // the mux tells the writer the time goes on every 250 ms (`Writer::tick`)
+    let mut written = Vec::new();
+    // the mux tells the writer the time goes on when nothing came for 250 ms (`Writer::tick`)
     let mut next_tick = TICK;
     while now < end {
         if now >= next_tick {
@@ -133,7 +137,13 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> Vec<(u64, Pa
             let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
             au.extend(std::iter::repeat_n((i % 251) as u8 | 1, if key { 400 } else { 60 }));
             avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+            if rng.below(40) == 0 {
+                // a tick that came just before this frame, queued, was received: its "now" is ahead of it
+                w.tick(pts + rng.below(S)).unwrap();
+            }
             w.write_video(&sample, pts, key).unwrap();
+            written.push(pts);
+            next_tick = now + TICK;
             i += 1;
             pts = next_frame(sc.screen, pts, &mut rng);
         }
@@ -152,7 +162,63 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> Vec<(u64, Pa
         now = [Some(pts), next_audio, pending.first().copied(), Some(next_tick)].into_iter().flatten().min().unwrap().max(now + 1);
     }
     drop(w);
-    out
+    (out, written)
+}
+
+/// The video samples of a file's published fragments: (start, duration) in 90 kHz ticks, in order.
+fn video_samples(p: &Path) -> Vec<(u64, u64)> {
+    let d = std::fs::read(p).unwrap();
+    let be32 = |at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
+    let boxes = |at: usize, end: usize| {
+        let mut out = Vec::new();
+        let mut i = at;
+        while i + 8 <= end {
+            let size = be32(i) as usize;
+            if size < 8 || i + size > end {
+                break;
+            }
+            out.push((d[i + 4..i + 8].to_vec(), i, size));
+            i += size;
+        }
+        out
+    };
+    let mut samples = Vec::new();
+    for (k, m, size) in boxes(0, d.len()) {
+        if k != b"moof" {
+            continue;
+        }
+        for (k, t, tsize) in boxes(m + 8, m + size) {
+            if k != b"traf" {
+                continue;
+            }
+            let parts = boxes(t + 8, t + tsize);
+            let at = |kind: &[u8]| parts.iter().find(|p| p.0 == kind).unwrap().1;
+            if be32(at(b"tfhd") + 12) != 1 {
+                continue;
+            }
+            let mut time = u64::from_be_bytes(d[at(b"tfdt") + 12..at(b"tfdt") + 20].try_into().unwrap());
+            let trun = at(b"trun");
+            for j in 0..be32(trun + 12) as usize {
+                let dur = u64::from(be32(trun + 20 + j * 12));
+                samples.push((time, dur));
+                time += dur;
+            }
+        }
+    }
+    samples
+}
+
+/// Every frame on disk is at its own time (the first from the recording's start), each lasting until the next: no
+/// frame squeezed to a tick after a guess of "now", no hole (round 31).
+fn frames_keep_their_times(what: &str, p: &Path, written: &[u64]) {
+    let samples = video_samples(p);
+    for (k, (start, _)) in samples.iter().enumerate() {
+        let want = if k == 0 { 0 } else { cast_core::clock::ns_to_ticks(written[k], 90_000) };
+        assert_eq!(*start, want, "{what}: frame {k} of {}", samples.len());
+    }
+    for w in samples.windows(2) {
+        assert_eq!(w[0].0 + w[0].1, w[1].0, "{what}: a frame lasts until the next");
+    }
 }
 
 /// How long players read a file to be: the latest a track ends (its start plus its end, as players read it), from
@@ -171,7 +237,9 @@ fn players(i: &cast_mux::inspect::Inspection) -> f64 {
 
 /// Every crash of `sc` recovered with exactly what its fragments on disk play.
 fn judge(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) {
-    for (c, p) in record(name, sc, seed, crashes) {
+    let (copies, written) = record(name, sc, seed, crashes);
+    for (c, p) in copies {
+        frames_keep_their_times(&format!("{name} {sc:?} crash {c}"), &p, &written);
         let on_disk = players(&cast_mux::inspect::inspect_file(&p).unwrap());
         let keep = p.with_extension("keep");
         let r = cast_mux::recover::finish_interrupted(&p, &keep);
@@ -329,4 +397,50 @@ fn a_still_screen_without_sound_loses_at_most_a_fragment() {
     drop(w);
     let r = cast_mux::recover::finish_interrupted(&crash, &crash.with_extension("keep")).unwrap();
     assert!(40.0 - r.duration_s <= 2.5, "{r:?}");
+}
+
+/// The mux falls 1.5 s behind (a slow disk) while the screen moves at 30 fps; a tick with "now" at 4.5 s comes before
+/// the 45 frames that waited: each keeps its own time, no hole, none squeezed (round 31: 44 frames at 0 spacing, a
+/// hole from 3.0 to 4.5 s).
+#[test]
+fn frames_behind_a_tick_keep_their_times() {
+    let d = dir("stall");
+    let p = d.join("rec.mp4");
+    let config = Config {
+        video: Some(VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: avc::avcc(PARAMS).unwrap() }),
+        audio: vec![],
+        fragment_ns: 2 * S,
+        sync: false,
+    };
+    let mut w = Writer::create(&p, &config, true).unwrap();
+    let mut sample = Vec::new();
+    let mut last_key = None::<u64>;
+    let mut written = Vec::new();
+    let mut frame = |w: &mut Writer, t: u64| {
+        let key = last_key.is_none_or(|k| t >= k + 2 * S);
+        if key {
+            last_key = Some(t);
+        }
+        let mut au = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+        au.extend([3u8; 40]);
+        avc::annexb_to_sample(VideoCodec::H264, &au, &mut sample);
+        w.write_video(&sample, t, key).unwrap();
+        written.push(t);
+    };
+    let iv = S / 30;
+    let mut t = 0;
+    while t < 3 * S {
+        frame(&mut w, t);
+        t += iv;
+    }
+    // the tick at 4.5 s, then the 45 frames that waited behind the slow disk
+    w.tick(4 * S + S / 2).unwrap();
+    while t < 8 * S {
+        frame(&mut w, t);
+        t += iv;
+    }
+    w.end_at(8 * S);
+    w.finish().unwrap();
+    frames_keep_their_times("stall", &p, &written);
+    assert_eq!(video_samples(&p).len(), written.len());
 }
