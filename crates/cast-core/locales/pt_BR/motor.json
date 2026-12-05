@@ -49,6 +49,7 @@
   "The folder {path} does not exist": "A pasta {path} não existe",
   "The last recording is still being stopped: try again in a moment": "A última gravação ainda está sendo parada: tente de novo em instantes",
   "The markers could not be saved": "Os marcadores não puderam ser salvos",
+  "the recording's file is not known": "o arquivo da gravação não é conhecido",
   "The path must be absolute": "O caminho precisa ser absoluto",
   "The path must end in .mp4": "O caminho precisa terminar em .mp4",
   "The path must not contain ..": "O caminho não pode conter ..",

@@ -114,7 +114,11 @@ simulado) e confere cada invariante.
      do alto da janela;
    - o **marcador** é tomado na parte viva (o momento, na lista em memória) e salvo por um fio próprio dos
      marcadores: a resposta espera no máximo 1 s pelo disco, e diz se não deu para escrever; a lista vai para o disco
-     quando ele termina, e com o arquivo, no fim.
+     quando ele termina, e com o arquivo, no fim. Cada mudança da lista é uma geração nova; o fio, acordado, escreve
+     sempre a lista **como está agora** (nunca uma cópia entregue a ele) e diz a geração que escreveu; um marcador
+     espera a sua (ou uma mais nova), e o fim espera a mais nova entregue. Assim dois marcadores ao mesmo tempo nunca
+     perdem um (rodada 36: cada um entregava a sua cópia, elas podiam chegar fora de ordem, e a mais velha, escrita
+     por último, apagava o marcador mais novo, também no fim).
 
 ## Perda numa queda
 

@@ -179,27 +179,38 @@ impl RecordOptions {
 /// The recording's markers, and whether its file is at its name yet. A replacement is not until its first fragment is on
 /// disk: until then the markers stay in memory, so the old recording's chapters are never overwritten by a new one that
 /// may still fail; when it takes the old one's place, its markers (or none: the old file's go) are written for it.
-/// They are written by a thread of their own, the newest list each time: a disk that does not finish anything holds a
-/// mark's answer a while at most (round 34: a sync held the daemon's lock, and every call with it).
+/// They are written by a thread of their own: a disk that does not finish anything holds a mark's answer a while at
+/// most (round 34: a sync held the daemon's lock, and every call with it). Each change makes a new generation of the
+/// list; the writer, woken, always writes the list as it is NOW (never a copy handed to it: round 36, two marks at once
+/// could hand their copies in the wrong order, and the older one, written last, lost the newer marker), and says the
+/// generation it wrote. A mark waits for its generation (or a newer one); the end waits for the newest handed over.
 pub(crate) struct MarkerBook {
-    state: Mutex<(Vec<cast_core::markers::Marker>, bool)>,
+    /// The markers, whether the file is at its name, and the list's generation.
+    state: Arc<Mutex<Book>>,
     path: PathBuf,
     /// The recording file's inode (the markers carry it; None: unknown, markers cannot be saved).
     ino: Option<u64>,
-    /// The writer's queue (started at the first write), and the lists sent to it so far.
-    writer: Mutex<Option<Sender<MarkersJob>>>,
-    sent: std::sync::atomic::AtomicU64,
-    /// The last list written (its number) and how it went.
+    /// The writer's wake-up (started at the first write).
+    writer: Mutex<Option<Sender<()>>>,
+    /// The newest generation the writer was woken for.
+    wanted: std::sync::atomic::AtomicU64,
+    /// The last generation written and how it went.
     written: Arc<Written>,
     /// Test seam: while set, the writer does not write (a disk that does not finish anything).
     #[cfg(test)]
     stuck: Arc<AtomicBool>,
 }
 
-/// A list of markers to write, and its number.
-type MarkersJob = (u64, Vec<cast_core::markers::Marker>);
+/// The markers as they are: the list, whether the recording is at its name, and the list's generation (one more at
+/// each change).
+#[derive(Default)]
+struct Book {
+    list: Vec<cast_core::markers::Marker>,
+    placed: bool,
+    generation: u64,
+}
 
-/// The last list of markers written (its number) and how it went; signalled at each.
+/// The last generation of the markers written and how it went; signalled at each.
 type Written = (Mutex<(u64, Result<(), String>)>, std::sync::Condvar);
 
 /// How long a mark waits for its markers to be written before it answers (kept in memory meanwhile, written when the
@@ -209,11 +220,11 @@ const MARK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 impl MarkerBook {
     fn new(path: PathBuf, ino: Option<u64>, placed: bool) -> MarkerBook {
         MarkerBook {
-            state: Mutex::new((Vec::new(), placed)),
+            state: Arc::new(Mutex::new(Book { placed, ..Book::default() })),
             path,
             ino,
             writer: Mutex::new(None),
-            sent: std::sync::atomic::AtomicU64::new(0),
+            wanted: std::sync::atomic::AtomicU64::new(0),
             written: Arc::new((Mutex::new((0, Ok(()))), std::sync::Condvar::new())),
             #[cfg(test)]
             stuck: Arc::new(AtomicBool::new(false)),
@@ -221,76 +232,91 @@ impl MarkerBook {
     }
 
     fn list(&self) -> Vec<cast_core::markers::Marker> {
-        lock(&self.state).0.clone()
+        lock(&self.state).list.clone()
     }
 
-    /// Hands `all` to the writer thread; its number.
-    fn send(&self, all: Vec<cast_core::markers::Marker>) -> Result<u64, String> {
-        let ino = self.ino.ok_or_else(|| tr("The markers could not be saved").to_string())?;
+    /// Wakes the writer (started the first time) for generation `generation`: it writes the list as it is then.
+    fn wake(&self, generation: u64) -> Result<(), String> {
         let mut w = lock(&self.writer);
         if w.is_none() {
-            let (tx, rx) = mpsc::channel::<MarkersJob>();
-            let (path, written) = (self.path.clone(), self.written.clone());
+            let (tx, rx) = mpsc::channel::<()>();
+            let (path, ino, state, written) = (self.path.clone(), self.ino, self.state.clone(), self.written.clone());
             #[cfg(test)]
             let stuck = self.stuck.clone();
             std::thread::Builder::new()
                 .name("cast-markers".into())
                 .spawn(move || {
-                    while let Ok(mut job) = rx.recv() {
+                    while rx.recv().is_ok() {
                         #[cfg(test)]
                         while stuck.load(Ordering::SeqCst) {
                             std::thread::sleep(std::time::Duration::from_millis(2));
                         }
-                        // only the newest list goes (it holds the earlier ones)
-                        while let Ok(newer) = rx.try_recv() {
-                            job = newer;
+                        // the wake-ups meanwhile are this one: the list as it is now holds all they were for
+                        while rx.try_recv().is_ok() {}
+                        let (generation, list) = {
+                            let b = lock(&state);
+                            (b.generation, b.list.clone())
+                        };
+                        let r = match (list.is_empty(), ino) {
+                            // none (the recording took an old one's place with none): the old file's go
+                            (true, _) => {
+                                cast_core::markers::forget(&path);
+                                Ok(())
+                            }
+                            (false, Some(ino)) => cast_core::markers::write(&path, ino, &list),
+                            (false, None) => Err(std::io::Error::other(tr("the recording's file is not known"))),
                         }
-                        let r = cast_core::markers::write(&path, ino, &job.1).map_err(|e| format!("{}: {e}", tr("The markers could not be saved")));
-                        *lock(&written.0) = (job.0, r);
+                        .map_err(|e| format!("{}: {e}", tr("The markers could not be saved")));
+                        *lock(&written.0) = (generation, r);
                         written.1.notify_all();
                     }
                 })
                 .map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))?;
             *w = Some(tx);
         }
-        let n = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
-        w.as_ref().map(|tx| tx.send((n, all))).transpose().map_err(|_| tr("The markers could not be saved").to_string())?;
-        Ok(n)
+        self.wanted.fetch_max(generation, Ordering::SeqCst);
+        w.as_ref().map(|tx| tx.send(())).transpose().map_err(|_| tr("The markers could not be saved").to_string())?;
+        Ok(())
     }
 
-    /// Adds `m` in memory: the list to save (None: not to be saved yet, the recording not at its name).
-    fn push(&self, m: cast_core::markers::Marker) -> Result<Option<Vec<cast_core::markers::Marker>>, String> {
+    /// Adds `m` in memory: the list's generation to save (None: not to be saved yet, the recording not at its name).
+    fn push(&self, m: cast_core::markers::Marker) -> Result<Option<u64>, String> {
         use cast_core::markers::MAX_MARKERS;
-        let mut st = lock(&self.state);
-        if st.0.len() >= MAX_MARKERS {
+        let mut b = lock(&self.state);
+        if b.list.len() >= MAX_MARKERS {
             return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
         }
-        st.0.push(m);
-        Ok(st.1.then(|| st.0.clone()))
+        b.list.push(m);
+        b.generation += 1;
+        Ok(b.placed.then_some(b.generation))
     }
 
     /// [`MarkerBook::push`], then [`MarkerBook::save`].
     #[cfg(test)]
     fn add(&self, m: cast_core::markers::Marker) -> Result<(), String> {
-        self.push(m)?.map_or(Ok(()), |all| self.save(all))
+        self.push(m)?.map_or(Ok(()), |g| self.save(g))
     }
 
-    /// Hands `all` to the writer and waits a while for it: what writing it said, if it is done by then.
-    fn save(&self, all: Vec<cast_core::markers::Marker>) -> Result<(), String> {
-        let n = self.send(all)?;
+    /// Has the list written (generation `generation`, or a newer one) and waits a while for it: what writing it said,
+    /// if it is done by then.
+    fn save(&self, generation: u64) -> Result<(), String> {
+        if self.ino.is_none() {
+            return Err(tr("The markers could not be saved").to_string());
+        }
+        self.wake(generation)?;
         // what writing it said, if it is done in a moment; otherwise it is kept and written when the disk finishes
         let g = lock(&self.written.0);
-        let (g, _) = self.written.1.wait_timeout_while(g, MARK_WAIT, |w| w.0 < n).unwrap_or_else(|e| e.into_inner());
-        if g.0 >= n {
+        let (g, _) = self.written.1.wait_timeout_while(g, MARK_WAIT, |w| w.0 < generation).unwrap_or_else(|e| e.into_inner());
+        if g.0 >= generation {
             return g.1.clone();
         }
         Ok(())
     }
 
-    /// Waits until every list handed to the writer is written (the end of the recording, on the thread that finishes
-    /// its file: the markers are on disk when it is).
+    /// Waits until the newest generation handed to the writer is written (the end of the recording, on the thread that
+    /// finishes its file: the markers are on disk when it is).
     fn flush(&self) {
-        let n = self.sent.load(Ordering::SeqCst);
+        let n = self.wanted.load(Ordering::SeqCst);
         let g = lock(&self.written.0);
         drop(self.written.1.wait_while(g, |w| w.0 < n));
     }
@@ -304,18 +330,16 @@ impl MarkerBook {
         }
     }
 
-    /// The recording is now at its name: its markers are written for it, or the old file's go.
+    /// The recording is now at its name: its markers are written for it, or the old file's go (by the writer, in
+    /// order with the marks after it).
     fn placed(&self) {
-        let all = {
-            let mut st = lock(&self.state);
-            st.1 = true;
-            st.0.clone()
+        let generation = {
+            let mut b = lock(&self.state);
+            b.placed = true;
+            b.generation += 1;
+            b.generation
         };
-        if all.is_empty() {
-            cast_core::markers::forget(&self.path);
-        } else {
-            let _ = self.send(all);
-        }
+        let _ = self.wake(generation);
     }
 }
 
@@ -1831,9 +1855,9 @@ impl View {
         let m = Marker { at_s: self.media_s(), label: label.to_string() };
         // the markers carry the recording's identity (its inode): an old recording's markers, left at the same name,
         // are not shown as this one's; a replacement's are written once it is in place
-        let all = self.markers.push(m.clone())?;
+        let generation = self.markers.push(m.clone())?;
         let book = self.markers.clone();
-        Ok((m, Box::new(move || all.map_or(Ok(()), |all| book.save(all)))))
+        Ok((m, Box::new(move || generation.map_or(Ok(()), |g| book.save(g)))))
     }
 
     pub fn status(&self) -> Status {
@@ -2905,6 +2929,59 @@ mod tests {
         let e = r.expect_err("a marker that could not be written");
         assert!(e.starts_with(tr("The markers could not be saved")), "{e}");
         assert_eq!(book.list().len(), 1, "kept in memory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two marks at once never lose one (round 36: each handed its own copy of the list to the writer, the copies could
+    /// arrive in the wrong order, and the older one, written last, lost the newer marker, the end too). The newer mark
+    /// saves first, then the older one: the file has both. And many marks from many threads, the disk held now and
+    /// then: every one is on disk at the end.
+    #[test]
+    fn marks_at_once_never_lose_one() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-marks-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
+        std::fs::write(&path, b"x").unwrap();
+        let mark = |at: f64, label: &str| cast_core::markers::Marker { at_s: at, label: label.into() };
+        let labels = |p: &std::path::Path| cast_core::markers::read(p).into_iter().map(|m| m.label).collect::<Vec<_>>();
+        let book = Arc::new(MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), true));
+        let older = book.push(mark(1.0, "a")).unwrap().unwrap();
+        let newer = book.push(mark(2.0, "b")).unwrap().unwrap();
+        book.save(newer).unwrap();
+        book.save(older).unwrap();
+        book.flush();
+        assert_eq!(labels(&path), ["a", "b"]);
+        // many at once
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let book = book.clone();
+                std::thread::spawn(move || {
+                    for k in 0..25 {
+                        let g = book.push(mark(3.0 + k as f64, &format!("{t}-{k}"))).unwrap().unwrap();
+                        if k % 7 == 3 {
+                            book.stuck.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(3));
+                            book.stuck.store(false, Ordering::SeqCst);
+                        }
+                        book.save(g).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        book.stuck.store(false, Ordering::SeqCst);
+        book.flush();
+        let on_disk = labels(&path);
+        assert_eq!(on_disk.len(), 2 + 8 * 25, "every marker on disk");
+        for t in 0..8 {
+            for k in 0..25 {
+                assert!(on_disk.contains(&format!("{t}-{k}")), "{t}-{k} lost");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
