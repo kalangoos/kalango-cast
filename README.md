@@ -87,7 +87,9 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
     cabeçalho, ou o primeiro pedaço rasgado) é movido para `.recuperação/NOME.vazio`, dizendo para onde; um vazio (0
     bytes) é apontado pela página e movido para lá pelo `recover`. Uma gravação nossa que não é terminada aparece na
     página com o motivo; um arquivo que não dá para ler aparece à parte, abaixo das nossas (sob "Não deu para ler"), sem
-    dizer que é nosso, e o cartão não fala de gravação por ele (com só arquivos assim, diz que não deu para lê-los).
+    dizer que é nosso, e o cartão não fala de gravação por ele (com só arquivos assim, diz que não deu para lê-los); ele
+    é um motivo pendente como os outros: o cartão diz a hora em que é olhado de novo (a cada 10 s), e quando dá para
+    lê-lo, é julgado.
   - **A duração dita é a que o índice do arquivo terminado diz, que é a que os players leem** (até 2 ms: num arquivo com
     vídeo toda trilha começa em 0, o som no múltiplo de 2,5 ms mais perto do seu tempo, a no máximo 1,25 ms dele; um
     arquivo ISO, de um som só, começa no seu próprio tempo, que os players também leem certo; numa gravação de antes

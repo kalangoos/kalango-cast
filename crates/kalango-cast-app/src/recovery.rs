@@ -433,14 +433,21 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
     // the markers a write left behind when its process ended with its disk holding the write (round 35): adopted
     cast_core::markers::adopt_leftovers_in(folder);
     let mut found = Vec::new();
-    // a file that cannot even be looked at (its metadata: a folder that lists but does not let one look, round 38): not
-    // judged, said with why, and looked at again like any other (it may be the torn recording)
+    // a file that cannot even be looked at (its metadata: a folder that lists but does not let one look, round 38; or
+    // its content: a file that does not let one read it, round 39): not judged, said with why, and looked at again like
+    // any other (it may be the torn recording)
     let mut unlooked: Vec<String> = Vec::new();
-    let look = |path: &Path, meta: &std::fs::Metadata, found: &mut Vec<Found>, _: &mut Vec<String>| {
+    let look = |path: &Path, meta: &std::fs::Metadata, found: &mut Vec<Found>, unlooked: &mut Vec<String>| {
         let when = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
         let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look_at(path, &keep, meta.len(), when)));
         match one {
-            Ok(Some(f)) => found.push(f),
+            Ok(Some(f)) => {
+                // (its row says it was not read; the card says when it is read again)
+                if let Some(Nothing::Unreadable(why)) = &f.nothing {
+                    unlooked.push(why.clone());
+                }
+                found.push(f)
+            }
             Ok(None) => {}
             Err(_) => found.push(Found {
                 path: path.to_path_buf(),
@@ -1801,6 +1808,28 @@ mod tests {
             assert_eq!(s.again_in(QUIET_FOR), Some(FOLDER_AGAIN));
             let s = scan_and_finish(&d, Engine::Idle);
             assert!(s.unjudged.is_empty() && s.found.len() == 1 && s.found[0].result.is_ok(), "found and finished once it can look: {s:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // a file whose content cannot be read (chmod 000; its metadata can): its row says so, and it is pending, looked at
+        // again like the others; once it can be read, the torn recording is finished (round 39: it stayed torn 40 s with
+        // the card shown, never looked at again)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let d = folder("unjudged-unread");
+            let cut = d.join("cut.mp4");
+            drop(recording(&cut));
+            released(&cut);
+            quiet(&cut);
+            std::fs::set_permissions(&cut, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let s = scan_and_finish(&d, Engine::Idle);
+            std::fs::set_permissions(&cut, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(matches!(s.found.as_slice(), [f] if f.unreadable()), "{s:?}");
+            assert!(matches!(s.unjudged.as_slice(), [Unjudged::Unlooked { files: 1, why }] if !why.contains("os error")), "{s:?}");
+            assert_eq!(s.again_in(QUIET_FOR), Some(FOLDER_AGAIN));
+            let (_, sub) = heading(&s.found, &d, false, &s.unjudged, "12:00:05");
+            assert!(sub.contains("12:00:05"), "said with when: {sub}");
+            let s = scan_and_finish(&d, Engine::Idle);
+            assert!(s.unjudged.is_empty() && s.found.len() == 1 && s.found[0].result.is_ok() && finished(&cut), "{s:?}");
             let _ = std::fs::remove_dir_all(&d);
         }
         // dated after now, watched, and at the next look it cannot be looked at (the folder no longer lets one look):
