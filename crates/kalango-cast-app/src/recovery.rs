@@ -1226,7 +1226,9 @@ mod tests {
         let second = scan_and_finish_with(&d, Engine::Idle, quiet);
         writing.store(false, std::sync::atomic::Ordering::Release);
         appender.join().unwrap();
-        assert_eq!(second.unjudged, vec![Unjudged::Changing { files: 1 }], "{second:?}");
+        // (the one changing: changed while watched, or, caught between a write and its time set again, changed a moment
+        // ago: either way not judged)
+        assert!(matches!(second.unjudged.as_slice(), [Unjudged::Changing { files: 1 }] | [Unjudged::Recent { files: 1, .. }]), "{second:?}");
         let found = second.found;
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].path == still && found[0].result.is_ok() && finished(&still), "{found:?}");
