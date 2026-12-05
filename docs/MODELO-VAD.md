@@ -86,9 +86,11 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
 - uma resposta de uma ou duas palavras quando o detector não teve certeza (o que o modelo inventa de um som é curto:
   "Obrigado.", "Thank you.", "Hmm.");
 - uma palavra repetida ("O, o, o, o.", ou uma palavra que é 60% ou mais de quatro ou mais) — menos uma frase de
-  sons repetida ("Gracias, gracias, gracias.", "Bye, bye, bye."), também com uma palavra que o modelo pôs no meio ou
-  nas pontas ("Thanks, thanks, thanks, sir.", "Uh, thanks, thanks, thanks.", "Thanks, thanks, and thanks."), que a
-  regra dela julga;
+  sons repetida ("Gracias, gracias, gracias.", "Bye, bye, bye."), que a regra dela julga. Uma frase de sons com uma
+  palavra que o modelo pôs no meio ou nas pontas, dita quantas vezes for ("Ah, obrigado.", "Ah, obrigado, obrigado.",
+  "Thanks, thanks, thanks, sir."), é julgada como a frase (desde a rodada 20; antes, com duas repetições ou menos, como
+  uma frase qualquer), com até 35% da voz insegura: a palavra a mais é muitas vezes um som dito baixo ("Ah", "Oh");
+  das 196 ditas com clareza em todos os corpora, a mais insegura tinha 30%;
 - uma resposta de uma palavra que não enche a fala ouvida ("Okay." de 3,3 s de fala abafada em outra língua): a fala
   do detector mais longa que a palavra dita devagar (a regra de tempo abaixo, com a fala no lugar da voz);
 - uma descrição entre colchetes ou parênteses ("[Música]", "(aplausos)"), olhada antes das frases de sons;

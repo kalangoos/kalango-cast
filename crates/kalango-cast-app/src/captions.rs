@@ -98,6 +98,10 @@ const SURE_RAMP_MS: u32 = 250;
 /// "Thank you, thank you." said clearly, 1.22 s with 288 ms unsure; "Bye bye." at 1.5x, 320 of 672; the most a pause
 /// took, measured over every speed, was 70 ms past the ramp)…
 const PAUSE_RAMP_MS: u32 = 100;
+/// …or, for a stock phrase with one more word the model put by it ([`stock_with_a_word`]: "Ah, thank you.", "Oh,
+/// thanks, thanks."), this share: that word is often a sound said softly the detector is less sure of (of the 196 said
+/// clearly in every corpus, the most unsure was 30%).
+const WITH_A_WORD_UNSURE_SHARE: u32 = 35;
 /// …or this share of it, in percent, when that is more (the pauses between the repetitions of a long phrase: "Thanks, thanks, thanks." slowly, 15% unsure).
 const UNSURE_SHARE: u32 = 18;
 /// An answer of this many words or fewer that cannot fill the speech heard ([`Hearing::outlasts`]) is not what was said
@@ -581,12 +585,12 @@ fn stock_parts(t: &str) -> (String, u32) {
     (plain[..unit].iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" "), (plain.len() / unit.max(1)) as u32)
 }
 
-/// A stock phrase over and over with one more word the model put among it ("Uh, thanks, thanks, thanks.", "Thanks,
-/// thanks, thanks, sir.", "Thanks, thanks, and thanks.", "Buh, bye, bye, bye."): what is left without that word is a stock
-/// phrase ([`looks_made_up`] asks only where the words repeat).
+/// A stock phrase, said any number of times, with one more word the model put among it ("Ah, obrigado.", "Ah, obrigado,
+/// obrigado.", "Uh, thanks, thanks, thanks.", "Thanks, thanks, thanks, sir.", "Thanks, thanks, and thanks."): what is left
+/// without that word is a stock phrase.
 fn stock_with_a_word(t: &str) -> bool {
     let words = words_of(t);
-    words.len() >= 3
+    words.len() >= 2
         && (0..words.len()).any(|i| {
             let rest: Vec<&str> = words.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, w)| w.as_str()).collect();
             stock_phrase(&rest.join(" "))
@@ -687,7 +691,8 @@ impl Hearing {
     /// too short (a chime).
     pub fn says_clearly(&self, text: &str) -> bool {
         let pauses = stock_parts(text).1.saturating_sub(1);
-        let unsure = (SURE_RAMP_MS + PAUSE_RAMP_MS * pauses).max(self.voice_ms * UNSURE_SHARE / 100);
+        let share = if stock_phrase(text) { UNSURE_SHARE } else { WITH_A_WORD_UNSURE_SHARE };
+        let unsure = (SURE_RAMP_MS + PAUSE_RAMP_MS * pauses).max(self.voice_ms * share / 100);
         self.voice_ms <= self.sure_ms + unsure && self.fits(text)
     }
 }
@@ -830,8 +835,9 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('(') && t.ends_with(')')) {
         return true;
     }
-    // a stock phrase (said once or over and over) is judged by how clearly it was said, never by its repetitions
-    if stock_phrase(text) {
+    // a stock phrase (said once or over and over, also with one more word the model put among it: "Ah, obrigado,
+    // obrigado.") is judged by how clearly it was said, never by its repetitions
+    if stock_phrase(text) || stock_with_a_word(text) {
         return !heard.says_clearly(text);
     }
     // a word that cannot fill the speech heard ("Okay." out of 3 s of a muffled sentence in another language): the
@@ -840,15 +846,13 @@ pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     if words.len() <= FEW_WORDS && speech.outlasts(text) {
         return true;
     }
-    // a phrase over and over, one word, or one word making up most of four or more — but a stock phrase over and over
-    // with one more word the model put by it ("Thanks, thanks, thanks, sir.") is judged as the phrase alone is, by how
-    // clearly it was said
+    // a phrase over and over, one word, or one word making up most of four or more
     let most = |w: &String| words.iter().filter(|o| *o == w).count();
     if repeats_a_phrase(&words)
         || (words.len() >= 3 && most(&words[0]) == words.len())
         || (words.len() >= 4 && words.iter().any(|w| most(w) * 10 >= words.len() * 6))
     {
-        return !(stock_with_a_word(text) && heard.says_clearly(text));
+        return true;
     }
     let is = |list: &[&str], w: &String| list.contains(&w.as_str());
     if words.iter().all(|w| is(&HESITATIONS, w) || is(&WITH_HESITATIONS, w)) && words.iter().any(|w| is(&HESITATIONS, w)) {
@@ -3610,6 +3614,35 @@ mod tests {
         for t in ["O, o, o, o.", "Uh, uh, uh, uh, ah", "Sir, sir, sir, thanks."] {
             assert!(looks_made_up(t, heard(1600, 1504)), "{t}");
         }
+    }
+
+    /// A stock phrase with one more word the model put by it is judged as the phrase is — by how clearly it was said —
+    /// however many times the phrase is said: "Ah, obrigado.", "Ah, obrigado, obrigado." (once judged as a sentence)
+    /// and "Ah, obrigado, obrigado, obrigado." alike; said clearly a caption, heard unsurely or out of a voice too short
+    /// for it not. The added word may be a soft sound the detector is less sure of: up to [`WITH_A_WORD_UNSURE_SHARE`].
+    #[test]
+    fn a_stock_phrase_with_a_word_is_judged_as_the_phrase_said_any_number_of_times() {
+        for (phrase, lang_word) in [("obrigado", "ah"), ("thanks", "oh"), ("thank you", "uh"), ("gracias", "sí"), ("bye", "sir")] {
+            for times in 1..=3 {
+                let said = vec![phrase; times].join(", ");
+                for t in [format!("{lang_word}, {said}."), format!("{said}, {lang_word}.")] {
+                    assert!(stock_with_a_word(&t), "{t}");
+                    let syl = syllables(&t);
+                    let words = words_of(&t).len() as u32;
+                    // said clearly, in the middle of its time bounds: a caption
+                    let voice = VOICE_MIN_MS + 160 * syl + 250 * (words - 1);
+                    let clear = Hearing { speech_ms: voice, sure_ms: voice - voice / 5, voice_ms: voice, boosted: false };
+                    assert!(!looks_made_up(&t, clear), "said clearly (20% unsure): {t} {clear:?}");
+                    // heard unsurely, or too short for its syllables (a chime): not
+                    assert!(looks_made_up(&t, Hearing { sure_ms: voice / 2, ..clear }), "unsure: {t}");
+                    let chime = Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256, boosted: false };
+                    assert!(looks_made_up(&t, chime), "a chime: {t}");
+                }
+            }
+        }
+        // the phrase alone keeps its own share: 20% unsure is too much for "Obrigado, obrigado." alone
+        let voice = VOICE_MIN_MS + 160 * 8 + 250;
+        assert!(looks_made_up("Obrigado, obrigado.", Hearing { speech_ms: voice, sure_ms: voice - voice / 4, voice_ms: voice, boosted: false }));
     }
 
     /// The time bounds have room beyond what was measured (their margins): every phrase said in the table, said an eighth
