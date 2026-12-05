@@ -39,11 +39,48 @@ pub fn read(folder: &Path) -> Reading {
     Reading { status, file_bytes, disk }
 }
 
-/// Saves the replay buffer as a clip (blocking: for a worker thread); the clip's path, or why not.
-pub fn save_replay() -> Result<String, String> {
+/// A clip asked: where it goes, and whether the service still finishes it on disk (it answered before its disk did).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clip {
+    pub path: String,
+    pub finishing: bool,
+}
+
+/// Saves the replay buffer as a clip (blocking: for a worker thread); the clip, or why not.
+pub fn save_replay() -> Result<Clip, String> {
     let socket = crate::client::default_socket().ok_or_else(|| tr("not connected to the service").to_string())?;
     let v = crate::client::call(&socket, "record.replay", json!({}), std::time::Duration::from_secs(60)).map_err(|e| e.message())?;
-    Ok(cast_core::text::escape_unsafe(v.get("path").and_then(Value::as_str).unwrap_or_default()))
+    Ok(Clip { path: v.get("path").and_then(Value::as_str).unwrap_or_default().to_string(), finishing: v["finishing"] == json!(true) })
+}
+
+/// Whether the service's status still lists `path` as being finished on disk.
+fn still_finishing(status: &Value, path: &str) -> bool {
+    status["finishing"].as_array().is_some_and(|l| l.iter().any(|f| f["path"].as_str() == Some(path)))
+}
+
+/// Waits (blocking: for a worker thread) until the service no longer finishes the clip at `path`, then says how it
+/// ended: saved (a finished file there), or not.
+pub fn wait_clip(path: &str) -> Result<String, String> {
+    let shown = cast_core::text::escape_unsafe(path);
+    let socket = crate::client::default_socket();
+    loop {
+        let status = socket.as_deref().and_then(|s| crate::client::call(s, "record.status", json!({}), std::time::Duration::from_secs(2)).ok());
+        // (the service gone, or done with it: the file says how it ended)
+        if !status.as_ref().is_some_and(|v| still_finishing(v, path)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    clip_ended(Path::new(path)).map(|()| shown.clone()).map_err(|why| trf("{path}: {why}", &[("path", shown), ("why", why)]))
+}
+
+/// Whether the clip at `path` is a finished file.
+fn clip_ended(path: &Path) -> Result<(), String> {
+    match cast_mux::inspect::inspect_file(path) {
+        Ok(i) if !i.is_unfinished() => Ok(()),
+        Ok(_) => Err(tr("its disk did not finish it").to_string()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// How long `free` bytes last at `kbps`: "9 h 40 min".
@@ -258,19 +295,32 @@ pub fn view(
         replay_btn.connect_clicked(move |b| {
             b.set_sensitive(false);
             replay_note.set_label(tr("Saving the clip…"));
-            let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
-            std::thread::spawn(move || {
-                let _ = tx.send_blocking(save_replay());
+            // first what the service answered; a clip it still finishes on disk is said so, and how it ended once it did
+            // (round 35: "Saved" was said of a clip still being finished)
+            let (tx, rx) = async_channel::bounded::<(Result<String, String>, bool)>(2);
+            std::thread::spawn(move || match save_replay() {
+                Ok(Clip { path, finishing: true }) => {
+                    let _ = tx.send_blocking((Ok(cast_core::text::escape_unsafe(&path)), true));
+                    let _ = tx.send_blocking((wait_clip(&path), false));
+                }
+                Ok(Clip { path, .. }) => {
+                    let _ = tx.send_blocking((Ok(cast_core::text::escape_unsafe(&path)), false));
+                }
+                Err(e) => {
+                    let _ = tx.send_blocking((Err(e), false));
+                }
             });
             let (b, replay_note) = (b.clone(), replay_note.clone());
             gtk::glib::spawn_future_local(async move {
-                if let Ok(r) = rx.recv().await {
-                    replay_note.set_label(&match r {
-                        Ok(path) => trf("Saved: {path}", &[("path", path)]),
-                        Err(e) => trf("Not saved: {why}", &[("why", e)]),
+                while let Ok((r, finishing)) = rx.recv().await {
+                    replay_note.set_label(&match (r, finishing) {
+                        (Ok(path), true) => trf("Finishing the clip on disk: {path}…", &[("path", path)]),
+                        (Ok(path), false) => trf("Saved: {path}", &[("path", path)]),
+                        (Err(e), _) => trf("Not saved: {why}", &[("why", e)]),
                     });
+                    // (the button again once the service answered: another clip may be asked meanwhile)
+                    b.set_sensitive(true);
                 }
-                b.set_sensitive(true);
             });
         });
     }
@@ -414,6 +464,40 @@ button.after-btn.danger { background: @k_red; border-color: @k_red; color: @k_ac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clip the service still finishes is said so until its status no longer lists it; then the file says how it
+    /// ended (round 35: "Saved" was said of a clip still being finished).
+    #[test]
+    fn a_clip_still_being_finished_is_followed_to_its_end() {
+        let status = json!({"recording": true, "finishing": [{"path": "/v/a · replay 00-01-00.mp4", "clip": true}]});
+        assert!(still_finishing(&status, "/v/a · replay 00-01-00.mp4"));
+        assert!(!still_finishing(&status, "/v/b.mp4"));
+        assert!(!still_finishing(&json!({"recording": true}), "/v/a · replay 00-01-00.mp4"));
+        let dir = std::env::temp_dir().join(format!("cast-clip-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = cast_mux::Config {
+            video: None,
+            audio: vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }],
+            fragment_ns: 2_000_000_000,
+            sync: false,
+        };
+        let (done, torn) = (dir.join("done.mp4"), dir.join("torn.mp4"));
+        let mut w = cast_mux::Writer::create(&done, &config, false).unwrap();
+        for i in 0..100u64 {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe], i * 20_000_000, 960).unwrap();
+        }
+        w.finish().unwrap();
+        let mut w = cast_mux::Writer::create(&torn, &config, false).unwrap();
+        for i in 0..150u64 {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe], i * 20_000_000, 960).unwrap();
+        }
+        drop(w);
+        assert_eq!(clip_ended(&done), Ok(()));
+        assert!(clip_ended(&torn).is_err(), "an unfinished clip is not said saved");
+        assert!(clip_ended(&dir.join("none.mp4")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn room_on_the_disk_is_said_in_hours_and_minutes() {
