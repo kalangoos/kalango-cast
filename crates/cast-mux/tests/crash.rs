@@ -7,12 +7,31 @@ use cast_core::VideoCodec;
 use cast_mux::inspect::{inspect, inspect_file};
 use cast_mux::{avc, AudioTrack, Config, VideoTrack, Writer};
 
+/// This test binary's folder (one per run), removed when the binary ends, pass or fail (round 35: the tests left their
+/// files in target/tmp).
+static TEST_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn test_root() -> &'static std::path::Path {
+    TEST_ROOT.get_or_init(|| {
+        extern "C" fn clean() {
+            if let Some(d) = TEST_ROOT.get() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        // SAFETY: registers a plain function with no arguments, run once at the process's end
+        unsafe { libc::atexit(clean) };
+        d
+    })
+}
+
 /// A real H.264 High SPS/PPS (1920×1080) so that readers accept the sample description.
 const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux");
+    let dir = test_root().join("cast-mux");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     // a fresh file each run (the writer refuses to replace anything it was not asked to)
@@ -236,7 +255,7 @@ fn an_interrupted_recording_is_finished_and_its_torn_tail_kept() {
     let torn = torn_copy(&std::fs::read(&path).unwrap(), 3, true);
     let p = scratch("interrupted.mp4");
     std::fs::write(&p, &torn).unwrap();
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação");
+    let keep = test_root().join("cast-mux").join(".recuperação");
     let _ = std::fs::remove_dir_all(&keep);
     let playable = cast_mux::recover::check(&p).unwrap().expect("an unfinished recording of ours");
     let before = inspect_file(&p).unwrap();
@@ -284,7 +303,7 @@ fn a_folder_whose_clock_is_not_ours_ages_nothing() {
     use cast_mux::recover::{clean_kept, kept_for, with_clock_synced, with_wall_clock_moved, KeptFor, UNSYNCED};
     use std::time::Duration;
     let week = Duration::from_secs(7 * 24 * 3600);
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-clocks");
+    let keep = test_root().join("cast-mux").join(".recuperação-clocks");
     let _ = std::fs::remove_dir_all(&keep);
     std::fs::create_dir_all(&keep).unwrap();
     let theirs = keep.join("other.mp4.cauda");
@@ -327,7 +346,7 @@ fn a_folder_whose_clock_is_not_ours_ages_nothing() {
 fn kept_files_go_only_when_their_age_can_be_trusted() {
     use cast_mux::recover::clean_kept_at;
     let week = std::time::Duration::from_secs(7 * 24 * 3600);
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-ages");
+    let keep = test_root().join("cast-mux").join(".recuperação-ages");
     let _ = std::fs::remove_dir_all(&keep);
     std::fs::create_dir_all(&keep).unwrap();
     let now = std::time::SystemTime::now();
@@ -356,7 +375,7 @@ fn ages_that_cannot_be_trusted_remove_nothing() {
     use cast_mux::recover::{clean_kept_with, EXFAT_TYPE, MSDOS_TYPE};
     const EXT4: i64 = 0xef53;
     let week = std::time::Duration::from_secs(7 * 24 * 3600);
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-fs");
+    let keep = test_root().join("cast-mux").join(".recuperação-fs");
     let _ = std::fs::remove_dir_all(&keep);
     std::fs::create_dir_all(&keep).unwrap();
     let old = keep.join("old.mp4.cauda");
@@ -382,7 +401,7 @@ fn a_file_kept_with_the_clock_wrong_ages_from_when_the_clock_is_right() {
     use cast_mux::recover::{clean_kept_with, with_clock_synced, UNSYNCED};
     const EXT4: i64 = 0xef53;
     let week = std::time::Duration::from_secs(7 * 24 * 3600);
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-clock");
+    let keep = test_root().join("cast-mux").join(".recuperação-clock");
     let _ = std::fs::remove_dir_all(&keep);
     std::fs::create_dir_all(&keep).unwrap();
     let header = scratch("clock-header.mp4");
@@ -431,7 +450,7 @@ fn a_whole_unpublished_fragment_is_recovered() {
     let path = scratch("whole-for-unpublished.mp4");
     record(&path, 9).finish().unwrap();
     let data = std::fs::read(&path).unwrap();
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-unpublished");
+    let keep = test_root().join("cast-mux").join(".recuperação-unpublished");
     // (fresh each run: kept tails of earlier runs would fill its names)
     let _ = std::fs::remove_dir_all(&keep);
     for nth in [0, 2] {
@@ -465,7 +484,7 @@ fn an_unfinished_recording_without_a_torn_tail_is_only_indexed() {
     let p = scratch("unfinished-for-recovery.mp4");
     drop(record(&p, 7));
     released(&p);
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-none");
+    let keep = test_root().join("cast-mux").join("keep-none");
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
     assert_eq!((r.cut_bytes, r.kept.clone()), (0, None));
     assert!(!keep.exists(), "no folder when there is nothing to keep");
@@ -477,7 +496,7 @@ fn an_unfinished_recording_without_a_torn_tail_is_only_indexed() {
 /// Only an unfinished recording of ours is touched: not a finished one, not another program's file, not a link.
 #[test]
 fn recovery_refuses_what_is_not_an_interrupted_recording_of_ours() {
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-refused");
+    let keep = test_root().join("cast-mux").join("keep-refused");
     let finished = scratch("finished-refused.mp4");
     record(&finished, 3).finish().unwrap();
     let before = std::fs::read(&finished).unwrap();
@@ -509,7 +528,7 @@ fn recovery_refuses_what_is_not_an_interrupted_recording_of_ours() {
 /// The kept tails' folder as a link: nothing is deleted where it points.
 #[test]
 fn cleaning_never_goes_through_a_link() {
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-link");
+    let base = test_root().join("cast-mux").join("keep-link");
     let _ = std::fs::remove_dir_all(&base);
     let target = base.join("elsewhere");
     std::fs::create_dir_all(&target).unwrap();
@@ -526,7 +545,7 @@ fn cleaning_never_goes_through_a_link() {
 #[test]
 fn a_recording_being_written_is_left_alone() {
     let p = scratch("being-written.mp4");
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-live");
+    let keep = test_root().join("cast-mux").join("keep-live");
     let w = record(&p, 5);
     // (its fragments published: nothing of the writer changes the file while the others try)
     assert!(w.wait_published(std::time::Duration::from_secs(120)));
@@ -553,7 +572,7 @@ fn recovery_refuses_a_file_with_two_names() {
     released(&p);
     std::fs::hard_link(&p, &other).unwrap();
     let before = std::fs::read(&p).unwrap();
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-two-names");
+    let keep = test_root().join("cast-mux").join("keep-two-names");
     assert!(cast_mux::recover::check(&p).unwrap().is_some(), "by its content, an interrupted recording");
     let e = cast_mux::recover::finish_interrupted(&p, &keep).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
@@ -580,7 +599,7 @@ fn record_sound(path: &Path, seconds: u64) -> Writer {
 /// finished one is never listed; another program's sound-only file is never touched.
 #[test]
 fn an_interrupted_iso_sound_track_is_recovered() {
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join("keep-iso");
+    let keep = test_root().join("cast-mux").join("keep-iso");
     let p = scratch("aula · ISO microfone.mp4");
     drop(record_sound(&p, 7));
     released(&p);
@@ -772,7 +791,7 @@ fn recovery_never_publishes_what_does_not_fit() {
     idr.push(0x65);
     idr.extend([7u8; 19]);
     let good = |seq: u32| [crafted_index(seq, video, vend, &[(1500, idr.len() as u32, SYNC)]), mdat(&idr)].concat();
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-variants");
+    let keep = test_root().join("cast-mux").join(".recuperação-variants");
     // (fresh each run: kept tails of earlier runs would fill its names)
     let _ = std::fs::remove_dir_all(&keep);
     let recover = |name: &str, tail: Vec<u8>| {
@@ -853,7 +872,7 @@ fn a_huge_sparse_tail_is_cut_cheaply() {
     std::fs::write(&p, &head).unwrap();
     // the declared data, a hole
     std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(head.len() as u64 + 0xffff_0000 - 16_000).unwrap();
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-sparse");
+    let keep = test_root().join("cast-mux").join(".recuperação-sparse");
     // (fresh each run: kept tails of earlier runs would fill its names)
     let _ = std::fs::remove_dir_all(&keep);
     let t = std::time::Instant::now();
@@ -905,7 +924,7 @@ fn a_tail_larger_than_a_fragment_is_kept_whole() {
         std::io::Write::write_all(&mut f, &block).unwrap();
     }
     drop(f);
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-cap");
+    let keep = test_root().join("cast-mux").join(".recuperação-cap");
     // (fresh each run: kept tails of earlier runs would fill its names)
     let _ = std::fs::remove_dir_all(&keep);
     // (in its own thread: a copy that never stops at the cap fails here instead of hanging the suite)
@@ -936,7 +955,7 @@ fn a_crash_in_the_first_fragment_is_set_aside_not_finished() {
     let torn = &unpublished[..unpublished.len() - 5000];
     let p = scratch("first-fragment-torn.mp4");
     std::fs::write(&p, torn).unwrap();
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-first");
+    let keep = test_root().join("cast-mux").join(".recuperação-first");
     let _ = std::fs::remove_dir_all(&keep);
     assert!(cast_mux::recover::check(&p).unwrap().is_none(), "nothing to finish");
     assert!(cast_mux::recover::finish_interrupted(&p, &keep).is_err());
@@ -986,7 +1005,7 @@ fn still_frames(name: &str, at_s: &[u64]) -> PathBuf {
 /// one too (rounds 27 and 28: never refused nor cut for how long frames last).
 #[test]
 fn a_still_frame_of_any_length_plays() {
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-held");
+    let keep = test_root().join("cast-mux").join(".recuperação-held");
     let _ = std::fs::remove_dir_all(&keep);
     for (hold, plays) in [(59, 63.0), (61, 65.0), (600, 604.0)] {
         let r = cast_mux::recover::finish_interrupted(&still_then_crash(&format!("held-{hold}.mp4"), hold), &keep).unwrap();
@@ -1024,7 +1043,7 @@ fn at_most_four_unpublished_fragments_are_published() {
     }
     let p = scratch("five-pending.mp4");
     std::fs::write(&p, &data).unwrap();
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-five");
+    let keep = test_root().join("cast-mux").join(".recuperação-five");
     let _ = std::fs::remove_dir_all(&keep);
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
     assert!(r.cut_bytes > 0, "{r:?}");
@@ -1063,7 +1082,7 @@ fn a_self_consistent_forged_length_plays_as_its_index_says() {
     data.extend(mdat(&[0xfc; 50]));
     let p = scratch("unproven.mp4");
     std::fs::write(&p, &data).unwrap();
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-unproven");
+    let keep = test_root().join("cast-mux").join(".recuperação-unproven");
     let _ = std::fs::remove_dir_all(&keep);
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
     let i = inspect_file(&p).unwrap();
@@ -1086,7 +1105,7 @@ fn every_run_of_a_sparse_tail_is_kept() {
     f.write_all_at(&[0x11; 4096], base.len() as u64).unwrap();
     f.write_all_at(&[0x22; 4096], base.len() as u64 + 4096 + hole).unwrap();
     drop(f);
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-runs");
+    let keep = test_root().join("cast-mux").join(".recuperação-runs");
     let _ = std::fs::remove_dir_all(&keep);
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
     let kept = std::fs::read(r.kept.as_ref().unwrap()).unwrap();
@@ -1102,7 +1121,7 @@ fn every_run_of_a_sparse_tail_is_kept() {
 fn a_consistent_very_long_recording_plays_as_its_index_says() {
     let at: Vec<u64> = (0..20).map(|k| k * 47_721).collect();
     let p = still_frames("very-long.mp4", &at);
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-very-long");
+    let keep = test_root().join("cast-mux").join(".recuperação-very-long");
     let _ = std::fs::remove_dir_all(&keep);
     let said = cast_mux::recover::check(&p).unwrap().expect("finishable");
     let r = cast_mux::recover::finish_interrupted(&p, &keep).unwrap();
@@ -1147,7 +1166,7 @@ fn the_verdict_on_each_kind_of_file() {
 /// time it was set aside.
 #[test]
 fn what_was_set_aside_is_aged_by_when_it_got_there() {
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-aged");
+    let keep = test_root().join("cast-mux").join(".recuperação-aged");
     let _ = std::fs::remove_dir_all(&keep);
     std::fs::create_dir_all(&keep).unwrap();
     let weeks_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
@@ -1174,7 +1193,7 @@ fn what_was_set_aside_is_aged_by_when_it_got_there() {
 /// one with pictures is not (round 30: "6.01 s playable" with no image).
 #[test]
 fn a_recording_without_pictures_is_said_to_be_sound_only() {
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-sound-only");
+    let keep = test_root().join("cast-mux").join(".recuperação-sound-only");
     let _ = std::fs::remove_dir_all(&keep);
     let p = scratch("sound-only-video.mp4");
     let mut w = Writer::create(&p, &config(), true).unwrap();
@@ -1205,7 +1224,7 @@ fn a_tail_kept_with_the_clock_wrong_is_marked() {
     data.extend_from_slice(&[0x5a; 4096]);
     let torn = scratch("clock-tail.mp4");
     std::fs::write(&torn, &data).unwrap();
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-clock-tail");
+    let keep = test_root().join("cast-mux").join(".recuperação-clock-tail");
     let _ = std::fs::remove_dir_all(&keep);
     let r = with_clock_synced(false, || cast_mux::recover::finish_interrupted(&torn, &keep)).unwrap();
     let kept = r.kept.unwrap();
@@ -1220,7 +1239,7 @@ fn a_marked_file_whose_mark_cannot_come_off_stays() {
     use cast_mux::recover::{clean_kept_with, UNSYNCED};
     const EXT4: i64 = 0xef53;
     let week = std::time::Duration::from_secs(7 * 24 * 3600);
-    let keep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux").join(".recuperação-stuck-mark");
+    let keep = test_root().join("cast-mux").join(".recuperação-stuck-mark");
     let _ = std::fs::remove_dir_all(&keep);
     std::fs::create_dir_all(&keep).unwrap();
     let marked = keep.join(format!("a.mp4.cauda{UNSYNCED}"));

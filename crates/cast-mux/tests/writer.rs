@@ -7,6 +7,25 @@ use std::path::{Path, PathBuf};
 use cast_core::VideoCodec;
 use cast_mux::{avc, open_output, remove_if_ours_and_empty, Config, VideoTrack, Writer};
 
+/// This test binary's folder (one per run), removed when the binary ends, pass or fail (round 35: the tests left their
+/// files in target/tmp).
+static TEST_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn test_root() -> &'static std::path::Path {
+    TEST_ROOT.get_or_init(|| {
+        extern "C" fn clean() {
+            if let Some(d) = TEST_ROOT.get() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        // SAFETY: registers a plain function with no arguments, run once at the process's end
+        unsafe { libc::atexit(clean) };
+        d
+    })
+}
+
 const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
@@ -260,7 +279,7 @@ fn a_replacement_keeps_the_old_recording_until_it_takes_its_place() {
 /// time anyway (a crash never loses it), and those fragments do not count as having a picture.
 #[test]
 fn sound_without_frames_reaches_the_disk_on_time() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-sound-no-frames");
+    let dir = test_root().join("cast-sound-no-frames");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("s.mp4");
@@ -305,7 +324,7 @@ fn sound_without_frames_reaches_the_disk_on_time() {
 /// A start that recorded nothing leaves no file with only our header; a file with something in it is never removed.
 #[test]
 fn an_unrecorded_file_goes_and_a_recorded_one_stays() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-unrecorded");
+    let dir = test_root().join("cast-unrecorded");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
@@ -333,7 +352,7 @@ fn an_unrecorded_file_goes_and_a_recorded_one_stays() {
 /// Some frames, then the screen stops (no frame for a minute): the sound still reaches the disk on time.
 #[test]
 fn sound_after_some_frames_and_a_still_screen_reaches_the_disk() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-still-screen");
+    let dir = test_root().join("cast-still-screen");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("s.mp4");
@@ -369,7 +388,7 @@ fn sound_after_some_frames_and_a_still_screen_reaches_the_disk() {
 #[test]
 fn a_torn_fragment_or_a_link_is_not_removed() {
     use std::io::Write;
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-torn-unrecorded");
+    let dir = test_root().join("cast-torn-unrecorded");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
@@ -400,7 +419,7 @@ fn a_torn_fragment_or_a_link_is_not_removed() {
 /// it); the frames after it start again at their own time; a fragment that starts between keyframes is no place to seek.
 #[test]
 fn a_still_screen_keeps_its_picture_on_disk() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-still-picture");
+    let dir = test_root().join("cast-still-picture");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("p.mp4");
@@ -454,7 +473,7 @@ fn a_still_screen_keeps_its_picture_on_disk() {
 /// last frame of the file keeps a frame's duration, not the still period's.
 #[test]
 fn frames_after_a_still_screen_are_kept_with_their_times() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-late-frame");
+    let dir = test_root().join("cast-late-frame");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let video = cast_mux::VideoTrack {
@@ -533,7 +552,7 @@ fn frames_after_a_still_screen_are_kept_with_their_times() {
 /// cancelled start created is removed only while it is still ours.
 #[test]
 fn the_last_picture_lasts_until_the_stop() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-end-at");
+    let dir = test_root().join("cast-end-at");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let video = cast_mux::VideoTrack {

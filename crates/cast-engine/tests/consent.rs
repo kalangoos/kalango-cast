@@ -13,6 +13,25 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+/// This test binary's folder (one per run), removed when the binary ends, pass or fail (round 35: the tests left their
+/// files in target/tmp).
+static TEST_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn test_root() -> &'static std::path::Path {
+    TEST_ROOT.get_or_init(|| {
+        extern "C" fn clean() {
+            if let Some(d) = TEST_ROOT.get() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        // SAFETY: registers a plain function with no arguments, run once at the process's end
+        unsafe { libc::atexit(clean) };
+        d
+    })
+}
+
 const CASTD: &str = env!("CARGO_BIN_EXE_kalango-castd");
 
 /// One of our programs, stopped when the test is over whatever happens in it, a failing assertion included: never an
@@ -53,7 +72,8 @@ impl Drop for Reaped {
 
 /// A folder of the test's own under cargo's target folder (never the person's home).
 fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("c-{}-{name}", std::process::id()));
+    // (short: the socket's path in it has to fit a Unix socket's 108 bytes)
+    let dir = test_root().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("config")).unwrap();
     dir

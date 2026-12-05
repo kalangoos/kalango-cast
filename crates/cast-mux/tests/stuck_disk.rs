@@ -14,6 +14,25 @@ use std::time::{Duration, Instant};
 use cast_core::VideoCodec;
 use cast_mux::{avc, publishers_waiting_on, Config, VideoTrack, Writer};
 
+/// This test binary's folder (one per run), removed when the binary ends, pass or fail (round 35: the tests left their
+/// files in target/tmp).
+static TEST_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn test_root() -> &'static std::path::Path {
+    TEST_ROOT.get_or_init(|| {
+        extern "C" fn clean() {
+            if let Some(d) = TEST_ROOT.get() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        // SAFETY: registers a plain function with no arguments, run once at the process's end
+        unsafe { libc::atexit(clean) };
+        d
+    })
+}
+
 const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
@@ -64,7 +83,7 @@ fn another_disk(than: &Path) -> PathBuf {
 
 #[test]
 fn a_stuck_disk_holds_no_one_and_no_other_disk_and_never_piles_up_threads() {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux-stuck-disk");
+    let d = test_root().join("cast-mux-stuck-disk");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let other = another_disk(&d);

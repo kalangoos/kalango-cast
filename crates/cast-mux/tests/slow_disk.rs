@@ -2,11 +2,29 @@
 //! index made `moof`) on a thread of its own, in order (round 31: a mux with two ISO files waited six syncs a
 //! fragment and dropped half its frames). Alone in its own test binary: the delay is the process's.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use cast_core::VideoCodec;
 use cast_mux::{avc, AudioTrack, Config, VideoTrack, Writer};
+
+/// This test binary's folder (one per run), removed when the binary ends, pass or fail (round 35: the tests left their
+/// files in target/tmp).
+static TEST_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn test_root() -> &'static std::path::Path {
+    TEST_ROOT.get_or_init(|| {
+        extern "C" fn clean() {
+            if let Some(d) = TEST_ROOT.get() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        // SAFETY: registers a plain function with no arguments, run once at the process's end
+        unsafe { libc::atexit(clean) };
+        d
+    })
+}
 
 const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
@@ -14,7 +32,7 @@ const PARAMS: &[u8] =
 #[test]
 fn a_slow_disk_never_holds_the_writer_back() {
     cast_mux::SYNC_DELAY_MS.store(600, std::sync::atomic::Ordering::Relaxed);
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux-slow-disk");
+    let d = test_root().join("cast-mux-slow-disk");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let path = d.join("slow.mp4");

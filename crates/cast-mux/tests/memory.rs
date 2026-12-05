@@ -1,16 +1,35 @@
 //! The recovery's memory budget (round 26): what it reads into memory is bounded by its limits, never by what a file's
 //! size fields claim. Alone in its own test binary, so the process's peak memory is this test's.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use cast_core::VideoCodec;
 use cast_mux::{avc, AudioTrack, Config, VideoTrack, Writer};
+
+/// This test binary's folder (one per run), removed when the binary ends, pass or fail (round 35: the tests left their
+/// files in target/tmp).
+static TEST_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn test_root() -> &'static std::path::Path {
+    TEST_ROOT.get_or_init(|| {
+        extern "C" fn clean() {
+            if let Some(d) = TEST_ROOT.get() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        // SAFETY: registers a plain function with no arguments, run once at the process's end
+        unsafe { libc::atexit(clean) };
+        d
+    })
+}
 
 const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
 fn scratch(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux-memory");
+    let d = test_root().join("cast-mux-memory");
     std::fs::create_dir_all(&d).unwrap();
     let p = d.join(name);
     let _ = std::fs::remove_file(&p);

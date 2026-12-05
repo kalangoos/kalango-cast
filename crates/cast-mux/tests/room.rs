@@ -1,17 +1,34 @@
 //! A torn tail the disk cannot hold is never cut (round 27): the recovery refuses before writing anything. Alone in its
 //! own test binary: it sets the room the recovery leaves on the disk for the whole process.
 
-use std::path::Path;
-
 use cast_core::VideoCodec;
 use cast_mux::{avc, Config, VideoTrack, Writer};
+
+/// This test binary's folder (one per run), removed when the binary ends, pass or fail (round 35: the tests left their
+/// files in target/tmp).
+static TEST_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn test_root() -> &'static std::path::Path {
+    TEST_ROOT.get_or_init(|| {
+        extern "C" fn clean() {
+            if let Some(d) = TEST_ROOT.get() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        // SAFETY: registers a plain function with no arguments, run once at the process's end
+        unsafe { libc::atexit(clean) };
+        d
+    })
+}
 
 const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
 #[test]
 fn a_tail_the_disk_cannot_hold_is_never_cut() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-mux-room");
+    let dir = test_root().join("cast-mux-room");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("rec.mp4");
     let _ = std::fs::remove_file(&path);

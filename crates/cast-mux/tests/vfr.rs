@@ -2,16 +2,35 @@
 //! at a constant rate, at a desktop's variable rate (bursts at 60 fps, pauses of 0.05 to 4 s) and of a still screen (a
 //! frame every 2 to 8 s), with and without sound (whose packets reach the writer late). A crash is a copy of the file at
 //! that moment (what a SIGKILL leaves). Every one is recovered, with all that was on disk and plays.
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use cast_core::VideoCodec;
 use cast_mux::{avc, AudioTrack, Config, VideoTrack, Writer};
+
+/// This test binary's folder (one per run), removed when the binary ends, pass or fail (round 35: the tests left their
+/// files in target/tmp).
+static TEST_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn test_root() -> &'static std::path::Path {
+    TEST_ROOT.get_or_init(|| {
+        extern "C" fn clean() {
+            if let Some(d) = TEST_ROOT.get() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        // SAFETY: registers a plain function with no arguments, run once at the process's end
+        unsafe { libc::atexit(clean) };
+        d
+    })
+}
 
 const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
 fn dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vfr").join(name);
+    let d = test_root().join("vfr").join(name);
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -196,7 +215,7 @@ fn said_duration_is_what_ffprobe_reads() {
 /// a player's length is the recording's (round 27: players added the 4 s, 28.22 s read for 24.19 s recorded).
 #[test]
 fn the_first_frame_is_on_screen_from_the_start() {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vfr").join("late-first-frame.mp4");
+    let path = test_root().join("vfr").join("late-first-frame.mp4");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&path);
     let config = Config {
@@ -290,7 +309,7 @@ fn a_late_first_frame_is_recovered_in_full() {
 /// at 0 and a player reads the recording's length (round 28: 37.47 s read as 46.56).
 #[test]
 fn late_sound_starts_with_the_recording() {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vfr").join("late-sound.mp4");
+    let path = test_root().join("vfr").join("late-sound.mp4");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&path);
     let config = Config {
@@ -334,7 +353,7 @@ fn late_sound_starts_with_the_recording() {
 /// ms to fit 20 ms steps (round 30: the `pad_from0` mutant moved it unseen); the track starts at 0.
 #[test]
 fn late_sound_keeps_its_exact_time() {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vfr").join("late-sound-exact.mp4");
+    let path = test_root().join("vfr").join("late-sound-exact.mp4");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&path);
     let config = Config {
