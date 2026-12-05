@@ -163,11 +163,13 @@ fn main() {
                 println!("frame {k} lost: no buffer");
             } else {
                 let (r, g, b) = color(k);
+                let filled;
                 // SAFETY: buf is a dequeued pw_buffer; with MAP_BUFFERS its first data is mapped, maxsize bytes.
                 unsafe {
                     let sb = (*buf).buffer;
                     let d = &mut *(*sb).datas;
                     let len = (st.stride * height).min(d.maxsize) as usize;
+                    filled = (len, d.type_);
                     let px = std::slice::from_raw_parts_mut(d.data as *mut u8, len);
                     for p in px.chunks_exact_mut(4) {
                         p.copy_from_slice(&[b, g, r, 255]);
@@ -178,7 +180,7 @@ fn main() {
                     c.stride = st.stride as i32;
                     stream.queue_raw_buffer(buf);
                 }
-                println!("frame {k} {r} {g} {b} {}", monotonic_ns());
+                println!("frame {k} {r} {g} {b} {} ({} bytes, data type {})", monotonic_ns(), filled.0, filled.1);
             }
             if st.plan.is_empty() {
                 println!("done");
@@ -200,14 +202,7 @@ fn main() {
         ],
     });
     let mut params = [Pod::from_bytes(&format).expect("format pod")];
-    stream
-        .connect(
-            Direction::Output,
-            None,
-            pw::stream::StreamFlags::DRIVER | pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::ALLOC_BUFFERS,
-            &mut params,
-        )
-        .expect("connect");
+    stream.connect(Direction::Output, None, pw::stream::StreamFlags::DRIVER | pw::stream::StreamFlags::MAP_BUFFERS, &mut params).expect("connect");
     println!("ready");
     ml.run();
 }
