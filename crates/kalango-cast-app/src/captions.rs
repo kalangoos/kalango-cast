@@ -3110,6 +3110,12 @@ mod tests {
         cast_core::fork::write_program(&late, "#!/bin/sh\necho first\n(sleep 0.05; echo late) &\nexit 0\n").unwrap();
         let (_, out, _) = run_within(std::process::Command::new(&late).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
         assert!(String::from_utf8_lossy(&out).contains("late"), "{}", String::from_utf8_lossy(&out));
+        // the grace counts from the end, not the start: a program that runs 0.4 s, whose child writes 50 ms after it
+        // ended, is read to that line too
+        let later = dir.join("mais-tarde");
+        cast_core::fork::write_program(&later, "#!/bin/sh\necho first\n(sleep 0.45; echo late) &\nsleep 0.4\nexit 0\n").unwrap();
+        let (_, out, _) = run_within(std::process::Command::new(&later).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("late"), "after a 0.4 s run: {}", String::from_utf8_lossy(&out));
         let floods = dir.join("enche");
         cast_core::fork::write_program(&floods, "#!/bin/sh\nhead -c 2000000 /dev/zero\n").unwrap();
         let (_, out, _) = run_within(std::process::Command::new(&floods).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
