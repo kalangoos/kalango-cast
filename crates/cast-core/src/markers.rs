@@ -200,10 +200,14 @@ mod tests {
         assert_eq!(read(&rec).len(), 3, "the newest list for this file");
         assert!(!newest.exists() && !older.exists() && !other_file.exists() && !torn.exists(), "the others went");
         assert!(alive.exists(), "a process still alive may be writing it");
-        // nothing more to adopt: nothing changes
+        // nothing more to adopt: nothing changes; a list shorter than the markers file's is never adopted (it goes)
         let _ = std::fs::remove_file(&alive);
         assert_eq!(adopt_leftovers_in(&d), 0);
         assert_eq!(read(&rec).len(), 3);
+        let shorter = tmp(dead, 2, ino);
+        assert_eq!(adopt_leftovers_in(&d), 0);
+        assert_eq!(read(&rec).len(), 3, "a shorter list took its place");
+        assert!(!shorter.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
