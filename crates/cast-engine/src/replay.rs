@@ -120,9 +120,15 @@ impl Ring {
 
 /// Writes a snapshot as a new recording at `path` (created exclusively in a folder of this user, as recordings are).
 pub fn write_clip(path: &Path, config: &Config, samples: &[Sample]) -> std::io::Result<Summary> {
+    write_clip_with(path, config, samples, |_| {})
+}
+
+/// [`write_clip`], with `prepare` done to its writer once it is open (the tests: a disk that does not finish).
+fn write_clip_with(path: &Path, config: &Config, samples: &[Sample], prepare: impl FnOnce(&Writer)) -> std::io::Result<Summary> {
     let mut w = Writer::create(path, config, false)?;
     // nobody records into a clip: held by its disk while it is finished, it counts in that disk's limit (round 35)
     w.released_by(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    prepare(&w);
     for s in samples {
         match s {
             Sample::Video { data, pts_ns, key } => w.write_video(data, *pts_ns, *key)?,
@@ -137,6 +143,43 @@ mod tests {
     use super::*;
 
     const S: u64 = 1_000_000_000;
+
+    /// A clip is released from the start (nobody records into it): held by its disk in its last sync, it counts in
+    /// that disk's limit (round 35: each clip asked on a stuck disk left a thread nobody counted).
+    #[test]
+    fn a_clip_held_by_its_disk_counts_in_its_limit() {
+        use std::sync::atomic::Ordering;
+        const PARAMS: &[u8] =
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let dir = std::env::temp_dir().join(format!("cast-clip-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video =
+            cast_mux::VideoTrack { codec: cast_core::VideoCodec::H264, width: 640, height: 360, config: cast_mux::avc::avcc(PARAMS).unwrap() };
+        let config = Config { video: Some(video), audio: vec![], fragment_ns: 2 * S, sync: false };
+        let samples: Vec<Sample> = (0..30u64)
+            .map(|i| Sample::Video { data: vec![0, 0, 0, 4, if i == 0 { 0x65 } else { 0x41 }, 1, 2, 3], pts_ns: i * S / 30, key: i == 0 })
+            .collect();
+        // (its disk's flag, and a watch on its life)
+        type Held = std::sync::Arc<std::sync::Mutex<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, cast_mux::PublisherWatch)>>>;
+        let held: Held = Default::default();
+        let (h2, path) = (held.clone(), dir.join("clip.mp4"));
+        let writing = std::thread::spawn(move || {
+            write_clip_with(&path, &config, &samples, |w| {
+                w.stuck_disk().store(true, Ordering::SeqCst);
+                *h2.lock().unwrap() = Some((w.stuck_disk(), w.publisher_watch().unwrap()));
+            })
+        });
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let waits = || held.lock().unwrap().as_ref().is_some_and(|(_, w)| w.waits());
+        while !waits() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(waits(), "the clip, held in its last sync, does not count");
+        held.lock().unwrap().as_ref().unwrap().0.store(false, Ordering::SeqCst);
+        assert!(writing.join().unwrap().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_ring_keeps_the_window_and_starts_on_a_keyframe() {

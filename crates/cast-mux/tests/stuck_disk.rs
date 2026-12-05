@@ -181,8 +181,10 @@ fn a_stuck_disk_holds_no_one_and_no_other_disk_and_never_piles_up_threads() {
     let Err(e) = Writer::create(&d.join("17.mp4"), &config, true) else { panic!("a 17th file begun on a stuck disk") };
     assert!(!e.to_string().is_empty());
     assert!(!d.join("17.mp4").exists(), "an empty file left on the stuck disk");
-    // (a clip neither)
+    // (a clip neither, made here or opened by its caller)
     assert!(Writer::create(&d.join("17-clip.mp4"), &Config { sync: false, ..config.clone() }, true).is_err(), "a clip begun on a stuck disk");
+    let opened = std::fs::File::create(d.join("17-clip-opened.mp4")).unwrap();
+    assert!(Writer::from_file(opened, &Config { sync: false, ..config.clone() }).is_err(), "a clip opened on a stuck disk begun");
     // (nor on a file opened there by the caller: a replacement's)
     let opened = std::fs::File::create(d.join("17-opened.mp4")).unwrap();
     assert!(Writer::from_file(opened, &config).is_err(), "a file opened on a stuck disk begun");

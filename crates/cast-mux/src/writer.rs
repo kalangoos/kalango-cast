@@ -1058,10 +1058,10 @@ impl Writer {
         let _ = self.life.released.set(released);
     }
 
-    /// For the tests: a watch on this writer's publisher (None without `sync`).
+    /// For the tests: a watch on this writer's life (its publisher's, and its last sync's; a clip has no publisher).
     #[doc(hidden)]
     pub fn publisher_watch(&self) -> Option<PublisherWatch> {
-        self.publisher.as_ref().map(|p| PublisherWatch(p.life.clone()))
+        Some(PublisherWatch(self.life.clone()))
     }
 
     /// For the tests: while the flag is set, this writer's syncs (its publisher's, and the last one of `finish`) wait: a
