@@ -89,9 +89,14 @@ const ID_MARK: char = '\u{0}';
 /// error's `data` (so a later `replay_failed` of it is known to whoever asked).
 const CLIP_MARK: char = '\u{1}';
 
-/// Where this daemon's ids begin: a number of this process, random, in the bits above the first 32, and which daemon of
-/// the process it is. A window that keeps what an earlier daemon said of its clips never takes this one's for them
-/// (round 38: every daemon counted from 0, and the first clip of each was always 2). Under 2^53 (exact in any JSON).
+/// Where this daemon's ids begin: a number of its own, random, 33 bits wide, in the bits above the first 20 (its ids
+/// counted there: a million per life), and which daemon of the process it is. A window that keeps what an earlier daemon
+/// said of its clips practically never takes this one's for them: two daemons begin at the same number about once in
+/// 8.6 billion (round 38: every daemon counted from 0, and the first clip of each was always 2; round 39: 21 random bits,
+/// once in 2 million, and said "never"). Under 2^53 (exact in any JSON).
+const IDS_RANDOM_BITS: u32 = 33;
+const IDS_COUNT_BITS: u32 = 20;
+
 fn instance_base() -> u64 {
     static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static DAEMONS: AtomicU64 = AtomicU64::new(0);
@@ -108,7 +113,7 @@ fn instance_base() -> u64 {
         }
     });
     let n = DAEMONS.fetch_add(1, Ordering::Relaxed);
-    (seed.wrapping_add(n) & 0x1f_ffff) << 32
+    (seed.wrapping_add(n) & ((1 << IDS_RANDOM_BITS) - 1)) << IDS_COUNT_BITS
 }
 
 /// The error code of `record.start` when the person has not approved.
@@ -3970,7 +3975,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Clip ids are never the same in two daemons (round 38: each counted from 0, the first clip of each was 2, and the
+    /// Clip ids are not the same in two daemons (round 38: each counted from 0, the first clip of each was 2, and the
     /// window took a new daemon's clip for the earlier one's, saved): two daemons, one clip each, two ids (exact in any
     /// JSON); a clip that fails names its id in the error reply, and its `replay_failed` the same.
     #[test]

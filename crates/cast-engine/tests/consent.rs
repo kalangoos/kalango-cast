@@ -654,7 +654,7 @@ fn ids_differ_between_daemon_processes() {
         stop(daemon);
     }
     for (i, a) in from.iter().enumerate() {
-        assert!(*a < 1 << 53 && *a & 0xffff_ffff == 0, "{from:?}");
+        assert!(*a < 1 << 53 && *a & 0xf_ffff == 0, "{from:?}");
         assert!(from[i + 1..].iter().all(|b| b != a), "two lives with the same ids: {from:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);

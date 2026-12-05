@@ -192,7 +192,8 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   (nunca pelo mux, que um disco preso segura); o clipe ganha o nome pela memória e é criado, exclusivo ("(2)", "(3)"…
   no mesmo segundo), e escrito num fio próprio (resposta em até 5 s, ou `finishing: true`, e `replay_saved` /
   `replay_failed` quando acaba, com o id que a resposta deu (também na resposta de erro) e o caminho onde ficou: a
-  janela segue o clipe pelo id, que nunca se repete entre um serviço e o seguinte; ele conta no limite do disco); o marcador é salvo por um fio próprio
+  janela segue o clipe pelo id, que praticamente nunca se repete entre um serviço e o seguinte (33 bits aleatórios no
+  começo de cada serviço: uma vez em uns 8,6 bilhões), e ela esquece os clipes de um serviço que foi embora; o clipe conta no limite do disco); o marcador é salvo por um fio próprio
   (resposta em até 1 s). A **janela tem um indicador sempre visível** (ponto vermelho, o estado e o cronômetro na
   barra do alto da janela, em **todas as páginas**, a primeira vez e Áudio incluídas, fora de qualquer rolagem), que segue **o que o próprio serviço diz** na conexão registrada (`recording_started`/`stopped`/
   `failed`): uma gravação que o serviço diz estar rodando aparece ("REC · o serviço está gravando") e pode ser parada

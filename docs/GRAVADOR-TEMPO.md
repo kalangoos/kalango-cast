@@ -109,9 +109,11 @@ simulado) e confere cada invariante.
      reservado na memória do serviço antes de tentado no disco (mesmo o de um clipe que nem chegou a criar o arquivo),
      então nunca dois clipes em andamento vão pelo mesmo nome; os nomes de um clipe voltam a ficar livres quando ele
      acaba (o arquivo dele, se ficou, segura o seu no disco), e o id é o que nomeia cada um no que se diz dele. Os ids
-     nunca se repetem entre um serviço e o seguinte (rodada 38: cada serviço contava do 0, e a janela tomava o clipe
-     novo pelo de um serviço anterior): começam por um número do processo, aleatório, acima dos primeiros 32 bits
-     (abaixo de 2^53, exato em qualquer JSON), e o `capabilities` diz onde começam (`ids_from`), o que deixa comparar duas
+     praticamente nunca se repetem entre um serviço e o seguinte (rodada 38: cada serviço contava do 0, e a janela tomava
+     o clipe novo pelo de um serviço anterior): começam por um número de cada serviço, aleatório, de 33 bits, acima dos
+     primeiros 20 (onde os ids de uma vida do serviço são contados: um milhão), então dois serviços começam no mesmo
+     número uma vez em uns 8,6 bilhões (rodada 39: eram 21 bits, uma vez em 2 milhões, e se dizia "nunca"); abaixo de
+     2^53, exato em qualquer JSON; e o `capabilities` diz onde começam (`ids_from`), o que deixa comparar duas
      vidas do serviço de fora (rodada 39: o único teste rodava dois serviços num processo só, onde o contador do processo
      bastava para separá-los); a janela também esquece o que um serviço disse dos clipes quando ele vai
      embora; e a resposta de erro do `record.replay` traz o id do clipe (`data.id`), o mesmo do `replay_failed`. **Um clipe é nomeado por um id**
@@ -126,7 +128,8 @@ simulado) e confere cada invariante.
      "Salvo" porque o arquivo parecia inteiro): a janela segue o clipe pelo id, ouve `replay_saved`/`replay_failed` e,
      se o evento não chega nela (outra janela é a do serviço), lê o `clips` do status, e diz o fim onde ele ficou; "não
      se sabe" só quando o serviço não diz nada dele: saiu antes, ou o que responde agora é outro serviço, que não o
-     conhece (os ids nunca se repetem entre serviços, e a janela esquece o que um serviço disse quando ele vai embora). O botão e o F9 são o mesmo pedido, e dizem o mesmo no cartão e no aviso
+     conhece (os ids praticamente nunca se repetem entre serviços, e a janela esquece o que um serviço disse quando ele vai
+     embora). O botão e o F9 são o mesmo pedido, e dizem o mesmo no cartão e no aviso
      do alto da janela. Um clipe que falha não deixa nada que pareça salvo: sem nada gravado (vazio, ou só o
      cabeçalho, ou um pedaço de fragmento que nada lê), o arquivo some (o nosso, pela identidade) e o motivo diz isso; com
      algo que toca, vai para o lado com um nome que diz que está incompleto ("· incompleta"), nunca fica no nome do
