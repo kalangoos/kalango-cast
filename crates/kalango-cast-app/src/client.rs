@@ -308,10 +308,14 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
                 Some(Msg::ServiceStopped { path: p["path"].as_str().unwrap_or("").to_string(), duration_s: p["duration_s"].as_f64() })
             }
             // how a clip ended, in the service's word (round 36: the window judged the file instead)
-            "replay_saved" => Some(Msg::ClipEnded { path: p["path"].as_str()?.to_string(), said: Ok(p["duration_s"].as_f64()) }),
-            "replay_failed" => {
-                Some(Msg::ClipEnded { path: p["path"].as_str()?.to_string(), said: Err(p["error"].as_str().unwrap_or("").to_string()) })
+            "replay_saved" => {
+                Some(Msg::ClipEnded { id: p["id"].as_u64(), path: p["path"].as_str()?.to_string(), said: Ok(p["duration_s"].as_f64()) })
             }
+            "replay_failed" => Some(Msg::ClipEnded {
+                id: p["id"].as_u64(),
+                path: p["path"].as_str()?.to_string(),
+                said: Err(p["error"].as_str().unwrap_or("").to_string()),
+            }),
             _ => None,
         };
     }
@@ -530,12 +534,12 @@ mod tests {
         ));
         // a clip's end, in the service's word
         assert!(matches!(
-            event_to_msg(r#"{"method":"event","params":{"type":"replay_saved","path":"/a · replay.mp4","duration_s":6.0}}"#, now),
-            Some(Msg::ClipEnded { path, said: Ok(Some(d)) }) if path == "/a · replay.mp4" && d == 6.0
+            event_to_msg(r#"{"method":"event","params":{"type":"replay_saved","id":7,"path":"/a · replay.mp4","duration_s":6.0}}"#, now),
+            Some(Msg::ClipEnded { id: Some(7), path, said: Ok(Some(d)) }) if path == "/a · replay.mp4" && d == 6.0
         ));
         assert!(matches!(
             event_to_msg(r#"{"method":"event","params":{"type":"replay_failed","path":"/a · replay.mp4","error":"Sem espaço"}}"#, now),
-            Some(Msg::ClipEnded { path, said: Err(e) }) if path == "/a · replay.mp4" && e == "Sem espaço"
+            Some(Msg::ClipEnded { id: None, path, said: Err(e) }) if path == "/a · replay.mp4" && e == "Sem espaço"
         ));
         assert!(matches!(event_to_msg(r#"{"id":5,"result":{"path":"/a","duration_s":2.0,"status":{}}}"#, now), Some(Msg::Stopped { .. })));
         assert!(matches!(event_to_msg(r#"{"id":5,"error":{"code":-32000,"message":"no"}}"#, now), Some(Msg::StopFailed(m)) if m == "no"));

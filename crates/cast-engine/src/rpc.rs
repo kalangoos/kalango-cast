@@ -473,13 +473,16 @@ pub enum Event {
         path: String,
         error: String,
     },
-    /// A replay clip is finished (on disk): how long it plays, in milliseconds.
+    /// A replay clip is finished (on disk): which (`clip`, the id its `record.replay` answer gave), where it went, how
+    /// long it plays, in milliseconds.
     ReplaySaved {
+        clip: u64,
         path: String,
         duration_ms: u64,
     },
     /// A replay clip could not be finished.
     ReplayFailed {
+        clip: u64,
         path: String,
         error: String,
     },
@@ -1024,7 +1027,7 @@ impl Core {
         // (what it says of a failure, in plain words: to the handler and to the terminal alike)
         let e = match e {
             Event::RecordingFailed { path, error } => Event::RecordingFailed { path, error: cast_core::text::humane(&error) },
-            Event::ReplayFailed { path, error } => Event::ReplayFailed { path, error: cast_core::text::humane(&error) },
+            Event::ReplayFailed { clip, path, error } => Event::ReplayFailed { clip, path, error: cast_core::text::humane(&error) },
             e => e,
         };
         let delivered = self.push_to_handler(&e);
@@ -1155,8 +1158,8 @@ impl Core {
                 // leaves the list, so whoever looks finds one or the other
                 let path = self.finishing_path(id).unwrap_or(path);
                 let said = match &r {
-                    Ok((summary, _)) => json!({"path": path, "saved": true, "duration_s": summary.duration_ns as f64 / 1e9}),
-                    Err(e) => json!({"path": path, "saved": false, "error": e}),
+                    Ok((summary, _)) => json!({"id": id, "path": path, "saved": true, "duration_s": summary.duration_ns as f64 / 1e9}),
+                    Err(e) => json!({"id": id, "path": path, "saved": false, "error": e}),
                 };
                 {
                     let mut ended = lock(&self.clips_ended);
@@ -1166,8 +1169,8 @@ impl Core {
                     }
                 }
                 match &r {
-                    Ok((summary, _)) => self.emit(Event::ReplaySaved { path, duration_ms: summary.duration_ns / 1_000_000 }),
-                    Err(e) => self.emit(Event::ReplayFailed { path, error: e.clone() }),
+                    Ok((summary, _)) => self.emit(Event::ReplaySaved { clip: id, path, duration_ms: summary.duration_ns / 1_000_000 }),
+                    Err(e) => self.emit(Event::ReplayFailed { clip: id, path, error: e.clone() }),
                 };
                 r
             }
@@ -1199,7 +1202,7 @@ impl Core {
                 list.iter()
                     .map(|f| match (&f.error, f.clip) {
                         (Some(e), _) => json!({"path": f.path, "error": e}),
-                        (None, true) => json!({"path": f.path, "clip": true}),
+                        (None, true) => json!({"path": f.path, "clip": true, "id": f.id}),
                         (None, false) => json!({"path": f.path}),
                     })
                     .collect(),
@@ -1798,8 +1801,10 @@ fn event_json(e: &Event) -> Value {
         Event::RecordingStopped { path, duration_ms } => {
             json!({"type": "recording_stopped", "path": path, "duration_s": *duration_ms as f64 / 1000.0})
         }
-        Event::ReplaySaved { path, duration_ms } => json!({"type": "replay_saved", "path": path, "duration_s": *duration_ms as f64 / 1000.0}),
-        Event::ReplayFailed { path, error } => json!({"type": "replay_failed", "path": path, "error": error}),
+        Event::ReplaySaved { clip, path, duration_ms } => {
+            json!({"type": "replay_saved", "id": clip, "path": path, "duration_s": *duration_ms as f64 / 1000.0})
+        }
+        Event::ReplayFailed { clip, path, error } => json!({"type": "replay_failed", "id": clip, "path": path, "error": error}),
         Event::RecordingFailed { path, error } => json!({"type": "recording_failed", "path": path, "error": error}),
     }
 }
@@ -2721,10 +2726,14 @@ impl Daemon {
                 });
                 let done = self.core.finish_with(id, meant.clone(), Tell::Clip, write);
                 match done.wait(STOP_ANSWER_WAIT) {
-                    Some(Ok((summary, at))) => Ok(json!({"path": at.path, "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes})),
+                    // (the clip's id: it names it in the events and the status whatever name it ends up with; its path
+                    // is only where it is, or is to be, as of now)
+                    Some(Ok((summary, at))) => {
+                        Ok(json!({"id": id, "path": at.path, "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
+                    }
                     Some(Err(e)) => Err(app(e)),
                     // still being written: where it goes (made by now, or the name it is to have)
-                    None => Ok(json!({"path": self.core.finishing_path(id).unwrap_or(meant), "finishing": true})),
+                    None => Ok(json!({"id": id, "path": self.core.finishing_path(id).unwrap_or(meant), "finishing": true})),
                 }
             }
             "record.pause" | "record.resume" => {
@@ -3726,7 +3735,9 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(300));
         let st = timed(&d, "record.status", json!({}), quick);
-        assert_eq!(st["result"]["finishing"], json!([{"path": clip, "clip": true}]), "{st}");
+        let listed = &st["result"]["finishing"][0];
+        assert_eq!((listed["path"].clone(), listed["clip"].clone()), (json!(clip), json!(true)), "{st}");
+        assert!(listed["id"].is_u64(), "{st}");
         assert!(timed(&d, "record.mark", json!({"label": "y"}), Duration::from_secs(2)).get("result").is_some());
         assert!(timed(&d, "record.stop", json!({}), quick).get("result").is_some(), "the stop waits for nothing of the clip");
         assert!(timed(&d, "record.start", start_params(Path::new("/other/b.mp4")), quick).get("result").is_some());
@@ -3738,7 +3749,7 @@ mod tests {
         stuck.store(false, Ordering::SeqCst);
         let end = Instant::now() + Duration::from_secs(30);
         let saved =
-            || log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplaySaved { path, duration_ms } if *path == clip && *duration_ms >= 1900));
+            || log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplaySaved { path, duration_ms, .. } if *path == clip && *duration_ms >= 1900));
         while !saved() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -3913,6 +3924,52 @@ mod tests {
         assert_eq!(told.len(), 5, "{told:?}");
         assert_eq!(told.iter().collect::<std::collections::HashSet<_>>().len(), 5, "never two ends of one name: {told:?}");
         drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clip is named by its id, whatever name it ends up with (round 37: the answer named it by the name it was to
+    /// have, it was renamed on its thread, and the window, matching by path, never heard how it ended): the answer, the
+    /// list of what is being finished, the event and the status's list of ends all carry the same id; the path is only
+    /// where it is, or is to be.
+    #[test]
+    fn a_clip_is_named_by_its_id_whatever_name_it_ends_up_with() {
+        let dir = cast_core::testing::path("cast-rpc-clip-id");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let meant = replay.2.clone();
+        std::fs::write(&meant, b"someone's").unwrap();
+        let names: Vec<PathBuf> = crate::replay::names(&meant).take(3).collect();
+        let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        let mut d = Arc::try_unwrap(d).ok().expect("one owner");
+        let stuck = Arc::new(AtomicBool::new(true));
+        d.clip_stuck = Some(stuck.clone());
+        let d = Arc::new(d);
+        assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+        lock(&d.core.clip_names).insert(names[1].clone());
+        let r = call(&d, "record.replay", json!({}));
+        let id = r["result"]["id"].as_u64().unwrap_or_else(|| panic!("{r}"));
+        assert_eq!((r["result"]["finishing"].clone(), r["result"]["path"].clone()), (json!(true), json!(meant.display().to_string())), "{r}");
+        let st = call(&d, "record.status", json!({}));
+        assert_eq!(st["result"]["finishing"][0]["id"], json!(id), "{st}");
+        stuck.store(false, Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(30);
+        let told = || {
+            log.lock().unwrap().iter().find_map(|e| match e {
+                Event::ReplaySaved { clip, path, .. } if *clip == id => Some(path.clone()),
+                _ => None,
+            })
+        };
+        while told().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(told(), Some(names[2].display().to_string()), "told by its id, at the name it ended up with");
+        let said = call(&d, "record.status", json!({}))["result"]["clips"][0].clone();
+        assert_eq!(
+            (said["id"].clone(), said["path"].clone(), said["saved"].clone()),
+            (json!(id), json!(names[2].display().to_string()), json!(true))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

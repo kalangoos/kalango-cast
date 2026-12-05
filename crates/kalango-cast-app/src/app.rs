@@ -577,12 +577,12 @@ impl App {
                     let _ = tx.send_blocking(Msg::ClipAnswered(crate::iso::save_replay()));
                 });
             }
-            Effect::FollowClip(path) => {
+            Effect::FollowClip { id, path } => {
                 // the service's word from its status, if its event does not reach this window first (never the file)
                 let _ = std::thread::Builder::new().name("cast-clip".into()).spawn(move || {
-                    let msg = match crate::iso::wait_clip(&path) {
-                        Some(said) => Msg::ClipEnded { path, said },
-                        None => Msg::ClipUnknown { path },
+                    let msg = match crate::iso::wait_clip(id, &path) {
+                        Some((at, said)) => Msg::ClipEnded { id, path: at, said },
+                        None => Msg::ClipUnknown { id, path },
                     };
                     let _ = tx.send_blocking(msg);
                 });

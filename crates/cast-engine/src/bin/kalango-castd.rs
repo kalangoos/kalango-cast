@@ -68,7 +68,7 @@ fn event_line(e: &Event) -> String {
         Event::RecordingStopped { path, .. } => trf("recording stopped: {path}", &[("path", path.clone())]),
         Event::RecordingFailed { path, error } => trf("RECORDING FAILED: {path}: {error}", &[("path", path.clone()), ("error", error.clone())]),
         Event::ReplaySaved { path, .. } => trf("replay clip saved: {path}", &[("path", path.clone())]),
-        Event::ReplayFailed { path, error } => trf("replay clip not saved: {path}: {error}", &[("path", path.clone()), ("error", error.clone())]),
+        Event::ReplayFailed { path, error, .. } => trf("replay clip not saved: {path}: {error}", &[("path", path.clone()), ("error", error.clone())]),
     }
 }
 

@@ -42,6 +42,10 @@ pub fn read(folder: &Path) -> Reading {
 /// A clip asked: where it goes, and whether the service still finishes it on disk (it answered before its disk did).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clip {
+    /// Its id: what names it in the service's events and status whatever name it ends up with (none from an older
+    /// service: then its path names it).
+    pub id: Option<u64>,
+    /// Where it is, or is to be, as of the answer.
     pub path: String,
     pub finishing: bool,
     /// Its length, when it ended before the answer.
@@ -53,45 +57,59 @@ pub fn save_replay() -> Result<Clip, String> {
     let socket = crate::client::default_socket().ok_or_else(|| tr("not connected to the service").to_string())?;
     let v = crate::client::call(&socket, "record.replay", json!({}), std::time::Duration::from_secs(60)).map_err(|e| e.message())?;
     Ok(Clip {
+        id: v["id"].as_u64(),
         path: v.get("path").and_then(Value::as_str).unwrap_or_default().to_string(),
         finishing: v["finishing"] == json!(true),
         duration_s: v["duration_s"].as_f64(),
     })
 }
 
-/// What the service's status says of the clip at `path`: still being finished on disk, how it ended (saved, with its
-/// length, or why not), or nothing (a service that does not know it: started again since).
+/// Whether the clip `id` / `path` is the one named (`other_id`, `other_path`): by the ids when both have one (a clip
+/// may be renamed on its way: round 37, the window followed the name of the answer and never heard of the clip again),
+/// by the path only with a service that gives no ids.
+pub fn same_clip(id: Option<u64>, path: &str, other_id: Option<u64>, other_path: &str) -> bool {
+    match (id, other_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => path == other_path,
+    }
+}
+
+/// What the service's status says of a clip: still being finished on disk, how it ended (where it went: saved, with
+/// its length, or why not), or nothing (a service that does not know it: started again since).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClipWord {
     Finishing,
-    Ended(Result<Option<f64>, String>),
+    Ended { path: String, said: Result<Option<f64>, String> },
     Unknown,
 }
 
-/// [`ClipWord`] of `path`, from a `record.status` answer. Only the service's word: never the file (round 36: a file
-/// that looked whole was said saved while the service said its sync failed).
-pub fn clip_word(status: &Value, path: &str) -> ClipWord {
-    if status["finishing"].as_array().is_some_and(|l| l.iter().any(|f| f["path"].as_str() == Some(path))) {
+/// [`ClipWord`] of the clip `id` / `path` ([`same_clip`]), from a `record.status` answer. Only the service's word:
+/// never the file (round 36: a file that looked whole was said saved while the service said its sync failed).
+pub fn clip_word(status: &Value, id: Option<u64>, path: &str) -> ClipWord {
+    let named = |e: &&Value| same_clip(id, path, e["id"].as_u64(), e["path"].as_str().unwrap_or_default());
+    if status["finishing"].as_array().is_some_and(|l| l.iter().filter(|f| f["clip"] == json!(true)).any(|f| named(&f))) {
         return ClipWord::Finishing;
     }
-    match status["clips"].as_array().and_then(|l| l.iter().rev().find(|c| c["path"].as_str() == Some(path))) {
-        Some(c) if c["saved"] == json!(true) => ClipWord::Ended(Ok(c["duration_s"].as_f64())),
-        Some(c) => ClipWord::Ended(Err(c["error"].as_str().unwrap_or_default().to_string())),
+    match status["clips"].as_array().and_then(|l| l.iter().rev().find(named)) {
+        Some(c) => ClipWord::Ended {
+            path: c["path"].as_str().unwrap_or(path).to_string(),
+            said: if c["saved"] == json!(true) { Ok(c["duration_s"].as_f64()) } else { Err(c["error"].as_str().unwrap_or_default().to_string()) },
+        },
         None => ClipWord::Unknown,
     }
 }
 
-/// Waits (blocking: for a worker thread) for the service's word on the clip at `path`, from its status (the event may
-/// not reach this window: another one is the service's handler): how it ended, or `None` when the service went away,
-/// or forgot it, without saying.
-pub fn wait_clip(path: &str) -> Option<Result<Option<f64>, String>> {
+/// Waits (blocking: for a worker thread) for the service's word on the clip `id` / `path`, from its status (the event
+/// may not reach this window: another one is the service's handler): where it went and how it ended, or `None` when the
+/// service went away, or forgot it, without saying.
+pub fn wait_clip(id: Option<u64>, path: &str) -> Option<(String, Result<Option<f64>, String>)> {
     let socket = crate::client::default_socket()?;
     let mut unanswered = 0;
     loop {
         match crate::client::call(&socket, "record.status", json!({}), std::time::Duration::from_secs(2)) {
-            Ok(v) => match clip_word(&v, path) {
+            Ok(v) => match clip_word(&v, id, path) {
                 ClipWord::Finishing => unanswered = 0,
-                ClipWord::Ended(said) => return Some(said),
+                ClipWord::Ended { path, said } => return Some((path, said)),
                 ClipWord::Unknown => return None,
             },
             // (a busy service: a while)
@@ -483,18 +501,29 @@ mod tests {
     /// (the newest word of that path), and nothing at all of a clip the service does not know.
     #[test]
     fn a_clip_is_judged_by_the_services_word_never_its_file() {
+        // a service that gives no ids: the path names the clip
         let path = "/v/a · replay 00-01-00.mp4";
         let listed = json!({"recording": true, "finishing": [{"path": path, "clip": true}]});
-        assert_eq!(clip_word(&listed, path), ClipWord::Finishing);
-        assert_eq!(clip_word(&listed, "/v/b.mp4"), ClipWord::Unknown);
+        assert_eq!(clip_word(&listed, None, path), ClipWord::Finishing);
+        assert_eq!(clip_word(&listed, None, "/v/b.mp4"), ClipWord::Unknown);
         let failed = json!({"recording": true, "clips": [{"path": path, "saved": false, "error": "Sem espaço no disco"}]});
-        assert_eq!(clip_word(&failed, path), ClipWord::Ended(Err("Sem espaço no disco".into())));
+        assert_eq!(clip_word(&failed, None, path), ClipWord::Ended { path: path.into(), said: Err("Sem espaço no disco".into()) });
         let saved = json!({"recording": true, "clips": [
             {"path": path, "saved": false, "error": "x"},
             {"path": path, "saved": true, "duration_s": 6.0},
         ]});
-        assert_eq!(clip_word(&saved, path), ClipWord::Ended(Ok(Some(6.0))), "the newest word");
-        assert_eq!(clip_word(&json!({"recording": true}), path), ClipWord::Unknown);
+        assert_eq!(clip_word(&saved, None, path), ClipWord::Ended { path: path.into(), said: Ok(Some(6.0)) }, "the newest word");
+        assert_eq!(clip_word(&json!({"recording": true}), None, path), ClipWord::Unknown);
+        // by its id when the service gives one: renamed on its way (round 37), it is still found, where it went; another
+        // clip at the first name is not it
+        let renamed = "/v/a · replay 00-01-00 (2).mp4";
+        let listed = json!({"finishing": [{"path": path, "clip": true, "id": 7}, {"path": "/v/b.mp4"}]});
+        assert_eq!(clip_word(&listed, Some(7), path), ClipWord::Finishing);
+        assert_eq!(clip_word(&listed, Some(8), path), ClipWord::Unknown, "a recording listed at that path is not a clip");
+        let ended =
+            json!({"clips": [{"id": 7, "path": renamed, "saved": true, "duration_s": 6.0}, {"id": 9, "path": path, "saved": false, "error": "x"}]});
+        assert_eq!(clip_word(&ended, Some(7), path), ClipWord::Ended { path: renamed.into(), said: Ok(Some(6.0)) });
+        assert_eq!(clip_word(&ended, Some(8), path), ClipWord::Unknown);
     }
 
     #[test]

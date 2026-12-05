@@ -386,13 +386,16 @@ pub enum Msg {
     ClipAsked,
     /// What the service answered to it: the clip (done, or still being finished on disk), or why not.
     ClipAnswered(Result<crate::iso::Clip, String>),
-    /// How a clip ended, in the service's word (its event, or its status): saved (its length), or why not.
+    /// How a clip ended, in the service's word (its event, or its status): which (its id; an older service gives none,
+    /// then its path names it), where it went, saved (its length), or why not.
     ClipEnded {
+        id: Option<u64>,
         path: String,
         said: Result<Option<f64>, String>,
     },
     /// The service went away, or forgot the clip, before it said how it ended.
     ClipUnknown {
+        id: Option<u64>,
         path: String,
     },
     /// The daemon said the recording failed.
@@ -423,6 +426,9 @@ pub enum Msg {
     Impostor(String),
 }
 
+/// How a clip ended, in the service's word: its id (none from an older service), where it went, and how.
+pub type ClipEnd = (Option<u64>, String, Result<Option<f64>, String>);
+
 /// What the shell must do after an update.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -431,7 +437,10 @@ pub enum Effect {
     SaveReplay,
     /// Follows a clip being finished on disk through the service's status (its event may not reach this window): its
     /// word comes as [`Msg::ClipEnded`] or [`Msg::ClipUnknown`].
-    FollowClip(String),
+    FollowClip {
+        id: Option<u64>,
+        path: String,
+    },
     /// `record.start` again for our held request (named by this id), to start once the person allows it on the
     /// daemon's terminal (we are not its consent handler).
     AskAgain(String),
@@ -524,10 +533,12 @@ pub struct Model {
     pub clip_note: Option<String>,
     /// A clip is being asked (its answer is not in yet).
     pub clip_asking: bool,
-    /// Our clips the service still finishes on disk: its word (event or status) says when each ends.
-    pub clips_finishing: Vec<String>,
-    /// How recent clips ended in the service's word (heard, maybe, before the answer that names them).
-    pub clips_ended: Vec<(String, Result<Option<f64>, String>)>,
+    /// Our clips the service still finishes on disk (their ids, and the path the answer gave): its word (event or
+    /// status) says when each ends, named by the id (round 37: a clip renamed on its way was never heard of again).
+    pub clips_finishing: Vec<(Option<u64>, String)>,
+    /// How recent clips ended in the service's word (heard, maybe, before the answer that names them): their ids, where
+    /// they went, and how.
+    pub clips_ended: Vec<ClipEnd>,
 }
 
 impl Default for Model {
@@ -816,14 +827,15 @@ impl Model {
         effects
     }
 
-    /// The service's word on our clip at `path`: said in the card and in the banner (a finishing notice of it goes).
-    fn clip_said(&mut self, path: &str, said: Result<Option<f64>, String>) {
-        self.clips_finishing.retain(|p| p != path);
-        let shown = cast_core::text::escape_unsafe(path);
-        let finishing = trf("Finishing the clip on disk: {path}…", &[("path", shown.clone())]);
+    /// The service's word on our clip `id` (asked as `asked`, at `path` in the end): said in the card and in the banner,
+    /// where it went (a finishing notice of it goes).
+    fn clip_said(&mut self, id: Option<u64>, asked: &str, path: &str, said: Result<Option<f64>, String>) {
+        self.clips_finishing.retain(|(i, p)| !crate::iso::same_clip(id, asked, *i, p));
+        let finishing = trf("Finishing the clip on disk: {path}…", &[("path", cast_core::text::escape_unsafe(asked))]);
         if self.notice.as_deref() == Some(finishing.as_str()) {
             self.notice = None;
         }
+        let shown = cast_core::text::escape_unsafe(path);
         match said {
             Ok(_) => {
                 let text = trf("Saved: {path}", &[("path", shown)]);
@@ -1168,17 +1180,18 @@ impl Model {
             Msg::ClipAnswered(answer) => {
                 self.clip_asking = false;
                 match answer {
-                    Ok(crate::iso::Clip { path, finishing: false, duration_s }) => self.clip_said(&path, Ok(duration_s)),
-                    Ok(crate::iso::Clip { path, .. }) => {
+                    Ok(crate::iso::Clip { id, path, finishing: false, duration_s }) => self.clip_said(id, &path, &path, Ok(duration_s)),
+                    Ok(crate::iso::Clip { id, path, .. }) => {
                         // its word may have come first (the event, on another connection)
-                        if let Some((_, said)) = self.clips_ended.iter().rev().find(|(p, _)| *p == path).cloned() {
-                            self.clip_said(&path, said);
+                        let heard = self.clips_ended.iter().rev().find(|(i, p, _)| crate::iso::same_clip(id, &path, *i, p)).cloned();
+                        if let Some((_, at, said)) = heard {
+                            self.clip_said(id, &path, &at, said);
                         } else {
                             let text = trf("Finishing the clip on disk: {path}…", &[("path", cast_core::text::escape_unsafe(&path))]);
                             self.clip_note = Some(text.clone());
                             self.notice = Some(text);
-                            self.clips_finishing.push(path.clone());
-                            return vec![Effect::FollowClip(path)];
+                            self.clips_finishing.push((id, path.clone()));
+                            return vec![Effect::FollowClip { id, path }];
                         }
                     }
                     Err(why) => {
@@ -1188,21 +1201,23 @@ impl Model {
                     }
                 }
             }
-            Msg::ClipEnded { path, said } => {
-                self.clips_ended.push((path.clone(), said.clone()));
+            Msg::ClipEnded { id, path, said } => {
+                self.clips_ended.push((id, path.clone(), said.clone()));
                 if self.clips_ended.len() > 16 {
                     let _ = self.clips_ended.remove(0);
                 }
-                if self.clips_finishing.contains(&path) {
-                    self.clip_said(&path, said);
+                let ours = self.clips_finishing.iter().find(|(i, p)| crate::iso::same_clip(id, &path, *i, p)).cloned();
+                if let Some((_, asked)) = ours {
+                    self.clip_said(id, &asked, &path, said);
                 }
             }
-            Msg::ClipUnknown { path } => {
-                if self.clips_finishing.contains(&path) {
-                    self.clips_finishing.retain(|p| *p != path);
+            Msg::ClipUnknown { id, path } => {
+                let ours = self.clips_finishing.iter().find(|(i, p)| crate::iso::same_clip(id, &path, *i, p)).cloned();
+                if let Some((_, asked)) = ours {
+                    self.clips_finishing.retain(|(i, p)| !crate::iso::same_clip(id, &asked, *i, p));
                     let text = trf(
                         "Not known whether the clip was saved: the service ended before saying ({path})",
-                        &[("path", cast_core::text::escape_unsafe(&path))],
+                        &[("path", cast_core::text::escape_unsafe(&asked))],
                     );
                     self.clip_note = Some(text.clone());
                     self.notice = Some(text);
@@ -1403,7 +1418,8 @@ mod tests {
     #[test]
     fn a_clip_is_said_as_the_service_says_it() {
         let mut m = Model::default();
-        let clip = |p: &str, finishing: bool| Msg::ClipAnswered(Ok(Clip { path: p.into(), finishing, duration_s: None }));
+        // (a service that gives no ids: the path names the clip)
+        let clip = |p: &str, finishing: bool| Msg::ClipAnswered(Ok(Clip { id: None, path: p.into(), finishing, duration_s: None }));
         let saved = |p: &str| trf("Saved: {path}", &[("path", p.to_string())]);
         let finishing = |p: &str| trf("Finishing the clip on disk: {path}…", &[("path", p.to_string())]);
         let not_saved =
@@ -1417,34 +1433,66 @@ mod tests {
         assert_eq!((m.clip_note.clone(), m.saved.clone()), (Some(saved("/v/a.mp4")), Some(saved("/v/a.mp4"))));
         // being finished: followed until the service says; a failed sync is never "Saved"
         m.update(Msg::ClipAsked);
-        assert_eq!(m.update(clip("/v/b.mp4", true)), vec![Effect::FollowClip("/v/b.mp4".into())]);
+        assert_eq!(m.update(clip("/v/b.mp4", true)), vec![Effect::FollowClip { id: None, path: "/v/b.mp4".into() }]);
         assert_eq!((m.clip_note.clone(), m.notice.clone()), (Some(finishing("/v/b.mp4")), Some(finishing("/v/b.mp4"))));
-        m.update(Msg::ClipEnded { path: "/v/b.mp4".into(), said: Err("No space left on device".into()) });
+        m.update(Msg::ClipEnded { id: None, path: "/v/b.mp4".into(), said: Err("No space left on device".into()) });
         let failed = not_saved("/v/b.mp4", "No space left on device");
         assert_eq!((m.clip_note.clone(), m.notice.clone()), (Some(failed.clone()), Some(failed.clone())));
         assert!(m.clips_finishing.is_empty());
         // the same word again (its status, after its event) changes nothing
-        m.update(Msg::ClipEnded { path: "/v/b.mp4".into(), said: Ok(Some(6.0)) });
+        m.update(Msg::ClipEnded { id: None, path: "/v/b.mp4".into(), said: Ok(Some(6.0)) });
         assert_eq!(m.clip_note, Some(failed));
         // its word before the answer (the event on another connection): nothing left to follow
         m.update(Msg::ClipAsked);
-        m.update(Msg::ClipEnded { path: "/v/c.mp4".into(), said: Ok(Some(3.0)) });
+        m.update(Msg::ClipEnded { id: None, path: "/v/c.mp4".into(), said: Ok(Some(3.0)) });
         assert_eq!(m.update(clip("/v/c.mp4", true)), vec![]);
         assert_eq!(m.clip_note, Some(saved("/v/c.mp4")));
         assert_ne!(m.notice, Some(finishing("/v/c.mp4")), "never said to be finishing");
         // the service gone before it said
         m.update(Msg::ClipAsked);
         m.update(clip("/v/d.mp4", true));
-        m.update(Msg::ClipUnknown { path: "/v/d.mp4".into() });
+        m.update(Msg::ClipUnknown { id: None, path: "/v/d.mp4".into() });
         let unknown = trf("Not known whether the clip was saved: the service ended before saying ({path})", &[("path", "/v/d.mp4".to_string())]);
         assert_eq!(m.clip_note, Some(unknown.clone()));
         // another program's clip
-        m.update(Msg::ClipEnded { path: "/v/other.mp4".into(), said: Err("x".into()) });
+        m.update(Msg::ClipEnded { id: None, path: "/v/other.mp4".into(), said: Err("x".into()) });
         assert_eq!(m.clip_note, Some(unknown));
         // refused
         m.update(Msg::ClipAsked);
         m.update(Msg::ClipAnswered(Err("No recording is running".into())));
         assert_eq!(m.clip_note, Some(trf("Not saved: {why}", &[("why", "No recording is running".to_string())])));
+    }
+
+    /// A clip is followed by its id, whatever name it ends up with (round 37: the service renamed it on its way, the
+    /// window matched by the name of the answer, and said "not known whether it was saved" of a clip the service said
+    /// was saved): its end is said where it went; another clip that went by the first name is not it; its word may come
+    /// before the answer; a service that goes away is said so.
+    #[test]
+    fn a_clip_renamed_on_its_way_is_followed_by_its_id() {
+        let mut m = Model::default();
+        let asked = |id: u64, p: &str| Msg::ClipAnswered(Ok(Clip { id: Some(id), path: p.into(), finishing: true, duration_s: None }));
+        let saved = |p: &str| trf("Saved: {path}", &[("path", p.to_string())]);
+        m.update(Msg::ClipAsked);
+        assert_eq!(m.update(asked(7, "/v/a · replay.mp4")), vec![Effect::FollowClip { id: Some(7), path: "/v/a · replay.mp4".into() }]);
+        // another clip ended at the name this one was to have: not this one
+        m.update(Msg::ClipEnded { id: Some(8), path: "/v/a · replay.mp4".into(), said: Err("x".into()) });
+        assert_eq!(m.clips_finishing.len(), 1);
+        // this one, renamed
+        m.update(Msg::ClipEnded { id: Some(7), path: "/v/a · replay (2).mp4".into(), said: Ok(Some(6.0)) });
+        assert_eq!((m.clip_note.clone(), m.saved.clone()), (Some(saved("/v/a · replay (2).mp4")), Some(saved("/v/a · replay (2).mp4"))));
+        assert!(m.clips_finishing.is_empty());
+        assert_eq!(m.notice, None, "its finishing notice went");
+        // its word before the answer, renamed
+        m.update(Msg::ClipAsked);
+        m.update(Msg::ClipEnded { id: Some(9), path: "/v/b (3).mp4".into(), said: Ok(Some(2.0)) });
+        assert_eq!(m.update(asked(9, "/v/b.mp4")), vec![]);
+        assert_eq!(m.clip_note, Some(saved("/v/b (3).mp4")));
+        // the service gone before it said
+        m.update(Msg::ClipAsked);
+        m.update(asked(10, "/v/c.mp4"));
+        m.update(Msg::ClipUnknown { id: Some(10), path: "/v/c.mp4".into() });
+        let unknown = trf("Not known whether the clip was saved: the service ended before saying ({path})", &[("path", "/v/c.mp4".to_string())]);
+        assert_eq!(m.clip_note, Some(unknown));
     }
 
     /// "Allow" pressed on the request the dialog shows, once it could be pressed.
