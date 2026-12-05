@@ -1806,7 +1806,7 @@ fn process_piece(
             let text = text.map(|t| mask_slurs(&t));
             // the language its first answer is in (when clear): another than the one picked means the model
             // transcribed what was spoken instead of writing in the language picked
-            let answered_in = first.flatten().as_deref().and_then(language_of);
+            let answered_in = first.flatten().as_deref().and_then(answer_language);
             let mut unsaved = None;
             if let (Some(t), Some(k), true) = (&text, &kept, write_vtt_on) {
                 // the person is told when the captions are not being kept (another program's .vtt there, a folder that
@@ -2435,6 +2435,18 @@ fn language_of(text: &str) -> Option<&'static str> {
     (score[order[0]] >= 2.0 && score[order[0]] - score[order[1]] >= 1.0).then_some(LANGUAGES[order[0]])
 }
 
+/// The language a first answer is in, for the page's warning ([`Switching`]): only an answer of [`WARNING_WORDS`] or more
+/// ([`language_of`]) — a shorter one is too often a mishearing of a short phrase ("It's out, show." for "Tchau, tchau.",
+/// "Ditch out, show!"), and says too little of its language.
+fn answer_language(t: &str) -> Option<&'static str> {
+    (words_of(t).len() >= WARNING_WORDS).then(|| language_of(t)).flatten()
+}
+/// Measured (round 22, every recorded corpus): counting every clear first answer, the warning came on in 4 of 12 090
+/// pieces with the language spoken picked (the 21st critic's "It's out, show." / "Ditch out, show!" for "Tchau,
+/// tchau." four in a row); counting those of four words or more, in none — and with another language picked it still
+/// comes on in 1 198 of 1 937 (1 255 before).
+const WARNING_WORDS: usize = 4;
+
 /// Whether the answers keep coming in another language than the one picked: 4 of the last 8 answers whose language
 /// is clear. Measured on every recorded corpus (round 20): with the language spoken picked, never (7 127 pieces; 3 of
 /// 6 came on twice, where the model wrote English for Spanish asked in Spanish); with another one picked, on in 889 of
@@ -3008,6 +3020,17 @@ mod tests {
         let unclear = Hearing { boosted: true, ..SURE };
         let h = process_piece(&speech(), unclear, None, "pt", |_| Ok((answers.next().map(str::to_string), Duration::ZERO, None)), false).unwrap();
         assert_eq!((h.text, h.answered_in), (None, Some("pt")));
+        // a short answer says too little of its language for the warning: "It's out, show." for "Tchau, tchau." four
+        // times in a row never makes it
+        assert_eq!(language_of("It's out, show, show."), Some("en"));
+        assert_eq!(answer_language("It's out, show."), None);
+        let mut s = Switching::default();
+        for _ in 0..8 {
+            let mut answers = ["It's out, show.", "Tchau, tchau."].into_iter();
+            let h = process_piece(&speech(), unclear, None, "pt", |_| Ok((answers.next().map(str::to_string), Duration::ZERO, None)), false).unwrap();
+            assert!(!s.see(h.answered_in, "pt"), "short mishearings never make the warning");
+        }
+        assert_eq!(answer_language("To die this way."), Some("en"), "four words or more count");
     }
 
     /// A model that says how sure it was: an answer it was not sure of (under MIN_CONFIDENCE), or one that ran on, is no
@@ -5387,7 +5410,7 @@ mod tests {
                 let (name, heard, lang) = (f[0], Hearing { muffled, ..hearing(f[2]) }, f[3]);
                 let answers: Vec<Value> = serde_json::from_str(line.split("\tanswers=").nth(1).unwrap()).unwrap();
                 // the language its first answer is in, as the page's warning reads it
-                let first_in = answers.first().and_then(|a| a["t"].as_str()).and_then(language_of).unwrap_or("-");
+                let first_in = answers.first().and_then(|a| a["t"].as_str()).and_then(answer_language).unwrap_or("-");
                 let mut next = answers.into_iter();
                 let r = caption_of(&piece, heard, lang, |_| {
                     let a = next.next().ok_or_else(|| "not recorded".to_string())?;

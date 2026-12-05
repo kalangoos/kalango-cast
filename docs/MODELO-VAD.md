@@ -403,7 +403,10 @@ na outra: no corpus do 14º crítico as legendas caem 29% (135 → 98). A págin
 com uma linha que diz que as legendas são escritas nele e que outro faz o modelo traduzir e derruba muitas. E avisa:
 quando 3 das últimas 6 respostas cujo idioma é claro (pelas palavras mais comuns de português, inglês e espanhol) vêm
 em outro que o escolhido, a nota diz que o modelo fica trocando de idioma e pede para conferir o idioma falado (4 das
-últimas 8 desde a rodada 20).
+últimas 8 desde a rodada 20; só respostas de 4 palavras ou mais desde a rodada 22: uma mais curta é muitas vezes uma
+frase curta mal ouvida — "It's out, show." de "Tchau, tchau." — e diz pouco do seu idioma; contando todas, o aviso
+ligava em 4 de 12 090 pedaços com o idioma certo, todos no corpus do 21º crítico; assim, em nenhum, e com outro idioma
+escolhido continua ligando em 1 198 de 1 937, antes 1 255).
 Medido nas respostas dos críticos: com o idioma falado escolhido, 0 de 100 (r14), 0 de 139 (r13) e 2 de 139 (r12)
 respostas vêm em outro; com o outro escolhido, 44 de 94, 58 de 117 e 47 de 154. (As duas respostas de um pedaço em
 idiomas diferentes, o primeiro sinal tentado, eram só 7 de 150 no idioma errado: fraco demais.)
