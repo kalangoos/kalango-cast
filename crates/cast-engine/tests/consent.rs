@@ -530,3 +530,52 @@ fn the_terminal_asks_again_while_another_programs_question_is_read() {
     stop(daemon);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The daemon ends cleanly, by its own exit code, with calls still in flight that use the encoders' libraries (round 37:
+/// it ended with SIGSEGV when a `capabilities` call was probing the encoders while the process tore those libraries
+/// down). Again and again, at different moments of the calls.
+#[test]
+fn the_end_is_clean_with_capabilities_in_flight() {
+    use std::os::unix::process::ExitStatusExt;
+    let runs = std::env::var("KALANGO_CAST_END_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(8);
+    for n in 0..runs {
+        let dir = scratch(&format!("end{n}"));
+        let (mut daemon, _) = castd(&dir, None);
+        wait_for_socket(&dir);
+        let stop = Arc::new(AtomicBool::new(false));
+        let askers: Vec<_> = (0..3)
+            .map(|_| {
+                let (sock, stop) = (socket(&dir), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        let Ok(mut s) = UnixStream::connect(&sock) else {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        };
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = writeln!(s, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "capabilities"}));
+                        let _ = BufReader::new(s).read_line(&mut String::new());
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(150 + 70 * (n % 5)));
+        // SAFETY: kill(2) with our own child's pid and a plain signal number.
+        unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
+        let end = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(s) = daemon.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < end, "run {n}: it did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        stop.store(true, Ordering::Release);
+        for a in askers {
+            a.join().unwrap();
+        }
+        let log = std::fs::read_to_string(dir.join("castd.log")).unwrap_or_default();
+        assert_eq!((status.code(), status.signal()), (Some(0), None), "run {n}: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

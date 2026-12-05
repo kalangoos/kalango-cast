@@ -157,6 +157,14 @@ fn main() {
     remove_if_ours(&socket, ours);
     daemon.shutdown();
     remove_if_ours(&socket, ours);
+    // the files are finished and the answers out: the process ends here, at once. Never through exit(): its teardown of
+    // the libraries (the GPU's, the video drivers') runs while another thread may still be inside them (round 37: a
+    // `capabilities` call probing the encoders crashed the daemon with SIGSEGV as it ended)
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    // SAFETY: _exit ends the process with no teardown; nothing it skips is needed (the files are finished above, the
+    // socket removed, and the kernel takes back the rest).
+    unsafe { libc::_exit(0) }
 }
 
 /// The identity (device, inode) of the socket file at `path`.
