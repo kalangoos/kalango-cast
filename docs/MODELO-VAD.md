@@ -122,9 +122,13 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   ouviu o idioma e escreveu em outro: "El partido se suspendió…" / "The match was suspended…"): não conta, e vale uma
   terceira tentativa, a partir de 500 ms. O idioma de cada resposta vem de uma pontuação (`language_scores`): as
   palavras pequenas e as mais comuns de cada língua (artigos, preposições, pronomes, os verbos mais comuns, as coisas do
-  dia a dia; uma palavra que duas ou três línguas têm — "a", "no", "me", "dos", "como" — conta para todas elas) e as
-  grafias e terminações que só uma tem (pt: ç, ã, õ, ê, ô, à, nh, lh, gerúndio "-endo/-indo", passado "-ou/-eu/-ei";
-  es: ñ, "ción", "ll" no começo, "ie"/"ue", "-dad", ¿, ¡; en: th, w, apóstrofo, consoante + y no fim); a tradução se vê pela inclinação das
+  dia a dia; uma palavra que duas ou três línguas têm e dizem — "a", "no", "me", "dos", "como", "todos", "da", "as",
+  "son" — conta para todas elas) e as grafias e terminações que só uma tem (`SPELLINGS`; pt: ç, ã, õ, ê, ô, à, nh, lh,
+  gerúndio "-endo/-indo", passado "-ou/-eu/-ei/-iu/-aram/-eram/-iram", "-dade", "-ém", "-ável/-ível/-óvel"; es: ñ,
+  "-ión", "ll" no começo, "-dad", "-ía" depois de consoante, ¿, ¡; en: th, w, apóstrofo, consoante + y no fim). Cada
+  uma é medida nas 3 000 palavras mais comuns de cada língua (`tests-data/palavras-comuns-pt-en-es.tsv`, rodada 20):
+  dispara em no máximo 0,5% das das outras duas, contadas e pesadas pela frequência; "ie" e "ue", que o português e o
+  inglês também têm ("cliente", "friend", "true"), não contam. A tradução se vê pela inclinação das
   respostas, uma contra a outra (`leaning`), não por cada uma sozinha dizer seu idioma ("Mi hermana estudia medicina en
   una universidad…" / "My sister studies medicine at a university…" antes davam "não sei" as duas); uma resposta de uma
   ou duas palavras nunca é tradução (uma contração é uma palavra: "I'm coming." são duas). Respostas todas em outro idioma são o que se falou (a pessoa fala outro idioma
@@ -382,7 +386,8 @@ Com o idioma escolhido diferente do falado, o modelo ora traduz, ora transcreve,
 na outra: no corpus do 14º crítico as legendas caem 29% (135 → 98). A página agora chama a escolha de "Idioma falado",
 com uma linha que diz que as legendas são escritas nele e que outro faz o modelo traduzir e derruba muitas. E avisa:
 quando 3 das últimas 6 respostas cujo idioma é claro (pelas palavras mais comuns de português, inglês e espanhol) vêm
-em outro que o escolhido, a nota diz que o modelo fica trocando de idioma e pede para conferir o idioma falado.
+em outro que o escolhido, a nota diz que o modelo fica trocando de idioma e pede para conferir o idioma falado (4 das
+últimas 8 desde a rodada 20).
 Medido nas respostas dos críticos: com o idioma falado escolhido, 0 de 100 (r14), 0 de 139 (r13) e 2 de 139 (r12)
 respostas vêm em outro; com o outro escolhido, 44 de 94, 58 de 117 e 47 de 154. (As duas respostas de um pedaço em
 idiomas diferentes, o primeiro sinal tentado, eram só 7 de 150 no idioma errado: fraco demais.)
@@ -616,7 +621,8 @@ pedido); que o trabalhador das legendas esperava `capacidades` (até 10 s); e um
   rampa (a maior medida foi 70 ms além dos 250).
 - **Idioma** (seção 2): uma palavra que duas ou três línguas têm conta para todas; grafias e terminações de uma língua
   só; uma contração é uma palavra. O teste usa as frases do builder e as 56 trincas curtas do crítico
-  (`tests-data/frases-curtas-pt-en-es.tsv`): cada uma das 414 pende para a sua língua.
+  (`tests-data/frases-curtas-pt-en-es.tsv`): cada uma das 414 pende para a sua língua. ("ie" e "ue" contavam como
+  espanhol: o português e o inglês também os têm — erro desta rodada, corrigido na 20.)
 - **Página e `capacidades`**: o botão "Español" é olhado na hora e enquanto `capacidades` trava; a página olha o
   espanhol de novo (1 s nos testes); a espera de 15 s dobra até 10 min; uma resposta neutra não conta como no idioma
   pedido — os mutantes do crítico caem. O trabalhador das legendas nunca espera `capacidades` (seção 3, rodada 15).
@@ -641,7 +647,41 @@ ficou. Frases lentas em espanhol do crítico (0,7x) 16 → 29 de 30; as de 0,6x 
 As 11 legendas de som a mais: o carregador do r9, 9 frases de sons abafadas de que o detector teve certeza e um "Okay."
 (limites, abaixo).
 
-### Limites conhecidos do detector e das regras (medidos da rodada 11 à 19)
+### Rodada 20: cada grafia medida nas palavras das outras línguas; o aviso de idioma nunca com o idioma certo
+
+O 19º crítico achou que "ie" e "ue", contados como espanhol na rodada 19, são comuns em português e inglês
+("cliente", "ambiente", "sociedade"; "friend", "studied", "true", "blue"): 8 de 20 frases em português davam espanhol,
+e com o modelo de verdade, pedido em português, 48 de 120 primeiras respostas; o aviso "o modelo fica trocando de
+idioma" ligaria em 66 de 120 pedaços em português ditos com o português escolhido.
+
+- **Classe: toda grafia ou terminação é medida nas palavras das outras línguas antes de contar.** As 3 000 palavras
+  mais comuns de cada língua (`tests-data/palavras-comuns-pt-en-es.tsv`) saem de texto desta máquina — catálogos de
+  tradução, páginas de manual em espanhol, o livro do Rust, os documentos do Cast e do KalangoOS, e as respostas do
+  modelo na língua falada —, com o português conferido na lista de palavras brasileira e o inglês na americana. O teste
+  (`every_spelling_is_rare_in_the_other_languages`) põe cada grafia de `SPELLINGS` nessas palavras: no máximo 0,5% das
+  de outra língua, contadas e pesadas pela frequência, e mais na sua que em qualquer outra. "ie" dava 2,9% do inglês e
+  0,8% do português; "ue", 0,6% do inglês pesado: saíram. Entraram, medidas sem nenhuma palavra das outras: "-ión",
+  "-ía" depois de consoante ("día", "tenía"), "-dade", "-ém", "-ável/-ível/-óvel" e o resto do passado português
+  ("-iu", "-aram", "-eram", "-iram"); o gerúndio deixou de disparar em "-yendo" ("leyendo").
+- **As palavras de mais de uma língua**, conferidas nas listas brasileira e americana e nas comuns do espanhol: contam
+  também "todo", "todos", "algo", "cerca", "demasiado", "más", "solo", "tu", "time" para o português; "as", "favor",
+  "era", "café", "solo", "fin", "son", "sin", "con" para o inglês; "da", "os", "preciso" para o espanhol. O "e" e o
+  "mas" do espanhol ficam de fora: existem, mas quase não se dizem ("e" só antes de "i").
+- **O aviso de idioma** agora liga com 4 das últimas 8 respostas claras em outro idioma (eram 3 de 6): com o idioma
+  falado escolhido, em todos os corpora, nunca (7 127 pedaços; 3 de 6 ligava em 2, onde o modelo escreveu inglês para
+  espanhol pedido em espanhol); com outro escolhido, liga em 889 de 1 337 pedaços (antes 901).
+- O teste de idioma ganhou as 50 trincas e as 56 frases de uma língua do crítico (`tests-data/frases-ie-ue-pt-en-es.tsv`,
+  `frases-ie-ue-pt-en.tsv`): nenhuma dita em outra língua, nenhuma atrás de outra; das de uma língua, 6 empatam
+  ("Fique quieto, por favor.", "Blue skies ahead.": sem palavra que só a sua língua tenha).
+
+Medido em todos os corpora (os antigos, os da rodada 17, o do 17º crítico refeito, os do 18º e do 19º críticos, o tts19):
+primeiras respostas ditas em outro idioma com o idioma certo escolhido 119 → 38 de 7 127 (rodada 18: 41); nas frases
+com "ie"/"ue" do crítico, 48 → 0 de 120 em português e 32 → 0 de 216 em inglês; o aviso, 94 → 0. Legendas de fala
+7 440 → 7 439 (legendas de som iguais, 497): a uma a menos é errada e só existia porque "series" e "movies" contavam
+como espanhol ("Move this series in stories.", de "Movies, series and stories."). Contra a rodada 17, peça por peça,
+continua faltando só o "Sim." parcial do r10.
+
+### Limites conhecidos do detector e das regras (medidos da rodada 11 à 20)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
   −20 dBFS: a probabilidade passa de 0,5 em só 5 passos (160 ms, máximo 0,83), menos que os 250 ms do portão; mais

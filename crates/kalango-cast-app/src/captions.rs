@@ -1547,20 +1547,204 @@ const LANGUAGES: [&str; 3] = ["pt", "en", "es"];
 
 /// The frequent words of each of [`LANGUAGES`] (articles, prepositions, pronouns, the commonest verbs, adverbs and
 /// numbers): a word two or three languages have is in each of their lists and counts for all of them ("a", "no", "me",
-/// Spanish and Portuguese "dos", "como", "para").
+/// Spanish and Portuguese "dos", "como", "para", "todos", "da"; English and Portuguese "as"; English and Spanish
+/// "son": the Brazilian and American word lists and the common Spanish words held against each list, round 20). A
+/// word a language has but seldom says stays out of its list: Spanish "e" (only before "i": "padres e hijos") and
+/// "mas" for "but" (written, not said) are Portuguese words here.
 const MARKERS: [&[&str]; 3] = [
     &[
-        "o", "a", "os", "as", "um", "uma", "uns", "umas", "de", "do", "da", "dos", "das", "no", "na", "nos", "nas", "em", "num", "numa", "ao", "aos",
-        "à", "às", "pelo", "pela", "pelos", "pelas", "por", "para", "pra", "com", "sem", "que", "se", "não", "e", "é", "são", "está", "estão",
-        "estava", "estou", "foi", "era", "eu", "você", "vocês", "ele", "ela", "eles", "elas", "nós", "me", "te", "lhe", "meu", "minha", "meus",
-        "minhas", "teu", "tua", "seu", "sua", "dele", "dela", "isso", "isto", "esse", "essa", "este", "esta", "aquele", "aquela", "mas", "ou",
-        "também", "muito", "muita", "muitos", "mais", "menos", "já", "ainda", "quando", "onde", "como", "porque", "então", "tem", "têm", "vai",
-        "vou", "vamos", "agora", "aqui", "lá", "aí", "ali", "bem", "só", "até", "sobre", "depois", "antes", "nada", "tudo", "gente", "obrigado",
-        "obrigada", "hoje", "amanhã", "ontem", "dia", "dias", "ano", "anos", "acho", "sei", "ter", "fazer", "ser", "pode", "posso", "quer", "quero",
-        "sempre", "nunca", "comigo", "contigo", "outra", "outro", "vez", "vezes", "dois", "duas", "três", "quanto", "qual", "quem", "tá", "né",
-        "sim", "favor", "faz", "fica", "preciso", "novo", "nova", "fora", "perto", "dez", "sete", "nove", "oito", "demais", "água", "janela",
-        "porta", "noite", "tempo", "coisa", "festa", "trabalho", "dinheiro", "chuva", "bateria", "telefone", "filho", "filha", "irmão", "preço",
-        "caneta", "café", "leite", "cedo", "tarde", "fim", "nome", "hora", "rua", "cidade",
+        "o",
+        "a",
+        "os",
+        "as",
+        "um",
+        "uma",
+        "uns",
+        "umas",
+        "de",
+        "do",
+        "da",
+        "dos",
+        "das",
+        "no",
+        "na",
+        "nos",
+        "nas",
+        "em",
+        "num",
+        "numa",
+        "ao",
+        "aos",
+        "à",
+        "às",
+        "pelo",
+        "pela",
+        "pelos",
+        "pelas",
+        "por",
+        "para",
+        "pra",
+        "com",
+        "sem",
+        "que",
+        "se",
+        "não",
+        "e",
+        "é",
+        "são",
+        "está",
+        "estão",
+        "estava",
+        "estou",
+        "foi",
+        "era",
+        "eu",
+        "você",
+        "vocês",
+        "ele",
+        "ela",
+        "eles",
+        "elas",
+        "nós",
+        "me",
+        "te",
+        "lhe",
+        "meu",
+        "minha",
+        "meus",
+        "minhas",
+        "teu",
+        "tua",
+        "seu",
+        "sua",
+        "dele",
+        "dela",
+        "isso",
+        "isto",
+        "esse",
+        "essa",
+        "este",
+        "esta",
+        "aquele",
+        "aquela",
+        "mas",
+        "ou",
+        "também",
+        "muito",
+        "muita",
+        "muitos",
+        "mais",
+        "menos",
+        "já",
+        "ainda",
+        "quando",
+        "onde",
+        "como",
+        "porque",
+        "então",
+        "tem",
+        "têm",
+        "vai",
+        "vou",
+        "vamos",
+        "agora",
+        "aqui",
+        "lá",
+        "aí",
+        "ali",
+        "bem",
+        "só",
+        "até",
+        "sobre",
+        "depois",
+        "antes",
+        "nada",
+        "tudo",
+        "gente",
+        "obrigado",
+        "obrigada",
+        "hoje",
+        "amanhã",
+        "ontem",
+        "dia",
+        "dias",
+        "ano",
+        "anos",
+        "acho",
+        "sei",
+        "ter",
+        "fazer",
+        "ser",
+        "pode",
+        "posso",
+        "quer",
+        "quero",
+        "sempre",
+        "nunca",
+        "comigo",
+        "contigo",
+        "outra",
+        "outro",
+        "vez",
+        "vezes",
+        "dois",
+        "duas",
+        "três",
+        "quanto",
+        "qual",
+        "quem",
+        "tá",
+        "né",
+        "sim",
+        "favor",
+        "faz",
+        "fica",
+        "preciso",
+        "novo",
+        "nova",
+        "fora",
+        "perto",
+        "dez",
+        "sete",
+        "nove",
+        "oito",
+        "demais",
+        "água",
+        "janela",
+        "porta",
+        "noite",
+        "tempo",
+        "coisa",
+        "festa",
+        "trabalho",
+        "dinheiro",
+        "chuva",
+        "bateria",
+        "telefone",
+        "filho",
+        "filha",
+        "irmão",
+        "preço",
+        "caneta",
+        "café",
+        "leite",
+        "cedo",
+        "tarde",
+        "fim",
+        "nome",
+        "hora",
+        "rua",
+        "cidade",
+        "algo",
+        "cerca",
+        "demasiado",
+        "más",
+        "solo",
+        "todo",
+        "todos",
+        "tu",
+        "time",
+        "filme",
     ],
     &[
         "the",
@@ -1683,6 +1867,15 @@ const MARKERS: [&[&str]; 3] = [
         "eight",
         "twice",
         "new",
+        "as",
+        "favor",
+        "era",
+        "café",
+        "solo",
+        "fin",
+        "son",
+        "sin",
+        "con",
     ],
     &[
         "el",
@@ -1853,15 +2046,53 @@ const MARKERS: [&[&str]; 3] = [
         "hora",
         "calle",
         "ciudad",
+        "da",
+        "os",
+        "preciso",
+        "película",
     ],
 ];
 
-/// How much `text` looks like each of [`LANGUAGES`]: a point for each of its words in that language's [`MARKERS`], and
-/// one for each word with a spelling or an ending only that language has — pt: ç, ã, õ, ê, ô, à, "nh", "lh", a
-/// gerund in "-endo"/"-indo" ("dormindo"; Spanish has "-iendo"), a past in "-ou", "-eu", "-ei" ("ficou", "comprei");
-/// es: ñ, "ción", a word starting "ll", "ie" or "ue"
-/// ("siempre", "puede"; not "que"/"gue"), an ending "-dad", and "¿" or "¡" in the text; en: "th", "w", an apostrophe
-/// inside a word ("don't", "it's"), an ending of a consonant and "y" ("very", "happy").
+/// The spellings and endings only one of [`LANGUAGES`] has, each a word's: (what it is, the language, whether a word
+/// has it). Each fires on at most a tiny share of the other languages' common words (tests-data/palavras-comuns-pt-en-es
+/// .tsv, a test): "ie" and "ue" were Spanish here once and are not — "cliente", "ambiente", "friend", "true", "blue".
+type Spelling = (&'static str, usize, fn(&str) -> bool);
+const SPELLINGS: [Spelling; 16] = [
+    ("ç ã õ ê ô à", 0, |w| w.contains(['ç', 'ã', 'õ', 'ê', 'ô', 'à'])),
+    ("nh", 0, |w| w.contains("nh")),
+    ("lh", 0, |w| w.contains("lh")),
+    // a gerund: "dormindo", "fazendo" (Spanish "-iendo", "-yendo": "comiendo", "leyendo")
+    ("-endo, -indo", 0, |w| (w.ends_with("endo") || w.ends_with("indo")) && !w.ends_with("iendo") && !w.ends_with("yendo")),
+    // a past: "ficou", "comeu", "comprei", "pediu", "foram", "esperaram" (Spanish: "-ó", "-aron", "-ieron")
+    ("-ou, -eu, -ei, -iu, -aram, -eram, -iram", 0, |w| {
+        ["ou", "eu", "ei", "iu", "aram", "eram", "iram"].iter().any(|e| w.ends_with(e)) && !matches!(w, "you" | "thou")
+    }),
+    ("-dade", 0, |w| w.ends_with("dade")),
+    // "também", "ninguém", "alguém", "porém", "parabéns"
+    ("-ém, -éns", 0, |w| w.ends_with("ém") || w.ends_with("éns")),
+    ("-ável, -ível, -óvel", 0, |w| ["ável", "ível", "óvel", "áveis", "íveis", "óveis"].iter().any(|e| w.ends_with(e))),
+    ("an apostrophe", 1, |w| w.contains(['\'', '’'])),
+    ("th", 1, |w| w.contains("th")),
+    ("w", 1, |w| w.contains('w')),
+    // "very", "happy" (not "muy", "hay", "hoy": a vowel before the "y")
+    ("a consonant and y at the end", 1, |w| {
+        let c: Vec<char> = w.chars().collect();
+        c.len() >= 3 && c[c.len() - 1] == 'y' && !"aeiou".contains(c[c.len() - 2])
+    }),
+    ("ñ", 2, |w| w.contains('ñ')),
+    ("-ión", 2, |w| w.ends_with("ión") || w.ends_with("iones")),
+    ("ll at the start", 2, |w| w.starts_with("ll")),
+    // "-dad"; "-ía" after a consonant: "día", "había", "tenían", "policía" (Portuguese "saía" has a vowel before it)
+    ("-dad, -ía after a consonant", 2, |w| {
+        let stem = w.trim_end_matches(['s', 'n']);
+        let c: Vec<char> = stem.chars().collect();
+        w.ends_with("dad") || (c.len() >= 3 && stem.ends_with("ía") && !"aeiouáéíóú".contains(c[c.len() - 3]))
+    }),
+];
+
+/// How much `text` looks like each of [`LANGUAGES`]: a point for each of its words in that language's [`MARKERS`], one
+/// for each word with a spelling or an ending only that language has ([`SPELLINGS`]), and one for Spanish for "¿" or
+/// "¡" in the text.
 fn language_scores(text: &str) -> [f32; 3] {
     let mut score = [0.0f32; 3];
     for word in words_of(text) {
@@ -1870,25 +2101,10 @@ fn language_scores(text: &str) -> [f32; 3] {
                 score[l] += 1.0;
             }
         }
-        let bare = word.replace(['\'', '’'], "");
-        let letters: Vec<char> = bare.chars().collect();
-        let ends = |e: &str| bare.ends_with(e);
-        let past = (ends("ou") || ends("eu") || ends("ei")) && !matches!(bare.as_str(), "you" | "thou");
-        if bare.contains(['ç', 'ã', 'õ', 'ê', 'ô', 'à'])
-            || bare.contains("nh")
-            || bare.contains("lh")
-            || ((ends("endo") || ends("indo")) && !ends("iendo"))
-            || past
-        {
-            score[0] += 1.0;
-        }
-        let consonant_y = letters.len() >= 3 && letters[letters.len() - 1] == 'y' && !"aeiou".contains(letters[letters.len() - 2]);
-        if word.contains(['\'', '’']) || bare.contains("th") || bare.contains('w') || consonant_y {
-            score[1] += 1.0;
-        }
-        let ue = (1..letters.len()).any(|i| letters[i - 1] == 'u' && letters[i] == 'e' && (i < 2 || !matches!(letters[i - 2], 'q' | 'g')));
-        if bare.contains('ñ') || bare.contains("ción") || bare.starts_with("ll") || bare.contains("ie") || ue || ends("dad") {
-            score[2] += 1.0;
+        for (_, l, has) in SPELLINGS {
+            if has(&word) {
+                score[l] += 1.0;
+            }
         }
     }
     if text.contains(['¿', '¡']) {
@@ -1921,17 +2137,18 @@ fn language_of(text: &str) -> Option<&'static str> {
     (score[order[0]] >= 2.0 && score[order[0]] - score[order[1]] >= 1.0).then_some(LANGUAGES[order[0]])
 }
 
-/// Whether the answers keep coming in another language than the one picked: 3 of the last 6 answers whose language
-/// is clear. (Measured on the critics' corpora: in the language spoken, 0 to 2 answers in about 140 are in another
-/// one; with the other language picked, 30% to 50%: the model writes what was spoken instead of translating.)
+/// Whether the answers keep coming in another language than the one picked: 4 of the last 8 answers whose language
+/// is clear. Measured on every recorded corpus (round 20): with the language spoken picked, never (7 127 pieces; 3 of
+/// 6 came on twice, where the model wrote English for Spanish asked in Spanish); with another one picked, on in 889 of
+/// 1 337 pieces (the model writes what was spoken instead of translating).
 #[derive(Default)]
 struct Switching {
     recent: std::collections::VecDeque<bool>,
 }
 
 impl Switching {
-    const WINDOW: usize = 6;
-    const ENOUGH: usize = 3;
+    const WINDOW: usize = 8;
+    const ENOUGH: usize = 4;
 
     /// A piece's [`Heard::answered_in`] with `picked` the language picked; whether the answers keep coming in
     /// another one.
@@ -2341,7 +2558,7 @@ mod tests {
         assert!(h.is_speech() && h.is_sure(), "{h:?}");
     }
 
-    /// Answers in another language than the one picked are seen; three of the last six whose language is clear make
+    /// Answers in another language than the one picked are seen; four of the last eight whose language is clear make
     /// the warning.
     #[test]
     fn answers_that_keep_switching_languages_are_told() {
@@ -2351,9 +2568,10 @@ mod tests {
         assert_eq!(language_of("Thank you."), None, "a stock phrase alone is not clear");
         let mut s = Switching::default();
         assert!(!s.see(Some("en"), "pt") && !s.see(None, "pt") && !s.see(Some("pt"), "pt") && !s.see(Some("en"), "pt"));
-        assert!(s.see(Some("en"), "pt"), "3 of the last 6");
-        for _ in 0..4 {
-            s.see(Some("pt"), "pt");
+        assert!(!s.see(Some("en"), "pt"), "3 of the last 4: not yet");
+        assert!(s.see(Some("en"), "pt"), "4 of the last 8");
+        for _ in 0..3 {
+            assert!(s.see(Some("pt"), "pt"), "still 4 of the last 8");
         }
         assert!(!s.see(Some("pt"), "pt"), "the old ones went out of the window");
         // the piece's first answer, through process_piece
@@ -2669,6 +2887,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Every spelling or ending that counts for one language ([`SPELLINGS`]) is rare in the other two: over the 3 000
+    /// most common words of each (tests-data/palavras-comuns-pt-en-es.tsv), it fires on at most 0.5% of another one's,
+    /// counted plainly and weighted by how common each word is (its rank's inverse), and more often on its own
+    /// language's than on any other's. "ie" fired on 2.9% of the English words (friend, believe, cities) and 0.8% of the
+    /// Portuguese (cliente, ambiente); "ue" on 0.6% of English by weight (true, blue, value).
+    #[test]
+    fn every_spelling_is_rare_in_the_other_languages() {
+        let mut words: [Vec<&str>; 3] = Default::default();
+        for line in include_str!("../tests-data/palavras-comuns-pt-en-es.tsv").lines().filter(|l| !l.starts_with('#')) {
+            let (l, w) = line.split_once('\t').unwrap();
+            words[LANGUAGES.iter().position(|x| *x == l).unwrap()].push(w);
+        }
+        assert!(words.iter().all(|w| w.len() >= 3000), "{:?}", words.iter().map(Vec::len).collect::<Vec<_>>());
+        let mut wrong = Vec::new();
+        for (name, lang, has) in SPELLINGS {
+            let share = |l: usize| {
+                let ws = &words[l];
+                let plain = ws.iter().filter(|w| has(w)).count() as f64 / ws.len() as f64 * 100.0;
+                let all: f64 = (1..=ws.len()).map(|r| 1.0 / r as f64).sum();
+                let weighted = ws.iter().enumerate().filter(|(_, w)| has(w)).map(|(r, _)| 1.0 / (r + 1) as f64).sum::<f64>() / all * 100.0;
+                (plain, weighted)
+            };
+            let own = share(lang);
+            for other in (0..3).filter(|o| *o != lang) {
+                let (plain, weighted) = share(other);
+                if plain > 0.5 || weighted > 0.5 || plain >= own.0 {
+                    let some: Vec<&&str> = words[other].iter().filter(|w| has(w)).take(6).collect();
+                    wrong.push(format!("{name} ({}): {:.2}% / {:.2}% of {} {some:?}", LANGUAGES[lang], plain, weighted, LANGUAGES[other]));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Each piece of the language score on its own: a word two or three languages have counts for every one of them
     /// ("dos" once counted only for Portuguese: "El teléfono sonó dos veces." was neutral), and each spelling or ending
     /// of one language counts for that one (none of these words is in the lists: only the spelling tells).
@@ -2686,6 +2938,12 @@ mod tests {
             ("como", &["pt", "es"]),
             ("para", &["pt", "es"]),
             ("o", &["pt", "es"]),
+            ("todos", &["pt", "es"]),
+            ("da", &["pt", "es"]),
+            ("mas", &["pt"]),
+            ("e", &["pt"]),
+            ("as", &["pt", "en"]),
+            ("son", &["en", "es"]),
             // Portuguese: the past, nh and lh, the gerund, ç ã õ ê ô à
             ("comprei", &["pt"]),
             ("chegou", &["pt"]),
@@ -2694,10 +2952,19 @@ mod tests {
             ("olho", &["pt"]),
             ("dormindo", &["pt"]),
             ("coração", &["pt"]),
-            // Spanish: ie, ue (not "que"/"gue"), -dad, ñ, -ción, ll at the start, ¿ ¡
-            ("cielo", &["es"]),
-            ("fuego", &["es"]),
+            ("felicidade", &["pt"]),
+            ("possível", &["pt"]),
+            ("ninguém", &["pt"]),
+            // Spanish: -dad, -ía after a consonant, ñ, -ión, ll at the start, ¿ ¡ — not "ie"/"ue", which Portuguese
+            // and English have too
             ("felicidad", &["es"]),
+            ("tenían", &["es"]),
+            ("saía", &[]),
+            ("caía", &[]),
+            ("leyendo", &[]),
+            ("cliente", &[]),
+            ("friend", &[]),
+            ("true", &[]),
             ("niño", &["es"]),
             ("canción", &["es"]),
             ("llave", &["es"]),
@@ -2723,24 +2990,45 @@ mod tests {
     /// eighteen words needed), and the translation went unseen.
     #[test]
     fn a_language_is_told_by_its_small_words_and_spellings() {
-        // ours (everyday sentences, and pairs the model gave), and the 18th critic's 56 short ones: each leans to its
-        // own language against both others, and is never told to be in another (a short one may be "not clear")
-        let data = [include_str!("../tests-data/frases-pt-en-es.tsv"), include_str!("../tests-data/frases-curtas-pt-en-es.tsv")].concat();
-        let (mut told, mut clear) = (0, 0);
+        // ours (everyday sentences, and pairs the model gave), the 18th critic's 56 short ones and the 19th critic's 50
+        // (many with "ie" and "ue" in Portuguese and English): each leans to its own language against both others, and
+        // is never told to be in another (a short one may be "not clear")
+        let data = [
+            include_str!("../tests-data/frases-pt-en-es.tsv"),
+            include_str!("../tests-data/frases-curtas-pt-en-es.tsv"),
+            include_str!("../tests-data/frases-ie-ue-pt-en-es.tsv"),
+        ]
+        .concat();
+        let (mut told, mut clear, mut wrong) = (0, 0, Vec::new());
         for line in data.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
             let three: Vec<&str> = line.split('\t').collect();
             assert_eq!(three.len(), 3, "{line}");
             for (l, text) in LANGUAGES.iter().zip(&three).filter(|(_, t)| **t != "-") {
                 let said = language_of(text);
-                assert!(said.is_none_or(|s| s == *l), "{text}: told {said:?}");
-                clear += usize::from(said.is_some());
-                for other in LANGUAGES.iter().filter(|o| *o != l) {
-                    assert!(leaning(text, l) > 0.0 && leaning(text, other) < 0.0, "{text}: {l} {other} {:?}", language_scores(text));
+                if said.is_some_and(|s| s != *l) || LANGUAGES.iter().filter(|o| *o != l).any(|o| leaning(text, l) <= 0.0 || leaning(text, o) >= 0.0) {
+                    wrong.push(format!("{l} {text} {:?} told {said:?}", language_scores(text)));
                 }
+                clear += usize::from(said.is_some());
                 told += 1;
             }
         }
-        assert!(told >= 400 && clear * 10 >= told * 8, "{told} sentences, {clear} clear");
+        assert!(wrong.is_empty(), "{} of {told}:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(told >= 550 && clear * 10 >= told * 8, "{told} sentences, {clear} clear");
+        // and the 19th critic's sentences in one language, Portuguese and English full of "cliente", "ambiente",
+        // "friend", "true", "blue" (once 8 of 20 Portuguese ones were told Spanish): never told another language, never
+        // behind another ("Fique quieto, por favor." has no word only Portuguese has but "fique": even), and most lean
+        // to their own
+        let (mut n, mut even) = (0, Vec::new());
+        for line in include_str!("../tests-data/frases-ie-ue-pt-en.tsv").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let (l, text) = line.split_once('\t').unwrap();
+            assert!(language_of(text).is_none_or(|s| s == l), "{text}: told {:?}", language_of(text));
+            assert!(leaning(text, l) >= 0.0, "{text}: {:?}", language_scores(text));
+            n += 1;
+            if leaning(text, l) == 0.0 {
+                even.push(text);
+            }
+        }
+        assert!(n >= 56 && even.len() * 10 <= n, "{} of {n} even: {even:?}", even.len());
         // a contraction is one word: "I'm coming." is two words, never a translation
         assert_eq!(words_of("I'm coming."), ["i'm", "coming"]);
         assert_eq!(words_of("Don't, they're 'here'."), ["don't", "they're", "here"]);
