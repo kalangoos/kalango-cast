@@ -1315,22 +1315,34 @@ mod tests {
         let fds = std::fs::read_to_string(&out).unwrap();
         assert!(!fds.contains("memfd"), "{fds}");
         // nor anything else this process holds without close-on-exec (the GTK renderer's /dev/udmabuf…): a program
-        // starts with 0, 1 and 2; a script with its own descriptor too (its interpreter reads it by name)
+        // starts with 0, 1 and 2; a script with its own copy too (its interpreter reads it by name). Each descriptor is
+        // told by what it points to, never by its number (with others open in this process, the planted one can get
+        // the number the shell uses for the script)
         {
             use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-            let null = std::fs::File::open("/dev/null").unwrap();
+            let marker = dir.join("descritor-plantado");
+            std::fs::write(&marker, b"").unwrap();
+            let opened = std::fs::File::open(&marker).unwrap();
             // SAFETY: dup of our own valid descriptor (without close-on-exec, as a library's might be)
-            let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(null.as_raw_fd())) };
-            let listed = |mut cmd: Command| -> Vec<String> {
+            let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(opened.as_raw_fd())) };
+            let marker = marker.display().to_string();
+            // (descriptor, what it points to), from `ls -l /proc/<shell>/fd`
+            let listed = |mut cmd: Command| -> Vec<(String, String)> {
                 let out = cast_core::fork::output(&mut cmd).unwrap();
-                String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect()
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| l.split_once(" -> ").map(|(a, b)| (a.split_whitespace().last().unwrap_or("").to_string(), b.to_string())))
+                    .collect()
             };
-            assert_eq!(listed(program_command(&sh, Path::new("/bin/sh"), &["-c", "ls /proc/$$/fd"])), ["0", "1", "2"]);
-            let script = sealed_copy(b"#!/bin/sh\nls /proc/$$/fd\n").unwrap();
+            let fds = listed(program_command(&sh, Path::new("/bin/sh"), &["-c", "ls -l /proc/$$/fd"]));
+            assert_eq!(fds.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["0", "1", "2"], "{fds:?}");
+            let script = sealed_copy(b"#!/bin/sh\nls -l /proc/$$/fd\n").unwrap();
             let fds = listed(program_command(&script, Path::new("kalango-agente"), &[]));
-            assert!(!fds.contains(&leaky.as_raw_fd().to_string()), "{fds:?}");
-            assert!(fds.len() <= 5, "0, 1, 2, the script and the interpreter's own copy of it: {fds:?}");
-            drop(leaky);
+            assert!(fds.iter().all(|(_, to)| *to != marker), "the planted descriptor reached the script: {fds:?}");
+            let own = fds.iter().filter(|(n, _)| !["0", "1", "2"].contains(&n.as_str()));
+            assert!(own.clone().all(|(_, to)| to.starts_with("/memfd:kalango-agente")), "only the script's own copy: {fds:?}");
+            assert!(own.count() >= 1, "the script's copy is there: {fds:?}");
+            drop((leaky, opened));
         }
         // the mark across the boundary between two pieces
         let edge = dir.join("borda");

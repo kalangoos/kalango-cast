@@ -1707,18 +1707,27 @@ mod tests {
     #[test]
     fn the_voice_model_inherits_no_descriptor() {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-        let f = std::fs::File::open("/dev/null").unwrap();
+        let marker = std::env::temp_dir().join(format!("kalango-cast-plantado-{}", std::process::id()));
+        std::fs::write(&marker, b"").unwrap();
+        let opened = std::fs::File::open(&marker).unwrap();
         // SAFETY: dup of our own valid descriptor (without close-on-exec, as a library's might be)
-        let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(f.as_raw_fd())) };
-        let list = |cmd: &mut std::process::Command| -> Vec<String> {
-            let out = cast_core::fork::output(cmd.args(["-c", "ls /proc/$$/fd"])).unwrap();
-            String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect()
+        let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(opened.as_raw_fd())) };
+        // (descriptor, what it points to): told by what it points to, never by its number
+        let list = |cmd: &mut std::process::Command| -> Vec<(String, String)> {
+            let out = cast_core::fork::output(cmd.args(["-c", "ls -l /proc/$$/fd"])).unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.split_once(" -> ").map(|(a, b)| (a.split_whitespace().last().unwrap_or("").to_string(), b.to_string())))
+                .collect()
         };
+        let to_marker = |fds: &[(String, String)]| fds.iter().any(|(_, to)| *to == marker.display().to_string());
         let plain = list(&mut std::process::Command::new("/bin/sh"));
-        assert!(plain.contains(&leaky.as_raw_fd().to_string()), "(without it, the child has it: {plain:?})");
+        assert!(to_marker(&plain), "(without it, the child has it: {plain:?})");
         let fds = list(closing_inherited(&mut std::process::Command::new("/bin/sh")));
-        assert_eq!(fds, ["0", "1", "2"]);
-        drop(leaky);
+        assert!(!to_marker(&fds), "{fds:?}");
+        assert_eq!(fds.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["0", "1", "2"], "{fds:?}");
+        drop((leaky, opened));
+        let _ = std::fs::remove_file(&marker);
     }
 
     /// A piece that is not clearly speech gets a second answer, 250 ms later, and its caption only if the two agree; a
