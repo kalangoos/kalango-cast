@@ -2013,6 +2013,11 @@ mod tests {
 
     /// The video samples of a file's published fragments: (start, duration) in 90 kHz ticks.
     fn video_samples(p: &std::path::Path) -> Vec<(u64, u64)> {
+        video_fragments_of(p).into_iter().flatten().map(|(t, d, _)| (t, d)).collect()
+    }
+
+    /// The video samples of each published fragment: (start, duration, flags).
+    fn video_fragments_of(p: &std::path::Path) -> Vec<Vec<(u64, u64, u32)>> {
         let d = std::fs::read(p).unwrap();
         let be32 = |at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
         let boxes = |at: usize, end: usize| {
@@ -2028,11 +2033,12 @@ mod tests {
             }
             out
         };
-        let mut samples = Vec::new();
+        let mut fragments = Vec::new();
         for (k, m, size) in boxes(0, d.len()) {
             if k != b"moof" {
                 continue;
             }
+            let mut samples = Vec::new();
             for (k, t, tsize) in boxes(m + 8, m + size) {
                 if k != b"traf" {
                     continue;
@@ -2046,12 +2052,49 @@ mod tests {
                 let trun = at(b"trun");
                 for j in 0..be32(trun + 12) as usize {
                     let dur = u64::from(be32(trun + 20 + j * 12));
-                    samples.push((time, dur));
+                    samples.push((time, dur, be32(trun + 28 + j * 12)));
                     time += dur;
                 }
             }
+            if !samples.is_empty() {
+                fragments.push(samples);
+            }
         }
-        samples
+        fragments
+    }
+
+    /// While messages keep coming the mux never tells the writer the time goes on (only when nothing came for a
+    /// moment): a "now" far ahead of the frames (a capture clock running ahead of a busy mux) never cuts a fragment
+    /// off its keyframe (round 31: a tick before each queued message pushed the picture to disk at every frame).
+    #[test]
+    fn the_mux_never_ticks_while_messages_come() {
+        let dir = std::env::temp_dir().join(format!("cast-mux-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("busy.mp4");
+        let p2 = path.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&p2, config, false));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let media_now: MediaNow = Arc::new(|| Some(100_000_000_000));
+        let extras = MuxExtras { media_now: Some(media_now), ..MuxExtras::default() };
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        // 4.5 s of frames 50 ms apart, sent in real time (never 250 ms without one), a keyframe every 2 s
+        for k in 0..90u64 {
+            tx.send(video(k * 50, k % 40 == 0)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        tx.send(MuxMsg::EndAt(4_500_000_000)).unwrap();
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let fragments = video_fragments_of(&path);
+        assert_eq!(fragments.len(), 3, "a fragment at each keyframe: {:?}", fragments.iter().map(Vec::len).collect::<Vec<_>>());
+        assert!(fragments.iter().all(|f| f[0].2 == 0x0200_0000), "each starts at its keyframe");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A recording's mux as the recorder makes it ([`recording_extras`], [`recording_media_now`]): when nothing comes,
