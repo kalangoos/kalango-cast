@@ -457,7 +457,7 @@ um quarto e metade de um pedaço curto) e a confiança de cada uma:
 
 - **Espanhol: a segunda resposta vinha traduzida.** Com "Español", a fala normal a −18 dBFS é levantada pelo ganho
   (+7 a +10 dB), precisa de duas respostas, e a segunda vinha em inglês ("El partido se suspendió por la lluvia…" /
-  "The match was suspended due to the rain…"): o crítico perdeu 14 de 24 legendas certas a −18 e a −26 dBFS. A causa
+  "The match was suspended due to the rain…"): o crítico perdeu 14 de 48 legendas certas (17 de 24 a −18 e a −26 dBFS). A causa
   era o kalango-agente pedir "Perform ASR in English." para `es_ES`: tirava o idioma do catálogo da interface, que só
   tem pt_BR. Corrigido nele (ramo `agente-cast-seguro`, `transcrever` protocolo 3): o idioma é o do locale de quem
   chama (LANGUAGE, LC_ALL, LC_MESSAGES, LANG, nessa ordem), pt, en ou es, e `capacidades` lista os que ele pede
