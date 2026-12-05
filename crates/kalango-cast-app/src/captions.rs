@@ -202,8 +202,11 @@ struct AgentCaptions {
     languages: Vec<String>,
 }
 
-/// While Spanish is off on the page, it looks again this often (s).
+/// While Spanish is off on the page, it looks again this often (s; 1 in the tests, which wait for it).
+#[cfg(not(test))]
 const SPANISH_LOOK_EVERY_S: u32 = 20;
+#[cfg(test)]
+const SPANISH_LOOK_EVERY_S: u32 = 1;
 
 /// The languages every kalango-agente transcribes in, asked by the locale: Portuguese (its catalog) and English (the
 /// rest). Another one (Spanish) only when its `capacidades` lists it in `transcrever_idiomas` (before, an "es_ES"
@@ -2291,6 +2294,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An answer that leans to no language ("Barcelona, Madrid, Lisboa.") is not heard in the language asked: with a
+    /// translation beside it, nothing is mixed and no third try is asked.
+    #[test]
+    fn a_neutral_answer_is_not_heard_in_the_language_asked() {
+        let unclear = Hearing { boosted: true, ..SURE };
+        let neutral = "Barcelona, Madrid, Lisboa.";
+        assert_eq!(leaning(neutral, "es"), 0.0);
+        let calls = std::cell::Cell::new(0);
+        let mut answers = [neutral, "The match was suspended because of the rain."].into_iter();
+        caption_of(&speech(), unclear, "es", |_| {
+            calls.set(calls.get() + 1);
+            Ok((answers.next().map(str::to_string), Duration::ZERO, Some(Sure { mean: 0.9, least: None, cut: false })))
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2, "no third try");
+    }
+
     /// The page's "Español": off, with the reason shown, for a kalango-agente that does not say it transcribes in
     /// Spanish; on for one that says so (the page looks at the one the app would use).
     #[test]
@@ -2343,6 +2363,30 @@ mod tests {
             }
             let before = std::env::var_os("KALANGO_AGENTE");
             let why = tr("This kalango-agente does not transcribe in Spanish: update it.");
+            // `capacidades` that hangs: off at once and while it hangs (never clickable before it answered)
+            let hangs = dir.join("trava");
+            cast_core::fork::write_program(&hangs, "#!/bin/sh\n# kalango-agente:comando:capacidades\nsleep 30\n").unwrap();
+            // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
+            unsafe { std::env::set_var("KALANGO_AGENTE", &hangs) };
+            let page = super::page();
+            let es = find(page.upcast_ref(), "es").expect("the Español button");
+            assert!(!es.is_sensitive(), "off at once");
+            spin(2.0);
+            assert!(!es.is_sensitive(), "off while `capacidades` hangs");
+            drop(page);
+            // one without Spanish, updated in place to one with it: the page looks again and turns it on
+            let updated = agent("atualizado", ",\"transcrever_idiomas\":[\"pt\",\"en\"]");
+            // SAFETY: as above
+            unsafe { std::env::set_var("KALANGO_AGENTE", &updated) };
+            let page = super::page();
+            spin(1.5);
+            let es = find(page.upcast_ref(), "es").expect("the Español button");
+            assert!(!es.is_sensitive(), "off: it does not say Spanish");
+            std::thread::sleep(Duration::from_millis(1100));
+            agent("atualizado", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]");
+            spin(4.0);
+            assert!(es.is_sensitive(), "looked at again: on");
+            drop(page);
             for (name, languages, on) in [
                 ("sem-espanhol", ",\"transcrever_idiomas\":[\"pt\",\"en\"]", false),
                 ("com-espanhol", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]", true),
@@ -2395,6 +2439,25 @@ mod tests {
         assert!(es(t0 + CAPABILITIES_RETRY_FIRST * 3) && asked() == 3, "asked again: it answers, and Spanish is there");
         assert!(agent_captions_at(&bin, t0 + CAPABILITIES_RETRY_FIRST * 3).says_how_sure);
         assert!(es(t0 + Duration::from_secs(86_400)) && asked() == 3, "an answer is kept: never asked again");
+        // one that never answers: 15 s, then twice as long each time, and never more than 10 min between two asks
+        let never = dir.join("nunca");
+        cast_core::fork::write_program(
+            &never,
+            format!("#!/bin/sh\n# kalango-agente:comando:capacidades\necho x >> '{}'\nexit 1\n", dir.join("never").display()),
+        )
+        .unwrap();
+        let tries = || std::fs::read_to_string(dir.join("never")).map_or(0, |t| t.lines().count());
+        let (mut at, mut wait) = (t0, CAPABILITIES_RETRY_FIRST);
+        agent_captions_at(&never, at);
+        for n in 2..=10 {
+            agent_captions_at(&never, at + wait - Duration::from_secs(1));
+            assert_eq!(tries(), n - 1, "not before its wait ({wait:?})");
+            at += wait;
+            agent_captions_at(&never, at);
+            assert_eq!(tries(), n, "asked when its wait is over ({wait:?})");
+            wait = (wait * 2).min(CAPABILITIES_RETRY_MOST);
+        }
+        assert_eq!(wait, CAPABILITIES_RETRY_MOST, "the wait has reached its ceiling: 10 min");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
