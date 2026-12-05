@@ -73,9 +73,11 @@ impl OneAtATime {
         }
     }
 
-    /// A scan runs, or one is due after it: the card says it is looking.
+    /// A scan runs, or one is due after it: the card says it is looking. One is due only while one runs (an ask is
+    /// queued only then, and the one due starts in [`OneAtATime::ended`] before anything is drawn), so "running" says
+    /// both.
     fn busy(&self) -> bool {
-        self.running.get() || self.again.get().is_some()
+        self.running.get()
     }
 }
 
