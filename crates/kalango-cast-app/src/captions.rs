@@ -79,11 +79,10 @@ const BOOSTED_DB: f32 = 3.0;
 /// A phrase said takes at least this much voice per syllable (fast speech, 7 a second: "Obrigado, obrigado." in
 /// 1.09 s; the power plug's sound the model heard as "Obrigado." twice took 0.48 s, 120 a syllable)…
 const SYLLABLE_MIN_MS: u32 = 130;
-/// …and each word at most this much per syllable, or [`WORD_MS`] (a long one-syllable word, slowly: "Thanks", "Bye"),
-/// whichever is more, with [`WORD_GAP_MS`] between words and [`PHRASE_PAUSE_MS`] around them.
+/// …and each word at most this much per syllable, or [`WORD_MS`] (a long one-syllable word, slowly, and the pause after
+/// it: "Thanks, thanks, thanks."), whichever is more, with [`PHRASE_PAUSE_MS`] around them.
 const SYLLABLE_MAX_MS: u32 = 250;
 const WORD_MS: u32 = 550;
-const WORD_GAP_MS: u32 = 300;
 const PHRASE_PAUSE_MS: u32 = 600;
 /// Of a phrase said clearly the detector is sure of all of its voice but this much (its ramp at the start and the end:
 /// most of a one-syllable word)…
@@ -514,13 +513,11 @@ impl Hearing {
     }
 
     /// The voice heard is longer than the words of `text` take, slowly said: each word its syllables at
-    /// [`SYLLABLE_MAX_MS`] or [`WORD_MS`], whichever is more, [`WORD_GAP_MS`] between words, [`PHRASE_PAUSE_MS`]
-    /// around them.
+    /// [`SYLLABLE_MAX_MS`] or [`WORD_MS`], whichever is more, and [`PHRASE_PAUSE_MS`] around them.
     pub fn outlasts(&self, text: &str) -> bool {
         let words = words_of(text);
         let take: u32 = words.iter().map(|w| (SYLLABLE_MAX_MS * syllables(w)).max(WORD_MS)).sum();
-        let gaps = WORD_GAP_MS * (words.len() as u32).saturating_sub(1);
-        self.voice_ms > PHRASE_PAUSE_MS + take + gaps
+        self.voice_ms > PHRASE_PAUSE_MS + take
     }
 
     /// The words of `text` said clearly ("Obrigado.", "Thank you, thank you.", "Gracias, gracias, gracias." alone): a
@@ -530,7 +527,7 @@ impl Hearing {
     /// too short (a chime).
     pub fn says_clearly(&self, text: &str) -> bool {
         let unsure = SURE_RAMP_MS.max(self.voice_ms * UNSURE_SHARE / 100);
-        self.sure_ms > 0 && self.voice_ms <= self.sure_ms + unsure && self.fits(text)
+        self.voice_ms <= self.sure_ms + unsure && self.fits(text)
     }
 }
 
@@ -2658,6 +2655,9 @@ mod tests {
             assert!(looks_made_up(t, much), "{t}");
         }
         assert!(!looks_made_up("E aí, tudo bem com você hoje?", much), "a sentence fills it");
+        // the speech the detector heard counts, not the voice's span: "Próximo." said between other sounds (0.5 s of
+        // speech in 2.7 s of voice) is that word
+        assert!(!looks_made_up("Próximo.", Hearing { speech_ms: 512, sure_ms: 448, voice_ms: 2688, boosted: false }));
         // the answers the model writes out of sounds: alone, only when said clearly — a voice that fits its syllables,
         // the detector sure of all of it but its ramp ("Obrigado." at -6 or -18 dBFS: 0.77 to 0.83 s of voice, 92%
         // sure). Not out of a voice it was not sure of (muffled speech, through a wall: "Obrigado." two and three times),

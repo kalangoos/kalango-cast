@@ -98,7 +98,7 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   obrigado.", "THANK YOU", "Thank you, thank you.", "Gracias, gracias, gracias."), a menos que dita com clareza
   (`says_clearly`): uma voz que cabe nas palavras ditas — no mínimo 130 ms por sílaba (fala rápida: "Obrigado,
   obrigado." em 1,09 s; um som de 0,4 s não guarda "Obrigado."), no máximo, por palavra, 250 ms por sílaba ou
-  550 ms (uma palavra longa de uma sílaba, devagar: "Thanks", "Bye"), o que for mais, 300 ms entre palavras e
+  550 ms (uma palavra longa de uma sílaba, devagar, com a pausa depois dela: "Thanks", "Bye"), o que for mais, e
   600 ms em volta — e de que o detector teve certeza de toda menos a rampa do começo e do fim (250 ms, quase
   toda uma palavra de uma sílaba) ou 18% dela (as pausas entre as repetições). O que o modelo faz de um som é uma
   voz de que o detector não teve certeza (através de parede, abafada, vocoder), longa demais para a frase (uma
@@ -547,8 +547,12 @@ fala abafada em outra língua. Cada achado foi tratado como classe, com um teste
   LFM3-Audio deu pedido em espanhol. O aviso de idioma trocado erra o mesmo que antes: na fala no idioma pedido, 30 de
   3 411 primeiras respostas com idioma claro vêm em outro (0,9%, antes 21 de 2 271); na fala em outro idioma, 543 de 938
   (antes 284 de 573).
-- **Uma palavra só** (seção 2): uma resposta de uma palavra que não enche a fala do detector. Duas e três palavras
-  também foram medidas: tiram legendas reais (pedaços de frases longas) e ficou uma.
+- **Uma palavra só** (seção 2): uma resposta de uma palavra que não enche a fala do detector (a soma dos trechos de
+  fala, não o vão da voz: "Próximo." entre outros sons é aquela palavra). Duas e três palavras também foram medidas:
+  tiram legendas reais (pedaços de frases longas) e ficou uma.
+- Os mutantes desta rodada (19) caem, menos dois que não mudavam nada: uma pausa a mais entre palavras (os 550 ms por
+  palavra já a cobrem) e "certeza maior que zero" (a regra das respostas curtas sem certeza já decide antes); os dois
+  saíram do código.
 
 Como foi medido: o teste ignorado `recorded_answers_through_the_rule` passa pela regra do próprio código as respostas
 que o LFM3-Audio de verdade deu (as de até três cortes de cada pedaço, com a confiança e a audição do detector, gravadas
