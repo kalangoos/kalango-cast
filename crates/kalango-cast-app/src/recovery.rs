@@ -1631,9 +1631,13 @@ mod tests {
         let s = scan_and_finish(&gone, Engine::Idle);
         assert!(matches!(s.unjudged.as_slice(), [Unjudged::Folder(why)] if !why.contains("os error")), "{s:?}");
         assert_eq!(s.again_in(QUIET_FOR), Some(FOLDER_AGAIN));
-        // two recent ones: the soonest is when it looks again
+        // two recent ones, written 0.8 s apart: it looks again exactly when the older has been still long enough (not
+        // a whole quiet time later), finds it, and leaves the newer for its own time
         let d = folder("unjudged-recent");
-        for name in ["a.mp4", "b.mp4"] {
+        for (k, name) in ["a.mp4", "b.mp4"].into_iter().enumerate() {
+            if k == 1 {
+                std::thread::sleep(Duration::from_millis(800));
+            }
             drop(recording(&d.join(name)));
             released(&d.join(name));
         }
@@ -1641,9 +1645,13 @@ mod tests {
         let s = scan_and_finish_with(&d, Engine::Idle, still);
         assert!(matches!(s.unjudged.as_slice(), [Unjudged::Recent { files: 2, soonest }] if *soonest <= still), "{s:?}");
         let wait = s.again_in(still).unwrap();
+        assert!(wait < still, "when the older one is still, not a whole quiet time later: {wait:?}");
         std::thread::sleep(wait);
         let s = scan_and_finish_with(&d, Engine::Idle, still);
-        assert!(s.unjudged.is_empty() && s.found.len() == 2, "looked at once still: {s:?}");
+        assert!(matches!(s.unjudged.as_slice(), [Unjudged::Recent { files: 1, .. }]) && s.found.len() == 1, "the older one judged: {s:?}");
+        std::thread::sleep(s.again_in(still).unwrap());
+        let s = scan_and_finish_with(&d, Engine::Idle, still);
+        assert!(s.unjudged.is_empty() && s.found.len() == 1, "then the newer: {s:?}");
         // dated after now and changed while watched
         let d = folder("unjudged-changing");
         let ahead = d.join("ahead.mp4");
