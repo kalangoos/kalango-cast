@@ -338,7 +338,8 @@ fn caption_of(
     // because one of them is not clear by itself; answers all in another language are what was spoken (the person speaks
     // another language than the one picked: the page says so) and are compared as they are
     let heard_in = |answers: &[(Option<String>, Option<Sure>)]| answers.iter().any(|(t, _)| t.as_deref().is_some_and(|t| leaning(t, language) > 0.0));
-    let in_another = |t: &str| leaning(t, language) < 0.0;
+    // (one or two words say next to nothing of their language: "a vos." is no translation of "Ya voy.")
+    let in_another = |t: &str| words_of(t).len() >= 3 && leaning(t, language) < 0.0;
     let mixed = |answers: &[(Option<String>, Option<Sure>)]| heard_in(answers) && answers.iter().any(|(t, _)| t.as_deref().is_some_and(in_another));
     // a translation among the two: one more try, on a later cut
     if mixed(&answers) && piece.len() > 2 * skip {
@@ -2208,6 +2209,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(r.0.as_deref(), Some(es), "the English one is a translation: the third try decides");
+        // one or two words are no translation: "Ya voy." / "a vos." agree as they did
+        let mut answers = [("Ya voy.", 0.93), ("a vos.", 0.81)].into_iter();
+        let r = caption_of(&speech(), unclear, "es", |_| {
+            let (t, m) = answers.next().unwrap_or(("", 0.4));
+            Ok(((!t.is_empty()).then(|| t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+        })
+        .unwrap();
+        assert_eq!(r.0.as_deref(), Some("Ya voy."));
     }
 
     /// The language asked for reaches the kalango-agente in every variable a locale is read from, LANGUAGE first (it
