@@ -89,11 +89,15 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   sons repetida ("Gracias, gracias, gracias.", "Bye, bye, bye."), que a regra dela julga. Uma frase de sons com uma
   palavra a mais — um som ou uma palavra de verdade, no meio ou nas pontas, dita quantas vezes for ("Ah, obrigado.",
   "Gracias a todos.", "Thanks, thanks, thanks, sir.") — é julgada do mesmo jeito para qualquer número de repetições
-  (rodada 21): num pedaço que foi aumentado 10 dB ou mais (`quiet`: baixo como fala através de uma parede), como a
-  frase, sobre a fala que o detector achou, com até 35% dela insegura; num pedaço de nível normal, como uma frase
-  qualquer, que as repetições nunca derrubam — numa sala, sobre música, com ruído, o detector fica inseguro de fala de
-  verdade ("Bye, Mom." numa sala, 37,5%, tanto quanto o "Thank you, sir." abafado que o modelo inventou), e a música em
-  volta estica o vão da voz, nunca a fala;
+  (rodadas 21 e 22): ouvida através de uma parede (`muffled`, abaixo), como a frase, sobre a fala que o detector achou,
+  com até 35% dela insegura; em qualquer outro lugar — uma sala, um microfone longe, música, ruído, fala baixa — como
+  uma frase qualquer, que as repetições nunca derrubam: o eco e as pausas deixam o detector inseguro de fala de verdade
+  ("Bye, Mom." numa sala, 37,5%, tanto quanto o "Thank you, sir." abafado que o modelo inventou; "Obrigado a todos."
+  de um microfone longe, 62%), e a música em volta estica o vão da voz, nunca a fala. Através de uma parede é o que a
+  parede tira, e um microfone longe mantém: a banda das consoantes (1,5 a 4 kHz) — ela não sobe acima do chão do
+  próprio pedaço (menos de 3 dB) e, nos passos de fala, fica 22 dB ou mais abaixo da banda de 100 Hz a 1 kHz
+  (`band_rises`). Nunca o ganho: na rodada 21 a regra era "aumentado 10 dB ou mais", e fala baixa e longe de verdade
+  caía;
 - uma resposta de uma palavra que não enche a fala ouvida ("Okay." de 3,3 s de fala abafada em outra língua): a fala
   do detector mais longa que a palavra dita devagar (a regra de tempo abaixo, com a fala no lugar da voz);
 - uma descrição entre colchetes ou parênteses ("[Música]", "(aplausos)"), olhada antes das frases de sons;
@@ -731,7 +735,36 @@ chegaram atrasados no show.", que o modelo deu certo na primeira resposta). As 1
 abafadas inventadas. Contra a rodada 20: fala 9 048 → 9 112 (as 64 voltaram), som 509 → 510 (um "See you." do r14 que a
 base também dava). Nas frases do crítico sobre música, 14 dB: 45 → 64 de 64; 20 dB: 57 → 64; 26 dB: 58 → 63 (a base).
 
-### Limites conhecidos do detector e das regras (medidos da rodada 11 à 21)
+### Rodada 22: através de uma parede, contado pelas consoantes; nunca pelo ganho
+
+O 21º crítico mostrou que a regra da rodada 21 (a frase de sons com uma palavra a mais julgada como a frase num pedaço
+aumentado 10 dB ou mais) julgava fala baixa e longe de verdade como fala através de uma parede: numa sala muito
+reverberante a −32 dBFS, legendas certas 112 → 83; com microfones longe realistas (razão direto/reverberado de +3 a
+−8 dB, sala de 0,4 a 0,7 s, −30/−36 dBFS), 352 → 322 — "Obrigado a todos.", "Well, thank you.", "Gracias, señora.".
+E o limite de 10 dB era frágil: pedaços aumentados 9,6 a 10,2 dB trocavam de lado.
+
+- **Classe: através de uma parede é contado pelo que a parede tira — a banda das consoantes — nunca por quão baixo é.**
+  O portão mede, para cada pedaço, quanto as duas bandas sobem acima do chão do próprio pedaço (os passos de fala do
+  detector contra os passos sem fala) e quanto, nos passos de fala, a banda das consoantes fica abaixo da dos sons
+  baixos (`band_rises`). Abafado (`muffled`): a das consoantes sobe menos de 3 dB e fica 22 dB ou mais abaixo. As duas
+  condições juntas: sozinha, a da subida pegava fala sob chiado (a 10 dB, ela sobe 0,6 a 1,5 dB, como a abafada); a da
+  inclinação, uma voz grave e filtrada perto do microfone (consoantes 22 dB abaixo, mas subindo bem acima do chão).
+- **O harness** (`~/.cache/controle-r6/r22/`): frases de sons sozinhas, com um som, com uma palavra de verdade, ditas
+  várias vezes, e frases do dia a dia, pt/en/es, duas vozes; limpas, baixas (−24 a −40 dBFS), longe (seis salas: +3 a
+  −10 dB, 0,3 a 0,9 s, −24 a −40 dBFS, ruído −58 a −68), a sala de 0,8 s do crítico, suaves, numa sala, com ruído,
+  música, sob chiado; e através de uma parede (passa-baixa de 300, 450, 650 Hz) nos mesmos níveis, com chiado e alta.
+  Medido nas 1 512 peças: nenhuma fala de verdade vista como abafada (as consoantes dela ficam no máximo 22 dB abaixo, e
+  onde não sobem acima do chão, 18); das abafadas, 269 de 300 vistas (as outras a −36/−40 dBFS).
+- **Teste** `a_wall_is_told_from_a_far_microphone_by_its_consonants`: a fala CC0 do repositório longe (seis salas, três
+  níveis) nunca é abafada; através de uma parede (300, 450, 650 Hz, dois níveis) sempre é; uma voz grave filtrada perto
+  do microfone não é; e 0,5 dB a mais ou a menos nunca muda nenhum dos veredictos (as medidas são relativas ao chão do
+  próprio pedaço). `tests-data/frases-com-fundo.tsv` agora vem do harness, com as duas medidas: toda resposta que a base
+  legendava fica, e as inventadas através da parede que ela legendava, não.
+
+Medido no harness contra a base e a rodada 21: legendas certas de microfones longe 287 → 259 → 287, da sala de 0,8 s
+137 → 111 → 137; inventadas através da parede 108 → 96 → 93.
+
+### Limites conhecidos do detector e das regras (medidos da rodada 11 à 22)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
   −20 dBFS: a probabilidade passa de 0,5 em só 5 passos (160 ms, máximo 0,83), menos que os 250 ms do portão; mais
@@ -750,9 +783,10 @@ base também dava). Nas frases do crítico sobre música, 14 dB: 45 → 64 de 64
 - **Uma frase de sons sozinha sobre música** (rodada 21): é julgada sobre o vão da voz, que a música estica — não vira
   legenda, como na base. Medi-la sobre a fala traria 17 frases de sons abafadas inventadas (a rampa de 250 ms cobre a
   pequena diferença entre fala e voz delas).
-- **Uma frase de sons com uma palavra a mais, abafada mas pouco aumentada** (rodada 21): a menos de 10 dB de aumento é
-  uma frase qualquer — "Mmhm, thank you." de trás de uma porta (4,7 dB) e "Obrigado, Sérgio." (4,9 dB) continuam
-  legendas, como na base.
+- **Através de uma parede, mas com o ruído da sala enchendo a banda das consoantes** (rodada 22): a −40 dBFS, com o
+  ruído da sala a −64/−68, a fala abafada já não fica 22 dB abaixo nos passos de fala; 31 de 300 pedaços abafados do
+  harness não são vistos como abafados (todos a −36 ou −40 dBFS) — a frase de sons com uma palavra a mais deles é uma
+  frase qualquer, como na base.
 - **Um som tão rápido quanto fala** (rodada 19): o carregador que o modelo ouviu "Obrigado." em 0,48 s cabe no mínimo
   de quem fala a 1,6x; vira legenda. Um toque de 0,4 s não.
 - **Uma palavra em até 1,9 s de fala** (rodada 19): uma resposta de uma palavra só cai quando a fala é mais longa que a
