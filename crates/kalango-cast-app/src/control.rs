@@ -1,7 +1,7 @@
 //! "Controle (atalhos, celular, código)" (page "34 · Kalango Cast"). The shortcuts that work are the app's own
 //! (installed on the window here); global ones (with a game in full screen) need the compositor's bindings. The
 //! configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and import back, checked
-//! strictly. Pairing a phone and the obs-websocket protocol are not in the engine yet.
+//! strictly. The obs-websocket 5 server is here (see `obsws`, and the README); pairing a phone is not in the engine yet.
 
 use std::cell::RefCell;
 use std::path::PathBuf;

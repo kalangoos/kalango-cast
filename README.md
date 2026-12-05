@@ -216,6 +216,28 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   enquanto a janela respondia (o `ffmpeg` recebeu 64,8 s) e, com a janela congelada (SIGSTOP), acabou 16 s depois
   com o motivo no `live.status` e na página.
 
+## obs-websocket (Stream Deck, macros)
+
+A página Controle tem um servidor do protocolo obs-websocket 5, para o Stream Deck, macros e programas que já falam
+com o OBS. É um servidor de rede dentro da janela, e por isso:
+
+- **Desligado por padrão.** Liga na chave da página; a escolha fica em `$XDG_CONFIG_HOME/kalango/cast/obs-websocket.json`
+  (só do dono: modo 0600, escrito ao lado e renomeado, nunca por um link). Porta 4455 (a do OBS; 1024 ou acima). Se a
+  porta já é de outro programa (o próprio OBS aberto), a página diz na hora que não deu para ouvir nela.
+- **Senha sempre.** Gerada aqui com 24 caracteres do gerador do kernel (sem aleatoriedade o servidor não liga); a
+  página mostra, copia e troca. Todo cliente se autentica pelo desafio do obs-websocket 5 (SHA-256 com sal e desafio
+  novos a cada conexão; a senha nunca passa pela rede), comparado em tempo constante.
+- **Só esta máquina**, a menos que a pessoa marque "rede local": então ouve em todas as interfaces (0.0.0.0) mas
+  fecha na hora quem não vem de um endereço privado (IPv4 privado ou de enlace local, IPv6 fc00::/7 e fe80::/10). A
+  conexão não é cifrada (o protocolo é ws://): na rede local, quem vê o tráfego vê os comandos.
+- **Limites.** No máximo 8 clientes; quem não se identifica em 10 s, ou abre a conexão um byte por vez por mais de
+  3 s, é fechado; mensagens de até 64 KiB.
+- **O que um cliente pode pedir:** GetVersion, GetRecordStatus, GetStats, StartRecord, StopRecord, ToggleRecord,
+  PauseRecord, ResumeRecord, ToggleRecordPause, CreateRecordChapter, SaveReplayBuffer, GetReplayBufferStatus,
+  GetSceneList e SetCurrentProgramScene (as cenas são os perfis do Estúdio). **Começar a gravar, ou retomar uma
+  pausa, passa pela pessoa**: a janela pergunta antes, como no botão Gravar, e só um "sim" grava (decidido de novo com
+  o estado da hora da resposta). Parar, pausar, marcar capítulo e salvar o replay não perguntam.
+
 ## Usar
 
 ```sh
