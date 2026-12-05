@@ -119,8 +119,8 @@ impl Ring {
 }
 
 /// Writes a snapshot as a new recording at `path`, or, that name taken, at "<name> (2).mp4", "(3)"… (each created
-/// exclusively in a folder of this user, as recordings are: never over a file, never two clips at one name). Off the
-/// daemon's lock: the name is looked for here, on the clip's thread (round 36). `named` is told where it goes as soon
+/// exclusively in a folder of this user, as recordings are: never over a file, never two clips at one name). The name
+/// is looked for here, on the clip's thread, never with the daemon's lock held (round 36). `named` is told where it goes as soon
 /// as it is made. What it holds, and where it went.
 pub fn write_clip(path: &Path, config: &Config, samples: &[Sample], named: impl FnOnce(&Path)) -> std::io::Result<(Summary, PathBuf)> {
     write_clip_with(path, config, samples, named, |_| {})

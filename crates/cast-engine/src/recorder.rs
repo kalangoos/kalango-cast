@@ -179,8 +179,8 @@ impl RecordOptions {
 /// The recording's markers, and whether its file is at its name yet. A replacement is not until its first fragment is on
 /// disk: until then the markers stay in memory, so the old recording's chapters are never overwritten by a new one that
 /// may still fail; when it takes the old one's place, its markers (or none: the old file's go) are written for it.
-/// They are written by a thread of their own, the newest list each time: a mark is asked under the daemon's lock, and
-/// a disk that does not finish anything must never hold it (round 34: a sync held the lock, and every call with it).
+/// They are written by a thread of their own, the newest list each time: a disk that does not finish anything holds a
+/// mark's answer a while at most (round 34: a sync held the daemon's lock, and every call with it).
 pub(crate) struct MarkerBook {
     state: Mutex<(Vec<cast_core::markers::Marker>, bool)>,
     path: PathBuf,
@@ -521,8 +521,8 @@ pub struct View {
     captures: (bool, bool),
     cpu_start: u64,
     /// What a status says that is not in memory (the process's CPU time and memory, the GPU): read by a thread of its
-    /// own each second, so a status never touches the filesystem or a driver (it is asked under the daemon's lock:
-    /// round 36).
+    /// own each second, so a status never touches the filesystem or a driver (it answers at once, whatever the disk
+    /// or the driver do: round 36).
     sampled: Arc<Mutex<Sampled>>,
     error: Arc<Mutex<Option<String>>>,
     audio_error: Option<String>,
@@ -903,8 +903,8 @@ struct MuxExtras {
 #[cfg(test)]
 type OnWriter = Arc<dyn Fn(&Writer) + Send + Sync>;
 
-/// What a status says that is not in memory, read each second by a thread of its own ([`Recorder::status`] is asked
-/// under the daemon's lock, and must never touch the filesystem nor a driver: round 36).
+/// What a status says that is not in memory, read each second by a thread of its own ([`View::status`] is all memory:
+/// it never touches the filesystem nor a driver, round 36).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Sampled {
     cpu_ns: u64,
@@ -1813,8 +1813,8 @@ impl View {
             return Err(tr("The replay buffer is empty").into());
         };
         let stem = self.options.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        // its name, from memory only (never the disk: this is asked under the daemon's lock, round 36); the clip's
-        // thread makes it, exclusively, with a number after it if that name is taken
+        // its name, from memory only (never the disk: round 36); the clip's thread makes it, exclusively, with a number
+        // after it if that name is taken
         let at = cast_core::markers::clock(self.media_s()).replace(':', "-");
         Ok((config, samples, self.options.path.with_file_name(format!("{stem} · replay {at}.mp4"))))
     }
@@ -1824,8 +1824,8 @@ impl View {
         self.pauses.media_now(&self.clock) as f64 / 1e9
     }
 
-    /// Marks this moment (media time) with `label`; the markers file next to the recording is written again.
-    /// The marker of this moment (in memory at once) and what saves it ([`crate::rpc::Saving`]: run with no lock held).
+    /// Marks this moment (media time) with `label`: the marker (in memory at once) and what saves it, the markers file
+    /// next to the recording written again ([`crate::rpc::Saving`]).
     pub fn mark(&self, label: &str) -> Result<(cast_core::markers::Marker, crate::rpc::Saving), String> {
         use cast_core::markers::Marker;
         let m = Marker { at_s: self.media_s(), label: label.to_string() };
@@ -2851,7 +2851,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A mark never waits on a disk that does not finish anything (it is asked under the daemon's lock: round 34): it
+    /// A mark never waits on a disk that does not finish anything (round 34: it held the daemon's lock): it
     /// answers within its wait, kept in memory, listed at once, and on disk once the disk finishes; and only the newest
     /// list is written.
     #[test]

@@ -182,9 +182,12 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   captura e responde o que o arquivo tem se ele termina em até 5 s, ou que está terminando no disco (`finishing: true`);
   o lugar fica livre na hora (grava-se de novo, noutro disco ou no mesmo, até o limite de cada disco), e
   `recording_stopped` (com a duração) ou `recording_failed` diz quando o arquivo acabou de verdade. Com a trava do
-  serviço nada espera o gravador nem o disco: o buffer de replay é copiado da memória (nunca pelo mux, que um disco
-  preso segura), o clipe é escrito num fio próprio (resposta em até 5 s, ou `finishing: true`, e `replay_saved` /
-  `replay_failed` quando acaba; ele conta no limite do disco), e o marcador é tomado com a trava e salvo sem ela
+  serviço só se decide qual gravação, pela memória: nada com ela segura chama a gravação nem toca no sistema de
+  arquivos (os testes vigiam cada chamada de arquivos feita com ela, por seccomp); status, marcador, pausa e a cópia
+  do replay são pedidos depois, à parte viva da gravação, que é só memória. O buffer de replay é copiado da memória
+  (nunca pelo mux, que um disco preso segura); o clipe ganha o nome pela memória e é criado, exclusivo ("(2)", "(3)"…
+  no mesmo segundo), e escrito num fio próprio (resposta em até 5 s, ou `finishing: true`, e `replay_saved` /
+  `replay_failed` com o caminho quando acaba; ele conta no limite do disco); o marcador é salvo por um fio próprio
   (resposta em até 1 s). A **janela tem um indicador sempre visível** (ponto vermelho, o estado e o cronômetro na
   barra do alto da janela, em **todas as páginas**, a primeira vez e Áudio incluídas, fora de qualquer rolagem), que segue **o que o próprio serviço diz** na conexão registrada (`recording_started`/`stopped`/
   `failed`): uma gravação que o serviço diz estar rodando aparece ("REC · o serviço está gravando") e pode ser parada
