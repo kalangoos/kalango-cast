@@ -3733,9 +3733,10 @@ mod tests {
         let (r, took) = replaying.join().unwrap();
         assert!(took < STOP_ANSWER_WAIT + Duration::from_secs(1), "the replay took {took:?}");
         assert_eq!((r["result"]["finishing"].clone(), r["result"]["path"].clone()), (json!(true), json!(clip)), "said truly: being finished: {r}");
-        // the disk comes back: the clip is told saved, with its length, and leaves the list
+        // the disk comes back: the clip is told saved, with its length, and leaves the list (its end is the disk's: a
+        // loaded machine may take a while, never a call's answer)
         stuck.store(false, Ordering::SeqCst);
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(30);
         let saved =
             || log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplaySaved { path, duration_ms } if *path == clip && *duration_ms >= 1900));
         while !saved() && Instant::now() < end {
