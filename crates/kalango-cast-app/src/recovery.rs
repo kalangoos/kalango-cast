@@ -162,6 +162,10 @@ fn unjudged_line(u: &Unjudged, dir: &str, at: &str) -> String {
             "{n} recording(s) in {dir} dated after now changed while they were watched: they are looked at again at {at}.",
             &[("n", files.to_string()), ("dir", dir.to_string()), ("at", at)],
         ),
+        Unjudged::Unlooked { files, why } => trf(
+            "{n} file(s) in {dir} could not be looked at ({why}): they are looked at again at {at}.",
+            &[("n", files.to_string()), ("dir", dir.to_string()), ("why", why.clone()), ("at", at)],
+        ),
     }
 }
 
@@ -175,6 +179,7 @@ fn unjudged_title(u: &Unjudged) -> &'static str {
         Unjudged::Busy(Busy::NotAnswering) => tr("Not looked yet: the recording service did not answer"),
         Unjudged::Folder(_) => tr("The recordings folder could not be read"),
         Unjudged::Recent { .. } | Unjudged::Changing { .. } => tr("Looking for interrupted recordings…"),
+        Unjudged::Unlooked { .. } => tr("Some files in the recordings folder could not be looked at"),
     }
 }
 
@@ -341,6 +346,9 @@ pub enum Unjudged {
     Recent { files: usize, soonest: Duration },
     /// Files dated after now (a clock behind) that changed while they were watched.
     Changing { files: usize },
+    /// Files that could not even be looked at (their metadata: why), so not known to be ours or not (round 38: a folder
+    /// that lists its files but does not let one look at them hid the torn recording, and nothing looked again).
+    Unlooked { files: usize, why: String },
 }
 
 impl Unjudged {
@@ -352,6 +360,7 @@ impl Unjudged {
             // exactly when the soonest is quiet (and a hair after: its clock and ours)
             Unjudged::Recent { soonest, .. } => *soonest + Duration::from_millis(250),
             Unjudged::Changing { .. } => quiet,
+            Unjudged::Unlooked { .. } => FOLDER_AGAIN,
         }
     }
 }
@@ -423,10 +432,13 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
     // files whose time is after now: the clock is behind (a machine without a real-time clock, before the network time)
     // or the file came from one ahead; their age cannot be told by the clock, so they are watched instead (round 32:
     // with the clock 30 days behind, nothing was ever recovered)
-    // (a file that cannot even be looked at is said, apart, as one that could not be read)
-    let unreadable = |path: PathBuf, e: std::io::Error| {
-        let why = cast_core::text::humane(&e.to_string());
-        Found { path, when: 0, result: Err(why.clone()), nothing: Some(Nothing::Unreadable(why)) }
+    // a file that cannot even be looked at (its metadata: a folder that lists but does not let one look, round 38): not
+    // judged, said with why, and looked at again like any other (it may be the torn recording)
+    let mut unlooked: Vec<String> = Vec::new();
+    let mut not_looked = |e: std::io::Error| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            unlooked.push(cast_core::text::humane(&e.to_string()));
+        }
     };
     let (mut unsure, mut recent) = (Vec::new(), Vec::new());
     for e in entries {
@@ -442,7 +454,7 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) => {
-                found.push(unreadable(path, e));
+                not_looked(e);
                 continue;
             }
         };
@@ -452,7 +464,7 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
         let modified = match meta.modified() {
             Ok(m) => m,
             Err(e) => {
-                found.push(unreadable(path, e));
+                not_looked(e);
                 continue;
             }
         };
@@ -485,8 +497,7 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
                 Ok(meta) if meta.is_file() && !written_now(&path) => changing += 1,
                 // gone, being recorded now, or no longer a file
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => found.push(unreadable(path, e)),
+                Err(e) => not_looked(e),
             }
         }
     }
@@ -497,6 +508,9 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
     }
     if changing > 0 {
         unjudged.push(Unjudged::Changing { files: changing });
+    }
+    if let Some(why) = unlooked.first() {
+        unjudged.push(Unjudged::Unlooked { files: unlooked.len(), why: why.clone() });
     }
     Scanned { found, unjudged }
 }
@@ -1676,6 +1690,25 @@ mod tests {
         released(&d.join("done.mp4"));
         let s = scan_and_finish(&d, Engine::Idle);
         assert!(s.found.is_empty() && s.unjudged.is_empty(), "{s:?}");
+        // a folder that lists its files but does not let one look at them (chmod 600): not judged, said, looked at again;
+        // once it lets one look, the torn recording is found (round 38)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let d = folder("unjudged-unlooked");
+            let cut = d.join("cut.mp4");
+            drop(recording(&cut));
+            released(&cut);
+            quiet(&cut);
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let s = scan_and_finish(&d, Engine::Idle);
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(s.found.is_empty(), "{s:?}");
+            assert!(matches!(s.unjudged.as_slice(), [Unjudged::Unlooked { files: 1, why }] if !why.contains("os error")), "{s:?}");
+            assert_eq!(s.again_in(QUIET_FOR), Some(FOLDER_AGAIN));
+            let s = scan_and_finish(&d, Engine::Idle);
+            assert!(s.unjudged.is_empty() && s.found.len() == 1 && s.found[0].result.is_ok(), "found and finished once it can look: {s:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
         // a recording another program writes now: judged (not interrupted), nothing left unjudged
         let d = folder("unjudged-live");
         let live = recording(&d.join("live.mp4"));
@@ -1730,6 +1763,7 @@ mod tests {
             vec![Unjudged::Recent { files: 1, soonest: Duration::from_secs(7) }],
             vec![Unjudged::Recent { files: 3, soonest: Duration::from_secs(2) }],
             vec![Unjudged::Changing { files: 1 }],
+            vec![Unjudged::Unlooked { files: 2, why: "você não tem permissão para isso".into() }],
             vec![Unjudged::Recent { files: 1, soonest: Duration::from_secs(4) }, Unjudged::Changing { files: 2 }],
         ];
         for unjudged in &reasons {
