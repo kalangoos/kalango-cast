@@ -151,13 +151,17 @@ ouviu "Ni idea." como "Nigga there." duas vezes, e isso era legenda por todas as
 pt/en/es: só palavras que são insulto em todo uso; nenhuma que também seja do dia a dia, nome ou ditado: "macaco",
 "veado", "Kike" de Enrique, "a chink in the armor" ficam) sai com a primeira letra e um asterisco por letra ("N****
 there."), como nos produtos de legenda — sempre, também quando alguém a disse, porque não há como saber se foi erro.
-Quatro palavras são insulto num uso e palavra comum noutro (`SLURS_UNLESS`): "faggot(s)" (um prato britânico; feixe de
-lenha), "retard(s)/retarded" (atrasar: a ignição, uma reação), "tranny/trannies" (câmbio de carro) e "fag(s)" (cigarro).
-Desde a rodada 22 ficam como estão só numa colocação do uso comum, as palavras exatas em volta, na mesma oração
-("faggots and peas", "pork faggots", "retard the timing", "tranny fluid" — também com hífen —, "the tranny on my truck",
-"light a fag", "a fag and a lighter"); uma palavra comum por perto não basta ("Turn off the light you fag.", "Get in the
-car tranny.", "Dinner's ready faggot." são mascaradas — na rodada 21 bastava estar a três palavras), e uma que se dirige
-a alguém ("you fag", "hey faggot") sempre é mascarada. "viadinho(s)" e "marica(s)" estão na lista.
+Quatro palavras são insulto num uso e palavra comum noutro (`SLURS_UNLESS`): "faggot(s)" (um prato britânico),
+"retard(s)/retarded" (atrasar a ignição), "tranny/trannies" (câmbio de carro) e "fag(s)" (cigarro). Desde a rodada 23
+são sempre mascaradas, como os insultos, menos dentro de uma lista curta de frases exatas do uso comum
+(`EVERYDAY_PHRASES`: "faggots and peas", "pork faggots", "tranny fluid", "retard the timing", "light a fag", "a fag and
+a lighter"…), as mesmas palavras, na mesma ordem, na mesma oração — sem curingas, sem palpite sobre a quem a frase se
+dirige. Uma legenda ofensiva é pior que um uso comum raro mascarado: "My tranny went out on the highway." e "Mr Brain's
+faggots are on offer." saem mascaradas. As rodadas 20 a 22 tentaram "uma palavra do uso comum por perto" e depois
+colocações com curinga ("* slips", "* problem", "* timing"), e insultos escapavam ("That tranny slips into the
+bathroom.", "Some retard timing his jokes badly."). Testado nos dois sentidos com 510 frases
+(`tests-data/insultos-pt-en-es.tsv`, as dos críticos entre elas) e com as 9 000 palavras comuns das três línguas, que
+nunca são mascaradas. "viadinho(s)" e "marica(s)" estão na lista.
 
 O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
 detector tem certeza: só os incertos.

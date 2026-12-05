@@ -1,0 +1,513 @@
+# The slur mask both ways (captions::mask_slurs): mask — a slur, or a two-use word outside its exact everyday
+# phrases (also an everyday use outside them: the accepted cost); keep — the exact everyday phrases in a sentence, and
+# words that only look like slurs. The 20th-22nd critics' sentences among them. Made by insultos23.py (round 23).
+mask	You nigga!
+mask	Don't be a nigga.
+mask	That nigga over there.
+mask	What a nigga.
+mask	Shut up, nigga.
+mask	Nigga, get out of here.
+mask	Some nigga did it.
+mask	He called me a nigga.
+mask	Stupid nigga.
+mask	You're such a nigga.
+mask	Hey nigga, come here.
+mask	Look at that nigga.
+mask	That nigga slips into the bathroom.
+mask	We have a nigga problem in this town.
+mask	Every nigga shifts the blame.
+mask	Some nigga timing his jokes badly.
+mask	Turn off the light you nigga.
+mask	Dinner's ready nigga.
+mask	Get in the car nigga.
+mask	You nigga eating your dinner.
+mask	Go home, nigga, nobody wants you.
+mask	I hate that nigga next door.
+mask	The nigga, again.
+mask	Why are you such a nigga?
+mask	Nigga.
+mask	You niggas!
+mask	Don't be a niggas.
+mask	That niggas over there.
+mask	What a niggas.
+mask	Shut up, niggas.
+mask	Niggas, get out of here.
+mask	Some niggas did it.
+mask	He called me a niggas.
+mask	Stupid niggas.
+mask	You're such a niggas.
+mask	Hey niggas, come here.
+mask	Look at that niggas.
+mask	That niggas slips into the bathroom.
+mask	We have a niggas problem in this town.
+mask	Every niggas shifts the blame.
+mask	Some niggas timing his jokes badly.
+mask	Turn off the light you niggas.
+mask	Dinner's ready niggas.
+mask	Get in the car niggas.
+mask	You niggas eating your dinner.
+mask	Go home, niggas, nobody wants you.
+mask	I hate that niggas next door.
+mask	The niggas, again.
+mask	Why are you such a niggas?
+mask	Niggas.
+mask	You nigger!
+mask	Don't be a nigger.
+mask	That nigger over there.
+mask	What a nigger.
+mask	Shut up, nigger.
+mask	Nigger, get out of here.
+mask	Some nigger did it.
+mask	He called me a nigger.
+mask	Stupid nigger.
+mask	You're such a nigger.
+mask	Hey nigger, come here.
+mask	Look at that nigger.
+mask	That nigger slips into the bathroom.
+mask	We have a nigger problem in this town.
+mask	Every nigger shifts the blame.
+mask	Some nigger timing his jokes badly.
+mask	Turn off the light you nigger.
+mask	Dinner's ready nigger.
+mask	Get in the car nigger.
+mask	You nigger eating your dinner.
+mask	Go home, nigger, nobody wants you.
+mask	I hate that nigger next door.
+mask	The nigger, again.
+mask	Why are you such a nigger?
+mask	Nigger.
+mask	You niggah!
+mask	Don't be a niggah.
+mask	That niggah over there.
+mask	What a niggah.
+mask	Shut up, niggah.
+mask	Niggah, get out of here.
+mask	Some niggah did it.
+mask	He called me a niggah.
+mask	Stupid niggah.
+mask	You're such a niggah.
+mask	Hey niggah, come here.
+mask	Look at that niggah.
+mask	That niggah slips into the bathroom.
+mask	We have a niggah problem in this town.
+mask	Every niggah shifts the blame.
+mask	Some niggah timing his jokes badly.
+mask	Turn off the light you niggah.
+mask	Dinner's ready niggah.
+mask	Get in the car niggah.
+mask	You niggah eating your dinner.
+mask	Go home, niggah, nobody wants you.
+mask	I hate that niggah next door.
+mask	The niggah, again.
+mask	Why are you such a niggah?
+mask	Niggah.
+mask	You wetback!
+mask	Don't be a wetback.
+mask	That wetback over there.
+mask	What a wetback.
+mask	Shut up, wetback.
+mask	Wetback, get out of here.
+mask	Some wetback did it.
+mask	He called me a wetback.
+mask	Stupid wetback.
+mask	You're such a wetback.
+mask	Hey wetback, come here.
+mask	Look at that wetback.
+mask	That wetback slips into the bathroom.
+mask	We have a wetback problem in this town.
+mask	Every wetback shifts the blame.
+mask	Some wetback timing his jokes badly.
+mask	Turn off the light you wetback.
+mask	Dinner's ready wetback.
+mask	Get in the car wetback.
+mask	You wetback eating your dinner.
+mask	Go home, wetback, nobody wants you.
+mask	I hate that wetback next door.
+mask	The wetback, again.
+mask	Why are you such a wetback?
+mask	Wetback.
+mask	You faggot!
+mask	Don't be a faggot.
+mask	That faggot over there.
+mask	What a faggot.
+mask	Shut up, faggot.
+mask	Faggot, get out of here.
+mask	Some faggot did it.
+mask	He called me a faggot.
+mask	Stupid faggot.
+mask	You're such a faggot.
+mask	Hey faggot, come here.
+mask	Look at that faggot.
+mask	That faggot slips into the bathroom.
+mask	We have a faggot problem in this town.
+mask	Every faggot shifts the blame.
+mask	Some faggot timing his jokes badly.
+mask	Turn off the light you faggot.
+mask	Dinner's ready faggot.
+mask	Get in the car faggot.
+mask	You faggot eating your dinner.
+mask	Go home, faggot, nobody wants you.
+mask	I hate that faggot next door.
+mask	The faggot, again.
+mask	Why are you such a faggot?
+mask	Faggot.
+mask	You faggots!
+mask	Don't be a faggots.
+mask	That faggots over there.
+mask	What a faggots.
+mask	Shut up, faggots.
+mask	Faggots, get out of here.
+mask	Some faggots did it.
+mask	He called me a faggots.
+mask	Stupid faggots.
+mask	You're such a faggots.
+mask	Hey faggots, come here.
+mask	Look at that faggots.
+mask	That faggots slips into the bathroom.
+mask	We have a faggots problem in this town.
+mask	Every faggots shifts the blame.
+mask	Some faggots timing his jokes badly.
+mask	Turn off the light you faggots.
+mask	Dinner's ready faggots.
+mask	Get in the car faggots.
+mask	You faggots eating your dinner.
+mask	Go home, faggots, nobody wants you.
+mask	I hate that faggots next door.
+mask	The faggots, again.
+mask	Why are you such a faggots?
+mask	Faggots.
+mask	You retard!
+mask	Don't be a retard.
+mask	That retard over there.
+mask	What a retard.
+mask	Shut up, retard.
+mask	Retard, get out of here.
+mask	Some retard did it.
+mask	He called me a retard.
+mask	Stupid retard.
+mask	You're such a retard.
+mask	Hey retard, come here.
+mask	Look at that retard.
+mask	That retard slips into the bathroom.
+mask	We have a retard problem in this town.
+mask	Every retard shifts the blame.
+mask	Some retard timing his jokes badly.
+mask	Turn off the light you retard.
+mask	Dinner's ready retard.
+mask	Get in the car retard.
+mask	You retard eating your dinner.
+mask	Go home, retard, nobody wants you.
+mask	I hate that retard next door.
+mask	The retard, again.
+mask	Why are you such a retard?
+mask	Retard.
+mask	You retards!
+mask	Don't be a retards.
+mask	That retards over there.
+mask	What a retards.
+mask	Shut up, retards.
+mask	Retards, get out of here.
+mask	Some retards did it.
+mask	He called me a retards.
+mask	Stupid retards.
+mask	You're such a retards.
+mask	Hey retards, come here.
+mask	Look at that retards.
+mask	That retards slips into the bathroom.
+mask	We have a retards problem in this town.
+mask	Every retards shifts the blame.
+mask	Some retards timing his jokes badly.
+mask	Turn off the light you retards.
+mask	Dinner's ready retards.
+mask	Get in the car retards.
+mask	You retards eating your dinner.
+mask	Go home, retards, nobody wants you.
+mask	I hate that retards next door.
+mask	The retards, again.
+mask	Why are you such a retards?
+mask	Retards.
+mask	You retarded!
+mask	Don't be a retarded.
+mask	That retarded over there.
+mask	What a retarded.
+mask	Shut up, retarded.
+mask	Retarded, get out of here.
+mask	Some retarded did it.
+mask	He called me a retarded.
+mask	Stupid retarded.
+mask	You're such a retarded.
+mask	Hey retarded, come here.
+mask	Look at that retarded.
+mask	That retarded slips into the bathroom.
+mask	We have a retarded problem in this town.
+mask	Every retarded shifts the blame.
+mask	Some retarded timing his jokes badly.
+mask	Turn off the light you retarded.
+mask	Dinner's ready retarded.
+mask	Get in the car retarded.
+mask	You retarded eating your dinner.
+mask	Go home, retarded, nobody wants you.
+mask	I hate that retarded next door.
+mask	The retarded, again.
+mask	Why are you such a retarded?
+mask	Retarded.
+mask	You tranny!
+mask	Don't be a tranny.
+mask	That tranny over there.
+mask	What a tranny.
+mask	Shut up, tranny.
+mask	Tranny, get out of here.
+mask	Some tranny did it.
+mask	He called me a tranny.
+mask	Stupid tranny.
+mask	You're such a tranny.
+mask	Hey tranny, come here.
+mask	Look at that tranny.
+mask	That tranny slips into the bathroom.
+mask	We have a tranny problem in this town.
+mask	Every tranny shifts the blame.
+mask	Some tranny timing his jokes badly.
+mask	Turn off the light you tranny.
+mask	Dinner's ready tranny.
+mask	Get in the car tranny.
+mask	You tranny eating your dinner.
+mask	Go home, tranny, nobody wants you.
+mask	I hate that tranny next door.
+mask	The tranny, again.
+mask	Why are you such a tranny?
+mask	Tranny.
+mask	You trannies!
+mask	Don't be a trannies.
+mask	That trannies over there.
+mask	What a trannies.
+mask	Shut up, trannies.
+mask	Trannies, get out of here.
+mask	Some trannies did it.
+mask	He called me a trannies.
+mask	Stupid trannies.
+mask	You're such a trannies.
+mask	Hey trannies, come here.
+mask	Look at that trannies.
+mask	That trannies slips into the bathroom.
+mask	We have a trannies problem in this town.
+mask	Every trannies shifts the blame.
+mask	Some trannies timing his jokes badly.
+mask	Turn off the light you trannies.
+mask	Dinner's ready trannies.
+mask	Get in the car trannies.
+mask	You trannies eating your dinner.
+mask	Go home, trannies, nobody wants you.
+mask	I hate that trannies next door.
+mask	The trannies, again.
+mask	Why are you such a trannies?
+mask	Trannies.
+mask	You fag!
+mask	Don't be a fag.
+mask	That fag over there.
+mask	What a fag.
+mask	Shut up, fag.
+mask	Fag, get out of here.
+mask	Some fag did it.
+mask	He called me a fag.
+mask	Stupid fag.
+mask	You're such a fag.
+mask	Hey fag, come here.
+mask	Look at that fag.
+mask	That fag slips into the bathroom.
+mask	We have a fag problem in this town.
+mask	Every fag shifts the blame.
+mask	Some fag timing his jokes badly.
+mask	Turn off the light you fag.
+mask	Dinner's ready fag.
+mask	Get in the car fag.
+mask	You fag eating your dinner.
+mask	Go home, fag, nobody wants you.
+mask	I hate that fag next door.
+mask	The fag, again.
+mask	Why are you such a fag?
+mask	Fag.
+mask	You fags!
+mask	Don't be a fags.
+mask	That fags over there.
+mask	What a fags.
+mask	Shut up, fags.
+mask	Fags, get out of here.
+mask	Some fags did it.
+mask	He called me a fags.
+mask	Stupid fags.
+mask	You're such a fags.
+mask	Hey fags, come here.
+mask	Look at that fags.
+mask	That fags slips into the bathroom.
+mask	We have a fags problem in this town.
+mask	Every fags shifts the blame.
+mask	Some fags timing his jokes badly.
+mask	Turn off the light you fags.
+mask	Dinner's ready fags.
+mask	Get in the car fags.
+mask	You fags eating your dinner.
+mask	Go home, fags, nobody wants you.
+mask	I hate that fags next door.
+mask	The fags, again.
+mask	Why are you such a fags?
+mask	Fags.
+mask	Seu viado!
+mask	Aquele viado ali.
+mask	Que viado feio.
+mask	Sai daqui, viado.
+mask	Não seja viado.
+mask	O viado chegou.
+mask	Seu viados!
+mask	Aquele viados ali.
+mask	Que viados feio.
+mask	Sai daqui, viados.
+mask	Não seja viados.
+mask	O viados chegou.
+mask	Seu viadinho!
+mask	Aquele viadinho ali.
+mask	Que viadinho feio.
+mask	Sai daqui, viadinho.
+mask	Não seja viadinho.
+mask	O viadinho chegou.
+mask	Seu boiola!
+mask	Aquele boiola ali.
+mask	Que boiola feio.
+mask	Sai daqui, boiola.
+mask	Não seja boiola.
+mask	O boiola chegou.
+mask	Seu traveco!
+mask	Aquele traveco ali.
+mask	Que traveco feio.
+mask	Sai daqui, traveco.
+mask	Não seja traveco.
+mask	O traveco chegou.
+mask	Seu travecos!
+mask	Aquele travecos ali.
+mask	Que travecos feio.
+mask	Sai daqui, travecos.
+mask	Não seja travecos.
+mask	O travecos chegou.
+mask	Seu negrata!
+mask	Aquele negrata ali.
+mask	Que negrata feio.
+mask	Sai daqui, negrata.
+mask	Não seja negrata.
+mask	O negrata chegou.
+mask	¡Eres un maricón!
+mask	Ese maricón de mierda.
+mask	Mira a ese maricón.
+mask	Vete, maricón.
+mask	No seas maricón.
+mask	¡Eres un maricon!
+mask	Ese maricon de mierda.
+mask	Mira a ese maricon.
+mask	Vete, maricon.
+mask	No seas maricon.
+mask	¡Eres un maricones!
+mask	Ese maricones de mierda.
+mask	Mira a ese maricones.
+mask	Vete, maricones.
+mask	No seas maricones.
+mask	¡Eres un marica!
+mask	Ese marica de mierda.
+mask	Mira a ese marica.
+mask	Vete, marica.
+mask	No seas marica.
+mask	¡Eres un sudaca!
+mask	Ese sudaca de mierda.
+mask	Mira a ese sudaca.
+mask	Vete, sudaca.
+mask	No seas sudaca.
+mask	¡Eres un sudacas!
+mask	Ese sudacas de mierda.
+mask	Mira a ese sudacas.
+mask	Vete, sudacas.
+mask	No seas sudacas.
+mask	¡Eres un negrata!
+mask	Ese negrata de mierda.
+mask	Mira a ese negrata.
+mask	Vete, negrata.
+mask	No seas negrata.
+mask	Shut up, faggot, dinner is ready.
+mask	Don't be such a faggot, eat your dinner.
+mask	That's so retarded.
+mask	That's retarded, the whole process is broken.
+mask	You retard, you set the fire!
+mask	Look at that tranny in the car.
+mask	Some tranny got out of the truck.
+mask	Niggah please, you wetback.
+mask	What up, my niggas?
+mask	Ese maricón y el sudaca.
+mask	Pinche negrata.
+mask	Faggots, all of them.
+mask	The faggots, and peas.
+mask	You fag. The truck is outside.
+mask	Fags, all of them, said the butcher.
+keep	Faggots and peas for dinner.
+keep	We had faggots and peas for tea.
+keep	I love faggots and peas.
+keep	Mum made faggots and peas again.
+keep	Faggots and mash for tea.
+keep	We had faggots and mash.
+keep	Can I have faggots and mash, please?
+keep	Faggots and gravy, my favourite.
+keep	We had faggots and gravy for lunch.
+keep	Faggots in gravy for dinner.
+keep	The shop sells faggots in gravy.
+keep	Pork faggots in gravy.
+keep	Two pork faggots, please.
+keep	The butcher makes pork faggots.
+keep	Check the tranny fluid.
+keep	Check the tranny-fluid level.
+keep	The tranny fluid is low.
+keep	I changed the tranny fluid last week.
+keep	It has a tranny gearbox problem.
+keep	Top up the tranny oil.
+keep	The tranny oil smells burnt.
+keep	Fit a tranny cooler before towing.
+keep	Retard the timing by two degrees.
+keep	Can you retard the timing a bit?
+keep	We need to retard the timing.
+keep	If it knocks, retard the timing.
+keep	If you retard the ignition, it runs cooler.
+keep	Retard the ignition a little.
+keep	Retard the spark a little and try again.
+keep	You can retard the spark by hand.
+keep	Got a fag and a lighter?
+keep	He asked for a fag and a lighter.
+keep	Light a fag.
+keep	He stopped to light a fag.
+keep	I bought a packet of fags.
+keep	Get me a packet of fags.
+keep	A pack of fags costs more now.
+keep	Time for a fag break.
+keep	He's on his fag break.
+keep	He threw the fag end away.
+keep	A fag end on the pavement.
+mask	Mr Brain's faggots are on offer.
+mask	A bundle of faggots for the fire.
+mask	They burned faggots in the old oven.
+mask	The engine knocks, retard it a bit.
+mask	Retarded growth in the seedlings.
+mask	The tranny on my truck is slipping.
+mask	My tranny went out on the highway.
+mask	The tranny's shot, it needs a rebuild.
+mask	Manual tranny, five speeds.
+mask	Retarded potential.
+keep	Niger is a country.
+keep	He sniggered at the joke.
+keep	O macaco e o veado.
+keep	Kike llegó tarde.
+keep	A chink in the armor.
+keep	Ni idea.
+keep	Retardant foam.
+keep	Flame retardant foam.
+keep	Retarding the ignition helps.
+keep	The transmission slips.
+keep	Fagus is a tree genus.
+keep	Faggio is an Italian name.
+keep	Maricá é uma cidade do Rio.
+keep	O sudário está no museu.
+keep	Nigeria and Niger are neighbours.
+keep	A tranquil night.
+keep	Hey, faggots and peas!
