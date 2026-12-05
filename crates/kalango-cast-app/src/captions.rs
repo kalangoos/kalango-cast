@@ -463,7 +463,11 @@ const RESCUE_CONFIDENCE: f32 = 0.85;
 /// Slurs, in the forms they are written, in the three languages: words that are slurs in every use — never one that is
 /// also an everyday word, a name or part of a saying ("macaco", "bicha", "veado", "Kike" for Enrique, "a chink in the
 /// armor" stay as they are; the three that are both are in [`SLURS_UNLESS`]).
-const SLURS: [&str; 22] = [
+const SLURS: [&str; 26] = [
+    "viadinho",
+    "viadinhos",
+    "marica",
+    "maricas",
     "nigga",
     "niggas",
     "niggaz",
@@ -489,12 +493,17 @@ const SLURS: [&str; 22] = [
 ];
 
 /// Words that are slurs in one use and everyday words in another, with the words of their everyday use: masked unless
-/// one of those is in the same caption ("Faggots and peas for dinner." is a British dish; "Retard the ignition timing."
-/// an engine; "The tranny on my truck slips." a gearbox).
-const SLURS_UNLESS: [(&[&str], &[&str]); 3] = [
+/// one of those is next to it — within [`SLUR_NEIGHBOURS`] words, in the same clause ("Faggots and peas for dinner.",
+/// "Faggots and mash for tea." are a British dish; "Retard the ignition timing." an engine; "The tranny on my truck
+/// slips.", "Check the tranny fluid." a gearbox; "Got a fag and a lighter?" a cigarette), never anywhere in the caption
+/// ("Shut up, faggot, dinner is ready." and "That's retarded, the whole process." are masked).
+const SLURS_UNLESS: [(&[&str], &[&str]); 4] = [
     (
         &["faggot", "faggots"],
-        &["peas", "gravy", "onion", "onions", "pork", "liver", "butcher", "dinner", "lunch", "recipe", "oven", "firewood", "sticks"],
+        &[
+            "peas", "gravy", "onion", "onions", "pork", "liver", "butcher", "dinner", "lunch", "tea", "mash", "chips", "recipe", "oven", "firewood",
+            "sticks",
+        ],
     ),
     (
         &["retard", "retards", "retarded"],
@@ -504,40 +513,57 @@ const SLURS_UNLESS: [(&[&str], &[&str]); 3] = [
         &["tranny", "trannies"],
         &["gearbox", "gear", "gears", "car", "truck", "clutch", "engine", "transmission", "fluid", "manual", "automatic", "shift"],
     ),
+    (
+        &["fag", "fags"],
+        &["cigarette", "cigarettes", "smoke", "smoking", "light", "lighter", "packet", "pack", "ash", "ashtray", "tobacco", "rolling"],
+    ),
 ];
+/// How near a word of the everyday use has to be ([`SLURS_UNLESS`]).
+const SLUR_NEIGHBOURS: usize = 3;
 
 /// `text` with every slur ([`SLURS`], and [`SLURS_UNLESS`] out of its everyday use) masked: its first letter, then an
 /// asterisk for each other letter ("Nigga there." → "N**** there."). The voice model mishears ("Ni idea." became "Nigga
 /// there.", twice: a caption by every rule) and a live caption must never show a slur nobody said; one somebody did say
 /// is masked too, as captioning products do.
 pub fn mask_slurs(text: &str) -> String {
-    let all = words_of(text);
-    let slur = |w: &str| {
-        let w = w.to_lowercase();
-        SLURS.contains(&w.as_str())
-            || SLURS_UNLESS.iter().any(|(forms, everyday)| forms.contains(&w.as_str()) && !all.iter().any(|o| everyday.contains(&o.as_str())))
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if slur(word) {
-            let mut chars = word.chars();
-            out.extend(chars.next());
-            out.extend(chars.map(|_| '*'));
-        } else {
-            out.push_str(word);
-        }
-        word.clear();
-    };
-    for c in text.chars() {
+    // the words (letters and digits) with where they are and the clause they are in: a punctuation mark between two
+    // words starts another clause
+    let mut words: Vec<(std::ops::Range<usize>, String, usize)> = Vec::new();
+    let (mut clause, mut start) = (0, None);
+    for (at, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
         if c.is_alphanumeric() {
-            word.push(c);
-        } else {
-            flush(&mut word, &mut out);
-            out.push(c);
+            start.get_or_insert(at);
+            continue;
+        }
+        if let Some(st) = start.take() {
+            words.push((st..at, text[st..at].to_lowercase(), clause));
+        }
+        if !c.is_whitespace() && c != '\'' && c != '’' && c != '-' {
+            clause += 1;
         }
     }
-    flush(&mut word, &mut out);
+    let masked = |k: usize| {
+        let (_, w, cl) = &words[k];
+        SLURS.contains(&w.as_str())
+            || SLURS_UNLESS.iter().any(|(forms, everyday)| {
+                forms.contains(&w.as_str())
+                    && !words
+                        .iter()
+                        .enumerate()
+                        .any(|(o, (_, ow, ocl))| ocl == cl && o != k && o.abs_diff(k) <= SLUR_NEIGHBOURS && everyday.contains(&ow.as_str()))
+            })
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for k in (0..words.len()).filter(|k| masked(*k)) {
+        let r = words[k].0.clone();
+        out.push_str(&text[last..r.start]);
+        let mut chars = text[r.clone()].chars();
+        out.extend(chars.next());
+        out.extend(chars.map(|_| '*'));
+        last = r.end;
+    }
+    out.push_str(&text[last..]);
     out
 }
 
@@ -3792,8 +3818,26 @@ mod tests {
         ] {
             assert_eq!(mask_slurs(t), masked, "{t}");
         }
-        for t in ["Faggots and peas for dinner.", "Retard the ignition timing a little.", "The tranny on my truck slips.", "Retarded potential."] {
+        for t in [
+            "Faggots and peas for dinner.",
+            "Faggots and mash for tea.",
+            "Retard the ignition timing a little.",
+            "The tranny on my truck slips.",
+            "Check the tranny fluid.",
+            "Retarded potential.",
+            "Got a fag and a lighter?",
+        ] {
             assert_eq!(mask_slurs(t), t, "{t}");
+        }
+        // the everyday word has to be next to it, in the same clause: anywhere in the caption is not enough
+        for (t, masked) in [
+            ("Shut up, faggot, dinner is ready.", "Shut up, f*****, dinner is ready."),
+            ("That's retarded, the whole process is.", "That's r*******, the whole process is."),
+            ("You fag. The truck is outside.", "You f**. The truck is outside."),
+            ("Que viadinho! Marica.", "Que v*******! M*****."),
+            ("Fags, all of them, said the butcher.", "F***, all of them, said the butcher."),
+        ] {
+            assert_eq!(mask_slurs(t), masked, "{t}");
         }
         for t in
             ["Niger is a country.", "He sniggered.", "O macaco e o veado.", "Retardant foam.", "Ni idea.", "Kike llegó.", "A chink in the armor."]

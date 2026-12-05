@@ -146,8 +146,11 @@ pt/en/es: só palavras que são insulto em todo uso; nenhuma que também seja do
 there."), como nos produtos de legenda — sempre, também quando alguém a disse, porque não há como saber se foi erro.
 Três palavras são insulto num uso e palavra comum noutro (`SLURS_UNLESS`, rodada 20): "faggot(s)" (um prato
 britânico), "retard(s)/retarded" (atrasar: a ignição, uma reação) e "tranny/trannies" (câmbio de carro) são
-mascaradas, menos quando uma palavra desse outro uso está na mesma legenda ("Faggots and peas for dinner.", "Retard the
-ignition timing.", "The tranny on my truck slips." ficam como estão; "You faggots!", "Don't be a retard." não).
+mascaradas, menos quando uma palavra desse outro uso está perto dela — até três palavras, na mesma oração, sem
+pontuação no meio (rodada 21; antes bastava estar em qualquer lugar da legenda): "Faggots and peas for dinner.",
+"Faggots and mash for tea.", "Retard the ignition timing.", "Check the tranny fluid." ficam como estão; "You faggots!",
+"Shut up, faggot, dinner is ready.", "That's retarded, the whole process is." não. "fag(s)" (cigarro) também é das
+duas; "viadinho(s)" e "marica(s)" estão na lista.
 
 O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
 detector tem certeza: só os incertos.
