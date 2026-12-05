@@ -481,10 +481,14 @@ pub fn page(
     root.append(&scroll);
 
     let found: Rc<RefCell<Vec<Found>>> = Rc::new(RefCell::new(Vec::new()));
+    // how long what goes to the keep folder stays there: told by the scan, off the GTK thread (it opens the folder, sets
+    // its times and asks its filesystem: a slow network folder must never freeze the window, round 34)
+    let kept_for: Rc<std::cell::Cell<recover::KeptFor>> = Rc::new(std::cell::Cell::new(recover::KeptFor::ByHand));
     let win: gtk::Window = window.clone().upcast();
     let open_after: Rc<dyn Fn()> = Rc::new(open_after);
     let render: Rc<dyn Fn()> = {
-        let (holder, found, folder, win, open_after) = (holder.clone(), found.clone(), folder.clone(), win.clone(), open_after.clone());
+        let (holder, found, kept_for, win, open_after) = (holder.clone(), found.clone(), kept_for.clone(), win.clone(), open_after.clone());
+        let folder = folder.clone();
         Rc::new(move || {
             while let Some(c) = holder.first_child() {
                 holder.remove(&c);
@@ -565,8 +569,7 @@ pub fn page(
                 let foot = vbox(12);
                 foot.add_css_class("recover-foot");
                 // what happened to each kind of file, said as it was, whatever the mix (rounds 31 and 32)
-                let kept_for = recover::kept_for(&folder.borrow().join(KEEP_DIR));
-                foot.append(&wrap(&footer(found.as_slice(), kept_for), &["t11", "muted"]));
+                foot.append(&wrap(&footer(found.as_slice(), kept_for.get()), &["t11", "muted"]));
                 let actions = hbox(8);
                 actions.set_halign(gtk::Align::End);
                 let btn = |text: &str, ic: &'static str, primary: bool| {
@@ -615,7 +618,7 @@ pub fn page(
     // (the scan, for itself to run once more: weak, so it does not keep itself alive)
     let scan_slot: Rc<RefCell<WeakScan>> = Rc::new(RefCell::new(std::rc::Weak::<Box<dyn Fn(bool)>>::new()));
     let scan: Rc<dyn Fn(bool)> = {
-        let (found, folder, render) = (found.clone(), folder.clone(), render.clone());
+        let (found, folder, render, kept_for) = (found.clone(), folder.clone(), render.clone(), kept_for.clone());
         let on_found: Rc<dyn Fn()> = Rc::new(on_found);
         let (one, scan_slot) = (one.clone(), scan_slot.clone());
         Rc::new(move |bring: bool| {
@@ -623,12 +626,14 @@ pub fn page(
                 return;
             }
             let dir = folder.borrow().clone();
-            let (tx, rx) = async_channel::bounded::<Vec<Found>>(1);
+            let (tx, rx) = async_channel::bounded::<(Vec<Found>, recover::KeptFor)>(1);
             std::thread::spawn(move || {
                 let socket = crate::client::default_socket();
-                let _ = tx.send_blocking(scan_and_finish(&dir, engine_state(socket.as_deref())));
+                let new = scan_and_finish(&dir, engine_state(socket.as_deref()));
+                // (after the scan: what it moved there, it moved into the folder this asks about)
+                let _ = tx.send_blocking((new, recover::kept_for(&dir.join(KEEP_DIR))));
             });
-            let (found, render, on_found) = (found.clone(), render.clone(), on_found.clone());
+            let (found, render, on_found, kept_for) = (found.clone(), render.clone(), on_found.clone(), kept_for.clone());
             let (one, scan_slot) = (one.clone(), scan_slot.clone());
             glib::spawn_future_local(async move {
                 let new = rx.recv().await;
@@ -638,7 +643,8 @@ pub fn page(
                         next(bring);
                     }
                 }
-                let Ok(new) = new else { return };
+                let Ok((new, kept)) = new else { return };
+                kept_for.set(kept);
                 let any = !new.is_empty();
                 {
                     let mut f = found.borrow_mut();
