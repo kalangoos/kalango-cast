@@ -46,6 +46,33 @@ pub fn next_judgement(lines: &[(f64, String)], judged: &mut f64, last_chapter: f
     }
 }
 
+/// The moment of a chapter the model gave (`at`), as one of the lines it was asked about (`times`, their at_s): the
+/// nearest of them when `at` falls among them (from the first to a piece after the last), None otherwise. A number
+/// from the model is never trusted as a time by itself: 1e12 used to become the cooldown's start and silence the
+/// Director for the rest of the recording, and a mark far from anything said is no chapter.
+pub fn chapter_at(at: f64, times: &[f64]) -> Option<f64> {
+    let (first, last) = (times.iter().copied().fold(f64::INFINITY, f64::min), times.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    if !at.is_finite() || times.is_empty() || at < first || at > last + PIECE_S {
+        return None;
+    }
+    times.iter().copied().min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()))
+}
+
+/// The chapter in the model's answer (`novo`, `at_s`, `titulo`) to the lines at `times`: its moment ([`chapter_at`])
+/// and title; None when it says no new subject, or gives a moment outside those lines, or no title.
+pub fn chapter_of(answer: &Value, times: &[f64]) -> Option<(f64, String)> {
+    let (Some(true), Some(at), Some(title)) = (answer["novo"].as_bool(), answer["at_s"].as_f64(), answer["titulo"].as_str()) else { return None };
+    Some((chapter_at(at, times)?, title.to_string()))
+}
+
+/// The length of one caption line's piece of speech, in seconds (the captions' pieces).
+const PIECE_S: f64 = 4.0;
+
+/// The level the Director starts at: Manual (off), until the person picks another.
+pub fn starting_level() -> Autonomy {
+    Autonomy::Manual
+}
+
 /// Whether the engine took the marker back (the Director's undo says "undone" only then).
 pub fn undone(v: &Value) -> bool {
     v["removed"] == json!(true)
@@ -578,7 +605,7 @@ fn for_recording(mut params: Value, recording: &Option<(PathBuf, Option<u64>)>) 
 
 pub fn page() -> gtk::Box {
     // off until the person turns it on
-    let autonomy = Rc::new(Cell::new(Autonomy::Manual));
+    let autonomy = Rc::new(Cell::new(starting_level()));
     let seg = hbox(2);
     seg.add_css_class("approve-seg");
     let mut opts: Vec<gtk::Button> = Vec::new();
@@ -589,7 +616,7 @@ pub fn page() -> gtk::Box {
         (Autonomy::Acts, tr("Acts within limits")),
     ] {
         let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
-        if a == Autonomy::Manual {
+        if a == starting_level() {
             b.add_css_class("on");
         }
         b.set_widget_name(&format!("{}", a as u8));
@@ -850,6 +877,7 @@ pub fn page() -> gtk::Box {
             }
             let s2 = &mut *st;
             let Some((before, now, _at)) = next_judgement(&s2.lines, &mut s2.judged, s2.last_chapter) else { return };
+            let times: Vec<f64> = now.iter().filter_map(|v| v["at_s"].as_f64()).collect();
             st.busy = true;
             let (session, recording) = (st.session, st.target());
             drop(st);
@@ -877,8 +905,7 @@ pub fn page() -> gtk::Box {
                         }
                     };
                     note.set_label("");
-                    let (Some(true), Some(at), Some(title)) = (v["novo"].as_bool(), v["at_s"].as_f64(), v["titulo"].as_str().map(str::to_string))
-                    else {
+                    let Some((at, title)) = chapter_of(&v, &times) else {
                         again();
                         return;
                     };
@@ -1553,6 +1580,34 @@ mod tests {
         let _new = t.pick();
         t.looking(old);
         assert!(!t.keeps_lines(true, Autonomy::Manual));
+    }
+
+    /// A chapter's moment from the model is one of the lines it was asked about: snapped to the nearest, and nothing
+    /// when it is outside them (1e12, a negative, NaN, a minute later).
+    #[test]
+    fn the_models_moment_is_bounded_by_the_lines_it_was_asked_about() {
+        let times = [60.0, 64.0, 68.0];
+        assert_eq!(chapter_at(64.0, &times), Some(64.0));
+        assert_eq!(chapter_at(65.1, &times), Some(64.0), "the nearest line");
+        assert_eq!(chapter_at(71.0, &times), Some(68.0), "within the last line's piece");
+        for bad in [1e12, -5.0, f64::NAN, f64::INFINITY, 59.0, 73.0, 120.0] {
+            assert_eq!(chapter_at(bad, &times), None, "{bad}");
+        }
+        assert_eq!(chapter_at(60.0, &[]), None);
+        // the answer as the page reads it
+        assert_eq!(chapter_of(&json!({"novo": true, "at_s": 64.2, "titulo": "Pão"}), &times), Some((64.0, "Pão".to_string())));
+        assert_eq!(chapter_of(&json!({"novo": true, "at_s": 1e12, "titulo": "Pão"}), &times), None, "the silencing moment");
+        assert_eq!(chapter_of(&json!({"novo": false, "at_s": 64.0, "titulo": "Pão"}), &times), None);
+        // and the cooldown never starts from a moment outside the recording
+        let lines = lines(&(0..30).map(|i| i as f64 * 4.0).collect::<Vec<_>>());
+        let mut judged = -1.0;
+        assert!(next_judgement(&lines, &mut judged, chapter_at(1e12, &times).unwrap_or(f64::NEG_INFINITY)).is_some());
+    }
+
+    /// Off by default: the Director starts at Manual until the person picks another level.
+    #[test]
+    fn the_director_starts_off() {
+        assert_eq!(starting_level(), Autonomy::Manual);
     }
 
     #[test]
