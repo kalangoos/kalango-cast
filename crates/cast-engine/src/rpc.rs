@@ -826,6 +826,9 @@ enum Tell {
     Clip,
 }
 
+/// How many clips' ends `record.status` keeps saying.
+const CLIPS_KEPT: usize = 16;
+
 /// How long `record.stop` waits for the file to be finished before it answers that it is being finished on disk (a
 /// healthy disk finishes in well under a second; a stuck one never does, and no call waits on it).
 pub const STOP_ANSWER_WAIT: Duration = Duration::from_secs(5);
@@ -943,6 +946,9 @@ struct Core {
     last_failed: Mutex<Option<(u64, String)>>,
     /// Recordings whose files are being finished on disk, each on a thread of its own.
     finishing: Mutex<Vec<FinishingRec>>,
+    /// How the last clips ended, in the service's word (for `record.status`: a client that did not hear the event
+    /// learns it there, never from the file).
+    clips_ended: Mutex<std::collections::VecDeque<Value>>,
     /// Calls being handled or answered right now (the daemon's end waits for their answers to go out).
     answering: std::sync::atomic::AtomicUsize,
     /// Who started the recording that runs: the only program, with the window, that may pause, resume, mark, save a
@@ -971,6 +977,7 @@ impl Default for Core {
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
             finishing: Mutex::new(Vec::new()),
+            clips_ended: Mutex::new(std::collections::VecDeque::new()),
             started_by: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1093,8 +1100,20 @@ impl Core {
             }
             Tell::Nobody => r,
             Tell::Clip => {
-                // (where it really went: its name is made on its thread)
+                // (where it really went: its name is made on its thread); its end kept for the status before it
+                // leaves the list, so whoever looks finds one or the other
                 let path = self.finishing_path(id).unwrap_or(path);
+                let said = match &r {
+                    Ok((summary, _)) => json!({"path": path, "saved": true, "duration_s": summary.duration_ns as f64 / 1e9}),
+                    Err(e) => json!({"path": path, "saved": false, "error": e}),
+                };
+                {
+                    let mut ended = lock(&self.clips_ended);
+                    ended.push_back(said);
+                    while ended.len() > CLIPS_KEPT {
+                        ended.pop_front();
+                    }
+                }
                 match &r {
                     Ok((summary, _)) => self.emit(Event::ReplaySaved { path, duration_ms: summary.duration_ns / 1_000_000 }),
                     Err(e) => self.emit(Event::ReplayFailed { path, error: e.clone() }),
@@ -2670,6 +2689,11 @@ impl Daemon {
                 if let (Some(f), Some(o)) = (finishing, v.as_object_mut()) {
                     o.insert("finishing".into(), f);
                 }
+                // how the last clips ended (the service's word)
+                let clips: Vec<Value> = lock(&self.core.clips_ended).iter().cloned().collect();
+                if let (false, Some(o)) = (clips.is_empty(), v.as_object_mut()) {
+                    o.insert("clips".into(), Value::Array(clips));
+                }
                 Ok(v)
             }
             "record.stop" => {
@@ -3606,7 +3630,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(saved(), "{:?}", log.lock().unwrap());
-        assert!(call(&d, "record.status", json!({}))["result"].get("finishing").is_none());
+        let st = call(&d, "record.status", json!({}));
+        assert!(st["result"].get("finishing").is_none());
+        // and the status says it too (a window that did not hear the event learns it there, never from the file)
+        let said = &st["result"]["clips"][0];
+        assert_eq!((said["path"].clone(), said["saved"].clone()), (json!(clip), json!(true)), "{st}");
         assert!(cast_mux::inspect::inspect_file(Path::new(&clip)).is_ok_and(|i| !i.is_unfinished()), "the clip finished");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3727,6 +3755,26 @@ mod tests {
         .join()
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clip that cannot be written is said so: in the answer, in `replay_failed`, and in the status's list of how the
+    /// last clips ended (round 36: the window judged the file, and said "Saved" of one the service said was not).
+    #[test]
+    fn a_clip_that_fails_is_said_so_in_the_status_too() {
+        let gone = std::env::temp_dir().join(format!("cast-rpc-no-folder-{}", std::process::id())).join("x");
+        let (config, samples, _) = a_replay(&gone);
+        let path = gone.join("a · replay 00-00-02.mp4");
+        let fake = Fake { path: gone.join("a.mp4").display().to_string(), replay: Some((config, samples, path.clone())), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&gone.join("a.mp4"))).get("result").is_some());
+        let r = call(&d, "record.replay", json!({}));
+        assert!(r["error"]["message"].as_str().is_some_and(|m| m.starts_with(tr("The clip could not be saved"))), "{r}");
+        let shown = path.display().to_string();
+        assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplayFailed { path, .. } if *path == shown)), "{:?}", log.lock().unwrap());
+        let st = call(&d, "record.status", json!({}));
+        let said = &st["result"]["clips"][0];
+        assert_eq!((said["path"].clone(), said["saved"].clone()), (json!(shown), json!(false)), "{st}");
+        assert!(said["error"].as_str().is_some_and(|e| !e.is_empty()));
     }
 
     /// A stopped recording whose file cannot be finished in the end is told as failed (round 35: no test said so).

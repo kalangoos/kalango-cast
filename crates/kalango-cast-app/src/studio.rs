@@ -1036,6 +1036,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let iso_check = gtk::CheckButton::new();
     // the replay buffer's choice: the state behind Performance's switch (the profile sets where it starts)
     let replay_check = gtk::CheckButton::new();
+    // the replay card's button and line: the window drives them, F9 presses the button
+    let replay = crate::iso::ReplayControls::new();
     let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
     // under each row while a recording runs: whether that recording captures it (the switch is the next recording's)
     let desktop_now = label("", &["t11", "semibold"]);
@@ -1322,6 +1324,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             desktop_switch.clone(),
             mic_switch.clone(),
             pause.clone(),
+            replay.clone(),
         );
         stack.add_named(&page_scroll(&page), Some(Section::Recording.key()));
     }
@@ -1413,6 +1416,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         cursor_check,
         iso_check: iso_check.clone(),
         replay_check: replay_check.clone(),
+        replay,
         scrim,
         out_folder,
         file_label,

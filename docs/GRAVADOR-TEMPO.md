@@ -105,7 +105,13 @@ simulado) e confere cada invariante.
      com o nome ocupado (dois clipes no mesmo segundo), vai para "(2)", "(3)"…, nunca por cima de nada; é listado em
      `finishing` (com `clip: true` e o caminho que ganhou), como o arquivo de uma gravação: a resposta espera no máximo
      5 s, e senão diz que está terminando (`finishing: true`); `replay_saved` (com a duração) ou `replay_failed` diz
-     quando acabou, com o caminho de verdade; ele conta no limite do seu disco enquanto espera o sync final (item 5);
+     quando acabou, com o caminho de verdade, e o `record.status` guarda como acabaram os últimos clipes (`clips`:
+     `saved`, a duração ou o motivo); ele conta no limite do seu disco enquanto espera o sync final (item 5). **Quem
+     diz se o clipe foi salvo é o serviço, nunca o arquivo** (rodada 36: com o `fsync` falhando, o serviço dizia "não
+     salvo" e a janela dizia "Salvo" porque o arquivo parecia inteiro): a janela ouve `replay_saved`/`replay_failed`
+     e, se o evento não chega nela (outra janela é a do serviço), lê o `clips` do status; sem uma palavra do serviço
+     (ele saiu antes), diz que não se sabe. O botão e o F9 são o mesmo pedido, e dizem o mesmo no cartão e no aviso
+     do alto da janela;
    - o **marcador** é tomado na parte viva (o momento, na lista em memória) e salvo por um fio próprio dos
      marcadores: a resposta espera no máximo 1 s pelo disco, e diz se não deu para escrever; a lista vai para o disco
      quando ele termina, e com o arquivo, no fim.

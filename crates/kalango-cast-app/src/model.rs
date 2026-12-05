@@ -382,6 +382,19 @@ pub enum Msg {
         path: String,
     },
     Status(Value),
+    /// A clip of the replay buffer was asked (the card's button, or F9: the same button).
+    ClipAsked,
+    /// What the service answered to it: the clip (done, or still being finished on disk), or why not.
+    ClipAnswered(Result<crate::iso::Clip, String>),
+    /// How a clip ended, in the service's word (its event, or its status): saved (its length), or why not.
+    ClipEnded {
+        path: String,
+        said: Result<Option<f64>, String>,
+    },
+    /// The service went away, or forgot the clip, before it said how it ended.
+    ClipUnknown {
+        path: String,
+    },
     /// The daemon said the recording failed.
     RecordingFailed {
         path: String,
@@ -414,6 +427,11 @@ pub enum Msg {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     StartRecording,
+    /// `record.replay`: the answer comes as [`Msg::ClipAnswered`].
+    SaveReplay,
+    /// Follows a clip being finished on disk through the service's status (its event may not reach this window): its
+    /// word comes as [`Msg::ClipEnded`] or [`Msg::ClipUnknown`].
+    FollowClip(String),
     /// `record.start` again for our held request (named by this id), to start once the person allows it on the
     /// daemon's terminal (we are not its consent handler).
     AskAgain(String),
@@ -502,6 +520,14 @@ pub struct Model {
     pub stopped_file: Option<String>,
     /// What the recording in progress captures, as its status says: (the computer's sound, the microphone).
     pub capture_now: Option<(bool, bool)>,
+    /// What the replay card says of the last clip asked (the button and F9 say the same, in the banner too).
+    pub clip_note: Option<String>,
+    /// A clip is being asked (its answer is not in yet).
+    pub clip_asking: bool,
+    /// Our clips the service still finishes on disk: its word (event or status) says when each ends.
+    pub clips_finishing: Vec<String>,
+    /// How recent clips ended in the service's word (heard, maybe, before the answer that names them).
+    pub clips_ended: Vec<(String, Result<Option<f64>, String>)>,
 }
 
 impl Default for Model {
@@ -530,6 +556,10 @@ impl Default for Model {
             saved: None,
             service_recording: None,
             finishing: Vec::new(),
+            clip_note: None,
+            clip_asking: false,
+            clips_finishing: Vec::new(),
+            clips_ended: Vec::new(),
             silent: None,
             silent_polls: 0,
             service_is_ours: false,
@@ -784,6 +814,28 @@ impl Model {
             self.capture_now = None;
         }
         effects
+    }
+
+    /// The service's word on our clip at `path`: said in the card and in the banner (a finishing notice of it goes).
+    fn clip_said(&mut self, path: &str, said: Result<Option<f64>, String>) {
+        self.clips_finishing.retain(|p| p != path);
+        let shown = cast_core::text::escape_unsafe(path);
+        let finishing = trf("Finishing the clip on disk: {path}…", &[("path", shown.clone())]);
+        if self.notice.as_deref() == Some(finishing.as_str()) {
+            self.notice = None;
+        }
+        match said {
+            Ok(_) => {
+                let text = trf("Saved: {path}", &[("path", shown)]);
+                self.clip_note = Some(text.clone());
+                self.saved = Some(text);
+            }
+            Err(why) => {
+                let text = trf("Not saved: {why}", &[("why", trf("{path}: {why}", &[("path", shown), ("why", why)]))]);
+                self.clip_note = Some(text.clone());
+                self.notice = Some(text);
+            }
+        }
     }
 
     fn apply(&mut self, msg: Msg) -> Vec<Effect> {
@@ -1105,6 +1157,57 @@ impl Model {
                 }
                 self.silent_polls = self.silent_polls.saturating_add(1);
             }
+            Msg::ClipAsked => {
+                if self.clip_asking {
+                    return vec![];
+                }
+                self.clip_asking = true;
+                self.clip_note = Some(tr("Saving the clip…").to_string());
+                return vec![Effect::SaveReplay];
+            }
+            Msg::ClipAnswered(answer) => {
+                self.clip_asking = false;
+                match answer {
+                    Ok(crate::iso::Clip { path, finishing: false, duration_s }) => self.clip_said(&path, Ok(duration_s)),
+                    Ok(crate::iso::Clip { path, .. }) => {
+                        // its word may have come first (the event, on another connection)
+                        if let Some((_, said)) = self.clips_ended.iter().rev().find(|(p, _)| *p == path).cloned() {
+                            self.clip_said(&path, said);
+                        } else {
+                            let text = trf("Finishing the clip on disk: {path}…", &[("path", cast_core::text::escape_unsafe(&path))]);
+                            self.clip_note = Some(text.clone());
+                            self.notice = Some(text);
+                            self.clips_finishing.push(path.clone());
+                            return vec![Effect::FollowClip(path)];
+                        }
+                    }
+                    Err(why) => {
+                        let text = trf("Not saved: {why}", &[("why", why)]);
+                        self.clip_note = Some(text.clone());
+                        self.notice = Some(text);
+                    }
+                }
+            }
+            Msg::ClipEnded { path, said } => {
+                self.clips_ended.push((path.clone(), said.clone()));
+                if self.clips_ended.len() > 16 {
+                    let _ = self.clips_ended.remove(0);
+                }
+                if self.clips_finishing.contains(&path) {
+                    self.clip_said(&path, said);
+                }
+            }
+            Msg::ClipUnknown { path } => {
+                if self.clips_finishing.contains(&path) {
+                    self.clips_finishing.retain(|p| *p != path);
+                    let text = trf(
+                        "Not known whether the clip was saved: the service ended before saying ({path})",
+                        &[("path", cast_core::text::escape_unsafe(&path))],
+                    );
+                    self.clip_note = Some(text.clone());
+                    self.notice = Some(text);
+                }
+            }
             Msg::BannerAction(now) => {
                 if self.offers_kill(now) {
                     self.stopping_service = true;
@@ -1291,6 +1394,58 @@ pub fn stopped(v: &serde_json::Value) -> Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::iso::Clip;
+
+    /// A clip is said as the service says it (round 36: "Saved" was shown of a clip the service said was not saved,
+    /// judged by its file): one asked at a time (the button and F9 are one flow); done in the answer; being finished
+    /// until its event or its status says how it ended (which may come before the answer); the card and the banner
+    /// say the same; another program's clip is not said here.
+    #[test]
+    fn a_clip_is_said_as_the_service_says_it() {
+        let mut m = Model::default();
+        let clip = |p: &str, finishing: bool| Msg::ClipAnswered(Ok(Clip { path: p.into(), finishing, duration_s: None }));
+        let saved = |p: &str| trf("Saved: {path}", &[("path", p.to_string())]);
+        let finishing = |p: &str| trf("Finishing the clip on disk: {path}…", &[("path", p.to_string())]);
+        let not_saved =
+            |p: &str, why: &str| trf("Not saved: {why}", &[("why", trf("{path}: {why}", &[("path", p.to_string()), ("why", why.to_string())]))]);
+        assert_eq!(m.update(Msg::ClipAsked), vec![Effect::SaveReplay]);
+        assert_eq!(m.clip_note.as_deref(), Some(tr("Saving the clip…")));
+        assert_eq!(m.update(Msg::ClipAsked), vec![], "one at a time");
+        // done within the answer
+        m.update(clip("/v/a.mp4", false));
+        assert!(!m.clip_asking);
+        assert_eq!((m.clip_note.clone(), m.saved.clone()), (Some(saved("/v/a.mp4")), Some(saved("/v/a.mp4"))));
+        // being finished: followed until the service says; a failed sync is never "Saved"
+        m.update(Msg::ClipAsked);
+        assert_eq!(m.update(clip("/v/b.mp4", true)), vec![Effect::FollowClip("/v/b.mp4".into())]);
+        assert_eq!((m.clip_note.clone(), m.notice.clone()), (Some(finishing("/v/b.mp4")), Some(finishing("/v/b.mp4"))));
+        m.update(Msg::ClipEnded { path: "/v/b.mp4".into(), said: Err("No space left on device".into()) });
+        let failed = not_saved("/v/b.mp4", "No space left on device");
+        assert_eq!((m.clip_note.clone(), m.notice.clone()), (Some(failed.clone()), Some(failed.clone())));
+        assert!(m.clips_finishing.is_empty());
+        // the same word again (its status, after its event) changes nothing
+        m.update(Msg::ClipEnded { path: "/v/b.mp4".into(), said: Ok(Some(6.0)) });
+        assert_eq!(m.clip_note, Some(failed));
+        // its word before the answer (the event on another connection): nothing left to follow
+        m.update(Msg::ClipAsked);
+        m.update(Msg::ClipEnded { path: "/v/c.mp4".into(), said: Ok(Some(3.0)) });
+        assert_eq!(m.update(clip("/v/c.mp4", true)), vec![]);
+        assert_eq!(m.clip_note, Some(saved("/v/c.mp4")));
+        assert_ne!(m.notice, Some(finishing("/v/c.mp4")), "never said to be finishing");
+        // the service gone before it said
+        m.update(Msg::ClipAsked);
+        m.update(clip("/v/d.mp4", true));
+        m.update(Msg::ClipUnknown { path: "/v/d.mp4".into() });
+        let unknown = trf("Not known whether the clip was saved: the service ended before saying ({path})", &[("path", "/v/d.mp4".to_string())]);
+        assert_eq!(m.clip_note, Some(unknown.clone()));
+        // another program's clip
+        m.update(Msg::ClipEnded { path: "/v/other.mp4".into(), said: Err("x".into()) });
+        assert_eq!(m.clip_note, Some(unknown));
+        // refused
+        m.update(Msg::ClipAsked);
+        m.update(Msg::ClipAnswered(Err("No recording is running".into())));
+        assert_eq!(m.clip_note, Some(trf("Not saved: {why}", &[("why", "No recording is running".to_string())])));
+    }
 
     /// "Allow" pressed on the request the dialog shows, once it could be pressed.
     fn allow_shown(m: &mut Model) -> Vec<Effect> {

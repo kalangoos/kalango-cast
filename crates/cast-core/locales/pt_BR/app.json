@@ -331,7 +331,7 @@
   "They were left as they are: whose they are is not known, and nothing was done to them.": "Ficaram como estavam: não se sabe de quem são, e nada foi feito com eles.",
   "Could not be read (whose they are is not known):": "Não deu para ler (não se sabe de quem são):",
   "Finishing the clip on disk: {path}…": "Terminando o clipe no disco: {path}…",
-  "its disk did not finish it": "o disco não o terminou",
+  "Not known whether the clip was saved: the service ended before saying ({path})": "Não se sabe se o clipe foi salvo: o serviço terminou antes de dizer ({path})",
   "{path}: {why}": "{path}: {why}",
   "Looking for interrupted recordings…": "Procurando gravações interrompidas…",
   "Kalango Cast is looking at the recordings in {dir}.": "O Kalango Cast está olhando as gravações em {dir}.",

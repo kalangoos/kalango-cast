@@ -105,6 +105,8 @@ pub(crate) struct Widgets {
     pub(crate) scrim: gtk::Box,
     /// The output folder, shared with the "After recording" page.
     pub(crate) out_folder: Rc<RefCell<PathBuf>>,
+    /// The replay card's button and line (F9 presses the button).
+    pub(crate) replay: crate::iso::ReplayControls,
     pub(crate) file_label: gtk::Label,
 }
 
@@ -357,6 +359,9 @@ impl App {
         self.w.record_btn.connect_clicked(move |_| app.on_record_clicked());
         let app = self.clone();
         self.w.banner_dismiss.connect_clicked(move |_| app.dispatch(Msg::BannerAction(Instant::now())));
+        // the replay card's button (F9 presses it too): the model asks, and says what the service says of the clip
+        let app = self.clone();
+        self.w.replay.button.connect_clicked(move |_| app.dispatch(Msg::ClipAsked));
         for (p, b) in &self.w.profile_btns {
             let (app, p) = (self.clone(), *p);
             b.connect_toggled(move |b| {
@@ -565,6 +570,21 @@ impl App {
     fn run(self: &Rc<Self>, effect: Effect) {
         let (tx, socket) = (self.tx.clone(), self.socket.clone());
         match effect {
+            Effect::SaveReplay => {
+                let _ = std::thread::Builder::new().name("cast-replay".into()).spawn(move || {
+                    let _ = tx.send_blocking(Msg::ClipAnswered(crate::iso::save_replay()));
+                });
+            }
+            Effect::FollowClip(path) => {
+                // the service's word from its status, if its event does not reach this window first (never the file)
+                let _ = std::thread::Builder::new().name("cast-clip".into()).spawn(move || {
+                    let msg = match crate::iso::wait_clip(&path) {
+                        Some(said) => Msg::ClipEnded { path, said },
+                        None => Msg::ClipUnknown { path },
+                    };
+                    let _ = tx.send_blocking(msg);
+                });
+            }
             Effect::StartRecording | Effect::AskAgain(_) => {
                 let Some(cfg) = self.st.borrow().last_config.clone() else { return };
                 let mut params = cfg.to_params();
@@ -823,6 +843,7 @@ impl App {
     fn render(self: &Rc<Self>) {
         self.render_indicator();
         self.render_banner();
+        self.render_replay();
         self.render_sources();
         self.render_preview_and_stats();
         self.render_output();
@@ -927,6 +948,19 @@ impl App {
         }
         drop(a);
         w.dot.queue_draw();
+    }
+
+    /// The replay card: the word on the last clip asked (until then, the card's own line on the buffer), and its
+    /// button while one is being asked.
+    fn render_replay(&self) {
+        let m = self.model.borrow();
+        let note = &self.w.replay.note;
+        match &m.clip_note {
+            Some(text) if note.label() != text.as_str() => note.set_label(text),
+            None if !note.label().is_empty() && !note.label().starts_with('⏺') => note.set_label(""),
+            _ => {}
+        }
+        self.w.replay.button.set_sensitive(!m.clip_asking);
     }
 
     fn render_banner(&self) {
