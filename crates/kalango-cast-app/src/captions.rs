@@ -444,7 +444,7 @@ const WORDS_PER_S: u32 = 6;
 /// What the voice model writes out of a sound it took for speech (a charger's chime: "Obrigado."; music: "Thank you.",
 /// "Legendas pela comunidade Amara.org"; muffled, scrambled or vocoded speech, speech through a wall: "Obrigado." two
 /// and three times, 0.83 to 0.97 sure), in its one form ([`stock_form`]): such an answer alone is a caption only when
-/// said clearly ([`Hearing::says_a_short_phrase_clearly`]); said in a sentence it is a caption as any other.
+/// said clearly ([`Hearing::says_clearly`]); said in a sentence it is a caption as any other.
 const OUT_OF_SOUNDS: [&str; 16] = [
     "obrigado",
     "thank you",
@@ -660,7 +660,7 @@ fn repeats_a_phrase(words: &[String]) -> bool {
 /// how sure the detector was. Made up: nothing but codes and symbols ("RKA4JL –"); a short answer (one or two words)
 /// where the detector was not sure anyone spoke; one word over and over ("O, o, o, o.", "Uh, uh, uh, uh, ah"); a
 /// description in brackets ("[Música]"); hesitations alone ("So uhm, uh,"); what the model writes out of sounds
-/// ([`OUT_OF_SOUNDS`], in any form) unless said clearly ([`Hearing::says_a_short_phrase_clearly`]); more words than the
+/// ([`OUT_OF_SOUNDS`], in any form) unless said clearly ([`Hearing::says_clearly`]); more words than the
 /// voice it heard could hold ([`WORDS_PER_S`]). "Obrigado.", "Thank you." or "python3" said clearly are captions.
 pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
     let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !code_like(w)).map(str::to_lowercase).collect();

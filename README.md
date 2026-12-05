@@ -177,21 +177,26 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   estava enchendo; o que se diz antes da gravação, numa pausa ou depois do fim nunca entra. Antes do modelo de voz, um detector de fala treinado (Silero VAD, MIT,
   embutido no binário e rodado na CPU com o tract: `crates/cast-vad`, detalhes e medidas em `docs/MODELO-VAD.md`)
   decide se alguém falou: ruído, música, sons do sistema e de jogos não vão ao modelo; uma resposta curta só vira
-  legenda quando o detector teve certeza da fala; um "Obrigado."/"Thank you."/"Gracias." sozinho (em qualquer forma:
-  "Obrigadas!", "Muito obrigado.", "THANK YOU") só quando dito com clareza — uma voz do tamanho da frase, até 1,6 s, de
-  que o detector teve certeza em 80% ou mais (o modelo os escreve a partir de sons: um carregador, fala através da
-  parede, uma multidão) —; e respostas só de hesitações ("So uhm, uh,") ou de códigos ("RKA4JL –") nunca viram. Um
+  legenda quando o detector teve certeza da fala; um "Obrigado."/"Thank you."/"Gracias." sozinho (em qualquer forma,
+  também repetido em qualquer língua: "Obrigadas!", "Muito obrigado, muito obrigado.", "THANK YOU", "Thank you, thank
+  you.", "Gracias, gracias, gracias.") só quando dito com clareza — uma voz que cabe nas palavras ditas (de 130 ms
+  a sílaba, na fala rápida, a 250 ms a sílaba ou 550 ms a palavra, devagar, mais as pausas) e de que o detector
+  teve certeza toda, menos a rampa do começo e do fim (o modelo os escreve a partir de sons: um carregador, fala através
+  da parede, uma multidão) —; uma palavra só não vira legenda de segundos de fala ("Okay." de 3 s de fala em outra
+  língua); e respostas só de hesitações ("So uhm, uh,") ou de códigos ("RKA4JL –") nunca viram. Um
   pedaço que não é claramente fala (menos de 3 s de fala de que o detector teve certeza, ou levantado pelo ganho) é
   transcrito duas vezes, a segunda a partir de 250 ms depois (o pedaço curto do começo ou do fim da gravação, de uma
   pausa ou de desligar as legendas também, a partir de um quarto dele), e só vira legenda se as duas respostas dizem o mesmo (o
   que o modelo inventa de um som que ninguém entende muda de uma vez para a outra). Uma resposta em outro idioma que o
-  escolhido, quando outra veio nele, é tradução e não conta (vale uma terceira tentativa); uma de 4 palavras ou mais de
+  escolhido, quando outra veio nele, é tradução e não conta (vale uma terceira tentativa; o idioma vem das palavras
+  pequenas e das grafias de cada língua, e a tradução se vê comparando as respostas); uma de 4 palavras ou mais de
   que o modelo teve 0,85 de confiança fica quando as outras quase nada dizem (nada, uma dessas frases, uma ou duas
   palavras, uma tradução, uma forma inventada como "[Música]"). Com um `kalango-agente` que diz quão seguro estava (`confianca` no `--json transcrever`,
   declarado pela marca ou por `capacidades`), uma resposta abaixo de 0,60, ou que bateu no teto de tokens (`cortada`),
   nunca vira legenda. Números e limites em `docs/MODELO-VAD.md`. Escolha o "Idioma falado" (Português, English;
   Español só com um `kalango-agente` que diz transcrever em espanhol em `capacidades` — o publicado pedia inglês ao
-  modelo —, e a página diz por que quando não pode): com outro que o falado, o modelo traduz ou escreve hesitações, e
+  modelo —, e a página diz por que quando não pode; se `capacidades` não respondeu, ele é perguntado de novo depois, e
+  a página olha de novo a cada 20 s): com outro que o falado, o modelo traduz ou escreve hesitações, e
   muitas legendas caem; a página avisa quando as respostas vêm seguidas em outro idioma. Canto vira a letra cantada (é fala: fica). Fala tocada de trás para a frente vira texto inventado: o
   detector a ouve como fala e o modelo escreve palavras. Precisa do `kalango-agente` do KalangoOS com o modelo de voz
   (`kalango-agente transcrever`); nada sai do computador. O servidor do modelo de voz (LFM3-Audio, uns 2,5 GB de

@@ -85,17 +85,24 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
 - só códigos e símbolos ("RKA4JL –": quatro ou mais letras maiúsculas e dígitos não são palavras);
 - uma resposta de uma ou duas palavras quando o detector não teve certeza (o que o modelo inventa de um som é curto:
   "Obrigado.", "Thank you.", "Hmm.");
-- uma palavra repetida ("O, o, o, o.", ou uma palavra que é 60% ou mais de quatro ou mais);
+- uma palavra repetida ("O, o, o, o.", ou uma palavra que é 60% ou mais de quatro ou mais) — menos uma frase de
+  sons repetida ("Gracias, gracias, gracias.", "Bye, bye, bye."), que a regra dela julga;
+- uma resposta de uma palavra que não enche a fala ouvida ("Okay." de 3,3 s de fala abafada em outra língua): a fala
+  do detector mais longa que a palavra dita devagar (a regra de tempo abaixo, com a fala no lugar da voz);
 - uma descrição entre colchetes ou parênteses ("[Música]", "(aplausos)");
 - só hesitações, com ou sem "so", "e", "então"… ("So uhm, uh,": o que o modelo escreve para fala em outra língua que
   a escolhida);
 - sozinha, uma das respostas que o modelo escreve a partir de sons ("Obrigado.", "Thank you.", "Tchau", "Gracias.",
   "Legendas pela comunidade Amara.org"…), em qualquer das formas em que vem escrita (plural, feminino, maiúsculas,
-  pontuação, uma palavra que só reforça, uma palavra dita duas vezes: "Obrigadas!", "Muito obrigado.", "THANK YOU",
-  "Thank you very much.", "Tchau, tchau.", "Muchas gracias."), a menos que dita com clareza: uma voz do tamanho de uma
-  dessas frases (até 1,6 s) de que o detector teve certeza em 80% ou mais (`says_a_short_phrase_clearly`). O
-  carregador do KDE deu 76% de certeza e "Obrigado."; fala através de parede, abafada ou de vocoder, de 0 a 70%; uma
-  multidão, ou uma frase que o modelo não entendeu, de 2 a 4 s de voz. Dita numa frase, é legenda como outra
+  pontuação, uma palavra que só reforça, e repetida em qualquer língua: "Obrigadas!", "Muito obrigado, muito
+  obrigado.", "THANK YOU", "Thank you, thank you.", "Gracias, gracias, gracias."), a menos que dita com clareza
+  (`says_clearly`): uma voz que cabe nas palavras ditas — no mínimo 130 ms por sílaba (fala rápida: "Obrigado,
+  obrigado." em 1,09 s; um som de 0,4 s não guarda "Obrigado."), no máximo, por palavra, 250 ms por sílaba ou
+  550 ms (uma palavra longa de uma sílaba, devagar: "Thanks", "Bye"), o que for mais, 300 ms entre palavras e
+  600 ms em volta — e de que o detector teve certeza de toda menos a rampa do começo e do fim (250 ms, quase
+  toda uma palavra de uma sílaba) ou 18% dela (as pausas entre as repetições). O que o modelo faz de um som é uma
+  voz de que o detector não teve certeza (através de parede, abafada, vocoder), longa demais para a frase (uma
+  multidão: um "Obrigada." sozinho em 3,9 s), ou curta demais (um sinal sonoro). Dita numa frase, é legenda como outra
   qualquer;
 - mais palavras que a voz ouvida comporta: 1 mais 6 por segundo de voz (fala rápida é 4 a 6 por segundo; o modelo
   escreve uma frase inteira a partir de meio segundo de um som de jogo: "So, what do you think?");
@@ -110,7 +117,12 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   um som que ninguém entende (uma TV do outro lado da parede, alguém atrás de uma porta) muda de uma tentativa para a
   outra; o que foi dito não. Uma resposta em outro idioma que o escolhido, quando outra veio nele, é tradução (o modelo
   ouviu o idioma e escreveu em outro: "El partido se suspendió…" / "The match was suspended…"): não conta, e vale uma
-  terceira tentativa, a partir de 500 ms. Respostas todas em outro idioma são o que se falou (a pessoa fala outro idioma
+  terceira tentativa, a partir de 500 ms. O idioma de cada resposta vem de uma pontuação (`language_scores`): as
+  palavras pequenas de cada língua (artigos, preposições, pronomes, os verbos mais comuns) e as grafias que só uma tem
+  (pt: ç, ã, õ, ê, ô, nh, lh; es: ñ, "ción", ¿, ¡; en: th, w, apóstrofo); a tradução se vê pela inclinação das
+  respostas, uma contra a outra (`leaning`), não por cada uma sozinha dizer seu idioma ("Mi hermana estudia medicina en
+  una universidad…" / "My sister studies medicine at a university…" antes davam "não sei" as duas); uma resposta de uma
+  ou duas palavras nunca é tradução. Respostas todas em outro idioma são o que se falou (a pessoa fala outro idioma
   que o escolhido; a página avisa) e são comparadas como vieram. Uma resposta de 4 palavras ou mais de que o modelo
   teve 0,85 de confiança fica quando cada outra quase nada diz, julgada pelas palavras que o modelo deu, qualquer que
   seja a confiança dele: nada, uma das frases de sons, uma ou duas palavras, uma tradução, uma forma que ninguém diz;
@@ -480,7 +492,7 @@ um quarto e metade de um pedaço curto) e a confiança de cada uma:
   watching.", "Bye.", "Gracias.", "Muchas gracias.", "Adiós.", a −6 e a −18 dBFS), viram legenda 77 de 94 (antes 49):
   pt 27/36, en 36/40, es 14/18; as que faltam são respostas que discordam de verdade entre os cortes ("Tchau." /
   "Então…", "Adiós." / "Gracias.") ou "Thanks." com 63 a 69% de certeza. O limite de 80% foi medido: com 60%, uma
-  invenção a mais no r9 e uma num pedaço curto. A voz até 1,6 s cobre todas as ditas (até 1,25 s). Nenhum corpus sem
+  invenção a mais no r9 e uma num pedaço curto. A voz até 1,6 s cobre todas as ditas (até 1,25 s) — regra trocada na rodada 18 pela duração das palavras ditas. Nenhum corpus sem
   fala ganha invenção; no r9 sai um "Obrigado." que o modelo deu para 4 s de outra fala.
 - **Pedaço curto com uma resposta só.** Um pedaço de menos de 1 s (o começo e o fim da gravação, uma pausa,
   desligar as legendas) tinha uma resposta só, ao contrário do que a documentação dizia. Agora todo pedaço que não é
@@ -516,6 +528,51 @@ Por corpus, de antes para agora: r16 espanhol 360 → 360, frases ditas 49 → 7
 118, r13 296, h9 209, h8b 214 iguais; inventadas iguais em todos os outros (r15 13, r14 22, r9 8, r12 4, r13 2, r11
 1, os do c16 0).
 
+### Rodada 18: frases de sons pela duração das palavras, idioma por pontuação, uma palavra para muita fala
+
+O 17º crítico achou que a regra de "dita com clareza" da rodada 17 (1,6 s fixos, 80% de certeza) e a de palavra
+repetida derrubavam toda frase de sons repetida ou devagar, e que "Thank you, thank you." nem era frase de sons; que o
+idioma de uma resposta, com ~18 palavras por língua e 2 acertos, deixava traduções passarem; e um "Okay." de 3,3 s de
+fala abafada em outra língua. Cada achado foi tratado como classe, com um teste que falhava no código anterior:
+
+- **Frases de sons** (seção 2): a forma junta a repetição da frase em qualquer língua; "dita com clareza" é a voz
+  caber nas palavras ditas (de 130 ms a sílaba a 250 ms a sílaba ou 550 ms a palavra, mais as pausas) e o detector ter
+  certeza dela toda menos 250 ms ou 18%; a regra de palavra repetida não as julga. O teste
+  (`every_stock_phrase_said_clearly_is_a_caption_and_one_heard_unsurely_is_not`) usa 468 respostas medidas — toda frase
+  de sons em pt/en/es, sozinha, duas e três vezes, devagar/normal/rápida, duas vozes, dita a −12 e −24 dBFS ou abafada
+  sem certeza do detector: com a regra da rodada 17, 161 delas erradas; agora nenhuma.
+- **Idioma** (seção 2): pontuação por palavras pequenas e grafias de cada língua; a tradução pela inclinação das
+  respostas, uma contra a outra; uma ou duas palavras nunca são tradução. O teste
+  (`a_language_is_told_by_its_small_words_and_spellings`) usa 64 frases do dia a dia nas três línguas e 27 pares que o
+  LFM3-Audio deu pedido em espanhol. O aviso de idioma trocado erra o mesmo que antes: na fala no idioma pedido, 30 de
+  3 411 primeiras respostas com idioma claro vêm em outro (0,9%, antes 21 de 2 271); na fala em outro idioma, 543 de 938
+  (antes 284 de 573).
+- **Uma palavra só** (seção 2): uma resposta de uma palavra que não enche a fala do detector. Duas e três palavras
+  também foram medidas: tiram legendas reais (pedaços de frases longas) e ficou uma.
+
+Como foi medido: o teste ignorado `recorded_answers_through_the_rule` passa pela regra do próprio código as respostas
+que o LFM3-Audio de verdade deu (as de até três cortes de cada pedaço, com a confiança e a audição do detector, gravadas
+pelo teste de corpus com `KALANGO_CAST_PROBE`); conferido: nos registros do 17º crítico, as 2 105 decisões da regra da
+rodada 17 saem iguais às que eles registraram. Corpora: os antigos (r9 a r15, h8b, h9), os da rodada 17 (espanhol,
+frases ditas, pedaços curtos, c16), o do 17º crítico refeito com os geradores dele (espanhol pedido em espanhol e em
+inglês, frases de sons sozinhas e repetidas, pedaços curtos, falas pt/en de cinco tipos, sem fala, fala abafada), e o
+de frases de sons desta rodada (pt/en/es, 864 pedaços).
+
+| Regra | Fala | Legendas de som sem fala |
+|---|---|---|
+| rodada 17 | 4 878 | 262 |
+| + idioma por pontuação (tradução) | 4 949 | 263 |
+| + uma ou duas palavras nunca são tradução | 4 950 | 262 |
+| + frases de sons pela duração das palavras | 5 146 | 285 |
+| **+ uma palavra para muita fala** | **5 141** | **279** |
+
+De antes para agora: frases de sons ditas (as desta rodada) 260 → 421 de 432; repetidas do crítico 22 → 44 de 44;
+sozinhas do crítico 232 → 242 de 248; espanhol pedido em inglês (a classe da rodada 17) 323 → 356 de 360 e 201 → 218
+de 224; r10 330 → 347; os outros iguais ou ±1. As legendas de som sem fala a mais são frases de sons abafadas de que o
+detector tem certeza (limites, abaixo); o "Okay." do crítico (3 casos) e os de fala embaralhada do r15 caíram. A
+regra de uma palavra tira 5 legendas de pedaços de fala, nenhuma na língua falada (quatro respostas em inglês para
+podcast em português pedido em inglês; um "Sim." em ruído de 6 dB onde o detector ouviu 2,2 s de fala).
+
 ### Limites conhecidos do detector (medidos na rodada 11)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
@@ -530,6 +587,13 @@ Por corpus, de antes para agora: r16 espanhol 360 → 360, frases ditas 49 → 7
   se entende, quase nunca (rodada 13).
 - **Uma invenção que se repete**: se o modelo inventa exatamente a mesma frase nas duas tentativas, ela passa
   ("Eu tenho a certeza de que..." de uma TV com ventilador no r13).
+- **Fala abafada de que o detector tem certeza** (medido na rodada 18): uma frase de sons abafada (através da parede,
+  atrás da porta, passa-baixa de 250 a 600 Hz) que o detector ouve como fala clara, e que o modelo escreve igual duas
+  vezes, vira legenda — às vezes a frase certa, às vezes no idioma pedido em vez do falado ("Obrigado." de um "Thank
+  you." abafado pedido em português), às vezes outra coisa ("¿Dónde tienes?" de um "Gracias." através da parede, duas
+  vezes). Nos corpora abafados do 17º crítico e das frases de sons: 182 legendas, 76 com as palavras ditas e 106 não
+  (antes desta rodada, 163: 68 e 95); as 63 abafadas de que o detector não teve certeza, nenhuma. Só o som separaria a
+  abafada da clara, e as três rodadas de regra de espectro (11 a 13) erravam para os dois lados.
 
 ## 4. Custo
 
