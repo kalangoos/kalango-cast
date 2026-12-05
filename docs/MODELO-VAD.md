@@ -89,20 +89,32 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
 - uma descrição entre colchetes ou parênteses ("[Música]", "(aplausos)");
 - só hesitações, com ou sem "so", "e", "então"… ("So uhm, uh,": o que o modelo escreve para fala em outra língua que
   a escolhida);
-- sozinha, uma das respostas que o modelo escreve a partir de sons ("Obrigado.", "Thank you.", "Tchau", "Legendas
-  pela comunidade Amara.org"…) com menos de 1 s de fala de que o detector teve certeza: o carregador do KDE deu
-  0,8 s de certeza e "Obrigado."; dita numa frase, é legenda como outra qualquer;
+- sozinha, uma das respostas que o modelo escreve a partir de sons ("Obrigado.", "Thank you.", "Tchau", "Gracias.",
+  "Legendas pela comunidade Amara.org"…), em qualquer das formas em que vem escrita (plural, feminino, maiúsculas,
+  pontuação, uma palavra que só reforça, uma palavra dita duas vezes: "Obrigadas!", "Muito obrigado.", "THANK YOU",
+  "Thank you very much.", "Tchau, tchau.", "Muchas gracias."), a menos que dita com clareza: uma voz do tamanho de uma
+  dessas frases (até 1,6 s) de que o detector teve certeza em 80% ou mais (`says_a_short_phrase_clearly`). O
+  carregador do KDE deu 76% de certeza e "Obrigado."; fala através de parede, abafada ou de vocoder, de 0 a 70%; uma
+  multidão, ou uma frase que o modelo não entendeu, de 2 a 4 s de voz. Dita numa frase, é legenda como outra
+  qualquer;
 - mais palavras que a voz ouvida comporta: 1 mais 6 por segundo de voz (fala rápida é 4 a 6 por segundo; o modelo
   escreve uma frase inteira a partir de meio segundo de um som de jogo: "So, what do you think?");
 - num pedaço que não é claramente fala, uma resposta que a segunda não confirma (`caption_of`, rodada 13). Claramente
-  fala: 3 s ou mais de fala de que o detector teve certeza, sem o ganho. Qualquer outro pedaço é transcrito de novo a
-  partir de 250 ms depois, e a legenda só fica se as duas respostas dizem o mesmo: a mais curta achada dentro da mais
+  fala: 3 s ou mais de fala de que o detector teve certeza, sem o ganho. Qualquer outro pedaço, o curto também (o
+  começo e o fim da gravação, uma pausa, desligar as legendas), é transcrito de novo a partir de 250 ms depois (de um
+  quarto dele, se tem menos de 1 s), e a legenda só fica se as duas respostas dizem o mesmo: a mais curta achada dentro da mais
   longa (as letras e os dígitos, distância de edição, o começo e o fim da mais longa livres) com 75% ou mais, e a mais
   curta com pelo menos metade do tamanho da outra; ou a primeira, de 12 letras ou mais, achada a 90% ou mais dentro de
   uma segunda mais longa (o modelo deixou de fora um começo que o corte posterior ainda tem: "You can build complex
   multi-step" / "Zoom and human in the loop interrupts. You can build complex multi-stack"). O que o modelo inventa de
   um som que ninguém entende (uma TV do outro lado da parede, alguém atrás de uma porta) muda de uma tentativa para a
-  outra; o que foi dito não.
+  outra; o que foi dito não. Uma resposta em outro idioma que o escolhido, quando outra veio nele, é tradução (o modelo
+  ouviu o idioma e escreveu em outro: "El partido se suspendió…" / "The match was suspended…"): não conta, e vale uma
+  terceira tentativa, a partir de 500 ms. Respostas todas em outro idioma são o que se falou (a pessoa fala outro idioma
+  que o escolhido; a página avisa) e são comparadas como vieram. Uma resposta de 4 palavras ou mais de que o modelo
+  teve 0,85 de confiança fica quando cada outra quase nada diz, julgada pelas palavras que o modelo deu, qualquer que
+  seja a confiança dele: nada, uma das frases de sons, uma ou duas palavras, uma tradução, uma forma que ninguém diz;
+  uma de várias outras palavras (ou as mesmas, sem confiança) diz outra coisa, e não fica legenda.
 
 O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
 detector tem certeza: só os incertos.
@@ -407,8 +419,9 @@ kalango-agente que diz a confiança, guardando todas as respostas e o ganho do p
   de certeza) caiu porque a segunda resposta foi "Obrigado.". Agora só conta como levantado o pedaço que o ganho subiu
   mais de 3 dB (`BOOSTED_DB`).
 - **"Obrigado." / "Thank you." inventados, iguais duas vezes e confiantes** (0,83 a 0,97), de fala abafada ou
-  embaralhada com 2,1 a 3,3 s de certeza. Uma dessas respostas, sozinha, agora só vira legenda de um pedaço
-  claramente fala (3 s de certeza, sem o ganho); antes bastava 1 s.
+  embaralhada com 2,1 a 3,3 s de certeza. Uma dessas respostas, sozinha, passou a só virar legenda de um pedaço
+  claramente fala (3 s de certeza, sem o ganho); antes bastava 1 s. (Trocada na rodada 17: 3 s de certeza nunca cabem
+  num "Obrigado." dito sozinho, e uma multidão de 3,9 s passava "Obrigada."; a regra em vigor é a da seção 2.)
 - **Uma segunda resposta que quase nada diz vetava uma primeira longa.** Agora uma segunda que é uma dessas frases, ou
   de uma ou duas palavras, não derruba uma primeira de 4 palavras ou mais de que o modelo teve confiança de 0,85 ou
   mais (`RESCUE_WORDS`, `RESCUE_CONFIDENCE`).
@@ -435,6 +448,73 @@ exigir certeza do detector nos pedaços não claros tiraria o "Hum, é que não.
 ficou de fora. Os números são de uma simulação das regras sobre as respostas gravadas (as mesmas respostas, as
 mesmas confianças), conferida rodando o código novo de verdade no r15 e no r14: 118 / 13 e 212 / 22, os mesmos da
 simulação.
+
+### Rodada 17: espanhol, as frases de sons pela forma, pedaços curtos
+
+O 16º crítico mediu espanhol (que a página oferece) e achou quatro coisas; cada uma foi tratada como classe, medida
+de novo com o LFM3-Audio de verdade em todos os corpora, guardando as respostas de até três cortes (0, 250 e 500 ms;
+um quarto e metade de um pedaço curto) e a confiança de cada uma:
+
+- **Espanhol: a segunda resposta vinha traduzida.** Com "Español", a fala normal a −18 dBFS é levantada pelo ganho
+  (+7 a +10 dB), precisa de duas respostas, e a segunda vinha em inglês ("El partido se suspendió por la lluvia…" /
+  "The match was suspended due to the rain…"): o crítico perdeu 14 de 24 legendas certas a −18 e a −26 dBFS. A causa
+  era o kalango-agente pedir "Perform ASR in English." para `es_ES`: tirava o idioma do catálogo da interface, que só
+  tem pt_BR. Corrigido nele (ramo `agente-cast-seguro`, `transcrever` protocolo 3): o idioma é o do locale de quem
+  chama (LANGUAGE, LC_ALL, LC_MESSAGES, LANG, nessa ordem), pt, en ou es, e `capacidades` lista os que ele pede
+  (`transcrever_idiomas`). O Cast põe o idioma em todas essas variáveis e só oferece Español com um kalango-agente
+  que o lista (senão o botão fica desligado e a página diz por quê). E a classe — uma resposta em outro idioma que
+  o pedido — virou regra (seção 2): tradução não conta e vale uma terceira tentativa. Medido: com o kalango-agente corrigido, das 1 080
+  respostas aos 360 pedaços espanhóis de Kokoro (24 frases × 3 vozes, a −8, −18 e −26 dBFS, com ruído rosa 15 dB
+  abaixo e numa sala de 0,5 s) e das 216 aos 72 do corpus do crítico, nenhuma veio em inglês: 360/360 e 72/72
+  legendas. Com o pedido em inglês do kalango-agente antigo (a classe do achado, reproduzida pondo-o no locale),
+  230 das 1 080 respostas vêm em inglês: a regra de antes fica com 284 das 360 (−18 dBFS: 49 de 72; −26: 50), a
+  de agora com 323 (62 e 63); no corpus do crítico, 58 → 70 de 72.
+- **"Levantado pelo ganho" fica em 3 dB.** Com o idioma certo, o espanhol a −18 dBFS não precisa de mais folga, e
+  subir o limite põe invenções: com 6, 9 ou 12 dB o r12 passa de 4 para 6 legendas
+  inventadas e nenhum outro corpus ganha fala (com o kalango-agente corrigido o espanhol já fica 360/360; só com o
+  pedido em inglês 6, 9 e 12 dB recuperariam 7, 15 e 21 pedaços — o conserto é o pedido, não o limite).
+- **"Obrigado." sozinho nunca passava** (3 s de certeza não cabem numa frase de 1 s), "Obrigados." passava (a lista
+  era de formas exatas) e uma multidão de seis vozes deu um "Obrigada." sozinho em 3,9 s de voz clara. Agora a lista
+  vale para todas as formas e a frase sozinha só vira legenda dita com clareza (seção 2). Das frases ditas sozinhas
+  (Kokoro, "Obrigado.", "Obrigadas.", "Muito obrigado.", "Tchau.", "Show.", "Thank you.", "Thanks.", "Thanks for
+  watching.", "Bye.", "Gracias.", "Muchas gracias.", "Adiós.", a −6 e a −18 dBFS), viram legenda 77 de 94 (antes 49):
+  pt 27/36, en 36/40, es 14/18; as que faltam são respostas que discordam de verdade entre os cortes ("Tchau." /
+  "Então…", "Adiós." / "Gracias.") ou "Thanks." com 63 a 69% de certeza. O limite de 80% foi medido: com 60%, uma
+  invenção a mais no r9 e uma num pedaço curto. A voz até 1,6 s cobre todas as ditas (até 1,25 s). Nenhum corpus sem
+  fala ganha invenção; no r9 sai um "Obrigado." que o modelo deu para 4 s de outra fala.
+- **Pedaço curto com uma resposta só.** Um pedaço de menos de 1 s (o começo e o fim da gravação, uma pausa,
+  desligar as legendas) tinha uma resposta só, ao contrário do que a documentação dizia. Agora todo pedaço que não é
+  claramente fala tem a segunda, a partir de um quarto dele. Medido em pedaços de 0,5 a
+  0,9 s (fala limpa e com chiado em pt e en, Kokoro em espanhol, e os 12 sons sem fala do r13 cortados curtos): com a
+  segunda resposta, 71 de 112 falas viram legenda e nenhum som sem fala (antes, com uma resposta só, 103 e 2: "Ok." e
+  "okay." de uma TV alta do outro lado da parede). Um quarto de uma palavra cortado muda a palavra ("vantagens." /
+  "agências."); a segunda resposta sobre o pedaço depois de 250 ms de silêncio, que não corta nada, ficou com 87 e as
+  mesmas 2 inventadas, e foi descartada. Ficou a regra única: legendas de borda a menos, nenhuma inventada.
+- **A segunda resposta que quase nada diz**, para o resgate de uma primeira longa e confiante, é julgada pelas
+  palavras que o modelo deu: nada, uma frase de sons, uma ou duas palavras, uma tradução ou uma forma inventada
+  ("[Música]"); antes uma resposta vazia vetava e "Nossa!" não. Com o resto igual: +2 falas no
+  r14 e +11 no espanhol com o pedido em inglês, inventadas iguais. Medido também: resgatar respostas de 1 palavra
+  daria +40 falas e +1 inventada ("yes ma'am." de uma TV); com confiança 0,95, −12 falas e −1 inventada: ficou 4
+  palavras e 0,85, presos por teste.
+
+Todos os corpora com o LFM3-Audio de verdade (r16: espanhol e frases ditas e pedaços curtos, deste round; c16: o
+corpus novo do 16º crítico em pt, en, es e sem fala; r15 a r9, h9 e h8b, os de antes), pt e en, e es nos espanhóis;
+legendas na própria língua da fala / inventadas (simulação das regras sobre as respostas gravadas, conferida contra o
+código: as 6 155 decisões do binário medido saem iguais da cópia em Python):
+
+| Regra | Fala | Inventadas |
+|---|---|---|
+| rodada 16 | 2 926 | 52 |
+| + espanhol e tradução | 2 929 | 52 |
+| + segunda resposta nos pedaços curtos | 2 897 | 50 |
+| + resgate pelas palavras | 2 899 | 50 |
+| **+ frases de sons pela forma e ditas com clareza** | **2 935** | **50** |
+| (espanhol com o pedido em inglês, 432 pedaços: 342 antes, 382 com a tradução, 393 no fim) | | |
+
+Por corpus, de antes para agora: r16 espanhol 360 → 360, frases ditas 49 → 77, pedaços curtos 103 → 71 (inventadas
+2 → 0); c16 pt 259 → 259 de 261, en 216, es 72; r14 211 → 215, r12 138 → 139, r10 324 → 330, r9 357 → 359, r15
+118, r13 296, h9 209, h8b 214 iguais; inventadas iguais em todos os outros (r15 13, r14 22, r9 8, r12 4, r13 2, r11
+1, os do c16 0).
 
 ### Limites conhecidos do detector (medidos na rodada 11)
 
