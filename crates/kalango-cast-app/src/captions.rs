@@ -524,34 +524,103 @@ const SLURS: [&str; 26] = [
     "negratas",
 ];
 
-/// Words that are slurs in one use and everyday words in another, with the words of their everyday use: masked unless
-/// one of those is next to it — within [`SLUR_NEIGHBOURS`] words, in the same clause ("Faggots and peas for dinner.",
-/// "Faggots and mash for tea." are a British dish; "Retard the ignition timing." an engine; "The tranny on my truck
-/// slips.", "Check the tranny fluid." a gearbox; "Got a fag and a lighter?" a cigarette), never anywhere in the caption
-/// ("Shut up, faggot, dinner is ready." and "That's retarded, the whole process." are masked).
+/// Words that are slurs in one use and everyday words in another, with the collocations of their everyday use: masked
+/// unless the words around it are one of those, in the same clause, "*" standing for it ("Faggots and peas for dinner.",
+/// "Pork faggots in gravy." a British dish; "Retard the ignition timing." an engine; "Check the tranny fluid.", "The
+/// tranny on my truck slips." a gearbox; "Got a fag and a lighter?", "Light a fag." a cigarette). A common word nearby
+/// is not enough ("Turn off the light you fag.", "Get in the car tranny.", "You faggot eating your dinner." are masked),
+/// and one addressing someone ([`SLUR_ADDRESS`]) always is.
 const SLURS_UNLESS: [(&[&str], &[&str]); 4] = [
     (
         &["faggot", "faggots"],
         &[
-            "peas", "gravy", "onion", "onions", "pork", "liver", "butcher", "dinner", "lunch", "tea", "mash", "chips", "recipe", "oven", "firewood",
-            "sticks",
+            "* and peas",
+            "* and mash",
+            "* and chips",
+            "* and onions",
+            "* in gravy",
+            "* with gravy",
+            "* with peas",
+            "* with mash",
+            "pork *",
+            "beef *",
+            "homemade *",
+            "frozen *",
+            "bundle of *",
+            "* of wood",
+            "* for the fire",
         ],
     ),
     (
         &["retard", "retards", "retarded"],
-        &["ignition", "spark", "timing", "engine", "growth", "flame", "fire", "reaction", "process", "valve", "potential", "progress"],
+        &[
+            "* the ignition",
+            "* the timing",
+            "* the spark",
+            "* ignition",
+            "* timing",
+            "* spark",
+            "* the growth",
+            "* growth",
+            "* the progress",
+            "* progress",
+            "* the reaction",
+            "* the process",
+            "* the flame",
+            "retarded potential",
+        ],
     ),
     (
         &["tranny", "trannies"],
-        &["gearbox", "gear", "gears", "car", "truck", "clutch", "engine", "transmission", "fluid", "manual", "automatic", "shift"],
+        &[
+            "* fluid",
+            "* oil",
+            "* cooler",
+            "* pan",
+            "* filter",
+            "* rebuild",
+            "* shifts",
+            "* slips",
+            "* problem",
+            "* problems",
+            "* on my car",
+            "* on my truck",
+            "* on the car",
+            "* on the truck",
+            "* in my car",
+            "* in my truck",
+            "car s *",
+            "truck s *",
+            "auto *",
+            "manual *",
+            "automatic *",
+        ],
     ),
     (
         &["fag", "fags"],
-        &["cigarette", "cigarettes", "smoke", "smoking", "light", "lighter", "packet", "pack", "ash", "ashtray", "tobacco", "rolling"],
+        &[
+            "* and a lighter",
+            "light a *",
+            "smoke a *",
+            "roll a *",
+            "rolling a *",
+            "spare a *",
+            "pass me a *",
+            "bum a *",
+            "have a *",
+            "having a *",
+            "pack of *",
+            "packet of *",
+            "* packet",
+            "* end",
+            "* ends",
+            "* break",
+            "* papers",
+        ],
     ),
 ];
-/// How near a word of the everyday use has to be ([`SLURS_UNLESS`]).
-const SLUR_NEIGHBOURS: usize = 3;
+/// The words that make a two-use word one addressing someone, right before it ("you fag", "hey faggot"): always masked.
+const SLUR_ADDRESS: [&str; 5] = ["you", "ya", "u", "hey", "oi"];
 
 /// `text` with every slur ([`SLURS`], and [`SLURS_UNLESS`] out of its everyday use) masked: its first letter, then an
 /// asterisk for each other letter ("Nigga there." → "N**** there."). The voice model mishears ("Ni idea." became "Nigga
@@ -574,16 +643,22 @@ pub fn mask_slurs(text: &str) -> String {
             clause += 1;
         }
     }
-    let masked = |k: usize| {
-        let (_, w, cl) = &words[k];
-        SLURS.contains(&w.as_str())
-            || SLURS_UNLESS.iter().any(|(forms, everyday)| {
-                forms.contains(&w.as_str())
-                    && !words
-                        .iter()
-                        .enumerate()
-                        .any(|(o, (_, ow, ocl))| ocl == cl && o != k && o.abs_diff(k) <= SLUR_NEIGHBOURS && everyday.contains(&ow.as_str()))
+    // whether the words around `k`, in its clause, are `collocation` ("*" standing for the word at `k`)
+    let around = |k: usize, collocation: &str| {
+        let parts: Vec<&str> = collocation.split(' ').collect();
+        let at = parts.iter().position(|p| *p == "*").unwrap_or(0);
+        k >= at
+            && k - at + parts.len() <= words.len()
+            && parts.iter().enumerate().all(|(i, p)| {
+                let (_, w, cl) = &words[k - at + i];
+                *cl == words[k].2 && (*p == "*" || p == w)
             })
+    };
+    let masked = |k: usize| {
+        let w = &words[k].1;
+        let addressing = k > 0 && words[k - 1].2 == words[k].2 && SLUR_ADDRESS.contains(&words[k - 1].1.as_str());
+        SLURS.contains(&w.as_str())
+            || SLURS_UNLESS.iter().any(|(forms, everyday)| forms.contains(&w.as_str()) && (addressing || !everyday.iter().any(|c| around(k, c))))
     };
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
@@ -4276,13 +4351,27 @@ mod tests {
         for t in [
             "Faggots and peas for dinner.",
             "Faggots and mash for tea.",
+            "Pork faggots in gravy.",
             "Retard the ignition timing a little.",
             "The tranny on my truck slips.",
             "Check the tranny fluid.",
+            "Check the tranny-fluid level.",
             "Retarded potential.",
             "Got a fag and a lighter?",
+            "Light a fag.",
         ] {
             assert_eq!(mask_slurs(t), t, "{t}");
+        }
+        // a common word nearby is no collocation, and a word addressing someone is always masked
+        for (t, masked) in [
+            ("Turn off the light you fag.", "Turn off the light you f**."),
+            ("You faggot eating your dinner.", "You f***** eating your dinner."),
+            ("Dinner's ready faggot.", "Dinner's ready f*****."),
+            ("Get in the car tranny.", "Get in the car t*****."),
+            ("Hey faggots and peas.", "Hey f****** and peas."),
+            ("The faggots, and peas.", "The f******, and peas."),
+        ] {
+            assert_eq!(mask_slurs(t), masked, "{t}");
         }
         // the everyday word has to be next to it, in the same clause: anywhere in the caption is not enough
         for (t, masked) in [

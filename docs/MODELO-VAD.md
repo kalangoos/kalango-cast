@@ -151,13 +151,13 @@ ouviu "Ni idea." como "Nigga there." duas vezes, e isso era legenda por todas as
 pt/en/es: só palavras que são insulto em todo uso; nenhuma que também seja do dia a dia, nome ou ditado: "macaco",
 "veado", "Kike" de Enrique, "a chink in the armor" ficam) sai com a primeira letra e um asterisco por letra ("N****
 there."), como nos produtos de legenda — sempre, também quando alguém a disse, porque não há como saber se foi erro.
-Três palavras são insulto num uso e palavra comum noutro (`SLURS_UNLESS`, rodada 20): "faggot(s)" (um prato
-britânico), "retard(s)/retarded" (atrasar: a ignição, uma reação) e "tranny/trannies" (câmbio de carro) são
-mascaradas, menos quando uma palavra desse outro uso está perto dela — até três palavras, na mesma oração, sem
-pontuação no meio (rodada 21; antes bastava estar em qualquer lugar da legenda): "Faggots and peas for dinner.",
-"Faggots and mash for tea.", "Retard the ignition timing.", "Check the tranny fluid." ficam como estão; "You faggots!",
-"Shut up, faggot, dinner is ready.", "That's retarded, the whole process is." não. "fag(s)" (cigarro) também é das
-duas; "viadinho(s)" e "marica(s)" estão na lista.
+Quatro palavras são insulto num uso e palavra comum noutro (`SLURS_UNLESS`): "faggot(s)" (um prato britânico; feixe de
+lenha), "retard(s)/retarded" (atrasar: a ignição, uma reação), "tranny/trannies" (câmbio de carro) e "fag(s)" (cigarro).
+Desde a rodada 22 ficam como estão só numa colocação do uso comum, as palavras exatas em volta, na mesma oração
+("faggots and peas", "pork faggots", "retard the timing", "tranny fluid" — também com hífen —, "the tranny on my truck",
+"light a fag", "a fag and a lighter"); uma palavra comum por perto não basta ("Turn off the light you fag.", "Get in the
+car tranny.", "Dinner's ready faggot." são mascaradas — na rodada 21 bastava estar a três palavras), e uma que se dirige
+a alguém ("you fag", "hey faggot") sempre é mascarada. "viadinho(s)" e "marica(s)" estão na lista.
 
 O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
 detector tem certeza: só os incertos.
