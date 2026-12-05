@@ -3,6 +3,9 @@
 //! damage-driven ones (a change sends a few frames, then nothing), sound that starts late, stops or comes late, several
 //! tracks, pauses, an encoder that hands frames late (now and then a second late), a disk whose fdatasync holds the mux
 //! back after each fragment (frames and sound queue meanwhile), and the mux's ticks only when its queue is drained.
+//! The source's frames go through the recording's rate (`cast_core::rate`, as the video sink does: an early frame held
+//! back and handed again at its time unless a newer one came): it holds the rate, loses no frame of a source at the
+//! rate or under it (jitter up to 30%), and the last state of every change goes in within 1.3 intervals.
 //! Crashes (copies of the file, a fragment still being synced left with its index `free`) at many points; for each:
 //! - it is recovered with exactly what its fragments play;
 //! - every frame on disk is at its own time, each lasting until the next (none squeezed, no hole);
@@ -10,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cast_core::rate::{Offer, Rate};
 use cast_core::VideoCodec;
 use cast_mux::{avc, AudioTrack, Config, VideoTrack, Writer};
 
@@ -86,11 +90,13 @@ struct Scenario {
     /// A frame reaches the mux up to this long after its capture (the encoder); above 1 ms, now and then a second
     /// later (a hiccup).
     encode: u64,
+    /// The recording's rate (frames a second).
+    rate: u32,
 }
 
 impl Scenario {
     fn new(screen: Screen, sounds: Vec<Sound>, first_frame: u64, secs: u64) -> Scenario {
-        Scenario { screen, sounds, first_frame, secs, pauses: vec![], disk: 0, encode: MS }
+        Scenario { screen, sounds, first_frame, secs, pauses: vec![], disk: 0, encode: MS, rate: 60 }
     }
 }
 
@@ -167,21 +173,35 @@ enum Msg {
     Sound { track: usize, pts: u64 },
 }
 
+/// The source's frames (wall times) and the ones that went in: (media time, which source frame).
+struct Shown {
+    source: Vec<u64>,
+    shown: Vec<(u64, usize)>,
+}
+
 /// The frames the encoder hands over and the sound packets, by when they reach the mux.
-fn arrivals(sc: &Scenario, rng: &mut Rng) -> Vec<(u64, Msg)> {
+fn arrivals(sc: &Scenario, rng: &mut Rng) -> (Vec<(u64, Msg)>, Shown) {
     let mut msgs = Vec::new();
     let (mut last_key, mut after_pause, mut encoder_free, mut last_pts) = (None::<u64>, false, 0u64, None::<u64>);
-    for w in source(sc, rng) {
+    let mut rate = Rate::new(sc.rate);
+    let mut shown = Vec::new();
+    // a frame handed to the video sink at wall time `w` (`k`: which source frame): left out, held back (when to hand it
+    // again), or encoded
+    let mut hand = |w: u64, k: usize, rng: &mut Rng, msgs: &mut Vec<(u64, u8, Msg)>| -> Option<u64> {
         // a paused recording leaves the frame out; the next one starts with a keyframe
         let Some(pts) = media(&sc.pauses, w) else {
             after_pause = true;
-            continue;
+            return None;
         };
+        if let Offer::Hold { until } = rate.offer(pts) {
+            return Some(w + (until - pts));
+        }
         if last_pts.is_some_and(|l| pts <= l) {
-            continue;
+            return None;
         }
         last_pts = Some(pts);
-        let key = std::mem::take(&mut after_pause) || last_key.is_none_or(|k| pts >= k + 2 * S);
+        shown.push((pts, k));
+        let key = std::mem::take(&mut after_pause) || last_key.is_none_or(|l| pts >= l + 2 * S);
         if key {
             last_key = Some(pts);
         }
@@ -189,6 +209,25 @@ fn arrivals(sc: &Scenario, rng: &mut Rng) -> Vec<(u64, Msg)> {
         let hiccup = if sc.encode > MS && rng.below(300) == 0 { S } else { 0 };
         encoder_free = encoder_free.max(w + MS + rng.below(sc.encode) + hiccup);
         msgs.push((encoder_free, 1, Msg::Frame { pts, key }));
+        None
+    };
+    let source = source(sc, rng);
+    // the frame held back and when it is handed again
+    let mut held: Option<(u64, usize)> = None;
+    for (k, &w) in source.iter().enumerate() {
+        // its time came first: handed again (whatever the sink says then, its buffer goes back); else this newer one
+        // stands for it
+        if let Some((at, hk)) = held.take() {
+            if at < w {
+                let _ = hand(at, hk, rng, &mut msgs);
+            }
+        }
+        held = hand(w, k, rng, &mut msgs).map(|at| (at, k));
+    }
+    if let Some((at, hk)) = held {
+        if at < sc.secs * S {
+            let _ = hand(at, hk, rng, &mut msgs);
+        }
     }
     let end = media_reached(&sc.pauses, sc.secs * S);
     for (k, s) in sc.sounds.iter().enumerate() {
@@ -199,7 +238,32 @@ fn arrivals(sc: &Scenario, rng: &mut Rng) -> Vec<(u64, Msg)> {
         }
     }
     msgs.sort_by_key(|m| (m.0, m.1));
-    msgs.into_iter().map(|(at, _, m)| (at, m)).collect()
+    (msgs.into_iter().map(|(at, _, m)| (at, m)).collect(), Shown { source, shown })
+}
+
+/// The recording's rate did its part: never more than the rate; a source at the rate or under it (jitter up to 30%)
+/// loses no frame and none moves; and every source frame's state (or a newer one) went in within 1.3 intervals (round
+/// 31: the last keystroke of a change never showed).
+fn rate_kept(name: &str, sc: &Scenario, s: &Shown) {
+    let iv = 1_000_000_000 / u64::from(sc.rate);
+    let end = media_reached(&sc.pauses, sc.secs * S);
+    assert!(s.shown.len() as u64 <= end * u64::from(sc.rate) / S + 2, "{name}: {} frames in {} s at {} fps", s.shown.len(), end / S, sc.rate);
+    let in_pause = |from: u64, to: u64| sc.pauses.iter().any(|&(a, b)| a <= to && from < b);
+    if let Screen::Constant(fps, jitter) = sc.screen {
+        if fps <= u64::from(sc.rate) && jitter <= 30 {
+            let want: Vec<(u64, usize)> = s.source.iter().enumerate().filter_map(|(k, w)| media(&sc.pauses, *w).map(|p| (p, k))).collect();
+            assert_eq!(s.shown, want, "{name}: a source at {fps} fps (±{jitter}%) at {} fps loses no frame, moves none", sc.rate);
+        }
+    }
+    for (k, &w) in s.source.iter().enumerate() {
+        let Some(p) = media(&sc.pauses, w) else { continue };
+        let by = p + iv * 13 / 10;
+        if by >= end || in_pause(w, w + iv * 2) {
+            continue;
+        }
+        let first = s.shown.iter().find(|(_, c)| *c >= k);
+        assert!(first.is_some_and(|(at, _)| *at <= by), "{name}: source frame {k} at {p} ns: its state went in at {first:?}");
+    }
 }
 
 /// A copy of the file as a crash would leave it, and what had reached the mux by then.
@@ -237,7 +301,8 @@ fn record(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> (Vec<Crash>,
     let mut w = Writer::create(&path, &config, true).unwrap();
     // (xorshift never leaves 0)
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let msgs = arrivals(sc, &mut rng);
+    let (msgs, shown) = arrivals(sc, &mut rng);
+    rate_kept(name, sc, &shown);
     let end = sc.secs * S;
     let len = || std::fs::metadata(&path).unwrap().len();
     let mut sample = Vec::new();
@@ -501,7 +566,7 @@ fn judge(name: &str, sc: &Scenario, seed: u64, crashes: &[u64]) -> usize {
 /// A random legitimate recording of every class.
 fn random_scenario(rng: &mut Rng) -> Scenario {
     let screen = match rng.below(6) {
-        0 => Screen::Constant([2, 10, 24, 30, 60, 120][rng.below(6) as usize], [0, 10, 25][rng.below(3) as usize]),
+        0 => Screen::Constant([2, 10, 24, 30, 60, 120, 144][rng.below(7) as usize], [0, 10, 25, 30][rng.below(4) as usize]),
         1 => Screen::Desktop,
         2 => Screen::Still,
         3 => Screen::Stops,
@@ -535,7 +600,8 @@ fn random_scenario(rng: &mut Rng) -> Scenario {
     }
     let disk = [0, 0, 800 * MS, 1_500 * MS][rng.below(4) as usize];
     let encode = [MS, 10 * MS, 40 * MS][rng.below(3) as usize];
-    Scenario { screen, sounds, first_frame, secs, pauses, disk, encode }
+    let rate = [10, 24, 30, 60, 60][rng.below(5) as usize];
+    Scenario { screen, sounds, first_frame, secs, pauses, disk, encode, rate }
 }
 
 /// Randomized legitimate recordings of every class: 200 of them, each crashed at 8 points.

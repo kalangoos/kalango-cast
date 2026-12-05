@@ -448,8 +448,9 @@ struct VideoState {
     pauses: Arc<Pauses>,
     /// Frames were left out (a pause): the next one starts with a keyframe.
     after_pause: bool,
-    /// When the next frame may be kept (media ns): frames above the recording's rate are left out (round 30).
-    next_due: Option<u64>,
+    /// The recording's rate: frames above it are left out (round 30), an early one held back to its place, so the last
+    /// state of a change goes in (round 31; docs/GRAVADOR-TEMPO.md).
+    rate: cast_core::rate::Rate,
 }
 
 impl VideoState {
@@ -516,23 +517,25 @@ impl VideoSink for VideoState {
         }
     }
 
-    fn frame(&mut self, frame: &VideoFrame, received_ns: u64) {
+    fn frame(&mut self, frame: &VideoFrame, received_ns: u64) -> Option<u64> {
         if self.counters.failed.load(Ordering::Acquire) {
-            return;
+            return None;
         }
-        let Some(enc) = self.encoder.as_mut() else { return };
+        let enc = self.encoder.as_mut()?;
         // a paused recording leaves the frame out; the media time after a pause has the paused time taken off
         let Some(pts) = self.pauses.media_ns(&self.clock, received_ns) else {
             self.after_pause = true;
-            return;
+            return None;
         };
         if pts < 0 {
-            return;
+            return None;
         }
         // the recording's rate: a source sending more frames (a 30 fps one for a 10 fps recording) has the extra ones
-        // left out by their times, so the file has the rate it says (round 30: 299 frames in 10.5 s at "10 fps")
-        if !keep_at_rate(&mut self.next_due, pts as u64, self.fps) {
-            return;
+        // left out by their times, so the file has the rate it says (round 30: 299 frames in 10.5 s at "10 fps"); an
+        // early one is held back (its buffer kept) and handed again at its time unless a newer one comes: the last
+        // state of a change always goes in (round 31: a keystroke 10 ms after a frame never showed)
+        if let cast_core::rate::Offer::Hold { until } = self.rate.offer(pts as u64) {
+            return Some(received_ns.saturating_add(until.saturating_sub(pts as u64)));
         }
         if std::mem::take(&mut self.after_pause) {
             enc.force_keyframe();
@@ -551,12 +554,12 @@ impl VideoSink for VideoState {
                 eprintln!("{}: {e}", tr("encode failed"));
             }
             enc.force_keyframe();
-            return;
+            return None;
         }
         let t1 = monotonic_ns();
         Counters::add_max(&self.counters.encode_ns_sum, &self.counters.encode_ns_max, t1 - t0);
         if self.out.data.is_empty() {
-            return;
+            return None;
         }
         let mut sample = self.pool.get();
         let key = avc::annexb_to_sample(self.codec, &self.out.data, &mut sample) || self.out.keyframe;
@@ -574,6 +577,7 @@ impl VideoSink for VideoState {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             self.last_key_pts = None;
         }
+        None
     }
 
     fn skipped(&mut self) {
@@ -778,20 +782,6 @@ struct MuxExtras {
     /// Test seam: the writer fails after this many sound packets.
     #[cfg(test)]
     fail_after_packets: Option<u32>,
-}
-
-/// Whether a frame at `pts` (media ns) is kept for a recording of `fps` frames a second, the next one due at `next_due`
-/// (moved on a frame's length when it is, on a fixed grid, so a 30 fps source at 25 keeps five frames in six; from the
-/// frame itself when the source fell behind): a frame up to a tenth of a frame early still counts as on time, so a
-/// source at exactly the rate keeps every frame.
-fn keep_at_rate(next_due: &mut Option<u64>, pts: u64, fps: u32) -> bool {
-    let interval = 1_000_000_000 / u64::from(fps.max(1));
-    if next_due.is_some_and(|due| pts + interval / 10 < due) {
-        return false;
-    }
-    let due = next_due.unwrap_or(pts);
-    *next_due = Some(if pts > due + interval { pts + interval } else { due + interval });
-    true
 }
 
 /// The media time now, None while paused.
@@ -1436,7 +1426,7 @@ impl Recorder {
                 last_key_pts: None,
                 pauses: vpauses,
                 after_pause: false,
-                next_due: None,
+                rate: cast_core::rate::Rate::new(options.fps),
             };
             Ok((Box::new(st) as Box<dyn VideoSink>, modifiers))
         })
@@ -1743,7 +1733,7 @@ mod tests {
             last_key_pts: None,
             pauses,
             after_pause: false,
-            next_due: None,
+            rate: cast_core::rate::Rate::new(30),
         };
         (st, rx)
     }
@@ -1888,22 +1878,37 @@ mod tests {
         assert_eq!(KEYFRAME_NS, 2_000_000_000);
     }
 
-    /// The recording's rate holds whatever the source sends (round 30: a 30 fps source in a "10 fps" recording gave 299
-    /// frames in 10.5 s): a 30 fps source at 10 keeps one in three, at 25 five in six, at 30 keeps them all (even a
-    /// little early or late), a jittery 60 fps one at 30 keeps half, a source slower than the rate keeps everything.
+    /// The video sink keeps the recording's rate (round 30: a 30 fps source in a "10 fps" recording gave 299 frames in
+    /// 10.5 s) and the last state of a change (round 31: a frame 10 ms after another, then a still screen, never went
+    /// in): an early frame is held back, the capture told when to hand it again, and handed again it goes in at that
+    /// time; a 60 fps source at 30 gives 30 frames a second.
     #[test]
-    fn frames_above_the_rate_are_left_out() {
-        let kept = |fps: u32, times: &[u64]| {
-            let mut due = None;
-            times.iter().filter(|t| keep_at_rate(&mut due, **t, fps)).count()
+    fn the_video_sink_keeps_the_rate_and_the_last_change() {
+        const S: u64 = 1_000_000_000;
+        let (mut st, rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
+        let px = [0u8; 16];
+        let frame = VideoFrame::Shm(cast_core::ShmFrame { width: 2, height: 2, stride: 8, fourcc: fourcc::XRGB8888, data: &px });
+        let pts = |rx: &Receiver<MuxMsg>| {
+            rx.try_iter().filter_map(|m| if let MuxMsg::Video { pts_ns, .. } = m { Some(pts_ns) } else { None }).collect::<Vec<_>>()
         };
-        let at = |n: u64, per_s: u64, jitter: u64| (0..n).map(|i| i * 1_000_000_000 / per_s + (i % 3) * jitter).collect::<Vec<_>>();
-        assert_eq!(kept(10, &at(300, 30, 0)), 100);
-        assert_eq!(kept(30, &at(300, 30, 0)), 300);
-        assert_eq!(kept(30, &at(300, 30, 1_000_000)), 300);
-        assert!((148..=152).contains(&kept(30, &at(300, 60, 500_000))), "{}", kept(30, &at(300, 60, 500_000)));
-        assert_eq!(kept(60, &at(50, 5, 0)), 50);
-        assert!((248..=252).contains(&kept(25, &at(300, 30, 0))), "{}", kept(25, &at(300, 30, 0)));
+        // (the clock's origin at 1 s: a frame received at 2 s is at 1 s of media)
+        assert_eq!(st.frame(&frame, 2 * S), None, "the first goes in");
+        let again = st.frame(&frame, 2 * S + 10_000_000).expect("10 ms later: held back");
+        assert!((2 * S + 10_000_000..2 * S + 34_000_000).contains(&again), "handed again within a frame: {again}");
+        assert_eq!(pts(&rx), [S], "held: not encoded yet");
+        assert_eq!(st.frame(&frame, again), None, "handed again, it goes in");
+        assert_eq!(pts(&rx), [again - S], "at its time");
+        // a 60 fps source for 2 s: 60 frames (each early one held back, then a newer one comes first)
+        let from = 3 * S;
+        let mut held = 0;
+        for k in 0..120 {
+            if st.frame(&frame, from + k * S / 60).is_some() {
+                held += 1;
+            }
+        }
+        let got = pts(&rx);
+        assert!((59..=61).contains(&got.len()), "{} frames in 2 s at 30 fps", got.len());
+        assert!((59..=61).contains(&held), "{held} held back");
     }
 
     #[test]

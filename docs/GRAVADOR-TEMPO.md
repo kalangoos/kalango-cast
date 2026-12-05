@@ -56,10 +56,11 @@ que o `fdatasync` já confirmou.
 Uma fonte pode mandar mais quadros que a taxa da gravação (60 q/s para 30), ou mandar por dano (o niri só manda quando
 a tela muda). A taxa escolhe:
 
-- uma **grade fixa** de intervalo I = 1/taxa, presa ao primeiro quadro; um quadro entra se chega até 30% de I antes do
-  seu lugar (oscilação de até 25% nunca perde quadro de uma fonte na taxa ou abaixo dela); o próximo lugar é o maior
-  entre o lugar + I e o quadro + 0,7 I (um quadro atrasado não abre espaço para uma rajada; uma fonte que parou e volta
-  recomeça a grade);
-- um quadro **adiantado não é jogado fora**: fica **retido** (o buffer não volta ao compositor) até o seu lugar; se
-  outro chega antes, o mais novo toma o lugar dele; no lugar, o retido entra com o tempo do lugar. Assim **o último
-  estado de uma mudança sempre entra**, no máximo um intervalo depois (uma tecla, um slide, e a tela parada em seguida).
+- o **lugar** de cada quadro é um intervalo I = 1/taxa depois do lugar do anterior que entrou (ou depois dele mesmo, se
+  veio mais tarde: uma fonte que parou e volta recomeça onde está); um quadro entra se chega até 0,6 I antes do seu
+  lugar (o algoritmo GCRA: na média nunca mais que a taxa, e no máximo um quadro a mais numa rajada). Uma fonte na taxa
+  ou abaixo dela, cada quadro fora do seu tempo até 30% de I para qualquer lado, não perde nenhum;
+- um quadro **mais adiantado que isso não é jogado fora**: fica **retido** (o buffer não volta ao compositor) e é
+  entregue de novo quando pode entrar, mais ¼ de I (um quadro que chega na hora, um pouco atrasado, fica no lugar
+  dele); se outro chega antes, o mais novo fica no lugar dele. Assim **o último estado de uma mudança sempre entra**, no
+  máximo 1,3 I depois (uma tecla, um slide, e a tela parada em seguida).
