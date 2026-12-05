@@ -108,7 +108,11 @@ simulado) e confere cada invariante.
      com o nome ocupado (dois clipes no mesmo segundo), vai para "(2)", "(3)"…, nunca por cima de nada; cada nome é
      reservado na memória do serviço antes de tentado no disco (mesmo o de um clipe que nem chegou a criar o arquivo),
      então nunca dois clipes em andamento vão pelo mesmo nome; os nomes de um clipe voltam a ficar livres quando ele
-     acaba (o arquivo dele, se ficou, segura o seu no disco), e o id é o que nomeia cada um no que se diz dele. **Um clipe é nomeado por um id**
+     acaba (o arquivo dele, se ficou, segura o seu no disco), e o id é o que nomeia cada um no que se diz dele. Os ids
+     nunca se repetem entre um serviço e o seguinte (rodada 38: cada serviço contava do 0, e a janela tomava o clipe
+     novo pelo de um serviço anterior): começam por um número do processo, aleatório, acima dos primeiros 32 bits
+     (abaixo de 2^53, exato em qualquer JSON); a janela também esquece o que um serviço disse dos clipes quando ele vai
+     embora; e a resposta de erro do `record.replay` traz o id do clipe (`data.id`), o mesmo do `replay_failed`. **Um clipe é nomeado por um id**
      que o serviço dá na resposta do `record.replay` e repete em tudo o que diz dele: em `finishing` (com `clip: true`),
      em `replay_saved`/`replay_failed` e na lista `clips` do status; o caminho é só onde ele está, ou vai estar, naquele
      momento (rodada 37: renomeado no caminho, "(2)", ele era seguido pelo nome da resposta e a janela nunca mais o

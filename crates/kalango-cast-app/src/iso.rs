@@ -53,9 +53,16 @@ pub struct Clip {
 }
 
 /// Saves the replay buffer as a clip (blocking: for a worker thread); the clip, or why not.
-pub fn save_replay() -> Result<Clip, String> {
-    let socket = crate::client::default_socket().ok_or_else(|| tr("not connected to the service").to_string())?;
-    let v = crate::client::call(&socket, "record.replay", json!({}), std::time::Duration::from_secs(60)).map_err(|e| e.message())?;
+/// (Not saved: the clip's id when the service gave it one, and why.)
+pub fn save_replay() -> Result<Clip, (Option<u64>, String)> {
+    let socket = crate::client::default_socket().ok_or_else(|| (None, tr("not connected to the service").to_string()))?;
+    let v = crate::client::call(&socket, "record.replay", json!({}), std::time::Duration::from_secs(60)).map_err(|e| {
+        let id = match &e {
+            crate::client::CallError::Rpc { clip, .. } => *clip,
+            _ => None,
+        };
+        (id, e.message())
+    })?;
     Ok(clip_of(&v))
 }
 

@@ -385,7 +385,7 @@ pub enum Msg {
     /// A clip of the replay buffer was asked (the card's button, or F9: the same button).
     ClipAsked,
     /// What the service answered to it: the clip (done, or still being finished on disk), or why not.
-    ClipAnswered(Result<crate::iso::Clip, String>),
+    ClipAnswered(Result<crate::iso::Clip, (Option<u64>, String)>),
     /// How a clip ended, in the service's word (its event, or its status): which (its id; an older service gives none,
     /// then its path names it), where it went, saved (its length), or why not.
     ClipEnded {
@@ -818,6 +818,10 @@ impl Model {
             self.silent = None;
             self.silent_polls = 0;
         }
+        // the service went away: what it said of its clips is of no use with the next one (its ids are its own: round 38)
+        if matches!(msg, Msg::ServiceExited(_) | Msg::DaemonUnavailable(_)) {
+            self.clips_ended.clear();
+        }
         let effects = self.apply(msg);
         self.forget_hidden_dialog();
         // nothing records: nothing to say of what it captures
@@ -1194,7 +1198,11 @@ impl Model {
                             return vec![Effect::FollowClip { id, path }];
                         }
                     }
-                    Err(why) => {
+                    Err((id, why)) => {
+                        // (its end, as the service will tell it too: known as this one's when it comes)
+                        if id.is_some() {
+                            self.clips_ended.push((id, String::new(), Err(why.clone())));
+                        }
                         let text = trf("Not saved: {why}", &[("why", why)]);
                         self.clip_note = Some(text.clone());
                         self.notice = Some(text);
@@ -1459,7 +1467,7 @@ mod tests {
         assert_eq!(m.clip_note, Some(unknown));
         // refused
         m.update(Msg::ClipAsked);
-        m.update(Msg::ClipAnswered(Err("No recording is running".into())));
+        m.update(Msg::ClipAnswered(Err((None, "No recording is running".into()))));
         assert_eq!(m.clip_note, Some(trf("Not saved: {why}", &[("why", "No recording is running".to_string())])));
     }
 
@@ -1493,6 +1501,32 @@ mod tests {
         m.update(Msg::ClipUnknown { id: Some(10), path: "/v/c.mp4".into() });
         let unknown = trf("Not known whether the clip was saved: the service ended before saying ({path})", &[("path", "/v/c.mp4".to_string())]);
         assert_eq!(m.clip_note, Some(unknown));
+    }
+
+    /// The clips of a service that went away are never taken for the next one's (round 38: each service counted its ids
+    /// from 0, and the window said "Saved" of a new clip, finishing, because an earlier service's clip of that id was
+    /// saved): what a service said of its clips goes with it; a refused clip's id is known as refused.
+    #[test]
+    fn an_earlier_services_clips_are_never_a_new_ones() {
+        let mut m = Model::default();
+        let asked = |id: u64, p: &str| Msg::ClipAnswered(Ok(Clip { id: Some(id), path: p.into(), finishing: true, duration_s: None }));
+        // the first service: clip 2, saved
+        m.update(Msg::ClipAsked);
+        m.update(Msg::ClipAnswered(Ok(Clip { id: Some(2), path: "/v/a · replay 00-00-08.mp4".into(), finishing: false, duration_s: Some(8.0) })));
+        m.update(Msg::ClipEnded { id: Some(2), path: "/v/a · replay 00-00-08.mp4".into(), said: Ok(Some(8.0)) });
+        // it goes; the next one's clip 2 is being finished: followed, never said saved from the first one's word
+        m.update(Msg::ServiceExited("signal 9".into()));
+        m.update(Msg::ClipAsked);
+        assert_eq!(
+            m.update(asked(2, "/v/b · replay 00-00-09.mp4")),
+            vec![Effect::FollowClip { id: Some(2), path: "/v/b · replay 00-00-09.mp4".into() }]
+        );
+        m.update(Msg::ClipEnded { id: Some(2), path: "/v/b · replay 00-00-09 · incompleta.mp4".into(), said: Err("EIO".into()) });
+        assert!(m.clip_note.as_deref().is_some_and(|n| n.contains("00-00-09") && !n.contains("00-00-08")), "{:?}", m.clip_note);
+        // refused with its id: its end is known as this one's
+        m.update(Msg::ClipAsked);
+        m.update(Msg::ClipAnswered(Err((Some(7), "Disco cheio".into()))));
+        assert!(m.clips_ended.iter().any(|(i, _, said)| *i == Some(7) && said.is_err()));
     }
 
     /// "Allow" pressed on the request the dialog shows, once it could be pressed.

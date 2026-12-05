@@ -604,7 +604,9 @@ impl App {
                     }
                     let msg = match client::call(&socket, "record.start", params, Duration::from_secs(40)) {
                         Ok(status) => Msg::Started { at: Instant::now(), status },
-                        Err(CallError::Rpc { code, message, request_id, expires_in }) => Msg::StartFailed { code, message, request_id, expires_in },
+                        Err(CallError::Rpc { code, message, request_id, expires_in, .. }) => {
+                            Msg::StartFailed { code, message, request_id, expires_in }
+                        }
                         Err(CallError::Transport(m)) => {
                             let _ = tx.send_blocking(Msg::DaemonUnavailable(m.clone()));
                             return;

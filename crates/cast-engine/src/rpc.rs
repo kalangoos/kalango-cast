@@ -85,6 +85,32 @@ const DENY_MAX: Duration = Duration::from_secs(600);
 /// moves them into the error's `data`.
 const ID_MARK: char = '\u{0}';
 
+/// Separates the message and the clip's id inside a `record.replay` error until `handle_from` moves the id into the
+/// error's `data` (so a later `replay_failed` of it is known to whoever asked).
+const CLIP_MARK: char = '\u{1}';
+
+/// Where this daemon's ids begin: a number of this process, random, in the bits above the first 32, and which daemon of
+/// the process it is. A window that keeps what an earlier daemon said of its clips never takes this one's for them
+/// (round 38: every daemon counted from 0, and the first clip of each was always 2). Under 2^53 (exact in any JSON).
+fn instance_base() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static DAEMONS: AtomicU64 = AtomicU64::new(0);
+    let seed = *SEED.get_or_init(|| {
+        let mut b = [0u8; 8];
+        // SAFETY: getrandom fills `b` (8 bytes) and nothing else.
+        let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+        if got == b.len() as isize {
+            u64::from_ne_bytes(b)
+        } else {
+            // (no random number: the time and the pid, different enough for a window's earlier daemon)
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+            now ^ (u64::from(std::process::id()) << 20)
+        }
+    });
+    let n = DAEMONS.fetch_add(1, Ordering::Relaxed);
+    (seed.wrapping_add(n) & 0x1f_ffff) << 32
+}
+
 /// The error code of `record.start` when the person has not approved.
 pub const CONSENT_REQUIRED: i64 = -32001;
 
@@ -1006,7 +1032,7 @@ impl Default for Core {
             handler_set: std::sync::Condvar::new(),
             handler_only: AtomicBool::new(false),
             hook: None,
-            next_id: AtomicU64::new(0),
+            next_id: AtomicU64::new(instance_base()),
             shutting_down: AtomicBool::new(false),
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
@@ -2160,6 +2186,11 @@ impl Daemon {
                 let data = json!({"request_id": request_id, "ttl_s": ttl_s});
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": CONSENT_REQUIRED, "message": message, "data": data}})
             }
+            Err((code, msg)) if msg.contains(CLIP_MARK) => {
+                let (message, clip) = msg.split_once(CLIP_MARK).unwrap_or_default();
+                let data = json!({"id": clip.parse::<u64>().ok()});
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}})
+            }
             Err((code, msg)) => error(&id, code, msg),
         };
         plainly(&mut reply);
@@ -2734,7 +2765,8 @@ impl Daemon {
                     Some(Ok((summary, at))) => {
                         Ok(json!({"id": id, "path": at.path, "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
                     }
-                    Some(Err(e)) => Err(app(e)),
+                    // (its id with the reason: the `replay_failed` of it is known as this answer's)
+                    Some(Err(e)) => Err(app(format!("{e}{CLIP_MARK}{id}"))),
                     // still being written: where it goes (made by now, or the name it is to have)
                     None => Ok(json!({"id": id, "path": self.core.finishing_path(id).unwrap_or(meant), "finishing": true})),
                 }
@@ -3929,6 +3961,38 @@ mod tests {
         drop(log);
         // ended: their names are free again (round 37: the set only grew); the files keep them taken on disk
         assert!(lock(&d.core.clip_names).is_empty(), "{:?}", lock(&d.core.clip_names));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clip ids are never the same in two daemons (round 38: each counted from 0, the first clip of each was 2, and the
+    /// window took a new daemon's clip for the earlier one's, saved): two daemons, one clip each, two ids (exact in any
+    /// JSON); a clip that fails names its id in the error reply, and its `replay_failed` the same.
+    #[test]
+    fn clip_ids_are_never_the_same_in_two_daemons() {
+        let dir = cast_core::testing::path("cast-rpc-two-daemons");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids: Vec<u64> = (0..2)
+            .map(|_| {
+                let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(a_replay(&dir)), ..Fake::default() };
+                let (d, _log, _out) = daemon_of(vec![fake]);
+                assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+                let r = call(&d, "record.replay", json!({}));
+                r["result"]["id"].as_u64().unwrap_or_else(|| panic!("{r}"))
+            })
+            .collect();
+        assert_ne!(ids[0], ids[1], "{ids:?}");
+        assert!(ids.iter().all(|id| *id < 1 << 53), "{ids:?}");
+        // a clip that fails: its id in the error reply, and in its event
+        let gone = dir.join("not-there");
+        let (config, samples, _) = a_replay(&gone);
+        let fake = Fake { path: gone.join("a.mp4").display().to_string(), replay: Some((config, samples, gone.join("c.mp4"))), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&gone.join("a.mp4"))).get("result").is_some());
+        let r = call(&d, "record.replay", json!({}));
+        let id = r["error"]["data"]["id"].as_u64().unwrap_or_else(|| panic!("{r}"));
+        assert!(!r["error"]["message"].as_str().unwrap().contains('\u{1}'), "{r}");
+        assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplayFailed { clip, .. } if *clip == id)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
