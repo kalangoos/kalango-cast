@@ -765,7 +765,23 @@ E o limite de 10 dB era frágil: pedaços aumentados 9,6 a 10,2 dB trocavam de l
   legendava fica, e as inventadas através da parede que ela legendava, não.
 
 Medido no harness contra a base e a rodada 21: legendas certas de microfones longe 287 → 259 → 287, da sala de 0,8 s
-137 → 111 → 137; inventadas através da parede 108 → 96 → 93.
+137 → 111 → 137; inventadas através da parede 108 → 96 → 93. Em todos os corpora (108 conjuntos; os que puderam ser
+refeitos — os antigos, os das rodadas 17/18, os harness das rodadas 21 e 22, 36 conjuntos — com as medidas do portão
+gravadas de novo; nos outros, sem medida, nada é abafado), contra a base: legendas de fala 12 188 → 12 186 (as duas
+erradas da rodada 20, abaixo), de som 681 → 661; a rodada 21 dava 12 073. Os microfones longe e a sala reverberante
+do crítico (`corp-w`, `corp-wd`) voltam todos; os dois pedaços de reprodução dele (`repro/`) não são abafados
+(inclinação −13 e −10 dB) e, com o modelo de verdade, dão "Obrigado, mãe." e "Obrigado a todos.".
+
+O que não deu (fora do critério, medido): derrubar toda resposta de um pedaço abafado — também as frases inteiras que o
+modelo inventa através da parede ("Este é o meu nome.", "He sees everything from the window.", e uma vulgar em
+espanhol) — tiraria 286 legendas de som, mas também 9 legendas de fala de verdade; só com mais de 35% da fala
+insegura, 50 de som e 6 de fala. As de fala que caíam são de pedaços de fala de verdade que o portão vê como
+abafados (12 de 5 115 nos corpora refeitos: fala a −45/−55 dBFS do r10, um trecho de podcast do r9, fala sobre outro
+som do h9, dois pedaços cortados do 17º crítico): neles a banda das consoantes não sobe — fica até abaixo do chão, que
+tem algo agudo que não é fala. Nenhuma dessas respostas era uma frase de sons com uma palavra a mais, e nada se perde
+com a regra como ficou; mas a regra de derrubar tudo não entra. Nos logs, o ganho e as medidas das bandas são gravados
+por inteiro (o replay arredondava o ganho a uma casa: um "perdido" falso exatamente em 10,0; hoje o ganho não decide
+nada).
 
 ### Limites conhecidos do detector e das regras (medidos da rodada 11 à 22)
 
@@ -786,6 +802,11 @@ Medido no harness contra a base e a rodada 21: legendas certas de microfones lon
 - **Uma frase de sons sozinha sobre música** (rodada 21): é julgada sobre o vão da voz, que a música estica — não vira
   legenda, como na base. Medi-la sobre a fala traria 17 frases de sons abafadas inventadas (a rampa de 250 ms cobre a
   pequena diferença entre fala e voz delas).
+- **Fala de verdade vista como abafada** (rodada 22): 12 de 5 115 pedaços de fala nos corpora refeitos — fala muito
+  baixa (−45 a −55 dBFS), fala sobre um som mais agudo, pedaços cortados: a banda das consoantes não sobe acima do
+  chão (sobe menos que zero: o chão tem algo agudo). Só a frase de sons com uma palavra a mais é julgada diferente
+  num pedaço abafado, e nenhum desses tinha uma; as frases inteiras inventadas através da parede continuam passando
+  quando as duas respostas concordam (como na base).
 - **Através de uma parede, mas com o ruído da sala enchendo a banda das consoantes** (rodada 22): a −40 dBFS, com o
   ruído da sala a −64/−68, a fala abafada já não fica 22 dB abaixo nos passos de fala; 31 de 300 pedaços abafados do
   harness não são vistos como abafados (todos a −36 ou −40 dBFS) — a frase de sons com uma palavra a mais deles é uma
