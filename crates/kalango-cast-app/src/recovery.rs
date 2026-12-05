@@ -262,45 +262,72 @@ fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
     }
 }
 
-/// The footer of a card: what happened to each kind of file there is (finished, set aside, empty and left there,
-/// left as it was), composed only from what was done to them (round 32: "were moved" said of an empty file left there),
-/// and how long what went to the keep folder stays there, only when something went there.
+/// What happened to a file, as the footer groups them: each group's sentence names its files, and only them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    /// Finished (its index written again).
+    Finished,
+    /// Set aside: moved to the keep folder (nothing recorded in it).
+    Moved,
+    /// Empty (0 bytes), left where it is.
+    Empty,
+    /// Left as it was (not finished, or not readable): its row says why.
+    Left,
+}
+
+impl Found {
+    fn group(&self) -> Group {
+        match (&self.nothing, &self.result) {
+            (Some(Nothing::SetAside(_)), _) => Group::Moved,
+            (Some(Nothing::Empty), _) => Group::Empty,
+            (Some(Nothing::Unreadable(_)), _) | (None, Err(_)) => Group::Left,
+            (None, Ok(_)) => Group::Finished,
+        }
+    }
+}
+
+/// The most file names one sentence lists (the rest are counted).
+const NAMES_MAX: usize = 6;
+
+/// The names of the files of `group`, for its sentence (None if there are none).
+fn names_of(found: &[Found], group: Group) -> Option<String> {
+    let names: Vec<String> = found.iter().filter(|f| f.group() == group).map(|f| file_name(&f.path)).collect();
+    match names.len() {
+        0 => None,
+        n if n <= NAMES_MAX => Some(names.join(", ")),
+        n => Some(trf("{names} and {n} more", &[("names", names[..NAMES_MAX].join(", ")), ("n", (n - NAMES_MAX).to_string())])),
+    }
+}
+
+/// The footer of a card: one sentence per group of files there is, naming exactly the files it is true of (round 33:
+/// "the ones in which nothing was recorded were moved" also said of an empty file left where it was), and how long
+/// what went to the keep folder stays there, only when something went there.
 fn footer(found: &[Found], kept_for: recover::KeptFor) -> String {
-    let finished = found.iter().filter(|f| f.finished()).count();
-    let set_aside = found.iter().any(|f| matches!(f.nothing, Some(Nothing::SetAside(_))));
-    let empty = found.iter().any(|f| matches!(f.nothing, Some(Nothing::Empty)));
-    let left = found.iter().any(|f| !f.finished() && !matches!(f.nothing, Some(Nothing::SetAside(_) | Nothing::Empty)));
+    let dir = || ("dir", KEEP_DIR.to_string());
+    let mut parts = Vec::new();
+    if let Some(names) = names_of(found, Group::Finished) {
+        parts.push(trf("Finished (the index was written again, nothing re-encoded): {names}.", &[("names", names)]));
+    }
+    if let Some(names) = names_of(found, Group::Moved) {
+        parts.push(trf("Moved to “{dir}” (nothing was recorded in them): {names}.", &[dir(), ("names", names)]));
+    }
+    if let Some(names) = names_of(found, Group::Empty) {
+        parts.push(trf("Left where they are, empty (0 bytes; kalango-cast recover sets them aside): {names}.", &[("names", names)]));
+    }
+    if let Some(names) = names_of(found, Group::Left) {
+        parts.push(trf("Left as they were (each one says why): {names}.", &[("names", names)]));
+    }
     // what went to the keep folder: files set aside, the torn tails of the files finished
-    let kept = set_aside || found.iter().any(|f| f.finished() && f.result.as_ref().is_ok_and(|r| r.kept.is_some()));
-    let dir = [("dir", KEEP_DIR.to_string())];
-    if finished == 0 && !set_aside {
-        return tr("Nothing was changed in these files: each one says why it was not recovered.").to_string();
-    }
-    let mut parts = vec![if finished == found.len() {
-        tr("The files are already finished (the index was written again, nothing re-encoded).").to_string()
-    } else if finished > 0 {
-        tr("The recovered files are already finished (the index was written again, nothing re-encoded).").to_string()
-    } else {
-        tr("No recording was finished.").to_string()
-    }];
-    if set_aside {
-        parts.push(trf("The ones in which nothing was recorded were moved to “{dir}”.", &dir));
-    }
-    if empty {
-        parts.push(tr("The empty ones (0 bytes) were left where they are (kalango-cast recover sets them aside).").to_string());
-    }
-    if left {
-        parts.push(tr("The others were left as they are: each one says why.").to_string());
-    }
+    let kept = found.iter().any(|f| f.group() == Group::Moved || f.result.as_ref().is_ok_and(|r| r.kept.is_some()));
     if kept {
         // as long as it does stay: a disk whose ages cannot be told, a clock not set yet (round 32: "7 days" said there)
         parts.push(match kept_for {
-            recover::KeptFor::Week => trf("What went to “{dir}” stays there for 7 days.", &dir),
+            recover::KeptFor::Week => trf("What went to “{dir}” stays there for 7 days.", &[dir()]),
             recover::KeptFor::OnceTheClockIsSet => {
-                trf("What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).", &dir)
+                trf("What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).", &[dir()])
             }
             recover::KeptFor::ByHand => {
-                trf("What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).", &dir)
+                trf("What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).", &[dir()])
             }
         });
     }
@@ -340,22 +367,8 @@ fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
     l
 }
 
-fn row(f: &Found) -> gtk::Box {
-    let r = hbox(12);
-    r.add_css_class("recover-row");
-    let tile = hbox(0);
-    tile.set_size_request(24, 24);
-    tile.set_valign(gtk::Align::Center);
-    tile.append(&icon("video", 24, &["accent-fg"]));
-    r.append(&tile);
-    let col = vbox(2);
-    col.set_valign(gtk::Align::Center);
-    col.set_hexpand(true);
-    let name = label(&file_name(&f.path), &["t12", "medium"]);
-    name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    name.set_max_width_chars(1);
-    name.set_hexpand(true);
-    col.append(&name);
+/// What a file's row says of it, and whether it went well.
+fn row_text(f: &Found) -> (String, bool) {
     let (sub, ok) = match (&f.nothing, &f.result) {
         (Some(Nothing::SetAside(moved)), _) => (
             trf(
@@ -388,6 +401,26 @@ fn row(f: &Found) -> gtk::Box {
     };
     // (a video recording in which no picture reached the disk plays only its sound: said)
     let sub = if f.result.as_ref().is_ok_and(|r| r.sound_only) { format!("{sub}{}", tr(" · sound only: no picture reached the disk")) } else { sub };
+    (sub, ok)
+}
+
+fn row(f: &Found) -> gtk::Box {
+    let r = hbox(12);
+    r.add_css_class("recover-row");
+    let tile = hbox(0);
+    tile.set_size_request(24, 24);
+    tile.set_valign(gtk::Align::Center);
+    tile.append(&icon("video", 24, &["accent-fg"]));
+    r.append(&tile);
+    let col = vbox(2);
+    col.set_valign(gtk::Align::Center);
+    col.set_hexpand(true);
+    let name = label(&file_name(&f.path), &["t12", "medium"]);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    name.set_max_width_chars(1);
+    name.set_hexpand(true);
+    col.append(&name);
+    let (sub, ok) = row_text(f);
     col.append(&label(&sub, &["t11", "muted"]));
     r.append(&col);
     let badge = hbox(6);
@@ -1039,61 +1072,119 @@ mod tests {
         assert_eq!(Outcome::of(&[refused(), f(Err("x".into()), Some(Nothing::Unreadable("x".into())))]), Outcome::NothingRecovered);
     }
 
-    /// The footer says what happened to each kind of file there is, whatever the mix: every combination of the outcomes
-    /// a file can have (finished, finished with its torn tail kept, set aside, empty and left there, unreadable, refused)
-    /// gets exactly the sentences of the kinds in it, and "stays there for 7 days" only when something went to the keep
-    /// folder (round 31: "the others were left as they are" with one moved; round 32: "were moved" with an empty file
-    /// left there).
-    #[test]
-    fn the_footer_says_what_happened_to_each_file() {
-        let f = |result: Result<Recovered, String>, nothing: Option<Nothing>| Found { path: PathBuf::from("a.mp4"), when: 0, result, nothing };
-        let kinds: [Found; 6] = [
-            f(Ok(Recovered { duration_s: 3.0, cut_bytes: 0, kept: None, sound_only: false }), None),
-            f(Ok(Recovered { duration_s: 3.0, cut_bytes: 9, kept: Some(PathBuf::from(".recuperação/b.mp4.cauda")), sound_only: false }), None),
-            f(Err(String::new()), Some(Nothing::SetAside(PathBuf::from(".recuperação/curta.mp4.vazio")))),
-            f(Err(String::new()), Some(Nothing::Empty)),
-            f(Err("x".into()), Some(Nothing::Unreadable("x".into()))),
-            f(Err("no".into()), None),
-        ];
-        let dir = [("dir", KEEP_DIR.to_string())];
-        let all = tr("The files are already finished (the index was written again, nothing re-encoded).");
-        let some = tr("The recovered files are already finished (the index was written again, nothing re-encoded).");
-        let none = tr("No recording was finished.");
-        let unchanged = tr("Nothing was changed in these files: each one says why it was not recovered.");
-        let moved = trf("The ones in which nothing was recorded were moved to “{dir}”.", &dir);
-        let empties = tr("The empty ones (0 bytes) were left where they are (kalango-cast recover sets them aside).");
-        let left = tr("The others were left as they are: each one says why.");
-        let stays = trf("What went to “{dir}” stays there for 7 days.", &dir);
-        for mask in 1u32..(1 << kinds.len()) {
-            let found: Vec<Found> = (0..kinds.len()).filter(|k| mask & (1 << k) != 0).map(|k| kinds[k].clone()).collect();
-            let has = |k: usize| mask & (1 << k) != 0;
-            let finished = has(0) || has(1);
-            let changed = finished || has(2);
-            let t = footer(&found, recover::KeptFor::Week);
-            let says = |s: &str| t.contains(s);
-            if !changed {
-                assert_eq!(t, unchanged, "kinds {mask:06b}");
-                continue;
+    /// The claims of a footer: for each group sentence, the names it lists (None: no such sentence).
+    fn claims(footer_text: &str) -> Vec<(Group, Vec<String>)> {
+        let label = |key: &str, dir: bool| {
+            let mut args = vec![("names", "\u{1}".to_string())];
+            if dir {
+                args.push(("dir", KEEP_DIR.to_string()));
             }
-            let only_finished = !(has(2) || has(3) || has(4) || has(5));
-            assert_eq!(says(all), only_finished, "kinds {mask:06b}: {t}");
-            assert_eq!(says(some), finished && !only_finished, "kinds {mask:06b}: {t}");
-            assert_eq!(says(none), !finished, "kinds {mask:06b}: {t}");
-            assert!(!says(unchanged), "kinds {mask:06b}: {t}");
-            assert_eq!(says(&moved), has(2), "kinds {mask:06b}: {t}");
-            assert_eq!(says(empties), has(3), "kinds {mask:06b}: {t}");
-            assert_eq!(says(left), has(4) || has(5), "kinds {mask:06b}: {t}");
-            assert_eq!(says(&stays), has(1) || has(2), "kinds {mask:06b}: {t}");
-            // and how long it stays, as it does on that disk with that clock
-            let clock = footer(&found, recover::KeptFor::OnceTheClockIsSet);
-            let by_hand = footer(&found, recover::KeptFor::ByHand);
-            let later = trf("What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).", &dir);
-            let hand = trf("What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).", &dir);
-            assert_eq!(clock.contains(&later), has(1) || has(2), "kinds {mask:06b}: {clock}");
-            assert_eq!(by_hand.contains(&hand), has(1) || has(2), "kinds {mask:06b}: {by_hand}");
-            assert!(!clock.contains(&stays) && !by_hand.contains(&stays), "kinds {mask:06b}: no week where it is not one");
+            trf(key, &args).split('\u{1}').next().unwrap().to_string()
+        };
+        let labels = [
+            (Group::Finished, label("Finished (the index was written again, nothing re-encoded): {names}.", false)),
+            (Group::Moved, label("Moved to “{dir}” (nothing was recorded in them): {names}.", true)),
+            (Group::Empty, label("Left where they are, empty (0 bytes; kalango-cast recover sets them aside): {names}.", false)),
+            (Group::Left, label("Left as they were (each one says why): {names}.", false)),
+        ];
+        let mut found: Vec<(usize, Group, usize)> =
+            labels.iter().filter_map(|(g, l)| footer_text.find(l.as_str()).map(|at| (at, *g, at + l.len()))).collect();
+        found.sort_by_key(|f| f.0);
+        let mut out = Vec::new();
+        for (k, (_, group, from)) in found.iter().enumerate() {
+            // the names run until the sentence's end: the next group sentence, or the keep folder's
+            let until = found.get(k + 1).map_or_else(|| footer_text[*from..].find(". ").map_or(footer_text.len(), |e| from + e), |n| n.0);
+            let list = footer_text[*from..until].trim().trim_end_matches('.');
+            out.push((*group, list.split(", ").map(str::to_string).collect()));
         }
-        // the disk and the clock decide it
+        out
+    }
+
+    /// Every sentence of the footer is true of exactly the files it names, for every mix of outcomes (one, two or none
+    /// of each: finished, finished with its torn tail kept, set aside, empty and left there, unreadable, refused): each
+    /// file is named once, in the sentence of what happened to it, and its row says the same thing; the keep folder's
+    /// sentence comes only when something went there (round 33: "the ones in which nothing was recorded were moved"
+    /// with an empty file left where it was; round 32's test checked a phrase, not who it was about).
+    #[test]
+    fn every_footer_sentence_is_true_of_exactly_the_files_it_names() {
+        let ok = |kept: bool| {
+            Ok(Recovered {
+                duration_s: 3.0,
+                cut_bytes: if kept { 9 } else { 0 },
+                kept: kept.then(|| PathBuf::from(".recuperação/x.cauda")),
+                sound_only: false,
+            })
+        };
+        let make = |kind: usize, n: usize| {
+            let path = PathBuf::from(format!("k{kind}-{n}.mp4"));
+            let (result, nothing) = match kind {
+                0 => (ok(false), None),
+                1 => (ok(true), None),
+                2 => (Err(String::new()), Some(Nothing::SetAside(PathBuf::from(format!(".recuperação/k2-{n}.mp4.vazio"))))),
+                3 => (Err(String::new()), Some(Nothing::Empty)),
+                4 => (Err("x".into()), Some(Nothing::Unreadable("x".into()))),
+                _ => (Err("nada que toque foi gravado nele".into()), None),
+            };
+            Found { path, when: 0, result, nothing }
+        };
+        let moved_prefix =
+            tr("Nothing was recorded in it (it stopped before its first piece): moved to {path}").split("{path}").next().unwrap().to_string();
+        let empty_row = tr("Empty: nothing was recorded in it (left there; kalango-cast recover sets it aside)").to_string();
+        let refused_prefix = tr("Could not be finished: {why}").split("{why}").next().unwrap().to_string();
+        let unreadable_prefix = tr("Could not be read ({why}): left as it is; whose it is is not known").split("{why}").next().unwrap().to_string();
+        let mut mixes = 0;
+        for code in 1..3usize.pow(6) {
+            let counts: Vec<usize> = (0..6).map(|k| code / 3usize.pow(k as u32) % 3).collect();
+            let found: Vec<Found> = (0..6).flat_map(|k| (0..counts[k]).map(move |n| (k, n))).map(|(k, n)| make(k, n)).collect();
+            let text = footer(&found, recover::KeptFor::Week);
+            let claims = claims(&text);
+            // each file named once, in its own group's sentence
+            for f in &found {
+                let name = file_name(&f.path);
+                let named: Vec<Group> = claims.iter().filter(|(_, names)| names.contains(&name)).map(|(g, _)| *g).collect();
+                assert_eq!(named, [f.group()], "{name} in {counts:?}: {text}");
+                // and its row says the same of it
+                let (row, row_ok) = row_text(f);
+                match f.group() {
+                    Group::Finished => assert!(row_ok, "{row}"),
+                    Group::Moved => assert!(row.starts_with(&moved_prefix) && row_ok, "{row}"),
+                    Group::Empty => assert_eq!(row, empty_row),
+                    Group::Left => assert!(!row_ok && (row.starts_with(&refused_prefix) || row.starts_with(&unreadable_prefix)), "{row}"),
+                }
+            }
+            // every name a sentence lists is a file of that group (no sentence about a file it is not true of)
+            for (group, names) in &claims {
+                for name in names {
+                    let f = found.iter().find(|f| &file_name(&f.path) == name).unwrap_or_else(|| panic!("{name} named, not found: {text}"));
+                    assert_eq!(f.group(), *group, "{name} in {counts:?}: {text}");
+                }
+            }
+            // the keep folder's sentence only when something went there
+            let stays = trf("What went to “{dir}” stays there for 7 days.", &[("dir", KEEP_DIR.to_string())]);
+            assert_eq!(text.contains(&stays), counts[1] > 0 || counts[2] > 0, "{counts:?}: {text}");
+            mixes += 1;
+        }
+        assert_eq!(mixes, 728);
+        // many of one kind: six named, the rest counted
+        let many: Vec<Found> = (0..9).map(|n| make(3, n)).collect();
+        let text = footer(&many, recover::KeptFor::Week);
+        assert!(
+            text.contains(&trf(
+                "{names} and {n} more",
+                &[("names", (0..6).map(|n| format!("k3-{n}.mp4")).collect::<Vec<_>>().join(", ")), ("n", "3".into())]
+            )),
+            "{text}"
+        );
+        // how long what went there stays, as it does on that disk with that clock
+        let set_aside = [make(2, 0)];
+        let later =
+            trf("What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).", &[("dir", KEEP_DIR.to_string())]);
+        let hand = trf(
+            "What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).",
+            &[("dir", KEEP_DIR.to_string())],
+        );
+        assert!(footer(&set_aside, recover::KeptFor::OnceTheClockIsSet).contains(&later));
+        assert!(footer(&set_aside, recover::KeptFor::ByHand).contains(&hand));
         assert_eq!(recover::kept_for_with(Some(recover::MSDOS_TYPE), true), recover::KeptFor::ByHand);
         assert_eq!(recover::kept_for_with(Some(recover::EXFAT_TYPE), true), recover::KeptFor::ByHand);
         assert_eq!(recover::kept_for_with(None, true), recover::KeptFor::ByHand);

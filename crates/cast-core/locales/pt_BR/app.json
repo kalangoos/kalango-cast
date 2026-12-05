@@ -606,17 +606,15 @@
   "{when} · the recording stopped mid way (the computer, the session or the service went down). None of these files could be finished.": "{when} · a gravação parou no meio (o computador, a sessão ou o serviço caiu). Nenhum destes arquivos pôde ser terminado.",
   "Could not be read ({why}): left as it is; whose it is is not known": "Não deu para ler ({why}): ficou como estava; não se sabe de quem é",
   "The previous session ended suddenly: nothing could be recovered": "A sessão anterior terminou de repente: nada pôde ser recuperado",
-  "Nothing was changed in these files: each one says why it was not recovered.": "Nada foi mudado nestes arquivos: cada um diz por que não foi recuperado.",
   "Empty": "Vazio",
   "PAUSED · the service is not answering…": "PAUSADO · o serviço não responde…",
   "The recording service that did not answer was stopped. What it recorded is in {path} (the Recording page finishes it if needed).": "O serviço de gravação que não respondia foi parado. O que ele gravou está em {path} (a página Gravação o termina, se preciso).",
-  "The files are already finished (the index was written again, nothing re-encoded).": "Os arquivos já estão consertados (o índice foi refeito, nada foi recodificado).",
-  "The recovered files are already finished (the index was written again, nothing re-encoded).": "Os arquivos recuperados já estão consertados (o índice foi refeito, nada foi recodificado).",
-  "The ones in which nothing was recorded were moved to “{dir}”.": "Os que não tinham nada gravado foram movidos para “{dir}”.",
-  "The others were left as they are: each one says why.": "Os outros ficaram como estavam: cada um diz por quê.",
-  "No recording was finished.": "Nenhuma gravação foi consertada.",
-  "The empty ones (0 bytes) were left where they are (kalango-cast recover sets them aside).": "Os vazios (0 bytes) ficaram onde estão (o kalango-cast recover os põe de lado).",
   "What went to “{dir}” stays there for 7 days.": "O que foi para “{dir}” fica lá por 7 dias.",
   "What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).": "O que foi para “{dir}” fica lá por 7 dias, contados de quando o relógio estiver certo (agora não está).",
-  "What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).": "O que foi para “{dir}” fica lá até ser apagado à mão (neste disco a idade não dá para contar)."
+  "What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).": "O que foi para “{dir}” fica lá até ser apagado à mão (neste disco a idade não dá para contar).",
+  "Finished (the index was written again, nothing re-encoded): {names}.": "Consertados (o índice foi refeito, nada foi recodificado): {names}.",
+  "Moved to “{dir}” (nothing was recorded in them): {names}.": "Movidos para “{dir}” (nada foi gravado neles): {names}.",
+  "Left where they are, empty (0 bytes; kalango-cast recover sets them aside): {names}.": "Deixados onde estão, vazios (0 bytes; o kalango-cast recover os põe de lado): {names}.",
+  "Left as they were (each one says why): {names}.": "Deixados como estavam (cada um diz por quê): {names}.",
+  "{names} and {n} more": "{names} e mais {n}"
 }
