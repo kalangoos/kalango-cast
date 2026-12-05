@@ -2555,6 +2555,63 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A clip has sound over its whole span (round 36: with the sound no longer put in the replay buffer once the
+    /// video was known, a clip kept only the sound from before the first picture: a silent clip, and no test said so).
+    /// Sound before the picture, then 10 s of both; the buffer's copy holds sound from its first picture to its last.
+    #[test]
+    fn a_clip_has_sound_over_its_whole_span() {
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(1024);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        let open: Opener = Box::new(|config| {
+            // SAFETY: memfd_create with a static NUL-terminated name; the fd is owned by the File made from it.
+            let fd = unsafe { libc::memfd_create(c"cast-clip-sound".as_ptr(), 0) };
+            assert!(fd >= 0);
+            // SAFETY: fd is a fresh valid descriptor nothing else owns.
+            Writer::from_file(unsafe { std::fs::File::from_raw_fd(fd) }, config)
+        });
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let replay = Replay::shared(crate::replay::Ring::new(30, 64 << 20));
+        let r2 = replay.clone();
+        let mux = std::thread::spawn(move || {
+            mux_thread(
+                open,
+                audio,
+                rx,
+                rv,
+                ra,
+                Arc::new(Counters::default()),
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_| {}),
+                MuxExtras { replay: Some(r2), ..MuxExtras::default() },
+            )
+        });
+        // sound before the first picture (kept aside until the video is known), then both for 10 s
+        for i in 0..5u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+        }
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 5..500u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+            if i % 3 == 0 {
+                // a picture every 60 ms, a keyframe every 2 s
+                tx.send(video(i * 20, i % 99 == 0)).unwrap();
+            }
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let samples = lock(&replay).ring.snapshot();
+        let video: Vec<u64> =
+            samples.iter().filter_map(|s| if let crate::replay::Sample::Video { pts_ns, .. } = s { Some(*pts_ns) } else { None }).collect();
+        let sound: Vec<u64> =
+            samples.iter().filter_map(|s| if let crate::replay::Sample::Audio { pts_ns, .. } = s { Some(*pts_ns) } else { None }).collect();
+        let (first, last) = (*video.first().expect("pictures"), *video.last().unwrap());
+        assert!(last - first > 5_000_000_000, "seconds of pictures: {first}..{last}");
+        let covered = sound.iter().filter(|p| (first..=last).contains(*p)).count() as u64 * 20_000_000;
+        assert!(covered * 10 >= (last - first) * 9, "sound over {covered} ns of the {} ns of pictures", last - first);
+        assert!(sound.last().is_some_and(|p| *p + 100_000_000 >= last), "sound up to the last picture");
+    }
+
     /// A recording's writers (the file and its ISO files) are told when it stops: from then on, held in a sync by their
     /// disk while the file is finished, they count in that disk's limit (round 34: a stuck disk could pile up stopped
     /// recordings without end). Before, while it records, they do not.
