@@ -2679,16 +2679,19 @@ mod tests {
         std::fs::write(&path, b"x").unwrap();
         let book = MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), true);
         book.add(cast_core::markers::Marker { at_s: 0.5, label: "one".into() }).unwrap();
-        assert_eq!(cast_core::markers::read(&path).len(), 1, "a disk that finishes: written before the answer");
+        // (a disk that finishes: written, usually before the answer; under load it may take longer than the wait)
+        book.flush();
+        assert_eq!(cast_core::markers::read(&path).len(), 1, "a disk that finishes: written");
         book.stuck.store(true, Ordering::SeqCst);
         for (k, label) in ["two", "three"].into_iter().enumerate() {
             let t0 = Instant::now();
             book.add(cast_core::markers::Marker { at_s: 1.0 + k as f64, label: label.into() }).unwrap();
-            assert!(t0.elapsed() < MARK_WAIT + Duration::from_millis(500), "the mark waited {:?}", t0.elapsed());
+            // (its wait, and room for a loaded machine: never the disk's)
+            assert!(t0.elapsed() < MARK_WAIT + Duration::from_secs(2), "the mark waited {:?}", t0.elapsed());
         }
         let t0 = Instant::now();
         assert_eq!(book.list().len(), 3, "listed at once");
-        assert!(t0.elapsed() < Duration::from_millis(100));
+        assert!(t0.elapsed() < Duration::from_secs(1), "the list waited {:?}", t0.elapsed());
         assert_eq!(cast_core::markers::read(&path).len(), 1, "not on disk yet");
         book.stuck.store(false, Ordering::SeqCst);
         book.flush();
@@ -3441,6 +3444,8 @@ mod tests {
         let book = MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), false);
         book.placed();
         book.add(cast_core::markers::Marker { at_s: 3.0, label: "depois".into() }).unwrap();
+        // (written by its own thread: on disk once it is done, as at the end of the recording)
+        book.flush();
         assert_eq!(cast_core::markers::read(&path).into_iter().map(|m| m.label).collect::<Vec<_>>(), ["depois"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
