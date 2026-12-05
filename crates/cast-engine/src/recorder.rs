@@ -396,12 +396,21 @@ fn finish_recording(
     clock: &MediaClock,
     mux_tx: &SyncSender<MuxMsg>,
     mux: Option<JoinHandle<Result<Summary, String>>>,
+    released: &AtomicBool,
 ) -> Result<Summary, String> {
-    finish_at(mux_tx, stop_time(pauses, clock), mux)
+    finish_at(mux_tx, stop_time(pauses, clock), mux, released)
 }
 
 /// The writer's end: the media time it was stopped at (the last picture lasts until it), then the file is finished.
-fn finish_at(mux_tx: &SyncSender<MuxMsg>, end_ns: u64, mux: Option<JoinHandle<Result<Summary, String>>>) -> Result<Summary, String> {
+/// First of all, `released`: nobody records into its files any more, so that held in a sync by their disk from now on
+/// they count in its limit ([`MuxExtras::released`]).
+fn finish_at(
+    mux_tx: &SyncSender<MuxMsg>,
+    end_ns: u64,
+    mux: Option<JoinHandle<Result<Summary, String>>>,
+    released: &AtomicBool,
+) -> Result<Summary, String> {
+    released.store(true, Ordering::SeqCst);
     let _ = mux_tx.send(MuxMsg::EndAt(end_ns));
     let _ = mux_tx.send(MuxMsg::Finish);
     mux.map(|m| m.join().unwrap_or_else(|_| Err("mux thread panicked".into()))).unwrap_or(Err(String::new()))
@@ -862,6 +871,9 @@ struct MuxExtras {
     /// Set when the recording stops: its writers (the file, the ISO files) are told, so that from then on, held in a
     /// sync by their disk while the file is finished, they count in that disk's limit (`cast_mux::Writer::released_by`).
     released: Option<Arc<AtomicBool>>,
+    /// Test seam: called with each ISO writer as it opens.
+    #[cfg(test)]
+    on_iso: Option<OnWriter>,
     /// Test seam: the writer fails after this many frames (a disk that fills up).
     #[cfg(test)]
     fail_after_frames: Option<u32>,
@@ -869,6 +881,10 @@ struct MuxExtras {
     #[cfg(test)]
     fail_after_packets: Option<u32>,
 }
+
+/// Test seam: what is done with a writer as it opens.
+#[cfg(test)]
+type OnWriter = Arc<dyn Fn(&Writer) + Send + Sync>;
 
 /// The media time now, None while paused.
 type MediaNow = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
@@ -898,6 +914,8 @@ fn recording_extras(
         media_now: Some(media_now),
         released: Some(released),
         #[cfg(test)]
+        on_iso: None,
+        #[cfg(test)]
         fail_after_frames: None,
         #[cfg(test)]
         fail_after_packets: None,
@@ -922,6 +940,8 @@ fn mux_thread(
     let (fail_after, mut frames_in) = (extras.fail_after_frames, 0u32);
     #[cfg(test)]
     let (fail_after_packets, mut packets_in) = (extras.fail_after_packets, 0u32);
+    #[cfg(test)]
+    let on_iso = extras.on_iso.clone();
     let MuxExtras { mut replay, iso_paths, mut swap, markers, placeable, media_now, released, .. } = extras;
     let release = |w: &Writer| {
         if let Some(r) = &released {
@@ -1016,6 +1036,10 @@ fn mux_thread(
                     iso.push(match opened {
                         Ok(w) => {
                             release(&w);
+                            #[cfg(test)]
+                            if let Some(f) = &on_iso {
+                                f(&w);
+                            }
                             Some(w)
                         }
                         Err(e) => {
@@ -1768,11 +1792,9 @@ impl Recorder {
     }
 
     pub fn stop(mut self) -> Result<(Summary, Status), String> {
-        // nobody records into its files any more: held by their disk from now on, they count in its limit
-        self.released.store(true, Ordering::SeqCst);
         self.capture.halt();
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
-        let summary = finish_recording(&self.pauses, &self.clock, &self.mux_tx, self.mux.take());
+        let summary = finish_recording(&self.pauses, &self.clock, &self.mux_tx, self.mux.take(), &self.released);
         // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
         let status = Status { recording: false, ..self.status() };
         if summary.is_err() {
@@ -2258,9 +2280,10 @@ mod tests {
         let until = std::time::Instant::now() + Duration::from_secs(20);
         let on_disk = loop {
             std::thread::sleep(Duration::from_millis(100));
-            let i = cast_mux::inspect::inspect_file(&path).unwrap();
-            if i.fragments >= 1 || std::time::Instant::now() > until {
-                break i;
+            // (the file is made when the mux takes the start: on a loaded machine, maybe not yet)
+            let i = cast_mux::inspect::inspect_file(&path);
+            if i.as_ref().is_ok_and(|i| i.fragments >= 1) || std::time::Instant::now() > until {
+                break i.unwrap();
             }
         };
         let video_end = on_disk.video().map_or(0, |v| v.end_ticks);
@@ -2418,18 +2441,28 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
         let (rv, _) = mpsc::channel();
         let (ra, _) = mpsc::channel();
-        // the main file's disk does not finish anything
-        let stuck: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
-        let (m2, s2) = (main.clone(), stuck.clone());
+        // the disk does not finish anything: each writer's syncs held, and a watch on each one's publisher (its own
+        // state: the disk's count is the process's, and other tests write on that disk too)
+        type Held = Arc<Mutex<Vec<(Arc<AtomicBool>, cast_mux::PublisherWatch)>>>;
+        let held: Held = Arc::default();
+        let hold = |held: &Held, w: &Writer| {
+            w.stuck_disk().store(true, Ordering::SeqCst);
+            held.lock().unwrap().push((w.stuck_disk(), w.publisher_watch().unwrap()));
+        };
+        let (m2, h2, h3) = (main.clone(), held.clone(), held.clone());
         let open: Opener = Box::new(move |config| {
             let w = Writer::create(&m2, config, false)?;
-            w.stuck_disk().store(true, Ordering::SeqCst);
-            *s2.lock().unwrap() = Some(w.stuck_disk());
+            hold(&h2, &w);
             Ok(w)
         });
         let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
         let released = Arc::new(AtomicBool::new(false));
-        let extras = MuxExtras { iso_paths: vec![iso.clone()], released: Some(released.clone()), ..MuxExtras::default() };
+        let extras = MuxExtras {
+            iso_paths: vec![iso.clone()],
+            released: Some(released.clone()),
+            on_iso: Some(Arc::new(move |w: &Writer| hold(&h3, w))),
+            ..MuxExtras::default()
+        };
         let mux =
             std::thread::spawn(move || mux_thread(open, audio, rx, rv, ra, Arc::default(), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras));
         tx.send(MuxMsg::Start(track())).unwrap();
@@ -2439,20 +2472,26 @@ mod tests {
                 tx.send(video(i * 20, i % 100 == 0)).unwrap();
             }
         }
-        // a fragment went to its publisher, held in a sync
         let end = Instant::now() + Duration::from_secs(10);
-        while stuck.lock().unwrap().is_none() && Instant::now() < end {
+        while held.lock().unwrap().len() < 2 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(cast_mux::publishers_waiting_on(&dir), 0, "a recording that goes on does not count");
-        released.store(true, Ordering::SeqCst);
-        // (the main file's, held for good; its ISO file's too while one of its own syncs runs)
-        assert!(cast_mux::publishers_waiting_on(&dir) >= 1, "its writer was not told it stopped");
-        stuck.lock().unwrap().as_ref().unwrap().store(false, Ordering::SeqCst);
-        tx.send(MuxMsg::Finish).unwrap();
-        assert!(mux.join().unwrap().is_ok());
-        assert_eq!(cast_mux::publishers_waiting_on(&dir), 0);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(held.lock().unwrap().len(), 2, "the file and its ISO file");
+        let waiting = || held.lock().unwrap().iter().map(|(_, w)| w.waits()).collect::<Vec<_>>();
+        assert_eq!(waiting(), [false, false], "a recording that goes on does not count");
+        // the recording's end (as `Recorder::stop` does it), on a thread: it waits for the stuck disk
+        let r2 = released.clone();
+        let ending = std::thread::spawn(move || finish_at(&tx, 3_200_000_000, Some(mux), &r2));
+        let end = Instant::now() + Duration::from_secs(10);
+        while waiting() != [true, true] && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(waiting(), [true, true], "the file and its ISO file, told it stopped, count while their disk holds them");
+        for (stuck, _) in held.lock().unwrap().iter() {
+            stuck.store(false, Ordering::SeqCst);
+        }
+        assert!(ending.join().unwrap().is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3210,7 +3249,7 @@ mod tests {
         let clock = MediaClock::with_origin(monotonic_ns().saturating_sub(6 * S));
         let pauses = Pauses::default();
         pauses.pause(clock.origin_ns() + 2 * S);
-        assert!(finish_recording(&pauses, &clock, &tx, Some(mux)).is_ok());
+        assert!(finish_recording(&pauses, &clock, &tx, Some(mux), &AtomicBool::new(false)).is_ok());
         let end = cast_mux::inspect::inspect_file(&path).unwrap().video().map(|v| v.end_s()).unwrap_or(0.0);
         assert!((end - 2.0).abs() < 0.05, "it ends at the pause (2 s), not now (6 s): {end}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3361,7 +3400,7 @@ mod tests {
         tx.send(MuxMsg::Start(track())).unwrap();
         tx.send(video(0, true)).unwrap();
         tx.send(video(33, false)).unwrap();
-        assert!(finish_at(&tx, 3_000_000_000, Some(mux)).is_ok());
+        assert!(finish_at(&tx, 3_000_000_000, Some(mux), &AtomicBool::new(false)).is_ok());
         let end = cast_mux::inspect::inspect_file(&path).unwrap().video().map(|v| v.end_s()).unwrap_or(0.0);
         assert!((end - 3.0).abs() < 0.01, "{end}");
         // the words of a failure after the file took its name

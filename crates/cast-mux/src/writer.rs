@@ -226,6 +226,11 @@ impl PublisherWatch {
     pub fn ended(&self) -> bool {
         self.0.ended.load(Ordering::SeqCst)
     }
+
+    /// Whether it is held in a sync by its disk with nobody recording into it (what counts in the disk's limit).
+    pub fn waits(&self) -> bool {
+        self.0.waits()
+    }
 }
 /// At most this many samples in one fragment (all tracks): its index (12 bytes a sample) stays under what the recovery
 /// reads of one (`recover::MAX_INDEX`, 1 MiB), whatever the input (round 29: 30 min of padding in one fragment).
