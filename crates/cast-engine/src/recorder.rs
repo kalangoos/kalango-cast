@@ -2406,6 +2406,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A recording's writers (the file and its ISO files) are told when it stops: from then on, held in a sync by their
+    /// disk while the file is finished, they count in that disk's limit (round 34: a stuck disk could pile up stopped
+    /// recordings without end). Before, while it records, they do not.
+    #[test]
+    fn a_stopped_recordings_writers_count_in_their_disks_limit() {
+        let dir = std::env::temp_dir().join(format!("cast-released-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (main, iso) = (dir.join("a.mp4"), dir.join("a · ISO microphone.mp4"));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
+        let (rv, _) = mpsc::channel();
+        let (ra, _) = mpsc::channel();
+        // the main file's disk does not finish anything
+        let stuck: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+        let (m2, s2) = (main.clone(), stuck.clone());
+        let open: Opener = Box::new(move |config| {
+            let w = Writer::create(&m2, config, false)?;
+            w.stuck_disk().store(true, Ordering::SeqCst);
+            *s2.lock().unwrap() = Some(w.stuck_disk());
+            Ok(w)
+        });
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let released = Arc::new(AtomicBool::new(false));
+        let extras = MuxExtras { iso_paths: vec![iso.clone()], released: Some(released.clone()), ..MuxExtras::default() };
+        let mux =
+            std::thread::spawn(move || mux_thread(open, audio, rx, rv, ra, Arc::default(), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras));
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 0..160u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+            if i % 2 == 0 {
+                tx.send(video(i * 20, i % 100 == 0)).unwrap();
+            }
+        }
+        // a fragment went to its publisher, held in a sync
+        let end = Instant::now() + Duration::from_secs(10);
+        while stuck.lock().unwrap().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(cast_mux::publishers_waiting_on(&dir), 0, "a recording that goes on does not count");
+        released.store(true, Ordering::SeqCst);
+        // (the main file's, held for good; its ISO file's too while one of its own syncs runs)
+        assert!(cast_mux::publishers_waiting_on(&dir) >= 1, "its writer was not told it stopped");
+        stuck.lock().unwrap().as_ref().unwrap().store(false, Ordering::SeqCst);
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        assert_eq!(cast_mux::publishers_waiting_on(&dir), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Sound that comes before the encoder opens (a slow encoder, a pause at the start) reaches the ISO file as it reaches
     /// the main one: the ISO file starts with the main file's sound, at the same time (round 34: it started half a
     /// second later once).
