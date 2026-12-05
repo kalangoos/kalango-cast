@@ -138,10 +138,14 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   uma de várias outras palavras (ou as mesmas, sem confiança) diz outra coisa, e não fica legenda.
 
 Toda legenda, a mostrada e a gravada no `.vtt`, passa por uma máscara de insultos (`mask_slurs`, rodada 19): o modelo
-ouviu "Ni idea." como "Nigga there." duas vezes, e isso era legenda por todas as regras. Uma palavra da lista (pt/en/es,
-só palavras que são insulto em quase todo uso; nenhuma que também seja do dia a dia, nome ou ditado: "macaco",
+ouviu "Ni idea." como "Nigga there." duas vezes, e isso era legenda por todas as regras. Uma palavra da lista (`SLURS`,
+pt/en/es: só palavras que são insulto em todo uso; nenhuma que também seja do dia a dia, nome ou ditado: "macaco",
 "veado", "Kike" de Enrique, "a chink in the armor" ficam) sai com a primeira letra e um asterisco por letra ("N****
 there."), como nos produtos de legenda — sempre, também quando alguém a disse, porque não há como saber se foi erro.
+Três palavras são insulto num uso e palavra comum noutro (`SLURS_UNLESS`, rodada 20): "faggot(s)" (um prato
+britânico), "retard(s)/retarded" (atrasar: a ignição, uma reação) e "tranny/trannies" (câmbio de carro) são
+mascaradas, menos quando uma palavra desse outro uso está na mesma legenda ("Faggots and peas for dinner.", "Retard the
+ignition timing.", "The tranny on my truck slips." ficam como estão; "You faggots!", "Don't be a retard." não).
 
 O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
 detector tem certeza: só os incertos.
