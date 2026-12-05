@@ -27,10 +27,16 @@ simulado) e confere cada invariante.
    travado) viram silêncio no lugar deles, e um pacote cujo tempo já está coberto fica de fora; assim o som nunca passa
    à frente da imagem. O som que começa tarde vem precedido de silêncio desde 0, para começar com a gravação. O
    silêncio é um pacote CELT de 1 byte por 20 ms.
-3. **O que foi publicado não muda**, exceto **4 bytes**: a duração do último quadro no disco quando nada veio depois
-   dele (a tela parada). Ela é **provisória**: o "agora" a estica; o próximo quadro a reescreve no lugar para terminar
+3. **O que foi escrito não muda**, com estas exceções, todas escritas no lugar:
+   - enquanto grava, **4 bytes**: a duração do último quadro no disco quando nada veio depois dele (a tela parada),
+     e os 4 bytes do tipo da caixa do índice de cada fragmento (`free` → `moof`, item 5);
+   - no fim (`finish`), a duração do filme no cabeçalho (`mvhd` e `mehd`, 8 bytes cada, que ficam 0 até lá) e, depois
+     do último fragmento, o índice de busca (`mfra`); a recuperação escreve o mesmo, publica os fragmentos finais ainda
+     `free` e tira a cauda rasgada (guardada inteira antes).
+
+   A duração do último quadro é **provisória**: o "agora" a estica; o próximo quadro a reescreve no lugar para terminar
    exatamente no pts dele (encolhe se o "agora" passou dele, cresce se ele veio depois), antes de qualquer fragmento
-   seguinte (com `sync`, confirmada antes dele). Os 4 bytes vão num só `pwrite`: uma queda do programa não os rasga.
+   seguinte (o sync dele, antes de ele ser publicado, a leva junto). Os 4 bytes vão num só `pwrite`: uma queda do programa não os rasga.
    Numa queda de energia bem no meio dessa escrita, com os 4 bytes cruzando um setor, a duração lida misturaria a velha
    e a nova; o pior caso é ela passar do fragmento seguinte, que então não confere o tempo: a recuperação termina o
    arquivo antes dele e guarda o resto inteiro na `.cauda` (nada é apagado).

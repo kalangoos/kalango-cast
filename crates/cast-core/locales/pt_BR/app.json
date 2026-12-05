@@ -616,5 +616,7 @@
   "The others were left as they are: each one says why.": "Os outros ficaram como estavam: cada um diz por quê.",
   "No recording was finished.": "Nenhuma gravação foi consertada.",
   "The empty ones (0 bytes) were left where they are (kalango-cast recover sets them aside).": "Os vazios (0 bytes) ficaram onde estão (o kalango-cast recover os põe de lado).",
-  "What went to “{dir}” stays there for 7 days.": "O que foi para “{dir}” fica lá por 7 dias."
+  "What went to “{dir}” stays there for 7 days.": "O que foi para “{dir}” fica lá por 7 dias.",
+  "What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).": "O que foi para “{dir}” fica lá por 7 dias, contados de quando o relógio estiver certo (agora não está).",
+  "What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).": "O que foi para “{dir}” fica lá até ser apagado à mão (neste disco a idade não dá para contar)."
 }

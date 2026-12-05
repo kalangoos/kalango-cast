@@ -62,9 +62,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   toca até o último fragmento completo, e **nenhuma faixa (a imagem, cada som) perde mais que uns 3 s**, enquanto o
   disco acompanha (uma tela parada também: a imagem vai para o disco e a duração dela lá acompanha o tempo, e o som vai
   a cada fragmento). O modelo de tempo do gravador (o "agora", o que se estica e como se desfaz, quando se corta um
-  fragmento, a taxa de quadros) está em `docs/GRAVADOR-TEMPO.md`. A única escrita no meio do que já foi publicado são
-  os 4 bytes da duração do último quadro no disco (num só `pwrite`: uma queda do programa não os rasga; numa queda de
-  energia bem no meio deles, o pior caso é o fragmento seguinte não conferir o tempo e ficar inteiro na `.cauda`).
+  fragmento, a taxa de quadros) está em `docs/GRAVADOR-TEMPO.md`. Enquanto grava, o que já foi escrito só muda em 4
+  bytes: a duração do último quadro no disco (num só `pwrite`: uma queda do programa não os rasga; numa queda de energia
+  bem no meio deles, o pior caso é o fragmento seguinte não conferir o tempo e ficar inteiro na `.cauda`) e o tipo do
+  índice de cada fragmento quando ele é publicado; no fim, a duração do filme no cabeçalho e o índice de busca (`mfra`).
   Um arquivo cortado é terminado pela página Gravação (na pasta das gravações) ou por `kalango-cast recover -- ARQUIVO`,
   com esta regra:
   - **Uma gravação nossa que um player consegue tocar é sempre recuperada inteira**: nunca é recusada nem cortada por

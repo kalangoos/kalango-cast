@@ -1007,6 +1007,34 @@ fn ages_untrusted(kind: Option<i64>) -> bool {
     kind.is_none_or(|k| k == MSDOS_TYPE || k == EXFAT_TYPE)
 }
 
+/// How long what goes to a keep folder stays there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptFor {
+    /// Its age is told: removed after the week.
+    Week,
+    /// The clock is not synchronized now: nothing goes by age until it is, and then a week from then.
+    OnceTheClockIsSet,
+    /// On this disk (vfat, exFAT, one that cannot be told) no age is told: it stays until removed by hand.
+    ByHand,
+}
+
+/// How long what goes to `keep_dir` stays there (what [`clean_kept`] does with it).
+pub fn kept_for(keep_dir: &Path) -> KeptFor {
+    kept_for_with(fs_type(keep_dir), clock_synced())
+}
+
+/// [`kept_for`] with the filesystem's type and the clock's state given (the tests).
+#[doc(hidden)]
+pub fn kept_for_with(fs: Option<i64>, synced: bool) -> KeptFor {
+    if ages_untrusted(fs) {
+        KeptFor::ByHand
+    } else if !synced {
+        KeptFor::OnceTheClockIsSet
+    } else {
+        KeptFor::Week
+    }
+}
+
 /// [`clean_kept`] as if it were `now`: for the tests that inject times (a clock wrong at boot, a time in the future).
 /// Nothing is removed whose age cannot be trusted: on a filesystem without a real change time, with a time after now,
 /// put there by this process, put there while the clock was not synchronized, or with the clock not synchronized now.

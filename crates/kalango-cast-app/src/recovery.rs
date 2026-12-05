@@ -220,7 +220,7 @@ fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
 /// The footer of a card: what happened to each kind of file there is (finished, set aside, empty and left there,
 /// left as it was), composed only from what was done to them (round 32: "were moved" said of an empty file left there),
 /// and how long what went to the keep folder stays there, only when something went there.
-fn footer(found: &[Found]) -> String {
+fn footer(found: &[Found], kept_for: recover::KeptFor) -> String {
     let finished = found.iter().filter(|f| f.finished()).count();
     let set_aside = found.iter().any(|f| matches!(f.nothing, Some(Nothing::SetAside(_))));
     let empty = found.iter().any(|f| matches!(f.nothing, Some(Nothing::Empty)));
@@ -248,7 +248,16 @@ fn footer(found: &[Found]) -> String {
         parts.push(tr("The others were left as they are: each one says why.").to_string());
     }
     if kept {
-        parts.push(trf("What went to “{dir}” stays there for 7 days.", &dir));
+        // as long as it does stay: a disk whose ages cannot be told, a clock not set yet (round 32: "7 days" said there)
+        parts.push(match kept_for {
+            recover::KeptFor::Week => trf("What went to “{dir}” stays there for 7 days.", &dir),
+            recover::KeptFor::OnceTheClockIsSet => {
+                trf("What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).", &dir)
+            }
+            recover::KeptFor::ByHand => {
+                trf("What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).", &dir)
+            }
+        });
     }
     parts.join(" ")
 }
@@ -478,7 +487,8 @@ pub fn page(
                 let foot = vbox(12);
                 foot.add_css_class("recover-foot");
                 // what happened to each kind of file, said as it was, whatever the mix (rounds 31 and 32)
-                foot.append(&wrap(&footer(found.as_slice()), &["t11", "muted"]));
+                let kept_for = recover::kept_for(&folder.borrow().join(KEEP_DIR));
+                foot.append(&wrap(&footer(found.as_slice(), kept_for), &["t11", "muted"]));
                 let actions = hbox(8);
                 actions.set_halign(gtk::Align::End);
                 let btn = |text: &str, ic: &'static str, primary: bool| {
@@ -957,7 +967,7 @@ mod tests {
             let has = |k: usize| mask & (1 << k) != 0;
             let finished = has(0) || has(1);
             let changed = finished || has(2);
-            let t = footer(&found);
+            let t = footer(&found, recover::KeptFor::Week);
             let says = |s: &str| t.contains(s);
             if !changed {
                 assert_eq!(t, unchanged, "kinds {mask:06b}");
@@ -972,7 +982,21 @@ mod tests {
             assert_eq!(says(empties), has(3), "kinds {mask:06b}: {t}");
             assert_eq!(says(left), has(4) || has(5), "kinds {mask:06b}: {t}");
             assert_eq!(says(&stays), has(1) || has(2), "kinds {mask:06b}: {t}");
+            // and how long it stays, as it does on that disk with that clock
+            let clock = footer(&found, recover::KeptFor::OnceTheClockIsSet);
+            let by_hand = footer(&found, recover::KeptFor::ByHand);
+            let later = trf("What went to “{dir}” stays there for 7 days counted from when the clock is set (it is not now).", &dir);
+            let hand = trf("What went to “{dir}” stays there until it is deleted by hand (on this disk its age cannot be told).", &dir);
+            assert_eq!(clock.contains(&later), has(1) || has(2), "kinds {mask:06b}: {clock}");
+            assert_eq!(by_hand.contains(&hand), has(1) || has(2), "kinds {mask:06b}: {by_hand}");
+            assert!(!clock.contains(&stays) && !by_hand.contains(&stays), "kinds {mask:06b}: no week where it is not one");
         }
+        // the disk and the clock decide it
+        assert_eq!(recover::kept_for_with(Some(recover::MSDOS_TYPE), true), recover::KeptFor::ByHand);
+        assert_eq!(recover::kept_for_with(Some(recover::EXFAT_TYPE), true), recover::KeptFor::ByHand);
+        assert_eq!(recover::kept_for_with(None, true), recover::KeptFor::ByHand);
+        assert_eq!(recover::kept_for_with(Some(0xef53), false), recover::KeptFor::OnceTheClockIsSet);
+        assert_eq!(recover::kept_for_with(Some(0xef53), true), recover::KeptFor::Week);
     }
 
     /// One scan at a time: asked while one runs, it waits; one more runs after it, bringing the person to the page if any
