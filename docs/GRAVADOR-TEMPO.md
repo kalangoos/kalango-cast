@@ -95,7 +95,10 @@ simulado) e confere cada invariante.
    solta a captura: tirado da trava antes de usado) e a **parte viva** (status, marcador, pausa, cópia do replay:
    compartilhada, e chamada depois de soltar a trava). Nada alcançável com a trava segura chama a gravação nem toca
    no sistema de arquivos (abrir, olhar metadados, criar, renomear, sincronizar, fechar); a única coisa que muda nela
-   além do lugar é uma bandeira na memória (a gravação publicada). Os testes vigiam isso: um filtro seccomp nos fios
+   além do lugar é uma bandeira na memória (a gravação publicada). Nem espera outra trava que alguém segure durante
+   uma escrita: se quem chama é a janela pergunta-se antes de tomar a trava, e um evento é escrito para a janela
+   registrada sem a trava dela (com uma janela que não lê, só a conexão dela espera; antes, todas as chamadas
+   esperavam até o limite da escrita). Os testes vigiam isso: um filtro seccomp nos fios
    do teste vê cada chamada de arquivos, e uma feita com a trava segura reprova (`lockwatch`); com todas elas paradas,
    cada chamada cumpre o seu limite. E a parte viva da gravação de verdade também é só memória: o status lê CPU,
    memória e GPU de uma cópia que um fio próprio atualiza a cada segundo; o resto vem depois, fora dela:

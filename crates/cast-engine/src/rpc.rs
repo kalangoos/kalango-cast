@@ -1039,13 +1039,19 @@ impl Core {
     }
 
     /// Sends an event to the consent handler; a handler that cannot take it is dropped (the terminal takes over).
+    /// Written with the handler's lock let go (round 36: it was held through the write, and with a handler that does
+    /// not read every call waited behind it, up to the write's timeout: each asks whether its caller is the window);
+    /// only the handler's own connection waits for its turn.
     fn push_to_handler(&self, e: &Event) -> bool {
-        let mut slot = lock(&self.handler);
-        let Some(h) = slot.as_ref() else { return false };
+        let Some(out) = lock(&self.handler).as_ref().map(|h| h.out.clone()) else { return false };
         let note = json!({"jsonrpc": "2.0", "method": "event", "params": event_json(e)});
-        let sent = send_line(&h.out, &note);
+        let sent = send_line(&out, &note);
         if !sent {
-            *slot = None;
+            // dropped, if it is still that handler (one that registered meanwhile stays)
+            let mut slot = lock(&self.handler);
+            if slot.as_ref().is_some_and(|h| Arc::ptr_eq(&h.out, &out)) {
+                *slot = None;
+            }
         }
         sent
     }
@@ -1461,15 +1467,14 @@ impl Daemon {
     ///
     /// Called with the recording's slot locked (`_slot`): who started what is there is set under the same lock, when
     /// the slot becomes Starting, so the answer is about this very recording. An owner that is not known (none
-    /// recorded) is nobody's: only the window passes.
-    fn may_control(&self, _slot: &Slot, ctx: Option<&ConnCtx>, exe: Option<&Exe>) -> Result<(), RpcError> {
-        if ctx.is_none() || self.consent == Consent::Allow {
+    /// recorded) is nobody's: only the window passes. Whether the caller is the window (`window`, [`Daemon::is_caller_window`])
+    /// is asked before the lock is taken: the handler's lock may be held while an event is pushed to a handler that does
+    /// not read (up to its write timeout), and nothing waits on it with the daemon's lock held (round 36).
+    fn may_control(&self, _slot: &Slot, window: bool, ctx: Option<&ConnCtx>, exe: Option<&Exe>) -> Result<(), RpcError> {
+        if ctx.is_none() || self.consent == Consent::Allow || window {
             return Ok(());
         }
         let requester = requester_of(ctx);
-        if self.is_window(requester) {
-            return Ok(());
-        }
         let ok = match lock(&self.core.started_by).as_ref() {
             None => false,
             Some(by) => (by.requester.is_some() && by.requester == requester) || (!by.window && by.exe.is_some() && by.exe.as_ref() == exe),
@@ -1487,12 +1492,18 @@ impl Daemon {
     /// The running recording's shared side, if `ctx` may control it: decided with the lock, from memory; whatever is
     /// asked of it is asked after, with no lock held (round 36).
     fn running_live(&self, ctx: Option<&ConnCtx>, exe: Option<&Exe>) -> Result<Arc<dyn Live>, RpcError> {
+        let window = self.is_caller_window(ctx);
         let slot = self.core.slot.lock();
-        self.may_control(&slot, ctx, exe)?;
+        self.may_control(&slot, window, ctx, exe)?;
         match &*slot {
             Slot::Running { live, .. } => Ok(live.clone()),
             _ => Err((-32000, tr("No recording is running").into())),
         }
+    }
+
+    /// Whether the caller on `ctx` is the window (asked before the daemon's lock is taken: see [`Daemon::may_control`]).
+    fn is_caller_window(&self, ctx: Option<&ConnCtx>) -> bool {
+        ctx.is_some() && self.is_window(requester_of(ctx))
     }
 
     /// Whether `requester` is the window: the app that started this daemon, or the registered handler's own process.
@@ -2760,9 +2771,10 @@ impl Daemon {
                 Ok(v)
             }
             "record.stop" => {
+                let window = self.is_caller_window(ctx);
                 let (id, rec, live, notified) = {
                     let mut slot = self.core.slot.lock();
-                    self.may_control(&slot, ctx, exe.as_ref())?;
+                    self.may_control(&slot, window, ctx, exe.as_ref())?;
                     match std::mem::take(&mut *slot) {
                         Slot::Idle => {
                             drop(slot);
@@ -3297,6 +3309,43 @@ mod tests {
         assert!(paused.load(Ordering::SeqCst), "still paused");
         assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false);
         assert!(!paused.load(Ordering::SeqCst));
+    }
+
+    /// Nothing waits on the handler with the daemon's lock held (round 36: whether a caller is the window was asked
+    /// under it, and the handler's lock is held while an event is pushed to a handler that does not read): with a push
+    /// blocked on a full handler connection, a mark by the recording's program waits for it alone, and a status asked
+    /// meanwhile answers at once.
+    #[test]
+    fn no_call_waits_behind_a_handler_that_does_not_read() {
+        use std::io::Write as _;
+        let d = Arc::new(Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into()));
+        let rec = Box::new(Fake { path: "/home/me/Videos/h.mp4".into(), ..Fake::default() }) as Box<dyn Running>;
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
+        let me = my_uid();
+        let (ui, _ui_in) = conn(1, me);
+        let (other, _other_in) = conn(2, me);
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        *d.core.started_by.lock().unwrap() = Some(StartedBy { requester: requester_of(Some(&other)), exe: None, window: false });
+        // the handler's connection full: nothing it is sent goes until it reads (never)
+        {
+            let out = ui.out.lock().unwrap();
+            out.set_nonblocking(true).unwrap();
+            let chunk = [b'x'; 4096];
+            while (&*out).write(&chunk).is_ok() {}
+            out.set_nonblocking(false).unwrap();
+            out.set_write_timeout(Some(Duration::from_millis(1500))).unwrap();
+        }
+        let d1 = d.clone();
+        let pushing = std::thread::spawn(move || d1.emit(Event::RecordingStarted { path: "/home/me/Videos/h.mp4".into() }));
+        std::thread::sleep(Duration::from_millis(150));
+        let d2 = d.clone();
+        let marking = std::thread::spawn(move || call_from(&d2, &other, "record.mark", json!({"label": "x"})));
+        std::thread::sleep(Duration::from_millis(150));
+        let t0 = Instant::now();
+        let st = call(&d, "record.status", json!({}));
+        assert!(t0.elapsed() < Duration::from_millis(400), "the status waited {:?} behind the handler: {st}", t0.elapsed());
+        assert!(marking.join().unwrap().get("result").is_some());
+        assert!(!pushing.join().unwrap(), "the push to a handler that does not read fails");
     }
 
     #[test]
