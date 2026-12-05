@@ -190,22 +190,51 @@ struct AgentCaptions {
     languages: Vec<String>,
 }
 
+/// While Spanish is off on the page, it looks again this often (s).
+const SPANISH_LOOK_EVERY_S: u32 = 20;
+
 /// The languages every kalango-agente transcribes in, asked by the locale: Portuguese (its catalog) and English (the
 /// rest). Another one (Spanish) only when its `capacidades` lists it in `transcrever_idiomas` (before, an "es_ES"
 /// locale asked the model for English).
 const ALWAYS_TRANSCRIBED: [&str; 2] = ["pt", "en"];
 
+/// How long `capacidades` may take before it counts as not answering.
+const CAPABILITIES_WITHIN: Duration = Duration::from_secs(10);
+/// After `capacidades` failed, it is asked again this much later, then twice as long each time…
+const CAPABILITIES_RETRY_FIRST: Duration = Duration::from_secs(15);
+/// …up to this.
+const CAPABILITIES_RETRY_MOST: Duration = Duration::from_secs(600);
+
+/// What is known of one kalango-agente file: what it says, and — when `capacidades` failed — when to ask again and
+/// how long the wait after that one is.
+#[derive(Clone)]
+struct Known {
+    file: (PathBuf, std::time::SystemTime, u64),
+    captions: AgentCaptions,
+    retry: Option<(Instant, Duration)>,
+}
+
 /// What the kalango-agente at `bin` says ([`AgentCaptions`]): its file's marks, and `capacidades` when it has that
-/// command's mark (never asked of one without it: an unknown word would go to the general agent). Found once per file
-/// and change.
+/// command's mark (never asked of one without it: an unknown word would go to the general agent). Kept per file and
+/// change when it answered; when it failed (an error, [`CAPABILITIES_WITHIN`] without an answer, an answer that is not
+/// JSON: a machine busy at start) what the marks say is used and it is asked again after [`CAPABILITIES_RETRY_FIRST`],
+/// twice as long each time up to [`CAPABILITIES_RETRY_MOST`] — never "no Spanish and no confidence" for the whole
+/// session because of one slow start.
 fn agent_captions(bin: &Path) -> AgentCaptions {
-    static KNOWN: std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, u64, AgentCaptions)>> = std::sync::Mutex::new(None);
+    agent_captions_at(bin, Instant::now())
+}
+
+/// [`agent_captions`] at the moment `now`.
+fn agent_captions_at(bin: &Path, now: Instant) -> AgentCaptions {
+    // one entry per path (a test's kalango-agente never pushes out another's)
+    static KNOWN: std::sync::Mutex<Vec<Known>> = std::sync::Mutex::new(Vec::new());
     let basic = || AgentCaptions { says_how_sure: false, languages: ALWAYS_TRANSCRIBED.iter().map(|l| l.to_string()).collect() };
     let Ok(meta) = std::fs::metadata(bin) else { return basic() };
     let key = (bin.to_path_buf(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
-    if let Some((p, m, l, known)) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
-        if (p, m, l) == key {
-            return known;
+    let before = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|k| k.file == key).cloned();
+    if let Some(k) = &before {
+        if k.retry.is_none_or(|(at, _)| now < at) {
+            return k.captions.clone();
         }
     }
     let marks = |want: &[&[u8]]| -> Vec<bool> {
@@ -232,13 +261,18 @@ fn agent_captions(bin: &Path) -> AgentCaptions {
         .then(|| {
             run_within(
                 closing_inherited(std::process::Command::new(bin).args(["--json", "capacidades"]).stdin(std::process::Stdio::null())),
-                Duration::from_secs(10),
+                CAPABILITIES_WITHIN,
             )
             .ok()
             .filter(|(ok, _, _)| *ok)
             .and_then(|(_, out, _)| serde_json::from_slice::<Value>(&out).ok())
         })
         .flatten();
+    // asked and not answered: ask again later, twice as long after each failure
+    let retry = (found[1] && capabilities.is_none()).then(|| {
+        let wait = before.as_ref().and_then(|k| k.retry).map_or(CAPABILITIES_RETRY_FIRST, |(_, w)| (w * 2).min(CAPABILITIES_RETRY_MOST));
+        (now + wait, wait)
+    });
     let mut known = basic();
     known.says_how_sure = found[0] || capabilities.as_ref().and_then(|v| v["protocolos"]["transcrever"].as_u64()).is_some_and(|n| n >= 2);
     for l in capabilities.as_ref().and_then(|v| v["transcrever_idiomas"].as_array()).into_iter().flatten().filter_map(Value::as_str) {
@@ -246,7 +280,9 @@ fn agent_captions(bin: &Path) -> AgentCaptions {
             known.languages.push(l.to_string());
         }
     }
-    *KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key.0, key.1, key.2, known.clone()));
+    let mut all = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.retain(|k| k.file.0 != key.0);
+    all.push(Known { file: key, captions: known.clone(), retry });
     known
 }
 
@@ -1624,17 +1660,25 @@ pub fn page() -> gtk::Box {
         let es_note = crate::ui::widgets::wrapping(why, &["t11", "muted"]);
         es_note.set_visible(false);
         right.append(&es_note);
-        let es = es.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(transcriber().is_some_and(|bin| transcribes_in(&bin, "es")));
-        });
+        let (es, note) = (es.downgrade(), es_note.downgrade());
         glib::spawn_future_local(async move {
-            if rx.recv().await == Ok(true) {
-                es.set_sensitive(true);
-                es.set_tooltip_text(None);
-            } else {
-                es_note.set_visible(true);
+            // looked at again every 20 s while off: a kalango-agente installed or updated meanwhile, or one whose
+            // `capacidades` did not answer at first ([`agent_captions`] asks it again when its wait is over)
+            loop {
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(transcriber().is_some_and(|bin| transcribes_in(&bin, "es")));
+                });
+                let yes = rx.recv().await == Ok(true);
+                let (Some(es), Some(note)) = (es.upgrade(), note.upgrade()) else { return };
+                es.set_sensitive(yes);
+                es.set_tooltip_text((!yes).then_some(tr("This kalango-agente does not transcribe in Spanish: update it.")));
+                note.set_visible(!yes);
+                if yes {
+                    return;
+                }
+                drop((es, note));
+                glib::timeout_future_seconds(SPANISH_LOOK_EVERY_S).await;
             }
         });
     }
@@ -2072,6 +2116,35 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    /// `capacidades` that does not answer (here: it fails the first time) is asked again after its wait, twice as long
+    /// after each failure; an answer is kept for the file (asked once). Spanish and the confidence come as soon as it
+    /// answers, not when the file changes.
+    #[test]
+    fn capabilities_that_failed_are_asked_again_later() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-caps-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, count) = (dir.join("agente"), dir.join("asked"));
+        // fails while fewer than two lines were written before this one: the first two calls fail, then it answers
+        let body = format!(
+            "#!/bin/sh\n# kalango-agente:comando:capacidades\necho x >> '{c}'\n[ $(wc -l < '{c}') -le 2 ] && exit 1\n\
+             echo '{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}},\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]}}'\n",
+            c = count.display()
+        );
+        cast_core::fork::write_program(&bin, body).unwrap();
+        let asked = || std::fs::read_to_string(&count).map_or(0, |t| t.lines().count());
+        let t0 = Instant::now();
+        let es = |at: Instant| agent_captions_at(&bin, at).languages.iter().any(|l| l == "es");
+        assert!(!es(t0), "the first answer failed: what the marks say");
+        assert!(!es(t0 + Duration::from_secs(5)) && asked() == 1, "not asked again before its wait");
+        assert!(!es(t0 + CAPABILITIES_RETRY_FIRST) && asked() == 2, "asked again after 15 s: it failed again");
+        assert!(!es(t0 + CAPABILITIES_RETRY_FIRST * 2) && asked() == 2, "the next wait is twice as long");
+        assert!(es(t0 + CAPABILITIES_RETRY_FIRST * 3) && asked() == 3, "asked again: it answers, and Spanish is there");
+        assert!(agent_captions_at(&bin, t0 + CAPABILITIES_RETRY_FIRST * 3).says_how_sure);
+        assert!(es(t0 + Duration::from_secs(86_400)) && asked() == 3, "an answer is kept: never asked again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Through the path the worker uses: an answer's confidence fields count only when the kalango-agente says it has
