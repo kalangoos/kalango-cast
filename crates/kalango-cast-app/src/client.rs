@@ -485,14 +485,22 @@ impl EventLink {
 
     /// Goes live: on this connection too (sending the screen out is the person's decision, taken in this app); the
     /// reply comes back on `reply` (dropped, unanswered, if the connection goes).
-    pub fn live_start(&self, destinations: Value, reply: async_channel::Sender<Result<Value, String>>) -> Result<(), String> {
+    pub fn live_start(
+        &self,
+        destinations: Value,
+        governor: Option<Value>,
+        reply: async_channel::Sender<Result<Value, String>>,
+    ) -> Result<(), String> {
         let mut slot = self.out.lock().map_err(|_| "lock".to_string())?;
         let s = slot.as_mut().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
         if let Ok(mut r) = self.live_reply.lock() {
             *r = Some(reply);
         }
-        send_line(s, &json!({"jsonrpc": "2.0", "id": LIVE_ID, "method": "live.start", "params": {"destinations": destinations}}))
-            .map_err(|e| e.to_string())
+        send_line(
+            s,
+            &json!({"jsonrpc": "2.0", "id": LIVE_ID, "method": "live.start", "params": {"destinations": destinations, "governor": governor}}),
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -797,7 +805,7 @@ mod tests {
         let other = call(&sock, "live.start", json!({"destinations": dests}), Duration::from_secs(5));
         assert!(matches!(other, Err(CallError::Rpc { code: -32003, .. })), "{other:?}");
         let (reply_tx, reply_rx) = async_channel::bounded(1);
-        link.live_start(dests, reply_tx).unwrap();
+        link.live_start(dests, None, reply_tx).unwrap();
         let r = reply_rx.recv_blocking().expect("a reply");
         assert_eq!(r.unwrap_err(), cast_core::tr("No recording is running"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -878,7 +886,7 @@ mod tests {
         assert!(matches!(rx.recv_blocking().unwrap(), Msg::HandlerRegistered));
         call(&sock, "record.start", start_params(&dir), Duration::from_secs(5)).unwrap();
         let (reply_tx, reply_rx) = async_channel::bounded(1);
-        link.live_start(json!([{"name": "Local", "url": "rtmp://127.0.0.1:1/live", "key": "k"}]), reply_tx).unwrap();
+        link.live_start(json!([{"name": "Local", "url": "rtmp://127.0.0.1:1/live", "key": "k"}]), None, reply_tx).unwrap();
         reply_rx.recv_blocking().unwrap().unwrap();
         // the page asks every 100 ms for twice as long as the daemon waits for it: the live goes on
         let until = Instant::now() + Duration::from_secs(4);

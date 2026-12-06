@@ -434,6 +434,10 @@ fn install_shortcuts(st: &Rc<Studio>) {
         );
     }
     {
+        // Ctrl+Shift+L: the Transmissão page's "Go live" / "End live", as a click on it (when it can be clicked)
+        add("<Control><Shift>l", Box::new(crate::broadcast::toggle_live));
+    }
+    {
         // F9 saves the replay buffer as a clip (while recording)
         let st = st.clone();
         add("F9", Box::new(move || replay_key(&st.flag, &st.replay)));
@@ -496,7 +500,7 @@ pub fn page(st: Studio) -> gtk::Box {
     list.set_size_request(-1, 470);
     let not_engine = tr("Not in the engine yet.");
     list.append(&kbd_row(tr("Start / stop recording"), &["Ctrl", "Shift", "R"], true, ""));
-    list.append(&kbd_row(tr("Start / end live"), &["Ctrl", "Shift", "L"], false, tr("Streaming is not in the engine yet.")));
+    list.append(&kbd_row(tr("Start / end live"), &["Ctrl", "Shift", "L"], true, ""));
     list.append(&kbd_row(tr("Go to scene 1–9"), &["Alt", "1", "…", "9"], true, ""));
     list.append(&kbd_row(tr("Mark the moment (while recording)"), &["M"], true, ""));
     list.append(&kbd_row(tr("Pause / resume (while recording)"), &["P"], true, ""));

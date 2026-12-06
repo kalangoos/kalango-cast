@@ -351,7 +351,7 @@ fn end_now(code: glib::ExitCode) -> ! {
 fn stylesheet(light: bool) -> String {
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(light),
         crate::studio::CSS,
         crate::first_use::CSS,
@@ -363,6 +363,7 @@ fn stylesheet(light: bool) -> String {
         crate::audio::CSS,
         crate::control::CSS,
         crate::planned::CSS,
+        crate::broadcast::CSS,
         crate::scene_editor::CSS,
         crate::add_source::CSS,
         dialog_rules
@@ -667,12 +668,18 @@ impl App {
                 }
             });
         }
-        // going live: on the registered connection (the engine takes it from the app the person uses only)
+        // going live: on the registered connection (the engine takes it from the app the person uses only); a governed
+        // live keeps what the profile prefers (a game its frames, the others their sharpness)
         {
-            let (link, rx) = (self.link.clone(), self.w.live_ask.clone());
+            let (link, rx, app) = (self.link.clone(), self.w.live_ask.clone(), self.clone());
             glib::spawn_future_local(async move {
                 while let Ok(ask) = rx.recv().await {
-                    if let Err(e) = link.live_start(ask.destinations, ask.reply.clone()) {
+                    let governor = ask.governor.map(|mut g| {
+                        let gamer = app.model.borrow().profile == crate::model::Profile::Gamer;
+                        g["keep"] = json!(if gamer { "smoothness" } else { "sharpness" });
+                        g
+                    });
+                    if let Err(e) = link.live_start(ask.destinations, governor, ask.reply.clone()) {
                         let _ = ask.reply.try_send(Err(e));
                     }
                 }
