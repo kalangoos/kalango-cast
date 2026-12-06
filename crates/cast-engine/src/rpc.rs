@@ -545,11 +545,10 @@ pub struct Facts {
     /// The request came from the window itself (the app that started this daemon, or the registered handler's own
     /// process): the server's word, from the identity of the connection, for the window to tell its own request.
     pub window: bool,
-    /// The person may allow this program for longer than this request ("this session", "always for this app"): the
-    /// service knows it for sure (the window, or an executable checked with the process's pidfd and read whole), and it
-    /// is not a program that runs others' scripts.
-    pub grantable: bool,
-    /// Why it may be allowed only once, when so (empty otherwise).
+    /// For how long the person may allow it beyond this request: "session" and "always" for the window, "session" for
+    /// one other program's process the service can be sure of (empty: only this request).
+    pub scopes: Vec<&'static str>,
+    /// Why it may be allowed only for this request, when so (empty otherwise).
     pub grant_note: String,
 }
 
@@ -1572,13 +1571,15 @@ impl Daemon {
         ctx.is_some() && self.is_window(requester_of(ctx))
     }
 
-    /// Who asks, for what the person allowed for longer (see [`Asks`]): the window; a program by its executable, checked
-    /// with its pidfd and read whole; never one that runs others' scripts, nor one the service cannot be sure of.
-    fn asks(&self, ctx: Option<&ConnCtx>, from_window: bool, exe: Option<&Exe>, o: &RecordOptions) -> Asks {
+    /// Who asks, for what the person allowed for longer (see [`Asks`]): the window (as the service already knows it:
+    /// the secret), with whether this start was made by hand in it (`by_hand`, its word); or one other program's very
+    /// process, checked with its pidfd (its pid and start); never one the service cannot be sure of, and, as a defence in
+    /// depth, never one that runs others' code, was started with code put into it, or is being traced.
+    fn asks(&self, ctx: Option<&ConnCtx>, from_window: bool, exe: Option<&Exe>, o: &RecordOptions, by_hand: bool) -> Asks {
         let (mic, sound) = (captures(&o.mic), captures(&o.desktop_audio));
-        let once = |why: &str| Asks { grant: None, note: why.to_string() };
+        let once = |why: &str| Asks { grant: None, note: why.to_string(), by_hand };
         if from_window && ctx.is_some() {
-            return Asks { grant: Some((Who::Window, mic, sound)), note: String::new() };
+            return Asks { grant: Some((Who::Window, mic, sound)), note: String::new(), by_hand };
         }
         let (Some(c), Some(exe)) = (ctx, exe) else {
             return once(tr("the program does not let the service see its executable"));
@@ -1597,9 +1598,15 @@ impl Daemon {
         if let Some(why) = c.pid.zip(c.pidfd.as_ref()).and_then(|(pid, fd)| tampered(pid, fd)) {
             return once(why);
         }
-        match exe_digest(c, exe) {
-            Some(sha256) => Asks { grant: Some((Who::Program { path: exe.path.clone(), sha256 }, mic, sound)), note: String::new() },
-            None => once(tr("its executable could not be read")),
+        // a system where any program of the person may write another's memory binds nothing to a process
+        if crate::grants::any_process_can_inject(std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").ok().as_deref()) {
+            return once(tr("on this system any program of yours may change another's memory (Yama ptrace_scope 0)"));
+        }
+        match c.pid.zip(c.start) {
+            Some((pid, start)) => {
+                Asks { grant: Some((Who::Process { pid, start, path: exe.path.clone() }, mic, sound)), note: String::new(), by_hand }
+            }
+            None => once(tr("the program could not be checked (this system cannot tell the service which process connected)")),
         }
     }
 
@@ -1833,13 +1840,30 @@ fn program_of(requester: Option<(u32, u64)>, window: bool, exe: Option<&Exe>, ve
 struct Asks {
     grant: Option<(Who, bool, bool)>,
     note: String,
+    /// The window says the person made this start by hand in it (a real click or key on its Record): only such a start
+    /// may use the window's grants (a start it relays from elsewhere is asked).
+    by_hand: bool,
 }
 
 impl Asks {
-    /// Whether the person allowed this for longer (a request that names a held one is that one: answered as such).
+    /// Whether the person allowed this for longer (a request that names a held one is that one: answered as such). The
+    /// window's grants count only for a start made by hand in it; a process's, only while it runs (and the service).
     fn allowed(&self, grants: &Grants, shown_id: Option<&str>) -> Option<Scope> {
         let (who, mic, sound) = self.grant.as_ref().filter(|_| shown_id.is_none())?;
+        if *who == Who::Window && !self.by_hand {
+            return None;
+        }
+        grants.forget_ended(|pid, start| process_start(pid) == Some(start));
         grants.allows(who, *mic, *sound)
+    }
+
+    /// For how long the person may allow it beyond this request.
+    fn scopes(&self) -> Vec<&'static str> {
+        match &self.grant {
+            Some((Who::Window, ..)) => vec![Scope::Session.word(), Scope::Always.word()],
+            Some((Who::Process { .. }, ..)) => vec![Scope::Session.word()],
+            None => Vec::new(),
+        }
     }
 }
 
@@ -1852,7 +1876,7 @@ fn captures(c: &Option<AudioChoice>) -> bool {
 fn grant_json(g: &Grant) -> Value {
     let who = match &g.who {
         Who::Window => json!("window"),
-        Who::Program { path, sha256 } => json!({"path": path, "sha256": sha256}),
+        Who::Process { pid, start, path } => json!({"pid": pid, "start": start, "path": path}),
     };
     json!({"key": g.key(), "scope": g.scope.word(), "who": who, "mic": g.mic, "sound": g.sound, "since": g.since})
 }
@@ -1877,33 +1901,27 @@ fn tampered(pid: u32, fd: &std::os::fd::OwnedFd) -> Option<&'static str> {
             return Some(tr("it was started with settings that put other code into it (such as LD_PRELOAD)"));
         }
     }
+    // options that load code (a toolkit's modules, a browser's extensions, a debugging port)
+    let mut cmdline = Vec::new();
+    if std::fs::File::open(format!("/proc/{pid}/cmdline")).and_then(|f| f.take(1 << 20).read_to_end(&mut cmdline)).is_err() || !pidfd_alive(fd) {
+        return Some(tr("the program's state could not be read"));
+    }
+    const LOADS: [&str; 9] = [
+        "--gtk-module",
+        "-platformpluginpath",
+        "--load-extension",
+        "--inspect",
+        "--remote-debugging",
+        "--js-flags",
+        "--preload",
+        "--plugin-dir",
+        "-javaagent",
+    ];
+    let loads = cmdline.split(|b| *b == 0).map(String::from_utf8_lossy).any(|a| LOADS.iter().any(|l| a.starts_with(l)));
+    if loads {
+        return Some(tr("it was started with options that put other code into it"));
+    }
     None
-}
-
-/// What is in the executable the connected process runs (its SHA-256, hex), when that is the very file it connected
-/// with (`exe`: device and inode) and the process that connected is still there after the read (its pidfd): `None`
-/// otherwise, or without a pidfd. Kept by the file's identity, size and times (a file changed in place is read again).
-fn exe_digest(c: &ConnCtx, exe: &Exe) -> Option<String> {
-    type Key = (u64, u64, u64, i64, i64, i64, i64);
-    static READ: Mutex<Vec<(Key, String)>> = Mutex::new(Vec::new());
-    let pid = c.pid?;
-    let fd = c.pidfd.as_ref()?;
-    let mut f = std::fs::File::open(format!("/proc/{pid}/exe")).ok()?;
-    let m = f.metadata().ok()?;
-    if !pidfd_alive(fd) || (m.dev(), m.ino()) != (exe.dev, exe.ino) {
-        return None;
-    }
-    let key = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-    if let Some((_, d)) = lock(&READ).iter().find(|(k, _)| *k == key) {
-        return Some(d.clone());
-    }
-    let digest = crate::grants::sha256_of(&mut f).ok()?;
-    let mut read = lock(&READ);
-    if read.len() >= 32 {
-        read.remove(0);
-    }
-    read.push((key, digest.clone()));
-    Some(digest)
 }
 
 /// A process that runs another executable than the one it connected with (or asked with).
@@ -1967,7 +1985,7 @@ fn event_json(e: &Event) -> Value {
                 "iso_audio": facts.iso_audio,
                 "replay": facts.replay,
                 "window": facts.window,
-                "grantable": facts.grantable,
+                "scopes": facts.scopes,
                 "grant_note": facts.grant_note,
             });
             json!({"type": "consent_requested", "request_id": request_id, "what": what, "facts": facts, "token": token, "ttl_s": ttl.as_secs()})
@@ -2251,7 +2269,7 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>) -> Facts {
         iso_audio,
         replay,
         window: false,
-        grantable: false,
+        scopes: Vec::new(),
         grant_note: String::new(),
     }
 }
@@ -2584,12 +2602,18 @@ impl Daemon {
             }
             return Err(invalid());
         }
-        // for longer: only a program the service knows for sure (see [`Facts::grantable`]); kept before the yes counts
+        // for longer: only a program the service knows for sure (see [`Facts::scopes`]); kept before the yes counts
         // (an "always" that cannot be written is not given, and the request stays to be answered)
         if let Some(scope) = scope {
             let Some((who, mic, sound)) = p.grant.clone() else {
                 return Err((-32602, tr("This program can be allowed only for this request").to_string()));
             };
+            if scope == Scope::Always && who != Who::Window {
+                return Err((
+                    -32602,
+                    tr("Only Kalango Cast's own window can be allowed always; another program, for this session at most").to_string(),
+                ));
+            }
             let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             self.grants
                 .grant(Grant { who, scope, mic, sound, since })
@@ -2708,6 +2732,7 @@ impl Daemon {
             // what the person allowed for longer, and its removal (at once): whoever may decide
             "consent.grants" => {
                 self.may_decide(ctx)?;
+                self.grants.forget_ended(|pid, start| process_start(pid) == Some(start));
                 Ok(json!({"grants": self.grants.list().iter().map(grant_json).collect::<Vec<_>>()}))
             }
             "consent.revoke" => {
@@ -2735,7 +2760,13 @@ impl Daemon {
                 // while deciding, never while the compositor, PipeWire or the file system are asked)
                 let fp = fingerprint(&o);
                 // who asks, for what the person allowed for longer, and what it captures (asked only where consent is)
-                let asks = if self.consent == Consent::Ask { self.asks(ctx, from_window, exe.as_ref(), &o) } else { Asks::default() };
+                // (the window's word that the person made this start by hand in it: true or false, nothing else)
+                let by_hand = match params.get("by_hand") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err((-32602, format!("by_hand: {}", tr("expected true or false")))),
+                };
+                let asks = if self.consent == Consent::Ask { self.asks(ctx, from_window, exe.as_ref(), &o, by_hand) } else { Asks::default() };
                 let held = {
                     let _asking = lock(&self.asking);
                     self.prompt_gate(&fp, requester, shown_id, exe.as_ref(), &asks)?
@@ -2769,7 +2800,7 @@ impl Daemon {
                         let verified = ctx.is_some_and(|c| c.pidfd.is_some());
                         facts.program = program_of(requester, from_window, exe.as_ref(), verified);
                         facts.window = from_window;
-                        facts.grantable = asks.grant.is_some();
+                        facts.scopes = asks.scopes();
                         facts.grant_note = asks.note.clone();
                         (describe_request(&facts.program, &o, shown, exists), facts)
                     }
@@ -7242,7 +7273,7 @@ mod tests {
                 // (a request without a connection is not the window's)
                 "window": false,
                 // (nor may it be allowed for longer: who asks is not known)
-                "grantable": false,
+                "scopes": [],
                 "grant_note": tr("the program does not let the service see its executable"),
             })
         );
@@ -7365,20 +7396,23 @@ mod tests {
         (child, ctx)
     }
 
-    /// "This session": the person allows a program for longer; its next starts are not asked (told as allowed without
-    /// asking, never a secret), the next service asks again; it covers no more than it captured (the microphone
-    /// added: asked); it is listed, and removed at once.
+    /// "This session" for another program is bound to its very process: its next starts are not asked (told as allowed
+    /// without asking, never a secret); another process of the same file is asked; when the process ends the grant is
+    /// gone (listed no more); the next service asks; it covers no more than it captured (the microphone added: asked);
+    /// it is listed, and removed at once.
     #[test]
-    fn a_program_allowed_for_the_session_is_not_asked_until_the_service_ends() {
+    fn a_session_grant_is_bound_to_one_process() {
         let dir = scratch("grant-session");
         let (d, log) = daemon(Consent::Ask);
-        let (mut child, me) = program_at(&dir.join("prog"), b"", 1);
+        let prog = dir.join("prog");
+        let (mut child, me) = program_at(&prog, b"", 1);
         let mut p = start_params(&dir.join("a.mp4"));
         p["mic"] = json!(false);
         let r = call_from(&d, &me, "record.start", p.clone());
         assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
         let (token, facts) = asked(&log);
-        assert!(facts.grantable && facts.grant_note.is_empty(), "{facts:?}");
+        assert_eq!(facts.scopes, vec!["session"], "another program: this session at most: {facts:?}");
+        assert!(facts.grant_note.is_empty(), "{facts:?}");
         assert_eq!(approve_for(&d, &token, "session")["result"]["approved"], true);
         // its own request, asked again with its id: the approval is used
         let mut again = p.clone();
@@ -7397,71 +7431,58 @@ mod tests {
         assert_eq!(call_from(&d, &me, "record.start", with_mic)["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(questions(&log), 2);
         lock(&d.pending).take();
-        // listed, and removed: asked again at once
+        // another process of the very same file: asked
+        let (mut twin, other) = program_with(&prog, &[], 2, std::process::Command::new(&prog).arg("30"));
+        assert_eq!(call_from(&d, &other, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "another process");
+        lock(&d.pending).take();
+        let _ = (twin.kill(), twin.wait());
+        // listed (the process, by pid and start), and removed: asked again at once
         let list = d.handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "consent.grants"}).to_string()).unwrap();
         let grants = list["result"]["grants"].as_array().unwrap().clone();
         assert_eq!(grants.len(), 1, "{list}");
         assert_eq!((grants[0]["scope"].clone(), grants[0]["mic"].clone(), grants[0]["sound"].clone()), (json!("session"), json!(false), json!(true)));
-        assert_eq!(grants[0]["who"]["path"], json!(me.exe.as_ref().unwrap().path));
+        assert_eq!((grants[0]["who"]["pid"].clone(), grants[0]["who"]["path"].clone()), (json!(child.id()), json!(prog.display().to_string())));
         let key = grants[0]["key"].as_str().unwrap();
         let r = d.handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "consent.revoke", "params": {"key": key}}).to_string()).unwrap();
         assert_eq!(r["result"]["revoked"], true, "{r}");
         assert_eq!(call_from(&d, &me, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let (token, _) = asked(&log);
+        assert_eq!(approve_for(&d, &token, "session")["result"]["approved"], true);
         lock(&d.pending).take();
         // another service (the session over): asked
         let (d2, log2) = daemon(Consent::Ask);
-        assert_eq!(call_from(&d2, &me, "record.start", p)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d2, &me, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(questions(&log2), 1);
+        // the process ends: its grant is gone
         let _ = (child.kill(), child.wait());
+        let list = d.handle(&json!({"jsonrpc": "2.0", "id": 5, "method": "consent.grants"}).to_string()).unwrap();
+        assert_eq!(list["result"]["grants"], json!([]), "ended with its process: {list}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// "Always for this app": kept in the person's file and read by the next service (not asked); another file put at
-    /// the program's path (an update, a replacement) is another program, asked; so is the same file at another path,
-    /// and any other program.
+    /// "Always" is for Kalango Cast's own window only: another program asking for it is refused (nothing allowed), and
+    /// is offered this session at most.
     #[test]
-    fn a_program_allowed_always_is_kept_and_a_replaced_binary_is_asked() {
-        let dir = scratch("grant-always");
-        let file = dir.join("config").join("kalango").join("cast-grants");
-        let with_file = || {
-            let (d, log) = daemon(Consent::Ask);
-            (d.with_grants(Grants::from_file(file.clone())), log)
-        };
-        let prog = dir.join("prog");
-        let (mut child, ctx) = program_at(&prog, b"", 1);
-        let (d, log) = with_file();
+    fn another_program_is_never_allowed_always() {
+        let dir = scratch("grant-always-other");
+        let file = dir.join("cast-grants");
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_grants(Grants::from_file(file.clone()));
+        let (mut child, ctx) = program_at(&dir.join("prog"), b"", 1);
         let p = start_params(&dir.join("a.mp4"));
         assert_eq!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
         let (token, facts) = asked(&log);
-        assert!(facts.grantable, "{facts:?}");
-        assert_eq!(approve_for(&d, &token, "always")["result"]["approved"], true);
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        drop(d);
-        // the next service: read from the file, not asked
-        let (d, log) = with_file();
-        let r = call_from(&d, &ctx, "record.start", p.clone());
-        assert_ne!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
-        assert_eq!((questions(&log), auto(&log)), (0, vec!["always"]));
+        assert!(!facts.scopes.contains(&"always"), "{facts:?}");
+        assert_eq!(approve_for(&d, &token, "always")["error"]["code"], -32602);
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| !p.approved), "nothing allowed");
+        assert!(!file.exists(), "nothing kept");
         let _ = (child.kill(), child.wait());
-        // another file at its path: asked
-        let (mut replaced, ctx) = program_at(&prog, b"\0another build", 2);
-        assert_eq!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "a replaced binary is asked");
-        lock(&d.pending).take();
-        let _ = (replaced.kill(), replaced.wait());
-        // the very same file at another path: asked
-        let (mut moved, ctx) = program_at(&dir.join("elsewhere"), b"", 3);
-        assert_eq!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "another path is asked");
-        lock(&d.pending).take();
-        let _ = (moved.kill(), moved.wait());
-        // and another program (this test): asked
-        assert_eq!(call_from(&d, &verified(std::process::id(), 4), "record.start", p)["error"]["code"], CONSENT_REQUIRED);
-        assert_eq!(questions(&log), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Only a program the service is sure of may be allowed for longer: one that runs others' scripts (an interpreter),
-    /// or one not checked with its pidfd, is allowed only once (the window is told why), and asking for longer is
-    /// refused without allowing anything.
+    /// Only a process the service can be sure of may be allowed for this session: one that runs others' scripts (an
+    /// interpreter), or one not checked with its pidfd, is allowed only once (the window is told why), and asking for
+    /// longer is refused without allowing anything.
     #[test]
     fn a_program_the_service_cannot_be_sure_of_is_allowed_only_once() {
         let dir = scratch("grant-once");
@@ -7476,10 +7497,8 @@ mod tests {
         let p = start_params(&dir.join("a.mp4"));
         assert_eq!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
         let (token, facts) = asked(&log);
-        assert!(
-            !facts.grantable && facts.grant_note == tr("it runs other programs and scripts: allowing it for longer would allow all of them"),
-            "{facts:?}"
-        );
+        assert!(facts.scopes.is_empty(), "{facts:?}");
+        assert_eq!(facts.grant_note, tr("it runs other programs and scripts: allowing it for longer would allow all of them"));
         for scope in ["session", "always"] {
             assert_eq!(approve_for(&d, &token, scope)["error"]["code"], -32602, "{scope}");
         }
@@ -7492,46 +7511,66 @@ mod tests {
         unchecked.pidfd = None;
         assert_eq!(call_from(&d, &unchecked, "record.start", p)["error"]["code"], CONSENT_REQUIRED);
         let (_, facts) = asked(&log);
-        assert!(!facts.grantable && !facts.grant_note.is_empty(), "{facts:?}");
+        assert!(facts.scopes.is_empty() && !facts.grant_note.is_empty(), "{facts:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A grant is never used by a process that is not the program the person allowed as it is built: one started with
-    /// code put into it (LD_PRELOAD and the like), one under a debugger, the dynamic loader run by hand on it, or a text
-    /// tool that runs programs; each is asked (security review: the grant was keyed on the executable alone).
+    /// Defence in depth on top of the binding to one process: a process started with code put into it (LD_PRELOAD and
+    /// the like, or an option that loads code), the dynamic loader run by hand, or a text tool that runs programs, is
+    /// offered only this request; a process allowed for the session that is then traced (a debugger) is asked.
     #[test]
-    fn a_granted_program_with_code_put_into_it_is_asked() {
+    fn a_process_with_code_put_into_it_is_allowed_only_once() {
+        use std::os::unix::process::CommandExt;
         let dir = scratch("grant-tampered");
         let (d, log) = daemon(Consent::Ask);
         let prog = dir.join("prog");
-        let (mut clean, ctx) = program_at(&prog, b"", 1);
+        let (mut clean, clean_ctx) = program_at(&prog, b"", 1);
         let p = start_params(&dir.join("a.mp4"));
-        assert_eq!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
-        let (token, _) = asked(&log);
-        assert_eq!(approve_for(&d, &token, "session")["result"]["approved"], true);
-        lock(&d.pending).take();
-        assert_ne!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "the clean one: allowed");
-        let ask = |ctx: &ConnCtx, what: &str| {
+        let once_only = |ctx: &ConnCtx, what: &str| {
             let n = questions(&log);
             let r = call_from(&d, ctx, "record.start", p.clone());
             assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{what}: {r}");
             assert_eq!(questions(&log), n + 1, "{what}");
-            let (_, facts) = asked(&log);
-            assert!(!facts.grantable && !facts.grant_note.is_empty(), "{what}: {facts:?}");
+            let (token, facts) = asked(&log);
+            assert!(facts.scopes.is_empty() && !facts.grant_note.is_empty(), "{what}: {facts:?}");
+            assert_eq!(approve_for(&d, &token, "session")["error"]["code"], -32602, "{what}");
             lock(&d.pending).take();
         };
-        // the same file, started with code put into it
         for (var, value) in
             [("LD_PRELOAD", "/nonexistent/x.so"), ("LD_AUDIT", "/nonexistent/a.so"), ("GCONV_PATH", "/tmp"), ("NODE_OPTIONS", "--require x")]
         {
             let (mut c, ctx) = program_with(&prog, &[(var, value)], 2, std::process::Command::new(&prog).arg("30"));
-            ask(&ctx, var);
+            once_only(&ctx, var);
             let _ = (c.kill(), c.wait());
         }
-        // under a debugger (this test traces it)
+        let (mut c, ctx) = program_with(&prog, &[], 3, std::process::Command::new(&prog).arg0("--gtk-module=/tmp/x.so").arg("30"));
+        once_only(&ctx, "an option that loads code");
+        let _ = (c.kill(), c.wait());
+        let loader = Path::new("/lib64/ld-linux-x86-64.so.2");
+        if loader.exists() {
+            let real = std::fs::canonicalize(loader).unwrap();
+            let (mut c, ctx) = program_with(&real, &[], 4, std::process::Command::new(loader).arg(&prog).arg("30"));
+            once_only(&ctx, "the loader");
+            let _ = (c.kill(), c.wait());
+        }
+        let awk = ["/usr/bin/gawk", "/usr/bin/mawk", "/usr/bin/awk"].into_iter().map(Path::new).find(|a| a.exists());
+        if let Some(awk) = awk {
+            let real = std::fs::canonicalize(awk).unwrap();
+            // (reading a pipe this test holds: nothing else is started)
+            let (mut c, ctx) = program_with(&real, &[], 5, std::process::Command::new(awk).arg("{ }").stdin(std::process::Stdio::piped()));
+            once_only(&ctx, "awk");
+            let _ = (c.kill(), c.wait());
+        }
+        // the clean process, allowed for the session, then traced: asked while traced
+        assert_eq!(call_from(&d, &clean_ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let (token, _) = asked(&log);
+        assert_eq!(approve_for(&d, &token, "session")["result"]["approved"], true);
+        lock(&d.pending).take();
+        assert_ne!(call_from(&d, &clean_ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "allowed");
         // SAFETY: PTRACE_SEIZE of our own child (it is not stopped), then PTRACE_DETACH below.
         assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SEIZE, clean.id() as libc::pid_t, 0, 0) }, 0, "{}", std::io::Error::last_os_error());
-        ask(&ctx, "traced");
+        assert_eq!(call_from(&d, &clean_ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "traced: asked");
+        lock(&d.pending).take();
         // SAFETY: interrupts the tracee we seized, waits for its stop, and detaches from it.
         unsafe {
             libc::ptrace(libc::PTRACE_INTERRUPT, clean.id() as libc::pid_t, 0, 0);
@@ -7539,32 +7578,17 @@ mod tests {
             libc::waitpid(clean.id() as libc::pid_t, &mut st, 0);
             libc::ptrace(libc::PTRACE_DETACH, clean.id() as libc::pid_t, 0, 0);
         }
-        assert_ne!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "no longer traced: allowed");
+        assert_ne!(call_from(&d, &clean_ctx, "record.start", p)["error"]["code"], CONSENT_REQUIRED, "no longer traced: allowed");
         let _ = (clean.kill(), clean.wait());
-        // the dynamic loader run by hand on it
-        let loader = Path::new("/lib64/ld-linux-x86-64.so.2");
-        if loader.exists() {
-            let real = std::fs::canonicalize(loader).unwrap();
-            let (mut c, ctx) = program_with(&real, &[], 3, std::process::Command::new(loader).arg(&prog).arg("30"));
-            ask(&ctx, "the loader");
-            let _ = (c.kill(), c.wait());
-        }
-        // a text tool that runs programs
-        let awk = ["/usr/bin/gawk", "/usr/bin/mawk", "/usr/bin/awk"].into_iter().map(Path::new).find(|a| a.exists());
-        if let Some(awk) = awk {
-            let real = std::fs::canonicalize(awk).unwrap();
-            // (reading a pipe this test holds: nothing else is started)
-            let (mut c, ctx) = program_with(&real, &[], 4, std::process::Command::new(awk).arg("{ }").stdin(std::process::Stdio::piped()));
-            ask(&ctx, "awk");
-            let _ = (c.kill(), c.wait());
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The window (the app that started this service) allowed always: its own starts are not asked, by the next service
-    /// it starts too; another program still is.
+    /// The window (the app that started this service) allowed always: offered every scope; its starts made by hand are
+    /// not asked, by the next service it starts too; a start it relays from elsewhere (not by hand: obs-websocket, a
+    /// script, an agent) is asked. A file of grants written by another program (it can, as the person) can at most skip
+    /// the dialog for a start the person made by hand in the window; another program is never covered by it.
     #[test]
-    fn the_window_allowed_always_is_not_asked() {
+    fn the_windows_always_grant_covers_only_starts_made_by_hand() {
         let dir = scratch("grant-window");
         let file = dir.join("cast-grants");
         let me = std::process::id();
@@ -7576,21 +7600,37 @@ mod tests {
         let (d, log) = window_daemon();
         let mut window = verified(me, 1);
         window.exe = None;
-        let p = start_params(&dir.join("a.mp4"));
-        let r = call_from(&d, &window, "record.start", p.clone());
+        let mut by_hand = start_params(&dir.join("a.mp4"));
+        by_hand["by_hand"] = json!(true);
+        let relayed = start_params(&dir.join("a.mp4"));
+        let r = call_from(&d, &window, "record.start", by_hand.clone());
         assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
         let (token, facts) = asked(&log);
-        assert!(facts.window && facts.grantable, "{facts:?}");
+        assert!(facts.window && facts.scopes == vec!["session", "always"], "{facts:?}");
         assert_eq!(approve_for(&d, &token, "always")["result"]["approved"], true);
         drop(d);
         let (d, log) = window_daemon();
-        assert_ne!(call_from(&d, &window, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        assert_ne!(call_from(&d, &window, "record.start", by_hand.clone())["error"]["code"], CONSENT_REQUIRED, "by hand: not asked");
         assert_eq!(auto(&log), vec!["always"]);
-        // a service whose window is another process: that grant is not its
+        assert_eq!(call_from(&d, &window, "record.start", relayed.clone())["error"]["code"], CONSENT_REQUIRED, "relayed: asked");
+        lock(&d.pending).take();
+        let mut odd = by_hand.clone();
+        odd["by_hand"] = json!("yes");
+        assert_eq!(call_from(&d, &window, "record.start", odd)["error"]["code"], -32602);
+        // a file written by another program of the person: the same at most
+        let forged = dir.join("forged");
+        std::fs::write(&forged, "# kalango-cast grants v2\n{\"who\":\"window\",\"mic\":true,\"sound\":true,\"since\":1}\n").unwrap();
+        std::fs::set_permissions(&forged, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (f, flog) = daemon(Consent::Ask);
+        let f = f.with_owner(Some(owner.clone())).with_grants(Grants::from_file(forged));
+        assert_eq!(call_from(&f, &window, "record.start", relayed)["error"]["code"], CONSENT_REQUIRED, "forged + relayed: asked");
+        lock(&f.pending).take();
+        assert_ne!(call_from(&f, &window, "record.start", by_hand.clone())["error"]["code"], CONSENT_REQUIRED, "forged + by hand");
+        assert_eq!(questions(&flog), 1);
+        // a service whose window is another process: that grant is not its (this process is a program like any other)
         let (other, olog) = daemon(Consent::Ask);
         let other = other.with_grants(Grants::from_file(file.clone()));
-        // (this process is a program like any other there, seen with its executable)
-        assert_eq!(call_from(&other, &verified(me, 2), "record.start", p)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&other, &verified(me, 2), "record.start", by_hand)["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(questions(&olog), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

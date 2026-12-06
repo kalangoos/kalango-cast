@@ -179,11 +179,14 @@
   "it is built on Electron or Chromium, which take code from their command line and environment": "ele é feito com Electron ou Chromium, que aceitam código da linha de comando e do ambiente",
   "it runs other programs and scripts: allowing it for longer would allow all of them": "ele roda outros programas e scripts: permiti-lo por mais tempo permitiria todos eles",
   "it was started with settings that put other code into it (such as LD_PRELOAD)": "ele foi iniciado com variáveis que põem outro código nele (como LD_PRELOAD)",
-  "its executable could not be read": "o executável dele não pôde ser lido",
   "recording allowed without asking ({scope}, as the person chose): {program}": "gravação permitida sem perguntar ({scope}, como a pessoa escolheu): {program}",
   "the file of permissions is not in a format this service knows": "o arquivo de permissões não está num formato que este serviço conhece",
   "the file of permissions is not only the person's (another owner, open to others, or not a plain file)": "o arquivo de permissões não é só da pessoa (outro dono, aberto a outros, ou não é um arquivo comum)",
   "the program could not be checked (this system cannot tell the service which process connected)": "o programa não pôde ser conferido (este sistema não diz ao serviço qual processo se conectou)",
   "the program does not let the service see its executable": "o programa não deixa o serviço ver o executável dele",
-  "the program's state could not be read": "o estado do programa não pôde ser lido"
+  "the program's state could not be read": "o estado do programa não pôde ser lido",
+  "Only Kalango Cast's own window can be allowed always; another program, for this session at most": "Só a própria janela do Kalango Cast pode ser permitida sempre; outro programa, no máximo nesta sessão",
+  "it was started with options that put other code into it": "ele foi iniciado com opções que põem outro código nele",
+  "on this system any program of yours may change another's memory (Yama ptrace_scope 0)": "neste sistema qualquer programa seu pode mudar a memória de outro (Yama ptrace_scope 0)",
+  "only Kalango Cast's own window can be allowed always": "só a própria janela do Kalango Cast pode ser permitida sempre"
 }
