@@ -1696,7 +1696,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 Some(s.key()),
             );
         } else if s == Section::Performance {
-            stack.add_named(&page_scroll(&crate::performance::page(replay_check.clone())), Some(s.key()));
+            let page = crate::performance::page(replay_check.clone(), scenes_state.clone(), profile_btns.clone());
+            stack.add_named(&page_scroll(&page), Some(s.key()));
         }
     }
     let go = {
@@ -1754,7 +1755,21 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let first_sources = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["sources"]).build();
     {
         let go = go.clone();
-        let first = crate::first_use::page(profile_btns.clone(), &first_sources, move || go(Section::Studio));
+        let to_editor = go.clone();
+        let first = crate::first_use::page(
+            crate::first_use::Studio {
+                window: window.clone(),
+                profiles: profile_btns.clone(),
+                desktop: desktop_switch.clone(),
+                mic: mic_switch.clone(),
+                cursor: cursor_check.clone(),
+                folder: out_folder.clone(),
+                folder_label: folder_label.clone(),
+            },
+            &first_sources,
+            move || go(Section::Studio),
+            move || to_editor(Section::SceneEditor),
+        );
         stack.add_named(&page_scroll(&first), Some("first-use"));
     }
     for (s, b, _) in &navs {
@@ -1818,6 +1833,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             desktop: desktop_switch.clone(),
             cursor: cursor_check.clone(),
             scrim: scrim.clone(),
+            editor: scene_editor.clone().expect("the scene editor page"),
+            open_editor: {
+                let go = go.clone();
+                std::rc::Rc::new(move || go(Section::SceneEditor))
+            },
         });
         add.connect_clicked(move |_| crate::add_source::open(&targets));
     }

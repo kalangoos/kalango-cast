@@ -27,6 +27,8 @@ struct Sample {
     gpu_name: String,
     /// The engine's `record.status` while it records.
     status: Option<Value>,
+    /// Its `live.status` while it records.
+    live: Option<Value>,
 }
 
 /// The whole machine's CPU use between two `/proc/stat` reads.
@@ -60,6 +62,11 @@ fn engine_status() -> Option<Value> {
     (v.get("recording") == Some(&json!(true))).then_some(v)
 }
 
+fn live_status() -> Option<Value> {
+    let socket = crate::client::default_socket()?;
+    crate::client::call(&socket, "live.status", json!({}), Duration::from_millis(800)).ok()
+}
+
 /// Samples every second until `stop`.
 fn sampler(stop: Arc<AtomicBool>, tx: async_channel::Sender<Sample>) {
     std::thread::spawn(move || {
@@ -69,12 +76,14 @@ fn sampler(stop: Arc<AtomicBool>, tx: async_channel::Sender<Sample>) {
         while !stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_secs(1));
             let (gpu, _) = nvml.as_ref().map(|n| n.sample()).unwrap_or((None, None));
+            let status = engine_status();
             let s = Sample {
+                live: status.as_ref().and_then(|_| live_status()),
                 cpu: cpu.sample(),
                 gpu,
                 vram: nvml.as_ref().and_then(|n| n.memory()),
                 gpu_name: nvml.as_ref().map(|n| n.name.clone()).unwrap_or_default(),
-                status: engine_status(),
+                status,
             };
             if tx.send_blocking(s).is_err() {
                 break;
@@ -211,6 +220,8 @@ fn chart(data: Rc<RefCell<VecDeque<f64>>>, max: Rc<Cell<f64>>, color_class: &str
 type Series = Rc<RefCell<VecDeque<f64>>>;
 /// Lists the encoders, marking the one in use.
 type FillEncoders = Rc<dyn Fn(Option<&str>)>;
+/// Shows the Composition and Live stages: (sources as GPU memory, the `live.status` answer).
+type ShowStages = Rc<dyn Fn(bool, Option<&Value>)>;
 
 fn graph_panel(title: &str, color_class: &str) -> (gtk::Box, gtk::Label, Series, Rc<Cell<f64>>, gtk::DrawingArea) {
     let p = vbox(0);
@@ -300,7 +311,7 @@ impl Capacity {
         let _ = std::fs::write(p, self.to_json().to_string());
     }
 
-    fn verdict(&self, size: usize, sessions: usize) -> Option<Verdict> {
+    pub(crate) fn verdict(&self, size: usize, sessions: usize) -> Option<Verdict> {
         self.fps.iter().find(|(a, b, _)| *a == size && *b == sessions).map(|(_, _, v)| capacity::verdict(*v, 60))
     }
 
@@ -313,44 +324,170 @@ impl Capacity {
 }
 
 /// Messages from the capacity test's thread.
-enum Test {
+pub(crate) enum Test {
+    /// The cell (size, sessions) being measured now.
     Step(usize, usize),
+    /// A cell measured: frames per second per session (0: the encoder took no more sessions).
+    Cell(usize, usize, f64),
+    /// Each second while it runs: the whole machine's CPU use, % (None: not read yet) and the GPU's (None: no NVML).
+    Reading(Option<f64>, Option<u32>),
     Done(Result<Capacity, String>),
 }
 
-fn run_capacity(tx: async_channel::Sender<Test>) {
-    std::thread::spawn(move || {
-        let caps = cast_encode::probe();
-        let Some(kind) = cast_encode::choose(&caps, None, VideoCodec::H264) else {
-            let _ = tx.send_blocking(Test::Done(Err(tr("No encoder is available on this machine.").into())));
-            return;
-        };
-        let nvml = cast_encode::nvml::Nvml::open();
-        let mut out = Capacity { encoder: kind_name(kind).into(), ..Capacity::default() };
-        for (i, (w, h, _)) in SIZES.iter().enumerate() {
-            for (j, n) in SESSIONS.iter().enumerate() {
-                let _ = tx.send_blocking(Test::Step(i, j));
-                // about 4 s of frames per cell: 9 cells ≈ 40 s
-                match capacity::measure(kind, *w, *h, 60, *n, 240) {
-                    Ok(fps) => out.fps.push((i, j, fps)),
-                    Err(e) => {
-                        // more sessions than the encoder allows: the remaining cells of this size are "no"
-                        if j == 0 {
-                            let _ = tx.send_blocking(Test::Done(Err(e.0)));
-                            return;
-                        }
-                        out.fps.push((i, j, 0.0));
-                    }
-                }
-                if let Some(g) = nvml.as_ref().and_then(|n| n.sample().0) {
-                    out.gpu_peak = Some(out.gpu_peak.unwrap_or(0).max(g));
+/// A capacity test runs (one at a time: two would measure each other).
+static TESTING: AtomicBool = AtomicBool::new(false);
+
+/// Runs the capacity test on a thread of its own (the encoder `cast_encode::choose` picks; about 40 s), saving the
+/// result; `stop` ends it after the cell being measured (nothing saved then). The readings come each second meanwhile.
+pub(crate) fn run_capacity(tx: async_channel::Sender<Test>, stop: Arc<AtomicBool>) {
+    if TESTING.swap(true, Ordering::AcqRel) {
+        let _ = tx.send_blocking(Test::Done(Err(tr("A capacity test is already running.").into())));
+        return;
+    }
+    // the readings, each second, until the test ends
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        let (tx, done) = (tx.clone(), done.clone());
+        std::thread::spawn(move || {
+            let nvml = cast_encode::nvml::Nvml::open();
+            let mut cpu = CpuMeter { last: None };
+            cpu.sample();
+            while !done.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_secs(1));
+                let gpu = nvml.as_ref().and_then(|n| n.sample().0);
+                if done.load(Ordering::Acquire) || tx.send_blocking(Test::Reading(cpu.sample(), gpu)).is_err() {
+                    break;
                 }
             }
+        });
+    }
+    std::thread::spawn(move || {
+        let out = capacity_cells(&tx, &stop);
+        done.store(true, Ordering::Release);
+        TESTING.store(false, Ordering::Release);
+        if let Ok(c) = &out {
+            c.save();
         }
-        out.when = glib::DateTime::now_local().map(|d| d.to_unix()).unwrap_or(0);
-        out.save();
-        let _ = tx.send_blocking(Test::Done(Ok(out)));
+        let _ = tx.send_blocking(Test::Done(out));
     });
+}
+
+/// The test's cells, measured in turn (each told as it starts and as it ends).
+fn capacity_cells(tx: &async_channel::Sender<Test>, stop: &AtomicBool) -> Result<Capacity, String> {
+    let caps = cast_encode::probe();
+    let kind = cast_encode::choose(&caps, None, VideoCodec::H264).ok_or_else(|| tr("No encoder is available on this machine.").to_string())?;
+    let nvml = cast_encode::nvml::Nvml::open();
+    let mut out = Capacity { encoder: kind_name(kind).into(), ..Capacity::default() };
+    for (i, (w, h, _)) in SIZES.iter().enumerate() {
+        for (j, n) in SESSIONS.iter().enumerate() {
+            if stop.load(Ordering::Acquire) {
+                return Err(tr("The capacity test was stopped.").into());
+            }
+            let _ = tx.send_blocking(Test::Step(i, j));
+            // about 4 s of frames per cell: 9 cells ≈ 40 s
+            let fps = match capacity::measure(kind, *w, *h, 60, *n, 240) {
+                Ok(fps) => fps,
+                // the first session of a size failing is the encoder failing
+                Err(e) if j == 0 => return Err(e.0),
+                // more sessions than the encoder allows: the remaining cells of this size are "no"
+                Err(_) => 0.0,
+            };
+            out.fps.push((i, j, fps));
+            let _ = tx.send_blocking(Test::Cell(i, j, fps));
+            if let Some(g) = nvml.as_ref().and_then(|n| n.sample().0) {
+                out.gpu_peak = Some(out.gpu_peak.unwrap_or(0).max(g));
+            }
+        }
+    }
+    out.when = glib::DateTime::now_local().map(|d| d.to_unix()).unwrap_or(0);
+    Ok(out)
+}
+
+/// The names of the sizes the capacity test measures ("720p60"…), in order.
+pub(crate) fn capacity_sizes() -> [&'static str; 3] {
+    SIZES.map(|(_, _, name)| name)
+}
+
+/// How many sizes and session counts the test measures.
+pub(crate) const CAPACITY_SHAPE: (usize, usize) = (SIZES.len(), SESSIONS.len());
+
+/// The verdict of a measured rate (frames per second per session) against the 60 fps the test asks for.
+pub(crate) fn capacity_verdict(fps: f64) -> Verdict {
+    capacity::verdict(fps, 60)
+}
+
+/// While the window is not in focus and the person keeps the preview light: a picture read at most this often (10 a
+/// second instead of the engine's 20)…
+pub const SLOW_PREVIEW_EVERY_NS: u64 = 100_000_000;
+/// …and the engine asked for pictures only this long after each read (it scales and reads back none in between).
+pub const SLOW_PREVIEW_WANT_NS: u64 = 60_000_000;
+
+/// Where the page's own choices are kept (`$XDG_CONFIG_HOME/kalango/cast/desempenho.json`).
+fn prefs_path() -> std::path::PathBuf {
+    glib::user_config_dir().join("kalango").join("cast").join("desempenho.json")
+}
+
+/// Whether the preview is kept light out of focus, as kept in `path` (on when nothing says otherwise, as drawn).
+fn load_light(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("light_preview").and_then(Value::as_bool))
+        .unwrap_or(true)
+}
+
+/// Keeps the choice in `path` (a new file renamed over it: never half written).
+fn save_light(path: &std::path::Path, on: bool) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".desempenho-{}", std::process::id()));
+    std::fs::write(&tmp, json!({"light_preview": on}).to_string())?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+thread_local! {
+    static LIGHT: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether the Studio's preview gets lighter while the window is not in focus (the page's switch; read once).
+pub fn light_preview() -> bool {
+    LIGHT.with(|l| {
+        l.get().unwrap_or_else(|| {
+            let v = load_light(&prefs_path());
+            l.set(Some(v));
+            v
+        })
+    })
+}
+
+fn set_light_preview(on: bool) {
+    LIGHT.with(|l| l.set(Some(on)));
+    if let Err(e) = save_light(&prefs_path(), on) {
+        crate::say!("kalango-cast-app: {}: {e}", prefs_path().display());
+    }
+}
+
+/// Whether the preview runs slow now: the window out of focus (`active` false) and the person keeps it light.
+pub fn preview_is_slow(active: bool) -> bool {
+    !active && light_preview()
+}
+
+/// The Composition stage of a recording started now with the collection of `profile`: its number of scenes and the
+/// layers of the one on the air (None: one screen whole, recorded as it is, nothing composed).
+fn composition(scenes: &crate::scenes::Scenes, profile: crate::model::Profile) -> Option<(usize, usize)> {
+    let c = scenes.collections.get(crate::scenes::profile_key(profile))?;
+    if c.is_single_source() {
+        return None;
+    }
+    Some((c.scenes.len(), c.current().map_or(0, |s| s.layers.iter().filter(|l| l.visible).count())))
+}
+
+/// The Live stage: (destinations on, their bitrate in kbit/s) of a `live.status` answer (None: off the air).
+fn live_stage(v: &Value) -> Option<(usize, u64)> {
+    let on: Vec<&Value> = v["live"].as_array()?.iter().filter(|d| d["state"].as_str().is_some_and(|s| s != "stopped")).collect();
+    (!on.is_empty()).then(|| (on.len(), on.iter().map(|d| d["kbps"].as_u64().unwrap_or(0)).sum()))
 }
 
 /// power-profiles-daemon's profiles, in the design's order.
@@ -414,9 +551,13 @@ async fn set_profile(profile: &str) -> Result<(), String> {
     Err(last)
 }
 
-/// The page.
-/// `replay` is the Studio's replay buffer choice.
-pub fn page(replay: gtk::CheckButton) -> gtk::Box {
+/// The page. `replay` is the Studio's replay buffer choice; `scenes` and `profiles` (the Studio's profile toggles)
+/// say what the recording composes.
+pub fn page(
+    replay: gtk::CheckButton,
+    scenes: Rc<RefCell<crate::scenes::Scenes>>,
+    profiles: Vec<(crate::model::Profile, gtk::ToggleButton)>,
+) -> gtk::Box {
     let root = vbox(0);
     root.add_css_class("after-page");
     // header
@@ -484,14 +625,61 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
     let path_row = hbox(0);
     path_row.set_margin_top(8);
     let (st_cap, capt_sub, cap_val) = stage(tr("Capture"));
-    let (st_comp, comp_sub, _) = stage(tr("Composition"));
-    comp_sub.set_label(tr("none: one source per recording"));
-    st_comp.add_css_class("dim-stage");
+    let (st_comp, comp_sub, comp_val) = stage(tr("Composition"));
     let (st_enc, enc_sub, enc_val) = stage(tr("Encoder"));
     let (st_rec, rec_sub, rec_val) = stage(tr("Recording session"));
-    let (st_live, live_sub, _) = stage(tr("Live"));
-    live_sub.set_label(tr("streaming is not in the engine yet"));
-    st_live.add_css_class("dim-stage");
+    let (st_live, live_sub, live_val) = stage(tr("Live"));
+    // what a recording composes (the profile's scenes) and whether it goes live, as they are now
+    let show_stages: ShowStages = {
+        let (st_comp, comp_sub, comp_val, st_live, live_sub, live_val) =
+            (st_comp.clone(), comp_sub.clone(), comp_val.clone(), st_live.clone(), live_sub.clone(), live_val.clone());
+        Rc::new(move |dmabuf: bool, live: Option<&Value>| {
+            let profile = profiles.iter().find(|(_, b)| b.is_active()).map_or(crate::model::Profile::Work, |(p, _)| *p);
+            match composition(&scenes.borrow(), profile) {
+                Some((n, layers)) => {
+                    comp_sub.set_label(&if n == 1 {
+                        tr("1 scene · on the GPU").to_string()
+                    } else {
+                        trf("{n} scenes · on the GPU", &[("n", n.to_string())])
+                    });
+                    comp_val.set_label(&if layers == 1 {
+                        tr("1 layer on the air").to_string()
+                    } else {
+                        trf("{n} layers on the air", &[("n", layers.to_string())])
+                    });
+                    st_comp.remove_css_class("dim-stage");
+                }
+                None => {
+                    comp_sub.set_label(tr("none: one screen whole, as it is"));
+                    comp_val.set_label("—");
+                    st_comp.add_css_class("dim-stage");
+                }
+            }
+            // no frame of a scene passes through the CPU when its sources come as GPU memory
+            if dmabuf && !st_comp.has_css_class("dim-stage") {
+                st_comp.add_css_class("zero");
+            } else {
+                st_comp.remove_css_class("zero");
+            }
+            match live.and_then(live_stage) {
+                Some((n, kbps)) => {
+                    live_sub.set_label(&if n == 1 {
+                        tr("RTMP · 1 destination").to_string()
+                    } else {
+                        trf("RTMP · {n} destinations", &[("n", n.to_string())])
+                    });
+                    live_val.set_label(&format!("{} Mbit/s", decimal(kbps as f64 / 1000.0, 1)));
+                    st_live.remove_css_class("dim-stage");
+                }
+                None => {
+                    live_sub.set_label(tr("Off the air"));
+                    live_val.set_label("—");
+                    st_live.add_css_class("dim-stage");
+                }
+            }
+        })
+    };
+    show_stages(false, None);
     for (i, st) in [&st_cap, &st_comp, &st_enc, &st_rec, &st_live].into_iter().enumerate() {
         if i > 0 {
             // the arrow in the middle of a 40 px gap
@@ -669,8 +857,11 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
         energy.append(&r);
         sw
     };
-    switch_row(tr("Preview at 30 fps when the window is not in focus"), false, false, tr("The live preview is not in the engine yet."));
-    switch_row(tr("Pause thumbnails of scenes out of view"), false, false, tr("Scene thumbnails are not in the engine yet."));
+    // the Studio's preview: 10 pictures a second instead of 20 while the window is not in focus (the engine draws fewer
+    // too); the scenes' thumbnails are drawings of their layout, never live, so there is nothing of theirs to pause
+    let light = switch_row(tr("Preview at 10 fps when the window is not in focus"), light_preview(), true, "");
+    light.set_widget_name("perf-light-preview");
+    light.connect_active_notify(|sw| set_light_preview(sw.is_active()));
     // measured (docs/DESEMPENHO.md): the full buffer takes ~110 MB at 6 Mbit/s and ~270 MB at 15 Mbit/s
     let replay_sw = switch_row(
         tr("Replay buffer: the last 2 min in memory to save as a clip (~110 MB at 6 Mbit/s, ~270 MB at 15 Mbit/s)"),
@@ -744,7 +935,7 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
             }
             b.set_sensitive(false);
             let (tx, rx) = async_channel::unbounded::<Test>();
-            run_capacity(tx);
+            run_capacity(tx, Arc::new(AtomicBool::new(false)));
             let (b, cap_title, cap_sub, show_capacity) = (b.clone(), cap_title.clone(), cap_sub.clone(), show_capacity.clone());
             glib::spawn_future_local(async move {
                 while let Ok(m) = rx.recv().await {
@@ -755,6 +946,7 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                                 &[("size", SIZES[i].2.to_string()), ("n", (SESSIONS[j] - 1).to_string())],
                             ));
                         }
+                        Test::Cell(..) | Test::Reading(..) => {}
                         Test::Done(r) => {
                             match r {
                                 Ok(c) => show_capacity(&c),
@@ -939,8 +1131,8 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                 cpu_d.clone(),
                 vram_d.clone(),
             );
-            let (encode_ms, hist_d, hist_note, recording, fill_encoders) =
-                (encode_ms.clone(), hist_d.clone(), hist_note.clone(), recording.clone(), fill_encoders.clone());
+            let (encode_ms, hist_d, hist_note, recording, fill_encoders, show_stages) =
+                (encode_ms.clone(), hist_d.clone(), hist_note.clone(), recording.clone(), fill_encoders.clone(), show_stages.clone());
             glib::spawn_future_local(async move {
                 let mut was_recording = None;
                 while let Ok(sm) = rx.recv().await {
@@ -974,6 +1166,7 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                         was_recording = Some(on);
                     }
                     let Some(st) = sm.status else {
+                        show_stages(false, None);
                         for l in [&path_v, &lat_v, &fps_v, &drop_v, &cap_val, &enc_val, &rec_val] {
                             l.set_label("—");
                         }
@@ -989,6 +1182,7 @@ pub fn page(replay: gtk::CheckButton) -> gtk::Box {
                     };
                     let zero = st.get("zero_copy") == Some(&json!(true));
                     let dmabuf = st.get("dmabuf") == Some(&json!(true));
+                    show_stages(dmabuf, sm.live.as_ref());
                     path_v.set_label(if zero && dmabuf {
                         tr("Zero-copy")
                     } else if dmabuf {
@@ -1071,6 +1265,65 @@ switch:disabled { opacity: 0.5; }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scenes::{full, Collection, SceneDef, SceneSource, Scenes};
+
+    /// The light preview's choice is on until the person turns it off, and kept as they leave it.
+    #[test]
+    fn the_light_preview_choice_is_kept() {
+        let dir = cast_core::testing::path("kalango-cast-app-perf-prefs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("kalango").join("cast").join("desempenho.json");
+        assert!(load_light(&f), "on when nothing was chosen (as drawn)");
+        save_light(&f, false).unwrap();
+        assert!(!load_light(&f));
+        save_light(&f, true).unwrap();
+        assert!(load_light(&f));
+        std::fs::write(&f, "not json").unwrap();
+        assert!(load_light(&f), "a broken file is the default");
+        let left: Vec<_> =
+            std::fs::read_dir(f.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with('.')).collect();
+        assert!(left.is_empty(), "no temporary file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Composition stage says what a recording started now composes: nothing for one screen whole, the scenes and the
+    /// layers on the air otherwise.
+    #[test]
+    fn the_composition_stage_follows_the_collection() {
+        use crate::model::Profile;
+        let screen = SceneSource::Monitor { connector: "DP-1".into() };
+        let mut s = Scenes::default();
+        assert_eq!(composition(&s, Profile::Work), None, "no collection yet");
+        s.collections.insert("work".into(), Collection::starting_with(Some(screen.clone())));
+        assert_eq!(composition(&s, Profile::Work), None, "one screen whole: recorded as it is");
+        let cam = full(SceneSource::Camera { node: "c".into(), name: String::new() });
+        let c = s.collections.get_mut("work").unwrap();
+        c.scenes[0].layers.push(cam.clone());
+        c.scenes.push(SceneDef::new("B", vec![full(screen)]));
+        assert_eq!(composition(&s, Profile::Work), Some((2, 2)));
+        s.collections.get_mut("work").unwrap().scenes[0].layers[1].visible = false;
+        assert_eq!(composition(&s, Profile::Work), Some((2, 1)), "a hidden layer is not drawn");
+        assert_eq!(composition(&s, Profile::Gamer), None, "another profile's");
+    }
+
+    #[test]
+    fn the_live_stage_counts_the_destinations_on_the_air() {
+        assert_eq!(live_stage(&json!({"live": []})), None);
+        assert_eq!(live_stage(&json!({"live": [{"state": "stopped", "kbps": 9}]})), None);
+        let v = json!({"live": [{"state": "live", "kbps": 6000}, {"state": "reconnecting", "kbps": 0}, {"state": "stopped", "kbps": 9}]});
+        assert_eq!(live_stage(&v), Some((2, 6000)));
+        assert_eq!(live_stage(&json!({})), None, "an old engine's answer");
+    }
+
+    /// Out of focus and kept light: slow; in focus, or the choice off: the whole rate.
+    #[test]
+    fn the_preview_is_slow_only_out_of_focus_and_when_chosen() {
+        LIGHT.with(|l| l.set(Some(true)));
+        assert!(preview_is_slow(false));
+        assert!(!preview_is_slow(true));
+        LIGHT.with(|l| l.set(Some(false)));
+        assert!(!preview_is_slow(false));
+    }
 
     fn cap(fps: &[[f64; 3]; 3]) -> Capacity {
         let mut c = Capacity { when: 1, encoder: "NVENC".into(), ..Capacity::default() };

@@ -2408,6 +2408,8 @@ impl App {
             });
         }
         let (mut buf, mut last_seq, mut showing, mut tries, mut started_ns) = (Vec::new(), 0u64, false, 0u32, 0u64);
+        // when the next picture is read while the preview runs slow (out of focus)
+        let mut next_read_ns = 0u64;
         let app = self.clone();
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let now = cast_core::clock::monotonic_ns();
@@ -2426,8 +2428,15 @@ impl App {
             }
             let reg = region.borrow();
             let Some(r) = reg.as_ref() else { return glib::ControlFlow::Continue };
+            // out of focus (the Performance page's choice): a picture every 100 ms, and the engine asked for pictures
+            // only just after each read, so it scales and reads back about half as many
+            let slow = crate::performance::preview_is_slow(app.w.window.is_active());
+            if slow && now < next_read_ns {
+                return glib::ControlFlow::Continue;
+            }
+            next_read_ns = now + crate::performance::SLOW_PREVIEW_EVERY_NS;
             if app.w.program_stack.is_mapped() || app.w.preview_stack.is_mapped() || app.w.scene_editor.is_watching() {
-                r.want_until(now + 2_000_000_000);
+                r.want_until(now + if slow { crate::performance::SLOW_PREVIEW_WANT_NS } else { 2_000_000_000 });
             }
             // a picture belongs on screen while a recording or the preview runs (a still screen sends no new frames:
             // the last one stays); otherwise the empty states

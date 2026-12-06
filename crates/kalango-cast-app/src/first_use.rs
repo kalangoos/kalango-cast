@@ -1,9 +1,13 @@
 //! First use (page "34 · Kalango Cast", frames "Primeiro uso · 1 perfil / 2 teste da máquina / 3 primeira cena"): the
-//! steps bar, the profiles, the test of the machine and the first scene. What the engine really does fills it (the
-//! profiles' presets, the encoders the probe finds, the sources the compositor offers); what it does not do yet says so.
+//! steps bar, the profiles (or a `.kalcast.toml` imported, as on the Control page), the test of the machine (the encoders
+//! the probe finds, then the Performance page's capacity test: real encoder sessions, with the GPU and CPU read each
+//! second) and the first scene (the sources the compositor offers; "Adjust scenes" opens the scene editor).
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use cast_core::{tr, trf};
 use gtk::glib;
@@ -290,9 +294,195 @@ pub(crate) fn encoder_name(kind: &str) -> String {
     }
 }
 
-/// The first use page. `profiles` are the Studio's scene buttons (choosing here selects there); `sources` is a list the
-/// app fills with what the compositor offers (the same as the Studio's); `finish` opens the Studio.
-pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox, finish: impl Fn() + 'static) -> gtk::Box {
+/// What the first use reads and sets in the Studio.
+pub struct Studio {
+    pub window: gtk::ApplicationWindow,
+    /// The Studio's profile toggles (choosing here selects there).
+    pub profiles: Vec<(Profile, gtk::ToggleButton)>,
+    pub desktop: gtk::Switch,
+    pub mic: gtk::Switch,
+    pub cursor: gtk::CheckButton,
+    pub folder: Rc<RefCell<PathBuf>>,
+    pub folder_label: gtk::Label,
+}
+
+impl Studio {
+    fn widgets(&self) -> crate::control::ChoiceWidgets<'_> {
+        crate::control::ChoiceWidgets {
+            profiles: &self.profiles,
+            desktop: &self.desktop,
+            mic: &self.mic,
+            cursor: &self.cursor,
+            folder: &self.folder,
+            folder_label: &self.folder_label,
+        }
+    }
+}
+
+/// Imports the `.kalcast.toml` at `path` into the Studio (as the Control page does, strictly) and lights its profile's
+/// card among `cards`; what `note` says is how it went. The profile imported, or why not.
+fn import_into(st: &Studio, cards: &[(Profile, gtk::ToggleButton)], note: &gtk::Label, path: &std::path::Path) -> Result<Profile, String> {
+    let widgets = st.widgets();
+    match crate::control::read_file(path, &widgets.choices()) {
+        Ok(c) => {
+            widgets.apply(&c);
+            if let Some((_, b)) = cards.iter().find(|(p, _)| *p == c.profile) {
+                b.set_active(true);
+            }
+            note.set_label(tr("Imported: the Studio now uses these choices."));
+            Ok(c.profile)
+        }
+        Err(e) => {
+            let why = cast_core::text::escape_unsafe(&e);
+            note.set_label(&trf("Not imported: {why}", &[("why", why.clone())]));
+            Err(why)
+        }
+    }
+}
+
+/// One size of the test of the machine: its disc (waiting, running, room or not), what it is at and how far.
+struct SizeRow {
+    root: gtk::Box,
+    disc: gtk::Box,
+    sub: gtk::Label,
+    bar: gtk::ProgressBar,
+}
+
+impl SizeRow {
+    fn new(name: &str) -> SizeRow {
+        let root = hbox(12);
+        root.add_css_class("first-row");
+        let disc = hbox(0);
+        disc.set_size_request(20, 20);
+        disc.set_valign(gtk::Align::Start);
+        root.append(&disc);
+        let col = vbox(4);
+        col.set_hexpand(true);
+        let n = label(name, &["t13", "semibold"]);
+        line_height(&n, 16);
+        col.append(&n);
+        let sub = label(tr("waiting"), &["t11", "muted"]);
+        sub.set_wrap(true);
+        sub.set_max_width_chars(90);
+        col.append(&sub);
+        let bar = gtk::ProgressBar::new();
+        bar.add_css_class("first-bar");
+        bar.set_visible(false);
+        col.append(&bar);
+        root.append(&col);
+        let r = SizeRow { root, disc, sub, bar };
+        r.set_disc("enc-off", None);
+        r
+    }
+
+    /// The disc's look: its class and its icon (None: plain).
+    fn set_disc(&self, class: &str, icon_name: Option<&'static str>) {
+        while let Some(c) = self.disc.first_child() {
+            self.disc.remove(&c);
+        }
+        for k in ["enc-ok", "enc-off", "enc-run"] {
+            self.disc.remove_css_class(k);
+        }
+        self.disc.add_css_class(class);
+        if let Some(i) = icon_name {
+            self.disc.append(&icon(i, 20, &[if class == "enc-ok" { "accent-on" } else { "muted-fg" }]));
+        }
+    }
+}
+
+/// The test of the machine's widgets that its messages fill.
+struct TestParts {
+    rows: Vec<SizeRow>,
+    gpu: gtk::Label,
+    cpu: gtk::Label,
+    rate: gtk::Label,
+    holds: gtk::Label,
+    note: gtk::Label,
+    cont: gtk::Button,
+    /// The rates measured so far (size, sessions, fps per session).
+    cells: RefCell<Vec<(usize, usize, f64)>>,
+}
+
+/// What a size's verdicts say: alone, with 2 and with 4 ISO tracks.
+fn verdict_word(v: cast_encode::capacity::Verdict) -> &'static str {
+    use cast_encode::capacity::Verdict;
+    match v {
+        Verdict::Ample => tr("room"),
+        Verdict::AtLimit => tr("at the limit"),
+        Verdict::No => tr("no"),
+    }
+}
+
+impl TestParts {
+    /// One message of the capacity test, shown.
+    fn show(&self, m: &crate::performance::Test) {
+        use crate::performance::{capacity_verdict, Test, CAPACITY_SHAPE};
+        let (_, sessions) = CAPACITY_SHAPE;
+        match m {
+            Test::Step(i, j) => {
+                if let Some(r) = self.rows.get(*i) {
+                    r.set_disc("enc-run", None);
+                    r.bar.set_visible(true);
+                    r.sub.set_label(&if *j == 0 {
+                        tr("encoding alone…").to_string()
+                    } else {
+                        trf("encoding with {n} ISO tracks…", &[("n", (j * 2).to_string())])
+                    });
+                }
+            }
+            Test::Cell(i, j, fps) => {
+                self.cells.borrow_mut().push((*i, *j, *fps));
+                self.rate.set_label(&trf("{n} fps", &[("n", format!("{fps:.0}"))]));
+                let Some(r) = self.rows.get(*i) else { return };
+                r.bar.set_fraction((*j + 1) as f64 / sessions as f64);
+                if j + 1 == sessions {
+                    let cells = self.cells.borrow();
+                    let words: Vec<&str> = (0..sessions)
+                        .map(|k| cells.iter().find(|(a, b, _)| a == i && *b == k).map_or("—", |(_, _, f)| verdict_word(capacity_verdict(*f))))
+                        .collect();
+                    r.sub.set_label(&trf(
+                        "alone: {a} · with 2 ISO: {b} · with 4 ISO: {c}",
+                        &[("a", words[0].to_string()), ("b", words[1].to_string()), ("c", words[2].to_string())],
+                    ));
+                    r.bar.set_visible(false);
+                    let alone = cells.iter().find(|(a, b, _)| a == i && *b == 0).map(|(_, _, f)| capacity_verdict(*f));
+                    if alone == Some(cast_encode::capacity::Verdict::No) {
+                        r.set_disc("enc-off", Some("close"));
+                    } else {
+                        r.set_disc("enc-ok", Some("check"));
+                    }
+                }
+            }
+            Test::Reading(cpu, gpu) => {
+                self.gpu.set_label(&gpu.map_or_else(|| tr("no reading").to_string(), |g| trf("{n} %", &[("n", g.to_string())])));
+                if let Some(c) = cpu {
+                    self.cpu.set_label(&trf("{n} %", &[("n", c.round().to_string())]));
+                }
+            }
+            Test::Done(r) => {
+                match r {
+                    Ok(c) => {
+                        self.holds.set_label(&c.summary().unwrap_or_else(|| tr("not 720p60 with room").to_string()));
+                        self.note
+                            .set_label(&trf("Tested with {encoder}. The result stays on the Performance page.", &[("encoder", c.encoder.clone())]));
+                    }
+                    Err(e) => {
+                        for row in &self.rows {
+                            row.bar.set_visible(false);
+                        }
+                        self.note.set_label(&trf("The test did not finish: {why}", &[("why", cast_core::text::escape_unsafe(e))]));
+                    }
+                }
+                self.cont.set_sensitive(true);
+            }
+        }
+    }
+}
+
+/// The first use page. `st` is what it sets in the Studio; `sources` is a list the app fills with what the compositor
+/// offers (the same as the Studio's); `finish` opens the Studio, `adjust` the scene editor.
+pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adjust: impl Fn() + 'static) -> gtk::Box {
+    let st = Rc::new(st);
     let root = vbox(0);
     root.add_css_class("first-use");
     let steps = gtk::Stack::new();
@@ -340,10 +530,16 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     foot1.add_css_class("first-foot");
     foot1.append(&label(tr("← → choose · Enter continues"), &["t11", "dim"]));
     foot1.append(&spacer());
+    // a configuration exported from the Control page (or by hand): read strictly, as there
+    let imported = label("", &["t11", "muted"]);
+    imported.set_widget_name("first-imported");
+    imported.set_valign(gtk::Align::Center);
+    imported.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    imported.set_max_width_chars(60);
+    foot1.append(&imported);
     let import = secondary(tr("Import settings (.kalcast.toml)"), Some("download"));
     import.add_css_class("text");
-    import.set_sensitive(false);
-    import.set_tooltip_text(Some(tr("Settings files are not in the engine yet.")));
+    import.set_widget_name("first-import");
     foot1.append(&import);
     let cont1 = primary(tr("Continue with Gamer"));
     foot1.append(&cont1);
@@ -361,14 +557,26 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
             }
         });
     }
+    {
+        let (st, card_btns, imported) = (st.clone(), card_btns.clone(), imported.clone());
+        import.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder().title(tr("Import a configuration")).modal(true).build();
+            let (st2, card_btns, imported) = (st.clone(), card_btns.clone(), imported.clone());
+            dialog.open(Some(&st.window), gtk::gio::Cancellable::NONE, move |res| {
+                if let Some(path) = res.ok().and_then(|f| f.path()) {
+                    let _ = import_into(&st2, &card_btns, &imported, &path);
+                }
+            });
+        });
+    }
 
-    // ---- 2: test of the machine (the encoders the probe finds; the load test is not in the engine)
+    // ---- 2: test of the machine (the encoders the probe finds, then the capacity test: real encoder sessions)
     let s2 = vbox(0);
     s2.add_css_class("first-step");
     s2.append(&steps_bar(1));
     let h2 = heading(
-        tr("What this machine can do"),
-        tr("The encoders it has decide the quality. The load test (40 seconds measuring GPU, CPU and dropped frames) is not in the engine yet."),
+        tr("Testing what this machine can take"),
+        tr("About 40 seconds of real encoder sessions at 720p, 1080p and 1440p, alone and with 2 or 4 ISO tracks."),
     );
     h2.set_margin_top(36);
     s2.append(&h2);
@@ -391,6 +599,10 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     let looking = label(tr("Looking for encoders…"), &["t12", "muted"]);
     enc_list.append(&looking);
     progress.append(&enc_list);
+    let rows: Vec<SizeRow> = crate::performance::capacity_sizes().iter().map(|name| SizeRow::new(name)).collect();
+    for r in &rows {
+        progress.append(&r.root);
+    }
     s2.append(&progress);
     let measures = gtk::FlowBox::builder()
         .homogeneous(true)
@@ -402,17 +614,33 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
         .build();
     measures.set_halign(gtk::Align::Center);
     measures.set_margin_top(20);
-    for name in [tr("GPU"), tr("CPU"), tr("Frame rate"), tr("Dropped")] {
+    let mut values = Vec::new();
+    for (name, why) in [
+        (tr("GPU"), tr("The whole GPU's use, read each second during the test")),
+        (tr("CPU"), tr("The whole machine's CPU use, read each second during the test")),
+        (tr("Frame rate"), tr("Frames per second each session encoded in the last measure")),
+        (tr("Holds"), tr("The largest size with room, and how many ISO tracks it takes")),
+    ] {
         let m = vbox(4);
         m.add_css_class("first-measure");
         m.set_size_request(206, 69);
         m.append(&label(name, &["t11", "muted"]));
         let v = label("—", &["first-measure-value"]);
-        v.set_tooltip_text(Some(tr("Measured while recording; the load test is not in the engine yet.")));
+        v.set_tooltip_text(Some(why));
         m.append(&v);
         measures.append(&m);
+        values.push(v);
     }
     s2.append(&measures);
+    let test_note =
+        label(tr("Nothing is recorded or sent during the test: the encoder works on made-up frames and throws them away."), &["t11", "dim"]);
+    test_note.set_widget_name("first-test-note");
+    test_note.set_wrap(true);
+    test_note.set_max_width_chars(90);
+    test_note.set_justify(gtk::Justification::Center);
+    test_note.set_halign(gtk::Align::Center);
+    test_note.set_margin_top(16);
+    s2.append(&test_note);
     let gap2 = vbox(0);
     gap2.set_vexpand(true);
     s2.append(&gap2);
@@ -422,9 +650,43 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     let skip = secondary(tr("Skip test"), None);
     foot2.append(&skip);
     let cont2 = primary(tr("Continue"));
+    // on once the test ends (or is skipped)
+    cont2.set_sensitive(false);
     foot2.append(&cont2);
     s2.append(&foot2);
     steps.add_named(&s2, Some("2"));
+    let test = Rc::new(TestParts {
+        rows,
+        gpu: values[0].clone(),
+        cpu: values[1].clone(),
+        rate: values[2].clone(),
+        holds: values[3].clone(),
+        note: test_note.clone(),
+        cont: cont2.clone(),
+        cells: RefCell::new(Vec::new()),
+    });
+    // the test runs once, when its step shows; skipping stops it after the measure under way
+    let stop = Arc::new(AtomicBool::new(false));
+    let started = Rc::new(std::cell::Cell::new(false));
+    let start_test = {
+        let (test, stop, started) = (test.clone(), stop.clone(), started.clone());
+        move || {
+            if started.replace(true) {
+                return;
+            }
+            let (tx, rx) = async_channel::unbounded::<crate::performance::Test>();
+            crate::performance::run_capacity(tx, stop.clone());
+            let test = test.clone();
+            glib::spawn_future_local(async move {
+                while let Ok(m) = rx.recv().await {
+                    test.show(&m);
+                    if matches!(m, crate::performance::Test::Done(_)) {
+                        break;
+                    }
+                }
+            });
+        }
+    };
     // the probe opens the encoders' libraries (no file, no network): off the GTK thread
     {
         let (tx, rx) = async_channel::bounded::<Vec<(String, bool, String)>>(1);
@@ -483,7 +745,7 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     preview.add_css_class("first-picture");
     preview.set_size_request(640, 360);
     preview.set_valign(gtk::Align::Start);
-    let pv = label(tr("The picture appears in the file: the engine does not send it to this window yet."), &["t12", "muted"]);
+    let pv = label(tr("The Studio shows the picture of the screen or window you pick (the system asks you first)."), &["t12", "muted"]);
     pv.set_wrap(true);
     pv.set_max_width_chars(40);
     pv.set_justify(gtk::Justification::Center);
@@ -508,11 +770,10 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     let foot3 = hbox(8);
     foot3.add_css_class("first-foot");
     foot3.append(&spacer());
-    let adjust = secondary(tr("Adjust scenes"), Some("sliders"));
-    adjust.add_css_class("text");
-    adjust.set_sensitive(false);
-    adjust.set_tooltip_text(Some(tr("The engine has no scenes yet: a scene with its sources and their places comes with the scene editor.")));
-    foot3.append(&adjust);
+    let adjust_btn = secondary(tr("Adjust scenes"), Some("sliders"));
+    adjust_btn.add_css_class("text");
+    adjust_btn.set_widget_name("first-adjust");
+    foot3.append(&adjust_btn);
     let open = primary(tr("Open the Studio"));
     foot3.append(&open);
     s3.append(&foot3);
@@ -522,24 +783,39 @@ pub fn page(profiles: Vec<(Profile, gtk::ToggleButton)>, sources: &gtk::ListBox,
     {
         let steps = steps.clone();
         let card_btns = card_btns.clone();
-        let profiles = profiles.clone();
+        let st = st.clone();
         cont1.connect_clicked(move |_| {
             // the chosen profile becomes the Studio's selected scene (the app's logic applies its preset)
             if let Some((p, _)) = card_btns.iter().find(|(_, b)| b.is_active()) {
-                if let Some((_, sb)) = profiles.iter().find(|(q, _)| q == p) {
+                if let Some((_, sb)) = st.profiles.iter().find(|(q, _)| q == p) {
                     sb.set_active(true);
                 }
             }
             steps.set_visible_child_name("2");
+            start_test();
         });
     }
-    for b in [&skip, &cont2] {
+    {
+        let (steps, stop) = (steps.clone(), stop.clone());
+        skip.connect_clicked(move |_| {
+            stop.store(true, Ordering::Release);
+            steps.set_visible_child_name("3");
+        });
+    }
+    {
         let steps = steps.clone();
-        b.connect_clicked(move |_| steps.set_visible_child_name("3"));
+        cont2.connect_clicked(move |_| steps.set_visible_child_name("3"));
     }
     {
         let finish = finish.clone();
         open.connect_clicked(move |_| finish());
+    }
+    {
+        // the first use is over, and the scene editor opens on the scenes it made
+        adjust_btn.connect_clicked(move |_| {
+            mark_done();
+            adjust();
+        });
     }
     root.append(&steps);
     root
@@ -571,12 +847,16 @@ button.first-card:disabled { opacity: 0.6; }
 button.first-secondary.text { border: none; }
 .first-chip { font-size: 11px; font-weight: 500; color: @k_text2; background: @k_control; border-radius: 4px; padding: 3px 8px; }
 .first-foot { min-height: 36px; }
+button.first-primary:disabled { opacity: 0.45; }
 button.first-primary { min-height: 36px; padding: 0 12px; border-radius: 4px; background: @k_accent; color: @k_accent_fg; border: none; box-shadow: none; font-size: 12px; font-weight: 500; }
 button.first-secondary { min-height: 36px; padding: 0 12px 0 10px; border-radius: 4px; background: transparent; border: 1px solid @k_border; box-shadow: none; }
 .first-panel { padding: 24px 30px; border-radius: 8px; background: @k_surface; border: 1px solid @k_border; }
 .first-row { min-height: 28px; }
 .first-measure { padding: 12px 16px; border-radius: 8px; background: @k_sunken; border: 1px solid @k_border; }
 .first-measure-value { font-size: 18px; font-weight: 600; color: @k_text; }
+.enc-run { border-radius: 99px; background: @k_accent; }
+progressbar.first-bar trough { min-height: 4px; border-radius: 99px; background: @k_control; }
+progressbar.first-bar progress { min-height: 4px; border-radius: 99px; background: @k_accent; }
 "#;
 
 #[cfg(test)]
@@ -615,5 +895,123 @@ mod tests {
             std::fs::read_dir(f.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".perfil-")).collect();
         assert!(leftovers.is_empty(), "no temporary file left");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn studio_widgets() -> Studio {
+        let mut profiles: Vec<(Profile, gtk::ToggleButton)> = Vec::new();
+        for p in Profile::ALL {
+            let b = gtk::ToggleButton::new();
+            if let Some((_, first)) = profiles.first() {
+                b.set_group(Some(first));
+            }
+            profiles.push((p, b));
+        }
+        profiles[1].1.set_active(true);
+        Studio {
+            window: gtk::ApplicationWindow::builder().build(),
+            profiles,
+            desktop: gtk::Switch::new(),
+            mic: gtk::Switch::new(),
+            cursor: gtk::CheckButton::new(),
+            folder: Rc::new(RefCell::new(PathBuf::from("/tmp/x"))),
+            folder_label: gtk::Label::new(None),
+        }
+    }
+
+    /// The first use's import is the Control page's, strict: a good file sets the Studio and lights its profile's card;
+    /// a bad one changes nothing and says why.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn importing_a_configuration_sets_the_studio() {
+        crate::on_gtk(|| {
+            let dir = cast_core::testing::path("kalango-cast-first-import");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let st = studio_widgets();
+            let mut cards: Vec<(Profile, gtk::ToggleButton)> = Vec::new();
+            for p in Profile::ALL {
+                let b = gtk::ToggleButton::new();
+                if let Some((_, first)) = cards.first() {
+                    b.set_group(Some(first));
+                }
+                cards.push((p, b));
+            }
+            cards[0].1.set_active(true);
+            let note = gtk::Label::new(None);
+            let good = dir.join("a.kalcast.toml");
+            let text = crate::control::to_toml(&crate::control::Choices {
+                profile: Profile::Podcast,
+                desktop_audio: false,
+                mic: true,
+                cursor: false,
+                folder: dir.join("Vídeos"),
+            });
+            std::fs::write(&good, text).unwrap();
+            assert_eq!(import_into(&st, &cards, &note, &good), Ok(Profile::Podcast));
+            assert!(st.profiles.iter().any(|(p, b)| *p == Profile::Podcast && b.is_active()), "the Studio's profile");
+            assert!(cards.iter().any(|(p, b)| *p == Profile::Podcast && b.is_active()), "the card lit");
+            assert!(!st.desktop.is_active() && st.mic.is_active() && !st.cursor.is_active());
+            assert_eq!(*st.folder.borrow(), dir.join("Vídeos"));
+            assert!(note.label().starts_with("Imported"), "{}", note.label());
+            // a key it does not know: nothing changes, and why
+            let bad = dir.join("b.kalcast.toml");
+            std::fs::write(&bad, "[perfil]\ntipo = \"gamer\"\n[som]\nvolume = true\n").unwrap();
+            assert!(import_into(&st, &cards, &note, &bad).is_err());
+            assert!(st.profiles.iter().any(|(p, b)| *p == Profile::Podcast && b.is_active()), "unchanged");
+            assert!(note.label().starts_with("Not imported"), "{}", note.label());
+            // too big to be a configuration
+            let big = dir.join("c.kalcast.toml");
+            std::fs::write(&big, "#".repeat(70 * 1024)).unwrap();
+            assert!(import_into(&st, &cards, &note, &big).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// The test of the machine shows what its messages say: the size measured, its verdicts once its three cells are
+    /// in, the readings, what the machine holds, and Continue on at the end (also when it fails).
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_test_of_the_machine_shows_its_measures() {
+        use crate::performance::{Capacity, Test};
+        crate::on_gtk(|| {
+            let parts = TestParts {
+                rows: crate::performance::capacity_sizes().iter().map(|n| SizeRow::new(n)).collect(),
+                gpu: gtk::Label::new(None),
+                cpu: gtk::Label::new(None),
+                rate: gtk::Label::new(None),
+                holds: gtk::Label::new(None),
+                note: gtk::Label::new(None),
+                cont: gtk::Button::new(),
+                cells: RefCell::new(Vec::new()),
+            };
+            parts.cont.set_sensitive(false);
+            parts.show(&Test::Step(1, 1));
+            assert!(parts.rows[1].sub.label().contains('2'), "{}", parts.rows[1].sub.label());
+            assert!(parts.rows[1].bar.is_visible());
+            parts.show(&Test::Reading(Some(11.4), Some(64)));
+            assert_eq!((parts.cpu.label().as_str(), parts.gpu.label().as_str()), ("11 %", "64 %"));
+            parts.show(&Test::Reading(None, None));
+            assert_eq!(parts.gpu.label().as_str(), "no reading", "no NVML: said, not made up");
+            let mut c = Capacity { when: 1, encoder: "NVENC".into(), ..Capacity::default() };
+            for (j, fps) in [300.0, 70.0, 20.0].into_iter().enumerate() {
+                parts.show(&Test::Cell(1, j, fps));
+                c.fps.push((1, j, fps));
+            }
+            assert_eq!(parts.rate.label().as_str(), "20 fps");
+            let sub = parts.rows[1].sub.label();
+            assert!(sub.contains("room") && sub.contains("at the limit") && sub.contains("no"), "{sub}");
+            assert!(!parts.rows[1].bar.is_visible());
+            assert!(!parts.cont.is_sensitive(), "on only at the end");
+            c.fps.extend([(0, 0, 300.0), (0, 1, 300.0), (0, 2, 300.0)]);
+            parts.show(&Test::Done(Ok(c.clone())));
+            assert_eq!(parts.holds.label().as_str(), c.summary().unwrap().as_str());
+            assert!(parts.note.label().contains("NVENC"));
+            assert!(parts.cont.is_sensitive());
+            // a test that could not run says why, and lets the person go on
+            parts.cont.set_sensitive(false);
+            parts.show(&Test::Done(Err("No encoder is available on this machine.".into())));
+            assert!(parts.note.label().contains("No encoder"), "{}", parts.note.label());
+            assert!(parts.cont.is_sensitive());
+        });
     }
 }
