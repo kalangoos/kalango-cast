@@ -44,6 +44,8 @@ fn options(session: &NestedNiri, source: Source, path: PathBuf) -> RecordOptions
     o.dbus_address = Some(session.dbus_address.clone());
     o.desktop_audio = Some(AudioChoice::Off);
     o.mic = Some(AudioChoice::Off);
+    // the test names the window it opened, as `kalango-cast record --window` does
+    o.window_named_here = true;
     o
 }
 

@@ -581,6 +581,9 @@ pub struct Facts {
     pub scopes: Vec<&'static str>,
     /// Why it may be allowed only for this request, when so (empty otherwise).
     pub grant_note: String,
+    /// One window recorded alone: (id, app) as the compositor listed it when the person was asked. The recording is held
+    /// to that app (never to whichever app has the id when the answer comes); not told apart, the source line says it.
+    pub(crate) windows: Vec<(u64, String)>,
 }
 
 /// A callback for [`Event`]s. `kalango-castd` prints them on its terminal; a shell can show an indicator.
@@ -663,6 +666,8 @@ struct Approval {
     id: String,
     requester: Option<(u32, u64)>,
     exe: Option<Exe>,
+    /// The window the approved request was held to ([`Facts::windows`]).
+    windows: Vec<(u64, String)>,
 }
 
 /// The write side of a connection, shared between its own thread (replies) and the daemon (pushed events).
@@ -3161,6 +3166,7 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) -> Fa
         window: false,
         scopes: Vec::new(),
         grant_note: String::new(),
+        windows: Vec::new(),
     }
 }
 
@@ -3549,8 +3555,14 @@ impl Daemon {
                             *slot = None;
                             return Err(program_changed());
                         }
-                        let used =
-                            Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester, exe: p.exe.clone() };
+                        let used = Approval {
+                            created: p.created,
+                            restored: p.restored,
+                            id: p.id.clone(),
+                            requester: p.requester,
+                            exe: p.exe.clone(),
+                            windows: p.facts.windows.clone(),
+                        };
                         *slot = None;
                         return Ok(Some(used));
                     }
@@ -3704,6 +3716,16 @@ impl Daemon {
             Some(m) => area_on_monitor(source, m).map_err(|e| (-32602, e)),
             None => Ok(()),
         }
+    }
+
+    /// One window recorded alone (no scene): its id, app and title as the compositor lists it now; refused when it does not
+    /// list it (only a window that is open can be asked for). Nothing for any other source.
+    fn single_window(&self, o: &RecordOptions) -> Result<Option<(u64, String, String)>, RpcError> {
+        let (None, Source::Window { id }) = (&o.scene, &o.source) else { return Ok(None) };
+        let (app, title) = self.window_info(*id).ok_or_else(|| {
+            (-32602, trf("There is no window {id} to record: only a window that is open can be asked for", &[("id", id.to_string())]))
+        })?;
+        Ok(Some((*id, app, title)))
     }
 
     /// The app and title of window `id`, as the compositor says; `None` when it does not list it (or cannot be asked).
@@ -3992,23 +4014,9 @@ impl Daemon {
                     let _asking = lock(&self.asking);
                     self.prompt_gate(&fp, requester, shown_id, exe.as_ref(), &asks)?
                 };
-                // one window: only a window that is open now (never "window N" for one that does not exist yet: ids are
-                // handed out in order, so a program could otherwise ask for the next window the person opens), its app
-                // and title for the person, and its capture held to that app
-                // (asked of the compositor for a new question, and for the held one once it is approved and about to start:
-                // never for a request asked again while it waits)
-                let asks_compositor = held.is_none() || lock(&self.pending).as_ref().is_some_and(|p| p.approved && p.fingerprint == fp);
-                let window = match &o.source {
-                    Source::Window { id } if o.scene.is_none() && asks_compositor => Some(self.window_info(*id).ok_or_else(|| {
-                        (-32602, trf("There is no window {id} to record: only a window that is open can be asked for", &[("id", id.to_string())]))
-                    })?),
-                    _ => None,
-                };
-                if let (None, Source::Window { id }, Some((app, _))) = (&o.scene, &o.source, &window) {
-                    o.approved_windows = vec![(*id, app.clone())];
-                }
-                let (what, facts) = match held {
-                    // the request held for this program, asked again: it was described when it was asked
+                let (what, mut facts) = match held {
+                    // the request held for this program, asked again: it was described when it was asked, and its window
+                    // held to the app it had then (the compositor is not asked again)
                     Some(held) => held,
                     None => {
                         // a sound device by name: only one that exists now (never a name PipeWire would take the default
@@ -4016,7 +4024,11 @@ impl Daemon {
                         self.resolve_devices(&mut o)?;
                         // an area wholly on its monitor (never recorded as the whole monitor)
                         self.area_on_screen(&o.source)?;
-                        let shown = window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
+                        // one window: only a window that is open now (never "window N" for one that does not exist yet:
+                        // ids are handed out in order, so a program could otherwise ask for the next window the person
+                        // opens), its app and title for the person, and its capture held to that app
+                        let window = self.single_window(&o)?;
+                        let shown = window.as_ref().map(|(_, a, t)| (a.as_str(), t.as_str()));
                         // whether it would replace a recording: asked of the file system with a deadline
                         let exists = self.exists_within(&o.path, self.is_window(requester))?;
                         let mut facts = facts_of(&o, shown, &found);
@@ -4026,6 +4038,7 @@ impl Daemon {
                         facts.window = from_window;
                         facts.scopes = asks.scopes();
                         facts.grant_note = asks.note.clone();
+                        facts.windows = window.iter().map(|(id, app, _)| (*id, app.clone())).collect();
                         (describe_request(&facts.program, &o, shown, exists, &found), facts)
                     }
                 };
@@ -4074,6 +4087,26 @@ impl Daemon {
                     let unasked = (self.consent == Consent::Ask).then(|| asks.allowed(&self.grants, shown_id)).flatten();
                     (self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id, exe.as_ref(), &asks)?, unasked)
                 };
+                // one window is held to the app of the request approved now (the approval's own, when one was used: the
+                // question it answered may not be the one this call saw held), else to the app of the request as asked;
+                // never empty: a binding missing (a request held when it was looked at and allowed for longer since) is
+                // asked of the compositor now, and the capture checks it again when it starts (it refuses a window
+                // that is not that app's any more)
+                if let Some(a) = used.as_ref().filter(|a| !a.windows.is_empty()) {
+                    facts.windows = a.windows.clone();
+                }
+                if o.scene.is_none() && matches!(o.source, Source::Window { .. }) {
+                    if facts.windows.is_empty() {
+                        match self.single_window(&o) {
+                            Ok(w) => facts.windows = w.into_iter().map(|(id, app, _)| (id, app)).collect(),
+                            Err(e) => {
+                                self.restore_approval(fp, what, facts, used);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    o.approved_windows = facts.windows.clone();
+                }
                 // the devices it names, as they are now: one gone since the person allowed it is never replaced by the
                 // default device (the start fails, and the approval stays for a retry)
                 if let Err(e) = self.resolve_devices(&mut o) {
@@ -5862,6 +5895,46 @@ mod tests {
         let r = call(&d, "preview.start", json!({"source": src, "secret": SECRET}));
         assert_eq!(r["result"]["recording"], true, "{r}");
         assert_eq!(shown.lock().unwrap().len(), 1);
+    }
+
+    /// A window request held for the person's answer is recorded as the app the person was asked about: asked again
+    /// once approved, the compositor is not asked again (telas's bound on what a program asking again costs), and the
+    /// capture is held to the app named in the question, never to the app that has the id when the answer comes (the
+    /// capture then refuses another app's window, [`crate::recorder`]).
+    #[test]
+    fn a_held_window_request_records_the_app_the_person_was_asked_about() {
+        let dir = scratch("held-window");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let window = |app: &str| cast_capture::Window { id: 7, title: "Notes".into(), app_id: app.into() };
+        let open = Arc::new(Mutex::new(vec![window("org.lab.Editor")]));
+        let (a2, o2) = (asked.clone(), open.clone());
+        let started: Arc<Mutex<Vec<RecordOptions>>> = Arc::default();
+        let s2 = started.clone();
+        let (d, log) = daemon(Consent::Ask);
+        let d = d
+            .with_sources(Arc::new(move || {
+                a2.fetch_add(1, Ordering::SeqCst);
+                Ok(cast_capture::Sources { monitors: vec![], windows: o2.lock().unwrap().clone(), cameras: Vec::new() })
+            }))
+            .with_starter(Arc::new(move |o, _| {
+                s2.lock().unwrap().push(o);
+                Ok(Box::new(Fake::default()) as Box<dyn Running>)
+            }));
+        let request = json!({"source": {"kind": "window", "id": 7}, "path": dir.join("w.mp4"), "desktop_audio": false, "mic": false});
+        let (asker, _a) = conn(1, my_uid());
+        let first = call_from(&d, &asker, "record.start", request.clone());
+        assert_eq!(first["error"]["code"], CONSENT_REQUIRED, "{first}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the compositor named the window for the question");
+        // while the person reads, the editor's window closes and the compositor gives id 7 to the bank's
+        *open.lock().unwrap() = vec![window("org.other.Bank")];
+        assert!(approve(&d, &token_of(&log)).get("result").is_some());
+        let r = call_from(&d, &asker, "record.start", request);
+        assert!(r.get("result").is_some(), "{r}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the held request asked again is not asked of the compositor");
+        let started = started.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].approved_windows, vec![(7, "org.lab.Editor".to_string())], "held to the app the person approved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

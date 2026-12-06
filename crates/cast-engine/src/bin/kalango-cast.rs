@@ -489,6 +489,8 @@ fn record<W: World>(args: &[String], world: &W, con: &mut Console) -> i32 {
     o.mic = a.mic;
     o.dbus_address = a.bus;
     o.cursor = a.cursor;
+    // the person named the window here, on their own command line: it is held to the app that has it when it starts
+    o.window_named_here = true;
     o.normalize();
 
     // a recording that fails (the disk is full, the file too large) says so at once: the wait below looks every tick

@@ -100,6 +100,12 @@ pub struct RecordOptions {
     /// The cameras as approved: (node name, serial). A camera is captured only as that very node.
     #[serde(skip)]
     pub approved_cameras: Vec<(String, u64)>,
+    /// The person named the window in this very process (`kalango-cast record --window`): with no approved app, the
+    /// window is held to the app that has it when its capture starts. Never from a request: the service always holds
+    /// a window to the app the person approved ([`RecordOptions::approved_windows`]), and a window with neither is
+    /// refused.
+    #[serde(skip)]
+    pub window_named_here: bool,
     /// Who is told at once that a scene's source was lost (the recording goes on); never from a request.
     #[serde(skip)]
     pub on_lost: Option<crate::scene::LostNotify>,
@@ -165,6 +171,7 @@ impl RecordOptions {
             collection: Vec::new(),
             approved_windows: Vec::new(),
             approved_cameras: Vec::new(),
+            window_named_here: false,
             on_lost: None,
             formats: vec![Format::Landscape],
             desktop_serial: None,
@@ -2552,6 +2559,18 @@ thread_local! {
     static PANIC_IN_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Window `id` recorded alone may be captured: it is the app the person approved ([`RecordOptions::approved_windows`]),
+/// still. An id the compositor gave another app's window since the approval is refused rather than recorded, and so
+/// is a window held to no app at all (never "whichever app has it now"), but the one named in this very process
+/// ([`RecordOptions::window_named_here`]).
+fn check_single_window(id: u64, options: &RecordOptions, open: &[cast_capture::screencast::Window]) -> Result<(), String> {
+    if options.approved_windows.is_empty() && options.window_named_here {
+        let here: Vec<(u64, String)> = open.iter().filter(|w| w.id == id).map(|w| (w.id, w.app_id.clone())).collect();
+        return crate::scene::check_window(id, &here, open).map_err(|_| trf("Window {id} is not open", &[("id", id.to_string())]));
+    }
+    crate::scene::check_window(id, &options.approved_windows, open)
+}
+
 impl Recorder {
     /// Starts recording; returns once the encoder is running (or with why it could not start).
     pub fn start(options: RecordOptions) -> Result<Recorder, String> {
@@ -2644,11 +2663,7 @@ impl Recorder {
             }
             (None, Source::Window { id }) => {
                 let cast = ScreenCast::connect(options.dbus_address.as_deref()).map_err(|e| e.0)?;
-                // the window the person approved (its app) or nothing: an id the compositor gave another app's window
-                // since the approval is refused rather than recorded
-                if !options.approved_windows.is_empty() {
-                    crate::scene::check_window(*id, &options.approved_windows, &cast.sources().map_err(|e| e.0)?.windows)?;
-                }
+                check_single_window(*id, &options, &cast.sources().map_err(|e| e.0)?.windows)?;
                 Some(cast.record_window(*id, cursor).map_err(|e| e.0)?)
             }
         };
@@ -3564,6 +3579,29 @@ mod tests {
         let got = pts(&rx);
         assert!((59..=61).contains(&got.len()), "{} frames in 2 s at 30 fps", got.len());
         assert!((59..=61).contains(&held), "{held} held back");
+    }
+
+    /// One window is captured only as the app the person approved: a window held to no app is refused (the service
+    /// always holds it to one), another app's window with that id is refused, and only a window named in this very
+    /// process (the command line) is held to the app that has it when it starts.
+    #[test]
+    fn a_window_held_to_no_app_is_never_captured() {
+        let open = vec![cast_capture::Window { id: 7, title: "Notes".into(), app_id: "org.lab.Editor".into() }];
+        let mut o = RecordOptions::new(Source::Window { id: 7 }, "/x/a.mp4".into());
+        assert_eq!(check_single_window(7, &o, &open), Err(trf("Window {id} was not approved for this recording", &[("id", "7".into())])));
+        o.approved_windows = vec![(7, "org.lab.Other".into())];
+        assert_eq!(check_single_window(7, &o, &open), Err(trf("Window {id} is not the one approved any more", &[("id", "7".into())])));
+        o.approved_windows = vec![(7, "org.lab.Editor".into())];
+        assert_eq!(check_single_window(7, &o, &open), Ok(()));
+        assert_eq!(check_single_window(7, &o, &[]), Err(trf("Window {id} is not open", &[("id", "7".into())])));
+        // named on the command line: the app that has it now, and only a window that is open
+        let mut here = RecordOptions::new(Source::Window { id: 7 }, "/x/a.mp4".into());
+        here.window_named_here = true;
+        assert_eq!(check_single_window(7, &here, &open), Ok(()));
+        assert_eq!(check_single_window(8, &here, &open), Err(trf("Window {id} is not open", &[("id", "8".into())])));
+        // an approval given still wins over "named here"
+        here.approved_windows = vec![(7, "org.lab.Other".into())];
+        assert!(check_single_window(7, &here, &open).is_err());
     }
 
     #[test]
