@@ -476,6 +476,9 @@ pub enum Msg {
     },
     /// The daemon's answer to a scene switch.
     SceneSwitched(Result<(), String>),
+    /// The service's answer to muting or unmuting the recording's sounds (the panic key, the Mixer's Mute): what is
+    /// muted now (the computer's sound, the microphone), or why not.
+    Muted(Result<(bool, bool), String>),
     /// The daemon's answer to "Relink" (capture again the sources the recording lost that are back): what became of
     /// each.
     Relinked(Result<Value, String>),
@@ -728,6 +731,8 @@ pub struct Model {
     pub stopped_file: Option<String>,
     /// What the recording in progress captures, as its status says: (the computer's sound, the microphone).
     pub capture_now: Option<(bool, bool)>,
+    /// What the recording in progress has muted (the computer's sound, the microphone): silence goes in their place.
+    pub muted_now: (bool, bool),
     /// What the replay card says of the last clip asked (the button and F9 say the same, in the banner too).
     pub clip_note: Option<String>,
     /// A clip is being asked (its answer is not in yet).
@@ -827,6 +832,7 @@ impl Default for Model {
             service_notice: false,
             stopped_file: None,
             capture_now: None,
+            muted_now: (false, false),
         }
     }
 }
@@ -1341,6 +1347,8 @@ impl Model {
                 }
             }
             Msg::SceneSwitched(Err(why)) => self.notice = Some(why),
+            Msg::Muted(Ok(m)) => self.muted_now = m,
+            Msg::Muted(Err(why)) => self.notice = Some(why),
             Msg::Relinked(Err(why)) => self.relink_said = Some(why),
             Msg::Relinked(Ok(v)) => {
                 let list = v["relinked"].as_array().cloned().unwrap_or_default();
@@ -1824,6 +1832,11 @@ impl Model {
                     (Some(d), Some(m)) if v["recording"].as_bool() != Some(false) => Some((d, m)),
                     // nothing records (or it is still starting): nothing to say yet
                     _ => None,
+                };
+                // and what it has muted (the panic key, the Mixer's Mute)
+                self.muted_now = match self.capture_now {
+                    Some(_) => (v["muted_desktop"].as_bool().unwrap_or(false), v["muted_mic"].as_bool().unwrap_or(false)),
+                    None => (false, false),
                 };
                 // something to say that does not stop the recording (the new one could not take the old one's place)
                 if self.phase == Phase::Recording {

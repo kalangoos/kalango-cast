@@ -91,25 +91,14 @@ impl Section {
         })
     }
 
-    /// What the page needs from the engine that it does not have yet (said on the page, never hidden).
+    /// What the page cannot do yet, said where it shows (empty: everything it shows works). Every destination has its
+    /// page now; only asking the Director in your own words (the toolbar's box) is not there yet.
     pub fn missing(self) -> &'static str {
         match self {
-            Section::Studio | Section::Recording => "",
-            Section::Settings => tr(
-                "This page is not built yet. Meanwhile each setting is where it acts: the output folder, the profile, the sound and the cursor on the Studio; the keys on Control; the recording service's consent in ~/.config/kalango/cast.toml.",
-            ),
-            Section::SceneEditor => tr("The engine has no scenes yet: a scene with its sources and their places comes with the scene editor."),
-            Section::Audio => {
-                tr("The engine records the computer's sound and the microphone, but has no live mixer yet (levels, voice isolation, tracks).")
-            }
-            Section::Broadcast => "",
             Section::Director => {
                 tr("Asking the Director in your own words is not there yet: its page proposes chapters from what the captions hear.")
             }
-            Section::Captions => "",
-            Section::AfterRecording => tr("The list of the past recordings and their chapters is not in the engine yet."),
-            Section::Performance => tr("The numbers of the running recording are on the Studio; the history and the test of the machine come later."),
-            Section::Control => tr("Keyboard shortcuts, the phone and the control by code are not in the engine yet."),
+            _ => "",
         }
     }
 }
@@ -239,31 +228,43 @@ fn empty_state(icon_name: &'static str, title: &str, body: &str) -> gtk::Box {
     b
 }
 
-/// What the toolbar's menu offers: every entry does something real.
+/// What the toolbar's menu offers: every entry does something real, with its key where it has one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MenuItem {
     Settings,
     Folder,
-    Keys,
+    Shortcuts,
     About,
-    Close,
+    Quit,
 }
 
 impl MenuItem {
-    const ALL: [MenuItem; 5] = [MenuItem::Settings, MenuItem::Folder, MenuItem::Keys, MenuItem::About, MenuItem::Close];
+    const ALL: [MenuItem; 5] = [MenuItem::Settings, MenuItem::Folder, MenuItem::Shortcuts, MenuItem::About, MenuItem::Quit];
 
     fn title(self) -> &'static str {
         match self {
             MenuItem::Settings => tr("Settings"),
             MenuItem::Folder => tr("Open the recordings folder"),
-            MenuItem::Keys => tr("Keys and control"),
+            MenuItem::Shortcuts => tr("Keyboard shortcuts"),
             MenuItem::About => tr("About Kalango Cast"),
-            MenuItem::Close => tr("Close the window"),
+            MenuItem::Quit => tr("Quit"),
+        }
+    }
+
+    /// Its key, as GTK reads it, and as the menu shows it.
+    fn key(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            MenuItem::Settings => Some(("<Control>comma", "Ctrl+,")),
+            MenuItem::Shortcuts => Some(("<Control>question", "Ctrl+?")),
+            MenuItem::Quit => Some(("<Control>q", "Ctrl+Q")),
+            MenuItem::Folder | MenuItem::About => None,
         }
     }
 }
 
-/// The toolbar's menu: Settings, the recordings folder, the keys (Control), About and closing the window.
+/// The toolbar's menu: Settings, the recordings folder, the keyboard shortcuts (on Control), About and quitting (the
+/// window closes as its own button closes it: a recording running is finished first); the keys work from anywhere in
+/// the window.
 fn menu_popover(
     button: &gtk::Button,
     window: &gtk::ApplicationWindow,
@@ -274,33 +275,54 @@ fn menu_popover(
     pop.set_parent(button);
     pop.add_css_class("app-menu");
     let col = vbox(2);
+    let run = {
+        let (window, go, folder) = (window.clone(), go.clone(), folder.clone());
+        std::rc::Rc::new(move |item: MenuItem| match item {
+            MenuItem::Settings => go(Section::Settings),
+            MenuItem::Shortcuts => go(Section::Control),
+            MenuItem::Folder => {
+                let dir = folder.borrow().clone();
+                gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir))).launch(Some(&window), gtk::gio::Cancellable::NONE, |_| {});
+            }
+            MenuItem::About => about(&window),
+            MenuItem::Quit => window.close(),
+        })
+    };
+    let keys = gtk::ShortcutController::new();
+    keys.set_scope(gtk::ShortcutScope::Global);
     for item in MenuItem::ALL {
-        let b = gtk::Button::builder().label(item.title()).css_classes(["flat", "app-menu-item"]).build();
-        if let Some(l) = b.child().and_downcast::<gtk::Label>() {
-            l.set_xalign(0.0);
+        let inner = hbox(16);
+        let t = label(item.title(), &["t12"]);
+        t.set_hexpand(true);
+        t.set_xalign(0.0);
+        inner.append(&t);
+        if let Some((trigger, shown)) = item.key() {
+            inner.append(&label(shown, &["t11", "muted"]));
+            let run = run.clone();
+            let action = gtk::CallbackAction::new(move |_, _| {
+                run(item);
+                glib::Propagation::Stop
+            });
+            if let Some(t) = gtk::ShortcutTrigger::parse_string(trigger) {
+                keys.add_shortcut(gtk::Shortcut::new(Some(t), Some(action)));
+            }
         }
-        let (pop2, window, go, folder) = (pop.clone(), window.clone(), go.clone(), folder.clone());
+        let b = gtk::Button::builder().child(&inner).css_classes(["flat", "app-menu-item"]).build();
+        b.set_widget_name(&format!("menu-{item:?}").to_lowercase());
+        let (pop2, run) = (pop.clone(), run.clone());
         b.connect_clicked(move |_| {
             pop2.popdown();
-            match item {
-                MenuItem::Settings => go(Section::Settings),
-                MenuItem::Keys => go(Section::Control),
-                MenuItem::Folder => {
-                    let dir = folder.borrow().clone();
-                    gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir))).launch(Some(&window), gtk::gio::Cancellable::NONE, |_| {});
-                }
-                MenuItem::About => about(&window),
-                MenuItem::Close => window.close(),
-            }
+            run(item);
         });
         col.append(&b);
     }
+    window.add_controller(keys);
     pop.set_child(Some(&col));
     button.connect_clicked(move |_| pop.popup());
 }
 
 /// "Sobre o Kalango Cast": the name, the version, the licence and where the code is.
-fn about(window: &gtk::ApplicationWindow) {
+pub(crate) fn about(window: &gtk::ApplicationWindow) {
     let logo = gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)).ok();
     let d = gtk::AboutDialog::builder()
         .transient_for(window)
@@ -315,24 +337,6 @@ fn about(window: &gtk::ApplicationWindow) {
         d.set_logo(Some(&t));
     }
     d.present();
-}
-
-/// The page of a rail destination the engine does not support yet: its title, what it will do and what is missing.
-fn later_page(s: Section) -> gtk::Box {
-    let page = vbox(0);
-    page.add_css_class("studio-later");
-    let bar = vbox(2);
-    bar.add_css_class("session-bar");
-    let crumb = label(tr("Kalango Cast"), &["t11", "muted"]);
-    line_height(&crumb, 13);
-    bar.append(&crumb);
-    let title = label(s.title(), &["t16", "semibold"]);
-    line_height(&title, 19);
-    bar.append(&title);
-    page.append(&bar);
-    page.append(&divider_h());
-    page.append(&empty_state(s.icon().unwrap_or("video"), tr("Not available yet"), s.missing()));
-    page
 }
 
 /// A line of text turned 90° (read from bottom to top, as the design's folded Director strip): GTK 4 labels cannot turn,
@@ -446,9 +450,17 @@ pub struct Responsive {
     /// Sources, mixer, output health, and the Director's panel (a tab below 1024 px, the strip at the right above).
     panels: [gtk::Box; 4],
     director_strip: gtk::Box,
-    /// The session bar's "Studio mode" (an off placeholder) and service badge: they leave narrow windows, as in the design.
+    /// The session bar's "Studio mode" and service badge: they leave narrow windows, as in the design.
     studio_mode: gtk::Box,
-    /// The mixer's dimmed "Isolar voz" and gain: only at the widest level.
+    /// Studio mode on: the Preview and the transitions beside the Program (off: the Program alone).
+    studio: std::cell::Cell<bool>,
+    /// The Preview's empty state (what the capture is, "Show the preview") and where it goes with studio mode off: the
+    /// Program's empty place, in place of the Program's own empty state.
+    preview_empty: gtk::Box,
+    preview_slot: gtk::Box,
+    program_slot: gtk::Box,
+    program_empty: gtk::Box,
+    /// The mixer's "Isolar voz" (it opens Kalango Audio): only at the widest level.
     mixer_extras: Vec<gtk::Widget>,
     service_chip: gtk::Label,
     /// The session bar: record, broadcast, pause and mark sit in its middle, and at its end in a narrow window (as the
@@ -541,8 +553,18 @@ impl Responsive {
         for h in &self.heads {
             h.set_visible(!l.view_tabs);
         }
-        self.program_col.set_visible(!l.view_tabs || self.view.get() == 0);
-        self.preview_col.set_visible(!l.view_tabs || self.view.get() == 1);
+        // studio mode off: the Program alone (no Preview, no transitions, no "Programa | Prévia" tabs)
+        let studio = self.studio.get();
+        self.view_seg.set_visible(studio);
+        self.program_col.set_visible(!studio || !l.view_tabs || self.view.get() == 0);
+        self.preview_col.set_visible(studio && (!l.view_tabs || self.view.get() == 1));
+        self.transitions.set_visible(studio);
+        if studio {
+            move_to(&self.preview_empty, &self.preview_slot);
+        } else {
+            move_to(&self.preview_empty, &self.program_slot);
+        }
+        self.program_empty.set_visible(studio);
         let row = if l.view_tabs { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical };
         self.transitions.set_orientation(row);
         self.transitions.set_margin_top(if l.view_tabs { 0 } else { 25 });
@@ -550,11 +572,16 @@ impl Responsive {
         self.top_left.set_orientation(if l.view_tabs { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
         self.top_left.set_hexpand(l.view_tabs);
         self.preview_col.set_hexpand(l.view_tabs);
+        // studio mode off: the Program takes the first row, the markers under it
+        self.left_col.set_visible(studio);
         if l.view_tabs {
             move_to(&self.markers, &self.center);
+        } else if !studio {
+            move_to(&self.markers, &self.program_col);
         } else {
             move_to(&self.markers, &self.left_col);
         }
+        self.markers.set_vexpand(studio);
         for (i, b) in self.view_seg.observe_children().into_iter().flatten().filter_map(|o| o.downcast::<gtk::Widget>().ok()).enumerate() {
             if i == self.view.get() {
                 b.add_css_class("on");
@@ -573,7 +600,7 @@ impl Responsive {
         self.markers.set_hexpand(stacked);
         // side by side, the row takes a banner's height from the markers and the Program; stacked (the narrow window
         // scrolls), each keeps the design's height
-        self.markers.set_size_request(if stacked { -1 } else { 600 }, if stacked { 153 } else { MARKERS_MIN_H });
+        self.markers.set_size_request(if stacked || !studio { -1 } else { 600 }, if stacked || !studio { 153 } else { MARKERS_MIN_H });
         self.program_box.set_size_request(-1, if stacked { 439 } else { PROGRAM_MIN_H });
         let [sources, mixer, health, director] = &self.panels;
         let (sw, hw) = if level == 0 { (360, 320) } else { (300, 280) };
@@ -855,8 +882,18 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let studio_mode = hbox(8);
     studio_mode.set_valign(gtk::Align::Center);
     studio_mode.append(&label(tr("Studio mode"), &["t12", "medium", "text2"]));
-    let sm = gtk::Switch::builder().sensitive(false).valign(gtk::Align::Center).css_classes(["toggle30"]).build();
-    sm.set_tooltip_text(Some(Section::SceneEditor.missing()));
+    // Preview and Program apart (the design's default), or a scene picked goes on the air at once; kept in Ajustes
+    let sm = gtk::Switch::builder()
+        .active(crate::settings::prefs().studio_mode)
+        .valign(gtk::Align::Center)
+        .css_classes(["toggle30"])
+        .name("studio-mode")
+        .build();
+    sm.set_tooltip_text(Some(tr("On: the scene you pick goes to the Preview and on the air with Switch. Off: on the air at once.")));
+    sm.connect_active_notify(|s| {
+        let on = s.is_active();
+        crate::settings::change(|p| p.studio_mode = on);
+    });
     studio_mode.append(&sm);
     session_end.append(&studio_mode);
     session_center.set_end_widget(Some(&session_end));
@@ -1012,7 +1049,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     pv.append(&preview_btn);
     let preview_stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(150).build();
     preview_stack.set_vexpand(true);
-    preview_stack.add_named(&pv, Some("empty"));
+    // (in a slot of its own: with studio mode off, the Program shows it, its button included)
+    let pv_slot = vbox(0);
+    pv_slot.set_vexpand(true);
+    pv_slot.append(&pv);
+    preview_stack.add_named(&pv_slot, Some("empty"));
     let preview_picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
     preview_picture.add_css_class("program-picture");
     // the vertical format, when it is made, says what it is (the design's caption at the Prévia's foot)
@@ -1134,10 +1175,12 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // the live picture of what is recorded, or (none yet) what the Program is
     let program_stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(150).build();
     program_stack.set_vexpand(true);
-    program_stack.add_named(
-        &empty_state("display", tr("The program is what the recording captures"), tr("While recording, the picture going into the file shows here.")),
-        Some("empty"),
-    );
+    let program_empty =
+        empty_state("display", tr("The program is what the recording captures"), tr("While recording, the picture going into the file shows here."));
+    let program_slot = vbox(0);
+    program_slot.set_vexpand(true);
+    program_slot.append(&program_empty);
+    program_stack.add_named(&program_slot, Some("empty"));
     let program_picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
     program_picture.add_css_class("program-picture");
     program_stack.add_named(&unmeasured(&program_picture), Some("live"));
@@ -1259,10 +1302,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // the same, on the Audio page
     let audio_now = label("", &["t12", "semibold", "capture-on"]);
     // a channel as drawn (a 44 px row, 48 apart): its name over the left and right bars with the peak line, the level,
-    // the switch that puts the sound in the recording, then "Isolar voz" and the gain (Kalango Audio's, shown dimmed;
-    // they leave narrower windows)
+    // the switch that puts the sound in the recording, then "Isolar voz", which opens Kalango Audio (it leaves narrower
+    // windows)
     let mut mixer_extras: Vec<gtk::Widget> = Vec::new();
     let mut channel_meters = Vec::new();
+    let mut mute_now: Vec<gtk::ToggleButton> = Vec::new();
     for (i, (name, ic, sw, now)) in
         [(tr("Computer sound"), "volume", &desktop_switch, &desktop_now), (tr("Microphone"), "mic", &mic_switch, &mic_now)].into_iter().enumerate()
     {
@@ -1295,30 +1339,29 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         sw.add_css_class("toggle30");
         sw.set_margin_start(6);
         ch.append(sw);
-        let iso = hbox(6);
-        iso.add_css_class("mix-row");
+        // while a recording takes this sound: silence it now (and bring it back), in the file and on the live
+        let mute = gtk::ToggleButton::builder().label(tr("Mute")).css_classes(["mix-btn"]).valign(gtk::Align::Center).build();
+        mute.set_widget_name(if i == 0 { "mute-now-desktop" } else { "mute-now-mic" });
+        mute.set_tooltip_text(Some(tr("Silence in place of this sound in the recording and on the live, until you turn it back on")));
+        mute.set_margin_start(6);
+        mute.set_visible(false);
+        ch.append(&mute);
+        mute_now.push(mute);
+        // the voice isolation and the volume are Kalango Audio's: this opens it (or says how to get it)
+        let iso = crate::audio::audio_app_button(
+            tr("Isolate voice"),
+            "mic",
+            tr("voice isolation, volume and effects of this sound"),
+            &["studio-btn", "mix-row"],
+        );
         iso.set_valign(gtk::Align::Center);
-        iso.set_size_request(-1, 28);
         iso.set_margin_start(12);
-        iso.append(&icon("mic", 14, &["muted-fg"]));
-        iso.append(&label(tr("Isolate voice"), &["t11", "medium", "text2"]));
-        let gain = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
-        gain.set_value(0.72);
-        gain.set_draw_value(false);
-        gain.set_sensitive(false);
-        gain.set_size_request(48, -1);
-        gain.set_valign(gtk::Align::Center);
-        gain.set_margin_start(17);
-        gain.set_margin_end(6);
-        for x in [iso.upcast_ref::<gtk::Widget>(), gain.upcast_ref()] {
-            x.set_opacity(0.55);
-            x.set_tooltip_text(Some(tr("Effects are in Kalango Audio.")));
-            ch.append(x);
-            mixer_extras.push(x.clone());
-        }
+        ch.append(&iso);
+        mixer_extras.push(iso.upcast());
         mixer_body.append(&ch);
         channel_meters.push((meter, db));
     }
+    let mute_now: [gtk::ToggleButton; 2] = [mute_now[0].clone(), mute_now[1].clone()];
     // the levels while the Studio is on screen, for the sounds it takes
     {
         let mut it = channel_meters.into_iter();
@@ -1492,6 +1535,11 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         panels: [sources_panel.clone(), mixer.clone(), health.clone(), director_panel],
         director_strip: director.clone(),
         studio_mode: studio_mode.clone(),
+        studio: std::cell::Cell::new(crate::settings::prefs().studio_mode),
+        preview_empty: pv.clone(),
+        preview_slot: pv_slot.clone(),
+        program_slot: program_slot.clone(),
+        program_empty: program_empty.clone(),
         mixer_extras,
         service_chip: service_chip.clone(),
         session: session_center.clone(),
@@ -1504,6 +1552,19 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     {
         let r = responsive.clone();
         crate::ui::widgets::on_window_width(move |w| r.adapt(w));
+    }
+    {
+        // the studio mode, chosen here or in Ajustes: the switch and the layout follow
+        let (r, sm) = (responsive.clone(), sm.clone());
+        crate::settings::watch(move |p| {
+            if sm.is_active() != p.studio_mode {
+                sm.set_active(p.studio_mode);
+            }
+            if r.studio.replace(p.studio_mode) != p.studio_mode && r.level.get() >= 0 {
+                let level = r.level.replace(-1);
+                r.apply(level);
+            }
+        });
     }
     for (i, b) in tab_btns.iter().enumerate() {
         let r = responsive.clone();
@@ -1548,6 +1609,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         scene_saver.soon();
     }
     let mut scene_editor: Option<std::rc::Rc<crate::scene_editor::Editor>> = None;
+    let mut live_controls: Option<crate::broadcast::LiveControls> = None;
     for s in Section::RAIL.into_iter().chain([Section::Settings]) {
         if s == Section::AfterRecording {
             stack.add_named(&page_scroll(&crate::after_recording::page(&window, out_folder.clone())), Some(s.key()));
@@ -1560,7 +1622,9 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         } else if s == Section::Captions {
             stack.add_named(&page_scroll(&crate::captions::page()), Some(s.key()));
         } else if s == Section::Broadcast {
-            stack.add_named(&page_scroll(&crate::broadcast::page(live_ask_tx.clone())), Some(s.key()));
+            let (page, live) = crate::broadcast::page(live_ask_tx.clone());
+            stack.add_named(&page_scroll(&page), Some(s.key()));
+            live_controls = Some(live);
         } else if s == Section::Control {
             let page = crate::control::page(crate::control::Studio {
                 window: window.clone(),
@@ -1587,8 +1651,6 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             );
         } else if s == Section::Performance {
             stack.add_named(&page_scroll(&crate::performance::page(replay_check.clone())), Some(s.key()));
-        } else if s != Section::Studio && s != Section::Recording {
-            stack.add_named(&page_scroll(&later_page(s)), Some(s.key()));
         }
     }
     let go = {
@@ -1650,6 +1712,16 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         let go = go.clone();
         b.connect_clicked(move |_| go(s));
     }
+    // Ajustes: the app's own choices, and the way to where every other one is
+    stack.add_named(
+        &page_scroll(&crate::settings::page(crate::settings::PageDeps {
+            window: window.clone(),
+            go: go.clone(),
+            scenes: scenes_state.clone(),
+            profiles: profile_btns.clone(),
+        })),
+        Some(Section::Settings.key()),
+    );
     menu_popover(&menu, &window, go.clone(), out_folder.clone());
     if crate::first_use::needed() {
         stack.set_visible_child_name("first-use");
@@ -1676,6 +1748,18 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     over.add_overlay(&scrim);
     window.set_child(Some(&over));
     write_geometry_later(&window);
+    if let Some(live) = &live_controls {
+        // Ctrl+Shift+L (Control): "Go live" / "End live", as its button on the Streaming page (the window says how it
+        // went when that page is not on screen)
+        let action = gtk::gio::SimpleAction::new("live", None);
+        let go_btn = live.go.clone();
+        action.connect_activate(move |_, _| {
+            if go_btn.is_sensitive() {
+                go_btn.emit_clicked();
+            }
+        });
+        window.add_action(&action);
+    }
     {
         let targets = std::rc::Rc::new(crate::add_source::Targets {
             window: window.clone(),
@@ -1760,6 +1844,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         file_label,
         hand,
         grants,
+        live: live_controls.expect("the streaming page"),
+        mute_now,
     }
 }
 
@@ -1878,12 +1964,11 @@ list.sources row:selected { background: @k_control2; }
 mod tests {
     use super::*;
 
-    /// Every destination drawn but not built says what is missing (never "Ainda não disponível" alone).
+    /// Every destination has its page: none says "not built yet" (only the Director's own words, for the toolbar's box).
     #[test]
-    fn every_page_not_built_yet_says_what_is_missing() {
+    fn every_page_is_built() {
         for s in Section::RAIL.into_iter().chain([Section::Settings]) {
-            let built = matches!(s, Section::Studio | Section::Recording | Section::Broadcast | Section::Captions);
-            assert_eq!(s.missing().is_empty(), built, "{s:?}");
+            assert_eq!(s.missing().is_empty(), s != Section::Director, "{s:?}");
         }
     }
 

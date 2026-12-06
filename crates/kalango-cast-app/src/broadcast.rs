@@ -198,9 +198,17 @@ pub fn ended_note(v: &serde_json::Value) -> String {
     }
 }
 
-pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
+/// What the window drives from elsewhere: "Go live" / "End live" (Ctrl+Shift+L presses it) and the line that says how
+/// it went.
+#[derive(Clone)]
+pub struct LiveControls {
+    pub go: gtk::Button,
+    pub note: gtk::Label,
+}
+
+pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
     let chip = label(tr("Off the air"), &["t11", "medium", "perf-chip"]);
-    let go = gtk::Button::builder().css_classes(["after-btn", "primary"]).build();
+    let go = gtk::Button::builder().css_classes(["after-btn", "primary"]).name("go-live").build();
     let go_label = label(tr("Go live"), &["t12", "medium"]);
     {
         let r = hbox(6);
@@ -569,7 +577,7 @@ pub fn page(ask: async_channel::Sender<Ask>) -> gtk::Box {
             });
         });
     }
-    root
+    (root, LiveControls { go, note })
 }
 
 #[cfg(test)]

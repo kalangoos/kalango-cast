@@ -1,7 +1,8 @@
-//! "Gravação ISO" (page "34 · Kalango Cast"): the Recording page while the engine records. What the engine writes is
-//! one fragmented MP4 with the program (video) and the sound tracks on the same clock, so those are the tracks shown,
-//! with the live numbers of `record.status`, the file's size and the disk's room. Separate ISO files, pause, the replay
-//! buffer and markers are not in the engine yet and say so where the design draws them.
+//! "Gravação ISO" (page "34 · Kalango Cast"): the Recording page while the engine records. The engine writes one
+//! fragmented MP4 with the program (video) and the sound tracks on the same clock, and, when asked, each sound in an ISO
+//! file of its own beside it; those are the tracks shown, with the live numbers of `record.status`, the file's size and
+//! the disk's room. The replay buffer's clip (`record.replay`, F9) is saved and followed here, as the pause and the
+//! markers are.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

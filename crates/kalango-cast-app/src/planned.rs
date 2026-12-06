@@ -1,7 +1,6 @@
-//! The design's pages whose engine is not there yet: "Diretor IA", "Editor de cena e fonte", "Legendas ao vivo" and
-//! "Transmissão (vários destinos)" (those two now have pages of their own) (page "34 · Kalango Cast"). Each keeps the design's layout with its true state:
-//! controls that need the engine are off and say so, nothing pretends to work. What is real is shown: the local
-//! models on this machine (with their sizes), the Studio's source and cursor as the scene's layers.
+//! The pieces the pages of "34 · Kalango Cast" share (the Director, Streaming, Captions, After recording, Settings):
+//! the header and the page's root, the captions in capitals, a panel's empty state, a permission's row, and what is
+//! real about the local models (the LFM3 files on this machine, with their sizes) and that nothing leaves it.
 
 use std::path::PathBuf;
 

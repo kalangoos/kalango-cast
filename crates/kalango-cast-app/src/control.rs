@@ -1,7 +1,9 @@
-//! "Controle (atalhos, celular, código)" (page "34 · Kalango Cast"). The shortcuts that work are the app's own
-//! (installed on the window here); global ones (with a game in full screen) need the compositor's bindings. The
-//! configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and import back, checked
-//! strictly. The obs-websocket 5 server is here (see `obsws`, and the README); pairing a phone is not in the engine yet.
+//! "Controle (atalhos, celular, código)" (page "34 · Kalango Cast"). The shortcuts are the app's own, installed on the
+//! window here: recording, the live (the Streaming page's button), the scenes, the marker, the pause, the replay, the
+//! microphone and the panic key (the window's `win.panic`); global ones (with a game in full screen) need the
+//! compositor's bindings. The configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and
+//! import back, checked strictly. The obs-websocket 5 server is here (see `obsws`, and the README). Pairing a phone has
+//! no code to show yet: the panel says so.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -438,6 +440,12 @@ fn install_shortcuts(st: &Rc<Studio>) {
         let st = st.clone();
         add("F9", Box::new(move || replay_key(&st.flag, &st.replay)));
     }
+    // Ctrl+Shift+L goes live or ends it (the Streaming page's button, with its destinations); Ctrl+Shift+P is the panic
+    // key: the safe scene on the air and the sound muted (the window's actions)
+    for (trigger, action) in [("<Control><Shift>l", "win.live"), ("<Control><Shift>p", "win.panic")] {
+        let window = st.window.clone();
+        add(trigger, Box::new(move || WidgetExt::activate_action(&window, action, None).is_ok()));
+    }
     // Alt+1…9: the collection's scene n, as a click on its row (before recording, the one that goes on the air;
     // while recording scenes, the next one)
     for i in 0..9u32 {
@@ -496,13 +504,13 @@ pub fn page(st: Studio) -> gtk::Box {
     list.set_size_request(-1, 470);
     let not_engine = tr("Not in the engine yet.");
     list.append(&kbd_row(tr("Start / stop recording"), &["Ctrl", "Shift", "R"], true, ""));
-    list.append(&kbd_row(tr("Start / end live"), &["Ctrl", "Shift", "L"], false, tr("Streaming is not in the engine yet.")));
+    list.append(&kbd_row(tr("Start / end live (with the recording)"), &["Ctrl", "Shift", "L"], true, ""));
     list.append(&kbd_row(tr("Go to scene 1–9"), &["Alt", "1", "…", "9"], true, ""));
     list.append(&kbd_row(tr("Mark the moment (while recording)"), &["M"], true, ""));
     list.append(&kbd_row(tr("Pause / resume (while recording)"), &["P"], true, ""));
     list.append(&kbd_row(tr("Save the replay (last 2 min, while recording)"), &["F9"], true, ""));
     list.append(&kbd_row(tr("Microphone on / off (before recording)"), &["Ctrl", "Shift", "M"], true, ""));
-    list.append(&kbd_row(tr("Panic: safe scene + mute"), &["Ctrl", "Shift", "P"], false, not_engine));
+    list.append(&kbd_row(tr("Panic: safe scene + mute (the scene is chosen in Settings)"), &["Ctrl", "Shift", "P"], true, ""));
     list.append(&kbd_row(tr("Hide private windows now"), &["Ctrl", "Shift", "H"], false, not_engine));
     left.append(&list);
     left.append(&wrap(
