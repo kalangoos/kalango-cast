@@ -576,7 +576,9 @@ gravado) e `record.unmark` (`at_s`, `label`), os dois com `path` e `origin_ns` o
 outra gravação, `record.replay` (salva os últimos `replay_s` segundos como um clipe), a transmissão: `live.start`
 (`destinations`: lista de `{name, url, key}`), `live.stop` e `live.status` (`live`: o estado de cada destino; `ended`:
 por que o serviço encerrou a última), as cenas: `scene.switch` (`index`, `transition`) e `scene.relink` (só a janela
-registrada, sob `ask`), `scene.picture` (uma imagem da cena mudou: as legendas), `preview.start`/`preview.status`/
+registrada, sob `ask`), `audio.mute` (`desktop` e/ou `mic`: silêncio no lugar do som do computador e/ou do microfone, no
+arquivo e na live, ou o som de volta: a tecla de pânico; só a janela registrada, sob `ask`), `scene.picture` (uma imagem
+da cena mudou: as legendas), `preview.start`/`preview.status`/
 `preview.stop`/`preview.open` (a imagem ao vivo antes de gravar, só para a janela, aprovada como uma gravação), e o
 consentimento: `consent.approve` (`token`, e `scope`: `once`,
 `session` ou `always`, como `facts.scopes` diz) e `consent.deny` (`token`), `consent.grants` e `consent.revoke` (`key`),

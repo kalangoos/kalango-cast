@@ -805,6 +805,11 @@ pub trait Live: Send + Sync {
     fn set_paused(&self, _paused: bool) -> Result<(), String> {
         Err(tr("This recording cannot be paused").into())
     }
+    /// Mutes or unmutes the computer's sound and the microphone (`None`: as it is): what is muted now (the computer's
+    /// sound, the microphone).
+    fn set_muted(&self, _desktop: Option<bool>, _mic: Option<bool>) -> Result<(bool, bool), String> {
+        Err(tr("This recording captures no sound").into())
+    }
     /// A copy of the replay buffer and where its clip goes.
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         Err(tr("This recording has no replay buffer").into())
@@ -869,6 +874,9 @@ impl Live for crate::recorder::View {
         } else {
             self.resume()
         }
+    }
+    fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> Result<(bool, bool), String> {
+        crate::recorder::View::set_muted(self, desktop, mic)
     }
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         crate::recorder::View::replay_snapshot(self)
@@ -2207,6 +2215,11 @@ impl Daemon {
     /// as resuming.
     fn may_switch(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
         self.only_the_handler(ctx, tr("Only Kalango Cast, open, can switch the scene of a recording (the person decides)"))
+    }
+
+    /// Whether `ctx` may mute or unmute a running recording's sound: the same rule (unmuting captures again).
+    fn may_mute(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
+        self.only_the_handler(ctx, tr("Only Kalango Cast, open, can mute or unmute the sound of a recording (the person decides)"))
     }
 
     /// With consent asked for, only the registered handler's connection (the app the person uses); a daemon told to
@@ -4371,6 +4384,23 @@ impl Daemon {
                 // which recording, with the lock; the sources captured again without it
                 Ok(json!({"relinked": self.running_now()?.relink().map_err(app)?}))
             }
+            "audio.mute" => {
+                // silence in place of the computer's sound and/or the microphone (the panic key), or the sound back:
+                // only the registered handler (unmuting captures again)
+                self.may_mute(ctx)?;
+                let flag = |k: &str| match params.get(k) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(b)) => Ok(Some(*b)),
+                    Some(_) => Err((-32602, format!("{k}: expected true or false"))),
+                };
+                let (desktop, mic) = (flag("desktop")?, flag("mic")?);
+                if desktop.is_none() && mic.is_none() {
+                    return Err((-32602, "desktop, mic".to_string()));
+                }
+                // which recording, with the lock; the flags set without it
+                let (d, m) = self.running_now()?.set_muted(desktop, mic).map_err(app)?;
+                Ok(json!({"muted_desktop": d, "muted_mic": m}))
+            }
             "record.pause" | "record.resume" => {
                 // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
                 // the registered handler (the app the person uses) may take it, never another program of the user
@@ -4950,6 +4980,8 @@ mod tests {
         switches: Arc<Mutex<Vec<(usize, crate::scene::Transition)>>>,
         /// The pictures shown anew.
         pictures: Arc<Mutex<Vec<PathBuf>>>,
+        /// What is muted (the computer's sound, the microphone).
+        mutes: Arc<Mutex<(bool, bool)>>,
     }
 
     impl Fake {
@@ -5016,6 +5048,16 @@ mod tests {
         fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
             self.pictures.lock().unwrap().push(path.to_path_buf());
             Ok(1)
+        }
+        fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> Result<(bool, bool), String> {
+            let mut m = self.mutes.lock().unwrap();
+            if let Some(d) = desktop {
+                m.0 = d;
+            }
+            if let Some(x) = mic {
+                m.1 = x;
+            }
+            Ok(*m)
         }
         fn status(&self) -> Status {
             self.touch_unless_quiet();
@@ -5751,6 +5793,31 @@ mod tests {
         assert_eq!(call_from(&d, &ui, "scene.relink", json!({}))["result"]["relinked"][0]["back"], true);
         *d.core.slot.lock() = Slot::Idle;
         assert_eq!(call_from(&d, &ui, "scene.relink", json!({}))["error"]["message"], tr("No recording is running"));
+    }
+
+    /// The panic key's mute: only the person's app mutes or unmutes (unmuting captures again), each sound on its own,
+    /// and a malformed ask is refused before anything changes.
+    #[test]
+    fn only_the_handler_mutes_and_unmutes_the_sound() {
+        let mutes = Arc::new(Mutex::new((false, false)));
+        let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
+        let (ui, _ui_in) = conn(1, my_uid());
+        let (other, _other_in) = conn(2, my_uid());
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        let both = json!({"desktop": true, "mic": true});
+        assert_eq!(call_from(&d, &ui, "audio.mute", both.clone())["error"]["message"], tr("No recording is running"));
+        let rec = Box::new(Fake { path: "/home/me/Videos/m.mp4".into(), mutes: mutes.clone(), ..Fake::default() }) as Box<dyn Running>;
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
+        assert_eq!(call_from(&d, &other, "audio.mute", both.clone())["error"]["code"], NOT_HANDLER, "another program may not mute");
+        assert_eq!(call(&d, "audio.mute", json!({"mic": false}))["error"]["code"], NOT_HANDLER, "nor unmute");
+        assert_eq!(*mutes.lock().unwrap(), (false, false));
+        let r = call_from(&d, &ui, "audio.mute", both);
+        assert_eq!((r["result"]["muted_desktop"].clone(), r["result"]["muted_mic"].clone()), (json!(true), json!(true)), "{r}");
+        let r = call_from(&d, &ui, "audio.mute", json!({"mic": false}));
+        assert_eq!((r["result"]["muted_desktop"].clone(), r["result"]["muted_mic"].clone()), (json!(true), json!(false)), "only the mic back: {r}");
+        assert_eq!(call_from(&d, &ui, "audio.mute", json!({}))["error"]["code"], -32602, "nothing asked");
+        assert_eq!(call_from(&d, &ui, "audio.mute", json!({"desktop": "yes"}))["error"]["code"], -32602);
+        assert_eq!(*mutes.lock().unwrap(), (true, false), "a refused ask changed nothing");
     }
 
     #[test]
