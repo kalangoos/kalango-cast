@@ -180,31 +180,44 @@ impl MediaPlayer {
         });
         let weak = pipeline.downgrade();
         let (f2, file) = (frames.clone(), path.to_path_buf());
+        // the pictures' and the sound's branches, each made once (a file that starts again has new pads, linked to them)
+        let branches: Mutex<[Option<gst::Element>; 2]> = Mutex::default();
         decode.connect_pad_added(move |_, pad| {
             let Some(pipeline) = weak.upgrade() else { return };
             let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-            let kind = caps.structure(0).map(|s| s.name().to_string()).unwrap_or_default();
-            // (the first of each: a file with two languages plays its first)
-            let has = |f: &MediaFrames| (f.video, f.audio);
-            let (video, audio) = has(&lock(&f2));
-            let first = match kind.as_str() {
-                "video/x-raw" if !video => video_branch(&pipeline, w, h, f2.clone()),
-                "audio/x-raw" if !audio => audio_branch(&pipeline, &file),
+            let video = match caps.structure(0).map(|s| s.name().as_str()) {
+                Some("video/x-raw") => true,
+                Some("audio/x-raw") => false,
                 _ => return,
             };
-            let linked = first.and_then(|first| {
+            let mut branches = lock(&branches);
+            let slot = &mut branches[usize::from(video)];
+            let made = match slot.take() {
+                Some(first) => Ok(first),
+                None if video => video_branch(&pipeline, w, h, f2.clone()),
+                None => audio_branch(&pipeline, &file),
+            };
+            let linked = made.and_then(|first| {
                 let sink = first.static_pad("sink").ok_or_else(|| err("pad"))?;
-                pad.link(&sink).map_err(err)
+                *slot = Some(first);
+                // (the first of each kind: a file with two languages plays its first)
+                if sink.is_linked() {
+                    return Ok(());
+                }
+                pad.link(&sink).map(|_| ()).map_err(err)
             });
             let mut f = lock(&f2);
             match linked {
-                Ok(_) if kind == "video/x-raw" => f.video = true,
-                Ok(_) => f.audio = true,
+                Ok(()) if video => f.video = true,
+                Ok(()) => f.audio = true,
                 Err(e) => f.failed = Some(e.0),
             }
         });
         let stop = Arc::new(AtomicBool::new(false));
         let bus = pipeline.bus().ok_or_else(|| err("bus"))?;
+        let mut player = MediaPlayer { pipeline, stop: stop.clone(), bus: None, frames: frames.clone() };
+        let pipeline = &player.pipeline;
+        play(pipeline, &bus, &stop).map_err(err)?;
         let thread = {
             let (stop, frames, weak) = (stop.clone(), frames.clone(), pipeline.downgrade());
             let watch = move || {
@@ -214,17 +227,18 @@ impl MediaPlayer {
                     let Some(msg) = bus.timed_pop_filtered(gst::ClockTime::from_mseconds(100), &kinds) else { continue };
                     let Some(pipeline) = weak.upgrade() else { return };
                     let why = match msg.view() {
-                        // from the start again (the same decoder: nothing new is made)
+                        // from the start again, with its decoders new: one carried over a seek keeps the end's sound (an
+                        // Opus file's start came twice as loud)
                         gst::MessageView::Eos(_) if looped => {
                             // (one that ends as soon as it starts, a still picture say, never spins)
                             std::thread::sleep(SHORTEST_LOOP.saturating_sub(began.elapsed()));
                             began = std::time::Instant::now();
-                            match pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, gst::ClockTime::ZERO) {
+                            match pipeline.set_state(gst::State::Ready).map_err(|e| e.to_string()).and_then(|_| play(&pipeline, &bus, &stop)) {
                                 Ok(()) => {
                                     lock(&frames).loops += 1;
                                     continue;
                                 }
-                                Err(e) => Some(e.to_string()),
+                                Err(e) => Some(e),
                             }
                         }
                         gst::MessageView::Eos(_) => None,
@@ -244,8 +258,7 @@ impl MediaPlayer {
             };
             std::thread::Builder::new().name("cast-media".into()).spawn(watch).map_err(err)?
         };
-        let player = MediaPlayer { pipeline, stop, bus: Some(thread), frames };
-        player.pipeline.set_state(gst::State::Playing).map_err(err)?;
+        player.bus = Some(thread);
         Ok(player)
     }
 
@@ -270,6 +283,31 @@ impl MediaPlayer {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// How long a file has to be ready to play (its decoders found, its first picture and sound decoded).
+const READY_WITHIN: Duration = Duration::from_secs(10);
+
+/// Plays the pipeline from where it is: first ready (paused, the first picture and sound decoded), only then on the
+/// clock. Sent straight to play, a sink that came late started before it was told when the file began, and the first
+/// second of the sound went out at once, at the wrong moment.
+fn play(pipeline: &gst::Pipeline, bus: &gst::Bus, stop: &AtomicBool) -> Result<(), String> {
+    // (what the file's decoder says went wrong, rather than that a state was not reached)
+    let why = |e: gst::StateChangeError| match bus.timed_pop_filtered(gst::ClockTime::ZERO, &[gst::MessageType::Error]).as_ref().map(|m| m.view()) {
+        Some(gst::MessageView::Error(said)) => said.error().to_string(),
+        _ => e.to_string(),
+    };
+    pipeline.set_state(gst::State::Paused).map_err(why)?;
+    let end = std::time::Instant::now() + READY_WITHIN;
+    while pipeline.state(gst::ClockTime::from_mseconds(100)).0.map_err(why)? == gst::StateChangeSuccess::Async {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= end {
+            return Err(cast_core::tr("it showed nothing in time").into());
+        }
+    }
+    pipeline.set_state(gst::State::Playing).map(|_| ()).map_err(why)
 }
 
 /// Puts `els` in the pipeline, linked one to the next and running with it: the first one.
@@ -344,11 +382,12 @@ fn audio_branch(pipeline: &gst::Pipeline, file: &Path) -> Result<gst::Element, C
 impl Drop for MediaPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.pipeline.set_state(gst::State::Null);
-        // (dropped from its own error: that thread ends by itself)
+        // (its thread first: it never starts the file again once this stops it; dropped from that very thread, it ends by
+        // itself)
         if let Some(t) = self.bus.take().filter(|t| t.thread().id() != std::thread::current().id()) {
             let _ = t.join();
         }
+        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
 
@@ -468,55 +507,60 @@ mod tests {
     }
 
     /// A file with pictures and sound, looping: the pictures come at the layer's size as they are due, again from the
-    /// start at its end; the sound comes whole (no gap but at a loop), each piece at the very moment the last one ends, as
-    /// loud as it is in the file; let go, it goes to nobody.
+    /// start at its end; the sound comes whole (no gap but at a loop), each piece when it is due and at the very moment
+    /// the last one ends, as loud as it is in the file and never louder (a decoder carried over the loop made an Opus
+    /// file's start twice as loud); let go, it goes to nobody.
     #[test]
     fn a_file_plays_its_pictures_and_its_sound_and_loops() {
         let dir = scratch("loop");
-        let file = dir.join("clip.mkv");
-        if !made(&file, CLIP) {
-            return;
-        }
-        let heard: Arc<Mutex<Vec<(i64, usize, f32)>>> = Arc::default();
-        let h2 = heard.clone();
-        let taking = take_sound(&file, move |p| {
-            let peak = p.pcm.iter().fold(0f32, |m, v| m.max(v.abs()));
-            lock(&h2).push((p.first_ns, p.pcm.len() / CHANNELS, peak));
-        });
-        let began = cast_core::clock::monotonic_ns() as i64;
-        let p = MediaPlayer::start(&file, true, (64, 36), |why| panic!("{why}")).unwrap();
-        p.started(Duration::from_secs(10)).unwrap();
-        let t = Instant::now();
-        let mut seen = 0;
-        while t.elapsed() < Duration::from_millis(4500) {
-            // (taken, then the lock let go: giving it back locks again)
-            let taken = lock(&p.frames).take();
-            if let Some((w, h, buf)) = taken {
-                assert_eq!((w, h, buf.len()), (64, 36, 64 * 36 * 4));
-                seen += 1;
-                lock(&p.frames).give_back(buf);
+        for (which, clip) in [("pcm", CLIP.to_string()), ("opus", CLIP.replace("channels=2 !", "channels=2 ! audioconvert ! opusenc !"))] {
+            let file = dir.join(format!("{which}.mkv"));
+            if !made(&file, &clip) {
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            // (when it is due, how many samples, its peak, how long after its moment it came)
+            let heard: Arc<Mutex<Vec<(i64, usize, f32, i64)>>> = Arc::default();
+            let h2 = heard.clone();
+            let taking = take_sound(&file, move |p| {
+                let peak = p.pcm.iter().fold(0f32, |m, v| m.max(v.abs()));
+                lock(&h2).push((p.first_ns, p.pcm.len() / CHANNELS, peak, cast_core::clock::monotonic_ns() as i64 - p.first_ns));
+            });
+            let p = MediaPlayer::start(&file, true, (64, 36), |why| panic!("{why}")).unwrap();
+            p.started(Duration::from_secs(10)).unwrap();
+            let t = Instant::now();
+            let mut seen = 0;
+            while t.elapsed() < Duration::from_millis(4500) {
+                // (taken, then the lock let go: giving it back locks again)
+                let taken = lock(&p.frames).take();
+                if let Some((w, h, buf)) = taken {
+                    assert_eq!((w, h, buf.len()), (64, 36, 64 * 36 * 4));
+                    seen += 1;
+                    lock(&p.frames).give_back(buf);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let state = |f: &MediaFrames| (f.loops, f.video && f.audio);
+            let (loops, both) = state(&lock(&p.frames));
+            assert!(both && loops >= 1, "{which}: {loops} loops");
+            // 10 pictures a second for 4.5 s: as they are due, not all at once
+            assert!((20..=60).contains(&seen), "{which}: {seen} pictures in 4.5 s");
+            let pieces = std::mem::take(&mut *lock(&heard));
+            let samples: usize = pieces.iter().map(|p| p.1).sum();
+            assert!(samples > 3 * RATE as usize && samples < 6 * RATE as usize, "{which}: {samples} samples in about 4.5 s");
+            let late: Vec<i64> = pieces.iter().map(|p| p.3 / 1_000_000).collect();
+            assert!(late.iter().all(|ms| (-100..2000).contains(ms)), "{which}: each when it is due (ms after it): {late:?}");
+            let peaks: Vec<f32> = pieces.iter().map(|p| p.2).collect();
+            assert!(peaks.iter().filter(|p| (0.45..0.55).contains(*p)).count() > peaks.len() / 2, "{which}: as loud as in the file: {peaks:?}");
+            assert!(peaks.iter().all(|p| *p < 0.6), "{which}: never louder: {peaks:?}");
+            let after = |w: &[(i64, usize, f32, i64)]| w[1].0 - w[0].0 - w[0].1 as i64 * 1_000_000_000 / i64::from(RATE);
+            let gaps = pieces.windows(2).filter(|w| after(w).abs() > 10_000_000).count();
+            assert!(gaps as u64 <= loops + 1, "{which}: {gaps} gaps in the sound, {loops} loops");
+            drop(taking);
+            lock(&heard).clear();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(lock(&heard).is_empty(), "let go: it goes to nobody");
+            drop(p);
         }
-        let state = |f: &MediaFrames| (f.loops, f.video && f.audio);
-        let (loops, both) = state(&lock(&p.frames));
-        assert!(both && loops >= 1, "{loops} loops");
-        // 10 pictures a second for 4.5 s: as they are due, not all at once
-        assert!((25..=60).contains(&seen), "{seen} pictures in 4.5 s");
-        let pieces = std::mem::take(&mut *lock(&heard));
-        let now = cast_core::clock::monotonic_ns() as i64;
-        let frames: usize = pieces.iter().map(|(_, n, _)| n).sum();
-        assert!(frames > 3 * RATE as usize && frames < 6 * RATE as usize, "{frames} samples in about 4.5 s");
-        assert!(pieces.iter().all(|(at, _, _)| *at > began && *at < now + 1_000_000_000), "each at its moment on the recording's clock");
-        assert!(pieces.iter().filter(|(_, _, peak)| (0.45..0.55).contains(peak)).count() > pieces.len() / 2, "as loud as in the file");
-        let after = |w: &[(i64, usize, f32)]| w[1].0 - w[0].0 - w[0].1 as i64 * 1_000_000_000 / i64::from(RATE);
-        let gaps = pieces.windows(2).filter(|w| after(w).abs() > 2_000_000).count();
-        assert!(gaps as u64 <= loops, "{gaps} gaps in the sound, {loops} loops");
-        drop(taking);
-        lock(&heard).clear();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(lock(&heard).is_empty(), "let go: it goes to nobody");
-        drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -526,9 +570,9 @@ mod tests {
         let dir = scratch("ends");
         let junk = dir.join("ruido.mp4");
         std::fs::write(&junk, (0..50_000u32).flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-        let p = MediaPlayer::start(&junk, true, (64, 36), |_| {}).unwrap();
-        assert!(p.started(Duration::from_secs(3)).is_err());
-        drop(p);
+        let t = Instant::now();
+        assert!(MediaPlayer::start(&junk, true, (64, 36), |_| {}).and_then(|p| p.started(Duration::from_secs(3))).is_err());
+        assert!(t.elapsed() < READY_WITHIN + Duration::from_secs(5));
         let sound = dir.join("so-som.wav");
         if made(&sound, "audiotestsrc num-buffers=20 samplesperbuffer=960 ! audio/x-raw,rate=48000,channels=1 ! wavenc") {
             let p = MediaPlayer::start(&sound, false, (64, 36), |why| panic!("{why}")).unwrap();

@@ -3069,9 +3069,10 @@ fn app_audio_text(o: &RecordOptions) -> String {
     )
 }
 
-/// The media files' sound's line: each file (quoted); empty when there is none.
-fn media_audio_text(o: &RecordOptions) -> String {
-    let files: Vec<String> = o.media_files().into_iter().map(|p| quote_short(&p.to_string_lossy())).collect();
+/// The media files' sound's line: each file (quoted), by its name, or by its path (`whole`); empty when there is none.
+fn media_audio_text(o: &RecordOptions, whole: bool) -> String {
+    let shown = |p: &Path| p.file_name().filter(|_| !whole).map_or_else(|| quote(&p.to_string_lossy()), |n| quote_short(&n.to_string_lossy()));
+    let files: Vec<String> = o.media_files().into_iter().map(shown).collect();
     if files.is_empty() {
         return String::new();
     }
@@ -3227,7 +3228,7 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) -> Fa
         desktop_audio: desktop_text(o),
         mic: audio_text(&o.mic),
         app_audio: app_audio_text(o),
-        media_audio: media_audio_text(o),
+        media_audio: media_audio_text(o, false),
         // the folder and the file: the same file name in another folder is another destination (escaped; at most 4096
         // characters, the window cuts it in the middle and the description has it whole)
         file: quote(&o.path.to_string_lossy()),
@@ -3253,7 +3254,7 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
         (false, true) => tr("refused: the file already exists"),
         (false, false) => tr("new file"),
     };
-    let Facts { source, desktop_audio, mic, app_audio, media_audio, iso_audio, replay, .. } = facts_of(o, window, found);
+    let Facts { source, desktop_audio, mic, app_audio, iso_audio, replay, .. } = facts_of(o, window, found);
     let file = quote(&o.path.file_name().unwrap_or_default().to_string_lossy());
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
@@ -3285,6 +3286,7 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
     if !app_audio.is_empty() {
         facts.push((tr("Programs' sound"), app_audio));
     }
+    let media_audio = media_audio_text(o, true);
     if !media_audio.is_empty() {
         facts.push((tr("Media files' sound"), media_audio));
     }
