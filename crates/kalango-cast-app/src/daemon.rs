@@ -849,9 +849,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A service of the app as a test makes it: `script` run by bash, the pair given as for the real one.
+    /// A service of the app as a test makes it: `script` run by bash, the pair given as for the real one. It dies with
+    /// the test's thread (round 39: a test process killed from outside, by a time limit, left one running for hours; the
+    /// real service stops when its app's end of the pair closes, a script does not watch it).
     fn own(dir: &Path, script: &str) -> Service {
-        let mut cmd = Command::new("/bin/bash");
+        // (by setpriv, before bash: no fork in the test process, whose forks another test counts)
+        let setpriv = Path::new("/usr/bin/setpriv");
+        let mut cmd = if setpriv.exists() {
+            let mut c = Command::new(setpriv);
+            c.args(["--pdeathsig", "KILL", "/bin/bash"]);
+            c
+        } else {
+            Command::new("/bin/bash")
+        };
         cmd.arg("-c").arg(script).arg(dir.join("x"));
         let (child, handshake) = spawn_with_secret(&mut cmd, Duration::from_millis(50)).unwrap();
         let pid = child.id();
@@ -957,6 +967,34 @@ mod tests {
         quitting.store(false, Ordering::SeqCst);
         assert!(Service::keep(svc, &slot, &quitting).is_some());
         assert!(slot.lock().unwrap().take().is_some_and(|s| s.started_by_app()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A test's stand-in service never outlives the test (round 39: one was left running for hours after its test process
+    /// was killed from outside): the thread that made it ends, and it is gone.
+    #[test]
+    fn a_tests_stand_in_service_dies_with_its_test() {
+        let dir = scratch("orphan");
+        let pid = std::thread::spawn({
+            let dir = dir.clone();
+            move || {
+                let svc = own(&dir, "trap '' TERM; while :; do sleep 0.05; done");
+                let pid = svc.child.as_ref().unwrap().id() as libc::pid_t;
+                // (as if its test were killed: nothing of it is dropped)
+                std::mem::forget(svc);
+                pid
+            }
+        })
+        .join()
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut status = 0;
+        // SAFETY: waitpid on our own child's pid, with a pointer to a local int.
+        while unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0 {
+            assert!(Instant::now() < end, "the stand-in outlived its test");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL, "{status}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
