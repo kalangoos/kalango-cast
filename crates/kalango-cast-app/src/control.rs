@@ -166,10 +166,35 @@ pub struct Studio {
     pub folder_label: gtk::Label,
     /// The replay card's button: F9 presses it (the same word as clicking it, in the card and the banner).
     pub replay: crate::iso::ReplayControls,
-    /// When the person last pressed Record by hand: its shortcut says so (a key, never the accessibility bus).
-    pub hand: Rc<std::cell::Cell<Option<std::time::Instant>>>,
+    /// Whether the press being handled is the person's own: Record's shortcut says so (a key, never the accessibility bus).
+    pub hand: Hand,
     /// The list of the programs allowed for longer.
     pub grants: GrantsPanel,
+}
+
+/// Whether the press being handled now is the person's own (a real click or key on Record, or its shortcut): set by the
+/// press, taken once by the click that press causes, and forgotten right after the event that ends the press in any case
+/// (no time window: a press with no click, or a click that does not start, leaves nothing for a later start).
+#[derive(Clone, Default)]
+pub struct Hand(Rc<std::cell::Cell<bool>>);
+
+impl Hand {
+    /// A real press began.
+    pub fn pressed(&self) {
+        self.0.set(true);
+    }
+
+    /// The press ended (released, cancelled): forgotten once the event being handled is over (its click, which comes in
+    /// the same event, takes it first).
+    pub fn ended(&self) {
+        let h = self.0.clone();
+        glib::MainContext::ref_thread_default().spawn_local(async move { h.set(false) });
+    }
+
+    /// Whether the click being handled comes from a real press, taken once.
+    pub fn take(&self) -> bool {
+        self.0.replace(false)
+    }
 }
 
 /// The programs the person allowed to record without asking for longer than one request, on the Control page: what
@@ -317,9 +342,10 @@ fn install_shortcuts(st: &Rc<Studio>) {
             Box::new(move || {
                 let ok = st.record.is_sensitive();
                 if ok {
-                    // a key the person pressed: a start made by hand
-                    st.hand.set(Some(std::time::Instant::now()));
+                    // a key the person pressed: a start made by hand (taken by the click, at once)
+                    st.hand.pressed();
                     st.record.emit_clicked();
+                    st.hand.ended();
                 }
                 ok
             }),
@@ -578,6 +604,39 @@ textview.ctl-code, textview.ctl-code text { background: @k_sunken; color: @k_tex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "By hand" is the press's own and is taken by its click only: a press with no click leaves nothing (security
+    /// review: a time window let a later start reuse it), a click takes it once, and the click of the very event that
+    /// ends the press still has it.
+    #[test]
+    fn a_press_is_taken_by_its_own_click_only() {
+        let ctx = glib::MainContext::new();
+        let _owner = ctx.acquire().unwrap();
+        ctx.with_thread_default(|| {
+            let run = || while ctx.iteration(false) {};
+            let hand = Hand::default();
+            assert!(!hand.take(), "nothing pressed");
+            // pressed and released with no click (outside the button)
+            hand.pressed();
+            hand.ended();
+            run();
+            assert!(!hand.take(), "a press with no click leaves nothing");
+            // pressed, its click (in the release's event), then the release's end
+            hand.pressed();
+            hand.ended();
+            assert!(hand.take(), "its click has it");
+            assert!(!hand.take(), "once");
+            run();
+            assert!(!hand.take());
+            // a key: pressed, the click right away
+            hand.pressed();
+            assert!(hand.take());
+            hand.ended();
+            run();
+            assert!(!hand.take());
+        })
+        .unwrap();
+    }
 
     /// F9 is the replay card's button (round 36: F9 saved a clip and said nothing): pressed while recording, it clicks
     /// it, so the card and the banner say what the button says; not again while a clip is being asked (the button is

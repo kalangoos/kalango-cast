@@ -110,8 +110,9 @@ pub(crate) struct Widgets {
     /// The replay card's button and line (F9 presses the button).
     pub(crate) replay: crate::iso::ReplayControls,
     pub(crate) file_label: gtk::Label,
-    /// When the person last pressed Record by hand (a real click or key, or its shortcut): what says a start is theirs.
-    pub(crate) hand: Rc<Cell<Option<Instant>>>,
+    /// Whether the click being handled comes from the person's own press of Record (or its shortcut): what says a start
+    /// is theirs.
+    pub(crate) hand: crate::control::Hand,
     /// The Control page's list of the programs allowed for longer.
     pub(crate) grants: crate::control::GrantsPanel,
 }
@@ -829,6 +830,8 @@ impl App {
     }
 
     fn on_record_clicked(self: &Rc<Self>) {
+        // the press's own word, taken first whatever happens next (a click that does not start leaves nothing behind)
+        let by_hand = self.w.hand.take();
         if self.model.borrow().can_stop() {
             self.dispatch(Msg::StopClicked);
             return;
@@ -843,8 +846,7 @@ impl App {
                 st.last_config = Some(cfg);
                 st.last_folder_create = create;
                 drop(st);
-                // a real press of Record (or its shortcut) a moment ago, taken once: never the accessibility bus's "click"
-                let by_hand = self.w.hand.take().is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                // a real press of Record (or its shortcut) for this very click: never the accessibility bus's "click"
                 self.dispatch(if by_hand { Msg::StartByHand } else { Msg::StartClicked });
             }
             Err(why) => {
