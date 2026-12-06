@@ -227,6 +227,9 @@ entry.ed-field text { min-width: 0; }
 .cap-style { padding: 9px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 .cap-style.on { padding: 8px; border: 2px solid @k_accent; }
 .cap-sample { border-radius: 4px; background: @k_sunken; }
+button.cap-style-btn { padding: 0; min-width: 0; min-height: 0; background: none; border: none; box-shadow: none; border-radius: 6px; }
+button.cap-style-btn:hover > .cap-style:not(.on) { border-color: @k_muted; }
+button.cap-style-btn:disabled > .cap-style { opacity: 0.6; }
 .cap-band { padding: 2px 6px; border-radius: 3px; background: alpha(#000000, 0.7); color: #ffffff; }
 .cap-outline { color: #ffffff; text-shadow: 0 0 2px #000000, 0 0 2px #000000; }
 .cap-word { color: #ffffff; }

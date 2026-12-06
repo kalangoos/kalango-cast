@@ -1750,6 +1750,29 @@ pub fn listening() -> bool {
     ON.with(|o| o.get())
 }
 
+/// How the page reaches the scenes of the profile in use (the app sets it): their captions layers are what is burned
+/// into the video.
+pub struct SceneEdit {
+    /// The collection as it is, and why it cannot change now (a recording running), if so.
+    pub read: Box<dyn Fn() -> Option<(crate::scenes::Collection, Option<String>)>>,
+    /// Changes it with `f` (true: it changed): saved, and the scene editor, the Studio and a preview follow. Err: why
+    /// not now.
+    pub edit: Box<dyn Fn(&mut dyn FnMut(&mut crate::scenes::Collection) -> bool) -> Result<bool, String>>,
+}
+
+thread_local! {
+    static SCENE_EDIT: std::cell::RefCell<Option<std::rc::Rc<SceneEdit>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The app's way to the scenes (see [`SceneEdit`]).
+pub fn set_scene_edit(e: SceneEdit) {
+    SCENE_EDIT.with(|s| *s.borrow_mut() = Some(std::rc::Rc::new(e)));
+}
+
+fn scene_edit() -> Option<std::rc::Rc<SceneEdit>> {
+    SCENE_EDIT.with(|s| s.borrow().clone())
+}
+
 /// The cues written so far, per recording (its path and its identity): turning the captions off and on again (a new
 /// language) goes on with the same file, and a new recording at the same name (a new file) starts a new one.
 static CUES: std::sync::Mutex<Option<(PathBuf, String, Vec<Cue>)>> = std::sync::Mutex::new(None);
@@ -2464,6 +2487,224 @@ impl Switching {
     }
 }
 
+/// How long a slider rests before its value goes to the scenes (a drag changes them once in a while, not at every step).
+const SLIDER_REST: Duration = Duration::from_millis(80);
+
+/// The page's "burned into the video" controls, bound to the captions layers of the scenes in use (through
+/// [`SceneEdit`]): the style cards (`(index, card, button)`: 0 the dark band, 1 the outline, 3 at the top), "Burn into
+/// the video", the size and the margin (each a slider and its value), and the line that says what they do or why they
+/// cannot now. Shown as the scenes are when the page shows, after each change, and every second while it shows (a
+/// recording started or ended, the editor changed them).
+fn burned_in(
+    page: &gtk::Box,
+    cards: &[(usize, gtk::Box, gtk::Button)],
+    burn: &gtk::CheckButton,
+    size: (&gtk::Scale, &gtk::Label),
+    margin: (&gtk::Scale, &gtk::Label),
+    note: &gtk::Label,
+) {
+    use crate::caption_layer::{self as layer, Burn};
+    use crate::scenes::CaptionStyle;
+    use gtk::glib;
+    use gtk::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct Parts {
+        cards: Vec<(usize, gtk::Box, gtk::Button)>,
+        burn: gtk::CheckButton,
+        size: (gtk::Scale, gtk::Label),
+        margin: (gtk::Scale, gtk::Label),
+        note: gtk::Label,
+        /// What is shown (the scenes' state and why they cannot change), to redraw only what changed.
+        shown: RefCell<Option<(Option<Burn>, Option<String>)>>,
+        /// Set while the page itself moves its controls (their handlers then change nothing).
+        syncing: Cell<bool>,
+        /// Scenes left without captions because they were full, at the last "on".
+        full: Cell<usize>,
+        /// Each slider's value waiting to go to the scenes (size, margin).
+        pending: [Cell<bool>; 2],
+    }
+    let p = Rc::new(Parts {
+        cards: cards.to_vec(),
+        burn: burn.clone(),
+        size: (size.0.clone(), size.1.clone()),
+        margin: (margin.0.clone(), margin.1.clone()),
+        note: note.clone(),
+        shown: RefCell::new(None),
+        syncing: Cell::new(false),
+        full: Cell::new(0),
+        pending: [Cell::new(false), Cell::new(false)],
+    });
+    let show = |p: &Parts, force: bool| {
+        let read = scene_edit().and_then(|e| (e.read)());
+        let now = match &read {
+            Some((c, why)) => (Some(layer::burn_of(c)), why.clone()),
+            None => (None, Some(tr("The scenes are not loaded yet.").to_string())),
+        };
+        if !force && p.shown.borrow().as_ref() == Some(&now) {
+            return;
+        }
+        let (state, why) = now.clone();
+        *p.shown.borrow_mut() = Some(now);
+        p.syncing.set(true);
+        let can = why.is_none();
+        let with = state.is_some_and(|b| b.with > 0);
+        for (i, card, b) in &p.cards {
+            let on = state.is_some_and(|s| {
+                s.with > 0
+                    && match i {
+                        0 => s.style == CaptionStyle::Band,
+                        1 => s.style == CaptionStyle::Outline,
+                        _ => s.top,
+                    }
+            });
+            if on {
+                card.add_css_class("on");
+            } else {
+                card.remove_css_class("on");
+            }
+            b.set_sensitive(can);
+        }
+        p.burn.set_sensitive(can);
+        p.burn.set_active(state.is_some_and(|s| s.all()));
+        p.burn.set_inconsistent(state.is_some_and(|s| s.with > 0 && !s.all()));
+        if let Some(s) = state {
+            for (k, ((sc, v), value)) in [(&p.size, s.size), (&p.margin, s.margin)].into_iter().enumerate() {
+                // (a value the person just set and not sent yet stays as it is)
+                if !p.pending[k].get() && sc.value() != f64::from(value) {
+                    sc.set_value(f64::from(value));
+                }
+                v.set_label(&trf("{n} px", &[("n", value.to_string())]));
+            }
+        }
+        for (sc, v) in [&p.size, &p.margin] {
+            sc.set_sensitive(can && with);
+            v.set_visible(with);
+        }
+        let text = match (state, why) {
+            (_, Some(why)) => why,
+            (Some(s), None) if s.with == 0 => {
+                tr("Not burned into the video: turn it on, or pick a style, and every scene gets the captions layer.").to_string()
+            }
+            (Some(s), None) => {
+                let mut t = if s.all() {
+                    String::new()
+                } else {
+                    trf("Burned into {with} of the {n} scenes.", &[("with", s.with.to_string()), ("n", s.scenes.to_string())])
+                };
+                if p.full.get() > 0 {
+                    let full = trf("{n} full scenes (8 layers) have no room for the captions.", &[("n", p.full.get().to_string())]);
+                    t = if t.is_empty() { full } else { format!("{t} {full}") };
+                }
+                t
+            }
+            (None, None) => String::new(),
+        };
+        p.note.set_label(&text);
+        p.syncing.set(false);
+    };
+    let show = Rc::new(show);
+    // a change through the app, then the page as the scenes are
+    let change = {
+        let (p, show) = (p.clone(), show.clone());
+        Rc::new(move |f: &mut dyn FnMut(&mut crate::scenes::Collection) -> bool| {
+            if let Some(e) = scene_edit() {
+                let r = (e.edit)(f);
+                show(&p, true);
+                if let Err(why) = r {
+                    p.note.set_label(&why);
+                }
+            }
+        })
+    };
+    let look = |p: &Parts| -> Burn {
+        p.shown.borrow().as_ref().and_then(|(s, _)| *s).unwrap_or(Burn {
+            scenes: 0,
+            with: 0,
+            style: CaptionStyle::Band,
+            size: crate::scenes::CAPTION_SIZE,
+            top: false,
+            margin: layer::DEFAULT_MARGIN,
+        })
+    };
+    for (i, _, b) in cards {
+        let (i, p, change) = (*i, p.clone(), change.clone());
+        b.connect_clicked(move |_| {
+            if p.syncing.get() {
+                return;
+            }
+            let now = look(&p);
+            // no captions layer yet: the card turns burning in on, with its look
+            let on = |look: Burn| {
+                let p = p.clone();
+                move |c: &mut crate::scenes::Collection| {
+                    let (changed, full) = layer::set_burn(c, true, look);
+                    p.full.set(full);
+                    changed
+                }
+            };
+            match (i, now.with > 0) {
+                (0 | 1, false) => {
+                    let style = if i == 0 { CaptionStyle::Band } else { CaptionStyle::Outline };
+                    change(&mut on(Burn { style, ..now }));
+                }
+                (0 | 1, true) => {
+                    let style = if i == 0 { CaptionStyle::Band } else { CaptionStyle::Outline };
+                    change(&mut |c| layer::set_style(c, style));
+                }
+                (_, false) => change(&mut on(Burn { top: true, ..now })),
+                (_, true) => change(&mut |c| layer::set_top(c, !now.top)),
+            }
+        });
+    }
+    {
+        let (p, change) = (p.clone(), change.clone());
+        burn.connect_toggled(move |c| {
+            if p.syncing.get() {
+                return;
+            }
+            let (on, now, p2) = (c.is_active(), look(&p), p.clone());
+            change(&mut move |col| {
+                let (changed, full) = layer::set_burn(col, on, now);
+                p2.full.set(if on { full } else { 0 });
+                changed
+            });
+        });
+    }
+    for (k, sc) in [size.0, margin.0].into_iter().enumerate() {
+        let (p, change) = (p.clone(), change.clone());
+        sc.connect_value_changed(move |sc| {
+            if p.syncing.get() || p.pending[k].replace(true) {
+                return;
+            }
+            let (p, change, sc) = (p.clone(), change.clone(), sc.clone());
+            glib::timeout_add_local_once(SLIDER_REST, move || {
+                p.pending[k].set(false);
+                let v = sc.value().round().max(0.0) as u32;
+                if k == 0 {
+                    change(&mut |c| layer::set_size(c, v));
+                } else {
+                    change(&mut |c| layer::set_margin(c, v));
+                }
+            });
+        });
+    }
+    {
+        let (p, show) = (p.clone(), show.clone());
+        page.connect_map(move |_| show(&p, true));
+    }
+    show(&p, true);
+    let (alive, p) = (page.downgrade(), p.clone());
+    glib::timeout_add_seconds_local(1, move || {
+        let Some(page) = alive.upgrade() else { return glib::ControlFlow::Break };
+        if page.is_mapped() && !p.pending.iter().any(Cell::get) {
+            show(&p, false);
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
 /// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on), shows and writes.
 pub fn page() -> gtk::Box {
     use gtk::glib;
@@ -2541,9 +2782,12 @@ pub fn page() -> gtk::Box {
     let style_caps = crate::planned::caps(tr("On-screen style"));
     style_caps.set_margin_top(16);
     left.append(&style_caps);
-    // the four styles of the design; the page draws the dark band, the others are not in the engine yet
+    // the four styles of the design: the dark band and the outline are the captions layers' style, "At the top" their
+    // edge (with either style); each card changes the layers of every scene of the profile in use (and turns burning
+    // in on when there is none yet)
     let styles = hbox(12);
     styles.set_margin_top(8);
+    let mut style_cards: Vec<(usize, gtk::Box, gtk::Button)> = Vec::new();
     for (i, name) in [tr("Dark band"), tr("Outline"), tr("Word by word"), tr("At the top")].into_iter().enumerate() {
         let card = vbox(10);
         card.add_css_class("cap-style");
@@ -2572,13 +2816,17 @@ pub fn page() -> gtk::Box {
         let n = label(name, &["t12", "medium"]);
         line_height(&n, 15);
         card.append(&n);
-        if i == 0 {
-            card.add_css_class("on");
-        } else {
+        if i == 2 {
             card.set_opacity(0.55);
-            card.set_tooltip_text(Some(tr("Only the dark band is in the engine yet.")));
+            card.set_tooltip_text(Some(tr("Word by word is not drawn yet: the dark band and the outline are.")));
+            styles.append(&card);
+        } else {
+            let b = gtk::Button::builder().child(&card).css_classes(["cap-style-btn"]).build();
+            b.set_widget_name(["cap-style-band", "cap-style-outline", "", "cap-style-top"][i]);
+            b.update_property(&[gtk::accessible::Property::Label(name)]);
+            styles.append(&b);
+            style_cards.push((i, card, b));
         }
-        styles.append(&card);
     }
     styles.set_vexpand(false);
     left.append(&styles);
@@ -2795,30 +3043,40 @@ pub fn page() -> gtk::Box {
         right.append(&r);
         c
     };
-    // burning in is a scene's layer: the scene editor adds it where the captions go, in each format
-    let burn = output(tr("Burn into the video"), tr("A Live captions layer in the scene editor"), false, false);
-    if let Some(row) = burn.parent() {
-        row.set_tooltip_text(Some(tr("Add the Live captions layer in the scene editor: each line is burned into the video where it is placed")));
-    }
+    // burning in is a captions layer in each scene of the profile in use (where the scene editor puts it)
+    let burn = output(tr("Burn into the video"), tr("A Live captions layer in every scene · also in the clips"), true, false);
+    burn.set_widget_name("cap-burn");
     output(tr("Separate track on the live"), tr("CEA-608/708 · the audience turns it on and off"), false, false);
     let vtt_check = output(tr(".vtt file with the recording"), tr("Next to the recording · goes to the editor with it"), true, true);
-    // size and place of the captions burned into the video (not in the engine yet)
+    // the size of the text burned in and its margin from the edge it sits on, in every scene
     right.append(&side_title(tr("Size and position"), 20));
-    for (k, t) in [tr("Size"), tr("Margin")].into_iter().enumerate() {
+    let slider = |k: usize, t: &str, range: &std::ops::RangeInclusive<u32>, name: &str| {
         let r = hbox(0);
         r.set_margin_top(if k == 0 { 11 } else { 3 });
         let l = label(t, &["t11", "muted"]);
         l.set_size_request(74, -1);
         r.append(&l);
-        let sc = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+        let sc = gtk::Scale::with_range(gtk::Orientation::Horizontal, f64::from(*range.start()), f64::from(*range.end()), 1.0);
         sc.set_hexpand(true);
-        sc.set_sensitive(false);
         sc.set_draw_value(false);
+        sc.set_widget_name(name);
+        sc.update_property(&[gtk::accessible::Property::Label(t)]);
         r.append(&sc);
-        r.set_opacity(0.55);
-        r.set_tooltip_text(Some(not_yet));
+        let v = label("", &["t11", "muted", "tnum"]);
+        v.set_size_request(44, -1);
+        v.set_xalign(1.0);
+        r.append(&v);
         right.append(&r);
-    }
+        (sc, v)
+    };
+    let (size_sc, size_v) = slider(0, tr("Size"), &crate::scenes::CAPTION_SIZES, "cap-size");
+    let (margin_sc, margin_v) = slider(1, tr("Margin"), &crate::caption_layer::MARGINS, "cap-margin");
+    // what the controls above change, and when they cannot (said on the page)
+    let look_note = crate::ui::widgets::wrapping("", &["t11", "muted"]);
+    look_note.set_margin_top(6);
+    look_note.connect_label_notify(|l| l.set_visible(!l.label().is_empty()));
+    look_note.set_visible(false);
+    right.append(&look_note);
     right.append(&side_title(tr("Live transcription"), 24));
     let history = vbox(8);
     history.add_css_class("cap-history");
@@ -2836,6 +3094,7 @@ pub fn page() -> gtk::Box {
     root.append(&main);
     crate::ui::widgets::reflow(&main, 1300, vec![(right.clone().upcast(), 420)]);
     crate::ui::widgets::reflow(&body, 1000, vec![(middle.clone().upcast(), 424)]);
+    burned_in(&root, &style_cards, &burn, (&size_sc, &size_v), (&margin_sc, &margin_v), &look_note);
 
     // the listening: the capture (microphone) and the worker that transcribes; a new start makes the old one's
     // results stale (generation)
@@ -5974,5 +6233,136 @@ mod tests {
                 println!("{path}\t{name}\t{lang}\t{caption}\t{first_in}");
             }
         }
+    }
+
+    /// The page's "on the video" controls on the real widgets: a style card with no captions layer turns burning in on
+    /// with that style in every scene; the other cards, the edge and the sliders change every captions layer; "Burn into
+    /// the video" off takes them all away; while recording nothing changes and the page says why.
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the page is built)"]
+    fn the_page_burns_the_captions_into_every_scene() {
+        use crate::scenes::{full, CaptionStyle, Collection, SceneDef, SceneSource};
+        use gtk::prelude::*;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        crate::gtk_thread::on_gtk(|| {
+            let screen = || full(SceneSource::Monitor { connector: "DP-1".into() });
+            let col = Rc::new(RefCell::new(Collection::starting_with(Some(SceneSource::Monitor { connector: "DP-1".into() }))));
+            col.borrow_mut().scenes.push(SceneDef::new("Outra", vec![screen()]));
+            let (recording, edits) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+            {
+                let (c1, c2, r1, r2, e) = (col.clone(), col.clone(), recording.clone(), recording.clone(), edits.clone());
+                let why = || "gravando agora".to_string();
+                set_scene_edit(SceneEdit {
+                    read: Box::new(move || Some((c1.borrow().clone(), r1.get().then(why)))),
+                    edit: Box::new(move |f: &mut dyn FnMut(&mut Collection) -> bool| {
+                        if r2.get() {
+                            return Err(why());
+                        }
+                        e.set(e.get() + 1);
+                        Ok(f(&mut c2.borrow_mut()))
+                    }),
+                });
+            }
+            let page = page();
+            fn find<T: IsA<gtk::Widget>>(w: &gtk::Widget, name: &str) -> Option<T> {
+                if w.widget_name() == name {
+                    if let Some(t) = w.downcast_ref::<T>() {
+                        return Some(t.clone());
+                    }
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if let Some(t) = find(&x, name) {
+                        return Some(t);
+                    }
+                    c = x.next_sibling();
+                }
+                None
+            }
+            let get = |name: &str| find::<gtk::Widget>(page.upcast_ref(), name).unwrap_or_else(|| panic!("{name}"));
+            let button = |name: &str| get(name).downcast::<gtk::Button>().unwrap();
+            let burn = get("cap-burn").downcast::<gtk::CheckButton>().unwrap();
+            let (size, margin) = (get("cap-size").downcast::<gtk::Scale>().unwrap(), get("cap-margin").downcast::<gtk::Scale>().unwrap());
+            let ctx = gtk::glib::MainContext::default();
+            let spin = |ms: u64| {
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_millis(ms) {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let layers = || {
+                col.borrow()
+                    .scenes
+                    .iter()
+                    .flat_map(|s| s.layers.iter())
+                    .filter_map(|l| match l.source {
+                        SceneSource::Captions { style, size } => Some((style, size, l.place)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let on_card = |name: &str| button(name).child().is_some_and(|c| c.has_css_class("on"));
+            // shown in a window: the page follows the scenes every second while it shows
+            let win = gtk::Window::builder().default_width(1792).default_height(962).child(&page).build();
+            win.present();
+            spin(300);
+            assert!(!burn.is_active() && layers().is_empty());
+            assert!(!size.is_sensitive(), "no captions layer: nothing to size");
+            // the outline card, with none: every scene gets it, outlined
+            button("cap-style-outline").emit_clicked();
+            let l = layers();
+            assert_eq!(l.len(), 2, "{l:?}");
+            assert!(l.iter().all(|(s, _, _)| *s == CaptionStyle::Outline));
+            assert!(burn.is_active() && !burn.is_inconsistent() && size.is_sensitive());
+            assert!(on_card("cap-style-outline") && !on_card("cap-style-band") && !on_card("cap-style-top"));
+            // the band, then the top
+            button("cap-style-band").emit_clicked();
+            assert!(layers().iter().all(|(s, _, _)| *s == CaptionStyle::Band) && on_card("cap-style-band"));
+            button("cap-style-top").emit_clicked();
+            assert!(layers().iter().all(|(_, _, p)| p.y == crate::caption_layer::DEFAULT_MARGIN as i32), "{:?}", layers());
+            assert!(on_card("cap-style-top") && on_card("cap-style-band"), "the edge goes with either style");
+            // the sliders: once they rest
+            size.set_value(60.0);
+            margin.set_value(20.0);
+            spin(400);
+            assert!(layers().iter().all(|(_, s, p)| *s == 60 && p.y == 20), "{:?}", layers());
+            // one scene without: shown as part of the scenes, and on again fills it
+            col.borrow_mut().scenes.push(SceneDef::new("Nova", vec![screen()]));
+            spin(1300);
+            assert!(!burn.is_active() && burn.is_inconsistent());
+            burn.set_active(true);
+            let l = layers();
+            assert_eq!(l.len(), 3);
+            assert_eq!((l[2].0, l[2].1, l[2].2.y), (CaptionStyle::Band, 60, 20), "the new one with the page's look");
+            // while recording: nothing changes, and the page says why
+            recording.set(true);
+            spin(1300);
+            let before = edits.get();
+            assert!(!burn.is_sensitive() && !size.is_sensitive() && !button("cap-style-outline").is_sensitive());
+            let mut all = Vec::new();
+            fn texts(w: &gtk::Widget, out: &mut Vec<String>) {
+                if let Some(l) = w.downcast_ref::<gtk::Label>().filter(|l| l.is_visible()) {
+                    out.push(l.text().to_string());
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    texts(&x, out);
+                    c = x.next_sibling();
+                }
+            }
+            texts(page.upcast_ref(), &mut all);
+            assert!(all.iter().any(|t| t == "gravando agora"), "the reason is on the page");
+            assert_eq!(edits.get(), before);
+            // over: off takes every captions layer away, the other layers stay
+            recording.set(false);
+            spin(1300);
+            burn.set_active(false);
+            assert!(layers().is_empty());
+            assert!(col.borrow().scenes.iter().all(|s| s.layers == vec![screen()]));
+            assert!(!on_card("cap-style-band") && !on_card("cap-style-top"));
+            win.destroy();
+        });
     }
 }
