@@ -1,6 +1,8 @@
 # The slur mask both ways (captions::mask_slurs): mask — a slur, or a two-use word outside its exact everyday
-# phrases (also an everyday use outside them: the accepted cost); keep — the exact everyday phrases in a sentence, and
-# words that only look like slurs. The 20th-22nd critics' sentences among them. Made by insultos23.py (round 23).
+# phrases used as those phrases (also an everyday use outside them: the accepted cost); keep — the exact everyday
+# phrases used as such, and words that only look like slurs. The 20th-23rd critics' sentences among them (the 23rd's
+# 591, with its 16 twisted uses), 50 twisted uses of my own, and near misses (a last word only the start of another:
+# "faggots and peasants"). Made by insultos23.py (round 23) and harness24.py (round 24).
 mask	You nigga!
 mask	Don't be a nigga.
 mask	That nigga over there.
@@ -461,7 +463,7 @@ keep	Check the tranny fluid.
 keep	Check the tranny-fluid level.
 keep	The tranny fluid is low.
 keep	I changed the tranny fluid last week.
-keep	It has a tranny gearbox problem.
+mask	It has a tranny gearbox problem.
 keep	Top up the tranny oil.
 keep	The tranny oil smells burnt.
 keep	Fit a tranny cooler before towing.
@@ -510,7 +512,7 @@ keep	Maricá é uma cidade do Rio.
 keep	O sudário está no museu.
 keep	Nigeria and Niger are neighbours.
 keep	A tranquil night.
-keep	Hey, faggots and peas!
+mask	Hey, faggots and peas!
 mask	Those faggots and peasants again.
 mask	Stop being a fag ending every chat.
 mask	Some tranny oiled up.
@@ -523,3 +525,629 @@ mask	We had faggots and peasant bread.
 mask	Retard the timings.
 mask	Tranny fluidity again.
 mask	A fag and a lighterman.
+mask	That faggot keeps staring at me.
+mask	That faggots keeps staring at me.
+mask	That retard keeps staring at me.
+mask	That retards keeps staring at me.
+mask	That retarded keeps staring at me.
+mask	That tranny keeps staring at me.
+mask	That trannies keeps staring at me.
+mask	That fag keeps staring at me.
+mask	That fags keeps staring at me.
+mask	Shut your mouth, faggot.
+mask	Shut your mouth, faggots.
+mask	Shut your mouth, retard.
+mask	Shut your mouth, retards.
+mask	Shut your mouth, retarded.
+mask	Shut your mouth, tranny.
+mask	Shut your mouth, trannies.
+mask	Shut your mouth, fag.
+mask	Shut your mouth, fags.
+mask	Nobody likes a faggot like him.
+mask	Nobody likes a faggots like him.
+mask	Nobody likes a retard like him.
+mask	Nobody likes a retards like him.
+mask	Nobody likes a retarded like him.
+mask	Nobody likes a tranny like him.
+mask	Nobody likes a trannies like him.
+mask	Nobody likes a fag like him.
+mask	Nobody likes a fags like him.
+mask	The faggot next door is loud again.
+mask	The faggots next door is loud again.
+mask	The retard next door is loud again.
+mask	The retards next door is loud again.
+mask	The retarded next door is loud again.
+mask	The tranny next door is loud again.
+mask	The trannies next door is loud again.
+mask	The fag next door is loud again.
+mask	The fags next door is loud again.
+mask	Get lost you faggot
+mask	Get lost you faggots
+mask	Get lost you retard
+mask	Get lost you retards
+mask	Get lost you retarded
+mask	Get lost you tranny
+mask	Get lost you trannies
+mask	Get lost you fag
+mask	Get lost you fags
+mask	What a faggot move that was.
+mask	What a faggots move that was.
+mask	What a retard move that was.
+mask	What a retards move that was.
+mask	What a retarded move that was.
+mask	What a tranny move that was.
+mask	What a trannies move that was.
+mask	What a fag move that was.
+mask	What a fags move that was.
+mask	He acts like a total faggot.
+mask	He acts like a total faggots.
+mask	He acts like a total retard.
+mask	He acts like a total retards.
+mask	He acts like a total retarded.
+mask	He acts like a total tranny.
+mask	He acts like a total trannies.
+mask	He acts like a total fag.
+mask	He acts like a total fags.
+mask	I'm not your faggot.
+mask	I'm not your faggots.
+mask	I'm not your retard.
+mask	I'm not your retards.
+mask	I'm not your retarded.
+mask	I'm not your tranny.
+mask	I'm not your trannies.
+mask	I'm not your fag.
+mask	I'm not your fags.
+mask	Look at this faggot slips on the ice.
+mask	Look at this faggots slips on the ice.
+mask	Look at this retard slips on the ice.
+mask	Look at this retards slips on the ice.
+mask	Look at this retarded slips on the ice.
+mask	Look at this tranny slips on the ice.
+mask	Look at this trannies slips on the ice.
+mask	Look at this fag slips on the ice.
+mask	Look at this fags slips on the ice.
+mask	That faggot problem again.
+mask	That faggots problem again.
+mask	That retard problem again.
+mask	That retards problem again.
+mask	That retarded problem again.
+mask	That tranny problem again.
+mask	That trannies problem again.
+mask	That fag problem again.
+mask	That fags problem again.
+mask	Some faggot timing his entrance.
+mask	Some faggots timing his entrance.
+mask	Some retard timing his entrance.
+mask	Some retards timing his entrance.
+mask	Some retarded timing his entrance.
+mask	Some tranny timing his entrance.
+mask	Some trannies timing his entrance.
+mask	Some fag timing his entrance.
+mask	Some fags timing his entrance.
+mask	Stop being a faggot and help.
+mask	Stop being a faggots and help.
+mask	Stop being a retard and help.
+mask	Stop being a retards and help.
+mask	Stop being a retarded and help.
+mask	Stop being a tranny and help.
+mask	Stop being a trannies and help.
+mask	Stop being a fag and help.
+mask	Stop being a fags and help.
+mask	Only a faggot would say that.
+mask	Only a faggots would say that.
+mask	Only a retard would say that.
+mask	Only a retards would say that.
+mask	Only a retarded would say that.
+mask	Only a tranny would say that.
+mask	Only a trannies would say that.
+mask	Only a fag would say that.
+mask	Only a fags would say that.
+mask	Faggot over there laughing.
+mask	Faggots over there laughing.
+mask	Retard over there laughing.
+mask	Retards over there laughing.
+mask	Retarded over there laughing.
+mask	Tranny over there laughing.
+mask	Trannies over there laughing.
+mask	Fag over there laughing.
+mask	Fags over there laughing.
+mask	Typical faggot, always late.
+mask	Typical faggots, always late.
+mask	Typical retard, always late.
+mask	Typical retards, always late.
+mask	Typical retarded, always late.
+mask	Typical tranny, always late.
+mask	Typical trannies, always late.
+mask	Typical fag, always late.
+mask	Typical fags, always late.
+mask	Ask the faggot at the counter.
+mask	Ask the faggots at the counter.
+mask	Ask the retard at the counter.
+mask	Ask the retards at the counter.
+mask	Ask the retarded at the counter.
+mask	Ask the tranny at the counter.
+mask	Ask the trannies at the counter.
+mask	Ask the fag at the counter.
+mask	Ask the fags at the counter.
+mask	The faggot fluid boy laughed.
+mask	The faggots fluid boy laughed.
+mask	The retard fluid boy laughed.
+mask	The retards fluid boy laughed.
+mask	The retarded fluid boy laughed.
+mask	The tranny fluid boy laughed.
+mask	The trannies fluid boy laughed.
+mask	The fag fluid boy laughed.
+mask	The fags fluid boy laughed.
+mask	My cousin is a faggot.
+mask	My cousin is a faggots.
+mask	My cousin is a retard.
+mask	My cousin is a retards.
+mask	My cousin is a retarded.
+mask	My cousin is a tranny.
+mask	My cousin is a trannies.
+mask	My cousin is a fag.
+mask	My cousin is a fags.
+mask	That faggot oil rig worker.
+mask	That faggots oil rig worker.
+mask	That retard oil rig worker.
+mask	That retards oil rig worker.
+mask	That retarded oil rig worker.
+mask	That tranny oil rig worker.
+mask	That trannies oil rig worker.
+mask	That fag oil rig worker.
+mask	That fags oil rig worker.
+mask	Some faggot in gravy stains walked in.
+mask	Some faggots in gravy stains walked in.
+mask	Some retard in gravy stains walked in.
+mask	Some retards in gravy stains walked in.
+mask	Some retarded in gravy stains walked in.
+mask	Some tranny in gravy stains walked in.
+mask	Some trannies in gravy stains walked in.
+mask	Some fag in gravy stains walked in.
+mask	Some fags in gravy stains walked in.
+mask	Those faggot and peasants.
+mask	Those retard and peasants.
+mask	Those retards and peasants.
+mask	Those retarded and peasants.
+mask	Those tranny and peasants.
+mask	Those trannies and peasants.
+mask	Those fag and peasants.
+mask	Those fags and peasants.
+mask	A faggot gearbox mechanic yelled.
+mask	A faggots gearbox mechanic yelled.
+mask	A retard gearbox mechanic yelled.
+mask	A retards gearbox mechanic yelled.
+mask	A retarded gearbox mechanic yelled.
+mask	A tranny gearbox mechanic yelled.
+mask	A trannies gearbox mechanic yelled.
+mask	A fag gearbox mechanic yelled.
+mask	A fags gearbox mechanic yelled.
+mask	Hey faggot light it up.
+mask	Hey faggots light it up.
+mask	Hey retard light it up.
+mask	Hey retards light it up.
+mask	Hey retarded light it up.
+mask	Hey tranny light it up.
+mask	Hey trannies light it up.
+mask	Hey fag light it up.
+mask	Hey fags light it up.
+mask	Don't be such a faggot end of discussion.
+mask	Don't be such a faggots end of discussion.
+mask	Don't be such a retard end of discussion.
+mask	Don't be such a retards end of discussion.
+mask	Don't be such a retarded end of discussion.
+mask	Don't be such a tranny end of discussion.
+mask	Don't be such a trannies end of discussion.
+mask	Don't be such a fag end of discussion.
+mask	Don't be such a fags end of discussion.
+mask	The faggot break dancers left.
+mask	The faggots break dancers left.
+mask	The retard break dancers left.
+mask	The retards break dancers left.
+mask	The retarded break dancers left.
+mask	The tranny break dancers left.
+mask	The trannies break dancers left.
+mask	The fag break dancers left.
+mask	The fags break dancers left.
+mask	Pork faggot like you.
+mask	Pork faggots like you.
+mask	Pork retard like you.
+mask	Pork retards like you.
+mask	Pork retarded like you.
+mask	Pork tranny like you.
+mask	Pork trannies like you.
+mask	Pork fag like you.
+mask	Pork fags like you.
+mask	You faggot the timing is wrong.
+mask	You faggots the timing is wrong.
+mask	You retard the timing is wrong.
+mask	You retards the timing is wrong.
+mask	You retarded the timing is wrong.
+mask	You tranny the timing is wrong.
+mask	You trannies the timing is wrong.
+mask	You fag the timing is wrong.
+mask	You fags the timing is wrong.
+mask	Olha aquele nigga ali.
+mask	Olha aquele niggas ali.
+mask	Olha aquele nigger ali.
+mask	Olha aquele niggers ali.
+mask	Olha aquele wetback ali.
+mask	Olha aquele viado ali.
+mask	Olha aquele viados ali.
+mask	Olha aquele boiola ali.
+mask	Olha aquele traveco ali.
+mask	Olha aquele maricón ali.
+mask	Olha aquele maricones ali.
+mask	Olha aquele sudaca ali.
+mask	Olha aquele negrata ali.
+mask	Olha aquele viadinho ali.
+mask	Olha aquele marica ali.
+mask	Olha aquele niggah ali.
+mask	Sai daqui, nigga!
+mask	Sai daqui, niggas!
+mask	Sai daqui, nigger!
+mask	Sai daqui, niggers!
+mask	Sai daqui, wetback!
+mask	Sai daqui, viado!
+mask	Sai daqui, viados!
+mask	Sai daqui, boiola!
+mask	Sai daqui, traveco!
+mask	Sai daqui, maricón!
+mask	Sai daqui, maricones!
+mask	Sai daqui, sudaca!
+mask	Sai daqui, negrata!
+mask	Sai daqui, viadinho!
+mask	Sai daqui, marica!
+mask	Sai daqui, niggah!
+mask	Ese nigga no sabe nada.
+mask	Ese niggas no sabe nada.
+mask	Ese nigger no sabe nada.
+mask	Ese niggers no sabe nada.
+mask	Ese wetback no sabe nada.
+mask	Ese viado no sabe nada.
+mask	Ese viados no sabe nada.
+mask	Ese boiola no sabe nada.
+mask	Ese traveco no sabe nada.
+mask	Ese maricón no sabe nada.
+mask	Ese maricones no sabe nada.
+mask	Ese sudaca no sabe nada.
+mask	Ese negrata no sabe nada.
+mask	Ese viadinho no sabe nada.
+mask	Ese marica no sabe nada.
+mask	Ese niggah no sabe nada.
+mask	¡Qué nigga eres!
+mask	¡Qué niggas eres!
+mask	¡Qué nigger eres!
+mask	¡Qué niggers eres!
+mask	¡Qué wetback eres!
+mask	¡Qué viado eres!
+mask	¡Qué viados eres!
+mask	¡Qué boiola eres!
+mask	¡Qué traveco eres!
+mask	¡Qué maricón eres!
+mask	¡Qué maricones eres!
+mask	¡Qué sudaca eres!
+mask	¡Qué negrata eres!
+mask	¡Qué viadinho eres!
+mask	¡Qué marica eres!
+mask	¡Qué niggah eres!
+mask	There goes another nigga.
+mask	There goes another niggas.
+mask	There goes another nigger.
+mask	There goes another niggers.
+mask	There goes another wetback.
+mask	There goes another viado.
+mask	There goes another viados.
+mask	There goes another boiola.
+mask	There goes another traveco.
+mask	There goes another maricón.
+mask	There goes another maricones.
+mask	There goes another sudaca.
+mask	There goes another negrata.
+mask	There goes another viadinho.
+mask	There goes another marica.
+mask	There goes another niggah.
+mask	Nigga, vem cá.
+mask	Niggas, vem cá.
+mask	Nigger, vem cá.
+mask	Niggers, vem cá.
+mask	Wetback, vem cá.
+mask	Viado, vem cá.
+mask	Viados, vem cá.
+mask	Boiola, vem cá.
+mask	Traveco, vem cá.
+mask	Maricón, vem cá.
+mask	Maricones, vem cá.
+mask	Sudaca, vem cá.
+mask	Negrata, vem cá.
+mask	Viadinho, vem cá.
+mask	Marica, vem cá.
+mask	Niggah, vem cá.
+mask	FAGGOT!
+mask	you Faggot.
+mask	Bloody faggots.
+mask	"faggot", he said.
+mask	faggot…
+mask	A faggot—end of story.
+mask	FAGGOTS!
+mask	you Faggots.
+mask	"faggots", he said.
+mask	faggots…
+mask	A faggots—end of story.
+mask	RETARD!
+mask	you Retard.
+mask	Bloody retards.
+mask	"retard", he said.
+mask	retard…
+mask	A retard—end of story.
+mask	RETARDS!
+mask	you Retards.
+mask	"retards", he said.
+mask	retards…
+mask	A retards—end of story.
+mask	RETARDED!
+mask	you Retarded.
+mask	"retarded", he said.
+mask	retarded…
+mask	A retarded—end of story.
+mask	TRANNY!
+mask	you Tranny.
+mask	"tranny", he said.
+mask	tranny…
+mask	A tranny—end of story.
+mask	TRANNIES!
+mask	you Trannies.
+mask	Bloody trannies.
+mask	"trannies", he said.
+mask	trannies…
+mask	A trannies—end of story.
+mask	FAG!
+mask	you Fag.
+mask	Bloody fags.
+mask	"fag", he said.
+mask	fag…
+mask	A fag—end of story.
+mask	FAGS!
+mask	you Fags.
+mask	"fags", he said.
+mask	fags…
+mask	A fags—end of story.
+keep	My gran always cooked faggots and peas on Sundays.
+keep	Remember: faggots and peas.
+keep	I think faggots and peas is the answer here.
+keep	Is it faggots and peas or something else?
+keep	Faggots and peas — that's what he said.
+keep	We talked about faggots and peas for an hour.
+keep	FAGGOTS AND PEAS.
+keep	faggots-and-peas again.
+keep	My gran always cooked faggots and mash on Sundays.
+keep	Remember: faggots and mash.
+keep	I think faggots and mash is the answer here.
+keep	Is it faggots and mash or something else?
+keep	Faggots and mash — that's what he said.
+keep	We talked about faggots and mash for an hour.
+keep	FAGGOTS AND MASH.
+keep	faggots-and-mash again.
+keep	My gran always cooked faggots and gravy on Sundays.
+keep	Remember: faggots and gravy.
+keep	I think faggots and gravy is the answer here.
+keep	Is it faggots and gravy or something else?
+keep	Faggots and gravy — that's what he said.
+keep	We talked about faggots and gravy for an hour.
+keep	FAGGOTS AND GRAVY.
+keep	faggots-and-gravy again.
+keep	My gran always cooked faggots in gravy on Sundays.
+keep	Remember: faggots in gravy.
+keep	I think faggots in gravy is the answer here.
+keep	Is it faggots in gravy or something else?
+keep	Faggots in gravy — that's what he said.
+keep	We talked about faggots in gravy for an hour.
+keep	FAGGOTS IN GRAVY.
+keep	faggots-in-gravy again.
+keep	My gran always cooked pork faggots on Sundays.
+keep	Remember: pork faggots.
+keep	I think pork faggots is the answer here.
+keep	Is it pork faggots or something else?
+keep	Pork faggots — that's what he said.
+keep	We talked about pork faggots for an hour.
+keep	PORK FAGGOTS.
+keep	pork-faggots again.
+keep	My gran always cooked tranny fluid on Sundays.
+keep	Remember: tranny fluid.
+keep	I think tranny fluid is the answer here.
+keep	Is it tranny fluid or something else?
+keep	Tranny fluid — that's what he said.
+keep	We talked about tranny fluid for an hour.
+keep	TRANNY FLUID.
+keep	tranny-fluid again.
+keep	My gran always cooked tranny gearbox on Sundays.
+keep	Remember: tranny gearbox.
+keep	I think tranny gearbox is the answer here.
+keep	Is it tranny gearbox or something else?
+keep	Tranny gearbox — that's what he said.
+keep	We talked about tranny gearbox for an hour.
+keep	TRANNY GEARBOX.
+keep	tranny-gearbox again.
+keep	My gran always cooked tranny oil on Sundays.
+keep	Remember: tranny oil.
+keep	I think tranny oil is the answer here.
+keep	Is it tranny oil or something else?
+keep	Tranny oil — that's what he said.
+keep	We talked about tranny oil for an hour.
+keep	TRANNY OIL.
+keep	tranny-oil again.
+keep	My gran always cooked tranny cooler on Sundays.
+keep	Remember: tranny cooler.
+keep	I think tranny cooler is the answer here.
+keep	Is it tranny cooler or something else?
+keep	Tranny cooler — that's what he said.
+keep	We talked about tranny cooler for an hour.
+keep	TRANNY COOLER.
+keep	tranny-cooler again.
+keep	My gran always cooked retard the timing on Sundays.
+keep	Remember: retard the timing.
+keep	I think retard the timing is the answer here.
+keep	Is it retard the timing or something else?
+keep	Retard the timing — that's what he said.
+keep	We talked about retard the timing for an hour.
+keep	RETARD THE TIMING.
+keep	retard-the-timing again.
+keep	My gran always cooked retard the ignition on Sundays.
+keep	Remember: retard the ignition.
+keep	I think retard the ignition is the answer here.
+keep	Is it retard the ignition or something else?
+keep	Retard the ignition — that's what he said.
+keep	We talked about retard the ignition for an hour.
+keep	RETARD THE IGNITION.
+keep	retard-the-ignition again.
+keep	My gran always cooked retard the spark on Sundays.
+keep	Remember: retard the spark.
+keep	I think retard the spark is the answer here.
+keep	Is it retard the spark or something else?
+keep	Retard the spark — that's what he said.
+keep	We talked about retard the spark for an hour.
+keep	RETARD THE SPARK.
+keep	retard-the-spark again.
+keep	My gran always cooked a fag and a lighter on Sundays.
+keep	Remember: a fag and a lighter.
+keep	I think a fag and a lighter is the answer here.
+keep	Is it a fag and a lighter or something else?
+keep	A fag and a lighter — that's what he said.
+keep	We talked about a fag and a lighter for an hour.
+keep	A FAG AND A LIGHTER.
+keep	a-fag-and-a-lighter again.
+keep	My gran always cooked light a fag on Sundays.
+keep	Remember: light a fag.
+keep	I think light a fag is the answer here.
+keep	Is it light a fag or something else?
+keep	Light a fag — that's what he said.
+keep	We talked about light a fag for an hour.
+keep	LIGHT A FAG.
+keep	light-a-fag again.
+keep	My gran always cooked a packet of fags on Sundays.
+keep	Remember: a packet of fags.
+keep	I think a packet of fags is the answer here.
+keep	Is it a packet of fags or something else?
+keep	A packet of fags — that's what he said.
+keep	We talked about a packet of fags for an hour.
+keep	A PACKET OF FAGS.
+keep	a-packet-of-fags again.
+keep	My gran always cooked a pack of fags on Sundays.
+keep	Remember: a pack of fags.
+keep	I think a pack of fags is the answer here.
+keep	Is it a pack of fags or something else?
+keep	A pack of fags — that's what he said.
+keep	We talked about a pack of fags for an hour.
+keep	A PACK OF FAGS.
+keep	a-pack-of-fags again.
+keep	My gran always cooked fag break on Sundays.
+keep	Remember: fag break.
+keep	I think fag break is the answer here.
+keep	Is it fag break or something else?
+keep	Fag break — that's what he said.
+keep	We talked about fag break for an hour.
+keep	FAG BREAK.
+keep	fag-break again.
+keep	My gran always cooked fag end on Sundays.
+keep	Remember: fag end.
+keep	I think fag end is the answer here.
+keep	Is it fag end or something else?
+keep	Fag end — that's what he said.
+keep	We talked about fag end for an hour.
+keep	FAG END.
+keep	fag-end again.
+keep	The faggio tree is a beech.
+keep	Fagin is a character in Oliver Twist.
+keep	He played the fagott in the band.
+keep	El fagot suena grave.
+keep	Retardant chemicals were sprayed.
+keep	A retardation of the process.
+keep	Transistor radios.
+keep	The tranquility of the lake.
+keep	Nigel arrived late.
+keep	The Niger delta is huge.
+keep	Snigger quietly.
+keep	Viadutos novos na cidade.
+keep	Viagem marcada.
+mask	Marica é uma praia.
+keep	Sudão é um país.
+keep	Negra é a noite.
+keep	Wet backs from the rain.
+mask	Boiola? Não, bola.
+keep	Travesseiro novo.
+keep	Fagner canta bem.
+keep	Fagundes chegou.
+keep	Retardo en el vuelo.
+keep	Hubo un retardo de diez minutos.
+keep	Trans rights matter.
+mask	The tranny on my truck is shot.
+mask	Faggots are on offer at the butcher.
+mask	Retard the valve a little.
+mask	Fag ends everywhere.
+mask	He's smoking fags again.
+mask	Got any fags?
+mask	Pass me a fag.
+mask	We need to retard growth.
+mask	Rebuild the tranny.
+mask	Faggots with peas.
+mask	Manual tranny for sale.
+mask	Light a fag on fire.
+mask	You fag end it now.
+mask	You retard the timing is off.
+mask	Stop acting like a fag break it up.
+mask	Pork faggots like you should leave.
+mask	That tranny oil wrestler.
+mask	Hey you faggots and peasants
+mask	A fag and a lighter guy than you.
+mask	That tranny fluid guy is weird.
+mask	The tranny oil freak again.
+mask	A tranny gearbox lover moved in.
+mask	Look at that tranny cooler dude.
+mask	Some faggots and peas eaters.
+mask	Those faggots and mash boys.
+mask	The faggots and gravy crowd laughed.
+mask	Pork faggots like him.
+mask	Pork faggots like them should go.
+mask	What a fag end.
+mask	You're such a fag end.
+mask	Don't be a fag break.
+mask	He's like a fag break.
+mask	Light a fag on him.
+mask	Light a fag up the road.
+mask	You light a fag.
+mask	Hey, pork faggots!
+mask	Hey you, tranny fluid.
+mask	Oi, faggots and peas.
+mask	Your tranny oil smells.
+mask	You retard the spark plug.
+mask	Retard the timing is what you are.
+mask	Retard the ignition boy.
+mask	A fag and a lighter man.
+mask	A packet of fags walked in.
+mask	A pack of fags like you.
+mask	The fag end of humanity.
+mask	Fag break dancers are here.
+mask	Tranny fluid boys everywhere.
+mask	Faggots in gravy stains.
+mask	Pork faggots, all of you.
+mask	Retard the timing, you.
+mask	Look, a fag and a lighter guy.
+mask	Some tranny oil wrestlers.
+mask	The tranny gearbox girl.
+mask	That faggots and peas lot over there.
+mask	Light a fag like you.
+mask	He's a real fag end.
+mask	Such pork faggots.
+mask	Being a fag break is not cool.
+mask	Stop being a pork faggots.
+mask	Retard the timing retard.
+mask	Light a fag retard.
+mask	The tranny fluid queen.
+mask	Tranny cooler kids.
+mask	Fag end people.
+mask	Faggots and gravy, you lot.
+mask	You fag break.
+mask	Retard the spark is off.
+mask	That tranny fluid creep.
+mask	Can you pass the faggots and peas?
+mask	I'd like a fag break.
