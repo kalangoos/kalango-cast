@@ -2967,7 +2967,7 @@ mod tests {
     /// deadline a clock step put far away: round 33): run in a child process, which must end at once with its code.
     #[test]
     fn the_end_is_not_held_by_a_stuck_exit_handler() {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = crate::dies_with_test(std::env::current_exe().unwrap())
             .args(["--exact", "app::tests::ends_past_a_stuck_exit_handler", "--ignored", "--test-threads=1"])
             .env_clear()
             .env("KALANGO_CAST_TEST_END", "1")
@@ -3012,38 +3012,7 @@ mod tests {
     /// server (Xvfb, `-displayfd`) and a child process of this test binary on it; without Xvfb it says so and is skipped.
     #[test]
     fn the_dialog_buttons_on_a_private_display() {
-        let Ok(mut xvfb) = std::process::Command::new("Xvfb")
-            .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "1280x900x24"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            eprintln!("no Xvfb here: the dialog's buttons are not built (skipped)");
-            return;
-        };
-        // Xvfb says its display number once it is ready
-        let mut number = String::new();
-        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(xvfb.stdout.take().unwrap()), &mut number);
-        let scratch = cast_core::testing::path("kalango-cast-app-gtk");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "app::tests::the_dialog_buttons_follow_the_model", "--ignored", "--test-threads=1"])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &scratch)
-            .env("XDG_CACHE_HOME", &scratch)
-            .env("XDG_RUNTIME_DIR", &scratch)
-            .env("DISPLAY", format!(":{}", number.trim()))
-            .env("GDK_BACKEND", "x11")
-            .env("GSK_RENDERER", "cairo")
-            .env("GTK_A11Y", "none")
-            .env("LANG", "C.UTF-8")
-            .output()
-            .unwrap();
-        let _ = (xvfb.kill(), xvfb.wait());
-        let _ = std::fs::remove_dir_all(&scratch);
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        crate::on_private_display("app::tests::the_dialog_buttons_follow_the_model");
     }
 
     /// The dialog's buttons follow the model: "Allow" off until the model says, and the default (Enter) only for our

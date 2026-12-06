@@ -632,16 +632,94 @@ mod tests {
     /// A stand-in daemon in bash: reads its end of the pair, on the descriptor its `--secret-fd` names (`$2`), before saying
     /// ready (to see whether anything was written early), says ready (or not), reads the secret, then waits so /proc can be
     /// inspected. (The real daemon too finds the pair where its argument says: a pair put on another descriptor fails.)
+    /// It and what it starts die with the test ([`crate::dies_with_test`]; round 40: its `sleep 30` outlived it).
     fn stand_in(dir: &std::path::Path, say_ready: bool) -> Command {
         let script = if say_ready {
-            r#"read -t 0.4 -n 64 early <&"$2"; echo -n "${#early}" > "$0.early"; printf R >&"$2"; read -n 64 got <&"$2"; echo -n "$got" > "$0"; sleep 30; :"#
+            r#"read -t 0.4 -n 64 early <&"$2"; echo -n "${#early}" > "$0.early"; printf R >&"$2"; read -n 64 got <&"$2"; echo -n "$got" > "$0"; $HOLD sleep 30; :"#
         } else {
             // never ready: tries to read the secret anyway, after the app has given up
-            r#"sleep 1; read -t 1 -n 64 got <&"$2"; echo -n "${got}" > "$0"; echo -n done > "$0.end"; sleep 30"#
+            r#"$HOLD sleep 1; read -t 1 -n 64 got <&"$2"; echo -n "${got}" > "$0"; echo -n done > "$0.end"; $HOLD sleep 30; :"#
         };
-        let mut cmd = Command::new("/bin/bash");
+        let mut cmd = crate::dies_with_test("/bin/bash");
         cmd.arg("-c").arg(script).arg(dir.join("seen"));
         cmd
+    }
+
+    /// The pid of the one child of `pid` (its only thread's), once it has one.
+    fn child_of(pid: u32) -> u32 {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let kids = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+            if let Some(k) = kids.split_whitespace().next().and_then(|k| k.parse().ok()) {
+                return k;
+            }
+            assert!(Instant::now() < end, "{pid} started nothing");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// When `pid` started (`/proc/<pid>/stat`, field 22): None once it is gone, or only a zombie.
+    fn started(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<&str> = stat[stat.rfind(')')? + 2..].split(' ').collect();
+        if fields.first() == Some(&"Z") {
+            return None;
+        }
+        fields.get(19)?.parse().ok()
+    }
+
+    /// Waits (bounded) until the process `pid` that started at `start` is gone.
+    fn gone(pid: u32, start: u64, what: &str) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while started(pid) == Some(start) {
+            assert!(Instant::now() < end, "{what} ({pid}) outlived its test");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A test's stand-in and the `sleep` it waits in never outlive the test (round 40: each killed stand-in left its
+    /// `sleep 30` running for 30 s, and a test process killed from outside left them all): the stand-in killed by the
+    /// test takes its sleep with it, and the test's thread ending takes both.
+    #[test]
+    fn a_stand_in_and_what_it_starts_die_with_the_test() {
+        let dir = scratch("stand-in-dies");
+        // killed by the test: its sleep goes with it
+        let (mut child, handshake) = spawn_with_secret(&mut stand_in(&dir, true), READY_TIMEOUT).unwrap();
+        assert!(handshake.is_some(), "ready");
+        let sleep = child_of(child.id());
+        let start = started(sleep).expect("its sleep runs");
+        let _ = (child.kill(), child.wait());
+        gone(sleep, start, "the killed stand-in's sleep");
+        // the test's thread ends (as if the test were killed: nothing of it is dropped): both go
+        let dir2 = dir.clone();
+        let (pid, sleep) = std::thread::spawn(move || {
+            let (child, handshake) = spawn_with_secret(&mut stand_in(&dir2, true), READY_TIMEOUT).unwrap();
+            let pid = child.id();
+            let sleep = child_of(pid);
+            std::mem::forget((child, handshake));
+            (pid, sleep)
+        })
+        .join()
+        .unwrap();
+        // (its own child: reaped here, then the sleep it started)
+        let mut status = 0;
+        let end = Instant::now() + Duration::from_secs(5);
+        // SAFETY: waitpid on our own child's pid, with a pointer to a local int.
+        while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0 {
+            assert!(Instant::now() < end, "the stand-in outlived its test");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(start) = started(sleep) {
+            gone(sleep, start, "the stand-in's sleep");
+        }
+        // the never-ready one and the plain program too
+        let (mut late, none) = spawn_with_secret(&mut stand_in(&dir, false), Duration::from_millis(100)).unwrap();
+        assert!(none.is_none());
+        let sleep = child_of(late.id());
+        let start = started(sleep).expect("its sleep runs");
+        let _ = (late.kill(), late.wait());
+        gone(sleep, start, "the never-ready stand-in's sleep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn wait_for(path: &std::path::Path) -> String {
@@ -688,7 +766,7 @@ mod tests {
         assert_eq!(found.credential().secret, None, "no daemon of ours: no secret");
         let mut svc = svc;
         let mut child = svc.child.take().expect("the stand-in");
-        let (mut c2, s2) = spawn_with_secret(Command::new("/bin/sleep").arg("30"), Duration::from_millis(100)).unwrap();
+        let (mut c2, s2) = spawn_with_secret(crate::dies_with_test("/bin/sleep").arg("30"), Duration::from_millis(100)).unwrap();
         assert!(s2.is_none());
         let _ = (child.kill(), child.wait(), c2.kill(), c2.wait());
         let _ = std::fs::remove_dir_all(&dir);
@@ -704,9 +782,13 @@ mod tests {
         let sock = dir.join("kalango").join("cast.sock");
         // our "daemon": says ready, takes the secret, and stays without ever binding the socket
         let child = dir.join("castd-stand-in.sh");
+        // (dying with the test: round 40)
         std::fs::write(
             &child,
-            "#!/bin/bash\n# its arguments: --socket PATH --secret-fd N\nprintf R >&\"$4\"\ncat <&\"$4\" >/dev/null\nexec sleep 30\n",
+            format!(
+                "#!/bin/bash\n# its arguments: --socket PATH --secret-fd N\nprintf R >&\"$4\"\n{hold} cat <&\"$4\" >/dev/null\nexec {hold} sleep 30\n",
+                hold = crate::hold().join(" ")
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -868,15 +950,7 @@ mod tests {
     /// the test's thread (round 39: a test process killed from outside, by a time limit, left one running for hours; the
     /// real service stops when its app's end of the pair closes, a script does not watch it).
     fn own(dir: &Path, script: &str) -> Service {
-        // (by setpriv, before bash: no fork in the test process, whose forks another test counts)
-        let setpriv = Path::new("/usr/bin/setpriv");
-        let mut cmd = if setpriv.exists() {
-            let mut c = Command::new(setpriv);
-            c.args(["--pdeathsig", "KILL", "/bin/bash"]);
-            c
-        } else {
-            Command::new("/bin/bash")
-        };
+        let mut cmd = crate::dies_with_test("/bin/bash");
         cmd.arg("-c").arg(script).arg(dir.join("x"));
         let (child, handshake) = spawn_with_secret(&mut cmd, Duration::from_millis(50)).unwrap();
         let pid = child.id();
@@ -1170,7 +1244,7 @@ asked = time.monotonic()
 line = s.makefile().readline()
 print(json.dumps({"reply": json.loads(line), "waited": time.monotonic() - asked}), flush=True)
 "#;
-            let child = std::process::Command::new("/usr/bin/python3")
+            let child = crate::dies_with_test("/usr/bin/python3")
                 .arg("-I")
                 .arg("-c")
                 .arg(script)

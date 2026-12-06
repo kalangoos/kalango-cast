@@ -163,15 +163,27 @@ impl Outcome {
     }
 }
 
-/// The time of day `wait` from now (what a card says of when it looks again: a time stays true while the card stays,
-/// a count of seconds would not).
-fn at_time(wait: Duration) -> String {
-    glib::DateTime::now_local()
-        .and_then(|now| now.add_seconds(wait.as_secs_f64().ceil()))
+/// How long from `into_second` (microseconds into the current second of the clock) until the first whole second at or
+/// after `wait` from now: never sooner than `wait`, less than a second later.
+fn up_to_second(into_second: u32, wait: Duration) -> Duration {
+    let at = u128::from(into_second) + wait.as_micros();
+    Duration::from_micros((at.div_ceil(1_000_000) * 1_000_000 - u128::from(into_second)).min(u128::from(u64::MAX)) as u64)
+}
+
+/// When a card looks again, `wait` from now at the soonest: that wait taken up to the next whole second of the clock, and
+/// that second as a time of day (what the card says: a time stays true while the card stays, a count of seconds would
+/// not). The look runs at the very second it says, never before (round 40: the time said was `now + wait` rounded up a
+/// second, the look ran at `now + wait`, up to a second before it).
+fn on_the_second(wait: Duration) -> (Duration, String) {
+    let Ok(now) = glib::DateTime::now_local() else { return (wait, String::new()) };
+    let wait = up_to_second(now.microsecond().clamp(0, 999_999) as u32, wait);
+    let at = now
+        .add(glib::TimeSpan::from_microseconds(wait.as_micros().min(i64::MAX as u128) as i64))
         .ok()
         .and_then(|t| t.format("%H:%M:%S").ok())
         .map(|t| t.to_string())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (wait, at)
 }
 
 /// What the card says of something a scan did not judge yet, and when it looks again (`at`: the time of day).
@@ -543,8 +555,15 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
                 }
             }
             Ok(_) => look(&path, &meta, &mut found, &mut unlooked),
+            // a finished one is no interrupted recording, whatever its date: never watched (round 40: a finished
+            // recording dated after now was watched for 10 s again each time the page appeared)
+            Err(_) if cast_mux::inspect::inspect_file(&path).is_ok_and(|i| !i.is_unfinished()) => {}
             Err(_) => match watch(&path, signature(&meta), quiet) {
-                Watch::Quiet => look(&path, &meta, &mut found, &mut unlooked),
+                Watch::Quiet => {
+                    // (still watched: the same file at the next scan is judged at once, never watched again)
+                    dated.push(path.clone());
+                    look(&path, &meta, &mut found, &mut unlooked)
+                }
                 Watch::Since(left) => {
                     watching.push(left);
                     dated.push(path);
@@ -556,7 +575,7 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
             },
         }
     }
-    // (the ones no longer watched here: gone, judged, being recorded, or no longer after now)
+    // (the ones no longer watched here: gone, finished, being recorded, or no longer after now)
     forget_watched_in(folder, &dated);
     found.sort_by_key(|f| std::cmp::Reverse(f.when));
     let mut unjudged = Vec::new();
@@ -591,7 +610,8 @@ type Signature = (u64, i64, i64, i64, i64, u64);
 /// The files dated after now being watched, from one scan to the next: what each was and since when (steady clock).
 static WATCHED: std::sync::Mutex<Vec<(PathBuf, Signature, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
-/// Watches `path` (now `sig`): quiet once it has been the same for `quiet`.
+/// Watches `path` (now `sig`): quiet once it has been the same for `quiet`, and from then on at once while it stays the
+/// same (kept watched: round 40, a file judged quiet was forgotten, and watched for `quiet` again at every scan).
 fn watch(path: &Path, sig: Signature, quiet: Duration) -> Watch {
     let now = std::time::Instant::now();
     let mut w = WATCHED.lock().unwrap_or_else(|p| p.into_inner());
@@ -599,7 +619,6 @@ fn watch(path: &Path, sig: Signature, quiet: Duration) -> Watch {
         Some(i) if w[i].1 == sig => {
             let same_for = now.duration_since(w[i].2);
             if same_for >= quiet {
-                w.swap_remove(i);
                 Watch::Quiet
             } else {
                 Watch::Since(quiet - same_for)
@@ -854,6 +873,77 @@ pub fn page(
     pause: gtk::Button,
     replay: crate::iso::ReplayControls,
 ) -> gtk::Box {
+    let (root, scan) = idle(window.upcast_ref(), folder.clone(), open_after, on_found, scanner());
+    SCAN.with(|s| *s.borrow_mut() = Some(scan));
+    // idle (this) or live (the recording's view), read each second while the page is open
+    let (live, update) = crate::iso::view(stop, pause, desktop, mic, folder.clone(), replay);
+    let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vexpand(true).build();
+    stack.add_named(&root, Some("idle"));
+    stack.add_named(&live, Some("live"));
+    let outer = vbox(0);
+    outer.append(&stack);
+    let running: Rc<RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Rc::new(RefCell::new(None));
+    {
+        let running = running.clone();
+        outer.connect_unmap(move |_| {
+            if let Some(flag) = running.borrow_mut().take() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+    }
+    outer.connect_map(move |_| {
+        if running.borrow().is_some() {
+            return;
+        }
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *running.borrow_mut() = Some(flag.clone());
+        let dir = folder.borrow().clone();
+        let (tx, rx) = async_channel::bounded::<crate::iso::Reading>(2);
+        std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                if tx.send_blocking(crate::iso::read(&dir)).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        let (stack, update) = (stack.clone(), update.clone());
+        glib::spawn_future_local(async move {
+            while let Ok(r) = rx.recv().await {
+                let live = r.status.is_some();
+                stack.set_visible_child_name(if live { "live" } else { "idle" });
+                if live {
+                    update(&r);
+                }
+            }
+        });
+    });
+    outer
+}
+
+/// What a scan does off the GTK thread with the recordings' folder: what it found and did not judge, and how long what
+/// goes to the keep folder stays there.
+type Scanner = std::sync::Arc<dyn Fn(&Path) -> (Scanned, recover::KeptFor) + Send + Sync>;
+
+/// The page's scan: asks the engine whether it may be writing, then reads and finishes.
+fn scanner() -> Scanner {
+    std::sync::Arc::new(|dir: &Path| {
+        let socket = crate::client::default_socket();
+        let new = scan_and_finish(dir, engine_state(socket.as_deref()));
+        // (after the scan: what it moved there, it moved into the folder this asks about)
+        (new, recover::kept_for(&dir.join(KEEP_DIR)))
+    })
+}
+
+/// The page while nothing records: the card of what the scans did, and the scan (`scanner`, off the GTK thread), run
+/// once now, again each time the page is shown, and again when the last one says when.
+fn idle(
+    win: &gtk::Window,
+    folder: Rc<RefCell<PathBuf>>,
+    open_after: impl Fn() + 'static,
+    on_found: impl Fn() + 'static,
+    scanner: Scanner,
+) -> (gtk::Box, Scan) {
     let root = vbox(0);
     root.add_css_class("after-page");
     let head = hbox(8);
@@ -889,7 +979,7 @@ pub fn page(
     let unjudged: Rc<RefCell<Vec<Unjudged>>> = Rc::new(RefCell::new(Vec::new()));
     // when it looks again (said as a time of day)
     let again_at: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-    let win: gtk::Window = window.clone().upcast();
+    let win: gtk::Window = win.clone();
     let open_after: Rc<dyn Fn()> = Rc::new(open_after);
     let render: Rc<dyn Fn()> = {
         let (holder, found, kept_for, win, open_after) = (holder.clone(), found.clone(), kept_for.clone(), win.clone(), open_after.clone());
@@ -1007,11 +1097,9 @@ pub fn page(
             render();
             let dir = folder.borrow().clone();
             let (tx, rx) = async_channel::bounded::<(Scanned, recover::KeptFor)>(1);
+            let scanner = scanner.clone();
             std::thread::spawn(move || {
-                let socket = crate::client::default_socket();
-                let new = scan_and_finish(&dir, engine_state(socket.as_deref()));
-                // (after the scan: what it moved there, it moved into the folder this asks about)
-                let _ = tx.send_blocking((new, recover::kept_for(&dir.join(KEEP_DIR))));
+                let _ = tx.send_blocking(scanner(&dir));
             });
             let (found, render, on_found, kept_for) = (found.clone(), render.clone(), on_found.clone(), kept_for.clone());
             let (one, scan_slot, unjudged, again_at) = (one.clone(), scan_slot.clone(), unjudged.clone(), again_at.clone());
@@ -1033,10 +1121,12 @@ pub fn page(
                 // what it did not judge: said, and looked at again exactly when it can be (while the card is shown, or
                 // when this scan was to bring the person here: the service came back after a crash)
                 // (only the last scan's: an earlier one's look again is dropped, even when this one needs none)
-                let wait = new.again_in(QUIET_FOR);
-                if let Some(wait) = wait {
-                    *again_at.borrow_mut() = at_time(wait);
-                }
+                // (at the second the card says, never before it)
+                let wait = new.again_in(QUIET_FOR).map(|wait| {
+                    let (wait, at) = on_the_second(wait);
+                    *again_at.borrow_mut() = at;
+                    wait
+                });
                 let again = scan_slot.borrow().clone();
                 // (a recording under way after the service came back: looked at when the page is shown again)
                 let forced = bring && !new.unjudged.iter().any(|u| matches!(u, Unjudged::Busy(b) if *b != Busy::NotAnswering));
@@ -1066,55 +1156,11 @@ pub fn page(
     render();
     *scan_slot.borrow_mut() = Rc::downgrade(&scan);
     scan(true);
-    SCAN.with(|s| *s.borrow_mut() = Some(scan.clone()));
     {
         let scan = scan.clone();
         root.connect_map(move |_| scan(false));
     }
-    // idle (this) or live (the recording's view), read each second while the page is open
-    let (live, update) = crate::iso::view(stop, pause, desktop, mic, folder.clone(), replay);
-    let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vexpand(true).build();
-    stack.add_named(&root, Some("idle"));
-    stack.add_named(&live, Some("live"));
-    let outer = vbox(0);
-    outer.append(&stack);
-    let running: Rc<RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Rc::new(RefCell::new(None));
-    {
-        let running = running.clone();
-        outer.connect_unmap(move |_| {
-            if let Some(flag) = running.borrow_mut().take() {
-                flag.store(true, std::sync::atomic::Ordering::Release);
-            }
-        });
-    }
-    outer.connect_map(move |_| {
-        if running.borrow().is_some() {
-            return;
-        }
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        *running.borrow_mut() = Some(flag.clone());
-        let dir = folder.borrow().clone();
-        let (tx, rx) = async_channel::bounded::<crate::iso::Reading>(2);
-        std::thread::spawn(move || {
-            while !flag.load(std::sync::atomic::Ordering::Acquire) {
-                if tx.send_blocking(crate::iso::read(&dir)).is_err() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        });
-        let (stack, update) = (stack.clone(), update.clone());
-        glib::spawn_future_local(async move {
-            while let Ok(r) = rx.recv().await {
-                let live = r.status.is_some();
-                stack.set_visible_child_name(if live { "live" } else { "idle" });
-                if live {
-                    update(&r);
-                }
-            }
-        });
-    });
-    outer
+    (root, scan)
 }
 
 /// The page's rules.
@@ -1814,8 +1860,229 @@ mod tests {
             look_again_in(&one, None, || panic!("none asked"));
             run_for(Duration::from_millis(150));
             assert_eq!(*ran.borrow(), vec![3], "dropped by a scan that needs none");
+            // one asked, already waiting (its wait has begun), then another: only the other runs (round 40's mutant:
+            // whether it is still the one asked for, read before the wait, let the first run too)
+            let r = ran.clone();
+            look_again_in(&one, Some(Duration::from_millis(60)), move || r.borrow_mut().push(5));
+            run_for(Duration::from_millis(20));
+            let r = ran.clone();
+            look_again_in(&one, Some(Duration::from_millis(60)), move || r.borrow_mut().push(6));
+            run_for(Duration::from_millis(250));
+            assert_eq!(*ran.borrow(), vec![3, 6], "the one asked before, already waiting, is dropped");
         })
         .unwrap();
+    }
+
+    /// Scans that each ask to look again, asked twice at the start and again while their waits run: one chain of
+    /// scans, never two (round 39: two chains ran back to back forever).
+    #[test]
+    fn the_scans_never_pile_up_into_chains() {
+        let ctx = glib::MainContext::new();
+        let _owner = ctx.acquire().unwrap();
+        ctx.with_thread_default(|| {
+            let one = Rc::new(OneAtATime::default());
+            let runs: Rc<RefCell<Vec<std::time::Instant>>> = Rc::new(RefCell::new(Vec::new()));
+            // a scan: noted, then it asks to look again in 30 ms (as a scan that left something unjudged does)
+            type Chain = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+            let chain: Chain = Rc::new(RefCell::new(None));
+            let step: Rc<dyn Fn()> = {
+                let (one, runs, chain) = (one.clone(), runs.clone(), chain.clone());
+                Rc::new(move || {
+                    runs.borrow_mut().push(std::time::Instant::now());
+                    let next = chain.borrow().clone();
+                    look_again_in(&one, Some(Duration::from_millis(30)), move || {
+                        if let Some(next) = next {
+                            next();
+                        }
+                    });
+                })
+            };
+            *chain.borrow_mut() = Some(step.clone());
+            let run_for = |d: Duration| {
+                let end = std::time::Instant::now() + d;
+                while std::time::Instant::now() < end {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            step();
+            run_for(Duration::from_millis(10));
+            step();
+            run_for(Duration::from_millis(15));
+            step();
+            run_for(Duration::from_millis(400));
+            *chain.borrow_mut() = None;
+            let runs = runs.borrow();
+            // (three asked by hand, then one every 30 ms at most)
+            assert!(runs.len() <= 3 + 400 / 30 + 1, "{} scans in 400 ms: chains piled up", runs.len());
+            for w in runs[3..].windows(2) {
+                assert!(w[1] - w[0] >= Duration::from_millis(25), "two scans back to back: {:?}", w[1] - w[0]);
+            }
+        })
+        .unwrap();
+    }
+
+    /// A look again is taken up to the next whole second of the clock: never sooner than asked, less than a second
+    /// later, and on the second exactly.
+    #[test]
+    fn a_look_again_lands_on_the_second_it_says() {
+        assert_eq!(up_to_second(0, Duration::ZERO), Duration::ZERO);
+        assert_eq!(up_to_second(0, Duration::from_secs(3)), Duration::from_secs(3));
+        assert_eq!(up_to_second(100_000, Duration::from_millis(250)), Duration::from_millis(900));
+        assert_eq!(up_to_second(900_000, Duration::from_millis(250)), Duration::from_millis(1100));
+        assert_eq!(up_to_second(999_999, Duration::from_secs(10)), Duration::from_micros(10_000_001));
+        for into in [0u32, 1, 250_000, 500_000, 999_999] {
+            for ms in [0u64, 1, 250, 999, 1000, 3000, 10_250] {
+                let w = up_to_second(into, Duration::from_millis(ms));
+                assert!(w >= Duration::from_millis(ms) && w < Duration::from_millis(ms) + Duration::from_secs(1), "{into} {ms}: {w:?}");
+                assert_eq!((u128::from(into) + w.as_micros()) % 1_000_000, 0, "{into} {ms}: {w:?}");
+            }
+        }
+        let (w, at) = on_the_second(Duration::from_millis(1500));
+        assert!(w >= Duration::from_millis(1500) && w < Duration::from_millis(2500), "{w:?}");
+        assert_eq!(at.len(), 8, "{at}");
+    }
+
+    /// A recording dated after now that is finished is not watched at all, and one judged once is judged at once at the
+    /// next scans while it stays the same (round 40: each time the page appeared, a finished one dated after now was
+    /// watched for the whole wait again).
+    #[test]
+    fn a_file_dated_after_now_is_watched_once() {
+        let d = folder("future-once");
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let set_later = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(later).unwrap();
+        let done = d.join("pronta.mp4");
+        recording(&done).finish().unwrap();
+        released(&done);
+        set_later(&done);
+        let watch = Duration::from_millis(300);
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert!(s.found.is_empty() && s.unjudged.is_empty(), "a finished one is not watched: {s:?}");
+        // an interrupted one: watched once, then finished, and from then on never watched again (the page shown again)
+        let cut = d.join("cortada.mp4");
+        drop(recording(&cut));
+        released(&cut);
+        set_later(&cut);
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert!(matches!(s.unjudged.as_slice(), [Unjudged::Watching { files: 1, .. }]), "{s:?}");
+        std::thread::sleep(watch);
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert!(s.unjudged.is_empty() && s.found.len() == 1 && finished(&cut), "judged once quiet: {s:?}");
+        set_later(&cut);
+        for _ in 0..3 {
+            let s = scan_and_finish_with(&d, Engine::Idle, watch);
+            assert!(s.unjudged.is_empty() && s.found.is_empty(), "never watched again: {s:?}");
+        }
+        // one judged quiet that stays the same (one the recovery leaves as it is) is quiet at once at every later look,
+        // and watched again only once it changes
+        let p = d.join("igual.mp4");
+        let sig = (1, 2, 3, 4, 5, 6);
+        assert_eq!(watch_once(&p, sig, watch), Watch::Since(watch));
+        std::thread::sleep(watch);
+        for _ in 0..3 {
+            assert_eq!(watch_once(&p, sig, watch), Watch::Quiet);
+            forget_watched_in(&d, std::slice::from_ref(&p));
+        }
+        assert_eq!(watch_once(&p, (9, 2, 3, 4, 5, 6), watch), Watch::Changed);
+        forget_watched_in(&d, &[]);
+        assert_eq!(watch_once(&p, sig, watch), Watch::Since(watch), "forgotten once no longer listed");
+        forget_watched_in(&d, &[]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn watch_once(p: &Path, sig: Signature, quiet: Duration) -> Watch {
+        watch(p, sig, quiet)
+    }
+
+    /// Every "HH:MM:SS" in the labels under `w`.
+    fn times_in(w: &gtk::Widget) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(l) = w.downcast_ref::<gtk::Label>() {
+            let t = l.label();
+            let b = t.as_bytes();
+            for i in 0..b.len().saturating_sub(7) {
+                let s = &b[i..i + 8];
+                let d = |j: usize| s[j].is_ascii_digit();
+                if d(0) && d(1) && s[2] == b':' && d(3) && d(4) && s[5] == b':' && d(6) && d(7) {
+                    out.push(String::from_utf8_lossy(s).into_owned());
+                }
+            }
+        }
+        let mut c = w.first_child();
+        while let Some(child) = c {
+            out.extend(times_in(&child));
+            c = child.next_sibling();
+        }
+        out
+    }
+
+    fn seconds_of_day(t: &str) -> i64 {
+        let p: Vec<i64> = t.split(':').map(|x| x.parse().unwrap()).collect();
+        p[0] * 3600 + p[1] * 60 + p[2]
+    }
+
+    /// [`the_page_looks_again_once_at_the_time_it_says`] on every run of the tests, on a private display.
+    #[test]
+    fn the_page_looks_again_on_a_private_display() {
+        crate::on_private_display("recovery::tests::the_page_looks_again_once_at_the_time_it_says");
+    }
+
+    /// The page's own wiring, with a scan that always leaves a file to look at again (round 40's mutants: the page
+    /// setting a timer of its own after each scan, or a look again that checked it was still the one asked for before
+    /// its wait): asked twice at the start (built, then shown), the scans come one at a time, never two back to back,
+    /// and each runs at the time of day the card said, never before it (round 40: up to a second before).
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_page_looks_again_once_at_the_time_it_says() {
+        crate::on_gtk(|| {
+            use std::sync::{Arc, Mutex};
+            let starts: Arc<Mutex<Vec<(std::time::Instant, String)>>> = Arc::new(Mutex::new(Vec::new()));
+            let scanner: Scanner = {
+                let starts = starts.clone();
+                Arc::new(move |_dir: &Path| {
+                    let now = glib::DateTime::now_local().unwrap().format("%H:%M:%S").unwrap().to_string();
+                    starts.lock().unwrap().push((std::time::Instant::now(), now));
+                    (Scanned { found: Vec::new(), unjudged: vec![Unjudged::Recent { files: 1, soonest: Duration::ZERO }] }, recover::KeptFor::Week)
+                })
+            };
+            let window = gtk::Window::new();
+            let dir = folder("page-wiring");
+            let (root, _scan) = idle(&window, Rc::new(RefCell::new(dir.clone())), || {}, || {}, scanner);
+            window.set_child(Some(&root));
+            window.present();
+            let ctx = glib::MainContext::default();
+            let end = std::time::Instant::now() + Duration::from_millis(4600);
+            // the time the card said before each scan
+            let mut said: Option<String> = None;
+            let mut checked = 0;
+            let mut seen = 0;
+            while std::time::Instant::now() < end {
+                ctx.iteration(false);
+                let starts = starts.lock().unwrap().clone();
+                while seen < starts.len() {
+                    // (the first two are the asks at the start)
+                    if seen >= 2 {
+                        let at = said.clone().expect("the card said when");
+                        let ran = &starts[seen].1;
+                        let late = seconds_of_day(ran) - seconds_of_day(&at);
+                        assert!((0..=1).contains(&late), "the card said {at}, the scan ran at {ran}");
+                        checked += 1;
+                    }
+                    seen += 1;
+                }
+                if let Some(t) = times_in(root.upcast_ref()).into_iter().next() {
+                    said = Some(t);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let starts = starts.lock().unwrap().clone();
+            assert!(checked >= 3, "it looked again by itself: {starts:?}");
+            for w in starts[2..].windows(2) {
+                assert!(w[1].0 - w[0].0 >= Duration::from_millis(500), "two scans back to back (two chains): {starts:?}");
+            }
+            window.destroy();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     /// A file written a moment ago is left alone (someone may still be writing it, without the lock: an older engine).

@@ -72,6 +72,84 @@ pub(crate) fn on_gtk(body: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// What a test puts before a program it starts so that the program dies with the test (SIGKILL when the thread that
+/// started it ends, the test's whole process included, killed from outside or not): `setpriv --pdeathsig KILL`, which
+/// asks it of the kernel and runs the program in its own place (no fork in the test process, whose forks a test counts).
+/// Empty without setpriv. Also for a test's scripts, before the programs they start (`$HOLD sleep 30`): round 40, a
+/// stand-in's `sleep 30` outlived its killed stand-in.
+#[cfg(test)]
+pub(crate) fn hold() -> &'static [&'static str] {
+    if std::path::Path::new("/usr/bin/setpriv").exists() {
+        &["/usr/bin/setpriv", "--pdeathsig", "KILL", "--"]
+    } else {
+        &[]
+    }
+}
+
+/// `program`, started by a test, dying with it ([`hold`]); `$HOLD` in its environment is the same, for what it starts.
+#[cfg(test)]
+pub(crate) fn dies_with_test(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = match hold().split_first() {
+        Some((first, rest)) => {
+            let mut c = std::process::Command::new(first);
+            c.args(rest).arg(program);
+            c
+        }
+        None => std::process::Command::new(program),
+    };
+    cmd.env("HOLD", hold().join(" "));
+    cmd
+}
+
+/// Runs the ignored test `name` (one that needs a display) on every run of the tests, without the person's display: a
+/// private X server (Xvfb, `-displayfd`) and a child process of this test binary on it. Without Xvfb it says so and is
+/// skipped.
+#[cfg(test)]
+pub(crate) fn on_private_display(name: &str) {
+    use std::process::Stdio;
+    let mut number = String::new();
+    let xvfb = dies_with_test("Xvfb")
+        .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "1280x900x24"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut xvfb = xvfb.ok();
+    // Xvfb says its display number once it is ready (nothing: it is not installed, or it could not start)
+    if let Some(out) = xvfb.as_mut().and_then(|x| x.stdout.take()) {
+        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut number);
+    }
+    let end = |x: &mut Option<std::process::Child>| {
+        if let Some(x) = x {
+            let _ = (x.kill(), x.wait());
+        }
+    };
+    if number.trim().is_empty() {
+        end(&mut xvfb);
+        eprintln!("no Xvfb here: {name} is skipped");
+        return;
+    }
+    let scratch = cast_core::testing::path(&format!("kalango-cast-app-gtk-{}", name.replace("::", "-")));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let out = dies_with_test(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--test-threads=1"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &scratch)
+        .env("XDG_CACHE_HOME", &scratch)
+        .env("XDG_RUNTIME_DIR", &scratch)
+        .env("DISPLAY", format!(":{}", number.trim()))
+        .env("GDK_BACKEND", "x11")
+        .env("GSK_RENDERER", "cairo")
+        .env("GTK_A11Y", "none")
+        .env("LANG", "C.UTF-8")
+        .output()
+        .unwrap();
+    end(&mut xvfb);
+    let _ = std::fs::remove_dir_all(&scratch);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
 fn main() -> gtk::glib::ExitCode {
     // other programs of the same user must not be able to read this process (the consent secret lives in its memory)
     // SAFETY: prctl with PR_SET_DUMPABLE and a plain integer argument.

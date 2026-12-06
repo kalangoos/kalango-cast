@@ -70,6 +70,27 @@ impl Drop for Reaped {
     }
 }
 
+/// Makes `cmd`'s process die with the test that starts it: killed (SIGKILL) when the thread that started it ends, the
+/// test's whole process included, killed from outside or not (round 40: this binary killed by a time limit left its
+/// daemons running with no app to stop them, and `kalango-cast rpc record.start` waiting for them).
+fn ours(cmd: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: runs between fork and exec and only calls async-signal-safe functions (prctl, getppid, _exit).
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // the test gone before the line above: no signal will come, so it ends here
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        })
+    }
+}
+
 /// A folder of the test's own under cargo's target folder (never the person's home).
 fn scratch(name: &str) -> PathBuf {
     // (short: the socket's path in it has to fit a Unix socket's 108 bytes)
@@ -93,6 +114,7 @@ fn castd(dir: &Path, secret: Option<&str>) -> (Reaped, Option<UnixStream>) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
+    ours(&mut cmd);
     let Some(secret) = secret else { return (Reaped(cmd.spawn().unwrap()), None) };
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -104,11 +126,23 @@ fn castd(dir: &Path, secret: Option<&str>) -> (Reaped, Option<UnixStream>) {
     unsafe {
         cmd.pre_exec(move || if libc::dup2(fd, 3) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
     }
-    let child = Reaped(cmd.spawn().unwrap());
+    let mut child = Reaped(cmd.spawn().unwrap());
     drop(theirs);
     ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut ready = [0u8; 1];
-    ours.read_exact(&mut ready).unwrap();
+    if let Err(e) = ours.read_exact(&mut ready) {
+        // how the daemon ended and what it said, never a bare "UnexpectedEof" (round 40: one, once, under load)
+        let end = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                _ if Instant::now() >= end => break None,
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let log = std::fs::read_to_string(dir.join("castd.log")).unwrap_or_default();
+        panic!("the daemon never said it was ready ({e}); it ended: {status:?}; its log:\n{log}");
+    }
     assert_eq!(ready[0], b'R');
     ours.write_all(secret.as_bytes()).unwrap();
     ours.shutdown(std::net::Shutdown::Write).unwrap();
@@ -293,7 +327,7 @@ fn the_terminal_flow_never_puts_the_request_id_on_a_command_line() {
     wait_for_socket(&dir);
     let params = record_params(&dir, "a.mp4").to_string();
     let mut cli = Reaped(
-        Command::new(CLI)
+        ours(&mut Command::new(CLI))
             .args(["rpc", "record.start", &params, "--socket"])
             .arg(socket(&dir))
             .stdin(Stdio::null())
@@ -325,7 +359,7 @@ fn the_terminal_flow_never_puts_the_request_id_on_a_command_line() {
     }
     assert!(cli.try_wait().unwrap().is_none(), "it waits for the person");
     // the person approves on the terminal
-    let approved = Command::new(CLI).args(["approve", &code, "--socket"]).arg(socket(&dir)).output().unwrap();
+    let approved = ours(&mut Command::new(CLI)).args(["approve", &code, "--socket"]).arg(socket(&dir)).output().unwrap();
     assert!(approved.status.success(), "{approved:?}");
     let said = String::from_utf8_lossy(&approved.stderr);
     assert!(!has_id(&said) && !said.contains("request_id"), "{said}");
@@ -429,7 +463,7 @@ fn a_program_and_its_fork_cannot_take_the_windows_places() {
     let me = std::env::current_exe().unwrap();
     let hold = || {
         Reaped(
-            Command::new(&me)
+            ours(&mut Command::new(&me))
                 .args(["--exact", "hold_places_helper", "--nocapture", "--test-threads", "1"])
                 .env("KALANGO_CAST_HOLD", socket(&dir))
                 .stdout(Stdio::piped())
@@ -483,7 +517,7 @@ fn the_terminal_asks_again_while_another_programs_question_is_read() {
     let t = Instant::now();
     let params = record_params(&dir, "mine.mp4").to_string();
     let mut cli = Reaped(
-        Command::new(CLI)
+        ours(&mut Command::new(CLI))
             .args(["rpc", "record.start", &params, "--socket"])
             .arg(socket(&dir))
             .stdin(Stdio::null())
@@ -515,7 +549,7 @@ fn the_terminal_asks_again_while_another_programs_question_is_read() {
     assert_ne!(code, first);
     let asked_after = t.elapsed();
     assert!(asked_after >= Duration::from_secs(9), "the other program's question was read first: {asked_after:?}");
-    let approved = Command::new(CLI).args(["approve", &code, "--socket"]).arg(socket(&dir)).output().unwrap();
+    let approved = ours(&mut Command::new(CLI)).args(["approve", &code, "--socket"]).arg(socket(&dir)).output().unwrap();
     assert!(approved.status.success(), "{approved:?}");
     let end = Instant::now() + Duration::from_secs(10);
     while cli.try_wait().unwrap().is_none() {
@@ -589,7 +623,7 @@ fn the_terminal_hears_plain_words() {
     let shut = dir.join("shut");
     std::fs::create_dir_all(&shut).unwrap();
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let out = Command::new(CASTD)
+    let out = ours(&mut Command::new(CASTD))
         .arg("--socket")
         .arg(shut.join("kalango").join("cast.sock"))
         .arg("--bus")
@@ -613,7 +647,8 @@ fn the_end_runs_no_teardown() {
     use std::os::unix::process::ExitStatusExt;
     let dir = scratch("teardown");
     let mut cmd = Command::new(CASTD);
-    cmd.arg("--socket")
+    ours(&mut cmd)
+        .arg("--socket")
         .arg(dir.join("kalango").join("cast.sock"))
         .arg("--bus")
         .arg(format!("unix:path={}", dir.join("no-bus").display()))
@@ -657,5 +692,86 @@ fn ids_differ_between_daemon_processes() {
         assert!(*a < 1 << 53 && *a & 0xf_ffff == 0, "{from:?}");
         assert!(from[i + 1..].iter().all(|b| b != a), "two lives with the same ids: {from:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (A helper process for the test below, run by it with `KALANGO_CAST_ORPHANS` set to a folder: it starts a daemon of
+/// its own (none owns it), one an app owns, and a `kalango-cast rpc record.start` that waits for the person, says their
+/// pids, and waits to be killed; on its own it does nothing.)
+#[test]
+fn orphans_helper() {
+    const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    let Some(dir) = std::env::var_os("KALANGO_CAST_ORPHANS").map(PathBuf::from) else { return };
+    let owned = dir.join("owned");
+    for d in [&dir, &owned] {
+        std::fs::create_dir_all(d.join("config")).unwrap();
+    }
+    let (daemon, _) = castd(&dir, None);
+    let (app_daemon, owner) = castd(&owned, Some(SECRET));
+    wait_for_socket(&dir);
+    wait_for_socket(&owned);
+    let params = record_params(&dir, "a.mp4").to_string();
+    let cli = Reaped(
+        ours(&mut Command::new(CLI))
+            .args(["rpc", "record.start", &params, "--socket"])
+            .arg(socket(&dir))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    println!("PIDS {} {} {}", daemon.id(), app_daemon.id(), cli.id());
+    std::thread::sleep(Duration::from_secs(60));
+    drop((cli, owner, app_daemon, daemon));
+}
+
+/// When `pid` started (`/proc/<pid>/stat`, field 22): None once it is gone (or only a zombie waiting to be reaped).
+fn started(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<&str> = stat[stat.rfind(')')? + 2..].split(' ').collect();
+    if fields.first() == Some(&"Z") {
+        return None;
+    }
+    fields.get(19)?.parse().ok()
+}
+
+/// A test process killed from outside (by a time limit, say: SIGKILL, nothing of it runs) takes the programs it started
+/// with it: its daemons, the one an app owns and the one nobody does, and the terminal's `kalango-cast rpc` waiting for
+/// the person (round 40: they stayed, the daemons with nobody to stop them).
+#[test]
+fn a_test_killed_from_outside_leaves_none_of_its_programs() {
+    let dir = scratch("orphans");
+    let me = std::env::current_exe().unwrap();
+    let mut helper = Reaped(
+        ours(&mut Command::new(&me))
+            .args(["--exact", "orphans_helper", "--nocapture", "--test-threads", "1"])
+            .env("KALANGO_CAST_ORPHANS", &dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut out = BufReader::new(helper.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("PIDS ") {
+        line.clear();
+        assert!(out.read_line(&mut line).unwrap() > 0, "the helper said nothing");
+    }
+    let pids: Vec<u32> = line[line.find("PIDS ").unwrap() + 5..].split_whitespace().map(|p| p.parse().unwrap()).collect();
+    assert_eq!(pids.len(), 3, "{line}");
+    let alive: Vec<(u32, u64)> = pids.iter().map(|&p| (p, started(p).unwrap_or_else(|| panic!("{p} is not running")))).collect();
+    // killed from outside: nothing of the test runs any more
+    // SAFETY: kill(2) with our own child's pid and a plain signal number.
+    unsafe { libc::kill(helper.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = helper.wait();
+    let t = Instant::now();
+    for (pid, start) in alive {
+        while started(pid) == Some(start) {
+            assert!(t.elapsed() < Duration::from_secs(10), "process {pid} outlived the test that started it");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    eprintln!("its 3 programs were gone {:?} after the test was killed", t.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
 }
