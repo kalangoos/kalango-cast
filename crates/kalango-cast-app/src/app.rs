@@ -491,6 +491,7 @@ fn build(application: &gtk::Application) {
     });
     app.wire();
     app.wire_captions();
+    app.wire_scene_hooks();
     if let Some(note) = app.w.scenes_note.clone() {
         eprintln!("kalango-cast-app: {note}");
         app.model.borrow_mut().notice = Some(note);
@@ -559,6 +560,76 @@ impl App {
         });
         let editor = self.w.scene_editor.clone();
         crate::caption_layer::on_state(move || editor.refresh());
+    }
+
+    /// The ways of the Captions page and the Director to the scenes and the clips: the captions burned into the video are
+    /// the scenes' captions layers (changed like the editor's changes: saved, and the Studio and a preview follow); the
+    /// Director proposes switching to a scene named aloud (the Studio's switch does it once approved) and saves a clip
+    /// the replay card shows as its own.
+    fn wire_scene_hooks(self: &Rc<Self>) {
+        let (read, edit) = (Rc::downgrade(self), Rc::downgrade(self));
+        crate::captions::set_scene_edit(crate::captions::SceneEdit {
+            read: Box::new(move || {
+                let app = read.upgrade()?;
+                let why = (!app.model.borrow().can_configure())
+                    .then(|| tr("While recording the scenes stay as they are: the captions' look changes for the next recording.").to_string());
+                Some((app.with_collection(|c| c.clone()), why))
+            }),
+            edit: Box::new(move |f: &mut dyn FnMut(&mut crate::scenes::Collection) -> bool| {
+                let app = edit.upgrade().ok_or_else(|| tr("The Studio is not there.").to_string())?;
+                if !app.model.borrow().can_configure() {
+                    return Err(tr("While recording the scenes stay as they are: the captions' look changes for the next recording.").to_string());
+                }
+                let changed = app.with_collection(|c| f(c));
+                if changed {
+                    app.w.scene_editor.refresh();
+                    app.render_scenes();
+                    app.preview_follows_soon();
+                }
+                Ok(changed)
+            }),
+        });
+        let (scenes, switch) = (Rc::downgrade(self), Rc::downgrade(self));
+        crate::director::set_scene_hooks(crate::director::SceneHooks {
+            scenes: Box::new(move || {
+                let app = scenes.upgrade()?;
+                if !app.model.borrow().is_recording() {
+                    return None;
+                }
+                let (can, on_air) = {
+                    let st = app.st.borrow();
+                    (st.scene_index.iter().map(Result::is_ok).collect::<Vec<_>>(), st.on_air)
+                };
+                if can.is_empty() {
+                    return None;
+                }
+                let names = app.with_collection(|c| c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+                Some((names.into_iter().enumerate().map(|(i, n)| (n, can.get(i).copied().unwrap_or(false))).collect(), on_air))
+            }),
+            switch: Box::new(move |i: usize| {
+                let app = switch.upgrade().ok_or_else(|| tr("The Studio is not there.").to_string())?;
+                if !app.model.borrow().is_recording() || app.st.borrow().scene_index.is_empty() {
+                    return Err(tr("No recording with scenes is running.").to_string());
+                }
+                // as the Studio's switch: the scene picked to go next, put on the air with the collection's transition
+                app.st.borrow_mut().next_scene = Some(i);
+                app.switch_to_next();
+                if app.st.borrow().pending_switch == Some(i) {
+                    Ok(())
+                } else {
+                    Err(app.model.borrow().notice.clone().unwrap_or_else(|| tr("The scene could not go on the air.").to_string()))
+                }
+            }),
+        });
+        let (busy, answered) = (Rc::downgrade(self), Rc::downgrade(self));
+        crate::director::set_clip_hooks(crate::director::ClipHooks {
+            busy: Box::new(move || busy.upgrade().is_some_and(|a| a.model.borrow().clip_asking)),
+            answered: Box::new(move |answer| {
+                if let Some(app) = answered.upgrade() {
+                    app.dispatch(Msg::ClipAnswered(answer));
+                }
+            }),
+        });
     }
 
     /// The background blur's time per mask in the scene editor's preview (it shows it on the filter's card), asked

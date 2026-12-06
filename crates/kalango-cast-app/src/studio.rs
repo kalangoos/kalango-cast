@@ -339,19 +339,26 @@ pub(crate) fn about(window: &gtk::ApplicationWindow) {
     d.present();
 }
 
-/// A line of text turned 90° (read from bottom to top, as the design's folded Director strip): GTK 4 labels cannot turn,
-/// so the label sits in a `Fixed` that rotates its child.
-fn vertical_text(text: &str, classes: &[&str]) -> gtk::Fixed {
-    let l = label(text, classes);
-    let (_, natural_w, _, _) = l.measure(gtk::Orientation::Horizontal, -1);
-    let (_, natural_h, _, _) = l.measure(gtk::Orientation::Vertical, -1);
+/// A line of text turned 90° (read from top to bottom, as the design's folded Director strip): GTK 4 labels cannot
+/// turn, so the label sits in a `Fixed` that rotates its child; [`set_vertical_text`] changes it.
+fn vertical_text(text: &str, classes: &[&str]) -> (gtk::Fixed, gtk::Label) {
+    let l = label("", classes);
     let fixed = gtk::Fixed::new();
     fixed.set_halign(gtk::Align::Center);
-    fixed.set_size_request(natural_h, natural_w);
     fixed.put(&l, 0.0, 0.0);
-    let t = gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(0.0, natural_w as f32)).rotate(-90.0);
-    fixed.set_child_transform(&l, Some(&t));
-    fixed
+    set_vertical_text(&fixed, &l, text);
+    (fixed, l)
+}
+
+/// The turned line says `text`: the box takes its new length (measured with the label's own style, once it has one:
+/// again when it is shown, so a line measured before its style is never cut).
+fn set_vertical_text(fixed: &gtk::Fixed, l: &gtk::Label, text: &str) {
+    l.set_label(text);
+    let (_, natural_w, _, _) = l.measure(gtk::Orientation::Horizontal, -1);
+    let (_, natural_h, _, _) = l.measure(gtk::Orientation::Vertical, -1);
+    fixed.set_size_request(natural_h, natural_w);
+    let t = gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(natural_h as f32, 0.0)).rotate(90.0);
+    fixed.set_child_transform(l, Some(&t));
 }
 
 /// With `$KALANGO_CAST_GEOMETRIA=<file>`: once the window is drawn, writes the box of every widget that has a name or a
@@ -1445,11 +1452,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     row2.append(&mixer);
     row2.append(&health);
 
-    // the Director as a tab of the narrow window (above 1024 px it is the strip at the right)
+    // the Director as a tab of the narrow window (above 1024 px it is the strip at the right; its lines are made with it)
     let (director_panel, _, director_body) = panel(tr("AI Director"), None);
-    let dn = label(Section::Director.missing(), &["t12", "muted"]);
-    dn.set_wrap(true);
-    director_body.append(&dn);
     director_panel.set_visible(false);
     row2.append(&director_panel);
     // below 1024 px the second row and the Director become tabs (the design's narrow window: Mixer open)
@@ -1504,15 +1508,57 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let main_scroll =
         gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::External).hexpand(true).vexpand(true).child(&main_column).build();
 
-    // the Director's strip (48 px), folded
+    // the Director's strip (48 px), folded: its button opens the Director's page; the line under it says the level it
+    // is at and the proposals waiting (their number on the button too), read from top to bottom as drawn
     let director = vbox(12);
     director.add_css_class("director-strip");
     director.set_size_request(48, -1);
-    let open_director = not_yet_button("", Some("spark"), Section::Director.missing());
-    open_director.add_css_class("square32");
-    open_director.set_halign(gtk::Align::Center);
+    let open_director = gtk::Button::builder().css_classes(["studio-btn", "square32", "director-open"]).halign(gtk::Align::Center).build();
+    open_director.set_widget_name("open-director");
+    open_director.set_tooltip_text(Some(tr("Open the AI Director")));
+    open_director.update_property(&[gtk::accessible::Property::Label(tr("Open the AI Director"))]);
+    let director_badge = label("", &["director-badge", "semibold"]);
+    {
+        // (centred by the box itself: an expanding icon would make the whole strip expand)
+        let tile = gtk::CenterBox::new();
+        tile.add_css_class("director-tile");
+        let spark = icon("spark", 16, &["accent-fg"]);
+        spark.set_valign(gtk::Align::Center);
+        tile.set_center_widget(Some(&spark));
+        let ov = gtk::Overlay::new();
+        ov.set_child(Some(&tile));
+        director_badge.set_halign(gtk::Align::Start);
+        director_badge.set_valign(gtk::Align::Start);
+        director_badge.set_visible(false);
+        ov.add_overlay(&director_badge);
+        open_director.set_child(Some(&ov));
+    }
     director.append(&open_director);
-    director.append(&vertical_text(tr("AI Director · not available yet"), &["t11", "medium", "muted", "vtext"]));
+    let (director_line, director_label) =
+        vertical_text(&crate::director::state_line(crate::director::Autonomy::Manual, 0), &["t11", "medium", "muted", "vtext"]);
+    director.append(&director_line);
+    // (measured again once shown: its style is the window's then)
+    {
+        let (fixed, l) = (director_line.clone(), director_label.clone());
+        director_line.connect_map(move |_| set_vertical_text(&fixed, &l, &l.label()));
+    }
+    // the narrow window's Director tab: the same line, and the way to its page
+    let director_tab_line = label("", &["t12", "text2"]);
+    director_tab_line.set_wrap(true);
+    director_tab_line.set_xalign(0.0);
+    let director_tab_open = gtk::Button::builder().label(tr("Open the AI Director")).css_classes(["studio-btn"]).halign(gtk::Align::Start).build();
+    director_body.append(&director_tab_line);
+    director_body.append(&director_tab_open);
+    crate::director::on_state({
+        let (fixed, l, badge, tab) = (director_line.clone(), director_label.clone(), director_badge.clone(), director_tab_line.clone());
+        move |level, n| {
+            let line = crate::director::state_line(level, n);
+            set_vertical_text(&fixed, &l, &line);
+            tab.set_label(&line);
+            badge.set_label(&n.min(99).to_string());
+            badge.set_visible(n > 0);
+        }
+    });
 
     let responsive = std::rc::Rc::new(Responsive {
         sidebar: sidebar.clone(),
@@ -1673,6 +1719,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     {
         let go = go.clone();
         open_audio.connect_clicked(move |_| go(Section::Audio));
+    }
+    for b in [&open_director, &director_tab_open] {
+        let go = go.clone();
+        b.connect_clicked(move |_| go(Section::Director));
     }
     // a check of the screens against the design: open on this page (its key)
     if let Some(key) = std::env::var("KALANGO_CAST_PAGINA").ok().filter(|k| !k.is_empty()) {
@@ -1916,6 +1966,10 @@ button.scene:checked { background: alpha(@k_red, 0.12); box-shadow: inset 3px 0 
 .channel { min-height: 44px; padding: 0 0 0 0; }
 .meter { min-height: 4px; border-radius: 2px; background: @k_control; }
 .director-strip { padding: 12px 0; background: @k_base; border-left: 1px solid @k_border; }
+button.studio-btn.square32.director-open { min-width: 38px; min-height: 38px; padding: 0; background: transparent; border: none; }
+.director-tile { min-width: 32px; min-height: 32px; margin: 5px 0 0 5px; border-radius: 6px; background: @k_raised; }
+button.studio-btn.director-open:hover .director-tile { background: @k_control2; }
+.director-badge { min-width: 15px; min-height: 15px; padding: 0 3px; border-radius: 99px; background: @k_accent; color: @k_accent_fg; font-size: 9px; }
 .vtext { margin-top: 8px; }
 .studio-empty-tile { min-width: 72px; min-height: 72px; border-radius: 8px; background: @k_control2; border: 1px solid @k_border; }
 window.approve-dialog { background: @k_sunken; border: 1px solid @k_border; border-radius: 8px; }
