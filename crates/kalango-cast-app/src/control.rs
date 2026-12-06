@@ -172,29 +172,50 @@ pub struct Studio {
     pub grants: GrantsPanel,
 }
 
-/// Whether the press being handled now is the person's own (a real click or key on Record, or its shortcut): set by the
-/// press, taken once by the click that press causes, and forgotten right after the event that ends the press in any case
-/// (no time window: a press with no click, or a click that does not start, leaves nothing for a later start).
+/// Whether the click being handled is the person's own (a real click or key on Record, or its shortcut): true only
+/// while [`Hand::click`] runs the click, decided from that very event (see [`by_hand_release`], [`by_hand_key`],
+/// [`by_hand_shortcut`]); nothing persists past it (security review: a flag set by a press could outlive it).
 #[derive(Clone, Default)]
 pub struct Hand(Rc<std::cell::Cell<bool>>);
 
 impl Hand {
-    /// A real press began.
-    pub fn pressed(&self) {
+    /// Runs `click` as the person's own: true for [`Hand::take`] during it, false right after, whatever happened.
+    pub fn click(&self, click: impl FnOnce()) {
         self.0.set(true);
+        click();
+        self.0.set(false);
     }
 
-    /// The press ended (released, cancelled): forgotten once the event being handled is over (its click, which comes in
-    /// the same event, takes it first).
-    pub fn ended(&self) {
-        let h = self.0.clone();
-        glib::MainContext::ref_thread_default().spawn_local(async move { h.set(false) });
-    }
-
-    /// Whether the click being handled comes from a real press, taken once.
+    /// Whether the click being handled is the person's own, taken once.
     pub fn take(&self) -> bool {
         self.0.replace(false)
     }
+}
+
+/// The modifiers that make a press not a plain one (Shift, Control, Alt, Super, Hyper, Meta).
+fn modified(state: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::ModifierType as M;
+    state.intersects(M::SHIFT_MASK | M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK)
+}
+
+/// Whether a pointer release on Record is the person's own click: one press, a real event (not one made by the
+/// accessibility bus), released on the button, no modifier held, and the window active.
+pub fn by_hand_release(presses: i32, real: bool, inside: bool, state: gtk::gdk::ModifierType, active: bool) -> bool {
+    presses == 1 && real && inside && !modified(state) && active
+}
+
+/// Whether a key on Record is the person's own press of it: Space, Return or the keypad's Enter, a real event, no
+/// modifier, and the window active.
+pub fn by_hand_key(key: gtk::gdk::Key, real: bool, state: gtk::gdk::ModifierType, active: bool) -> bool {
+    use gtk::gdk::Key;
+    matches!(key, Key::space | Key::Return | Key::KP_Enter) && real && !modified(state) && active
+}
+
+/// Whether a key is the person's own Ctrl+Shift+R (exactly those modifiers), a real event, with the window active.
+pub fn by_hand_shortcut(key: gtk::gdk::Key, real: bool, state: gtk::gdk::ModifierType, active: bool) -> bool {
+    use gtk::gdk::ModifierType as M;
+    let mods = state & (M::SHIFT_MASK | M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK);
+    matches!(key.to_lower(), gtk::gdk::Key::r) && real && mods == (M::SHIFT_MASK | M::CONTROL_MASK) && active
 }
 
 /// The programs the person allowed to record without asking for longer than one request, on the Control page: what
@@ -336,20 +357,27 @@ fn install_shortcuts(st: &Rc<Studio>) {
         }
     };
     {
-        let st = st.clone();
-        add(
-            "<Control><Shift>r",
-            Box::new(move || {
-                let ok = st.record.is_sensitive();
-                if ok {
-                    // a key the person pressed: a start made by hand (taken by the click, at once)
-                    st.hand.pressed();
-                    st.record.emit_clicked();
-                    st.hand.ended();
-                }
-                ok
-            }),
-        );
+        // Ctrl+Shift+R: decided from its own key event (a real one, exactly those modifiers, the window active), and the
+        // click it makes is the person's own only while it runs
+        let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+        let st2 = st.clone();
+        keys.connect_key_pressed(move |c, k, _, state| {
+            if !matches!(k.to_lower(), gtk::gdk::Key::r) || !state.contains(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            if !st2.record.is_sensitive() {
+                return glib::Propagation::Proceed;
+            }
+            let hand = by_hand_shortcut(k, c.current_event().is_some(), state, st2.window.is_active());
+            if hand {
+                st2.hand.click(|| st2.record.emit_clicked());
+            } else {
+                st2.record.emit_clicked();
+            }
+            glib::Propagation::Stop
+        });
+        st.window.add_controller(keys);
     }
     {
         let st = st.clone();
@@ -605,37 +633,40 @@ textview.ctl-code, textview.ctl-code text { background: @k_sunken; color: @k_tex
 mod tests {
     use super::*;
 
-    /// "By hand" is the press's own and is taken by its click only: a press with no click leaves nothing (security
-    /// review: a time window let a later start reuse it), a click takes it once, and the click of the very event that
-    /// ends the press still has it.
+    /// "By hand" only while the click it decided runs, and only for a plain, real press with the window active: a press
+    /// with no click, a click made otherwise (the accessibility bus, a program), Ctrl+Space or a Shift-click are not
+    /// (security review: a flag set by a press could outlive it).
     #[test]
-    fn a_press_is_taken_by_its_own_click_only() {
-        let ctx = glib::MainContext::new();
-        let _owner = ctx.acquire().unwrap();
-        ctx.with_thread_default(|| {
-            let run = || while ctx.iteration(false) {};
-            let hand = Hand::default();
-            assert!(!hand.take(), "nothing pressed");
-            // pressed and released with no click (outside the button)
-            hand.pressed();
-            hand.ended();
-            run();
-            assert!(!hand.take(), "a press with no click leaves nothing");
-            // pressed, its click (in the release's event), then the release's end
-            hand.pressed();
-            hand.ended();
-            assert!(hand.take(), "its click has it");
-            assert!(!hand.take(), "once");
-            run();
-            assert!(!hand.take());
-            // a key: pressed, the click right away
-            hand.pressed();
-            assert!(hand.take());
-            hand.ended();
-            run();
-            assert!(!hand.take());
-        })
-        .unwrap();
+    fn by_hand_is_the_clicks_own_event_only() {
+        use gtk::gdk::{Key, ModifierType as M};
+        let hand = Hand::default();
+        assert!(!hand.take(), "nothing pressed");
+        let mut seen = None;
+        hand.click(|| seen = Some(hand.take()));
+        assert_eq!(seen, Some(true), "the click it runs has it");
+        assert!(!hand.take(), "and nothing after");
+        // a click it did not run (programmatic: activate, the accessibility bus) after a press, a focus out, anything
+        hand.click(|| {});
+        assert!(!hand.take(), "nothing outlives a click");
+        let none = M::empty();
+        assert!(by_hand_release(1, true, true, M::BUTTON1_MASK, true), "a real click");
+        assert!(!by_hand_release(1, false, true, none, true), "made, not real");
+        assert!(!by_hand_release(1, true, false, none, true), "released elsewhere");
+        assert!(!by_hand_release(2, true, true, none, true), "a double click");
+        assert!(!by_hand_release(1, true, true, M::SHIFT_MASK, true), "Shift-click");
+        assert!(!by_hand_release(1, true, true, none, false), "the window not active");
+        for k in [Key::space, Key::Return, Key::KP_Enter] {
+            assert!(by_hand_key(k, true, none, true), "{k:?}");
+            assert!(!by_hand_key(k, true, M::CONTROL_MASK, true), "Ctrl+{k:?}");
+            assert!(!by_hand_key(k, true, M::ALT_MASK, true) && !by_hand_key(k, true, M::SUPER_MASK, true));
+            assert!(!by_hand_key(k, false, none, true) && !by_hand_key(k, true, none, false));
+        }
+        assert!(!by_hand_key(Key::a, true, none, true));
+        let cs = M::CONTROL_MASK | M::SHIFT_MASK;
+        assert!(by_hand_shortcut(Key::r, true, cs, true) && by_hand_shortcut(Key::R, true, cs, true));
+        assert!(!by_hand_shortcut(Key::r, true, cs | M::ALT_MASK, true), "with Alt too");
+        assert!(!by_hand_shortcut(Key::r, true, M::CONTROL_MASK, true), "without Shift");
+        assert!(!by_hand_shortcut(Key::r, false, cs, true) && !by_hand_shortcut(Key::r, true, cs, false));
     }
 
     /// F9 is the replay card's button (round 36: F9 saved a clip and said nothing): pressed while recording, it clicks

@@ -1039,31 +1039,45 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     // the replay card's button and line: the window drives them, F9 presses the button
     let replay = crate::iso::ReplayControls::new();
     // a start made by hand: a real click or key on Record (never the accessibility bus's "click"), or its shortcut
-    // (set by the press, taken by the click it causes, gone after the event that ends the press: see `control::Hand`)
+    // (decided from the very event: a plain real click or key on Record, the window active; the click it makes is the
+    // person's own only while it runs: see `control::Hand`)
     let hand = crate::control::Hand::default();
     {
+        let active = |w: &gtk::Button| w.root().and_downcast::<gtk::Window>().is_some_and(|w| w.is_active());
+        // the pointer: ours, before the button's own (the press is claimed, so the button never clicks it a second time)
         let press = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_PRIMARY).propagation_phase(gtk::PropagationPhase::Capture).build();
-        let h = hand.clone();
-        press.connect_pressed(move |g, _, x, y| {
-            if g.current_event().is_some() && g.widget().is_some_and(|w| w.contains(x, y)) {
-                h.pressed();
+        press.connect_pressed(|g, _, _, _| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+        });
+        let (h, b) = (hand.clone(), record_btn.clone());
+        press.connect_released(move |g, n, x, y| {
+            let inside = b.contains(x, y);
+            if !inside || !b.is_sensitive() {
+                return;
+            }
+            let real = g.current_event().is_some();
+            let state = g.current_event_state();
+            if crate::control::by_hand_release(n, real, inside, state, active(&b)) {
+                h.click(|| b.emit_clicked());
+            } else {
+                b.emit_clicked();
             }
         });
-        let h = hand.clone();
-        press.connect_released(move |_, _, _, _| h.ended());
-        let h = hand.clone();
-        press.connect_cancel(move |_, _| h.ended());
         record_btn.add_controller(press);
         let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
-        let h = hand.clone();
-        keys.connect_key_pressed(move |c, k, _, _| {
-            if matches!(k, gtk::gdk::Key::space | gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) && c.current_event().is_some() {
-                h.pressed();
+        let (h, b) = (hand.clone(), record_btn.clone());
+        keys.connect_key_pressed(move |c, k, _, state| {
+            use gtk::gdk::Key;
+            if !matches!(k, Key::space | Key::Return | Key::KP_Enter) || !b.is_sensitive() {
+                return gtk::glib::Propagation::Proceed;
             }
-            gtk::glib::Propagation::Proceed
+            if crate::control::by_hand_key(k, c.current_event().is_some(), state, active(&b)) {
+                h.click(|| b.emit_clicked());
+            } else {
+                b.emit_clicked();
+            }
+            gtk::glib::Propagation::Stop
         });
-        let h = hand.clone();
-        keys.connect_key_released(move |_, _, _, _| h.ended());
         record_btn.add_controller(keys);
     }
     let grants = crate::control::GrantsPanel::new();
