@@ -5616,15 +5616,20 @@ mod tests {
         }
         assert_eq!(crate::counting::allocations() - before, 0, "allocations in 40 s of microphone");
         assert_eq!(pieces, 12, "every piece handed over");
-        // the worker busy for 40 s (the model is slow): the pieces it cannot take are dropped, their buffer filled again
-        let before = crate::counting::allocations();
+        // the worker busy for 40 s (the model is slow): once its queue is full (the windows that may wait, the buffer of
+        // the last of them made the first time it waits), the pieces it cannot take are dropped, their buffer filled again
         let mut at = 100_000_000_000i64;
-        for _ in 0..2000 {
-            at += 20_000_000;
-            s.samples(0, &chunk, 960, at);
-        }
+        let mut busy = |s: &mut PieceSink, n: usize| {
+            for _ in 0..n {
+                at += 20_000_000;
+                s.samples(0, &chunk, 960, at);
+            }
+        };
+        busy(&mut s, 200 * WINDOWS_WAITING);
+        let before = crate::counting::allocations();
+        busy(&mut s, 2000);
         assert_eq!(crate::counting::allocations() - before, 0, "allocations while the worker is busy");
-        assert_eq!(rx.len(), 1, "one piece waits, the others were dropped");
+        assert_eq!(rx.len(), WINDOWS_WAITING, "the pieces that may wait wait, the others were dropped");
     }
 
     /// Between two pieces the capture takes early looks at the last 4 s (every second while the model is quick): each

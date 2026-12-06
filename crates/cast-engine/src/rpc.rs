@@ -1197,8 +1197,6 @@ impl Drop for BackToIdle<'_> {
             }
         }
         self.core.changed.notify_all();
-        // the recording's threads are over: what they freed goes back to the system
-        crate::give_back_memory("a recording");
     }
 }
 
@@ -1638,6 +1636,9 @@ impl Core {
         *lock(&done.result) = Some(r);
         done.ended.notify_all();
         self.changed.notify_all();
+        // the recording's threads are over and its file is finished: what they freed goes back to the system (here, on
+        // the thread that finished it: no call waits for it)
+        crate::give_back_memory("a recording");
     }
 
     /// Where the file being finished as `id` really goes (a clip, once its name is made).
@@ -1923,6 +1924,14 @@ impl Daemon {
 
     /// The secret a consent handler must present to register (the app that spawned this daemon holds the other copy).
     /// From then on consent goes through the handler only (see the module's notes).
+    /// The app's secret for its own calls (previews, pictures) on a daemon whose consent still goes to its terminal
+    /// (tests of those calls; the app's daemon has it as its handler secret, [`Daemon::with_handler_secret`]).
+    #[cfg(test)]
+    fn with_app_secret(mut self, secret: String) -> Self {
+        self.handler_secret = Some(secret);
+        self
+    }
+
     pub fn with_handler_secret(mut self, secret: String) -> Self {
         self.core.handler_only.store(true, Ordering::Release);
         self.handler_secret = Some(secret);
@@ -2214,7 +2223,7 @@ impl Daemon {
     fn may_decide(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
         let slot = lock(&self.core.handler);
         match (slot.as_ref(), ctx) {
-            (None, _) if self.handler_secret.is_none() => Ok(()),
+            (None, _) if !self.core.handler_only.load(Ordering::Acquire) => Ok(()),
             (Some(h), Some(c)) if h.conn == c.id => Ok(()),
             _ => Err((NOT_HANDLER, tr("Only the registered consent handler may decide").to_string())),
         }
@@ -3518,7 +3527,7 @@ impl Daemon {
             return Ok(None);
         }
         // a daemon the app started asks through the app only: a new request waits for it, never for the terminal
-        let handler_only = self.handler_secret.is_some();
+        let handler_only = self.core.handler_only.load(Ordering::Acquire);
         let mut waited = false;
         loop {
             let mut slot = lock(&self.pending);
@@ -3986,8 +3995,11 @@ impl Daemon {
                 // one window: only a window that is open now (never "window N" for one that does not exist yet: ids are
                 // handed out in order, so a program could otherwise ask for the next window the person opens), its app
                 // and title for the person, and its capture held to that app
+                // (asked of the compositor for a new question, and for the held one once it is approved and about to start:
+                // never for a request asked again while it waits)
+                let asks_compositor = held.is_none() || lock(&self.pending).as_ref().is_some_and(|p| p.approved && p.fingerprint == fp);
                 let window = match &o.source {
-                    Source::Window { id } if o.scene.is_none() => Some(self.window_info(*id).ok_or_else(|| {
+                    Source::Window { id } if o.scene.is_none() && asks_compositor => Some(self.window_info(*id).ok_or_else(|| {
                         (-32602, trf("There is no window {id} to record: only a window that is open can be asked for", &[("id", id.to_string())]))
                     })?),
                     _ => None,
@@ -4801,6 +4813,13 @@ mod tests {
     /// A daemon whose bus does not exist (a start that passes every check fails on the bus, which is not the
     /// consent error) and a log of the events its trusted channel (the terminal) receives. It has no handler secret:
     /// consent goes through the terminal, as with a daemon started by hand (see [`spawned_daemon`] for the app's).
+    /// [`daemon`], with the app's secret for its own calls (previews, pictures, the live picture's region): its
+    /// questions still go to the terminal (the log), as estudio's tests read them.
+    fn app_daemon(consent: Consent) -> (Daemon, Arc<Mutex<Vec<Event>>>) {
+        let (d, log) = daemon(consent);
+        (d.with_app_secret(SECRET.into()), log)
+    }
+
     fn daemon(consent: Consent) -> (Daemon, Arc<Mutex<Vec<Event>>>) {
         watch();
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -5294,7 +5313,7 @@ mod tests {
         assert_eq!(parse_start(&json!({"source": area(0, 0, 1, 1), "path": path})).unwrap_err().1, want);
         // with the monitor known (1920 × 1080): an area not wholly on it is refused, nobody asked, nothing shown
         let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops));
         for off in [area(5000, 0, 640, 360), area(1900, 0, 640, 360), area(0, 1000, 640, 360)] {
             let reqs = [
@@ -5331,7 +5350,7 @@ mod tests {
     #[test]
     fn a_scene_preview_is_only_for_the_app_checked_and_approved() {
         let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops.clone()));
         let (dp1, win) = (json!({"kind": "monitor", "connector": "DP-1"}), json!({"kind": "window", "id": 7}));
         let scene = scene_of(&[(dp1.clone(), 0), (win.clone(), 640)]);
@@ -5428,7 +5447,7 @@ mod tests {
         std::fs::set_permissions(&caption, std::fs::Permissions::from_mode(0o600)).unwrap();
         let refreshed = Arc::new(Mutex::new(Vec::new()));
         let r2 = refreshed.clone();
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         let d = d
             .with_sources(offered())
             .with_previewer(Arc::new(move |_, _, _, _| Ok(Box::new(PicturePreview { refreshed: r2.clone() }) as Box<dyn Previewing>)));
@@ -5472,7 +5491,7 @@ mod tests {
     #[test]
     fn a_different_scene_replaces_the_one_showing() {
         let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops.clone()));
         let (dp1, hdmi) = (json!({"kind": "monitor", "connector": "DP-1"}), json!({"kind": "monitor", "connector": "HDMI-1"}));
         let start = |scene: &Value, cursor: bool| call(&d, "preview.start", json!({"scene": scene, "cursor": cursor, "secret": SECRET}));
@@ -5632,7 +5651,7 @@ mod tests {
             assert_eq!(r.unwrap_err().0, -32602, "{bad}");
         }
         let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops.clone()));
         // a preview of pictures alone: shown, nobody asked (no screen, no camera, no sound in it)
         let only = scene_of(&[(image(&background), 0), (image(&tag), 640)]);
@@ -5725,7 +5744,7 @@ mod tests {
     #[test]
     fn a_preview_is_only_for_the_app_and_the_person_approves_it() {
         let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         let d = d.with_previewer(fake_previewer(shown.clone(), stops.clone()));
         let src = json!({"kind": "monitor", "connector": "DP-1"});
         // another program (without the daemon's secret) is refused before anything is asked or shown
@@ -5765,7 +5784,7 @@ mod tests {
         let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
         let recs = Arc::new(AtomicUsize::new(0));
         let r2 = recs.clone();
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         // the monitors on offer (a scene recording checks its sources are there)
         let mon = |c: &str| cast_capture::Monitor {
             connector: c.into(),
@@ -5850,7 +5869,7 @@ mod tests {
         let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
         let started: Arc<Mutex<Vec<RecordOptions>>> = Arc::default();
         let s2 = started.clone();
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         let window = |app: &str, title: &str| cast_capture::screencast::Window { id: 7, title: title.into(), app_id: app.into() };
         let open = Arc::new(Mutex::new(vec![window("org.example.Editor", "Doc")]));
         let o2 = open.clone();
@@ -5891,7 +5910,7 @@ mod tests {
         let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
         let started: Arc<Mutex<Vec<RecordOptions>>> = Arc::default();
         let s2 = started.clone();
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         let cam = |node: &str, name: &str, serial: u64, program: bool| cast_capture::Camera {
             node: node.into(),
             name: name.into(),
@@ -5976,7 +5995,7 @@ mod tests {
         let (shown, stops) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
         let recs = Arc::new(AtomicUsize::new(0));
         let r2 = recs.clone();
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = app_daemon(Consent::Ask);
         let d = d.with_sources(offered()).with_previewer(fake_previewer(shown.clone(), stops.clone())).with_starter(Arc::new(move |_, _| {
             r2.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Fake { path: "/home/me/Videos/c.mp4".into(), ..Fake::default() }) as Box<dyn Running>)
@@ -9087,14 +9106,24 @@ mod tests {
             Err(StartError::environment("no encoder"))
         }));
         let ask = |desktop: Value, mic: Value, name: &str| json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": dir.join(name), "desktop_audio": desktop, "mic": mic});
-        // empty names, refused at the door
+        // empty names, refused at the door, naming the field in the person's language
+        let invalid = |field: &str| {
+            trf(
+                "Invalid value in {where}: {hint}",
+                &[("where", field.to_string()), ("hint", tr("true, false or a device's name is expected").to_string())],
+            )
+        };
         for empty in ["", "   "] {
             let r = start(&d, &ask(json!(false), json!(empty), "e.mp4"));
-            assert_eq!((r["error"]["code"].as_i64(), r["error"]["message"].as_str()), (Some(-32602), Some("mic")), "mic {empty:?}: {r}");
+            assert_eq!(
+                (r["error"]["code"].as_i64(), r["error"]["message"].as_str()),
+                (Some(-32602), Some(invalid("mic").as_str())),
+                "mic {empty:?}: {r}"
+            );
             let r = start(&d, &ask(json!(empty), json!(false), "e.mp4"));
             assert_eq!(
                 (r["error"]["code"].as_i64(), r["error"]["message"].as_str()),
-                (Some(-32602), Some("desktop_audio")),
+                (Some(-32602), Some(invalid("desktop_audio").as_str())),
                 "desktop {empty:?}: {r}"
             );
         }
@@ -10209,7 +10238,7 @@ mod tests {
         // a key that is no plain name is quoted (nothing in it can fake the text)
         assert_eq!(path_text("scene", &[Step::Key("a\u{202e}b".into()), Step::Index(2)]), format!("scene.{}[2]", quote_short("a\u{202e}b")));
         // through the requests: the app reads the reason, never serde's English
-        let (d, _) = daemon(Consent::Ask);
+        let (d, _) = app_daemon(Consent::Ask);
         let d = d.with_sources(offered());
         let bad = scene(layer(json!({"place": {"x": 0, "y": 0, "width": -5, "height": 360}})));
         let at_x = invalid("scene.layers[1].place.width", whole);

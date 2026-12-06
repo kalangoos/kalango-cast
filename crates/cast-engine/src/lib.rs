@@ -38,13 +38,16 @@ pub fn resident_kib() -> Option<(u64, u64)> {
 /// otherwise (glibc keeps up to 64 MiB per arena of the threads that ran), and the daemon sat at ~180 MiB idle. Says
 /// the resident memory before and after (KiB) when `KALANGO_CASTD_TIMING` is set. Not on a hot path: once per end.
 pub fn give_back_memory(what: &str) {
-    let before = resident_kib();
+    // (the memory is read only when it is to be said: never a filesystem call otherwise, on a path that must not wait
+    // for a disk)
+    let timing = std::env::var_os("KALANGO_CASTD_TIMING").is_some();
+    let before = if timing { resident_kib() } else { None };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only walks glibc's own arenas under their locks; any thread may call it at any time.
     unsafe {
         libc::malloc_trim(0);
     }
-    if std::env::var_os("KALANGO_CASTD_TIMING").is_some() {
+    if timing {
         if let (Some((b, ba)), Some((a, aa))) = (before, resident_kib()) {
             eprintln!("castd memory after {what}: {b} KiB resident ({ba} anonymous) -> {a} KiB ({aa} anonymous)");
         }

@@ -4549,6 +4549,8 @@ mod tests {
         assert!(!book.remove(91.0, "Pão").unwrap(), "and the time");
         assert!(book.remove(90.0, "Pão").unwrap());
         assert!(!book.remove(90.0, "Pão").unwrap(), "only once");
+        // (written by the book's own thread: its newest list on disk, however slow the disk is now)
+        book.flush();
         let left: Vec<String> = cast_core::markers::read(&path).into_iter().map(|m| m.label).collect();
         assert_eq!(left, ["Abertura"], "the file follows");
         let _ = std::fs::remove_dir_all(&dir);
