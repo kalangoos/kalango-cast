@@ -39,6 +39,13 @@ pub enum LiveIn {
     Video { body: Vec<u8>, pts_ns: u64, key: bool },
     /// 20 ms of one sound track (960 stereo frames, interleaved), at its media time.
     Pcm { track: usize, pts_ns: u64, pcm: Vec<f32> },
+    /// The live's own encoder (the quality governor's, [`crate::live_encoder`]): its video track at each new encoder
+    /// or rate; `recycle` takes its frames' buffers back.
+    OwnHeader { avcc: Vec<u8>, width: u32, height: u32, fps: u32, kbps: u32, recycle: SyncSender<Vec<u8>> },
+    /// A frame of the live's own encoder (an FLV video body).
+    OwnVideo { body: Vec<u8>, pts_ns: u64, key: bool },
+    /// The live's own encoder could not run: the live goes on with the recording's own video.
+    OwnFailed { why: String },
 }
 
 /// The FLV video body of an MP4 sample, into a reused buffer.
@@ -79,7 +86,20 @@ struct DestShared {
     kbps: AtomicU32,
     dropped: AtomicU64,
     reconnects: AtomicU32,
+    /// The media time (ms) of the last frame sent on the connection ([`NOTHING_SENT`] before any): what waits is the
+    /// media between it and the last frame offered.
+    sent_ms: AtomicU32,
+    /// Video before this media time (ms) is stale: not sent (the governor stepped down; 0: none).
+    flush_before_ms: AtomicU32,
+    /// The connection's unsent bytes are kept small (the governor's live: what waits stays in the queue, where it can
+    /// be measured and dropped, not in the kernel's).
+    small_buffer: bool,
 }
+
+/// [`DestShared::sent_ms`] before anything was sent.
+const NOTHING_SENT: u32 = u32::MAX;
+/// What the kernel may hold unsent for a governed live (TCP_NOTSENT_LOWAT): a few frames.
+const NOTSENT_LOWAT: libc::c_int = 128 << 10;
 
 impl Default for DestShared {
     fn default() -> DestShared {
@@ -93,6 +113,9 @@ impl Default for DestShared {
             kbps: AtomicU32::new(0),
             dropped: AtomicU64::new(0),
             reconnects: AtomicU32::new(0),
+            sent_ms: AtomicU32::new(NOTHING_SENT),
+            flush_before_ms: AtomicU32::new(0),
+            small_buffer: false,
         }
     }
 }
@@ -174,6 +197,10 @@ pub struct Live {
     names: Vec<String>,
     dests: Vec<Arc<DestShared>>,
     stop: Arc<AtomicBool>,
+    /// The quality governor, when the live has its own encoder.
+    gov: Option<Arc<crate::live_encoder::GovShared>>,
+    /// Where the capture's thread was asked for the live's own encoder's frames (cleared when the live ends).
+    feed: Option<Arc<crate::live_encoder::FeedSlot>>,
 }
 
 impl Live {
@@ -184,6 +211,18 @@ impl Live {
         tracks: usize,
         recycle_video: SyncSender<Vec<u8>>,
         recycle_pcm: SyncSender<Vec<f32>>,
+    ) -> Result<Live, String> {
+        Self::start_governed(dests, tracks, recycle_video, recycle_pcm, None)
+    }
+
+    /// [`Live::start`] with the quality governor when `gov` is given: the live's video comes from its own encoder
+    /// ([`LiveIn::OwnVideo`], made at the rung the governor chooses), the recording's only if that encoder cannot run.
+    pub fn start_governed(
+        dests: Vec<Destination>,
+        tracks: usize,
+        recycle_video: SyncSender<Vec<u8>>,
+        recycle_pcm: SyncSender<Vec<f32>>,
+        gov: Option<Arc<crate::live_encoder::GovShared>>,
     ) -> Result<Live, String> {
         if dests.is_empty() {
             return Err(cast_core::tr("No destination").into());
@@ -201,7 +240,7 @@ impl Live {
         let mut threads = Vec::new();
         for (d, target) in dests.iter().zip(targets) {
             let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
-            let s = Arc::new(DestShared::default());
+            let s = Arc::new(DestShared { small_buffer: gov.is_some(), ..DestShared::default() });
             let (s2, stop2, key) = (s.clone(), stop.clone(), d.key.clone());
             threads.push(
                 std::thread::Builder::new()
@@ -215,17 +254,45 @@ impl Live {
         let (tx, rx) = mpsc::sync_channel::<LiveIn>(HUB_QUEUE);
         let stop_hub = stop.clone();
         let (ended_tx, ended) = mpsc::channel::<()>();
+        let governed = gov.clone().map(Governed::new);
         std::thread::Builder::new()
             .name("cast-live".into())
             .spawn(move || {
-                hub(rx, outs, tracks, recycle_video, recycle_pcm, stop_hub);
+                hub(rx, outs, tracks, recycle_video, recycle_pcm, stop_hub, governed);
                 for t in threads {
                     let _ = t.join();
                 }
                 let _ = ended_tx.send(());
             })
             .map_err(|e| e.to_string())?;
-        Ok(Live { tx, ended, names: dests.into_iter().map(|d| d.name).collect(), dests: shared, stop })
+        Ok(Live { tx, ended, names: dests.into_iter().map(|d| d.name).collect(), dests: shared, stop, gov, feed: None })
+    }
+
+    /// Asks the capture's thread (through `slot`) for the live's own encoder's frames; the live's end takes the ask back.
+    pub fn set_feed(&mut self, slot: Arc<crate::live_encoder::FeedSlot>, request: Arc<crate::live_encoder::FeedRequest>) {
+        slot.set(Some(request));
+        self.feed = Some(slot);
+    }
+
+    /// The governor's state (None without one): the ladder, the rung in use, what the encoder makes, its changes.
+    pub fn governor(&self) -> Option<serde_json::Value> {
+        let g = self.gov.as_ref()?;
+        let st = lock(&g.state).clone();
+        Some(serde_json::json!({
+            "rungs": g.rungs,
+            "at": st.at,
+            "applied": st.applied,
+            "encoder": st.encoder,
+            "opened": st.opened,
+            "error": st.error,
+            "changes": st.changes.iter().map(|(t, from, to)| serde_json::json!({"t": t, "from": from, "to": to})).collect::<Vec<_>>(),
+            "frames": st.frames,
+            "skipped": g.skipped.load(Ordering::Relaxed),
+            "short": st.short,
+            // what the copy for the live costs the capture's thread (the CPU side of a GPU blit and a fence)
+            "copy_ms_avg": g.copy_ns_sum.load(Ordering::Relaxed) as f64 / g.copies.load(Ordering::Relaxed).max(1) as f64 / 1e6,
+            "copy_ms_max": g.copy_ns_max.load(Ordering::Relaxed) as f64 / 1e6,
+        }))
     }
 
     /// Where the recorder hands frames and sound (never blocks: `try_send`).
@@ -259,6 +326,12 @@ impl Live {
     /// way (5 s per address).
     pub fn stop(mut self) -> Vec<DestStatus> {
         self.stop.store(true, Ordering::Release);
+        if let Some(g) = &self.gov {
+            g.stop.store(true, Ordering::Release);
+        }
+        if let Some(f) = self.feed.take() {
+            f.set(None);
+        }
         // a send or a connect blocked on a slow or hostile server ends now (it never holds the recording's end)
         for d in &self.dests {
             if let Some(sock) = lock(&d.sock).as_ref() {
@@ -277,6 +350,12 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(g) = &self.gov {
+            g.stop.store(true, Ordering::Release);
+        }
+        if let Some(f) = self.feed.take() {
+            f.set(None);
+        }
     }
 }
 
@@ -397,9 +476,41 @@ struct Hub {
     video_bodies: Bodies,
     audio_bodies: Bodies,
     aac_frame: Vec<u8>,
+    /// The quality governor, when the live has its own encoder.
+    governed: Option<Governed>,
+    /// The media time (ms) of the last frame offered to the destinations.
+    last_video_ms: u32,
     /// The allocations made inside the AAC encoder's calls (push, pull): the encoder's, not the hub's (for the test).
     #[cfg(test)]
     encoder_allocations: u64,
+}
+
+/// A video track's metadata and header, as the destinations send them.
+type TrackHeader = (Arc<Vec<u8>>, Arc<Vec<u8>>);
+
+/// The hub's side of the quality governor.
+struct Governed {
+    shared: Arc<crate::live_encoder::GovShared>,
+    governor: crate::governor::Governor,
+    /// Where the live's own frames' buffers go back (from its encoder's header).
+    recycle: Option<SyncSender<Vec<u8>>>,
+    /// The live's own encoder could not run: the recording's video goes instead.
+    failed: bool,
+    /// The recording's own header (for the destinations, if the live's own encoder fails).
+    rec_header: Option<TrackHeader>,
+    last_tick: Instant,
+    /// Each destination's frames lost, at the last look.
+    dropped: Vec<u64>,
+}
+
+/// How often the governor looks at the destinations.
+const GOVERN_EVERY: Duration = Duration::from_millis(250);
+
+impl Governed {
+    fn new(shared: Arc<crate::live_encoder::GovShared>) -> Governed {
+        let governor = crate::governor::Governor::new(shared.rungs.clone());
+        Governed { shared, governor, recycle: None, failed: false, rec_header: None, last_tick: Instant::now(), dropped: Vec::new() }
+    }
 }
 
 impl Hub {
@@ -429,28 +540,144 @@ impl Hub {
             // AAC frames are at most 1536 bytes (6144 bits a channel) and come a few at a time
             audio_bodies: Bodies::with(32, 1600),
             aac_frame: Vec::with_capacity(1600),
+            governed: None,
+            last_video_ms: 0,
             #[cfg(test)]
             encoder_allocations: 0,
+        }
+    }
+
+    /// The headers a destination sends for a video track (`avcc` at `width` × `height`): metadata, the video's, the
+    /// sound's.
+    fn headers(&self, avcc: &[u8], width: u32, height: u32, fps: u32, kbps: u32) -> Out {
+        let meta = Arc::new(flv::metadata(width, height, f64::from(fps), f64::from(kbps), self.aac.is_some()));
+        let video = Arc::new(flv::video_header(avcc));
+        let audio = self.aac.as_ref().map(|_| Arc::new(flv::audio_header(&flv::aac_lc_config(48_000, 2))));
+        Out::Header { meta, video, audio }
+    }
+
+    /// A new video track for every destination (their frames before its next keyframe could not be decoded with it).
+    fn offer_header(&mut self, h: Out) {
+        if let Out::Header { meta, video, audio } = h {
+            for o in &mut self.outs {
+                o.skip_to_key = true;
+                o.offer(Out::Header { meta: meta.clone(), video: video.clone(), audio: audio.clone() });
+            }
+        }
+    }
+
+    fn offer_video(&mut self, body: &[u8], pts_ns: u64, key: bool) {
+        let shared = self.video_bodies.take(|v| v.extend_from_slice(body));
+        let ms = (pts_ns / 1_000_000) as u32;
+        self.last_video_ms = ms;
+        for o in &mut self.outs {
+            o.offer(Out::Video { ms, key, body: shared.clone() });
+        }
+    }
+
+    /// What the destinations saw since the last look (the worst one's backlog and rate, the frames all lost).
+    fn health(&mut self) -> crate::governor::Health {
+        let mut h = crate::governor::Health::default();
+        let Some(g) = self.governed.as_mut() else { return h };
+        let rate = u64::from(g.governor.rung().kbps + crate::governor::OVERHEAD_KBPS).max(1);
+        g.dropped.resize(self.outs.len(), 0);
+        for (o, was) in self.outs.iter().zip(g.dropped.iter_mut()) {
+            let s = &o.shared;
+            let dropped = s.dropped.load(Ordering::Relaxed);
+            h.dropped += dropped.saturating_sub(*was);
+            *was = dropped;
+            if lock(&s.state).0 != "live" {
+                continue;
+            }
+            h.connected = true;
+            let sent = s.sent_ms.load(Ordering::Relaxed);
+            let media = if sent == NOTHING_SENT { 0 } else { self.last_video_ms.saturating_sub(sent) };
+            let unsent = lock(&s.sock).as_ref().and_then(crate::rtmp::tcp_info).map_or(0, |i| u64::from(i.notsent));
+            let backlog = media.saturating_add((unsent * 8 / rate).min(u64::from(u32::MAX)) as u32);
+            if backlog >= h.backlog_ms {
+                h.backlog_ms = backlog;
+                h.send_kbps = s.kbps_now();
+            }
+        }
+        h
+    }
+
+    /// The governor's look: a new rung for the live's own encoder when the destinations say so; a step down drops the
+    /// video already queued (stale: the next frame is a keyframe).
+    fn govern(&mut self, now: Instant) {
+        let due = self.governed.as_ref().is_some_and(|g| !g.failed && now.duration_since(g.last_tick) >= GOVERN_EVERY);
+        if !due {
+            return;
+        }
+        let h = self.health();
+        let last = self.last_video_ms;
+        let Some(g) = self.governed.as_mut() else { return };
+        g.last_tick = now;
+        let change = g.governor.tick(now, &h);
+        // at the last step with the connection still short: said (the live loses frames; nothing else is left)
+        let short = g.governor.at + 1 >= g.governor.rungs.len() && h.connected && (h.backlog_ms > crate::governor::CONGESTED_MS || h.dropped > 0);
+        lock(&g.shared.state).short = short;
+        if let Some(c) = change {
+            g.shared.set(c.to, c.from);
+            if c.flush {
+                for o in &mut self.outs {
+                    o.shared.flush_before_ms.store(last.saturating_add(1), Ordering::Relaxed);
+                    o.skip_to_key = true;
+                }
+            }
         }
     }
 
     fn handle(&mut self, msg: LiveIn) {
         match msg {
             LiveIn::Header { avcc, width, height, fps, kbps } => {
-                let meta = Arc::new(flv::metadata(width, height, f64::from(fps), f64::from(kbps), self.aac.is_some()));
-                let video = Arc::new(flv::video_header(&avcc));
-                let audio = self.aac.as_ref().map(|_| Arc::new(flv::audio_header(&flv::aac_lc_config(48_000, 2))));
-                for o in &mut self.outs {
-                    o.offer(Out::Header { meta: meta.clone(), video: video.clone(), audio: audio.clone() });
+                let h = self.headers(&avcc, width, height, fps, kbps);
+                if let (Some(g), Out::Header { meta, video, .. }) = (self.governed.as_mut(), &h) {
+                    // kept for the destinations if the live's own encoder fails
+                    g.rec_header = Some((meta.clone(), video.clone()));
+                    if !g.failed {
+                        return;
+                    }
+                }
+                if let Out::Header { meta, video, audio } = h {
+                    for o in &mut self.outs {
+                        o.offer(Out::Header { meta: meta.clone(), video: video.clone(), audio: audio.clone() });
+                    }
                 }
             }
             LiveIn::Video { body, pts_ns, key } => {
-                let shared = self.video_bodies.take(|v| v.extend_from_slice(&body));
+                // a governed live sends its own encoder's frames, the recording's only if that encoder failed
+                if self.governed.as_ref().is_none_or(|g| g.failed) {
+                    self.offer_video(&body, pts_ns, key);
+                }
                 // the recorder's buffer goes back at once (a bounded channel: no allocation)
                 let _ = self.recycle_video.try_send(body);
-                let ms = (pts_ns / 1_000_000) as u32;
-                for o in &mut self.outs {
-                    o.offer(Out::Video { ms, key, body: shared.clone() });
+            }
+            LiveIn::OwnHeader { avcc, width, height, fps, kbps, recycle } => {
+                let Some(g) = self.governed.as_mut().filter(|g| !g.failed) else { return };
+                g.recycle = Some(recycle);
+                let h = self.headers(&avcc, width, height, fps, kbps);
+                self.offer_header(h);
+            }
+            LiveIn::OwnVideo { body, pts_ns, key } => {
+                if self.governed.as_ref().is_some_and(|g| !g.failed) {
+                    self.offer_video(&body, pts_ns, key);
+                }
+                if let Some(r) = self.governed.as_ref().and_then(|g| g.recycle.as_ref()) {
+                    let _ = r.try_send(body);
+                }
+            }
+            LiveIn::OwnFailed { why } => {
+                let Some(g) = self.governed.as_mut().filter(|g| !g.failed) else { return };
+                g.failed = true;
+                let rec = g.rec_header.clone();
+                for o in &self.outs {
+                    *lock(&o.shared.warning) = Some(why.clone());
+                }
+                // the recording's own video from its next keyframe
+                if let Some((meta, video)) = rec {
+                    let audio = self.aac.as_ref().map(|_| Arc::new(flv::audio_header(&flv::aac_lc_config(48_000, 2))));
+                    self.offer_header(Out::Header { meta, video, audio });
                 }
             }
             LiveIn::Pcm { track, pts_ns, pcm } => {
@@ -500,19 +727,24 @@ fn hub(
     recycle_video: SyncSender<Vec<u8>>,
     recycle_pcm: SyncSender<Vec<f32>>,
     stop: Arc<AtomicBool>,
+    governed: Option<Governed>,
 ) {
     let mut hub = Hub::new(outs, tracks, recycle_video, recycle_pcm);
+    hub.governed = governed;
     loop {
         // the end is seen at once, also while frames keep coming (a writer's last message can be lost on a full queue)
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let msg = match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(m) => m,
-            Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) => continue,
+        let msg = match rx.recv_timeout(GOVERN_EVERY) {
+            Ok(m) => Some(m),
+            Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) => None,
             Err(_) => break,
         };
-        hub.handle(msg);
+        if let Some(m) = msg {
+            hub.handle(m);
+        }
+        hub.govern(Instant::now());
     }
     // the destinations see their queues close and say goodbye
     drop(hub);
@@ -564,6 +796,21 @@ fn wait_draining(rx: &Receiver<Out>, header: &mut Option<Headers>, d: Duration, 
     !stop.load(Ordering::Acquire)
 }
 
+/// Keeps a connection's unsent bytes to a few frames (TCP_NOTSENT_LOWAT): a send waits once that much is unsent.
+fn small_send_buffer(sock: &std::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a plain int option on the connection's own socket, open while borrowed.
+    unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&NOTSENT_LOWAT as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+}
+
 /// One destination: connect, send the headers, wait for a keyframe, then forward; on an error, wait and reconnect.
 /// Ending the live shuts its socket down (see [`Live::stop`]): a send or a connect blocked on the server ends at once,
 /// and what is still queued is not sent.
@@ -608,9 +855,18 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
             }
         };
         let up = Instant::now();
+        // a governed live keeps what waits in its queue (measured, and dropped when stale), not in the kernel's
+        if s.small_buffer {
+            if let Some(sock) = lock(&s.sock).as_ref() {
+                small_send_buffer(sock);
+            }
+        }
+        s.sent_ms.store(NOTHING_SENT, Ordering::Relaxed);
         set("live", None, Some(up));
         let mut sent_headers = false;
         let mut base_ms: Option<u32> = None;
+        // the time (on this connection) of the last frame or sound sent
+        let mut last_ms = 0u32;
         let (mut window_start, mut window_bytes) = (Instant::now(), 0u64);
         // the connection lives in this block only: whatever ends it, it is closed before any wait (the platform sees
         // the end at once)
@@ -638,8 +894,27 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
+                // video the governor made stale (it stepped down): not sent, the next frame is a keyframe
+                if let Out::Video { ms, .. } = &out {
+                    if *ms < s.flush_before_ms.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                }
+                // (the video's time only: the sound comes out of the mixer and the AAC encoder a little later, and the
+                // wait is measured against the frames offered)
+                let media_ms = match &out {
+                    Out::Video { ms, .. } => Some(*ms),
+                    Out::Audio { .. } | Out::Header { .. } => None,
+                };
                 let at = on_this_connection(&out, sent_headers, &mut base_ms);
                 let n = match (out, at) {
+                    // a new video track while on the air (the governor's live: another size or rate): its header
+                    // goes now, at this moment of the connection (the sound's stays)
+                    (Out::Header { meta, video, audio }, _) if sent_headers && base_ms.is_some() => {
+                        p.video(last_ms, &video)?;
+                        header = Some((meta, video, audio));
+                        0
+                    }
                     (Out::Header { meta, video, audio }, _) => {
                         header = Some((meta, video, audio));
                         sent_headers = false;
@@ -647,10 +922,12 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                     }
                     (Out::Video { body, .. }, Some(ms)) => {
                         p.video(ms, body.as_slice())?;
+                        last_ms = ms;
                         body.as_slice().len()
                     }
                     (Out::Audio { body, .. }, Some(ms)) => {
                         p.audio(ms, body.as_slice())?;
+                        last_ms = last_ms.max(ms);
                         body.as_slice().len()
                     }
                     _ => 0,
@@ -658,6 +935,9 @@ fn destination(target: Target, key: String, rx: Receiver<Out>, s: Arc<DestShared
                 if n > 0 {
                     s.sent.fetch_add(n as u64, Ordering::Relaxed);
                     s.sent_at_ms.store(s.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    if let Some(m) = media_ms {
+                        s.sent_ms.store(m, Ordering::Relaxed);
+                    }
                 }
                 window_bytes += n as u64;
                 let el = window_start.elapsed();

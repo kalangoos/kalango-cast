@@ -54,6 +54,39 @@ pub fn parse_url(url: &str) -> Result<Target, String> {
     })
 }
 
+/// What the kernel knows of a TCP connection's sending side (Linux `TCP_INFO`): how much the other end acknowledged,
+/// how much waits in the socket unsent, the round trip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpInfo {
+    /// Bytes the other end acknowledged since the connection began (what really crossed the network).
+    pub bytes_acked: u64,
+    /// Bytes written by us that the kernel has not sent yet (the send queue past what is in flight).
+    pub notsent: u32,
+    /// Smoothed round trip, µs.
+    pub rtt_us: u32,
+    /// The least round trip seen, µs.
+    pub min_rtt_us: u32,
+    /// The kernel's estimate of the rate data is delivered at, bytes per second.
+    pub delivery_bytes_s: u64,
+}
+
+/// [`TcpInfo`] of a socket; None where the kernel does not say it (another system, an old kernel). The layout is the
+/// kernel's stable `struct tcp_info` (linux/tcp.h): read by offset, the fields used are all there since Linux 4.10.
+pub fn tcp_info(sock: &TcpStream) -> Option<TcpInfo> {
+    use std::os::fd::AsRawFd;
+    let mut buf = [0u8; 256];
+    let mut len = buf.len() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `buf` (which is that long) and the length it wrote into `len`;
+    // the descriptor is the stream's own, open while it is borrowed.
+    let r = unsafe { libc::getsockopt(sock.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, buf.as_mut_ptr().cast(), &mut len) };
+    if r != 0 || (len as usize) < 168 {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+    let u64_at = |o: usize| u64::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]]);
+    Some(TcpInfo { bytes_acked: u64_at(120), notsent: u32_at(144), rtt_us: u32_at(68), min_rtt_us: u32_at(148), delivery_bytes_s: u64_at(160) })
+}
+
 /// TLS trusting the system's certificates (loaded once).
 pub fn system_tls() -> Result<Arc<rustls::ClientConfig>, String> {
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();

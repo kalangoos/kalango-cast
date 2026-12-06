@@ -104,6 +104,18 @@ pub trait VideoEncoder {
     fn gl(&mut self) -> Option<&mut GlContext> {
         None
     }
+    /// Another size (no larger than the one it was opened with), frame rate and bitrate from the next frame on, in the
+    /// same session (the live's governor); the parameter sets are then the new ones, and a new size starts at a
+    /// keyframe. Opening a session holds the driver for everyone (measured: a frame or two of the recording late each
+    /// time), so the live never opens one when this can be done instead. An encoder that cannot says so.
+    fn reconfigure(&mut self, _settings: &Settings) -> Result<(), EncodeError> {
+        Err(EncodeError(cast_core::tr("This encoder cannot change its size or bitrate while it runs").into()))
+    }
+    /// The texture the last frame was put in, at the session's size, already cropped (GL encoders): (name, width,
+    /// height). Other work on the frame (the live's own encoder) starts from it rather than reading the frame again.
+    fn input_texture(&self) -> Option<(u32, u32, u32)> {
+        None
+    }
 }
 
 /// One encoder family on this machine.

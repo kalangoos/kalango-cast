@@ -608,7 +608,7 @@ fn offer_live(
                     let _ = s.try_send(pcm);
                 }
             }
-            LiveIn::Header { .. } => {}
+            LiveIn::Header { .. } | LiveIn::OwnHeader { .. } | LiveIn::OwnVideo { .. } | LiveIn::OwnFailed { .. } => {}
         }
     }
 }
@@ -780,6 +780,8 @@ pub struct View {
     /// The live, when on, and its sound tap (shared with the sound thread).
     live: Mutex<Option<crate::live::Live>>,
     live_sound: LiveSound,
+    /// Where the live asks the capture's thread for its own encoder's frames (the quality governor).
+    live_feed: Arc<crate::live_encoder::FeedSlot>,
     /// A scene recording's sources lost on the way (none for one source: its loss ends the recording).
     lost: crate::scene::LostSources,
     /// The other formats' files: (format, name, where it is written, a handle on it), and their counters.
@@ -1251,11 +1253,30 @@ struct VideoState {
     /// The recording's rate: frames above it are left out (round 30), an early one held back to its place, so the last
     /// state of a change goes in (round 31; docs/GRAVADOR-TEMPO.md).
     rate: cast_core::rate::Rate,
+    /// The live's own encoder (the quality governor): the request's slot, the change last seen, the running feed, and
+    /// feeds whose encoder's thread is ending (their textures go once it ended).
+    live_slot: Arc<crate::live_encoder::FeedSlot>,
+    live_seen: u64,
+    live_feed: Option<crate::live_encoder::Feed>,
+    live_retired: Vec<crate::live_encoder::Feed>,
 }
 
 impl Drop for VideoState {
     fn drop(&mut self) {
-        // the other formats' encoders first: their GL handles are aliases of the main encoder's context
+        // the live's own encoder first: its context shares this thread's (the main encoder's), which must outlive it
+        let feeds: Vec<_> = self.live_feed.take().into_iter().chain(self.live_retired.drain(..)).collect();
+        if !feeds.is_empty() {
+            let gl = match self.gl.as_mut() {
+                Some(g) => Some(g),
+                None => self.encoder.as_mut().and_then(|e| e.gl()),
+            };
+            match gl {
+                Some(gl) => feeds.into_iter().for_each(|f| f.finish(gl)),
+                // (no context: nothing of it was made)
+                None => drop(feeds),
+            }
+        }
+        // the other formats' encoders next: their GL handles are aliases of the main encoder's context
         self.extras.clear();
     }
 }
@@ -1425,6 +1446,56 @@ impl VideoState {
         }
     }
 
+    /// The live's own encoder (the quality governor): starts or stops its feed when the live asks, and hands it this
+    /// frame (media time `pts`). Its source is the main encoder's input (already cropped and at the recording's size)
+    /// when the encoder has one on the GPU, else the frame itself. Never waits.
+    fn feed_live(&mut self, frame: &VideoFrame, pts: u64) {
+        let generation = self.live_slot.generation();
+        let changed = generation != self.live_seen;
+        if !changed && self.live_feed.is_none() && self.live_retired.is_empty() {
+            return;
+        }
+        let input = self.encoder.as_ref().and_then(|e| e.input_texture());
+        let gl = match self.gl.as_mut() {
+            Some(g) => Some(g),
+            None => self.encoder.as_mut().and_then(|e| e.gl()),
+        };
+        if changed {
+            self.live_seen = generation;
+            if let Some(mut old) = self.live_feed.take() {
+                old.stop();
+                self.live_retired.push(old);
+            }
+            if let Some(req) = self.live_slot.request() {
+                match gl.as_deref() {
+                    Some(g) => {
+                        let kinds = extra_kinds(self.kind, &self.caps, self.codec);
+                        self.live_feed = Some(crate::live_encoder::Feed::start(g, req, kinds, self.codec));
+                    }
+                    None => crate::live_encoder::unavailable(&req, tr("The live's own encoder needs the GPU")),
+                }
+            }
+        }
+        let Some(gl) = gl else { return };
+        // feeds whose encoder's thread ended: their textures go now
+        if self.live_retired.iter().any(|f| f.ended()) {
+            let (ended, running): (Vec<_>, Vec<_>) = self.live_retired.drain(..).partition(|f| f.ended());
+            self.live_retired = running;
+            for f in ended {
+                f.finish(gl);
+            }
+        }
+        let Some(feed) = self.live_feed.as_mut() else { return };
+        let (src, crop) = match input {
+            Some(t) => (t, None),
+            None => match gl.frame_texture(frame) {
+                Ok(t) => (t, self.crop),
+                Err(_) => return,
+            },
+        };
+        feed.offer(gl, src, crop, pts);
+    }
+
     fn fail(&mut self, e: String) {
         if let Some(tx) = self.opened.take() {
             let _ = tx.send(Err(e.clone()));
@@ -1478,6 +1549,7 @@ impl crate::scene::SceneSink for VideoState {
         }
         if let Some((pts, key)) = self.encode_main(&VideoFrame::Texture(*first), now_ns, !several) {
             self.encode_extras(canvases, pts, key);
+            self.feed_live(&VideoFrame::Texture(*first), pts);
         }
     }
 }
@@ -1553,7 +1625,9 @@ impl VideoSink for VideoState {
                 }
             }
         }
-        let _ = self.encode_main(frame, received_ns, true);
+        if let Some((pts, _)) = self.encode_main(frame, received_ns, true) {
+            self.feed_live(frame, pts);
+        }
         None
     }
 
@@ -2752,6 +2826,8 @@ impl Recorder {
         let (codec, fps, bitrate_kbps) = (options.codec, options.fps, options.bitrate_kbps);
         let (vmux, vcounters, verror, vpauses) = (mux_tx.clone(), counters.clone(), error.clone(), pauses.clone());
         let canvas = options.scene.as_ref().map_or((0, 0), |sc| (sc.width, sc.height));
+        let live_feed = Arc::new(crate::live_encoder::FeedSlot::default());
+        let vlive_feed = live_feed.clone();
         let make_state = move |gl: Option<GlContext>| VideoState {
             extras: extras
                 .into_iter()
@@ -2791,6 +2867,10 @@ impl Recorder {
             pauses: vpauses,
             after_pause: false,
             rate: cast_core::rate::Rate::new(fps),
+            live_slot: vlive_feed,
+            live_seen: 0,
+            live_feed: None,
+            live_retired: Vec::new(),
         };
         let lost = crate::scene::LostSources::new(options.on_lost.clone());
         let video = match options.scene.clone() {
@@ -2906,6 +2986,7 @@ impl Recorder {
             iso_names: targets.iter().map(|(_, n)| tr(n).to_string()).collect(),
             live: Mutex::new(None),
             live_sound,
+            live_feed,
             lost,
             format_files,
             format_counters,
@@ -3002,7 +3083,9 @@ impl Recorder {
 impl View {
     /// Starts the live: what is recorded also goes to `dests` (RTMP), as it is made. H.264 only (what RTMP carries).
     /// Never waits (the writer is handed the tap without waiting; the destinations connect on threads of their own).
-    pub fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
+    /// With `governor`, the live has its own encoder at the rung the quality governor chooses ([`crate::governor`]);
+    /// without, it carries the recording's own video.
+    pub fn live_start(&self, dests: Vec<crate::live::Destination>, governor: Option<crate::governor::GovernorAsk>) -> Result<(), String> {
         if self.options.codec != VideoCodec::H264 {
             return Err(tr("The live needs a recording in H.264").into());
         }
@@ -3012,7 +3095,12 @@ impl View {
         }
         let (video_pool, recycle_video) = Pool::new(256 << 10);
         let (sound_pool, recycle_sound) = Pool::new(FRAME_SAMPLES * 2);
-        let live = crate::live::Live::start(dests, self.audio_tracks as usize, recycle_video.clone(), recycle_sound.clone())?;
+        let gov = governor.map(|ask| {
+            let rungs = crate::governor::live_ladder(self.size, self.options.fps, self.options.bitrate_kbps, &ask);
+            crate::live_encoder::GovShared::new(rungs)
+        });
+        let mut live =
+            crate::live::Live::start_governed(dests, self.audio_tracks as usize, recycle_video.clone(), recycle_sound.clone(), gov.clone())?;
         *lock(&self.live_sound) = Some(LiveSoundTap { tx: live.tap(), pool: sound_pool, recycle: recycle_sound });
         let tap = LiveTap { tx: live.tap(), pool: video_pool, recycle: recycle_video, fps: self.options.fps, kbps: self.options.bitrate_kbps };
         // never a wait on the writer here: a writer that is behind says try again
@@ -3021,8 +3109,17 @@ impl View {
             live.stop();
             return Err(e);
         }
+        // the capture's thread starts the live's own encoder at its next frame
+        if let Some(gov) = gov {
+            live.set_feed(self.live_feed.clone(), Arc::new(crate::live_encoder::FeedRequest { gov, tap: live.tap() }));
+        }
         *slot = Some(live);
         Ok(())
+    }
+
+    /// The quality governor's state, when the live has one.
+    pub fn live_governor(&self) -> Option<serde_json::Value> {
+        lock(&self.live).as_ref().and_then(|l| l.governor())
     }
 
     /// Ends the live (the recording goes on); what each destination did.
@@ -3333,6 +3430,10 @@ mod tests {
             pauses,
             after_pause: false,
             rate: cast_core::rate::Rate::new(30),
+            live_slot: Arc::default(),
+            live_seen: 0,
+            live_feed: None,
+            live_retired: Vec::new(),
         };
         (st, rx)
     }

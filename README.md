@@ -458,7 +458,8 @@ canvas de 1920 × 1080; uma **coleção** é o conjunto de cenas entre as quais 
 ## Transmissão, legendas e Diretor
 
 - **Transmissão** (página Transmissão, `live.*` no serviço): a gravação vai também para os destinos ligados (YouTube,
-  Twitch e outros por RTMPS, ou um servidor RTMP), sem codificar de novo; acaba com a gravação. Começar a transmitir é
+  Twitch e outros por RTMPS, ou um servidor RTMP) — com o encoder próprio da live sob o governador de qualidade, ou,
+  com ele desligado, o próprio vídeo da gravação, sem codificar de novo; acaba com a gravação. Começar a transmitir é
   decisão da pessoa: sob `consent = "ask"` só a janela registrada pode (`live.start`). A janela pergunta pela
   transmissão que ela começou a cada segundo; se para de perguntar por 15 s (travou) ou fecha, o serviço encerra essa
   transmissão e diz por quê (`live.status` traz `ended`, o terminal do `kalango-castd` e a janela mostram). Uma
@@ -466,6 +467,49 @@ canvas de 1920 × 1080; uma **coleção** é o conjunto de cenas entre as quais 
   ela fechada quando o serviço roda à parte (o `kalango-castd` iniciado no terminal ou pelo sistema). Se foi a janela
   que iniciou o serviço, fechá-la encerra o serviço, e com ele a gravação e a transmissão, de quem quer que sejam. A
   chave nunca vai para registros nem mensagens.
+- **Teste de banda** ("Testar banda" na página Transmissão, `live.test` no serviço): mede quanto a conexão leva até
+  cada destino ligado, todos ao mesmo tempo (é assim que a live os divide), por 6 s, sem gravação e sem a tela: cada
+  destino recebe uma publicação curta de uma imagem de teste sintética (macroblocos `I_PCM` de H.264, que qualquer
+  decodificador lê e cujo tamanho é fixo; nenhum encoder é aberto), sem som. O que conta é o que o servidor confirmou
+  ter recebido (`tcpi_bytes_acked` do `TCP_INFO` do kernel), não o que foi escrito no socket, descontado o começo do
+  TCP (o primeiro quarto, no mínimo 1 s); "estável" quando a taxa de cada meio segundo varia menos de um quinto em
+  torno da média; "pelo menos" quando o teste chegou ao teto dele (60 Mbit/s). A Twitch tem um modo de teste
+  (`?bandwidthtest=true` na chave: nada é mostrado); as outras plataformas recebem a publicação de teste, e a página
+  diz isso, pelo nome, antes do resultado — uma transmissão configurada para entrar no ar sozinha ao receber sinal a
+  mostra. A sugestão é ¾ da parte de cada destino menos o som e o protocolo (160 kbit/s), em passos de 100 kbit/s;
+  "Usar … na live" a guarda como taxa máxima do governador. Nunca roda com uma live no ar (dividiria a conexão), um
+  teste por vez, e só a janela da pessoa pede (qualquer conexão do próprio processo dela, verificada pelo kernel: o
+  teste leva segundos e não ocupa a conexão por onde chegam as perguntas de consentimento). Fechar o serviço encerra
+  um teste na hora (um envio preso numa conexão lenta é cortado).
+- **Governador de qualidade** (chave "Automático", ligada por padrão; a escolha fica em `transmissao-ajustes.json`,
+  privado como os destinos): com ele a live tem um encoder próprio — NVENC (ou o da gravação, ou o OpenH264) numa
+  thread própria, com um contexto de GL que compartilha as texturas da captura. A thread da captura só faz uma cópia
+  na GPU (blit) do quadro que a gravação acabou de codificar para uma textura livre de um anel de três, e uma cerca
+  (fence); sem textura livre, a cópia não é feita: nada na captura espera pela live. O encoder da live codifica a
+  degrau escolhido e entrega ao hub da live. A escada começa na imagem da gravação (até 1920 × 1080) à taxa pedida
+  ("Usar … na live") ou à da gravação (até 6 Mbit/s): primeiro 70 % e 50 % da taxa, depois menos quadros por segundo
+  (no perfil Gamer, menos linhas primeiro), depois os dois, depois uma imagem menor ainda e, por último, 360p a 15
+  quadros com um décimo da taxa; no último degrau com a conexão ainda curta, a página avisa que a live perde quadros
+  (e a gravação não). Quem decide olha os
+  destinos 4 vezes por segundo: o que espera para sair (a mídia na fila do destino mais os bytes não enviados do
+  socket, que fica pequeno com `TCP_NOTSENT_LOWAT` de 128 KiB), quadros perdidos e o que saiu por segundo. Desce
+  quando a espera passa de 600 ms (ou de 300 ms crescendo), ou se perdeu quadro: direto para o degrau que cabe em
+  85 % do que a conexão levou, e a mídia já na fila é descartada (o próximo quadro é chave: a latência volta na hora).
+  Sobe um degrau por vez depois de 10 s de conexão boa; um degrau que não se segurou espera o dobro na próxima vez
+  (até 2 min; esquecido depois de 3 min). A taxa, os quadros por segundo e o tamanho mudam no mesmo
+  encoder (`nvEncReconfigureEncoder`), e um tamanho novo manda o cabeçalho AVC novo no meio da conexão, como o FLV
+  prevê (o `ffmpeg` recebe e decodifica as duas resoluções; nenhuma plataforma de verdade foi testada). Se o encoder da live não pode rodar
+  (sem GPU, sem sessão), a live segue com o vídeo da própria gravação e a página diz por quê. A gravação nunca é
+  tocada: tem o encoder e o arquivo dela. Desligado, a live leva o vídeo da gravação (um encoder só), como antes.
+  Medido (`cargo test -p cast-engine --test bandwidth --test governor`, um `ffmpeg -listen` local atrás de um proxy
+  que limita a banda): o teste de banda mede 3974 kbit/s num enlace de 4000; com o enlace caindo de 10 para
+  1,5 Mbit/s o governador desce em cerca de 1 s sem reconectar, e sobe um degrau a cada 10 s de conexão boa; na GPU (uma
+  cena 1920 × 1080 com NVENC) o enlace a 700 kbit/s leva a live a uma imagem menor em 2 a 3 s e o `ffmpeg` decodifica as duas
+  resoluções sem erro. O que a live custa à gravação (`cargo test -p cast-engine --test governor -- --ignored measure`:
+  1080p60, a máquina carregada, cada caso em turnos com a gravação sozinha): quadros que passam do tempo de um quadro,
+  1,7 % sem live, 1,7 % com ela no ar, 1,5 % enquanto muda de tamanho. **Começar a live atrasa uns 3 quadros da
+  gravação, uma vez**: abrir um encoder segura o driver da GPU para todos, mesmo em outra thread; por isso ele é aberto
+  só ali (reabri-lo a cada mudança de tamanho, como era antes, atrasava uns 2 quadros por mudança).
 - **Legendas ao vivo** (página Legendas): só com a chave ligada o microfone é lido; cada 4 s de fala vira uma legenda
   na tela (e queimada no vídeo antes disso, quando o modelo acompanha: veja "Cenas") e, durante uma gravação, uma deixa de `<arquivo>.vtt` ao lado dela (nunca troca um `.vtt` de outro programa;
   se não puder salvar, a página diz por quê). O começo e o fim da gravação também: o pedaço que cruza o começo, uma

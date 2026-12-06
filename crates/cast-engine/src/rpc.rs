@@ -809,9 +809,14 @@ pub trait Live: Send + Sync {
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         Err(tr("This recording has no replay buffer").into())
     }
-    /// The live: what is recorded also goes to these destinations.
-    fn live_start(&self, _dests: Vec<crate::live::Destination>) -> Result<(), String> {
+    /// The live: what is recorded also goes to these destinations (with its own encoder under the quality governor when
+    /// `governor` is given).
+    fn live_start(&self, _dests: Vec<crate::live::Destination>, _governor: Option<crate::governor::GovernorAsk>) -> Result<(), String> {
         Err(tr("This recording cannot go live").into())
+    }
+    /// The live's quality governor: its ladder, rung and changes (None without one).
+    fn live_governor(&self) -> Option<Value> {
+        None
     }
     fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
         Err(tr("The live is not on").into())
@@ -873,8 +878,11 @@ impl Live for crate::recorder::View {
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         crate::recorder::View::replay_snapshot(self)
     }
-    fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
-        crate::recorder::View::live_start(self, dests)
+    fn live_start(&self, dests: Vec<crate::live::Destination>, governor: Option<crate::governor::GovernorAsk>) -> Result<(), String> {
+        crate::recorder::View::live_start(self, dests, governor)
+    }
+    fn live_governor(&self) -> Option<Value> {
+        crate::recorder::View::live_governor(self)
     }
     fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
         crate::recorder::View::live_stop(self)
@@ -1278,6 +1286,8 @@ struct Core {
     live_by_app: AtomicBool,
     /// A watcher of the live is running.
     watching: AtomicBool,
+    /// The bandwidth test under way, if one is (its stop: the daemon's end sets it); one at a time.
+    bandwidth: Mutex<Option<Arc<AtomicBool>>>,
     /// Held while a live starts and while its watcher decides to end (never the daemon's lock: the live is asked with no
     /// lock of the daemon held): a live started as the watcher ends is watched all the same.
     live_turn: Mutex<()>,
@@ -1359,6 +1369,7 @@ impl Default for Core {
             live_ended: Mutex::new(None),
             live_by_app: AtomicBool::new(false),
             watching: AtomicBool::new(false),
+            bandwidth: Mutex::new(None),
             #[cfg(test)]
             watch_exit: Mutex::new(None),
             changed: std::sync::Condvar::new(),
@@ -2583,6 +2594,24 @@ const MAX_NAME_CHARS: usize = 256;
 const MAX_PATH_CHARS: usize = 4096;
 /// How much of any one field the approval text shows; the rest is counted, not shown.
 const SHOW_CHARS: usize = 200;
+
+/// The destinations of `live.start` and `live.test`: a list of `{name, url, key}`, 1 to [`MAX_DESTINATIONS`].
+fn destinations(params: &Value) -> Result<Vec<crate::live::Destination>, RpcError> {
+    let bad = || (-32602, tr("destinations: expected a list of {name, url, key}").to_string());
+    let list = params.get("destinations").and_then(Value::as_array).ok_or_else(bad)?;
+    if list.is_empty() || list.len() > MAX_DESTINATIONS {
+        return Err(bad());
+    }
+    let mut dests = Vec::new();
+    for d in list {
+        let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_string).ok_or_else(bad);
+        let (name, url, key) = (text("name")?, text("url")?, text("key")?);
+        plain_max("name", &name, 60)?;
+        plain_max("url", &url, 1024)?;
+        dests.push(crate::live::Destination { name, url, key });
+    }
+    Ok(dests)
+}
 
 fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
     if s.chars().nth(max).is_some() {
@@ -4309,30 +4338,61 @@ impl Daemon {
                 // sending the screen off this computer is a decision like capturing again: only the app the person uses
                 // (or, under Allow, any client of theirs)
                 self.may_resume(ctx)?;
-                let bad = || (-32602, tr("destinations: expected a list of {name, url, key}").to_string());
-                let list = params.get("destinations").and_then(Value::as_array).ok_or_else(bad)?;
-                if list.is_empty() || list.len() > MAX_DESTINATIONS {
-                    return Err(bad());
-                }
-                let mut dests = Vec::new();
-                for d in list {
-                    let text = |k: &str| d.get(k).and_then(Value::as_str).map(str::to_string).ok_or_else(bad);
-                    let (name, url, key) = (text("name")?, text("url")?, text("key")?);
-                    plain_max("name", &name, 60)?;
-                    plain_max("url", &url, 1024)?;
-                    dests.push(crate::live::Destination { name, url, key });
-                }
+                let dests = destinations(params)?;
+                // the quality governor (the live's own encoder), when asked: {"kbps": top rate or 0, "keep": "sharpness" | "smoothness"}
+                let governor: Option<crate::governor::GovernorAsk> = match params.get("governor") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+                    Some(Value::Bool(true)) => Some(crate::governor::GovernorAsk::default()),
+                    Some(v) => {
+                        let g: crate::governor::GovernorAsk = param("governor", v)?;
+                        if g.kbps != 0 && !(crate::governor::MIN_KBPS..=51_000).contains(&g.kbps) {
+                            return Err((-32602, "governor.kbps: 300 to 51000".to_string()));
+                        }
+                        Some(g)
+                    }
+                };
                 let by_app = self.is_the_persons_app(ctx);
                 // which recording, with the daemon's lock; its live started without it (the live's turn held: a watcher
                 // ending right now is off before, or sees this live)
                 let live = self.running_now()?;
                 let _turn = lock(&self.core.live_turn);
-                live.live_start(dests).map_err(app)?;
+                live.live_start(dests, governor).map_err(app)?;
                 *lock(&self.core.live_seen) = Some(Instant::now());
                 *lock(&self.core.live_ended) = None;
                 self.core.live_by_app.store(by_app, Ordering::Release);
                 self.core.watch_live();
                 Ok(json!({"live": live.live_status()}))
+            }
+            "live.test" => {
+                // the test publishes a synthetic picture (never the screen) to the person's destinations: the app the
+                // person uses (any connection of its very process: the test runs for seconds, never on the connection
+                // consent questions come by), or any client under Allow
+                if self.consent != Consent::Allow && !self.is_the_persons_app(ctx) {
+                    return Err((NOT_HANDLER, tr("Only Kalango Cast, open, can test the bandwidth to the destinations").into()));
+                }
+                let dests = destinations(params)?;
+                let seconds = match params.get("seconds") {
+                    None | Some(Value::Null) => crate::bandwidth::DEFAULT_SECONDS,
+                    Some(v) => v.as_f64().filter(|s| (2.0..=30.0).contains(s)).ok_or_else(|| (-32602, "seconds: 2 to 30".to_string()))?,
+                };
+                // a live on the air would share the connection with the test: neither would be right
+                if self.running_now().is_ok_and(|l| l.live_status().iter().any(|d| d.state != "stopped")) {
+                    return Err(app(tr("End the live first: the test would share its connection").into()));
+                }
+                let stop = Arc::new(AtomicBool::new(false));
+                {
+                    let mut busy = lock(&self.core.bandwidth);
+                    if busy.is_some() {
+                        return Err(app(tr("A bandwidth test is already running").into()));
+                    }
+                    if self.core.shutting_down.load(Ordering::Acquire) {
+                        return Err(app(tr("The service is shutting down").into()));
+                    }
+                    *busy = Some(stop.clone());
+                }
+                let report = crate::bandwidth::run(&dests, crate::bandwidth::Options { seconds, ..Default::default() }, &stop);
+                *lock(&self.core.bandwidth) = None;
+                Ok(serde_json::to_value(report).unwrap_or(Value::Null))
             }
             "live.stop" => {
                 let live = self.running_now()?;
@@ -4347,8 +4407,8 @@ impl Daemon {
                 }
                 let ended = lock(&self.core.live_ended).clone();
                 match self.running_now() {
-                    Ok(live) => Ok(json!({"live": live.live_status(), "ended": ended})),
-                    Err(_) => Ok(json!({"live": [], "ended": ended})),
+                    Ok(live) => Ok(json!({"live": live.live_status(), "ended": ended, "governor": live.live_governor()})),
+                    Err(_) => Ok(json!({"live": [], "ended": ended, "governor": null})),
                 }
             }
             "scene.switch" => {
@@ -4669,6 +4729,10 @@ impl Daemon {
     /// [`SHUTDOWN_WAIT`]), so the file it opened is closed, or removed when empty, before the process goes.
     pub fn shutdown(&self) {
         self.core.stop_preview();
+        // a bandwidth test under way ends at once (its connections are closed by its own threads)
+        if let Some(stop) = lock(&self.core.bandwidth).as_ref() {
+            stop.store(true, Ordering::Release);
+        }
         let rec = {
             let mut slot = self.core.slot.lock();
             self.core.shutting_down.store(true, Ordering::Release);
@@ -5029,7 +5093,7 @@ mod tests {
             }
             Ok(())
         }
-        fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
+        fn live_start(&self, dests: Vec<crate::live::Destination>, _governor: Option<crate::governor::GovernorAsk>) -> Result<(), String> {
             self.touch_unless_quiet();
             self.live_on.store(true, Ordering::SeqCst);
             self.lives.lock().unwrap().extend(dests.into_iter().map(|d| (d.name, d.url, d.key)));
@@ -5204,6 +5268,39 @@ mod tests {
         assert!(lives.lock().unwrap().is_empty(), "nothing reached the recording");
         assert!(call_from(&d, &ui, "live.start", dest)["result"].is_object());
         assert_eq!(*lives.lock().unwrap(), vec![("YouTube".to_string(), "rtmp://a.example/live2".to_string(), "k-123".to_string())]);
+    }
+
+    /// The bandwidth test publishes to the person's destinations: only the app the person uses asks it (any client under
+    /// Allow), never while a live is on the air (they would share the connection), its parameters checked; a
+    /// destination nobody listens at says so in the report. The governor's ask is checked as `live.start` takes it.
+    #[test]
+    fn only_the_persons_app_tests_the_bandwidth_and_never_during_a_live() {
+        let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
+        let (ui, _ui_in) = conn(1, my_uid());
+        let (other, _other_in) = conn(2, my_uid());
+        let nobody = json!({"destinations": [{"name": "Ninguém", "url": "rtmp://127.0.0.1:1/live", "key": "k-123"}], "seconds": 2});
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        assert_eq!(call_from(&d, &other, "live.test", nobody.clone())["error"]["code"], NOT_HANDLER, "another program may not");
+        assert_eq!(call(&d, "live.test", nobody.clone())["error"]["code"], NOT_HANDLER, "nor without a connection");
+        for bad in [json!({}), json!({"destinations": []}), json!({"destinations": nobody["destinations"], "seconds": 600})] {
+            assert_eq!(call_from(&d, &ui, "live.test", bad.clone())["error"]["code"], -32602, "{bad}");
+        }
+        let r = call_from(&d, &ui, "live.test", nobody.clone());
+        let one = &r["result"]["destinations"][0];
+        assert_eq!(one["name"], "Ninguém");
+        assert!(one["error"].is_string() && one["kbps"] == 0, "{r}");
+        assert!(!r.to_string().contains("k-123"), "the key never comes back: {r}");
+        // a live on the air: no test
+        let rec = Box::new(Fake { path: "/home/me/Videos/b.mp4".into(), ..Fake::default() }) as Box<dyn Running>;
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
+        let dest = json!({"destinations": nobody["destinations"], "governor": {"kbps": 4500, "keep": "smoothness"}});
+        assert!(call_from(&d, &ui, "live.start", dest)["result"].is_object());
+        let busy = call_from(&d, &ui, "live.test", nobody.clone());
+        assert_eq!(busy["error"]["message"], tr("End the live first: the test would share its connection"), "{busy}");
+        for bad in [json!({"kbps": 10}), json!({"keep": "sideways"}), json!("yes")] {
+            let r = call_from(&d, &ui, "live.start", json!({"destinations": nobody["destinations"], "governor": bad}));
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+        }
     }
 
     #[test]

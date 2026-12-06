@@ -823,7 +823,11 @@ mod tests {
         fn status(&self) -> cast_engine::stats::Status {
             cast_engine::stats::Status { recording: true, ..Default::default() }
         }
-        fn live_start(&self, _dests: Vec<cast_engine::live::Destination>) -> Result<(), String> {
+        fn live_start(
+            &self,
+            _dests: Vec<cast_engine::live::Destination>,
+            _governor: Option<cast_engine::governor::GovernorAsk>,
+        ) -> Result<(), String> {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
