@@ -177,6 +177,42 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   "outro pedido de gravação foi permitido e vai começar" (a mesma resposta qualquer que seja o pedido), até o
   programa que pediu começar ou a aprovação vencer; só o próprio programa que pediu pode trocá-lo, com
   `consent_superseded`.
+- **Por quanto tempo (feito)**: o diálogo mostra só as opções que valem para quem pede, nunca um botão que não faz
+  nada. O serviço diz quais em `facts.scopes` e, se nenhuma além de "Só agora", por quê (`facts.grant_note`):
+  - **"Sempre para este app"** só existe para a **própria janela do Kalango Cast**, reconhecida como o serviço já a
+    reconhece (o app que o iniciou pelo par de sockets com o segredo, ou o tratador registrado com ele), nunca por
+    caminho ou hash de executável; e vale **só para gravações que a pessoa começa à mão na janela** (um clique ou
+    tecla de verdade no Gravar, ou o atalho: o `record.start` dela leva `by_hand: true`, levado por aquele início e
+    nenhum outro). O que a janela repassa de outro lugar (obs-websocket, um script, um agente, um pedido feito de
+    novo) pergunta sempre. Fica em `$XDG_CONFIG_HOME/kalango/cast-grants` (0600, pasta 0700, formato v2, só a linha
+    exata da janela; outra linha, tipo desconhecido, chave a mais, outro formato, arquivo aberto a outros ou link
+    não concedem nada). **O que isso protege e o que não**: um programa da pessoa pode escrever esse arquivo (é dela);
+    o máximo que ganha é pular o diálogo de um clique que a própria pessoa deu no Gravar.
+  - **"Esta sessão"**: para a janela (só para gravações começadas à mão nela, até o serviço parar), e para outro
+    programa **só o processo que pediu** (pid e início, conferidos pelo pidfd): acaba quando esse processo acaba (some
+    da lista) ou quando o serviço acaba; outra execução do mesmo programa pergunta de novo. E só onde o sistema não
+    deixa outro programa da pessoa mudar aquele processo: Yama `ptrace_scope` 2 ou 3. Com 1 (o padrão do Ubuntu), o
+    programa que o iniciou (ou qualquer ancestral dele) ainda pode rastreá-lo ou escrever na memória dele
+    (`/proc/<pid>/mem`), e esse pode ser justamente quem quer gravar; com 0, ou sem Yama, qualquer programa da pessoa
+    pode. Então, **num Ubuntu padrão, outro programa só recebe "Só agora"**. Um processo que se esconde (não
+    "dumpable") estaria a salvo disso, mas o serviço também não vê o executável dele, e não dá para dizer à pessoa
+    quem é: só agora também.
+  - **Defesa em profundidade** (não é o que dá a segurança; nenhuma lista fica completa): mesmo com `ptrace_scope` 2,
+    quem roda código de outros (shells, intérpretes, awk, editores, depuradores, o carregador rodado à mão, gjs, mono,
+    wine…), apps de Electron/Chromium, um processo iniciado com variáveis que põem código (`LD_*`, `GCONV_PATH`,
+    `NODE_*`, `PYTHON*`, plugins de GTK/Qt/GStreamer/ALSA/LADSPA/LV2/PipeWire…) ou com opções que carregam código
+    (`--gtk-module`, `-platformpluginpath`, `--load-extension`, `--inspect`…), e um processo rastreado (`TracerPid`)
+    só recebem "Só agora"; isso é conferido também a cada vez que a permissão seria usada.
+  - O que é permitido assim começa **exatamente como pedido** (fonte, microfone, som do computador), cobre **no máximo
+    o que foi permitido** (um pedido que acrescenta o microfone ou o som pergunta), mostra o indicador como qualquer
+    gravação, e é avisado: `consent_auto_approved` (quem e o escopo, nunca um segredo) à janela, que diz "Gravação
+    permitida sem perguntar", e uma linha no terminal do serviço.
+  - **Remover**: a página Controle lista em "Permitidos a gravar sem perguntar" o que existe (a janela, sempre ou
+    nesta sessão; cada processo nesta sessão) com "Remover", que vale na hora (`consent.grants`, `consent.revoke`; só
+    quem pode decidir). Remover não para uma gravação que já começou.
+  - **O que nenhuma permissão protege**: um programa da pessoa que já pode rastrear ou escrever na memória de um
+    processo permitido (por exemplo, como root, ou onde o `ptrace_scope` deixa) faz esse processo gravar; e um
+    programa que fale com o serviço com o segredo da janela é a janela.
 - **Indicador**: o daemon avisa início, fim e falha da gravação ao `Hook` (impresso no terminal do `kalango-castd`)
   e à janela registrada. O motivo de uma falha do sistema é dito em palavras ("o disco está cheio", "o disco falhou ao ler ou gravar…"),
   nunca como "os error N": no que o serviço responde e avisa, no `kalango-cast` e na janela (as menos comuns, nas
@@ -401,7 +437,8 @@ memória) e `request_id` (o pedido em espera, perguntado de novo); um campo de t
 perdidos, codificador, latência, taxa de bits, CPU, GPU, pausa, o que capta; e `finishing`, o que está terminando no
 disco), `record.stop`, `record.pause` e
 `record.resume`, `record.mark` (`label`: um marcador no arquivo de marcadores ao lado), `record.replay` (salva os
-últimos `replay_s` segundos como um clipe), e o consentimento: `consent.approve` e `consent.deny` (`token`),
+últimos `replay_s` segundos como um clipe), e o consentimento: `consent.approve` (`token`, e `scope`: `once`,
+`session` ou `always`, como `facts.scopes` diz) e `consent.deny` (`token`), `consent.grants` e `consent.revoke` (`key`),
 `consent.cancel` (quem perguntou retira o pedido) e `consent.handler.register` (para a janela; veja "Privacidade e
 consentimento"). Pausar, marcar, salvar replay e parar uma gravação só valem para o programa que a iniciou (ou um
 processo seguinte do mesmo executável, quando não foi a janela) e para a janela; retomar, só para a janela (sem janela, ninguém retoma); qualquer

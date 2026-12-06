@@ -295,6 +295,19 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
                     iso_audio: p["facts"]["iso_audio"].as_str().unwrap_or_default().to_string(),
                     replay: p["facts"]["replay"].as_str().unwrap_or_default().to_string(),
                     window: p["facts"]["window"].as_bool().unwrap_or(false),
+                    scopes: p["facts"]["scopes"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|s| match s.as_str()? {
+                                    "session" => Some(crate::model::Scope::Session),
+                                    "always" => Some(crate::model::Scope::Always),
+                                    _ => None,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    grant_note: p["facts"]["grant_note"].as_str().unwrap_or_default().to_string(),
                 }),
                 token: p["token"].as_str()?.to_string(),
                 received: now,
@@ -313,6 +326,10 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
             "replay_saved" => {
                 Some(Msg::ClipEnded { id: p["id"].as_u64(), path: p["path"].as_str()?.to_string(), said: Ok(p["duration_s"].as_f64()) })
             }
+            "consent_auto_approved" => Some(Msg::AutoApproved {
+                program: p["program"].as_str().unwrap_or_default().to_string(),
+                scope: p["scope"].as_str().unwrap_or_default().to_string(),
+            }),
             "replay_failed" => Some(Msg::ClipEnded {
                 id: p["id"].as_u64(),
                 path: p["path"].as_str()?.to_string(),
@@ -336,6 +353,8 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
             Ok(v) => crate::model::stopped(&v),
             Err(e) => Msg::StopFailed(e.message()),
         }),
+        GRANTS_ID => Some(Msg::GrantsListed(parse_reply(line).map(|v| grant_rows(&v)).map_err(|e| e.message()))),
+        REVOKE_ID => Some(Msg::Revoked(parse_reply(line).map(|_| ()).map_err(|e| e.message()))),
         _ => None,
     }
 }
@@ -348,6 +367,29 @@ const APPROVE_ID: u64 = 2;
 const DENY_ID: u64 = 3;
 const RESUME_ID: u64 = 4;
 const STOP_ID: u64 = 5;
+const GRANTS_ID: u64 = 6;
+const REVOKE_ID: u64 = 7;
+
+/// The programs allowed for longer, from the service's `consent.grants` answer.
+pub fn grant_rows(v: &Value) -> Vec<crate::model::GrantRow> {
+    let empty = Vec::new();
+    v["grants"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter_map(|g| {
+            Some(crate::model::GrantRow {
+                key: g["key"].as_str()?.to_string(),
+                scope: g["scope"].as_str()?.to_string(),
+                window: g["who"] == "window",
+                pid: g["who"]["pid"].as_u64().and_then(|p| u32::try_from(p).ok()),
+                path: g["who"]["path"].as_str().unwrap_or_default().to_string(),
+                mic: g["mic"].as_bool().unwrap_or(false),
+                sound: g["sound"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
 
 /// The registered connection: approvals and denials go out on it (the daemon accepts them from it only).
 #[derive(Clone)]
@@ -368,6 +410,21 @@ impl EventLink {
 
     pub fn approve(&self, token: &str) -> Result<(), String> {
         self.send(APPROVE_ID, "consent.approve", token)
+    }
+
+    /// Approves, and asks the service to allow that program for longer (`scope`: "session" or "always").
+    pub fn approve_for(&self, token: &str, scope: crate::model::Scope) -> Result<(), String> {
+        self.send_params(APPROVE_ID, "consent.approve", json!({"token": token, "scope": scope.word()}))
+    }
+
+    /// Asks for the programs allowed for longer; the answer comes back as [`Msg::GrantsListed`].
+    pub fn list_grants(&self) -> Result<(), String> {
+        self.send_params(GRANTS_ID, "consent.grants", json!({}))
+    }
+
+    /// Removes a grant; the answer comes back as [`Msg::Revoked`].
+    pub fn revoke(&self, key: &str) -> Result<(), String> {
+        self.send_params(REVOKE_ID, "consent.revoke", json!({"key": key}))
     }
 
     pub fn deny(&self, token: &str) -> Result<(), String> {
@@ -814,5 +871,35 @@ mod tests {
         link.approve(&req.token).unwrap();
         assert!(matches!(rx.recv_blocking().unwrap(), Msg::ApproveFailed(_)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The service's words for the grants: what a request may be allowed for, the list, and a recording allowed without
+    /// asking.
+    #[test]
+    fn the_grants_words_are_read() {
+        let now = Instant::now();
+        let ev = |facts: Value| {
+            json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "consent_requested", "request_id": "r", "what": "w", "token": "t", "ttl_s": 120, "facts": facts}})
+                .to_string()
+        };
+        let facts_of = |line: String| match event_to_msg(&line, now) {
+            Some(Msg::ConsentRequested(r)) => r.facts.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let f = facts_of(ev(json!({"program": "p", "scopes": ["session", "always", "forever"], "grant_note": ""})));
+        assert_eq!(f.scopes, vec![crate::model::Scope::Session, crate::model::Scope::Always], "unknown words dropped");
+        let f = facts_of(ev(json!({"program": "p", "grant_note": "why"})));
+        assert!(f.scopes.is_empty() && f.grant_note == "why");
+        let rows = grant_rows(&json!({"grants": [
+            {"key": "always:window", "scope": "always", "who": "window", "mic": true, "sound": false, "since": 1},
+            {"key": "session:process:7:9", "scope": "session", "who": {"pid": 7, "start": 9, "path": "/usr/bin/obs"}, "mic": false, "sound": true, "since": 2},
+            {"scope": "session"}
+        ]}));
+        assert_eq!(rows.len(), 2, "a row without a key is dropped");
+        assert!(rows[0].window && rows[0].pid.is_none());
+        assert_eq!((rows[1].pid, rows[1].path.as_str(), rows[1].window), (Some(7), "/usr/bin/obs", false));
+        let auto =
+            json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "consent_auto_approved", "program": "pid 7 · x", "scope": "session"}});
+        assert!(matches!(event_to_msg(&auto.to_string(), now), Some(Msg::AutoApproved { scope, .. }) if scope == "session"));
     }
 }

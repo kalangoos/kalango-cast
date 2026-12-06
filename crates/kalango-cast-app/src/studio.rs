@@ -1038,6 +1038,28 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let replay_check = gtk::CheckButton::new();
     // the replay card's button and line: the window drives them, F9 presses the button
     let replay = crate::iso::ReplayControls::new();
+    // a start made by hand: a real click or key on Record (never the accessibility bus's "click"), or its shortcut
+    let hand: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> = std::rc::Rc::default();
+    {
+        let press = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_PRIMARY).propagation_phase(gtk::PropagationPhase::Capture).build();
+        let h = hand.clone();
+        press.connect_pressed(move |g, _, x, y| {
+            if g.current_event().is_some() && g.widget().is_some_and(|w| w.contains(x, y)) {
+                h.set(Some(std::time::Instant::now()));
+            }
+        });
+        record_btn.add_controller(press);
+        let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+        let h = hand.clone();
+        keys.connect_key_pressed(move |c, k, _, _| {
+            if matches!(k, gtk::gdk::Key::space | gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) && c.current_event().is_some() {
+                h.set(Some(std::time::Instant::now()));
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        record_btn.add_controller(keys);
+    }
+    let grants = crate::control::GrantsPanel::new();
     let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
     // under each row while a recording runs: whether that recording captures it (the switch is the next recording's)
     let desktop_now = label("", &["t11", "semibold"]);
@@ -1279,6 +1301,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 folder: out_folder.clone(),
                 folder_label: folder_label.clone(),
                 replay: replay.clone(),
+                hand: hand.clone(),
+                grants: grants.clone(),
             });
             stack.add_named(&page_scroll(&page), Some(s.key()));
         } else if s == Section::Audio {
@@ -1421,6 +1445,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         scrim,
         out_folder,
         file_label,
+        hand,
+        grants,
     }
 }
 

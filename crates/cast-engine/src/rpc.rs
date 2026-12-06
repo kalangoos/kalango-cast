@@ -2857,9 +2857,11 @@ impl Daemon {
                     self.core.finish_off(id, rec, Tell::Nobody);
                 }
                 // the consent step decides again, with the lock (what the gate saw may have changed meanwhile)
-                let used = {
+                // (allowed without asking, by what the person allowed for longer: the answer says so too, to who asked)
+                let (used, unasked) = {
                     let _asking = lock(&self.asking);
-                    self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id, exe.as_ref(), &asks)?
+                    let unasked = (self.consent == Consent::Ask).then(|| asks.allowed(&self.grants, shown_id)).flatten();
+                    (self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id, exe.as_ref(), &asks)?, unasked)
                 };
                 // the devices it names, as they are now: one gone since the person allowed it is never replaced by the
                 // default device (the start fails, and the approval stays for a retry)
@@ -2931,7 +2933,11 @@ impl Daemon {
                         if let Some(e) = early_failure {
                             self.core.recording_failed(id, e);
                         }
-                        serde_json::to_value(status).map_err(|e| app(e.to_string()))
+                        let mut v = serde_json::to_value(status).map_err(|e| app(e.to_string()))?;
+                        if let (Some(scope), Some(o)) = (unasked, v.as_object_mut()) {
+                            o.insert("allowed_without_asking".into(), json!(scope.word()));
+                        }
+                        Ok(v)
                     }
                     Err(e) => {
                         *slot = Slot::Idle;

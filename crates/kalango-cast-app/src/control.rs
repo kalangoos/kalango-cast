@@ -166,6 +166,104 @@ pub struct Studio {
     pub folder_label: gtk::Label,
     /// The replay card's button: F9 presses it (the same word as clicking it, in the card and the banner).
     pub replay: crate::iso::ReplayControls,
+    /// When the person last pressed Record by hand: its shortcut says so (a key, never the accessibility bus).
+    pub hand: Rc<std::cell::Cell<Option<std::time::Instant>>>,
+    /// The list of the programs allowed for longer.
+    pub grants: GrantsPanel,
+}
+
+/// The programs the person allowed to record without asking for longer than one request, on the Control page: what
+/// each is, for how long and what it may capture, and "Remove" (at once, by the service).
+#[derive(Clone)]
+pub struct GrantsPanel {
+    pub root: gtk::Box,
+    list: gtk::Box,
+    note: gtk::Label,
+}
+
+impl Default for GrantsPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GrantsPanel {
+    pub fn new() -> Self {
+        let root = vbox(6);
+        root.add_css_class("perf-panel");
+        let list = vbox(0);
+        root.append(&list);
+        let note = wrap(
+            tr("None. Choose \"This session\" or \"Always for this app\" in a recording request to allow it without asking."),
+            &["t11", "muted"],
+        );
+        root.append(&note);
+        GrantsPanel { root, list, note }
+    }
+
+    /// Shows `grants` (or why they could not be had: `problem`), each with "Remove" calling `remove` with its key.
+    pub fn show(&self, grants: &[crate::model::GrantRow], problem: Option<&str>, remove: impl Fn(String) + Clone + 'static) {
+        while let Some(c) = self.list.first_child() {
+            self.list.remove(&c);
+        }
+        for g in grants {
+            let r = hbox(8);
+            r.add_css_class("ctl-row");
+            let text = vbox(2);
+            text.set_hexpand(true);
+            let who = if g.window {
+                tr("Kalango Cast (this window)").to_string()
+            } else {
+                trf("{path} · process {pid}", &[("path", g.path.clone()), ("pid", g.pid.map(|p| p.to_string()).unwrap_or_default())])
+            };
+            let name = label(&who, &["t12", "semibold"]);
+            name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            name.set_xalign(0.0);
+            text.append(&name);
+            let how = match (g.scope.as_str(), g.window) {
+                ("always", _) => tr("Always, for recordings started here by hand"),
+                (_, true) => tr("This session, for recordings started here by hand"),
+                _ => tr("This session, while that process runs"),
+            };
+            let what = match (g.mic, g.sound) {
+                (true, true) => tr("microphone and computer sound"),
+                (true, false) => tr("microphone, no computer sound"),
+                (false, true) => tr("computer sound, no microphone"),
+                (false, false) => tr("no microphone, no computer sound"),
+            };
+            let sub = label(&format!("{how} · {what}"), &["t11", "muted"]);
+            sub.set_xalign(0.0);
+            sub.set_wrap(true);
+            text.append(&sub);
+            r.append(&text);
+            let b = gtk::Button::builder().label(tr("Remove")).css_classes(["after-btn"]).valign(gtk::Align::Center).build();
+            let (remove, key) = (remove.clone(), g.key.clone());
+            b.connect_clicked(move |_| remove(key.clone()));
+            r.append(&b);
+            self.list.append(&r);
+        }
+        match problem {
+            Some(why) => self.note.set_label(&trf("The list could not be had: {why}", &[("why", why.to_string())])),
+            None => {
+                self.note.set_label(tr("None. Choose \"This session\" or \"Always for this app\" in a recording request to allow it without asking."))
+            }
+        }
+        self.note.set_visible(grants.is_empty() || problem.is_some());
+    }
+
+    /// Each row's "Remove" (for the tests), and whether the note (none, or why the list is missing) is shown.
+    #[cfg(test)]
+    pub fn shown(&self) -> (Vec<gtk::Button>, bool) {
+        let mut buttons = Vec::new();
+        let mut c = self.list.first_child();
+        while let Some(row) = c {
+            if let Some(b) = row.last_child().and_then(|w| w.downcast::<gtk::Button>().ok()) {
+                buttons.push(b);
+            }
+            c = row.next_sibling();
+        }
+        (buttons, self.note.is_visible())
+    }
 }
 
 impl Studio {
@@ -219,6 +317,8 @@ fn install_shortcuts(st: &Rc<Studio>) {
             Box::new(move || {
                 let ok = st.record.is_sensitive();
                 if ok {
+                    // a key the person pressed: a start made by hand
+                    st.hand.set(Some(std::time::Instant::now()));
                     st.record.emit_clicked();
                 }
                 ok
@@ -332,6 +432,10 @@ pub fn page(st: Studio) -> gtk::Box {
         tr("With a game in full screen the shortcuts must be the compositor's (niri binds): that integration comes with the system's."),
         &["t11", "muted"],
     ));
+    // what records without asking: the programs allowed for longer, removable at once
+    left.append(&section(tr("Allowed to record without asking")));
+    // (asked of the service again whenever the page is shown: the window does it)
+    left.append(&st.grants.root);
     body.append(&left);
 
     // phone, compatibility, code

@@ -16,7 +16,9 @@ use serde_json::json;
 
 use crate::client::{self, CallError, EventLink};
 use crate::daemon::{self, Service};
-use crate::model::{format_timer, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, RequestFacts, SourceList, StartConfig};
+use crate::model::{
+    format_timer, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, RequestFacts, Scope, SourceList, StartConfig,
+};
 use crate::motion::{self, Spring};
 use crate::style;
 
@@ -108,6 +110,10 @@ pub(crate) struct Widgets {
     /// The replay card's button and line (F9 presses the button).
     pub(crate) replay: crate::iso::ReplayControls,
     pub(crate) file_label: gtk::Label,
+    /// When the person last pressed Record by hand (a real click or key, or its shortcut): what says a start is theirs.
+    pub(crate) hand: Rc<Cell<Option<Instant>>>,
+    /// The Control page's list of the programs allowed for longer.
+    pub(crate) grants: crate::control::GrantsPanel,
 }
 
 struct UiState {
@@ -116,6 +122,8 @@ struct UiState {
     last_config: Option<StartConfig>,
     /// The start's folder may be created (it is the default Videos folder): done off the GTK thread, before the start.
     last_folder_create: bool,
+    /// The list of the programs allowed for longer, as drawn (its version).
+    grants_drawn: Option<u64>,
     dialog: Option<gtk::Window>,
     /// The request the open dialog shows (a different one means a new dialog).
     dialog_request: Option<String>,
@@ -304,6 +312,7 @@ fn build(application: &gtk::Application) {
             rendered_sources: None,
             last_config: None,
             last_folder_create: false,
+            grants_drawn: None,
             dialog: None,
             dialog_request: None,
             dialog_countdown: None,
@@ -362,6 +371,9 @@ impl App {
     fn wire(self: &Rc<Self>) {
         let app = self.clone();
         self.w.record_btn.connect_clicked(move |_| app.on_record_clicked());
+        // the programs allowed for longer, asked of the service whenever the Control page shows them
+        let app = self.clone();
+        self.w.grants.root.connect_map(move |_| app.dispatch(Msg::GrantsWanted));
         let app = self.clone();
         self.w.banner_dismiss.connect_clicked(move |_| app.dispatch(Msg::BannerAction(Instant::now())));
         // the replay card's button (F9 presses it too): the model asks, and says what the service says of the clip
@@ -599,12 +611,17 @@ impl App {
                     let _ = tx.send_blocking(msg);
                 });
             }
-            Effect::StartRecording | Effect::AskAgain(_) => {
+            Effect::StartRecording | Effect::StartRecordingByHand | Effect::AskAgain(_) => {
                 let Some(cfg) = self.st.borrow().last_config.clone() else { return };
                 let mut params = cfg.to_params();
                 // asking again for our held request names it (sent on the socket only): it never makes a new request
                 if let Effect::AskAgain(id) = &effect {
                     params["request_id"] = json!(id);
+                }
+                // the person made this very start by hand (only such a start may use this window's "always"); any other
+                // start, asked again or relayed, never says so
+                if matches!(effect, Effect::StartRecordingByHand) {
+                    params["by_hand"] = json!(true);
                 }
                 let create = self.st.borrow().last_folder_create;
                 let _ = std::thread::Builder::new().name("cast-start".into()).spawn(move || {
@@ -637,6 +654,21 @@ impl App {
             Effect::Approve(token) => {
                 if let Err(e) = self.link.approve(&token) {
                     let _ = tx.send_blocking(Msg::ApproveFailed(e));
+                }
+            }
+            Effect::ApproveFor(token, scope) => {
+                if let Err(e) = self.link.approve_for(&token, scope) {
+                    let _ = tx.send_blocking(Msg::ApproveFailed(e));
+                }
+            }
+            Effect::ListGrants => {
+                if let Err(e) = self.link.list_grants() {
+                    let _ = tx.send_blocking(Msg::GrantsListed(Err(e)));
+                }
+            }
+            Effect::Revoke(key) => {
+                if let Err(e) = self.link.revoke(&key) {
+                    let _ = tx.send_blocking(Msg::Revoked(Err(e)));
                 }
             }
             Effect::Deny(token) => {
@@ -811,7 +843,9 @@ impl App {
                 st.last_config = Some(cfg);
                 st.last_folder_create = create;
                 drop(st);
-                self.dispatch(Msg::StartClicked);
+                // a real press of Record (or its shortcut) a moment ago, taken once: never the accessibility bus's "click"
+                let by_hand = self.w.hand.take().is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                self.dispatch(if by_hand { Msg::StartByHand } else { Msg::StartClicked });
             }
             Err(why) => {
                 // shown as the error banner, like any failed start
@@ -864,8 +898,24 @@ impl App {
         self.render_preview_and_stats();
         self.render_output();
         self.render_dialog();
+        self.render_grants();
         self.render_locks();
         self.kick();
+    }
+
+    /// The Control page's list of the programs allowed for longer, drawn again when it changed: each with what it is,
+    /// for how long and what it may capture, and "Remove" (at once, by the service).
+    fn render_grants(self: &Rc<Self>) {
+        let (version, grants, note) = {
+            let m = self.model.borrow();
+            (m.grants_version, m.grants.clone(), m.grants_note.clone())
+        };
+        if self.st.borrow().grants_drawn == Some(version) {
+            return;
+        }
+        self.st.borrow_mut().grants_drawn = Some(version);
+        let app = self.clone();
+        self.w.grants.show(&grants, note.as_deref(), move |key| app.dispatch(Msg::RevokeGrant(key)));
     }
 
     fn render_indicator(&self) {
@@ -1198,7 +1248,19 @@ impl App {
         // a new showing (its arming starts now); marked new when it comes where another was just taken away
         let new = self.model.borrow_mut().dialog_shown(request_id, Instant::now());
         self.dialog_enter.set(false);
-        let DialogParts { window: dialog, deny, allow, countdown, deny_block, .. } = build_dialog(what, facts, own, new);
+        let DialogParts { window: dialog, deny, allow, countdown, deny_block, scopes, .. } = build_dialog(what, facts, own, new);
+        // "for how long": a real click or key only (another program must not turn "only now" into "always" under the
+        // person's click on Allow), for the request on the screen
+        for (scope, b) in &scopes {
+            let (app, id, scope, all, me) = (self.clone(), request_id.to_string(), *scope, scopes.clone(), b.clone());
+            on_real_choice(b, move || {
+                for (_, o) in &all {
+                    o.remove_css_class("on");
+                }
+                me.add_css_class("on");
+                app.dispatch(Msg::ScopeChosen { request_id: id.clone(), scope });
+            });
+        }
         dialog.set_transient_for(Some(&self.w.window));
         // what the buttons may do comes from the model ("Allow" off for its first second, the default only for our own
         // start), applied now, when the second is over, and on every tick; the answers name the request on the screen
@@ -1393,6 +1455,9 @@ struct DialogParts {
     new_mark: Option<gtk::Label>,
     /// "Deny and do not ask again": for another program's request only.
     deny_block: Option<allow_now::AllowNow>,
+    /// "For how long": only now, and what the service may allow beyond it for who asks (this window: the session and
+    /// always; another program: its session at most; one it cannot be sure of: nothing more).
+    scopes: Vec<(Scope, gtk::Button)>,
 }
 
 /// The consent dialog for a request: who asks; what is captured (the microphone, the computer's sound, the source and the
@@ -1550,22 +1615,44 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
     body.append(&what_scroll);
     let countdown = label("", &["t11", "muted"]);
     body.append(&countdown);
-    // how long: the engine's approval is for this one request
+    // how long: only the options the service gives who asks (never a button that does nothing)
     body.append(&label(tr("For how long"), &["t12", "semibold"]));
     let seg = hbox(2);
     seg.add_css_class("approve-seg");
     seg.set_halign(gtk::Align::Start);
-    for (i, name) in [tr("Only now"), tr("This session"), tr("Always for this app")].into_iter().enumerate() {
-        let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
-        if i == 0 {
+    let offered = facts.map(|f| f.scopes.clone()).unwrap_or_default();
+    let mut scopes = Vec::new();
+    for scope in std::iter::once(Scope::Once).chain(offered) {
+        let (name, tip) = match scope {
+            Scope::Once => (tr("Only now"), tr("This recording only.")),
+            Scope::Session => (
+                tr("This session"),
+                if own {
+                    tr("Until the recording service stops.")
+                } else {
+                    tr("While this program's process runs (and the recording service): another run of it asks again.")
+                },
+            ),
+            Scope::Always => {
+                (tr("Always for this app"), tr("Kalango Cast's own window, for recordings you start here by hand, until you remove it in Control."))
+            }
+        };
+        let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).tooltip_text(tip).build();
+        if scope == Scope::Once {
             b.add_css_class("on");
-        } else {
-            b.set_sensitive(false);
-            b.set_tooltip_text(Some(tr("The recording service approves one request at a time.")));
         }
         seg.append(&b);
+        scopes.push((scope, b));
     }
     body.append(&seg);
+    // why nothing longer is offered, when so (the service's words)
+    if let Some(note) = facts.map(|f| f.grant_note.as_str()).filter(|n| !n.is_empty()) {
+        let l = label(&trf("Only now: {why}.", &[("why", note.to_string())]), &["t11", "muted"]);
+        l.set_wrap(true);
+        l.set_max_width_chars(1);
+        l.set_hexpand(true);
+        body.append(&l);
+    }
     let warn = hbox(10);
     warn.add_css_class("approve-warn");
     let dot = hbox(0);
@@ -1616,7 +1703,7 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
         b
     });
     dialog.set_child(Some(&root));
-    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll, new_mark, deny_block }
+    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll, new_mark, deny_block, scopes }
 }
 
 /// "Allow now": not a button. A button can be pressed through the accessibility bus (AT-SPI's "click" action, which
@@ -1729,6 +1816,29 @@ fn on_real_press(w: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
         }
     });
     w.add_controller(keys);
+}
+
+/// Calls `f` for a real press on the button `b` only (a click on it, or Space/Enter while it has the focus), never for
+/// the accessibility bus's "click". Seen before the button's own handling (a button takes its clicks for itself, so a
+/// gesture of ours behind it would never see the release).
+fn on_real_choice(b: &gtk::Button, f: impl Fn() + 'static) {
+    let f = Rc::new(f);
+    let click = gtk::GestureClick::builder().button(gdk::BUTTON_PRIMARY).propagation_phase(gtk::PropagationPhase::Capture).build();
+    let f2 = f.clone();
+    click.connect_pressed(move |g, n, x, y| {
+        if n == 1 && g.current_event().is_some() && g.widget().is_some_and(|w| w.contains(x, y)) {
+            f2();
+        }
+    });
+    b.add_controller(click);
+    let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+    keys.connect_key_pressed(move |c, k, _, _| {
+        if (k == gdk::Key::space || is_enter(k)) && c.current_event().is_some() {
+            f();
+        }
+        glib::Propagation::Proceed
+    });
+    b.add_controller(keys);
 }
 
 /// Puts the consent dialog's buttons as `keys` says: what can be pressed ("Allow" off for its first second), and Enter
@@ -1891,7 +2001,56 @@ mod tests {
             dialog.destroy();
             // (one test: GTK is started once per process, on one thread)
             the_facts_stay_in_view();
+            the_dialog_offers_only_what_applies();
+            the_grants_list_shows_and_removes();
         });
+    }
+
+    /// "For how long" offers only what the service gives who asks, never a button that does nothing: this window all
+    /// three, another program "only now" and its session, one the service cannot be sure of "only now" (with why).
+    fn the_dialog_offers_only_what_applies() {
+        let offered = |scopes: Vec<Scope>, note: &str, own: bool| {
+            let f = RequestFacts { program: "pid 1 · /usr/bin/x".into(), scopes, grant_note: note.into(), window: own, ..RequestFacts::default() };
+            let parts = build_dialog("x", Some(&f), own, false);
+            assert!(parts.scopes.iter().all(|(_, b)| b.is_sensitive() && b.tooltip_text().is_some()), "no decoy");
+            assert!(parts.scopes.first().is_some_and(|(s, b)| *s == Scope::Once && b.has_css_class("on")), "only now, chosen");
+            let got: Vec<Scope> = parts.scopes.iter().map(|(s, _)| *s).collect();
+            parts.window.destroy();
+            got
+        };
+        assert_eq!(offered(vec![Scope::Session, Scope::Always], "", true), vec![Scope::Once, Scope::Session, Scope::Always]);
+        assert_eq!(offered(vec![Scope::Session], "", false), vec![Scope::Once, Scope::Session]);
+        assert_eq!(offered(vec![], "it runs other programs", false), vec![Scope::Once]);
+    }
+
+    /// The Control page's list: a row per grant with "Remove" (calling the removal with its key), and the note only when
+    /// there is none or the list could not be had.
+    fn the_grants_list_shows_and_removes() {
+        use crate::model::GrantRow;
+        let panel = crate::control::GrantsPanel::new();
+        let removed = Rc::new(RefCell::new(Vec::new()));
+        let rows = vec![
+            GrantRow { key: "always:window".into(), scope: "always".into(), window: true, pid: None, path: String::new(), mic: true, sound: true },
+            GrantRow {
+                key: "session:process:7:9".into(),
+                scope: "session".into(),
+                window: false,
+                pid: Some(7),
+                path: "/usr/bin/obs".into(),
+                mic: false,
+                sound: true,
+            },
+        ];
+        let r = removed.clone();
+        panel.show(&rows, None, move |k| r.borrow_mut().push(k));
+        let (buttons, note) = panel.shown();
+        assert_eq!((buttons.len(), note), (2, false));
+        buttons[1].emit_clicked();
+        assert_eq!(*removed.borrow(), vec!["session:process:7:9".to_string()]);
+        panel.show(&[], None, |_| {});
+        assert_eq!(panel.shown(), (Vec::new(), true));
+        panel.show(&rows, Some("not the handler"), |_| {});
+        assert!(panel.shown().1, "why it is missing is said");
     }
 
     /// The real consent dialog, laid out and drawn, with the longest request a program can make (the round-4 critic's:
@@ -1909,6 +2068,7 @@ mod tests {
             iso_audio: "um por som, ao lado do arquivo (substituindo os de mesmo nome)".into(),
             replay: format!("os últimos 600 s na memória (não no disco), salvos como clipe só quando pedirem {}", long(100)),
             window: false,
+            ..RequestFacts::default()
         };
         let what = format!(
             "Modo: arquivo novo\nArquivo: {}\nFonte: {}\nSom do computador: {}\nMicrofone: {}\nVídeo: H.264, 60 qps\nPasta: {}",

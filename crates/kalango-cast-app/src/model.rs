@@ -97,6 +97,48 @@ pub struct RequestFacts {
     pub replay: String,
     /// The service says the request came from this window (by the connection's identity): never "another program".
     pub window: bool,
+    /// For how long the service may allow it beyond this request ("this session"; "always" for this window only): the
+    /// dialog offers just these, besides "only now".
+    pub scopes: Vec<Scope>,
+    /// Why it may be allowed only for this request, when so (the service's words).
+    pub grant_note: String,
+}
+
+/// For how long an approval is: this request only, the program for the service's session, or always.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    #[default]
+    Once,
+    Session,
+    Always,
+}
+
+impl Scope {
+    /// Its word for the service.
+    pub fn word(self) -> &'static str {
+        match self {
+            Scope::Once => "once",
+            Scope::Session => "session",
+            Scope::Always => "always",
+        }
+    }
+}
+
+/// A program the person allowed for longer, as the service lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantRow {
+    /// What removes it.
+    pub key: String,
+    /// "session" or "always".
+    pub scope: String,
+    /// Kalango Cast's own window.
+    pub window: bool,
+    /// The program's process (none for the window).
+    pub pid: Option<u32>,
+    /// The program's executable (empty for the window).
+    pub path: String,
+    pub mic: bool,
+    pub sound: bool,
 }
 
 /// Whether the service is there.
@@ -357,6 +399,27 @@ pub enum Msg {
         request_id: String,
         at: Instant,
     },
+    /// Record pressed by hand in this window (a real click or key, or its shortcut): [`Msg::StartClicked`], and the start
+    /// says so (see [`Effect::StartRecordingByHand`]).
+    StartByHand,
+    /// "For how long" chosen on the request whose id this is (the one the dialog showed).
+    ScopeChosen {
+        request_id: String,
+        scope: Scope,
+    },
+    /// The list of the programs allowed for longer is wanted (the page that shows it is on the screen, or it changed).
+    GrantsWanted,
+    /// The service's list (or why it could not be had).
+    GrantsListed(Result<Vec<GrantRow>, String>),
+    /// "Remove" on the grant named this.
+    RevokeGrant(String),
+    /// The service's answer to a removal.
+    Revoked(Result<(), String>),
+    /// The service allowed a recording without asking (a program the person allowed for longer): who, and the scope.
+    AutoApproved {
+        program: String,
+        scope: String,
+    },
     /// "Deny" (or Esc, or closing the dialog) on the request whose id this is (the one the dialog showed).
     Deny(String),
     /// "Deny and do not ask again" on another program's request whose id this is: that program is not asked again
@@ -433,6 +496,9 @@ pub type ClipEnd = (Option<u64>, String, Result<Option<f64>, String>);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     StartRecording,
+    /// The same, for a start the person made by hand in this window (a real click or key on Record, or its shortcut):
+    /// the service is told so, and only such a start may use this window's "always". Carried by this start alone.
+    StartRecordingByHand,
     /// `record.replay`: the answer comes as [`Msg::ClipAnswered`].
     SaveReplay,
     /// Follows a clip being finished on disk through the service's status (its event may not reach this window): its
@@ -445,6 +511,12 @@ pub enum Effect {
     /// daemon's terminal (we are not its consent handler).
     AskAgain(String),
     Approve(String),
+    /// Approve the request whose code this is, and allow its program for longer.
+    ApproveFor(String, Scope),
+    /// Ask the service for the programs allowed for longer (the answer comes as [`Msg::GrantsListed`]).
+    ListGrants,
+    /// Remove the grant named this (the answer comes as [`Msg::Revoked`]).
+    Revoke(String),
     Deny(String),
     /// Deny, and the program that asked is not asked again while the service runs.
     DenyAndBlock(String),
@@ -503,6 +575,14 @@ pub struct Model {
     /// A one-line result of the last action that asks for attention (denied, expired, a problem at the end...), shown
     /// until the next start.
     pub notice: Option<String>,
+    /// "For how long" chosen in the dialog, for the request whose id this is (a new request starts at "only now").
+    pub scope_choice: Option<(String, Scope)>,
+    /// The programs allowed for longer, as the service last listed them.
+    pub grants: Vec<GrantRow>,
+    /// Why the list could not be had, or a removal failed (the service's words).
+    pub grants_note: Option<String>,
+    /// Counts every change of the list (the page draws it again when this changes).
+    pub grants_version: u64,
     /// The last recording's "Saved …": a result that went well, shown as done (never as attention), until the next start
     /// or a notice.
     pub saved: Option<String>,
@@ -564,6 +644,10 @@ impl Default for Model {
             stats: Stats::default(),
             started_at: None,
             notice: None,
+            scope_choice: None,
+            grants: Vec::new(),
+            grants_note: None,
+            grants_version: 0,
             saved: None,
             service_recording: None,
             finishing: Vec::new(),
@@ -802,6 +886,18 @@ impl Model {
         Preview { title: title.to_string(), body }
     }
 
+    /// A start asked for (`by_hand`: the person pressed Record in this window): only when one may start.
+    fn start(&mut self, by_hand: bool) -> Vec<Effect> {
+        if !self.can_start() {
+            return Vec::new();
+        }
+        self.phase = Phase::Starting;
+        self.notice = None;
+        self.saved = None;
+        self.own_request = None;
+        vec![if by_hand { Effect::StartRecordingByHand } else { Effect::StartRecording }]
+    }
+
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
         // the service answered (or is known gone): it is not "silent" any more
         if matches!(
@@ -967,15 +1063,8 @@ impl Model {
                     self.profile = p;
                 }
             }
-            Msg::StartClicked => {
-                if self.can_start() {
-                    self.phase = Phase::Starting;
-                    self.notice = None;
-                    self.saved = None;
-                    self.own_request = None;
-                    return vec![Effect::StartRecording];
-                }
-            }
+            Msg::StartClicked => return self.start(false),
+            Msg::StartByHand => return self.start(true),
             Msg::Started { at, status } => {
                 // (also while waiting: asking again started it, once the person allowed it on the daemon's terminal)
                 if matches!(self.phase, Phase::Starting | Phase::AwaitingConsent) {
@@ -984,7 +1073,16 @@ impl Model {
                     self.own_request = None;
                     self.stats = Stats::from_json(&status);
                     // the sound was asked for and could not start: say so while the video records
-                    self.notice = status["audio_error"].as_str().map(str::to_string);
+                    // (what the service said of this start meanwhile, "allowed without asking", stays said; the answer says it
+                    // too, for the window's own start: its event may come before the window is the service's handler)
+                    let unasked = status["allowed_without_asking"].as_str().map(|scope| {
+                        let how = if scope == "always" { tr("always for this app") } else { tr("this session") };
+                        trf(
+                            "Recording allowed without asking ({how}): {program}",
+                            &[("how", how.to_string()), ("program", tr("Kalango Cast (this window)").to_string())],
+                        )
+                    });
+                    self.notice = status["audio_error"].as_str().map(str::to_string).or(unasked).or(self.notice.take());
                 }
             }
             Msg::StartFailed { code, message, request_id, expires_in } => {
@@ -1070,10 +1168,48 @@ impl Model {
                     let token = req.token.clone();
                     // the person answered what they read: nothing was taken from under their click
                     self.withdrawn_at = None;
+                    // for how long: what was chosen for this very request, and only when the service may allow it so
+                    let scope = self
+                        .scope_choice
+                        .take()
+                        .filter(|(id, _)| *id == req.request_id)
+                        .map(|(_, s)| s)
+                        .filter(|s| req.facts.as_ref().is_some_and(|f| f.scopes.contains(s)))
+                        .unwrap_or_default();
                     // our own start: the same record.start is re-sent when the daemon confirms the approval
                     self.approving = Some(req);
-                    return vec![Effect::Approve(token)];
+                    return vec![if scope == Scope::Once { Effect::Approve(token) } else { Effect::ApproveFor(token, scope) }];
                 }
+            }
+            Msg::ScopeChosen { request_id, scope } => {
+                // only for the request on the screen
+                if self.consent_dialog().is_some_and(|(r, _)| r.request_id == request_id) {
+                    self.scope_choice = Some((request_id, scope));
+                }
+            }
+            Msg::GrantsWanted => return vec![Effect::ListGrants],
+            Msg::GrantsListed(listed) => {
+                match listed {
+                    Ok(list) => {
+                        self.grants = list;
+                        self.grants_note = None;
+                    }
+                    Err(why) => self.grants_note = Some(why),
+                }
+                self.grants_version += 1;
+            }
+            Msg::RevokeGrant(key) => return vec![Effect::Revoke(key)],
+            Msg::Revoked(answer) => {
+                if let Err(why) = answer {
+                    self.grants_note = Some(why);
+                    self.grants_version += 1;
+                }
+                // what the service has now, whatever happened
+                return vec![Effect::ListGrants];
+            }
+            Msg::AutoApproved { program, scope } => {
+                let how = if scope == "always" { tr("always for this app") } else { tr("this session") };
+                self.notice = Some(trf("Recording allowed without asking ({how}): {program}", &[("how", how.to_string()), ("program", program)]));
             }
             Msg::Approved => {
                 if let Some(req) = self.approving.take() {
@@ -2610,5 +2746,90 @@ mod tests {
         assert_eq!(format_timer(0), "00:00");
         assert_eq!(format_timer(75), "01:15");
         assert_eq!(format_timer(3725), "01:02:05");
+    }
+
+    /// "For how long": what the person chose for the request on the screen, and only what the service offers who asks;
+    /// anything else is "only now".
+    #[test]
+    fn the_chosen_scope_is_sent_only_when_the_service_offers_it() {
+        let t = Instant::now();
+        let with = |scopes: Vec<Scope>| {
+            let mut m = ready();
+            let mut r = req("r1", "tk", t);
+            r.facts = Some(RequestFacts { program: "pid 7 · /usr/bin/obs".into(), scopes, ..RequestFacts::default() });
+            m.update(Msg::ConsentRequested(r));
+            m
+        };
+        // another program, offered its session: chosen, sent
+        let mut m = with(vec![Scope::Session]);
+        m.update(Msg::ScopeChosen { request_id: "r1".into(), scope: Scope::Session });
+        assert_eq!(allow_shown(&mut m), vec![Effect::ApproveFor("tk".into(), Scope::Session)]);
+        // "always" it is not offered: only now
+        let mut m = with(vec![Scope::Session]);
+        m.update(Msg::ScopeChosen { request_id: "r1".into(), scope: Scope::Always });
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("tk".into())]);
+        // nothing longer offered: only now
+        let mut m = with(vec![]);
+        m.update(Msg::ScopeChosen { request_id: "r1".into(), scope: Scope::Session });
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("tk".into())]);
+        // chosen for another request (not the one on the screen): only now
+        let mut m = with(vec![Scope::Session, Scope::Always]);
+        m.update(Msg::ScopeChosen { request_id: "other".into(), scope: Scope::Always });
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("tk".into())]);
+        // this window, offered always: chosen, sent
+        let mut m = with(vec![Scope::Session, Scope::Always]);
+        m.update(Msg::ScopeChosen { request_id: "r1".into(), scope: Scope::Always });
+        assert_eq!(allow_shown(&mut m), vec![Effect::ApproveFor("tk".into(), Scope::Always)]);
+        // nothing chosen: only now
+        let mut m = with(vec![Scope::Session, Scope::Always]);
+        assert_eq!(allow_shown(&mut m), vec![Effect::Approve("tk".into())]);
+    }
+
+    /// The list of the programs allowed for longer: asked for when wanted, kept as the service says (or why not), a
+    /// removal asked of the service and the list asked again whatever its answer; a recording allowed without asking is
+    /// said.
+    #[test]
+    fn the_grants_list_follows_the_service() {
+        let mut m = ready();
+        assert_eq!(m.update(Msg::GrantsWanted), vec![Effect::ListGrants]);
+        let row =
+            GrantRow { key: "always:window".into(), scope: "always".into(), window: true, pid: None, path: String::new(), mic: true, sound: true };
+        let v = m.grants_version;
+        m.update(Msg::GrantsListed(Ok(vec![row.clone()])));
+        assert_eq!((m.grants.clone(), m.grants_note.clone(), m.grants_version), (vec![row.clone()], None, v + 1));
+        assert_eq!(m.update(Msg::RevokeGrant("always:window".into())), vec![Effect::Revoke("always:window".into())]);
+        assert_eq!(m.update(Msg::Revoked(Err("no".into()))), vec![Effect::ListGrants]);
+        assert_eq!(m.grants_note.as_deref(), Some("no"));
+        assert_eq!(m.update(Msg::Revoked(Ok(()))), vec![Effect::ListGrants]);
+        m.update(Msg::GrantsListed(Ok(vec![])));
+        assert!(m.grants.is_empty() && m.grants_note.is_none());
+        m.update(Msg::GrantsListed(Err("not the handler".into())));
+        assert_eq!(m.grants_note.as_deref(), Some("not the handler"));
+        // during our start: said, and still said once it started
+        m.update(Msg::StartByHand);
+        m.update(Msg::AutoApproved { program: "pid 7 · \"/usr/bin/obs\"".into(), scope: "session".into() });
+        m.update(Msg::Started { at: Instant::now(), status: serde_json::json!({"recording": true}) });
+        assert!(m.notice.as_deref().is_some_and(|n| n.contains("/usr/bin/obs") && n.contains(tr("this session"))), "{:?}", m.notice);
+        // our own start, allowed always: its answer says so (its event may not have come)
+        let mut m = ready();
+        m.update(Msg::StartByHand);
+        m.update(Msg::Started { at: Instant::now(), status: serde_json::json!({"recording": true, "allowed_without_asking": "always"}) });
+        assert!(
+            m.notice.as_deref().is_some_and(|n| n.contains(tr("always for this app")) && n.contains(tr("Kalango Cast (this window)"))),
+            "{:?}",
+            m.notice
+        );
+    }
+
+    /// "By hand" is carried by the start the person made alone: a start that comes any other way (relayed: a script,
+    /// obs-websocket, an agent), even right after a click, is not (security review: it was state the next start read).
+    #[test]
+    fn only_the_start_made_by_hand_says_so() {
+        let mut m = ready();
+        assert_eq!(m.update(Msg::StartByHand), vec![Effect::StartRecordingByHand]);
+        let mut m = ready();
+        assert_eq!(m.update(Msg::StartClicked), vec![Effect::StartRecording], "relayed: not by hand");
+        // a start while one is starting: nothing, by hand or not
+        assert!(m.update(Msg::StartByHand).is_empty());
     }
 }
