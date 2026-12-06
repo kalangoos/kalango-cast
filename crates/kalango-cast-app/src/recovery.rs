@@ -1736,6 +1736,48 @@ mod tests {
         assert!(!one.busy(), "done: what it found is said");
     }
 
+    /// A file dated after now is judged only once it has stayed the same for the whole watch, counted from its last
+    /// change: never at the next scan when that comes sooner, never by the time it was first seen when it changed since.
+    #[test]
+    fn a_watch_counts_from_the_last_change() {
+        let d = folder("watch-from-change");
+        let ahead = d.join("ahead.mp4");
+        drop(recording(&ahead));
+        released(&ahead);
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let touch = || {
+            let f = std::fs::OpenOptions::new().append(true).open(&ahead).unwrap();
+            use std::io::Write as _;
+            (&f).write_all(b"x").unwrap();
+            f.set_modified(later).unwrap();
+        };
+        std::fs::OpenOptions::new().write(true).open(&ahead).unwrap().set_modified(later).unwrap();
+        let watch = Duration::from_secs(1);
+        let first_seen = std::time::Instant::now();
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert!(matches!(s.unjudged.as_slice(), [Unjudged::Watching { files: 1, .. }]), "{s:?}");
+        // looked at again sooner: still watched, with less left
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert!(s.found.is_empty(), "judged before the watch is over: {s:?}");
+        assert!(matches!(s.unjudged.as_slice(), [Unjudged::Watching { files: 1, soonest }] if *soonest < watch), "{s:?}");
+        // changed past the middle of the watch, then looked at once the watch from the first look is over (not the one
+        // from the change): still watched
+        std::thread::sleep(watch * 6 / 10);
+        touch();
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert_eq!(s.unjudged, vec![Unjudged::Changing { files: 1 }], "{s:?}");
+        std::thread::sleep(watch * 6 / 10);
+        assert!(first_seen.elapsed() >= watch);
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert!(s.found.is_empty(), "judged by the time it was first seen: {s:?}");
+        assert!(matches!(s.unjudged.as_slice(), [Unjudged::Watching { files: 1, .. }]), "{s:?}");
+        // the whole watch from the change: judged
+        std::thread::sleep(s.again_in(watch).unwrap());
+        let s = scan_and_finish_with(&d, Engine::Idle, watch);
+        assert!(s.unjudged.is_empty() && s.found.len() == 1 && s.found[0].result.is_ok(), "{s:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// Only the last scan's look again runs (round 39: each scan set a timer of its own and none was dropped, so two
     /// asks at the start kept two chains of scans going, back to back, forever).
     #[test]
