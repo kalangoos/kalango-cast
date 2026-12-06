@@ -694,3 +694,56 @@ são as do KalangoOS (veja `AGENTS.md`). O teste de ponta a ponta com um niri de
 ## Licença
 
 GPL-3.0-or-later (`LICENSE`). Avisos de terceiros em `NOTICE`. O logo é marca do KalangoOS.
+
+## Arquivos de projeto para outros editores
+
+Em **Pós-gravação**, "Outros editores (arquivo de projeto)" salva a gravação escolhida como um projeto que outro editor
+abre, sem copiar nem recodificar nada: o arquivo aponta para o MP4 onde ele está (URL `file://`, com espaços, `·` e
+acentos codificados). Cada botão abre o diálogo de salvar na pasta da gravação, com o nome já pronto ao lado dela; o
+resultado aparece logo abaixo dos botões. O código está em `crates/kalango-cast-app/src/project_export.rs`.
+
+O que vai no projeto:
+
+- **A imagem** da gravação, numa faixa de vídeo, do começo ao fim (arredondado para baixo: o clipe nunca pede mais
+  quadros do que o arquivo tem).
+- **O som**: das faixas ISO (`<nome> · ISO <som>.mp4`) quando há uma para cada som da gravação, cada uma numa faixa de
+  áudio, alinhadas no início; senão, das faixas de som da própria gravação. Nunca os dois: as faixas ISO têm os mesmos
+  sons da gravação, e cada som tocaria em dobro.
+- **Os marcadores** (`<arquivo>.marcadores.json`, tecla M ou a bandeira durante a gravação), cada um no quadro mais
+  próximo, com o seu nome (sem nome: o horário); um feito depois do último quadro fica no último. Um arquivo de formato
+  (`<nome> · 9x16.mp4`) ou uma faixa ISO escolhidos na lista levam os marcadores da gravação a que pertencem.
+- **Trocas de cena: não.** O motor não registra quando a cena mudou (nenhum arquivo ao lado da gravação diz isso), então
+  a gravação é um clipe só.
+- **Taxa de quadros**: a captura de tela tem taxa variável (um quadro quando a tela muda, nenhum enquanto ela está
+  parada), então a média fica abaixo da taxa da captura (no laboratório, 25,1 quadros por segundo de uma fonte de
+  30 Hz cujo primeiro quadro ficou 0,8 s). O projeto usa o intervalo mais comum entre quadros (lido do MP4, em ms),
+  arredondado para 24, 25, 30, 50 ou 60; sem ele, a média. Abaixo de 20 quadros por segundo (tela quase parada) nenhum
+  dos dois diz a taxa da captura, e vale 60, a do motor. Todo tempo do projeto é um número inteiro de quadros.
+
+| Botão | Arquivo salvo | Formato | Como abrir | O que o editor lê |
+|---|---|---|---|---|
+| DaVinci Resolve | `<nome> (DaVinci Resolve).fcpxml` | FCPXML 1.9 | File › Import › Timeline | uma linha do tempo com a gravação, as faixas ISO ligadas abaixo dela (a gravação entra só com a imagem), e os marcadores como marcadores (`marker`) |
+| Premiere Pro | `<nome> (Premiere Pro).xml` | XML do Final Cut Pro 7 (`xmeml` versão 4) | File › Import | uma sequência: a imagem em V1, cada som numa faixa de áudio (as faixas da própria gravação ligadas à imagem; as ISO, cada uma de seu arquivo), os marcadores no clipe da imagem |
+| Final Cut Pro | `<nome> (Final Cut Pro).fcpxml` | FCPXML 1.9 | File › Import › XML | o evento "Kalango Cast" com um projeto igual ao do Resolve, mas com os marcadores como marcadores de capítulo (`chapter-marker`), que o Final Cut leva para os capítulos do arquivo exportado |
+| .otio | `<nome>.otio` | OpenTimelineIO (JSON: `Timeline.1`, `Clip.2`, `ExternalReference.1`, `Marker.2`) | editores que leem OTIO | uma faixa de vídeo com a gravação e os marcadores no clipe; uma faixa de áudio por faixa ISO (sem ISO, uma faixa com o arquivo da gravação: o OTIO não aponta para uma faixa de dentro de um arquivo) |
+
+O FCPXML 1.9 é o primeiro com `media-rep` (Final Cut Pro 10.4.7 em diante; o DaVinci Resolve importa FCPXML). O som das
+gravações é Opus dentro do MP4: o arquivo de projeto só aponta para ele, e um editor que não decodifica Opus mostra os
+clipes sem som (o Kalango Cast não recodifica).
+
+**Como foi conferido.** Os testes (`cargo test -p kalango-cast-app project_export`) geram os quatro arquivos de
+gravações escritas pelo próprio gravador (com e sem faixas ISO, sem imagem, sem marcadores, com 1000 marcadores, 48
+horas a 60 q/s, nomes com acentos, `&<>"'`, `#`, `%`, `?` e bytes que não são UTF-8) e os leem de volta: estrutura,
+cada referência resolvida (`ref`, `format`, `file id`, `linkclipref`), cada tempo na grade de quadros e dentro do clipe,
+cada URL decodificada de volta ao caminho; o `xmllint` (libxml2) confere os XML, quando está instalado. O FilmCraft
+deste computador abriu pela linha de comando (`filmcraft <arquivo>`) os de uma gravação feita e exportada pela janela: a
+imagem e o som nos três formatos, o marcador na régua no FCPXML (nos outros ele vai no clipe, e não se viu). DaVinci
+Resolve, Premiere Pro e Final Cut Pro não estão nesta máquina: o que a tabela diz deles segue a documentação dos
+formatos, não um teste neles.
+
+**Automático ao terminar.** Com a chave ligada, quando uma gravação feita por este app acaba (o arquivo terminado no
+disco), os arquivos de projeto escolhidos ali são gravados ao lado dela — nunca por cima de um arquivo que já existe
+(`<nome> (2).otio`, `(3)`…) — e, se pedido e o FilmCraft estiver instalado, o projeto abre no FilmCraft (o `.otio`
+quando escolhido). A escolha fica em `$XDG_CONFIG_HOME/kalango/cast/pos-gravacao.json` (arquivo privado, 0600). Gravações
+de outros programas que este app parou não entram. O que o desenho diz do Diretor IA ("envia os destaques para o
+FilmCraft") não está aqui: o motor ainda não acha destaques.

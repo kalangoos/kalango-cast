@@ -35,6 +35,7 @@ mod obsws;
 mod performance;
 mod phone;
 mod planned;
+mod project_export;
 mod recovery;
 mod scene_editor;
 mod scenes;

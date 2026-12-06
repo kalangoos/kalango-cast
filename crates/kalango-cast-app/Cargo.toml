@@ -39,6 +39,8 @@ qrcodegen = "1.8"
 
 [dev-dependencies]
 cast-engine.workspace = true
+# the project files' tests read the XML back (no DTD validation: the editors publish none to check against offline)
+roxmltree = "0.21"
 
 [lints]
 workspace = true

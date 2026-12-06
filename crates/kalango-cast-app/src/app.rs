@@ -1069,6 +1069,8 @@ impl App {
                     }
                 }
             }
+            // "Automático ao terminar" (Pós-gravação): its project files, off the GTK thread
+            Effect::RecordingSaved(path) => crate::project_export::recording_saved(path.into()),
             Effect::StopRecording => {
                 // on the registered connection, checked to be the service when it was made (a program that took the
                 // socket's place since cannot answer it); a new connection, checked too, only without one

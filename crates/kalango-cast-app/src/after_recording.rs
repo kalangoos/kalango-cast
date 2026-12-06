@@ -1,7 +1,9 @@
 //! "Pós-gravação" (page "34 · Kalango Cast", frame "Pós-gravação"): what was recorded. The engine writes MP4 files to the
 //! output folder: they are listed, played, shown in the folder and opened in the Craft apps installed here (FilmCraft,
-//! EffectCraft, SoundCraft). Chapters, highlights, ISO tracks and the Director's suggested titles are not in the engine
-//! yet and say so where the design draws them.
+//! EffectCraft, SoundCraft), and saved as a project file for other editors (DaVinci Resolve, Premiere Pro, Final Cut
+//! Pro, OpenTimelineIO: [`crate::project_export`]), by hand or automatically when a recording ends. Highlights and the
+//! Director's suggested titles are not in the engine yet and say so where the design draws them; the design's "the
+//! Director sends the highlights to FilmCraft" is not offered (there are no highlights to send).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -11,7 +13,22 @@ use cast_core::{tr, trf};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
+use crate::project_export::{self, Auto, Kind};
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
+
+thread_local! {
+    /// What the page does when a recording was saved.
+    static SAVED: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// A recording of this app was saved (and its project files, when they were asked for): the page, if seen, shows it. On
+/// the GTK thread.
+pub fn recording_saved() {
+    let show = SAVED.with(|s| s.borrow().clone());
+    if let Some(show) = show {
+        show();
+    }
+}
 
 /// Shows a recording (or none) in the page.
 type Pick = Rc<dyn Fn(Option<&Recording>)>;
@@ -81,7 +98,7 @@ fn file_name(p: &Path) -> String {
 const CRAFT: [(&str, &str, &str); 3] =
     [("FilmCraft", "filmcraft", "video"), ("EffectCraft", "effectcraft", "spark"), ("SoundCraft", "soundcraft", "music")];
 
-fn installed(bin: &str) -> bool {
+pub fn installed(bin: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
 }
 
@@ -94,10 +111,18 @@ struct Actions {
     craft: [bool; CRAFT.len()],
     /// The "Arquivo final" card (shows the recording in its folder).
     final_file: bool,
+    /// "Outros editores": the project files.
+    export: bool,
 }
 
 fn actions(have: bool, installed: impl Fn(&str) -> bool) -> Actions {
-    Actions { reveal: have, film: have && installed("filmcraft"), craft: CRAFT.map(|(_, bin, _)| have && installed(bin)), final_file: have }
+    Actions {
+        reveal: have,
+        film: have && installed("filmcraft"),
+        craft: CRAFT.map(|(_, bin, _)| have && installed(bin)),
+        final_file: have,
+        export: have,
+    }
 }
 
 /// What a Craft app's card says: whether it is here, and whether there is a recording for it.
@@ -310,13 +335,23 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     right.append(&others);
     let chips = hbox(6);
     chips.set_margin_top(7);
-    for n in ["DaVinci Resolve", "Premiere Pro", "Final Cut Pro", ".otio"] {
-        let c = label(n, &["first-chip", "after-chip"]);
-        c.set_tooltip_text(Some(tr("Project files are not in the engine yet.")));
-        chips.append(&c);
-    }
+    // each saves the chosen recording's project file for its editor (on only with a recording: set when the page is filled)
+    let export_btns: Vec<(gtk::Button, Kind)> = Kind::ALL
+        .into_iter()
+        .map(|kind| {
+            let b = gtk::Button::builder().label(kind.label()).css_classes(["first-chip", "after-chip"]).sensitive(false).build();
+            b.set_tooltip_text(Some(kind.about()));
+            chips.append(&b);
+            (b, kind)
+        })
+        .collect();
     right.append(&chips);
-    // "Automático ao terminar": the Director sends the highlights when the recording ends (not in the engine yet)
+    // what the last export did (or why there is nothing to export)
+    let export_note = later_note("");
+    export_note.set_margin_top(6);
+    export_note.set_visible(false);
+    right.append(&export_note);
+    // "Automático ao terminar": the project files written next to each recording of this app when it ends
     let auto = hbox(8);
     auto.add_css_class("after-auto");
     auto.add_css_class("after-auto-row");
@@ -331,9 +366,33 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     let at = label(tr("Automatic when it ends"), &["t12", "semibold"]);
     line_height(&at, 15);
     ac.append(&at);
-    ac.append(&later_note(tr("The AI Director sends the highlights to FilmCraft when the recording ends: not in the engine yet.")));
+    ac.append(&later_note(tr("When a recording of this app ends, the project files chosen here are written next to it.")));
+    // which files (shown with the switch on)
+    let auto_kinds = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).column_spacing(6).row_spacing(6).build();
+    auto_kinds.set_margin_top(6);
+    auto_kinds.set_visible(false);
+    let kind_btns: Vec<(gtk::ToggleButton, Kind)> = Kind::ALL
+        .into_iter()
+        .map(|kind| {
+            let b = gtk::ToggleButton::builder().label(kind.label()).css_classes(["first-chip", "after-chip", "after-kind"]).build();
+            b.set_tooltip_text(Some(kind.about()));
+            auto_kinds.insert(&b, -1);
+            (b, kind)
+        })
+        .collect();
+    // and open the project in FilmCraft: offered only when FilmCraft is here (it opens these files from its command line)
+    let open_fc = gtk::ToggleButton::builder().label(tr("Open in FilmCraft")).css_classes(["first-chip", "after-chip", "after-kind"]).build();
+    open_fc.set_tooltip_text(Some(tr("Also open the project in FilmCraft when the recording ends (the .otio file when it is chosen)")));
+    open_fc.set_visible(installed("filmcraft"));
+    auto_kinds.insert(&open_fc, -1);
+    ac.append(&auto_kinds);
+    let auto_note = later_note("");
+    auto_note.set_visible(false);
+    ac.append(&auto_note);
     auto.append(&ac);
+    // on once what was kept is read (when the page is filled)
     let auto_sw = gtk::Switch::builder().valign(gtk::Align::Start).sensitive(false).css_classes(["toggle30"]).build();
+    auto_sw.set_tooltip_text(Some(tr("Write the chosen project files next to each recording when it ends")));
     auto_sw.set_margin_top(3);
     auto.append(&auto_sw);
     right.append(&auto);
@@ -406,18 +465,108 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             }
         });
     }
-    // filling: the folder's recordings, read off the GTK thread
+    // "Automático ao terminar": what is kept, shown in the switch and the files' buttons (`loading`: set by the page,
+    // not by the person)
+    let auto_state: Rc<RefCell<Auto>> = Rc::new(RefCell::new(Auto::default()));
+    let loading = Rc::new(std::cell::Cell::new(false));
+    // read once, the first time the page is shown: from then on what the person sets here is the truth (a later read
+    // could land before a write still on its way and undo it)
+    let auto_read = Rc::new(std::cell::Cell::new(false));
+    let show_auto: Rc<dyn Fn(&Auto)> = {
+        let (sw, kinds, btns, open_fc, loading) = (auto_sw.clone(), auto_kinds.clone(), kind_btns.clone(), open_fc.clone(), loading.clone());
+        Rc::new(move |a: &Auto| {
+            loading.set(true);
+            sw.set_active(a.on);
+            sw.set_sensitive(true);
+            kinds.set_visible(a.on);
+            for (b, k) in &btns {
+                b.set_active(a.kinds.contains(k));
+            }
+            open_fc.set_active(a.open_in_filmcraft);
+            open_fc.set_visible(installed("filmcraft"));
+            loading.set(false);
+        })
+    };
+    let keep: Rc<dyn Fn(Auto)> = {
+        let note = auto_note.clone();
+        Rc::new(move |a: Auto| {
+            let rx = project_export::keep_auto(project_export::auto_path(), a);
+            let note = note.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(Err(why)) = rx.recv().await {
+                    note.set_label(&trf("Could not save: {why}", &[("why", why)]));
+                    note.set_visible(true);
+                }
+            });
+        })
+    };
+    {
+        let (state, show, keep, loading) = (auto_state.clone(), show_auto.clone(), keep.clone(), loading.clone());
+        auto_sw.connect_active_notify(move |sw| {
+            if loading.get() {
+                return;
+            }
+            let a = {
+                let mut a = state.borrow_mut();
+                a.on = sw.is_active();
+                // turned on with nothing chosen: DaVinci Resolve's file (the one of these editors that runs on Linux)
+                if a.on && a.kinds.is_empty() {
+                    a.kinds = vec![Kind::Resolve];
+                }
+                a.clone()
+            };
+            show(&a);
+            keep(a);
+        });
+    }
+    {
+        let (state, keep, loading) = (auto_state.clone(), keep.clone(), loading.clone());
+        open_fc.connect_toggled(move |b| {
+            if loading.get() {
+                return;
+            }
+            let a = {
+                let mut a = state.borrow_mut();
+                a.open_in_filmcraft = b.is_active();
+                a.clone()
+            };
+            keep(a);
+        });
+    }
+    for (b, _) in &kind_btns {
+        let (state, show, keep, loading, btns) = (auto_state.clone(), show_auto.clone(), keep.clone(), loading.clone(), kind_btns.clone());
+        b.connect_toggled(move |_| {
+            if loading.get() {
+                return;
+            }
+            let a = {
+                let mut a = state.borrow_mut();
+                a.kinds = btns.iter().filter(|(b, _)| b.is_active()).map(|(_, k)| *k).collect();
+                // nothing chosen: nothing to do when a recording ends, so it is off
+                if a.kinds.is_empty() {
+                    a.on = false;
+                }
+                a.clone()
+            };
+            show(&a);
+            keep(a);
+        });
+    }
+    // filling: the folder's recordings and what is kept, read off the GTK thread
     let fill = {
         let (rows, empty, summary, film, reveal, chip_l, current, pick, s3) =
             (rows.clone(), empty.clone(), summary.clone(), film.clone(), reveal.clone(), chip_l.clone(), current.clone(), pick.clone(), s3.clone());
         let craft = craft_btns.iter().map(|(b, bin, note)| (b.clone(), *bin, note.clone())).collect::<Vec<_>>();
+        let (exports, export_note, auto_state, show_auto, auto_note, auto_read) =
+            (export_btns.clone(), export_note.clone(), auto_state.clone(), show_auto.clone(), auto_note.clone(), auto_read.clone());
         let folder = folder.clone();
         move || {
             let dir = folder.borrow().clone();
-            let (tx, rx) = async_channel::bounded::<Vec<Recording>>(1);
+            let (tx, rx) = async_channel::bounded::<(Vec<Recording>, Option<Auto>)>(1);
             let d2 = dir.clone();
+            let read_auto = !auto_read.get();
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(list(&d2));
+                let _ = tx.send_blocking((list(&d2), read_auto.then(|| project_export::load_auto(&project_export::auto_path()))));
             });
             let (rows, empty, summary, film, reveal, craft, chip_l, current, pick, s3) = (
                 rows.clone(),
@@ -431,8 +580,19 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 pick.clone(),
                 s3.clone(),
             );
+            let (exports, export_note, auto_state, show_auto, auto_note, auto_read) =
+                (exports.clone(), export_note.clone(), auto_state.clone(), show_auto.clone(), auto_note.clone(), auto_read.clone());
             glib::spawn_future_local(async move {
-                let Ok(recs) = rx.recv().await else { return };
+                let Ok((recs, auto)) = rx.recv().await else { return };
+                if let Some(auto) = auto.filter(|_| !auto_read.get()) {
+                    auto_read.set(true);
+                    show_auto(&auto);
+                    *auto_state.borrow_mut() = auto;
+                }
+                if let Some(said) = project_export::last_auto() {
+                    auto_note.set_label(&said);
+                    auto_note.set_visible(true);
+                }
                 while let Some(r) = rows.row_at_index(0) {
                     rows.remove(&r);
                 }
@@ -479,6 +639,17 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                     b.set_sensitive(on);
                     note.set_label(craft_note(installed(bin), have));
                 }
+                for (b, _) in &exports {
+                    b.set_sensitive(can.export);
+                }
+                // why they cannot be pressed (and that reason gone once there is a recording)
+                let none = tr("No recording in this folder yet: press Record in the Studio.");
+                if !can.export {
+                    export_note.set_label(none);
+                    export_note.set_visible(true);
+                } else if export_note.label() == none {
+                    export_note.set_visible(false);
+                }
                 *current.borrow_mut() = recs.clone();
                 pick(recs.first());
                 if let Some(row) = rows.row_at_index(0) {
@@ -491,6 +662,17 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     {
         let fill = fill.clone();
         root.connect_map(move |_| fill());
+    }
+    {
+        // a recording that ends with the page open shows up in it (not over one being watched: its turn comes next time)
+        let (fill, root, video) = (fill.clone(), root.downgrade(), video.clone());
+        SAVED.with(|s| {
+            *s.borrow_mut() = Some(Rc::new(move || {
+                if root.upgrade().is_some_and(|r| r.is_mapped()) && !video.media_stream().is_some_and(|m| m.is_playing()) {
+                    fill();
+                }
+            }))
+        });
     }
     {
         let fill = fill.clone();
@@ -548,7 +730,73 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             }
         });
     }
+    for (b, kind) in &export_btns {
+        let (selected, win, note, all) = (selected.clone(), win.clone(), export_note.clone(), export_btns.clone());
+        let kind = *kind;
+        b.connect_clicked(move |_| {
+            if let Some(r) = selected.borrow().clone() {
+                export(&win, &r.path, kind, &note, &all);
+            }
+        });
+    }
     root
+}
+
+/// Saves a recording's project file for `kind`'s editor: read off the GTK thread (what cannot be exported is said
+/// before anything is asked), then a save dialog in the recording's folder with the file's name beside it, then written
+/// off the GTK thread; what happened in `note`. The buttons wait while the recording is read.
+fn export(win: &gtk::Window, recording: &Path, kind: Kind, note: &gtk::Label, buttons: &[(gtk::Button, Kind)]) {
+    let say = |text: &str| {
+        note.set_label(text);
+        note.set_visible(true);
+    };
+    say(tr("Reading the recording…"));
+    let buttons: Vec<gtk::Button> = buttons.iter().map(|(b, _)| b.clone()).collect();
+    buttons.iter().for_each(|b| b.set_sensitive(false));
+    let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
+    let path = recording.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(project_export::gather(&path).map(|p| kind.render(&p)));
+    });
+    let (win, note, recording) = (win.clone(), note.clone(), recording.to_path_buf());
+    glib::spawn_future_local(async move {
+        let Ok(made) = rx.recv().await else { return };
+        buttons.iter().for_each(|b| b.set_sensitive(true));
+        let text = match made {
+            Ok(text) => text,
+            Err(why) => {
+                note.set_label(&why);
+                return;
+            }
+        };
+        note.set_visible(false);
+        let stem = recording.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let dialog = gtk::FileDialog::builder()
+            .title(trf("Save the project file ({format})", &[("format", kind.label().to_string())]))
+            .initial_name(kind.file_name(&stem))
+            .modal(true)
+            .build();
+        if let Some(dir) = recording.parent() {
+            dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+        }
+        dialog.save(Some(&win), gio::Cancellable::NONE, move |res| {
+            // dismissed: nothing to say
+            let Some(target) = res.ok().and_then(|f| f.path()) else { return };
+            let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+            let t2 = target.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(project_export::save(&t2, &text).map_err(|e| e.to_string()));
+            });
+            glib::spawn_future_local(async move {
+                let Ok(done) = rx.recv().await else { return };
+                note.set_label(&match done {
+                    Ok(()) => trf("Saved {file}. {how}", &[("file", file_name(&target)), ("how", kind.how_to_open().to_string())]),
+                    Err(why) => trf("Could not save: {why}", &[("why", why)]),
+                });
+                note.set_visible(true);
+            });
+        });
+    });
 }
 
 /// The page's rules (sizes and colours of the design).
@@ -577,6 +825,11 @@ button.after-share:disabled { opacity: 0.6; }
 .after-auto-row { padding: 8px 13px 4px 11px; }
 button.after-open { padding: 0 9px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; }
 button.after-open:disabled { opacity: 0.55; }
+button.after-chip { min-height: 26px; padding: 0 8px; border-radius: 4px; background: @k_control; border: none; box-shadow: none; color: @k_text2; font-size: 11px; font-weight: 500; }
+button.after-chip:hover { color: @k_text; }
+button.after-chip:disabled { opacity: 0.55; }
+button.after-kind { min-height: 22px; padding: 0 6px; }
+button.after-kind:checked { background: alpha(@k_accent, 0.3); color: @k_text; }
 "#;
 
 #[cfg(test)]
@@ -605,9 +858,13 @@ mod tests {
     fn the_craft_cards_follow_the_folder_and_what_is_installed() {
         let here = |bin: &str| bin != "soundcraft";
         let none = actions(false, here);
-        assert_eq!(none, Actions { reveal: false, film: false, craft: [false; 3], final_file: false }, "nothing to act on: all off");
+        assert_eq!(none, Actions { reveal: false, film: false, craft: [false; 3], final_file: false, export: false }, "nothing to act on: all off");
         let some = actions(true, here);
-        assert_eq!(some, Actions { reveal: true, film: true, craft: [true, true, false], final_file: true }, "after an empty folder too");
+        assert_eq!(
+            some,
+            Actions { reveal: true, film: true, craft: [true, true, false], final_file: true, export: true },
+            "after an empty folder too"
+        );
         assert_eq!(actions(false, here), none, "and back when the folder empties");
         assert_eq!(craft_note(true, false), tr("Installed: no recording to open yet"));
         assert_eq!(craft_note(true, true), tr("Installed: opens the recording"));
