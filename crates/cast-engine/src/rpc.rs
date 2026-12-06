@@ -10,7 +10,10 @@
 //! screen and the microphone. With `consent = "ask"` (the default; `$XDG_CONFIG_HOME/kalango/cast.toml`), `record.start`
 //! answers error -32001 `consent_required` and gives a one-time approval code only to the daemon's own trusted
 //! channel (the [`Hook`], which `kalango-castd` prints on the person's terminal); the person runs
-//! `kalango-cast approve CODE`, and the same `record.start` is then accepted once. This stops clients that cannot see
+//! `kalango-cast approve CODE`, and the same `record.start` is then accepted once, for the program that asked: the same
+//! process (pid and start), or one that names the request with the `request_id` its error carried (`params.request_id`,
+//! sent on the socket, never typed: `kalango-cast rpc record.start` keeps it in memory and asks again by itself while
+//! it waits). A request that names one never makes a new request. This stops clients that cannot see
 //! the terminal (agents through kalangod, scripts); it does **not** stop a hostile program of the same user that can
 //! read the terminal or the daemon's memory.
 //!
@@ -23,21 +26,27 @@
 //! it (it hands it over on a socketpair after the daemon says it is ready, see [`receive_secret`]), and `register`
 //! must present it (`params.secret`, constant-time compare). A daemon that was not given a secret (started by systemd
 //! or by hand) has **no handler at all**: consent stays on the terminal/journal path. The peer's executable is not a
-//! credential and is not looked at. Nothing is handed over, and the terminal notice is not silenced, before
-//! authentication succeeds.
+//! credential and is not looked at. Nothing is handed over before authentication succeeds.
+//!
+//! **A daemon with a secret never prints an approval code.** The app that started it sends its terminal to a log file
+//! (`castd.log`), which any program of the person can read, so on such a daemon consent goes through the handler only:
+//! a new request that comes while no handler is registered (the app is still starting, or its connection dropped)
+//! waits for one up to [`Limits::handler_wait`] and is then refused (error [`NO_HANDLER`]), a request the handler
+//! could not take is dropped, and while no handler is registered nobody may approve or deny.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cast_core::{tr, trf, Source};
 use serde_json::{json, Value};
 
+use crate::grants::{Grant, Grants, Scope, Who};
 use crate::recorder::{AudioChoice, FailNotify, RecordOptions, Recorder, StartError};
 use crate::stats::Status;
 
@@ -49,10 +58,64 @@ pub const MAX_CONNECTIONS: usize = 16;
 const CONSENT_TTL: Duration = Duration::from_secs(120);
 /// Wrong approval codes after which the request is cancelled.
 const MAX_WRONG_CODES: u32 = 5;
+/// How long a new request waits for the consent handler to register on a daemon that has one (the app registers within
+/// milliseconds of the daemon answering).
+const HANDLER_WAIT: Duration = Duration::from_secs(5);
+/// The least time between two new questions to the person from programs other than the window (a flood of requests
+/// puts one question to the person, not thousands).
+const PROMPT_GAP: Duration = Duration::from_secs(2);
+/// How long a connection may stay without a request before it is closed (the window's registered one excepted).
+const IDLE: Duration = Duration::from_secs(30);
+/// The most connections one program (by pid) may hold at once (the window's own process excepted).
+const PER_PEER: usize = 8;
+/// How long a question from a program stays before another program's may replace it (the person reads it first).
+const READ_TIME: Duration = Duration::from_secs(10);
+/// How long the service waits for the file system to say whether a requested file exists.
+const FS_WAIT: Duration = Duration::from_secs(2);
+/// File-system checks of programs other than the window that may wait at once (one stuck on a folder that never
+/// answers keeps its place until it does).
+const MAX_FS_CHECKS: usize = 4;
+/// How long a reply may wait for a peer that does not read.
+const WRITE_WAIT: Duration = Duration::from_secs(5);
+/// How long a program waits to ask again after the person's first no (doubled with each further no).
+const DENY_BACKOFF: Duration = Duration::from_secs(10);
+/// The longest wait after a no.
+const DENY_MAX: Duration = Duration::from_secs(600);
 
-/// Separates the message from the request id inside a `consent_required` error until `handle_from` moves the id into
-/// the error's `data`.
+/// Separates the message, the request id and its seconds left inside a `consent_required` error until `handle_from`
+/// moves them into the error's `data`.
 const ID_MARK: char = '\u{0}';
+
+/// Separates the message and the clip's id inside a `record.replay` error until `handle_from` moves the id into the
+/// error's `data` (so a later `replay_failed` of it is known to whoever asked).
+const CLIP_MARK: char = '\u{1}';
+
+/// Where this daemon's ids begin: a number of its own, random, 33 bits wide, in the bits above the first 20 (its ids
+/// counted there: a million per life), and which daemon of the process it is. A window that keeps what an earlier daemon
+/// said of its clips practically never takes this one's for them: two daemons begin at the same number about once in
+/// 8.6 billion (round 38: every daemon counted from 0, and the first clip of each was always 2; round 39: 21 random bits,
+/// once in 2 million, and said "never"). Under 2^53 (exact in any JSON).
+const IDS_RANDOM_BITS: u32 = 33;
+const IDS_COUNT_BITS: u32 = 20;
+
+fn instance_base() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static DAEMONS: AtomicU64 = AtomicU64::new(0);
+    let seed = *SEED.get_or_init(|| {
+        let mut b = [0u8; 8];
+        // SAFETY: getrandom fills `b` (8 bytes) and nothing else.
+        let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+        if got == b.len() as isize {
+            u64::from_ne_bytes(b)
+        } else {
+            // (no random number: the time and the pid, different enough for a window's earlier daemon)
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+            now ^ (u64::from(std::process::id()) << 20)
+        }
+    });
+    let n = DAEMONS.fetch_add(1, Ordering::Relaxed);
+    (seed.wrapping_add(n) & ((1 << IDS_RANDOM_BITS) - 1)) << IDS_COUNT_BITS
+}
 
 /// The error code of `record.start` when the person has not approved.
 pub const CONSENT_REQUIRED: i64 = -32001;
@@ -97,6 +160,180 @@ fn start_of(stat: &str) -> Option<u64> {
     stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()
 }
 
+/// Linux's `SO_PEERPIDFD` (6.5 and later; the generic value, which x86-64 and aarch64 use): a pidfd for the peer's
+/// process as it was when it connected.
+const SO_PEERPIDFD: libc::c_int = 77;
+
+/// A pidfd for the process at the other end of `stream` (`SO_PEERPIDFD`); `None` on a kernel before 6.5.
+fn peer_pidfd(stream: &UnixStream) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let mut fd: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes (one int) into `fd`; the stream is a connected Unix socket.
+    let r = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, SO_PEERPIDFD, (&mut fd as *mut libc::c_int).cast(), &mut len) };
+    // SAFETY: on success the kernel gave us a new descriptor, which nothing else owns.
+    (r == 0 && fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// Whether the process a pidfd names is still there (a zombie still holds its pid, so it counts).
+fn pidfd_alive(fd: &std::os::fd::OwnedFd) -> bool {
+    // SAFETY: pidfd_send_signal with signal 0 only checks that the process exists and may be signalled; the
+    // descriptor is a pidfd we own, and no siginfo is passed.
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), 0, std::ptr::null::<libc::siginfo_t>(), 0) == 0 }
+}
+
+/// The process at the other end of a connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub pid: u32,
+    pub uid: u32,
+    /// When it started (clock ticks since boot), when known for sure: with its pid, who it is.
+    pub start: Option<u64>,
+    /// The executable it ran when the service accepted the connection (`None`: it does not let it be seen).
+    pub exe: Option<Exe>,
+}
+
+/// The executable a process runs, as the kernel says: its path (`/proc/<pid>/exe`) and which file it is (device and
+/// inode, so another file put at the same path later is another executable).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exe {
+    pub path: String,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// What process `pid` runs now. `None` when it cannot be told: no such process, or one that hides it (a process that set
+/// `PR_SET_DUMPABLE` to 0, or another user's), or one that ran another executable while it was read. A pid names a
+/// process only with its start: callers check it around this read.
+pub fn exe_of(pid: u32) -> Option<Exe> {
+    let link = format!("/proc/{pid}/exe");
+    let before = std::fs::metadata(&link).ok()?;
+    let path = std::fs::read_link(&link).ok()?;
+    let after = std::fs::metadata(&link).ok()?;
+    ((before.dev(), before.ino()) == (after.dev(), after.ino())).then(|| Exe {
+        path: path.to_string_lossy().into_owned(),
+        dev: after.dev(),
+        ino: after.ino(),
+    })
+}
+
+/// What the process `(pid, start)` runs now: `None` also when the pid is no longer that process.
+fn exe_now(pid: u32, start: u64) -> Option<Exe> {
+    if process_start(pid) != Some(start) {
+        return None;
+    }
+    let exe = exe_of(pid);
+    (process_start(pid) == Some(start)).then_some(exe).flatten()
+}
+
+/// Who is at the other end of `stream`: its uid and pid (`SO_PEERCRED`, as when it connected), when that process
+/// started (`/proc/<pid>/stat`), and the executable it runs now, read at once when the service accepts the connection
+/// (before it can be told anything; a process that runs another one later is caught: see `record.start`). /proc names
+/// a pid, not a process: had the peer ended and its pid gone to another process, what was read would be the other's.
+/// With a pidfd of the very process that connected (`SO_PEERPIDFD`), what was read is kept only if that process is
+/// still alive after the read (then the pid was still its own, and /proc spoke of it); without one (a kernel before
+/// 6.5), it is taken as read.
+pub fn peer_process(stream: &UnixStream) -> Option<Peer> {
+    peer_identity(stream).map(|(p, _)| p)
+}
+
+/// [`peer_process`], and the pidfd of the very process that connected (`None` before Linux 6.5): kept with the
+/// connection, it tells on every request whether that process is still there (a pid alone may be another's by then).
+pub fn peer_identity(stream: &UnixStream) -> Option<(Peer, Option<std::os::fd::OwnedFd>)> {
+    let (pid, uid) = peer_cred(stream)?;
+    let pidfd = peer_pidfd(stream);
+    let exe = exe_of(pid);
+    let start = still_theirs(process_start(pid), pidfd.as_ref().map(pidfd_alive));
+    Some((Peer { pid, uid, exe: start.and(exe), start }, pidfd))
+}
+
+/// Asks the kernel to tell, with every piece of data that arrives, which process sent it (`SO_PASSCRED`). Set on the
+/// listening socket before any connection is accepted: Linux gives it to every accepted socket, and data sent even
+/// before the accept carries its sender. A request from another process than the one that connected (a child it
+/// shared the socket with) is refused; so is data with no sender at all.
+fn pass_credentials(fd: &impl AsRawFd) -> bool {
+    let on: libc::c_int = 1;
+    // SAFETY: setsockopt reads one int from `on`, which lives for the call; the fd is a Unix socket.
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) == 0
+    }
+}
+
+/// What a read brought besides the data.
+#[derive(Debug, PartialEq, Eq)]
+struct Received {
+    /// The process that sent it (`SCM_CREDENTIALS`, with [`pass_credentials`]); `None` when the kernel said nothing.
+    sender: Option<u32>,
+    /// Descriptors came with it (`SCM_RIGHTS`; already closed here), or the control data was cut off: nobody asks the
+    /// service anything that way.
+    descriptors: bool,
+}
+
+/// Reads what came on `stream` into `buf`, and which process sent it. The kernel never joins in one read the data of
+/// two different senders. Descriptors a peer attaches are closed at once (never kept: a peer could otherwise fill the
+/// service's descriptor table), and said.
+fn read_with_sender(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize, Received)> {
+    use std::os::fd::FromRawFd;
+    // room for one SCM_CREDENTIALS message and a few descriptors, aligned for the cmsghdr; more is cut off (CTRUNC)
+    let mut space = [0u64; 32];
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    // SAFETY: an all-zero msghdr is a valid empty one; its pointers are set right after to buffers that outlive the call.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = space.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&space) as _;
+    // SAFETY: recvmsg writes at most `iov_len` bytes into `buf` and at most `msg_controllen` bytes into `space`, both
+    // owned by this frame; the fd is a connected Unix socket.
+    let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut got = Received { sender: None, descriptors: msg.msg_flags & libc::MSG_CTRUNC != 0 };
+    // SAFETY: the CMSG_* macros walk the control data the kernel wrote into `space` (bounded by `msg_controllen`); a
+    // credentials message holds one ucred, a rights message whole ints (descriptors the kernel just installed in this
+    // process, owned by nobody else, so closing them here is ours to do), all read unaligned.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&msg);
+        while !c.is_null() {
+            let data = libc::CMSG_DATA(c);
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_CREDENTIALS {
+                let cred = std::ptr::read_unaligned(data.cast::<libc::ucred>());
+                got.sender = Some(cred.pid.max(0) as u32);
+            } else if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let len = ((*c).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                for i in 0..len / std::mem::size_of::<libc::c_int>() {
+                    let fd = std::ptr::read_unaligned(data.cast::<libc::c_int>().add(i));
+                    if fd >= 0 {
+                        drop(std::os::fd::OwnedFd::from_raw_fd(fd));
+                    }
+                }
+                got.descriptors = true;
+            }
+            c = libc::CMSG_NXTHDR(&msg, c);
+        }
+    }
+    Ok((n as usize, got))
+}
+
+/// Whether a piece of data may be served: it says who sent it, and that is the process that connected (fail closed:
+/// no sender, pid 0, another process, or descriptors attached, and the connection is dropped).
+fn from_the_peer(got: &Received, peer: Option<u32>) -> bool {
+    !got.descriptors && got.sender.is_some_and(|s| s != 0 && Some(s) == peer)
+}
+
+/// The start read from /proc, kept unless the process that connected was gone after the read (`alive_after`: `None`
+/// when there is no pidfd to tell).
+fn still_theirs(start: Option<u64>, alive_after: Option<bool>) -> Option<u64> {
+    start.filter(|_| alive_after != Some(false))
+}
+
 /// Compares two secrets without stopping at the first different byte (the length is not secret).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -115,10 +352,11 @@ pub fn zeroize(buf: &mut [u8]) {
 }
 
 /// The daemon's half of the secret handshake on the socketpair end `fd` the parent left us (`--secret-fd N`): says
-/// "ready" with one byte, then reads the secret the parent sends (up to 256 bytes, until it closes its writing side),
-/// zeroizes its buffers and closes the descriptor. The caller must already have set `PR_SET_DUMPABLE` to 0: the
-/// parent sends the secret only after reading the ready byte, so nothing secret exists before that point.
-pub fn receive_secret(fd: i32, timeout: Duration) -> std::io::Result<String> {
+/// "ready" with one byte, then reads the secret the parent sends (up to 256 bytes, until it closes its writing side)
+/// and zeroizes its buffers. The caller must already have set `PR_SET_DUMPABLE` to 0: the parent sends the secret only
+/// after reading the ready byte, so nothing secret exists before that point. The socket is given back: the app keeps
+/// its end open for as long as it lives, so this end tells when it is gone (see [`wait_until_owner_gone`]).
+pub fn receive_secret(fd: i32, timeout: Duration) -> std::io::Result<(String, UnixStream)> {
     use std::os::fd::FromRawFd;
     // SAFETY: the parent passed this descriptor to us for this one purpose and nothing else in the process uses it;
     // the UnixStream takes ownership and closes it when dropped.
@@ -148,7 +386,28 @@ pub fn receive_secret(fd: i32, timeout: Duration) -> std::io::Result<String> {
         Ok(text)
     });
     zeroize(&mut buf);
-    secret
+    secret.map(|s| (s, sock))
+}
+
+/// Blocks until the app at the other end of the secret's socket pair is gone: every copy of its end closed (it exited,
+/// crashed or was killed; its end is close-on-exec, so no child of it keeps it). Its shutting the end for writing after
+/// the secret does not count: only a peer that closed both ways makes the socket hang up.
+pub fn wait_until_owner_gone(owner: &UnixStream) {
+    let mut p = libc::pollfd { fd: owner.as_raw_fd(), events: 0, revents: 0 };
+    loop {
+        // SAFETY: one pollfd, for a descriptor `owner` keeps open while this runs.
+        let r = unsafe { libc::poll(&mut p, 1, -1) };
+        if r > 0 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return;
+        }
+        if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+        if r > 0 {
+            // (nothing else is asked for; never a busy loop)
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 /// The byte the daemon sends when it is ready to receive the secret.
@@ -186,6 +445,10 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
         std::fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
+    // before anyone can connect: every connection says who sent each piece of its data, from its first byte
+    if !pass_credentials(&listener) {
+        return Err(std::io::Error::last_os_error());
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
 }
@@ -228,13 +491,19 @@ pub fn load_consent() -> Consent {
 /// What the daemon tells its trusted channel (the [`Hook`]): the approval code (never sent to clients), and the
 /// recording's lifecycle, for an indicator.
 #[derive(Clone, Debug, PartialEq, Eq)]
+// a consent request carries its facts inline: events are few (one per question or recording), never stored in bulk
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     /// A request is held for approval. `request_id` names it (not secret): the client whose `record.start` created it
     /// is told the same id in the `consent_required` error's `data`, so a UI can tell its own request from another's.
     ConsentRequested {
         what: String,
+        /// The facts to keep in view (see [`Facts`]).
+        facts: Facts,
         token: String,
         request_id: String,
+        /// How long it stays valid from now (a request handed over again has less than a new one).
+        ttl: Duration,
     },
     /// A held request was replaced by a different one before it was answered (its code is dead).
     ConsentSuperseded {
@@ -243,8 +512,10 @@ pub enum Event {
     RecordingStarted {
         path: String,
     },
+    /// Its file is finished (on disk): how long it plays, in milliseconds.
     RecordingStopped {
         path: String,
+        duration_ms: u64,
     },
     RecordingFailed {
         path: String,
@@ -254,6 +525,51 @@ pub enum Event {
     LiveEnded {
         why: String,
     },
+    /// A replay clip is finished (on disk): which (`clip`, the id its `record.replay` answer gave), where it went, how
+    /// long it plays, in milliseconds.
+    ReplaySaved {
+        clip: u64,
+        path: String,
+        duration_ms: u64,
+    },
+    /// A replay clip could not be finished.
+    ReplayFailed {
+        clip: u64,
+        path: String,
+        error: String,
+    },
+    /// A recording was allowed without asking, by what the person allowed this program for longer (`scope`: "session"
+    /// or "always"): who (as the dialog names it), never a secret.
+    ConsentAutoApproved {
+        program: String,
+        scope: &'static str,
+    },
+}
+
+/// The short facts of a request, which the window keeps in view on lines of their own whatever the length of the rest:
+/// what is captured (the source, the computer's sound, the microphone) and the file. Escaped like the description.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// Who asks: the program at the other end of the connection, by its executable as the kernel says
+    /// (`/proc/<pid>/exe`, never a name the program set) and pid; the window says it is Kalango Cast.
+    pub program: String,
+    pub source: String,
+    pub desktop_audio: String,
+    pub mic: String,
+    /// The whole destination: the folder and the file (a file name alone could be in any folder).
+    pub file: String,
+    /// The sounds also in files of their own, when asked (empty otherwise).
+    pub iso_audio: String,
+    /// The last seconds kept in memory, when asked (empty otherwise).
+    pub replay: String,
+    /// The request came from the window itself (the app that started this daemon, or the registered handler's own
+    /// process): the server's word, from the identity of the connection, for the window to tell its own request.
+    pub window: bool,
+    /// For how long the person may allow it beyond this request: "session" and "always" for the window, "session" for
+    /// one other program's process the service can be sure of (empty: only this request).
+    pub scopes: Vec<&'static str>,
+    /// Why it may be allowed only for this request, when so (empty otherwise).
+    pub grant_note: String,
 }
 
 /// A callback for [`Event`]s. `kalango-castd` prints them on its terminal; a shell can show an indicator.
@@ -266,11 +582,39 @@ pub struct Limits {
     pub connections: usize,
     /// How long an approval request, and an approval, stay valid.
     pub ttl: Duration,
+    /// How long a new request waits for the consent handler to register, on a daemon that has a handler secret.
+    pub handler_wait: Duration,
+    /// The least time between two new questions to the person from programs other than the window.
+    pub prompt_gap: Duration,
+    /// How long a connection may stay without a request (the window's registered one excepted).
+    pub idle: Duration,
+    /// The most connections one program may hold at once (the window's own process excepted).
+    pub per_peer: usize,
+    /// How long another program's question stays before a new one from another program may replace it.
+    pub read_time: Duration,
+    /// How long the file system may take to say whether a requested file exists (a folder that hangs is refused).
+    pub fs_wait: Duration,
+    /// How long a reply may wait for a peer that does not read before the connection is dropped.
+    pub write_wait: Duration,
+    /// How long a program waits to ask again after the person said no (doubling with each no, up to `DENY_MAX`).
+    pub deny_backoff: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { line: MAX_LINE, connections: MAX_CONNECTIONS, ttl: CONSENT_TTL }
+        Limits {
+            line: MAX_LINE,
+            connections: MAX_CONNECTIONS,
+            ttl: CONSENT_TTL,
+            handler_wait: HANDLER_WAIT,
+            prompt_gap: PROMPT_GAP,
+            idle: IDLE,
+            per_peer: PER_PEER,
+            read_time: READ_TIME,
+            fs_wait: FS_WAIT,
+            write_wait: WRITE_WAIT,
+            deny_backoff: DENY_BACKOFF,
+        }
     }
 }
 
@@ -280,8 +624,17 @@ struct Pending {
     id: String,
     /// What the person was asked to approve (kept to hand it to a handler that registers later).
     what: String,
+    facts: Facts,
     /// The request that was held (its parameters, as text): the approval is for this one only.
     fingerprint: String,
+    /// Who asked (its process, by pid and start): the approval is for it, or for whoever shows the request's id (which
+    /// only it was given).
+    requester: Option<(u32, u64)>,
+    /// The executable it ran when it asked: the approval is used only by a process that runs that very file.
+    exe: Option<Exe>,
+    /// What allowing it for longer would be (who, and whether it captures the microphone and the computer's sound):
+    /// none when it may be allowed only once.
+    grant: Option<(Who, bool, bool)>,
     created: Instant,
     approved: bool,
     wrong: u32,
@@ -290,11 +643,15 @@ struct Pending {
 }
 
 /// What a used-up approval was, to give it back after an environment failure.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Approval {
     /// When the person gave it (the first approval's clock; a restore does not renew it).
     created: Instant,
     restored: bool,
+    /// The request's id and who asked: a restored approval stays theirs.
+    id: String,
+    requester: Option<(u32, u64)>,
+    exe: Option<Exe>,
 }
 
 /// The write side of a connection, shared between its own thread (replies) and the daemon (pushed events).
@@ -304,45 +661,128 @@ type SharedOut = Arc<Mutex<UnixStream>>;
 pub struct ConnCtx {
     id: u64,
     uid: Option<u32>,
-    /// The process at the other end ([`process_identity`]), when known.
-    process: Option<(u32, u64)>,
+    /// The peer's process (`SO_PEERCRED`): who asked for a recording the person approves.
+    pid: Option<u32>,
+    /// When that process started (`/proc/<pid>/stat`, checked against a pidfd: see [`peer_process`]): with the pid,
+    /// who it is (a pid given again to another process later is another one).
+    start: Option<u64>,
+    /// The executable it ran when the connection was accepted (see [`peer_process`]).
+    exe: Option<Exe>,
+    /// The pidfd of the process that connected (see [`peer_identity`]): whether it is still there.
+    pidfd: Option<Arc<std::os::fd::OwnedFd>>,
     out: SharedOut,
 }
 
-/// The connection registered as the consent handler, and its process (the app the person uses).
+/// What the process that made connection `c` runs now: `Err` when that process has ended (its pidfd says so: whoever
+/// holds the socket now is somebody else). Without a pidfd the start is checked around the read instead.
+fn current_exe(c: &ConnCtx) -> Result<Option<Exe>, RpcError> {
+    let ended =
+        || (-32000, tr("The program that connected has ended: another process holds its connection. Nothing is asked or allowed").to_string());
+    let Some((pid, start)) = c.pid.zip(c.start) else { return Ok(None) };
+    match &c.pidfd {
+        Some(fd) => {
+            if !pidfd_alive(fd) {
+                return Err(ended());
+            }
+            let exe = exe_of(pid);
+            if !pidfd_alive(fd) {
+                return Err(ended());
+            }
+            Ok(exe)
+        }
+        None => Ok(exe_now(pid, start)),
+    }
+}
+
+/// The connection registered as the consent handler.
 struct HandlerSlot {
     conn: u64,
-    process: Option<(u32, u64)>,
     out: SharedOut,
+    /// Its process (pid and start): the window. Its own requests are the person's (they pressed Record): never held
+    /// back by the flood limits, and never replaced by another program's.
+    who: Option<(u32, u64)>,
+}
+
+/// Writes `v` and a newline to `out` in one write: formatting straight into the socket would send every piece of the JSON
+/// on its own (one kernel buffer each), and a few events would then fill the socket of a handler that reads them a
+/// moment later.
+fn send_line(out: &SharedOut, v: &Value) -> bool {
+    let mut v = v.clone();
+    plainly(&mut v);
+    let mut line = v.to_string();
+    line.push('\n');
+    lock(out).write_all(line.as_bytes()).is_ok()
+}
+
+/// Every text the service says, with the system's errors in plain words (never "os error N": round 36).
+fn plainly(v: &mut Value) {
+    match v {
+        Value::String(s) if s.contains("(os error ") => *s = cast_core::text::humane(s),
+        Value::Array(a) => a.iter_mut().for_each(plainly),
+        Value::Object(o) => o.values_mut().for_each(plainly),
+        _ => {}
+    }
 }
 
 /// How long a pushed event may block on a handler that does not read before it is dropped as dead.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The real start ([`Recorder`]); in this crate's unit tests, its checks and its file only, then the error of a missing
+/// compositor: a test never probes the machine's encoders or GPU (slow, and blocking for minutes under load while
+/// another recording holds the encoder), nor opens a capture.
+fn default_start(o: RecordOptions, notify: FailNotify) -> Result<Box<dyn Running>, StartError> {
+    #[cfg(test)]
+    {
+        let _ = notify;
+        let starting = Recorder::prepare(o)?;
+        starting.undoer()();
+        Err(StartError::environment("no compositor in the unit tests"))
+    }
+    #[cfg(not(test))]
+    Recorder::start_notify(o, notify).map(|r| Box::new(r) as Box<dyn Running>)
+}
 
 /// Locks, whatever happened to the lock's last holder: a thread that panicked must not make the daemon answer "lock"
 /// for ever (nor stop it from stopping the recording at exit). The data is plain state that every holder leaves
 /// consistent before it can fail.
 use crate::stats::lock;
 
-/// A recording the daemon holds: a real [`Recorder`], or a stand-in in tests.
+/// What saves a marker (run with no lock of the daemon held).
+pub type Saving = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// A recording the daemon holds: a real [`Recorder`], or a stand-in in tests. None of it is ever called with the
+/// daemon's lock held (round 36: a replay looked at the disk under it, and every call waited behind): the locked part
+/// only decides which recording, from memory ([`Slot`]); what is asked of the recording is asked after, of its
+/// [`Live`] side, or of the recording taken out of the slot.
 pub trait Running: Send {
-    fn status(&self) -> Status;
-    /// What stops the capture, leaving the writer to `stop` (a recording that failed). It is called without the
-    /// daemon's lock held: stopping the capture joins threads and talks to the compositor.
+    /// What is asked of it while it runs, shared out of the slot.
+    fn live(&self) -> Arc<dyn Live>;
+    /// Set once the start is published (running): a replacement may now take the old recording's place. The daemon
+    /// sets it with its lock held (a flag in memory, never a call into the recording).
+    fn published_flag(&self) -> Arc<AtomicBool> {
+        Arc::default()
+    }
+    /// What stops the capture, leaving the writer to `stop` (a recording that failed): stopping the capture joins
+    /// threads and talks to the compositor.
     fn halt_handle(&self) -> Box<dyn FnOnce() + Send>;
     fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String>;
     /// Ends a start that was cancelled: nothing it recorded is kept or put in place.
     fn cancel(self: Box<Self>) {
         let _ = self.stop();
     }
-    /// The start is published (running): a replacement may now take the old recording's place.
-    fn published(&self) {}
-    /// Marks this moment of the recording.
-    fn mark(&self, _label: &str, _at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
+}
+
+/// A running recording as it is asked about while it runs (a [`Running`]'s shared side): called with no lock of the
+/// daemon held, from memory (docs/GRAVADOR-TEMPO.md item 6).
+pub trait Live: Send + Sync {
+    fn status(&self) -> Status;
+    /// Marks this moment, or an earlier one already recorded (`at_s`: the Director's chapter): the marker, and what saves
+    /// it (it may wait a while for the disk: the answer waits for it, no other call does).
+    fn mark(&self, _label: &str, _at_s: Option<f64>) -> Result<(cast_core::markers::Marker, Saving), String> {
         Err(tr("This recording does not take markers").into())
     }
-    /// Takes back a marker; false when there was none.
-    fn unmark(&self, _at_s: f64, _label: &str) -> Result<bool, String> {
+    /// Takes back a marker (the Director's undo): whether there was one, and what saves the list without it.
+    fn unmark(&self, _at_s: f64, _label: &str) -> Result<(bool, Saving), String> {
         Err(tr("This recording does not take markers").into())
     }
     /// Pauses (`true`) or resumes (`false`) the recording.
@@ -366,8 +806,11 @@ pub trait Running: Send {
 }
 
 impl Running for Recorder {
-    fn status(&self) -> Status {
-        Recorder::status(self)
+    fn live(&self) -> Arc<dyn Live> {
+        self.view()
+    }
+    fn published_flag(&self) -> Arc<AtomicBool> {
+        self.view().placeable()
     }
     fn halt_handle(&self) -> Box<dyn FnOnce() + Send> {
         let capture = self.capture();
@@ -379,33 +822,36 @@ impl Running for Recorder {
     fn cancel(self: Box<Self>) {
         Recorder::cancel(*self)
     }
-    fn published(&self) {
-        Recorder::publish(self)
+}
+
+impl Live for crate::recorder::View {
+    fn status(&self) -> Status {
+        crate::recorder::View::status(self)
     }
-    fn mark(&self, label: &str, at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
-        Recorder::mark(self, label, at_s)
+    fn mark(&self, label: &str, at_s: Option<f64>) -> Result<(cast_core::markers::Marker, Saving), String> {
+        crate::recorder::View::mark(self, label, at_s)
     }
-    fn unmark(&self, at_s: f64, label: &str) -> Result<bool, String> {
-        Recorder::unmark(self, at_s, label)
+    fn unmark(&self, at_s: f64, label: &str) -> Result<(bool, Saving), String> {
+        Ok(crate::recorder::View::unmark(self, at_s, label))
     }
     fn set_paused(&self, paused: bool) -> Result<(), String> {
         if paused {
-            Recorder::pause(self)
+            self.pause()
         } else {
-            Recorder::resume(self)
+            self.resume()
         }
     }
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
-        Recorder::replay_snapshot(self)
+        crate::recorder::View::replay_snapshot(self)
     }
     fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
-        Recorder::live_start(self, dests)
+        crate::recorder::View::live_start(self, dests)
     }
     fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
-        Recorder::live_stop(self)
+        crate::recorder::View::live_stop(self)
     }
     fn live_status(&self) -> Vec<crate::live::DestStatus> {
-        Recorder::live_status(self)
+        crate::recorder::View::live_status(self)
     }
 }
 
@@ -430,16 +876,84 @@ enum Slot {
     Running {
         id: u64,
         rec: Box<dyn Running>,
+        /// Its shared side: what a call asks of it is asked after the lock is let go.
+        live: Arc<dyn Live>,
         /// The `recording_failed` event went out already.
         notified: bool,
     },
-    /// A recording that failed is being finished (what it recorded closed and kept): it still holds the place, its
-    /// status says why, a stop waits for it and a new recording waits until it is done.
-    Finishing { id: u64, error: String },
-    /// A recording being stopped (`record.stop`: the capture halts, the file is finished): it still holds the place,
-    /// so the daemon's end waits for it and a new recording waits until it is done.
+    /// A recording being stopped (`record.stop`): its capture halts (its threads and the compositor, never the disk);
+    /// then its file goes to be finished on a thread of its own ([`Core::finish_off`]) and the place is free. A new
+    /// recording waits only for the capture's halt.
     Stopping { id: u64 },
 }
+
+/// A recording stopped, or that failed, whose file is being finished on disk on a thread of its own (the rest of the
+/// mux's queue, the publisher, the last sync, the durations and the seek index, the ISO files, a replacement's place:
+/// docs/GRAVADOR-TEMPO.md, item 6). The daemon's place is free meanwhile.
+struct FinishingRec {
+    id: u64,
+    path: String,
+    /// The failure it ended with (a recording that failed), said while it is finished.
+    error: Option<String>,
+    done: Arc<Done>,
+    /// A replay clip (not a recording).
+    clip: bool,
+}
+
+/// What finishes a file (a recording's stop, a clip's writing).
+type Finishing = Box<dyn FnOnce() -> Result<(cast_mux::Summary, Status), String> + Send>;
+
+/// What a recording's finish ended with, for whoever waits on it.
+#[derive(Default)]
+struct Done {
+    result: Mutex<Option<Result<(cast_mux::Summary, Status), String>>>,
+    ended: std::sync::Condvar,
+}
+
+impl Done {
+    /// The finish's result, if it ends within `max`.
+    fn wait(&self, max: Duration) -> Option<Result<(cast_mux::Summary, Status), String>> {
+        let r = lock(&self.result);
+        let (r, _) = self.ended.wait_timeout_while(r, max, |r| r.is_none()).unwrap_or_else(|e| e.into_inner());
+        r.clone()
+    }
+}
+
+/// Whom a finish tells when it ends.
+enum Tell {
+    /// A stopped recording: `recording_stopped` (with its length), or `recording_failed` if its end failed and the person
+    /// was not told of a failure already.
+    Stopped { notified: bool },
+    /// A recording that failed: its final word (where what it recorded was kept) is the daemon's last failure, and
+    /// `recording_failed` says it.
+    Failed { error: String },
+    /// Nobody (the person was told already).
+    Nobody,
+    /// A replay clip: `replay_saved` (with its length) or `replay_failed`.
+    Clip,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: on this thread, no thread can be made to finish a file (a process out of threads).
+    static NO_FINISHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A thread to finish a file on.
+fn spawn_finisher(work: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(test)]
+    if NO_FINISHER.with(std::cell::Cell::get) {
+        return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    std::thread::Builder::new().name("cast-finish".into()).spawn(work)
+}
+
+/// How many clips' ends `record.status` keeps saying.
+const CLIPS_KEPT: usize = 16;
+
+/// How long `record.stop` waits for the file to be finished before it answers that it is being finished on disk (a
+/// healthy disk finishes in well under a second; a stuck one never does, and no call waits on it).
+pub const STOP_ANSWER_WAIT: Duration = Duration::from_secs(5);
 
 /// A call counted while it is handled and answered.
 struct Answering<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -470,8 +984,8 @@ struct BackToIdle<'a> {
 impl Drop for BackToIdle<'_> {
     fn drop(&mut self) {
         {
-            let mut slot = lock(&self.core.slot);
-            if matches!(&*slot, Slot::Stopping { id: i } | Slot::Finishing { id: i, .. } if *i == self.id) {
+            let mut slot = self.core.slot.lock();
+            if matches!(&*slot, Slot::Stopping { id: i } if *i == self.id) {
                 *slot = Slot::Idle;
             }
         }
@@ -479,10 +993,66 @@ impl Drop for BackToIdle<'_> {
     }
 }
 
+/// The daemon's one lock: which recording is where ([`Slot`]). What is done with it held is decided from memory only:
+/// nothing reachable from it touches the filesystem nor calls into a recording (docs/GRAVADOR-TEMPO.md item 6, round
+/// 36). It can be taken only through [`SlotLock::lock`], and in the tests every filesystem syscall made with it held is
+/// seen (`lockwatch`).
+struct SlotLock(Mutex<Slot>);
+
+/// The daemon's lock, held.
+struct SlotGuard<'a>(Option<std::sync::MutexGuard<'a, Slot>>);
+
+impl SlotLock {
+    fn lock(&self) -> SlotGuard<'_> {
+        let g = lock(&self.0);
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        crate::lockwatch::holding();
+        SlotGuard(Some(g))
+    }
+}
+
+impl SlotGuard<'_> {
+    /// Lets the lock go while `busy` holds (at most `wait`), waiting on `cv`; holds it again after.
+    fn wait_while(mut self, cv: &std::sync::Condvar, wait: Duration, busy: impl FnMut(&mut Slot) -> bool) -> Self {
+        let g = self.0.take().expect("held");
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        crate::lockwatch::released();
+        let g = match cv.wait_timeout_while(g, wait, busy) {
+            Ok((g, _)) => g,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        crate::lockwatch::holding();
+        SlotGuard(Some(g))
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            crate::lockwatch::released();
+        }
+    }
+}
+
+impl std::ops::Deref for SlotGuard<'_> {
+    type Target = Slot;
+    fn deref(&self) -> &Slot {
+        self.0.as_ref().expect("held")
+    }
+}
+
+impl std::ops::DerefMut for SlotGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Slot {
+        self.0.as_mut().expect("held")
+    }
+}
+
 /// What the recording's own threads and the trusted channels share (a recording that fails reaches the person from
 /// its writer thread, so this lives behind an `Arc`).
 struct Core {
-    slot: Mutex<Slot>,
+    slot: SlotLock,
     /// When the person's app last asked about the live (it does every second while it shows one).
     live_seen: Mutex<Option<Instant>>,
     /// How often the live's watcher looks, and how long the person's app may go without asking about the live.
@@ -494,6 +1064,9 @@ struct Core {
     live_by_app: AtomicBool,
     /// A watcher of the live is running.
     watching: AtomicBool,
+    /// Held while a live starts and while its watcher decides to end (never the daemon's lock: the live is asked with no
+    /// lock of the daemon held): a live started as the watcher ends is watched all the same.
+    live_turn: Mutex<()>,
     /// What a test runs as the watcher is ending (the moment a live.start could slip in).
     #[cfg(test)]
     watch_exit: Mutex<Option<Box<dyn Fn() + Send>>>,
@@ -502,8 +1075,14 @@ struct Core {
     /// person's app as good as gone. Its closing, or its silence, ends the live it started as if it were still the
     /// handler; a new handler clears it.
     lost_handler: Mutex<Option<u64>>,
+    /// Signalled when a handler registers (a request waiting for one goes on).
+    handler_set: std::sync::Condvar,
+    /// The daemon has a handler secret (the app started it): consent events go to the handler only, never to the hook.
+    handler_only: AtomicBool,
     hook: Option<Hook>,
-    ttl: Duration,
+    /// Where this daemon's ids begin (every id it gives is above it): said in `capabilities`, so that two lives of the
+    /// service can be told apart from outside.
+    ids_from: u64,
     next_id: AtomicU64,
     /// The daemon is exiting: no new recording starts.
     shutting_down: AtomicBool,
@@ -514,19 +1093,43 @@ struct Core {
     /// What the last recording stopped here covered (its file, who it is, its last stretch without a pause and its media
     /// time at the end): `record.status` says it after the stop, so what was said up to the stop is placed in it.
     last_recording: Mutex<Option<Value>>,
+    /// Recordings whose files are being finished on disk, each on a thread of its own.
+    finishing: Mutex<Vec<FinishingRec>>,
+    /// How the last clips ended, in the service's word (for `record.status`: a client that did not hear the event
+    /// learns it there, never from the file).
+    clips_ended: Mutex<std::collections::VecDeque<Value>>,
+    /// The names the clips being made go by (claimed in memory before tried on disk), and whose (the clip's id): no two
+    /// clips at work ever go by one name (round 36); each clip's go when it ends (round 37: the set only grew), its file
+    /// at the name (if any) keeps the name taken from then on, and its id names it in what is said of it.
+    clip_names: Mutex<std::collections::HashMap<PathBuf, u64>>,
     /// Calls being handled or answered right now (the daemon's end waits for their answers to go out).
     answering: std::sync::atomic::AtomicUsize,
+    /// Who started the recording that runs: the only program, with the window, that may pause, resume, mark, save a
+    /// replay of or stop it.
+    started_by: Mutex<Option<StartedBy>>,
+}
+
+/// The program that started a recording: its process (pid and start), its executable, and whether it was the window.
+#[derive(Clone, Debug, Default)]
+struct StartedBy {
+    requester: Option<(u32, u64)>,
+    exe: Option<Exe>,
+    window: bool,
 }
 
 impl Default for Core {
     fn default() -> Self {
+        let ids_from = instance_base();
         Core {
-            slot: Mutex::new(Slot::Idle),
+            slot: SlotLock(Mutex::new(Slot::Idle)),
             handler: Mutex::new(None),
             lost_handler: Mutex::new(None),
+            live_turn: Mutex::new(()),
+            handler_set: std::sync::Condvar::new(),
+            handler_only: AtomicBool::new(false),
             hook: None,
-            ttl: CONSENT_TTL,
-            next_id: AtomicU64::new(0),
+            ids_from,
+            next_id: AtomicU64::new(ids_from),
             shutting_down: AtomicBool::new(false),
             live_seen: Mutex::new(None),
             live_watch: (LIVE_WATCH_EVERY, LIVE_UNSEEN),
@@ -538,33 +1141,54 @@ impl Default for Core {
             changed: std::sync::Condvar::new(),
             last_failed: Mutex::new(None),
             last_recording: Mutex::new(None),
+            finishing: Mutex::new(Vec::new()),
+            clips_ended: Mutex::new(std::collections::VecDeque::new()),
+            clip_names: Mutex::new(std::collections::HashMap::new()),
+            started_by: Mutex::new(None),
             answering: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
 
 impl Core {
-    /// Tells the trusted channels: the registered UI first (every event), the hook (the terminal) for everything
-    /// except an approval code a UI took.
-    fn emit(&self, e: Event) {
+    /// Tells the trusted channels: the registered UI first (every event), then the hook (the terminal) with everything
+    /// except a consent event the UI took. On a daemon with a handler secret, consent events never reach the hook at
+    /// all: the app that started it sends its terminal to a log file other programs of the person can read. Returns
+    /// whether the UI got the event.
+    fn emit(&self, e: Event) -> bool {
+        // (what it says of a failure, in plain words: to the handler and to the terminal alike)
+        let e = match e {
+            Event::RecordingFailed { path, error } => Event::RecordingFailed { path, error: cast_core::text::humane(&error) },
+            Event::ReplayFailed { clip, path, error } => Event::ReplayFailed { clip, path, error: cast_core::text::humane(&error) },
+            e => e,
+        };
         let delivered = self.push_to_handler(&e);
-        if delivered && matches!(e, Event::ConsentRequested { .. } | Event::ConsentSuperseded { .. }) {
-            return;
+        let consent = matches!(e, Event::ConsentRequested { .. } | Event::ConsentSuperseded { .. });
+        if consent && (delivered || self.handler_only.load(Ordering::Acquire)) {
+            return delivered;
         }
         if let Some(h) = &self.hook {
             h(&e);
         }
+        delivered
     }
 
     /// Sends an event to the consent handler; a handler that cannot take it is dropped (the terminal takes over).
+    /// Written with the handler's lock let go (round 36: it was held through the write, and with a handler that does
+    /// not read every call waited behind it, up to the write's timeout: each asks whether its caller is the window);
+    /// only the handler's own connection waits for its turn.
     fn push_to_handler(&self, e: &Event) -> bool {
-        let mut slot = lock(&self.handler);
-        let Some(h) = slot.as_ref() else { return false };
-        let note = json!({"jsonrpc": "2.0", "method": "event", "params": event_json(e, self.ttl)});
-        let sent = send_line(&mut *lock(&h.out), &note).is_ok();
+        let Some(out) = lock(&self.handler).as_ref().map(|h| h.out.clone()) else { return false };
+        let note = json!({"jsonrpc": "2.0", "method": "event", "params": event_json(e)});
+        let sent = send_line(&out, &note);
         if !sent {
-            *lock(&self.lost_handler) = Some(h.conn);
-            *slot = None;
+            // dropped, if it is still that handler (one that registered meanwhile stays): the person's app as good as
+            // gone, for the live it started (see `lost_handler`)
+            let mut slot = lock(&self.handler);
+            if let Some(h) = slot.as_ref().filter(|h| Arc::ptr_eq(&h.out, &out)) {
+                *lock(&self.lost_handler) = Some(h.conn);
+                *slot = None;
+            }
         }
         sent
     }
@@ -580,15 +1204,22 @@ impl Core {
         let (every, unseen_after) = self.live_watch;
         let spawned = std::thread::Builder::new().name("cast-live-watch".into()).spawn(move || loop {
             std::thread::sleep(every);
-            let slot = lock(&me.slot);
-            let (done, ended) = match &*slot {
-                Slot::Running { rec, .. } if rec.live_status().iter().any(|d| d.state != "stopped") => {
+            // the live's turn (not the daemon's lock): a live.start waits for this look to end
+            let turn = lock(&me.live_turn);
+            // which recording, with the daemon's lock; its live asked without it
+            let live = match &*me.slot.lock() {
+                Slot::Running { live, .. } => Some(live.clone()),
+                _ => None,
+            };
+            let on = live.as_ref().is_some_and(|l| l.live_status().iter().any(|d| d.state != "stopped"));
+            let (done, ended) = match live {
+                Some(live) if on => {
                     let unseen = lock(&me.live_seen).is_none_or(|t| t.elapsed() > unseen_after);
                     // only a live the person's app started is expected to be asked about (without the app, or for a
                     // live a script started under Allow, nothing asks)
                     let app_was_there = lock(&me.handler).is_some() || lock(&me.lost_handler).is_some();
                     if unseen && app_was_there && me.live_by_app.load(Ordering::Acquire) {
-                        let _ = rec.live_stop();
+                        let _ = live.live_stop();
                         let why = trf(
                             "The live ended: Kalango Cast stopped showing it (it did not ask about it for {s} s; it may have frozen)",
                             &[("s", unseen_after.as_secs().to_string())],
@@ -606,10 +1237,10 @@ impl Core {
                 if let Some(f) = lock(&me.watch_exit).as_ref() {
                     f();
                 }
-                // off while the slot is still held: a live.start (which holds it to start the live) either comes
+                // off while the live's turn is still held: a live.start (which holds it to start the live) either comes
                 // before (and this watcher, still on, sees its live at the next look) or after (and starts another)
                 me.watching.store(false, Ordering::Release);
-                drop(slot);
+                drop(turn);
                 if let Some(why) = ended {
                     me.emit(Event::LiveEnded { why });
                 }
@@ -625,46 +1256,248 @@ impl Core {
     /// recorded closed and kept), and the person is told why and where what was recorded is (a replacement that could
     /// not take the old one's place keeps it under a name of its own: never just the old file's name).
     fn recording_failed(self: &Arc<Self>, id: u64, error: String) {
-        let rec = {
-            let mut slot = lock(&self.slot);
+        let (rec, live) = {
+            let mut slot = self.slot.lock();
             match &mut *slot {
                 Slot::Starting { id: i, failed, .. } if *i == id => {
                     failed.get_or_insert(error.clone());
                     return;
                 }
-                Slot::Running { id: i, notified, .. } if *i == id && !*notified => {
-                    match std::mem::replace(&mut *slot, Slot::Finishing { id, error: error.clone() }) {
-                        Slot::Running { rec, .. } => rec,
-                        _ => return,
-                    }
-                }
+                Slot::Running { id: i, notified, .. } if *i == id && !*notified => match std::mem::take(&mut *slot) {
+                    Slot::Running { rec, live, .. } => (rec, live),
+                    _ => return,
+                },
                 _ => return,
             }
         };
-        // off the writer thread and with no lock held: stopping waits for threads, the compositor and the disk, and
-        // `record.status` must keep answering meanwhile (it says the recording is being finished, and why)
-        let me = self.clone();
-        let path = rec.status().path;
-        let (path2, first) = (path.clone(), error.clone());
-        let spawned = std::thread::Builder::new().name("cast-failed".into()).spawn(move || {
-            let back = BackToIdle { core: &me, id };
-            // a panic while finishing is the recording's failure, never a place taken for good
-            let error = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || rec.stop())) {
-                Ok(Err(e)) if !e.is_empty() => e,
-                _ => error,
+        self.changed.notify_all();
+        drop(live);
+        // finished off the writer thread, on a thread of its own: the place is free at once (a new recording may start),
+        // `record.status` says it is being finished and why, and the person is told its final word when it ends
+        self.finish_off(id, rec, Tell::Failed { error });
+    }
+
+    /// Finishes recording `id`'s file on a thread of its own (docs/GRAVADOR-TEMPO.md, item 6: no call of the daemon
+    /// waits on the disk): listed in [`Core::finishing`] until it ends, then `tell` is told, and whoever waits on the
+    /// returned [`Done`] wakes.
+    fn finish_off(self: &Arc<Self>, id: u64, rec: Box<dyn Running>, tell: Tell) -> Arc<Done> {
+        let path = rec.live().status().path;
+        self.finish_with(id, path, tell, Box::new(move || rec.stop()))
+    }
+
+    /// Finishes `path` with `work` on a thread of its own, listed in [`Core::finishing`] until it ends (a recording's
+    /// file, or a replay clip: no call waits on the disk), then `tell` is told.
+    fn finish_with(self: &Arc<Self>, id: u64, path: String, tell: Tell, work: Finishing) -> Arc<Done> {
+        let error = match &tell {
+            Tell::Failed { error } => Some(error.clone()),
+            _ => None,
+        };
+        let done = Arc::new(Done::default());
+        lock(&self.finishing).push(FinishingRec { id, path: path.clone(), error, done: done.clone(), clip: matches!(tell, Tell::Clip) });
+        let (me, d2) = (self.clone(), done.clone());
+        let failed = matches!(tell, Tell::Failed { .. });
+        let work = move || {
+            // a panic while finishing is the recording's failure (one that failed keeps its first reason), never a
+            // recording listed for good
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|p| Err(if failed { String::new() } else { cast_capture::guard::panic_text(&*p) }));
+            me.finished(id, path, tell, r, &d2);
+        };
+        if let Err(e) = spawn_finisher(work) {
+            // no thread to finish it on: what it recorded is where the recovery finds it, and the person is told, as
+            // what it is (round 36: a clip was told as a recording stopped)
+            let (path, failed, clip) =
+                lock(&self.finishing).iter().find(|f| f.id == id).map(|f| (f.path.clone(), f.error.clone(), f.clip)).unwrap_or_default();
+            let tell = match (clip, failed) {
+                (true, _) => Tell::Clip,
+                (false, Some(error)) => Tell::Failed { error },
+                (false, None) => Tell::Stopped { notified: false },
             };
-            *lock(&me.last_failed) = Some((id, error.clone()));
-            me.emit(Event::RecordingFailed { path, error });
-            drop(back);
-        });
-        if spawned.is_err() {
-            // no thread to finish it on: the place is given back all the same and the person told (what it recorded is
-            // where the recovery finds it)
-            *lock(&self.last_failed) = Some((id, first.clone()));
-            drop(BackToIdle { core: self, id });
-            self.emit(Event::RecordingFailed { path: path2, error: first });
+            let why = trf("no thread could be made to finish it ({why})", &[("why", e.to_string())]);
+            let why = if clip { format!("{}: {why}", tr("The clip could not be saved")) } else { why };
+            self.finished(id, path, tell, Err(why), &done);
+        }
+        done
+    }
+
+    /// Recording `id`'s finish ended with `r`: the event first, then it leaves the list, then whoever waits is answered.
+    fn finished(&self, id: u64, path: String, tell: Tell, r: Result<(cast_mux::Summary, Status), String>, done: &Done) {
+        let r = match tell {
+            Tell::Failed { error } => {
+                // its final word: what finishing it said (where it was kept), or the failure itself
+                let word = match r {
+                    Err(e) if !e.is_empty() => e,
+                    _ => error,
+                };
+                *lock(&self.last_failed) = Some((id, word.clone()));
+                self.emit(Event::RecordingFailed { path, error: word.clone() });
+                Err(word)
+            }
+            Tell::Stopped { notified } => {
+                match &r {
+                    Ok((summary, _)) => {
+                        self.emit(Event::RecordingStopped { path, duration_ms: summary.duration_ns / 1_000_000 });
+                    }
+                    Err(e) if !notified => {
+                        self.emit(Event::RecordingFailed { path, error: e.clone() });
+                    }
+                    Err(_) => {}
+                }
+                r
+            }
+            Tell::Nobody => r,
+            Tell::Clip => {
+                // (where it really went: its name is made on its thread); its end kept for the status before it
+                // leaves the list, so whoever looks finds one or the other
+                let path = self.finishing_path(id).unwrap_or(path);
+                let said = match &r {
+                    Ok((summary, _)) => json!({"id": id, "path": path, "saved": true, "duration_s": summary.duration_ns as f64 / 1e9}),
+                    Err(e) => json!({"id": id, "path": path, "saved": false, "error": e}),
+                };
+                // its names are free again (its file, if any, keeps the one it went to taken on disk)
+                lock(&self.clip_names).retain(|_, whose| *whose != id);
+                {
+                    let mut ended = lock(&self.clips_ended);
+                    ended.push_back(said);
+                    while ended.len() > CLIPS_KEPT {
+                        ended.pop_front();
+                    }
+                }
+                match &r {
+                    Ok((summary, _)) => self.emit(Event::ReplaySaved { clip: id, path, duration_ms: summary.duration_ns / 1_000_000 }),
+                    Err(e) => self.emit(Event::ReplayFailed { clip: id, path, error: e.clone() }),
+                };
+                r
+            }
+        };
+        // off the list before whoever waits is answered: a stop told how it ended never sees it listed after
+        lock(&self.finishing).retain(|f| f.id != id);
+        *lock(&done.result) = Some(r);
+        done.ended.notify_all();
+        self.changed.notify_all();
+    }
+
+    /// Where the file being finished as `id` really goes (a clip, once its name is made).
+    fn renamed(&self, id: u64, path: String) {
+        if let Some(f) = lock(&self.finishing).iter_mut().find(|f| f.id == id) {
+            f.path = path;
         }
     }
+
+    /// Where the file being finished as `id` goes, while it is listed.
+    fn finishing_path(&self, id: u64) -> Option<String> {
+        lock(&self.finishing).iter().find(|f| f.id == id).map(|f| f.path.clone())
+    }
+
+    /// What is being finished on disk, for `record.status`: the paths, and of a recording that failed, why.
+    fn finishing_json(&self) -> Option<Value> {
+        let list = lock(&self.finishing);
+        (!list.is_empty()).then(|| {
+            Value::Array(
+                list.iter()
+                    .map(|f| match (&f.error, f.clip) {
+                        (Some(e), _) => json!({"path": f.path, "error": e}),
+                        (None, true) => json!({"path": f.path, "clip": true, "id": f.id}),
+                        (None, false) => json!({"path": f.path}),
+                    })
+                    .collect(),
+            )
+        })
+    }
+
+    /// Waits up to `max` for every file being finished to end.
+    fn wait_finished(&self, max: Duration) {
+        let end = Instant::now() + max;
+        while !lock(&self.finishing).is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// The places (connections) taken: by the window, by everybody else, and by each other program (pid).
+#[derive(Default)]
+struct Places {
+    window: usize,
+    others: usize,
+    per_pid: std::collections::HashMap<u32, usize>,
+}
+
+impl Places {
+    fn take(&mut self, window: bool, pid: u32) {
+        if window {
+            self.window += 1;
+        } else {
+            self.others += 1;
+            *self.per_pid.entry(pid).or_insert(0) += 1;
+        }
+    }
+
+    fn give_back(&mut self, window: bool, pid: u32) {
+        if window {
+            self.window = self.window.saturating_sub(1);
+            return;
+        }
+        self.others = self.others.saturating_sub(1);
+        if let Some(n) = self.per_pid.get_mut(&pid) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_pid.remove(&pid);
+            }
+        }
+    }
+}
+
+/// A program as the person knows it from the dialog: its executable (the file), or its process when that is hidden.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ProgramKey {
+    Exe(u64, u64),
+    Process(Option<(u32, u64)>),
+}
+
+impl ProgramKey {
+    fn of(exe: Option<&Exe>, requester: Option<(u32, u64)>) -> Self {
+        match exe {
+            Some(e) => ProgramKey::Exe(e.dev, e.ino),
+            None => ProgramKey::Process(requester),
+        }
+    }
+}
+
+/// The person's no's to one program.
+#[derive(Clone, Copy, Debug)]
+struct Refusal {
+    denials: u32,
+    until: Instant,
+    /// "Deny and do not ask again": not asked again while this service runs.
+    blocked: bool,
+}
+
+/// How long a program waits after its `n`th no in a row: `base`, doubled each time, at most [`DENY_MAX`].
+fn deny_wait(base: Duration, n: u32) -> Duration {
+    base.saturating_mul(1u32 << n.saturating_sub(1).min(16)).min(DENY_MAX)
+}
+
+/// Places kept for the window: programs other than it never take the last ones, however many processes they are.
+pub const WINDOW_PLACES: usize = 4;
+
+/// Whether a new connection gets a place, and why not. The window (the app that started the daemon, or its registered
+/// handler) may use every place; where there is a window (`reserve`), all the other programs together (a program that
+/// forks is still one of them) at most `connections - WINDOW_PLACES`; and each of them (by pid) at most `per_peer`.
+fn admit(window: bool, reserve: bool, places: &Places, pid: u32, limits: &Limits) -> Option<&'static str> {
+    if places.window + places.others >= limits.connections {
+        return Some(tr("Too many connections"));
+    }
+    if window {
+        return None;
+    }
+    let others_max = if reserve { limits.connections.saturating_sub(WINDOW_PLACES) } else { limits.connections };
+    if places.others >= others_max {
+        return Some(tr("Too many connections"));
+    }
+    if places.per_pid.get(&pid).copied().unwrap_or(0) >= limits.per_peer {
+        return Some(tr("Too many connections from one program"));
+    }
+    None
 }
 
 /// The daemon's state: at most one recording.
@@ -678,16 +1511,44 @@ pub struct Daemon {
     /// Test seam: a wait between handling a call and writing its answer (a slow write).
     #[cfg(test)]
     answer_delay: Duration,
+    /// Test seam: how long the daemon's end waits for files being finished (None: [`SHUTDOWN_WAIT`]).
+    #[cfg(test)]
+    shutdown_wait: Option<Duration>,
+    /// Test seam: while set, a clip's writing does not end (its disk does not finish anything).
+    #[cfg(test)]
+    clip_stuck: Option<Arc<AtomicBool>>,
     /// Where the list of sources comes from (the compositor by default; tests plug a fixed list in).
     sources: Option<SourceList>,
+    /// Where the list of sound devices comes from (PipeWire by default; tests plug a fixed list in).
+    devices: Option<DeviceList>,
+    /// Whether a file exists (the file system by default; tests plug a slow one in).
+    file_exists: Option<FileExists>,
+    /// File-system checks of programs other than the window waiting now.
+    fs_checks: Arc<AtomicU64>,
     pending: Mutex<Option<Pending>>,
     pub dbus_address: Option<String>,
     pub consent: Consent,
     limits: Limits,
-    active: AtomicUsize,
     next_conn: AtomicU64,
     /// The secret the app that spawned us passed over a pipe; a handler must present it.
     handler_secret: Option<String>,
+    /// When each program (other than the window) may put its next question to the person.
+    next_question: Mutex<std::collections::HashMap<Option<(u32, u64)>, Instant>>,
+    /// What the person said to each program (by its executable, as the dialog names it): how many times no, until
+    /// when it waits, and whether they asked not to be asked again by it while this service runs.
+    refusals: Mutex<std::collections::HashMap<ProgramKey, Refusal>>,
+    /// What the person allowed for longer than one request ("this session", "always for this app").
+    grants: Grants,
+    /// Test seam: Yama's `ptrace_scope` as the tests set it (none: the system's).
+    #[cfg(test)]
+    ptrace_scope: Option<Option<String>>,
+    /// Held through a start's consent step (the check, the compositor, the holding): two starts never decide at once.
+    asking: Mutex<()>,
+    /// The places taken (connections).
+    places: Mutex<Places>,
+    /// The app that started this daemon (pid and start), from the secret's socket pair: the window, before it registers
+    /// too.
+    owner: Option<(u32, u64)>,
 }
 
 impl Daemon {
@@ -723,6 +1584,57 @@ impl Daemon {
         self
     }
 
+    /// Replaces how the file system is asked whether a file exists (tests).
+    pub fn with_file_exists(mut self, f: FileExists) -> Self {
+        self.file_exists = Some(f);
+        self
+    }
+
+    /// Whether `path` exists, asked on a thread of its own and waited for at most `fs_wait`: a folder that never answers
+    /// (a network or FUSE mount that hangs) costs this request a refusal, never the daemon (no lock is held, other
+    /// requests go on). Programs other than the window have at most `MAX_FS_CHECKS` checks waiting at once.
+    fn exists_within(&self, path: &Path, window: bool) -> Result<bool, RpcError> {
+        let stuck = || {
+            (
+                -32000,
+                trf(
+                    "The folder of {path} does not answer (a network or FUSE folder that hangs?): nobody was asked",
+                    &[("path", quote_short(&path.display().to_string()))],
+                ),
+            )
+        };
+        let counted = !window;
+        if counted && self.fs_checks.fetch_add(1, Ordering::AcqRel) >= MAX_FS_CHECKS as u64 {
+            self.fs_checks.fetch_sub(1, Ordering::AcqRel);
+            return Err(stuck());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p, check, checks) = (path.to_path_buf(), self.file_exists.clone(), self.fs_checks.clone());
+        let spawned = std::thread::Builder::new().name("cast-fs-check".into()).spawn(move || {
+            let r = match check {
+                Some(f) => f(&p),
+                None => std::fs::symlink_metadata(&p).is_ok(),
+            };
+            if counted {
+                checks.fetch_sub(1, Ordering::AcqRel);
+            }
+            let _ = tx.send(r);
+        });
+        if spawned.is_err() {
+            if counted {
+                self.fs_checks.fetch_sub(1, Ordering::AcqRel);
+            }
+            return Err(stuck());
+        }
+        rx.recv_timeout(self.limits.fs_wait).map_err(|_| stuck())
+    }
+
+    /// Replaces where the sound devices come from (tests).
+    pub fn with_devices(mut self, devices: DeviceList) -> Self {
+        self.devices = Some(devices);
+        self
+    }
+
     /// Replaces how recordings are started (tests; the default starts a real [`Recorder`]).
     pub fn with_starter(mut self, starter: Starter) -> Self {
         self.starter = Some(starter);
@@ -730,25 +1642,263 @@ impl Daemon {
     }
 
     /// The secret a consent handler must present to register (the app that spawned this daemon holds the other copy).
+    /// From then on consent goes through the handler only (see the module's notes).
     pub fn with_handler_secret(mut self, secret: String) -> Self {
+        self.core.handler_only.store(true, Ordering::Release);
         self.handler_secret = Some(secret);
+        self
+    }
+
+    /// The app that started this daemon (its end of the secret's socket pair, `SO_PEERCRED`): the window, also before
+    /// it registers (places are kept for it, and its requests are the person's).
+    /// What the person allowed for longer (the "always" ones read from their file, see [`Grants::from_file`]).
+    pub fn with_grants(mut self, grants: Grants) -> Self {
+        self.grants = grants;
+        self
+    }
+
+    pub fn with_owner(mut self, owner: Option<Peer>) -> Self {
+        let owner = owner.as_ref();
+        self.owner = owner.and_then(|p| p.start.map(|s| (p.pid, s)));
         self
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
-        if let Some(core) = Arc::get_mut(&mut self.core) {
-            core.ttl = limits.ttl;
-        }
         self
     }
 
-    fn emit(&self, e: Event) {
-        self.core.emit(e);
+    fn emit(&self, e: Event) -> bool {
+        self.core.emit(e)
     }
 
     fn push_to_handler(&self, e: &Event) -> bool {
         self.core.push_to_handler(e)
+    }
+
+    fn has_handler(&self) -> bool {
+        lock(&self.core.handler).is_some()
+    }
+
+    /// Whether the caller may pause, resume, mark, save a replay of or stop the recording that runs: the window (the
+    /// person), the program that started it (the same process, or, for a recording a program other than the window
+    /// started, the same executable: a terminal's `kalango-cast rpc record.stop` after its `record.start`), or anything
+    /// in a daemon that does not ask (consent "allow") and in-process calls. Any other program is refused: it would
+    /// change what the person approved (a mark in their file, a replay saved in their folder, a pause).
+    ///
+    /// Called with the recording's slot locked (`_slot`): who started what is there is set under the same lock, when
+    /// the slot becomes Starting, so the answer is about this very recording. An owner that is not known (none
+    /// recorded) is nobody's: only the window passes. Whether the caller is the window (`window`, [`Daemon::is_caller_window`])
+    /// is asked before the lock is taken: the handler's lock may be held while an event is pushed to a handler that does
+    /// not read (up to its write timeout), and nothing waits on it with the daemon's lock held (round 36).
+    fn may_control(&self, _slot: &Slot, window: bool, ctx: Option<&ConnCtx>, exe: Option<&Exe>) -> Result<(), RpcError> {
+        if ctx.is_none() || self.consent == Consent::Allow || window {
+            return Ok(());
+        }
+        let requester = requester_of(ctx);
+        let ok = match lock(&self.core.started_by).as_ref() {
+            None => false,
+            Some(by) => (by.requester.is_some() && by.requester == requester) || (!by.window && by.exe.is_some() && by.exe.as_ref() == exe),
+        };
+        if ok {
+            return Ok(());
+        }
+        Err((
+            NOT_YOURS,
+            tr("This recording was started by another program: only it, or Kalango Cast, may pause, resume, mark, save a replay of or stop it")
+                .to_string(),
+        ))
+    }
+
+    /// The running recording's shared side, if `ctx` may control it: decided with the lock, from memory; whatever is
+    /// asked of it is asked after, with no lock held (round 36).
+    fn running_live(&self, ctx: Option<&ConnCtx>, exe: Option<&Exe>) -> Result<Arc<dyn Live>, RpcError> {
+        let window = self.is_caller_window(ctx);
+        let slot = self.core.slot.lock();
+        self.may_control(&slot, window, ctx, exe)?;
+        match &*slot {
+            Slot::Running { live, .. } => Ok(live.clone()),
+            _ => Err((-32000, tr("No recording is running").into())),
+        }
+    }
+
+    /// Whether `ctx` comes from the app the person uses: the registered handler's connection, or another connection of
+    /// the very same process (the app asks its questions each on a connection of its own; its pid and start time are
+    /// the kernel's word, never the caller's).
+    fn is_the_persons_app(&self, ctx: Option<&ConnCtx>) -> bool {
+        match (lock(&self.core.handler).as_ref(), ctx) {
+            (Some(h), Some(c)) => h.conn == c.id || (h.who.is_some() && h.who == requester_of(Some(c))),
+            _ => false,
+        }
+    }
+
+    /// The running recording's shared side, whoever asks (the live: started only by the app the person uses, or under
+    /// Allow; stopped or asked about by anyone): taken with the lock, asked without it.
+    fn running_now(&self) -> Result<Arc<dyn Live>, RpcError> {
+        match &*self.core.slot.lock() {
+            Slot::Running { live, .. } => Ok(live.clone()),
+            _ => Err((-32000, tr("No recording is running").into())),
+        }
+    }
+
+    /// Whether the caller on `ctx` is the window (asked before the daemon's lock is taken: see [`Daemon::may_control`]).
+    fn is_caller_window(&self, ctx: Option<&ConnCtx>) -> bool {
+        ctx.is_some() && self.is_window(requester_of(ctx))
+    }
+
+    /// Who asks, for what the person allowed for longer (see [`Asks`]): the window (as the service already knows it:
+    /// the secret), with whether this start was made by hand in it (`by_hand`, its word); or one other program's very
+    /// process, checked with its pidfd (its pid and start); never one the service cannot be sure of, and, as a defence in
+    /// depth, never one that runs others' code, was started with code put into it, or is being traced.
+    fn asks(&self, ctx: Option<&ConnCtx>, from_window: bool, exe: Option<&Exe>, o: &RecordOptions, by_hand: bool) -> Asks {
+        let (mic, sound) = (captures(&o.mic), captures(&o.desktop_audio));
+        let once = |why: &str| Asks { grant: None, note: why.to_string(), by_hand };
+        if from_window && ctx.is_some() {
+            return Asks { grant: Some((Who::Window, mic, sound)), note: String::new(), by_hand };
+        }
+        let (Some(c), Some(exe)) = (ctx, exe) else {
+            return once(tr("the program does not let the service see its executable"));
+        };
+        if c.pidfd.is_none() {
+            return once(tr("the program could not be checked (this system cannot tell the service which process connected)"));
+        }
+        if crate::grants::runs_scripts(&exe.path) {
+            return once(tr("it runs other programs and scripts: allowing it for longer would allow all of them"));
+        }
+        if crate::grants::chromium_based(&exe.path) {
+            return once(tr("it is built on Electron or Chromium, which take code from their command line and environment"));
+        }
+        // the process as it is now: started with code put into it, or under a debugger, it is not the program the person
+        // allowed (checked whenever a grant would be used too: such a process is asked)
+        if let Some(why) = c.pid.zip(c.pidfd.as_ref()).and_then(|(pid, fd)| tampered(pid, fd)) {
+            return once(why);
+        }
+        // only where no program of the person may trace another or write its memory (Yama ptrace_scope 2 or 3) is the
+        // grant bound to this process: at 1 (the usual) the program that started it still may
+        if !crate::grants::binds_to_a_process(self.ptrace_scope().as_deref()) {
+            return once(tr(
+                "on this system the program that started it may still change its memory (Yama ptrace_scope below 2), so it can be allowed only now",
+            ));
+        }
+        match c.pid.zip(c.start) {
+            Some((pid, start)) => {
+                Asks { grant: Some((Who::Process { pid, start, path: exe.path.clone() }, mic, sound)), note: String::new(), by_hand }
+            }
+            None => once(tr("the program could not be checked (this system cannot tell the service which process connected)")),
+        }
+    }
+
+    /// Yama's `ptrace_scope` now (none when Yama is absent).
+    fn ptrace_scope(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(set) = &self.ptrace_scope {
+            return set.clone();
+        }
+        std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").ok()
+    }
+
+    /// Whether `requester` is the window: the app that started this daemon, or the registered handler's own process.
+    fn is_window(&self, requester: Option<(u32, u64)>) -> bool {
+        requester.is_some() && (self.owner == requester || lock(&self.core.handler).as_ref().is_some_and(|h| h.who == requester))
+    }
+
+    /// What becomes of a request given the one held now (an expired one counts as none): the very request held for this
+    /// program (asked again, or approved: `Held`), a new question (`New`), or refused at once, with why. One place decides,
+    /// used before anything costly (the compositor is not asked for a refused request) and again where the request is held.
+    ///
+    /// - A request that names one (`request_id`) is that request or nothing: never a new question, whoever sends it.
+    /// - An approved request is not replaced by another program (the window included): it waits for its program.
+    /// - The window's own question (the person pressed Record) replaces any other; nothing replaces it but its own.
+    /// - A question on the person's screen is not replaced before they had `read_time` to read it: by another program,
+    ///   and by the program that asked it too (it would change what the person is reading under their click). A program
+    ///   that changes its mind withdraws its question (`consent.cancel`: the dialog closes) and asks again later; the new
+    ///   question is a new dialog.
+    fn verdict(&self, held: Option<&Pending>, fingerprint: &str, requester: Option<(u32, u64)>, shown_id: Option<&str>) -> Verdict {
+        let held = held.filter(|p| p.created.elapsed() <= self.limits.ttl);
+        // the request is the one held when it comes from who asked, or shows the id only who asked was given (an unknown
+        // process, pid 0 from another namespace or none, is never "the same" as another unknown one)
+        let theirs =
+            |p: &Pending| (p.requester.is_some() && p.requester == requester) || shown_id.is_some_and(|i| ct_eq(i.as_bytes(), p.id.as_bytes()));
+        if held.is_some_and(|p| p.fingerprint == fingerprint && theirs(p)) {
+            return Verdict::Held;
+        }
+        if shown_id.is_some() {
+            return Verdict::Refused((
+                -32000,
+                tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again").to_string(),
+            ));
+        }
+        let Some(p) = held else { return Verdict::New };
+        if p.approved && !theirs(p) {
+            return Verdict::Refused((BUSY, tr("Another recording request was allowed and is about to start: try again in a moment").to_string()));
+        }
+        if self.is_window(requester) {
+            return Verdict::New;
+        }
+        if theirs(p) && !self.is_window(p.requester) && p.created.elapsed() < self.limits.read_time {
+            return Verdict::Refused((
+                BUSY,
+                tr("Your question is still on the person's screen and is not changed while they read it: withdraw it (consent.cancel) or wait for the answer").to_string(),
+            ));
+        }
+        if self.is_window(p.requester) || p.created.elapsed() < self.limits.read_time {
+            return Verdict::Refused((BUSY, tr("Another recording request is waiting for the person's answer: try again in a moment").to_string()));
+        }
+        Verdict::New
+    }
+
+    /// Refuses at once, before anything costly (the compositor is not asked), what [`Daemon::verdict`] refuses, and a new
+    /// question from a program (not the window) that asked one less than `prompt_gap` ago (each program its own turn;
+    /// one let through takes it). Called with `asking` held, as the rest of the start's consent step.
+    /// The request held for this program, when that is what this is: its description and facts.
+    fn prompt_gate(
+        &self,
+        fingerprint: &str,
+        requester: Option<(u32, u64)>,
+        shown_id: Option<&str>,
+        exe: Option<&Exe>,
+        asks: &Asks,
+    ) -> Result<Option<(String, Facts)>, RpcError> {
+        if self.consent == Consent::Allow || asks.allowed(&self.grants, shown_id).is_some() {
+            return Ok(None);
+        }
+        {
+            let pending = lock(&self.pending);
+            match self.verdict(pending.as_ref(), fingerprint, requester, shown_id) {
+                Verdict::Refused(e) => return Err(e),
+                Verdict::Held => return Ok(pending.as_ref().map(|p| (p.what.clone(), p.facts.clone()))),
+                Verdict::New if self.is_window(requester) => return Ok(None),
+                Verdict::New => {}
+            }
+        }
+        let now = Instant::now();
+        // the person said no to this program: it waits (longer after each no), or is not asked again at all
+        if let Some(r) = lock(&self.refusals).get(&ProgramKey::of(exe, requester)) {
+            if r.blocked {
+                return Err((BLOCKED, tr("The person asked not to be asked again by this program while the recording service runs").to_string()));
+            }
+            if r.until > now {
+                let n = r.until.saturating_duration_since(now).as_secs() + 1;
+                return Err((TOO_MANY, trf("The person said no to this program: it may ask again in {n} s", &[("n", n.to_string())])));
+            }
+        }
+        let mut turns = lock(&self.next_question);
+        turns.retain(|_, next| *next > now);
+        if turns.contains_key(&requester) {
+            return Err(too_many());
+        }
+        turns.insert(requester, now + self.limits.prompt_gap);
+        Ok(None)
+    }
+
+    /// Waits up to `wait` for a consent handler to register; whether one is registered.
+    fn wait_for_handler(&self, wait: Duration) -> bool {
+        let slot = lock(&self.core.handler);
+        let slot = match self.core.handler_set.wait_timeout_while(slot, wait, |s| s.is_none()) {
+            Ok((s, _)) => s,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+        slot.is_some()
     }
 
     /// Whether `ctx` may resume a paused recording (capture again). Where the person approves recordings (`Ask`), only
@@ -766,22 +1916,13 @@ impl Daemon {
         }
     }
 
-    /// Whether `ctx` comes from the app the person uses: the registered handler's connection, or another connection of
-    /// the very same process (the app asks its questions each on a connection of its own; its pid and start time are
-    /// the kernel's word, never the caller's).
-    fn is_the_persons_app(&self, ctx: Option<&ConnCtx>) -> bool {
-        match (lock(&self.core.handler).as_ref(), ctx) {
-            (Some(h), Some(c)) => h.conn == c.id || (h.process.is_some() && h.process == c.process),
-            _ => false,
-        }
-    }
-
-    /// Whether `ctx` may approve or deny: with a handler registered, only its connection; otherwise anyone who
-    /// holds the code (the terminal flow).
+    /// Whether `ctx` may approve or deny: with a handler registered, only its connection. Without one: on a daemon that
+    /// has no handler at all (no secret), anyone who holds the code (the terminal flow); on one that has a secret,
+    /// nobody (its codes go to the handler only).
     fn may_decide(&self, ctx: Option<&ConnCtx>) -> Result<(), RpcError> {
         let slot = lock(&self.core.handler);
         match (slot.as_ref(), ctx) {
-            (None, _) => Ok(()),
+            (None, _) if self.handler_secret.is_none() => Ok(()),
             (Some(h), Some(c)) if h.conn == c.id => Ok(()),
             _ => Err((NOT_HANDLER, tr("Only the registered consent handler may decide").to_string())),
         }
@@ -805,25 +1946,35 @@ impl Daemon {
         if !peer_allowed(ctx.uid, my_uid()) {
             return Err((NOT_HANDLER, tr("Only the daemon's own user may handle consent").to_string()));
         }
+        // another window is the handler already (as `capabilities` says to anyone): told so plainly, so that window
+        // can tell the person where the questions go
+        if lock(&self.core.handler).as_ref().is_some_and(|h| h.conn != ctx.id) {
+            return Err((HANDLER_TAKEN, tr("A consent handler is already registered").to_string()));
+        }
         // before anything is handed over or the terminal is silenced
         self.authenticate(params)?;
         {
             let mut slot = lock(&self.core.handler);
             if let Some(h) = slot.as_ref() {
                 if h.conn != ctx.id {
-                    return Err((NOT_HANDLER, tr("A consent handler is already registered").to_string()));
+                    return Err((HANDLER_TAKEN, tr("A consent handler is already registered").to_string()));
                 }
             }
             let _ = lock(&ctx.out).set_write_timeout(Some(PUSH_TIMEOUT));
-            *slot = Some(HandlerSlot { conn: ctx.id, process: ctx.process, out: ctx.out.clone() });
+            *slot = Some(HandlerSlot { conn: ctx.id, out: ctx.out.clone(), who: requester_of(Some(ctx)) });
             *lock(&self.core.lost_handler) = None;
         }
-        // a request that was held before the UI registered is handed over now (the terminal's notice stands too)
+        // a request waiting for a handler goes on now
+        self.core.handler_set.notify_all();
+        // a request that was held when the handler's connection dropped is handed over again
         let waiting = Some(lock(&self.pending)).and_then(|p| {
             p.as_ref().filter(|p| !p.approved && p.created.elapsed() <= self.limits.ttl).map(|p| Event::ConsentRequested {
                 what: p.what.clone(),
+                facts: p.facts.clone(),
                 token: p.token.clone(),
                 request_id: p.id.clone(),
+                // what it has left, not a new request's whole time: the window shows what the daemon honours
+                ttl: self.limits.ttl.saturating_sub(p.created.elapsed()),
             })
         });
         if let Some(e) = waiting {
@@ -851,19 +2002,22 @@ impl Daemon {
         if was_handler && self.core.live_by_app.load(Ordering::Acquire) {
             // the app the person uses is gone (closed, crashed, killed): nothing shows the live it started any more, so
             // it ends now (the recording goes on, and the app finds it when it opens again; sending the screen out does
-            // not); a live a script started is the script's
-            let ended = match &*lock(&self.core.slot) {
-                Slot::Running { rec, .. } => {
-                    let was_on = rec.live_status().iter().any(|d| d.state != "stopped");
-                    let _ = rec.live_stop();
-                    was_on.then(|| {
-                        let why = tr("The live ended: Kalango Cast closed, so nothing showed it any more").to_string();
-                        *lock(&self.core.live_ended) = Some(why.clone());
-                        why
-                    })
-                }
+            // not); a live a script started is the script's. Which recording, with the daemon's lock; its live ended
+            // without it
+            let live = match &*self.core.slot.lock() {
+                Slot::Running { live, .. } => Some(live.clone()),
                 _ => None,
             };
+            let ended = live.and_then(|live| {
+                let _turn = lock(&self.core.live_turn);
+                let was_on = live.live_status().iter().any(|d| d.state != "stopped");
+                let _ = live.live_stop();
+                was_on.then(|| {
+                    let why = tr("The live ended: Kalango Cast closed, so nothing showed it any more").to_string();
+                    *lock(&self.core.live_ended) = Some(why.clone());
+                    why
+                })
+            });
             if let Some(why) = ended {
                 self.core.emit(Event::LiveEnded { why });
             }
@@ -875,18 +2029,200 @@ impl Daemon {
 const LIVE_WATCH_EVERY: Duration = Duration::from_secs(2);
 /// How long the person's app may go without asking about the live.
 const LIVE_UNSEEN: Duration = Duration::from_secs(15);
+/// Who asks: the peer's process by pid and start, when both are known (never pid 0, another namespace's); a call from
+/// inside the daemon (no connection, which no other program can make) is the daemon's own.
+fn requester_of(ctx: Option<&ConnCtx>) -> Option<(u32, u64)> {
+    match ctx {
+        None => Some((0, 0)),
+        Some(c) => c.pid.filter(|p| *p > 0).zip(c.start),
+    }
+}
+
+/// Who `requester` is, for the person: its pid, then the executable the kernel said it ran when the service accepted
+/// its connection (`exe`, quoted; never its `comm` or arguments, which it sets itself). Every request is refused unless
+/// it was sent by the process that connected (`SCM_CREDENTIALS`), that process is still there (its pidfd) and runs that
+/// same file (device and inode), so this is the program that asks, when the person reads it and when the approval is
+/// used. What it does not prove: a process may run another executable between connecting and the service accepting (a
+/// few microseconds; it then shows, and is, that one), and any program of the same person may start the program shown.
+/// The window, "Kalango Cast"; a process that hides its executable (`PR_SET_DUMPABLE`), said plainly.
+/// `verified`: the process is known by its pidfd (every request checked to come from it, alive and running that
+/// file); without one (Linux before 6.5) the line says "not verified".
+fn program_of(requester: Option<(u32, u64)>, window: bool, exe: Option<&Exe>, verified: bool) -> String {
+    let Some((pid, _)) = requester.filter(|(pid, _)| *pid > 0) else { return tr("an unknown program").to_string() };
+    if window {
+        return trf("pid {pid} · Kalango Cast", &[("pid", pid.to_string())]);
+    }
+    match exe {
+        Some(exe) if verified => trf("pid {pid} · {exe}", &[("exe", quote_short(&exe.path)), ("pid", pid.to_string())]),
+        Some(exe) => trf("pid {pid} · {exe} (not verified)", &[("exe", quote_short(&exe.path)), ("pid", pid.to_string())]),
+        None => trf("pid {pid} · a program that does not let its executable be seen", &[("pid", pid.to_string())]),
+    }
+}
+
+/// Who asks, for what the person allowed for longer: the grant it would be (who, and whether it captures the microphone
+/// and the computer's sound), or why it may be allowed only once.
+#[derive(Clone, Debug, Default)]
+struct Asks {
+    grant: Option<(Who, bool, bool)>,
+    note: String,
+    /// The window says the person made this start by hand in it (a real click or key on its Record): only such a start
+    /// may use the window's grants (a start it relays from elsewhere is asked).
+    by_hand: bool,
+}
+
+impl Asks {
+    /// Whether the person allowed this for longer (a request that names a held one is that one: answered as such). The
+    /// window's grants count only for a start made by hand in it; a process's, only while it runs (and the service).
+    fn allowed(&self, grants: &Grants, shown_id: Option<&str>) -> Option<Scope> {
+        let (who, mic, sound) = self.grant.as_ref().filter(|_| shown_id.is_none())?;
+        if *who == Who::Window && !self.by_hand {
+            return None;
+        }
+        grants.forget_ended(|pid, start| process_start(pid) == Some(start));
+        grants.allows(who, *mic, *sound)
+    }
+
+    /// For how long the person may allow it beyond this request.
+    fn scopes(&self) -> Vec<&'static str> {
+        match &self.grant {
+            Some((Who::Window, ..)) => vec![Scope::Session.word(), Scope::Always.word()],
+            Some((Who::Process { .. }, ..)) => vec![Scope::Session.word()],
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Whether a sound choice captures something.
+fn captures(c: &Option<AudioChoice>) -> bool {
+    matches!(c, Some(AudioChoice::Default | AudioChoice::Named(_)))
+}
+
+/// A grant as the list says it.
+fn grant_json(g: &Grant) -> Value {
+    let who = match &g.who {
+        Who::Window => json!("window"),
+        Who::Process { pid, start, path } => json!({"pid": pid, "start": start, "path": path}),
+    };
+    json!({"key": g.key(), "scope": g.scope.word(), "who": who, "mic": g.mic, "sound": g.sound, "since": g.since})
+}
+
+/// Why the process `pid` (its pidfd: `fd`) is not as its executable alone would make it, if so: it is being traced (a
+/// debugger, `ptrace`), or it was started with an environment variable that puts other code into it (see
+/// [`crate::grants::injects_code`]); also when either cannot be read, or the process is gone after the read.
+fn tampered(pid: u32, fd: &std::os::fd::OwnedFd) -> Option<&'static str> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok();
+    let traced = status.as_deref().map(|s| s.lines().any(|l| l.strip_prefix("TracerPid:").is_some_and(|v| v.trim() != "0")));
+    let mut environ = Vec::new();
+    let read = std::fs::File::open(format!("/proc/{pid}/environ")).and_then(|f| f.take(1 << 20).read_to_end(&mut environ));
+    if !pidfd_alive(fd) || traced.is_none() || read.is_err() {
+        return Some(tr("the program's state could not be read"));
+    }
+    if traced == Some(true) {
+        return Some(tr("it is being traced by another program (a debugger)"));
+    }
+    let names = environ.split(|b| *b == 0).filter_map(|kv| kv.split(|b| *b == b'=').next()).map(String::from_utf8_lossy);
+    for name in names {
+        if crate::grants::injects_code(&name) {
+            return Some(tr("it was started with settings that put other code into it (such as LD_PRELOAD)"));
+        }
+    }
+    // options that load code (a toolkit's modules, a browser's extensions, a debugging port)
+    let mut cmdline = Vec::new();
+    if std::fs::File::open(format!("/proc/{pid}/cmdline")).and_then(|f| f.take(1 << 20).read_to_end(&mut cmdline)).is_err() || !pidfd_alive(fd) {
+        return Some(tr("the program's state could not be read"));
+    }
+    const LOADS: [&str; 9] = [
+        "--gtk-module",
+        "-platformpluginpath",
+        "--load-extension",
+        "--inspect",
+        "--remote-debugging",
+        "--js-flags",
+        "--preload",
+        "--plugin-dir",
+        "-javaagent",
+    ];
+    let loads = cmdline.split(|b| *b == 0).map(String::from_utf8_lossy).any(|a| LOADS.iter().any(|l| a.starts_with(l)));
+    if loads {
+        return Some(tr("it was started with options that put other code into it"));
+    }
+    None
+}
+
+/// A process that runs another executable than the one it connected with (or asked with).
+fn program_changed() -> RpcError {
+    (-32000, tr("The program changed (it now runs another executable) after it connected or asked: nobody was asked, nothing is allowed").to_string())
+}
+
+/// When process `pid` started (clock ticks since boot, `/proc/<pid>/stat`'s 22nd field).
+fn process_start(pid: u32) -> Option<u64> {
+    start_of(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
 
 /// The error code of a consent decision or registration by a connection that may not make it.
 pub const NOT_HANDLER: i64 = -32003;
+/// The error code of a registration while another connection (another window) is the consent handler.
+pub const HANDLER_TAKEN: i64 = -32007;
 
-fn event_json(e: &Event, ttl: Duration) -> Value {
+/// The error code of `record.start` on a daemon whose consent handler (the app that started it) is not there to ask the
+/// person: the request is refused, and its code was never shown anywhere.
+pub const NO_HANDLER: i64 = -32004;
+
+/// The error code of a request refused because programs ask the person too often (a flood).
+pub const TOO_MANY: i64 = -32005;
+
+/// The error code of a request refused because another one waits (for the person, or approved for its program).
+pub const BUSY: i64 = -32006;
+
+/// What becomes of a request (see [`Daemon::verdict`]).
+enum Verdict {
+    Held,
+    New,
+    Refused(RpcError),
+}
+
+/// The error code of a program the person asked not to be asked again by.
+pub const BLOCKED: i64 = -32008;
+
+/// The error code of a pause, resume, mark, replay or stop of a recording by a program that did not start it (nor is the
+/// window).
+pub const NOT_YOURS: i64 = -32009;
+
+fn too_many() -> RpcError {
+    (TOO_MANY, tr("Too many recording requests: try again in a moment").to_string())
+}
+
+fn no_handler() -> RpcError {
+    (NO_HANDLER, tr("Kalango Cast, which asks the person, is not connected to the recording service: nothing will be recorded").to_string())
+}
+
+fn event_json(e: &Event) -> Value {
     match e {
-        Event::ConsentRequested { what, token, request_id } => {
-            json!({"type": "consent_requested", "request_id": request_id, "what": what, "token": token, "ttl_s": ttl.as_secs()})
+        Event::ConsentRequested { what, facts, token, request_id, ttl } => {
+            let facts = json!({
+                "program": facts.program,
+                "source": facts.source,
+                "desktop_audio": facts.desktop_audio,
+                "mic": facts.mic,
+                "file": facts.file,
+                "iso_audio": facts.iso_audio,
+                "replay": facts.replay,
+                "window": facts.window,
+                "scopes": facts.scopes,
+                "grant_note": facts.grant_note,
+            });
+            json!({"type": "consent_requested", "request_id": request_id, "what": what, "facts": facts, "token": token, "ttl_s": ttl.as_secs()})
         }
         Event::ConsentSuperseded { request_id } => json!({"type": "consent_superseded", "request_id": request_id}),
         Event::RecordingStarted { path } => json!({"type": "recording_started", "path": path}),
-        Event::RecordingStopped { path } => json!({"type": "recording_stopped", "path": path}),
+        Event::RecordingStopped { path, duration_ms } => {
+            json!({"type": "recording_stopped", "path": path, "duration_s": *duration_ms as f64 / 1000.0})
+        }
+        Event::ReplaySaved { clip, path, duration_ms } => {
+            json!({"type": "replay_saved", "id": clip, "path": path, "duration_s": *duration_ms as f64 / 1000.0})
+        }
+        Event::ReplayFailed { clip, path, error } => json!({"type": "replay_failed", "id": clip, "path": path, "error": error}),
+        Event::ConsentAutoApproved { program, scope } => json!({"type": "consent_auto_approved", "program": program, "scope": scope}),
         Event::RecordingFailed { path, error } => json!({"type": "recording_failed", "path": path, "error": error}),
         Event::LiveEnded { why } => json!({"type": "live_ended", "why": why}),
     }
@@ -894,10 +2230,9 @@ fn event_json(e: &Event, ttl: Duration) -> Value {
 
 type RpcError = (i64, String);
 
-/// Writes one JSON-RPC message and its newline in a single write: formatted straight onto a socket it would be one tiny
-/// write per token, hundreds of them, each counted in the socket's buffer at far more than its size (a reader that is
-/// slow for a moment blocks the writer with half a message on the wire).
-fn send_line(out: &mut impl Write, v: &Value) -> std::io::Result<()> {
+/// Writes one JSON-RPC message and its newline in a single write (as [`send_line`] does for a connection's output): the
+/// one-shot client's request.
+fn write_line(out: &mut impl Write, v: &Value) -> std::io::Result<()> {
     let mut line = v.to_string();
     line.push('\n');
     out.write_all(line.as_bytes())
@@ -912,7 +2247,8 @@ fn audio_choice(v: Option<&Value>) -> Option<AudioChoice> {
         None => Some(AudioChoice::Default),
         Some(Value::Bool(true)) => Some(AudioChoice::Default),
         Some(Value::Bool(false)) | Some(Value::Null) => Some(AudioChoice::Off),
-        Some(Value::String(s)) => Some(AudioChoice::Named(s.clone())),
+        // a device by name, never an empty one (PipeWire would take the default device for it)
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(AudioChoice::Named(s.clone())),
         _ => None,
     }
 }
@@ -942,6 +2278,27 @@ fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// An area of monitor `m` lies wholly on it (as its current mode's pixels: what the area counts in), or a reason. A
+/// monitor whose size the compositor does not tell passes here (the capture then records nothing of an area off it).
+fn area_on_monitor(source: &Source, m: &cast_capture::screencast::Monitor) -> Result<(), String> {
+    let (Some(a), Ok(w), Ok(h)) = (source.crop(), u32::try_from(m.width), u32::try_from(m.height)) else { return Ok(()) };
+    if w == 0 || h == 0 || a.inside(w, h) {
+        return Ok(());
+    }
+    Err(trf(
+        "The area {w}×{h} at {x},{y} is not on the monitor {name} ({mw}×{mh})",
+        &[
+            ("w", a.width.to_string()),
+            ("h", a.height.to_string()),
+            ("x", a.x.to_string()),
+            ("y", a.y.to_string()),
+            ("name", quote_short(&m.connector)),
+            ("mw", w.to_string()),
+            ("mh", h.to_string()),
+        ],
+    ))
+}
+
 /// Validates `record.start`'s parameters into options.
 pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     let bad = |m: String| (-32602, m);
@@ -951,6 +2308,8 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
     if let Source::Monitor { connector } | Source::Area { connector, .. } = &source {
         plain("source", connector)?;
     }
+    // an area too small to show anything, or past any screen: refused (never recorded as the whole monitor)
+    source.check_area().map_err(bad)?;
     // one form of the path, used both for the recording and in the text the person approves (no `./`, no `//`)
     let path: PathBuf = Path::new(path_text).components().collect();
     if !path.is_absolute() {
@@ -1056,29 +2415,42 @@ fn quote_short(s: &str) -> String {
     format!("{}…\" {}", &q[..q.len() - 1], trf("({n} characters in all)", &[("n", total.to_string())]))
 }
 
+/// A sound's line: whether it is captured is a fixed word of ours ("off", or "ON —" and which device), never a name the
+/// requester spelled (a device named "off" reads `ON — device "off"`).
 fn audio_text(c: &Option<AudioChoice>) -> String {
     match c {
         None | Some(AudioChoice::Off) => tr("off").into(),
-        Some(AudioChoice::Default) => tr("default device").into(),
-        Some(AudioChoice::Named(n)) => quote_short(n),
+        Some(AudioChoice::Default) => tr("ON — the default device").into(),
+        Some(AudioChoice::Named(n)) => trf("ON — device {name}", &[("name", quote_short(n))]),
     }
 }
+
+/// The computer's sound's line: [`audio_text`], and, when the device named is virtual (a mix, a loopback), that it may
+/// carry other sounds, a microphone too (so "Microphone: off" does not promise no microphone is heard).
+fn desktop_text(o: &RecordOptions) -> String {
+    let text = audio_text(&o.desktop_audio);
+    if o.desktop_virtual && matches!(o.desktop_audio, Some(AudioChoice::Named(_))) {
+        trf("{device} — virtual: it may carry a microphone", &[("device", text)])
+    } else {
+        text
+    }
+}
+
+/// Whether something is at a path, no link followed (the file system by default; tests plug a slow one in).
+pub type FileExists = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// Where the sound devices come from (PipeWire by default; tests plug a fixed list in).
+pub type DeviceList = Arc<dyn Fn() -> Result<Vec<cast_capture::AudioDevice>, String> + Send + Sync>;
 
 /// What the person is asked to approve, in words, built from the parsed request (what is shown is what runs).
 #[cfg(test)]
 fn describe(o: &RecordOptions) -> String {
-    describe_with(o, None)
+    describe_with(o, None, std::fs::symlink_metadata(&o.path).is_ok())
 }
 
 /// [`describe`], naming the window (its app and title, as the compositor says) when they are known.
-fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
-    let exists = std::fs::symlink_metadata(&o.path).is_ok();
-    let mode = match (o.overwrite, exists) {
-        (true, true) => tr("REPLACES an existing recording"),
-        (true, false) => tr("new file (overwrite allowed, nothing there now)"),
-        (false, true) => tr("refused: the file already exists"),
-        (false, false) => tr("new file"),
-    };
+/// The short facts of request `o` (see [`Facts`]), the same words the description uses.
+fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>) -> Facts {
     let source = match &o.source {
         Source::Monitor { connector } => trf("monitor {name}", &[("name", quote_short(connector))]),
         Source::Window { id } => match window {
@@ -1098,6 +2470,49 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
             ],
         ),
     };
+    // each sound also in a file of its own: more files with the person's sound
+    let iso_audio = match (o.iso_audio, o.overwrite) {
+        (false, _) => String::new(),
+        (true, true) => tr("one per sound, next to the file (replacing the ones of the same name)").to_string(),
+        (true, false) => tr("one per sound, next to the file").to_string(),
+    };
+    // the last seconds kept in memory: they can become a clip without another approval
+    let replay = if o.replay_s > 0 {
+        trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", o.replay_s.to_string())])
+    } else {
+        String::new()
+    };
+    Facts {
+        program: String::new(),
+        source,
+        desktop_audio: desktop_text(o),
+        mic: audio_text(&o.mic),
+        // the folder and the file: the same file name in another folder is another destination (escaped; at most 4096
+        // characters, the window cuts it in the middle and the description has it whole)
+        file: quote(&o.path.to_string_lossy()),
+        iso_audio,
+        replay,
+        window: false,
+        scopes: Vec::new(),
+        grant_note: String::new(),
+    }
+}
+
+/// What the person reads in full: who asks, then [`describe_with`].
+fn describe_request(program: &str, o: &RecordOptions, window: Option<(&str, &str)>, exists: bool) -> String {
+    format!("{}: {program}\n{}", tr("Program"), describe_with(o, window, exists))
+}
+
+/// `exists`: whether something is at the path now (the service asks the file system off its locks, with a deadline).
+fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool) -> String {
+    let mode = match (o.overwrite, exists) {
+        (true, true) => tr("REPLACES an existing recording"),
+        (true, false) => tr("new file (overwrite allowed, nothing there now)"),
+        (false, true) => tr("refused: the file already exists"),
+        (false, false) => tr("new file"),
+    };
+    let Facts { source, desktop_audio, mic, iso_audio, replay, .. } = facts_of(o, window);
+    let file = quote(&o.path.file_name().unwrap_or_default().to_string_lossy());
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
         cast_core::VideoCodec::Hevc => "HEVC",
@@ -1115,36 +2530,24 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>) -> String {
     );
     // the folder and the file decide the approval: always whole (escaped; the path itself is capped at 4096 characters)
     let folder = quote(&o.path.parent().unwrap_or(Path::new("/")).to_string_lossy());
-    let file = quote(&o.path.file_name().unwrap_or_default().to_string_lossy());
     let mut facts = vec![
-        // what decides the approval comes first (the mode and the file), then the free text that is cut to fit
+        // what decides the approval comes first (the mode and the file), then the short facts, each cut to fit; the
+        // folder, whole and the longest (up to 4096 characters), goes last, so a window that cuts a long text still
+        // shows what is recorded (the source, the sounds) above it
         (tr("Mode"), mode.to_string()),
         (tr("File"), file),
-        (tr("Folder"), folder),
         (tr("Source"), source),
-        (tr("Desktop sound"), audio_text(&o.desktop_audio)),
-        (tr("Microphone"), audio_text(&o.mic)),
+        (tr("Desktop sound"), desktop_audio),
+        (tr("Microphone"), mic),
         (tr("Video"), video),
     ];
-    if o.iso_audio {
-        // each sound also in a file of its own: said, since it is more files with the person's sound
-        facts.push((
-            tr("ISO sound files"),
-            if o.overwrite {
-                tr("one per sound, next to the file (replacing the ones of the same name)")
-            } else {
-                tr("one per sound, next to the file")
-            }
-            .to_string(),
-        ));
+    if !iso_audio.is_empty() {
+        facts.push((tr("ISO sound files"), iso_audio));
     }
-    if o.replay_s > 0 {
-        // the last seconds kept in memory: said, since they can become a clip without another approval
-        facts.push((
-            tr("Replay buffer"),
-            trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", o.replay_s.to_string())]),
-        ));
+    if !replay.is_empty() {
+        facts.push((tr("Replay buffer"), replay));
     }
+    facts.push((tr("Folder"), folder));
     facts.iter().map(|(label, value)| format!("{label}: {value}")).collect::<Vec<_>>().join("\n")
 }
 
@@ -1165,72 +2568,199 @@ impl Daemon {
         let params = req.get("params").cloned().unwrap_or(json!({}));
         let result = self.call(ctx, method, &params);
         let id = id?;
-        Some(match result {
+        let mut reply = match result {
             Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}),
             Err((CONSENT_REQUIRED, msg)) if msg.contains(ID_MARK) => {
-                let (message, request_id) = msg.split_once(ID_MARK).unwrap_or((&msg, ""));
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": CONSENT_REQUIRED, "message": message, "data": {"request_id": request_id}}})
+                let mut parts = msg.splitn(3, ID_MARK);
+                let (message, request_id) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                let ttl_s: u64 = parts.next().and_then(|t| t.parse().ok()).unwrap_or_default();
+                // the request's id, and how long it stays valid (what a client that waits for the person waits at most)
+                let data = json!({"request_id": request_id, "ttl_s": ttl_s});
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": CONSENT_REQUIRED, "message": message, "data": data}})
+            }
+            Err((code, msg)) if msg.contains(CLIP_MARK) => {
+                let (message, clip) = msg.split_once(CLIP_MARK).unwrap_or_default();
+                let data = json!({"id": clip.parse::<u64>().ok()});
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}})
             }
             Err((code, msg)) => error(&id, code, msg),
-        })
+        };
+        plainly(&mut reply);
+        Some(reply)
     }
 
     /// Holds a request until the person approves it, or lets it through when it was approved (once) or consent is
     /// not asked for.
-    fn check_consent(&self, fingerprint: String, what: String) -> Result<Option<Approval>, RpcError> {
+    fn check_consent(
+        &self,
+        fingerprint: String,
+        what: String,
+        facts: Facts,
+        requester: Option<(u32, u64)>,
+        shown_id: Option<&str>,
+        exe: Option<&Exe>,
+        asks: &Asks,
+    ) -> Result<Option<Approval>, RpcError> {
         if self.consent == Consent::Allow {
             return Ok(None);
         }
-        let mut slot = lock(&self.pending);
-        // events go out after the lock is released: the hook is somebody else's code (a terminal that may not take it)
-        let mut events = Vec::new();
-        if let Some(p) = slot.as_ref() {
-            if p.created.elapsed() > self.limits.ttl {
-                *slot = None;
-            }
+        // the program the person allowed for longer (decided again here, with the lock: a grant removed meanwhile asks):
+        // nobody is asked, the recording is exactly what was requested, and who it was is told (never a secret)
+        if let Some(scope) = asks.allowed(&self.grants, shown_id) {
+            self.emit(Event::ConsentAutoApproved { program: facts.program, scope: scope.word() });
+            return Ok(None);
         }
-        match slot.as_ref() {
-            Some(p) if p.approved && p.fingerprint == fingerprint => {
-                let used = Approval { created: p.created, restored: p.restored };
-                *slot = None;
-                return Ok(Some(used));
-            }
-            // asked already, still waiting: no new code, no new notice
-            Some(p) if !p.approved && p.fingerprint == fingerprint => {}
-            _ => {
-                // a different request replaces the held one: never silently, the handler is told which one died
-                if let Some(old) = slot.as_ref().filter(|p| !p.approved) {
-                    events.push(Event::ConsentSuperseded { request_id: old.id.clone() });
+        // a daemon the app started asks through the app only: a new request waits for it, never for the terminal
+        let handler_only = self.handler_secret.is_some();
+        let mut waited = false;
+        loop {
+            let mut slot = lock(&self.pending);
+            // events go out after the lock is released: the hook is somebody else's code (a terminal that may not take it)
+            let mut events = Vec::new();
+            if let Some(p) = slot.as_ref() {
+                if p.created.elapsed() > self.limits.ttl {
+                    *slot = None;
                 }
-                let token = new_token()?;
-                let id = new_token()?[..16].to_string();
-                *slot = Some(Pending {
-                    token: token.clone(),
-                    id: id.clone(),
-                    what: what.clone(),
-                    fingerprint,
-                    created: Instant::now(),
-                    approved: false,
-                    wrong: 0,
-                    restored: false,
-                });
-                events.push(Event::ConsentRequested { what, token, request_id: id });
             }
+            match self.verdict(slot.as_ref(), &fingerprint, requester, shown_id) {
+                Verdict::Refused(e) => return Err(e),
+                // the request held for this program: approved, it is used (once); still waiting, no new code, no notice
+                Verdict::Held => {
+                    if let Some(p) = slot.as_ref().filter(|p| p.approved) {
+                        // used only by a process that runs the very executable that asked (one that ran another file
+                        // since, or another program that got the id, gets nothing: the approval is dropped)
+                        if p.exe.as_ref() != exe {
+                            *slot = None;
+                            return Err(program_changed());
+                        }
+                        let used =
+                            Approval { created: p.created, restored: p.restored, id: p.id.clone(), requester: p.requester, exe: p.exe.clone() };
+                        *slot = None;
+                        return Ok(Some(used));
+                    }
+                }
+                // a new request, on a daemon whose handler is not registered (yet): it waits for one, once
+                Verdict::New if handler_only && !self.has_handler() => {
+                    drop(slot);
+                    if waited || !self.wait_for_handler(self.limits.handler_wait) {
+                        return Err(no_handler());
+                    }
+                    waited = true;
+                    continue;
+                }
+                Verdict::New => {
+                    // a new request (also the very same request from another program: who asks is part of it, and the
+                    // answer must not tell that program what is held) replaces the held one, when [`Daemon::verdict`]
+                    // lets it; never silently: the handler is told which one died
+                    if let Some(old) = slot.as_ref() {
+                        events.push(Event::ConsentSuperseded { request_id: old.id.clone() });
+                    }
+                    let token = new_token()?;
+                    let id = new_token()?[..16].to_string();
+                    *slot = Some(Pending {
+                        token: token.clone(),
+                        id: id.clone(),
+                        what: what.clone(),
+                        facts: facts.clone(),
+                        fingerprint: fingerprint.clone(),
+                        requester,
+                        exe: exe.cloned(),
+                        grant: asks.grant.clone(),
+                        created: Instant::now(),
+                        approved: false,
+                        wrong: 0,
+                        restored: false,
+                    });
+                    events.push(Event::ConsentRequested { what: what.clone(), facts: facts.clone(), token, request_id: id, ttl: self.limits.ttl });
+                }
+            }
+            // the id, and the seconds the request has left, travel in the error's data (see `handle_from`)
+            let id = slot.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+            let ttl_s = slot.as_ref().map_or(0, |p| self.limits.ttl.saturating_sub(p.created.elapsed()).as_secs());
+            drop(slot);
+            let mut asked = true;
+            for e in events {
+                let request = matches!(e, Event::ConsentRequested { .. });
+                let delivered = self.emit(e);
+                if request {
+                    asked = delivered;
+                }
+            }
+            if handler_only && !asked {
+                // the handler could not take it (its connection died): the request is dropped, its code shown nowhere
+                let mut slot = lock(&self.pending);
+                if slot.as_ref().is_some_and(|p| p.id == id) {
+                    *slot = None;
+                }
+                return Err(no_handler());
+            }
+            return Err((CONSENT_REQUIRED, format!("consent_required{ID_MARK}{id}{ID_MARK}{ttl_s}")));
         }
-        // the id travels in the error's data (see `handle_from`)
-        let id = slot.as_ref().map(|p| p.id.clone()).unwrap_or_default();
-        drop(slot);
-        for e in events {
-            self.emit(e);
-        }
-        Err((CONSENT_REQUIRED, format!("consent_required{ID_MARK}{id}")))
     }
 
-    /// The app and title of window `id`, as the compositor says (None when it cannot be asked: the person is then
-    /// shown the id only).
+    /// Pins the sounds named by device to the devices PipeWire has now (their `object.serial`): a name that is not a
+    /// sink (the computer's sound) or a source (a microphone) right now is refused, so the person is never asked about a
+    /// device that does not exist, and the capture never falls back to the default one for it.
+    fn resolve_devices(&self, o: &mut RecordOptions) -> Result<(), RpcError> {
+        let named = |c: &Option<AudioChoice>| match c {
+            Some(AudioChoice::Named(n)) => Some(n.clone()),
+            _ => None,
+        };
+        let (desktop, mic) = (named(&o.desktop_audio), named(&o.mic));
+        if desktop.is_none() && mic.is_none() {
+            return Ok(());
+        }
+        let devices = match &self.devices {
+            Some(list) => list(),
+            None => cast_capture::audio_devices().map_err(|e| e.0),
+        }
+        .map_err(|e| (-32000, format!("{}: {e}", tr("The sound devices could not be listed"))))?;
+        let find = |name: &str, sink: bool| devices.iter().find(|d| d.sink == sink && d.name == name);
+        if let Some(n) = desktop {
+            let d = find(&n, true).ok_or_else(|| {
+                (-32602, trf("There is no sound output {name} to record: only a device that exists can be asked for", &[("name", quote_short(&n))]))
+            })?;
+            o.desktop_serial = Some(d.serial.clone());
+            o.desktop_virtual = d.virtual_device;
+        }
+        if let Some(n) = mic {
+            o.mic_serial = Some(
+                find(&n, false)
+                    .ok_or_else(|| {
+                        (
+                            -32602,
+                            trf("There is no microphone {name} to record: only a device that exists can be asked for", &[("name", quote_short(&n))]),
+                        )
+                    })?
+                    .serial
+                    .clone(),
+            );
+        }
+        Ok(())
+    }
+
+    /// An area is wholly on its monitor as the compositor lists it now, or a reason (before anybody is asked). A monitor
+    /// the compositor does not list, or a compositor that cannot be asked, passes here: the capture then fails with a
+    /// reason, never recording the whole monitor ([`crate::recorder`]).
+    fn area_on_screen(&self, source: &Source) -> Result<(), RpcError> {
+        let Source::Area { connector, .. } = source else { return Ok(()) };
+        let sources = match &self.sources {
+            Some(list) => list().ok(),
+            None => cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).ok().and_then(|s| s.sources().ok()),
+        };
+        match sources.as_ref().and_then(|s| s.monitors.iter().find(|m| &m.connector == connector)) {
+            Some(m) => area_on_monitor(source, m).map_err(|e| (-32602, e)),
+            None => Ok(()),
+        }
+    }
+
+    /// The app and title of window `id`, as the compositor says; `None` when it does not list it (or cannot be asked).
     fn window_info(&self, id: u64) -> Option<(String, String)> {
-        let cast = cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).ok()?;
-        let w = cast.sources().ok()?.windows.into_iter().find(|w| w.id == id)?;
+        let sources = match &self.sources {
+            Some(list) => list().ok()?,
+            None => cast_capture::ScreenCast::connect(self.dbus_address.as_deref()).ok()?.sources().ok()?,
+        };
+        let w = sources.windows.into_iter().find(|w| w.id == id)?;
         Some((w.app_id, w.title))
     }
 
@@ -1245,20 +2775,24 @@ impl Daemon {
     /// Gives back the approval `check_consent` used up, after a start that failed for the environment once the output
     /// file was open. At most once per approval, never past the first approval's own deadline (the clock is not reset),
     /// and never for a different request than the one approved.
-    fn restore_approval(&self, fingerprint: String, what: String, used: Option<Approval>) {
+    fn restore_approval(&self, fingerprint: String, what: String, facts: Facts, used: Option<Approval>) {
         let Some(used) = used else { return };
         if used.restored || used.created.elapsed() > self.limits.ttl {
             return;
         }
-        let (Ok(token), Ok(id)) = (new_token(), new_token()) else { return };
+        let Ok(token) = new_token() else { return };
         {
             let mut slot = lock(&self.pending);
             if slot.is_none() {
                 *slot = Some(Pending {
                     token,
-                    id: id[..16].to_string(),
+                    id: used.id,
                     what,
+                    facts,
                     fingerprint,
+                    requester: used.requester,
+                    exe: used.exe,
+                    grant: None,
                     created: used.created,
                     approved: true,
                     wrong: 0,
@@ -1270,6 +2804,14 @@ impl Daemon {
 
     fn approve(&self, params: &Value) -> Result<Value, RpcError> {
         let token = params.get("token").and_then(|t| t.as_str()).ok_or((-32602, "token".to_string()))?;
+        // for how long: this request only (the default), or the program for the session or always
+        let scope = match params.get("scope") {
+            None => None,
+            Some(Value::String(s)) if s == "once" => None,
+            Some(Value::String(s)) if s == "session" => Some(Scope::Session),
+            Some(Value::String(s)) if s == "always" => Some(Scope::Always),
+            Some(_) => return Err((-32602, format!("scope: {}", tr("expected once, session or always")))),
+        };
         let invalid = || (-32002, tr("Invalid or expired approval code").to_string());
         let mut slot = lock(&self.pending);
         let p = slot.as_mut().ok_or_else(invalid)?;
@@ -1277,25 +2819,89 @@ impl Daemon {
             *slot = None;
             return Err(invalid());
         }
-        if p.token != token {
+        if !ct_eq(p.token.as_bytes(), token.as_bytes()) {
             p.wrong += 1;
             if p.wrong >= MAX_WRONG_CODES {
                 *slot = None;
             }
             return Err(invalid());
         }
+        // for longer: only a program the service knows for sure (see [`Facts::scopes`]); kept before the yes counts
+        // (an "always" that cannot be written is not given, and the request stays to be answered)
+        if let Some(scope) = scope {
+            let Some((who, mic, sound)) = p.grant.clone() else {
+                return Err((-32602, tr("This program can be allowed only for this request").to_string()));
+            };
+            if scope == Scope::Always && who != Who::Window {
+                return Err((
+                    -32602,
+                    tr("Only Kalango Cast's own window can be allowed always; another program, for this session at most").to_string(),
+                ));
+            }
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            self.grants
+                .grant(Grant { who, scope, mic, sound, since })
+                .map_err(|e| (-32000, trf("The permission could not be kept: {why}", &[("why", e)])))?;
+        }
         p.approved = true;
+        // a yes ends the no's in a row (never a "do not ask again")
+        let key = ProgramKey::of(p.exe.as_ref(), p.requester);
+        drop(slot);
+        lock(&self.refusals).retain(|k, r| *k != key || r.blocked);
         Ok(json!({"approved": true}))
     }
 
-    /// The person said no: the held request is dropped (a new `record.start` asks again, with a new code).
+    /// The program that asked withdraws its question (it changed its mind): the dialog closes (the window is told), and
+    /// its next question waits until the person had `read_time` to read this one (a withdrawal is never a quick way to
+    /// change what the person is reading). Only who shows the request's id (which only who asked was given).
+    fn cancel(&self, params: &Value, requester: Option<(u32, u64)>) -> Result<Value, RpcError> {
+        let id = params.get("request_id").and_then(Value::as_str).ok_or((-32602, "request_id".to_string()))?;
+        let gone = || (-32000, tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again").to_string());
+        let mut slot = lock(&self.pending);
+        // the request's id names it, and only who asked was given it
+        let p = slot.as_ref().filter(|p| p.created.elapsed() <= self.limits.ttl && ct_eq(id.as_bytes(), p.id.as_bytes())).ok_or_else(gone)?;
+        let (asker, read_until) = (p.requester, p.created + self.limits.read_time);
+        let request_id = p.id.clone();
+        *slot = None;
+        drop(slot);
+        if !self.is_window(asker) {
+            let mut turns = lock(&self.next_question);
+            for who in [asker, requester] {
+                let next = turns.entry(who).or_insert(read_until);
+                *next = (*next).max(read_until);
+            }
+        }
+        self.emit(Event::ConsentSuperseded { request_id });
+        Ok(json!({"cancelled": true}))
+    }
+
+    /// The person said no: the held request is dropped (a new `record.start` asks again, with a new code). The program
+    /// that asked (by its executable) waits before it may ask again, longer after each no in a row; with `"again":
+    /// false` ("deny and do not ask again") it is not asked again while this service runs. The window's own requests
+    /// are the person's: never held back.
     fn deny(&self, params: &Value) -> Result<Value, RpcError> {
         let token = params.get("token").and_then(|t| t.as_str()).ok_or((-32602, "token".to_string()))?;
+        let block = match params.get("again") {
+            None => false,
+            Some(Value::Bool(again)) => !again,
+            Some(_) => return Err((-32602, format!("again: {}", tr("expected true or false")))),
+        };
         let mut slot = lock(&self.pending);
         match slot.as_ref() {
-            Some(p) if p.token == token && p.created.elapsed() <= self.limits.ttl => {
+            // only the code of the request held now: a stale one (of a request this one replaced) denies nothing
+            Some(p) if ct_eq(p.token.as_bytes(), token.as_bytes()) && p.created.elapsed() <= self.limits.ttl => {
+                let (key, window) = (ProgramKey::of(p.exe.as_ref(), p.requester), self.is_window(p.requester));
                 *slot = None;
-                Ok(json!({"denied": true}))
+                drop(slot);
+                if !window {
+                    let now = Instant::now();
+                    let mut refusals = lock(&self.refusals);
+                    let r = refusals.entry(key).or_insert(Refusal { denials: 0, until: now, blocked: false });
+                    r.denials = r.denials.saturating_add(1);
+                    r.until = now + deny_wait(self.limits.deny_backoff, r.denials);
+                    r.blocked |= block;
+                }
+                Ok(json!({"denied": true, "asked_again": !block}))
             }
             _ => Err((-32002, tr("Invalid or expired approval code").to_string())),
         }
@@ -1303,6 +2909,18 @@ impl Daemon {
 
     fn call(&self, ctx: Option<&ConnCtx>, method: &str, params: &Value) -> Result<Value, RpcError> {
         let app = |e: String| (-32000, e);
+        // on every request: the process that connected is still there and runs the executable it connected with (the
+        // window's own connections too, but only another program is refused for it)
+        let from_window = self.is_window(requester_of(ctx));
+        let exe = match ctx {
+            None => None,
+            Some(c) => match current_exe(c) {
+                Ok(exe) if from_window || exe == c.exe => exe,
+                Ok(_) => return Err(program_changed()),
+                Err(_) if from_window => None,
+                Err(e) => return Err(e),
+            },
+        };
         match method {
             "capabilities" => Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1311,6 +2929,7 @@ impl Daemon {
                 "container": "mp4 (fragmented)",
                 "consent": match self.consent { Consent::Ask => "ask", Consent::Allow => "allow" },
                 "consent_handler": self.core.handler.lock().map(|h| h.is_some()).unwrap_or(false),
+                "ids_from": self.core.ids_from,
             })),
             "sources.list" => {
                 let s = match &self.sources {
@@ -1334,51 +2953,134 @@ impl Daemon {
                 self.deny(params)
             }
             "consent.handler.register" => self.register_handler(ctx, params),
+            // what the person allowed for longer, and its removal (at once): whoever may decide
+            "consent.grants" => {
+                self.may_decide(ctx)?;
+                self.grants.forget_ended(|pid, start| process_start(pid) == Some(start));
+                Ok(json!({"grants": self.grants.list().iter().map(grant_json).collect::<Vec<_>>()}))
+            }
+            "consent.revoke" => {
+                self.may_decide(ctx)?;
+                let key = params.get("key").and_then(Value::as_str).ok_or((-32602, "key".to_string()))?;
+                match self.grants.revoke(key) {
+                    Ok(true) => Ok(json!({"revoked": true})),
+                    Ok(false) => Err((-32000, tr("There is no such permission (it was removed already)").to_string())),
+                    Err(e) => Err((-32000, trf("The permission could not be removed: {why}", &[("why", e)]))),
+                }
+            }
+            "consent.cancel" => self.cancel(params, requester_of(ctx)),
             "record.start" => {
                 let mut o = parse_start(params)?;
                 o.dbus_address = self.dbus_address.clone();
-                let window = match &o.source {
-                    Source::Window { id } => self.window_info(*id),
-                    _ => None,
+                let requester = requester_of(ctx);
+                // a request_id is text or nothing at all (anything else is refused, never taken for "none")
+                let shown_id = match params.get("request_id") {
+                    None => None,
+                    Some(Value::String(id)) => Some(id.as_str()),
+                    Some(_) => return Err((-32602, format!("request_id: {}", tr("expected text")))),
                 };
-                let (fp, what) = (fingerprint(&o), describe_with(&o, window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()))));
-                // a recording that failed is over: tell, then make room for a new one (stopped outside the lock)
-                let failed = {
-                    let mut slot = lock(&self.core.slot);
-                    match std::mem::take(&mut *slot) {
+                // a flood, a made-up request_id, a request that may not replace the held one: refused here, cheaply,
+                // before the compositor is asked anything (two starts never decide at once; the lock is held only
+                // while deciding, never while the compositor, PipeWire or the file system are asked)
+                let fp = fingerprint(&o);
+                // who asks, for what the person allowed for longer, and what it captures (asked only where consent is)
+                // (the window's word that the person made this start by hand in it: true or false, nothing else)
+                let by_hand = match params.get("by_hand") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err((-32602, format!("by_hand: {}", tr("expected true or false")))),
+                };
+                let asks = if self.consent == Consent::Ask { self.asks(ctx, from_window, exe.as_ref(), &o, by_hand) } else { Asks::default() };
+                let held = {
+                    let _asking = lock(&self.asking);
+                    self.prompt_gate(&fp, requester, shown_id, exe.as_ref(), &asks)?
+                };
+                let (what, facts) = match held {
+                    // the request held for this program, asked again: it was described when it was asked (the compositor
+                    // is not asked again)
+                    Some(held) => held,
+                    None => {
+                        // a sound device by name: only one that exists now (never a name PipeWire would take the default
+                        // device for)
+                        self.resolve_devices(&mut o)?;
+                        // an area wholly on its monitor (never recorded as the whole monitor)
+                        self.area_on_screen(&o.source)?;
+                        // only a window that is open now: never "window N" for one that does not exist yet (ids are
+                        // handed out in order, so a program could otherwise ask for the next window the person opens)
+                        let window = match &o.source {
+                            Source::Window { id } => Some(self.window_info(*id).ok_or_else(|| {
+                                (
+                                    -32602,
+                                    trf("There is no window {id} to record: only a window that is open can be asked for", &[("id", id.to_string())]),
+                                )
+                            })?),
+                            _ => None,
+                        };
+                        let shown = window.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
+                        // whether it would replace a recording: asked of the file system with a deadline
+                        let exists = self.exists_within(&o.path, self.is_window(requester))?;
+                        let mut facts = facts_of(&o, shown);
+                        // checked against the process that connected only with its pidfd; said so otherwise
+                        let verified = ctx.is_some_and(|c| c.pidfd.is_some());
+                        facts.program = program_of(requester, from_window, exe.as_ref(), verified);
+                        facts.window = from_window;
+                        facts.scopes = asks.scopes();
+                        facts.grant_note = asks.note.clone();
+                        (describe_request(&facts.program, &o, shown, exists), facts)
+                    }
+                };
+                // a recording that failed is over: tell, then make room for a new one (stopped outside the lock).
+                // Whether it failed is asked of it with no lock held; it is taken out if it is still the one there
+                let running = {
+                    let slot = self.core.slot.lock();
+                    match &*slot {
                         Slot::Idle => None,
-                        s @ Slot::Starting { .. } => {
-                            *slot = s;
-                            return Err(app(tr("A recording is already starting").into()));
-                        }
-                        s @ Slot::Finishing { .. } => {
-                            *slot = s;
-                            return Err(app(tr("The recording that failed is still being finished: try again in a moment").into()));
-                        }
-                        s @ Slot::Stopping { .. } => {
-                            *slot = s;
+                        Slot::Starting { .. } => return Err(app(tr("A recording is already starting").into())),
+                        Slot::Stopping { .. } => {
                             return Err(app(tr("The last recording is still being stopped: try again in a moment").into()));
                         }
-                        Slot::Running { id, rec, notified } => {
-                            if rec.status().error.is_none() {
-                                *slot = Slot::Running { id, rec, notified };
-                                return Err(app(tr("A recording is already running").into()));
+                        Slot::Running { id, live, .. } => Some((*id, live.clone())),
+                    }
+                };
+                let failed = match running {
+                    None => None,
+                    Some((_, live)) if live.status().error.is_none() => return Err(app(tr("A recording is already running").into())),
+                    Some((id, _)) => {
+                        let mut slot = self.core.slot.lock();
+                        match std::mem::take(&mut *slot) {
+                            Slot::Running { id: i, rec, live, notified } if i == id => Some((id, rec, live, notified)),
+                            // finished meanwhile (its failure ended it): the place is looked at again below
+                            other => {
+                                *slot = other;
+                                None
                             }
-                            Some((rec, notified))
                         }
                     }
                 };
-                if let Some((rec, notified)) = failed {
-                    let st = rec.status();
+                if let Some((id, rec, live, notified)) = failed {
+                    let st = live.status();
                     if !notified {
                         self.emit(Event::RecordingFailed { path: st.path, error: st.error.unwrap_or_default() });
                     }
-                    let _ = rec.stop();
+                    // finished on a thread of its own: the new recording never waits on the old one's disk
+                    self.core.finish_off(id, rec, Tell::Nobody);
                 }
-                let used = self.check_consent(fp.clone(), what.clone())?;
+                // the consent step decides again, with the lock (what the gate saw may have changed meanwhile)
+                // (allowed without asking, by what the person allowed for longer: the answer says so too, to who asked)
+                let (used, unasked) = {
+                    let _asking = lock(&self.asking);
+                    let unasked = (self.consent == Consent::Ask).then(|| asks.allowed(&self.grants, shown_id)).flatten();
+                    (self.check_consent(fp.clone(), what.clone(), facts.clone(), requester, shown_id, exe.as_ref(), &asks)?, unasked)
+                };
+                // the devices it names, as they are now: one gone since the person allowed it is never replaced by the
+                // default device (the start fails, and the approval stays for a retry)
+                if let Err(e) = self.resolve_devices(&mut o) {
+                    self.restore_approval(fp, what, facts, used);
+                    return Err(e);
+                }
                 // the slow part (the compositor, the encoder, up to 10 s) runs with no lock held
                 let (id, cancel) = {
-                    let mut slot = lock(&self.core.slot);
+                    let mut slot = self.core.slot.lock();
                     // checked under the slot's lock, the same one `shutdown` takes: a start cannot slip in after it
                     if self.core.shutting_down.load(Ordering::Acquire) {
                         return Err(app(tr("The service is shutting down").into()));
@@ -1391,6 +3093,9 @@ impl Daemon {
                     let id = self.core.next_id.fetch_add(1, Ordering::Relaxed) + 1;
                     let cancel = Arc::new(AtomicBool::new(false));
                     *slot = Slot::Starting { id, cancel: cancel.clone(), failed: None };
+                    // who started it, set with the slot under its lock: never a moment where a recording is there and
+                    // its owner is not known
+                    *lock(&self.core.started_by) = Some(StartedBy { requester, exe: exe.clone(), window: from_window });
                     (id, cancel)
                 };
                 let notify: FailNotify = {
@@ -1401,35 +3106,47 @@ impl Daemon {
                 // a panic in the start (an encoder, a driver) must not leave the state at Starting for good
                 let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.starter {
                     Some(start) => start(o, notify),
-                    None => Recorder::start_notify(o, notify).map(|r| Box::new(r) as Box<dyn Running>),
+                    None => default_start(o, notify),
                 }))
                 .unwrap_or_else(|_| Err(StartError::environment(tr("The start failed unexpectedly"))));
-                let mut slot = lock(&self.core.slot);
+                // what the slot holds of it, taken before the lock (nothing of a recording is called with it held)
+                let started = started.map(|rec| {
+                    let (live, published) = (rec.live(), rec.published_flag());
+                    (rec, live, published)
+                });
+                let mut slot = self.core.slot.lock();
                 let early_failure = match &mut *slot {
                     Slot::Starting { failed, .. } => failed.take(),
                     _ => None,
                 };
                 let cancelled = cancel.load(Ordering::Acquire);
                 let out = match started {
-                    Ok(rec) if cancelled => {
+                    Ok((rec, live, _)) if cancelled => {
                         // the place stays taken while it is undone (the daemon's end waits for it)
                         *slot = Slot::Stopping { id };
                         drop(slot);
+                        drop(live);
                         let back = BackToIdle { core: &self.core, id };
                         rec.cancel();
                         drop(back);
                         Err(app(tr("The start was cancelled").into()))
                     }
-                    Ok(rec) => {
-                        let status = rec.status();
-                        rec.published();
-                        *slot = Slot::Running { id, rec, notified: false };
+                    Ok((rec, live, published)) => {
+                        published.store(true, Ordering::Release);
+                        *slot = Slot::Running { id, rec, live: live.clone(), notified: false };
                         drop(slot);
+                        let status = live.status();
+                        // a new recording: the last one's failure is no longer what the status says
+                        *lock(&self.core.last_failed) = None;
                         self.emit(Event::RecordingStarted { path });
                         if let Some(e) = early_failure {
                             self.core.recording_failed(id, e);
                         }
-                        serde_json::to_value(status).map_err(|e| app(e.to_string()))
+                        let mut v = serde_json::to_value(status).map_err(|e| app(e.to_string()))?;
+                        if let (Some(scope), Some(o)) = (unasked, v.as_object_mut()) {
+                            o.insert("allowed_without_asking".into(), json!(scope.word()));
+                        }
+                        Ok(v)
                     }
                     Err(e) => {
                         *slot = Slot::Idle;
@@ -1437,7 +3154,7 @@ impl Daemon {
                         // the environment failed (the encoder, the compositor), not the request: the approval stands, so
                         // a retry does not ask the person again
                         if !cancelled && e.environment {
-                            self.restore_approval(fp, what, used);
+                            self.restore_approval(fp, what, facts, used);
                         }
                         Err(app(e.message))
                     }
@@ -1460,15 +3177,13 @@ impl Daemon {
                         Some(v.as_f64().filter(|t| t.is_finite() && *t >= 0.0).ok_or_else(|| (-32602, format!("at_s: {}", tr("expected seconds"))))?)
                     }
                 };
-                let slot = lock(&self.core.slot);
-                match &*slot {
-                    Slot::Running { rec, .. } => {
-                        meant_for(params, &**rec)?;
-                        let m = rec.mark(&label, at_s).map_err(app)?;
-                        Ok(json!({"at_s": m.at_s, "label": m.label}))
-                    }
-                    _ => Err(app(tr("No recording is running").into())),
-                }
+                // which recording, with the lock; the marker taken and saved without it (saving may wait a while for
+                // the disk)
+                let live = self.running_live(ctx, exe.as_ref())?;
+                meant_for(params, &*live)?;
+                let (m, save) = live.mark(&label, at_s).map_err(app)?;
+                save().map_err(app)?;
+                Ok(json!({"at_s": m.at_s, "label": m.label}))
             }
             "record.unmark" => {
                 let at_s = params
@@ -1477,27 +3192,65 @@ impl Daemon {
                     .filter(|t| t.is_finite())
                     .ok_or_else(|| (-32602, format!("at_s: {}", tr("expected seconds"))))?;
                 let label = params.get("label").and_then(Value::as_str).ok_or_else(|| (-32602, format!("label: {}", tr("expected text"))))?;
-                let slot = lock(&self.core.slot);
-                match &*slot {
-                    Slot::Running { rec, .. } => {
-                        meant_for(params, &**rec)?;
-                        Ok(json!({"removed": rec.unmark(at_s, label).map_err(app)?}))
-                    }
-                    _ => Err(app(tr("No recording is running").into())),
-                }
+                // which recording, with the lock (and only one its program or the window may change); the marker taken
+                // back and the list saved without it
+                let live = self.running_live(ctx, exe.as_ref())?;
+                meant_for(params, &*live)?;
+                let (removed, save) = live.unmark(at_s, label).map_err(app)?;
+                save().map_err(app)?;
+                Ok(json!({"removed": removed}))
             }
             "record.replay" => {
-                // the copy is taken under the lock; the clip is written after it (status and stop keep answering)
-                let (config, samples, path) = {
-                    let slot = lock(&self.core.slot);
-                    match &*slot {
-                        Slot::Running { rec, .. } => rec.replay_snapshot().map_err(app)?,
-                        _ => return Err(app(tr("No recording is running").into())),
-                    }
+                // which recording, with the lock; the copy taken without it, from memory (never the mux, which a stuck
+                // disk may hold: round 35, nor the disk: round 36); the clip is written after it, on a thread of its own
+                let (config, samples, path) = self.running_live(ctx, exe.as_ref())?.replay_snapshot().map_err(app)?;
+                // written on a thread of its own and listed as being finished, like a recording's file: the answer
+                // waits a while for it, never for a disk that does not finish; a clip still being written is said so,
+                // and `replay_saved` or `replay_failed` says when it ends
+                let id = self.core.next_id.fetch_add(1, Ordering::AcqRel) + 1;
+                // its first name, claimed now in memory (none another clip of this service went by): whatever happens
+                // to it, it is told of by a name of its own
+                let path = {
+                    let mut names = lock(&self.core.clip_names);
+                    let free = crate::replay::names(&path).find(|p| !names.contains_key(p));
+                    let first = free.unwrap_or(path);
+                    names.insert(first.clone(), id);
+                    first
                 };
-                let summary =
-                    crate::replay::write_clip(&path, &config, &samples).map_err(|e| app(format!("{}: {e}", tr("The clip could not be saved"))))?;
-                Ok(json!({"path": path.display().to_string(), "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
+                let meant = path.display().to_string();
+                #[cfg(test)]
+                let stuck = self.clip_stuck.clone();
+                let core = self.core.clone();
+                let write: Finishing = Box::new(move || {
+                    #[cfg(test)]
+                    while stuck.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    // its name made here, off the lock: its first, or the next one free on disk that no other clip of
+                    // this service went by (never over a file, never two clips at one name)
+                    let claim = |p: &Path| {
+                        let mine = *lock(&core.clip_names).entry(p.to_path_buf()).or_insert(id) == id;
+                        if mine {
+                            core.renamed(id, p.display().to_string());
+                        }
+                        mine
+                    };
+                    crate::replay::write_clip(&path, &config, &samples, claim)
+                        .map(|(summary, at)| (summary, Status { path: at.display().to_string(), ..Status::default() }))
+                        .map_err(|e| format!("{}: {e}", tr("The clip could not be saved")))
+                });
+                let done = self.core.finish_with(id, meant.clone(), Tell::Clip, write);
+                match done.wait(STOP_ANSWER_WAIT) {
+                    // (the clip's id: it names it in the events and the status whatever name it ends up with; its path
+                    // is only where it is, or is to be, as of now)
+                    Some(Ok((summary, at))) => {
+                        Ok(json!({"id": id, "path": at.path, "duration_s": summary.duration_ns as f64 / 1e9, "bytes": summary.bytes}))
+                    }
+                    // (its id with the reason: the `replay_failed` of it is known as this answer's)
+                    Some(Err(e)) => Err(app(format!("{e}{CLIP_MARK}{id}"))),
+                    // still being written: where it goes (made by now, or the name it is to have)
+                    None => Ok(json!({"id": id, "path": self.core.finishing_path(id).unwrap_or(meant), "finishing": true})),
+                }
             }
             "live.start" => {
                 // sending the screen off this computer is a decision like capturing again: only the app the person uses
@@ -1516,25 +3269,22 @@ impl Daemon {
                     plain_max("url", &url, 1024)?;
                     dests.push(crate::live::Destination { name, url, key });
                 }
-                let slot = lock(&self.core.slot);
-                match &*slot {
-                    Slot::Running { rec, .. } => {
-                        rec.live_start(dests).map_err(app)?;
-                        *lock(&self.core.live_seen) = Some(Instant::now());
-                        *lock(&self.core.live_ended) = None;
-                        self.core.live_by_app.store(self.is_the_persons_app(ctx), Ordering::Release);
-                        self.core.watch_live();
-                        Ok(json!({"live": rec.live_status()}))
-                    }
-                    _ => Err(app(tr("No recording is running").into())),
-                }
+                let by_app = self.is_the_persons_app(ctx);
+                // which recording, with the daemon's lock; its live started without it (the live's turn held: a watcher
+                // ending right now is off before, or sees this live)
+                let live = self.running_now()?;
+                let _turn = lock(&self.core.live_turn);
+                live.live_start(dests).map_err(app)?;
+                *lock(&self.core.live_seen) = Some(Instant::now());
+                *lock(&self.core.live_ended) = None;
+                self.core.live_by_app.store(by_app, Ordering::Release);
+                self.core.watch_live();
+                Ok(json!({"live": live.live_status()}))
             }
             "live.stop" => {
-                let slot = lock(&self.core.slot);
-                match &*slot {
-                    Slot::Running { rec, .. } => Ok(json!({"live": rec.live_stop().map_err(app)?})),
-                    _ => Err(app(tr("No recording is running").into())),
-                }
+                let live = self.running_now()?;
+                let _turn = lock(&self.core.live_turn);
+                Ok(json!({"live": live.live_stop().map_err(app)?}))
             }
             "live.status" => {
                 // the app the person uses asks every second while it shows a live: that it asks is that it is alive
@@ -1543,10 +3293,9 @@ impl Daemon {
                     *lock(&self.core.live_seen) = Some(Instant::now());
                 }
                 let ended = lock(&self.core.live_ended).clone();
-                let slot = lock(&self.core.slot);
-                match &*slot {
-                    Slot::Running { rec, .. } => Ok(json!({"live": rec.live_status(), "ended": ended})),
-                    _ => Ok(json!({"live": [], "ended": ended})),
+                match self.running_now() {
+                    Ok(live) => Ok(json!({"live": live.live_status(), "ended": ended})),
+                    Err(_) => Ok(json!({"live": [], "ended": ended})),
                 }
             }
             "record.pause" | "record.resume" => {
@@ -1555,38 +3304,71 @@ impl Daemon {
                 if method == "record.resume" {
                     self.may_resume(ctx)?;
                 }
-                let slot = lock(&self.core.slot);
-                match &*slot {
-                    Slot::Running { rec, .. } => {
-                        rec.set_paused(method == "record.pause").map_err(app)?;
-                        Ok(json!({"paused": method == "record.pause"}))
-                    }
-                    _ => Err(app(tr("No recording is running").into())),
-                }
+                self.running_live(ctx, exe.as_ref())?.set_paused(method == "record.pause").map_err(app)?;
+                Ok(json!({"paused": method == "record.pause"}))
             }
             "record.status" => {
-                let slot = lock(&self.core.slot);
-                let mut v = match &*slot {
-                    Slot::Idle => json!({"recording": false}),
-                    Slot::Starting { .. } => json!({"recording": false, "starting": true}),
-                    Slot::Finishing { error, .. } => json!({"recording": false, "finishing": true, "error": error}),
-                    Slot::Stopping { .. } => json!({"recording": false, "stopping": true}),
-                    Slot::Running { rec, .. } => return serde_json::to_value(rec.status()).map_err(|e| app(e.to_string())),
+                // the last recording's failure stays said until the next start: a client that only polls learns it
+                let last_error = lock(&self.core.last_failed).as_ref().map(|(_, e)| e.clone());
+                // what is being finished on disk (and, of a recording that failed, why), whatever runs now
+                let finishing = self.core.finishing_json();
+                let failing = lock(&self.core.finishing).iter().rev().find_map(|f| f.error.clone());
+                // which recording, with the lock; its status asked without it
+                let said = {
+                    let slot = self.core.slot.lock();
+                    match &*slot {
+                        Slot::Idle => Err(match (failing, last_error) {
+                            (Some(e), _) => json!({"recording": false, "error": e}),
+                            (None, Some(e)) => json!({"recording": false, "last_error": e}),
+                            (None, None) => json!({"recording": false}),
+                        }),
+                        Slot::Starting { .. } => Err(json!({"recording": false, "starting": true})),
+                        Slot::Stopping { .. } => Err(json!({"recording": false, "stopping": true})),
+                        Slot::Running { live, .. } => Ok(live.clone()),
+                    }
                 };
-                if let Some(last) = lock(&self.core.last_recording).clone() {
-                    v["last"] = last;
+                let running = said.is_ok();
+                let mut v = match said {
+                    Ok(live) => serde_json::to_value(live.status()).map_err(|e| app(e.to_string()))?,
+                    Err(v) => v,
+                };
+                if let (Some(f), Some(o)) = (finishing, v.as_object_mut()) {
+                    o.insert("finishing".into(), f);
+                }
+                // how the last clips ended (the service's word)
+                let clips: Vec<Value> = lock(&self.core.clips_ended).iter().cloned().collect();
+                if let (false, Some(o)) = (clips.is_empty(), v.as_object_mut()) {
+                    o.insert("clips".into(), Value::Array(clips));
+                }
+                // what the last recording stopped here covered, while none runs (a running one says its own)
+                if let (false, Some(last), Some(o)) = (running, lock(&self.core.last_recording).clone(), v.as_object_mut()) {
+                    o.insert("last".into(), last);
                 }
                 Ok(v)
             }
             "record.stop" => {
-                let (id, rec, notified) = {
-                    let mut slot = lock(&self.core.slot);
+                let window = self.is_caller_window(ctx);
+                let (id, rec, live, notified) = {
+                    let mut slot = self.core.slot.lock();
+                    self.may_control(&slot, window, ctx, exe.as_ref())?;
                     match std::mem::take(&mut *slot) {
-                        Slot::Idle => return Err(app(tr("No recording is running").into())),
+                        Slot::Idle => {
+                            drop(slot);
+                            // a recording that failed and is being finished: the stop waits for it (a while) and says
+                            // its final word (where what it recorded was kept), or why it failed while it still is
+                            let failing = lock(&self.core.finishing).iter().rev().find_map(|f| f.error.clone().map(|e| (e, f.done.clone())));
+                            if let Some((error, done)) = failing {
+                                return Err(app(match done.wait(STOP_ANSWER_WAIT) {
+                                    Some(Err(word)) => word,
+                                    _ => error,
+                                }));
+                            }
+                            return Err(app(tr("No recording is running").into()));
+                        }
                         s @ Slot::Stopping { .. } => {
                             // already being stopped (by another call): this one waits for it too
                             *slot = s;
-                            let _ = self.core.changed.wait_timeout_while(slot, FINISH_WAIT, |s| matches!(s, Slot::Stopping { .. }));
+                            drop(slot.wait_while(&self.core.changed, FINISH_WAIT, |s| matches!(s, Slot::Stopping { .. })));
                             return Err(app(tr("The recording was already being stopped").into()));
                         }
                         s @ Slot::Starting { .. } => {
@@ -1597,46 +3379,37 @@ impl Daemon {
                             *slot = s;
                             return Ok(json!({"cancelled": true}));
                         }
-                        s @ Slot::Finishing { .. } => {
-                            // already being finished: the stop waits for it and says its final word (where what it
-                            // recorded was kept)
-                            let (fid, error) = if let Slot::Finishing { id, error } = &s { (*id, error.clone()) } else { (0, String::new()) };
-                            *slot = s;
-                            drop(self.core.changed.wait_timeout_while(slot, FINISH_WAIT, |s| matches!(s, Slot::Finishing { .. })));
-                            let word = lock(&self.core.last_failed).as_ref().filter(|(i, _)| *i == fid).map(|(_, e)| e.clone());
-                            return Err(app(word.unwrap_or(error)));
-                        }
-                        Slot::Running { id, rec, notified } => {
+                        Slot::Running { id, rec, live, notified } => {
                             *slot = Slot::Stopping { id };
-                            (id, rec, notified)
+                            (id, rec, live, notified)
                         }
                     }
                 };
-                // the place stays taken until the file is finished (the daemon's end waits for it), then is given back
+                // the capture halts with no lock held (its threads and the compositor, never the disk); the place stays
+                // taken meanwhile, and is given back as the file goes to be finished on a thread of its own: no call
+                // waits on the disk (round 34: a stuck disk held this answer, and every start on any disk, for good)
                 let back = BackToIdle { core: &self.core, id };
-                let before = rec.status();
-                let path = before.path.clone();
+                let before = live.status();
                 // what it covered: its last stretch until now (or until the pause it was in) and its media time then
                 *lock(&self.core.last_recording) = Some(json!({
-                    "path": before.path,
+                    "path": before.path.clone(),
                     "origin_ns": before.origin_ns,
                     "since_ns": before.stretch_since_ns,
                     "until_ns": before.paused_since_ns.unwrap_or_else(cast_core::clock::monotonic_ns),
                     "media_s": before.duration_s,
                 }));
-                // (the place is given back when this ends: after the event went out)
-                let _back = back;
-                let stopped = rec.stop();
-                let (summary, status) = match stopped {
-                    Ok(x) => x,
-                    Err(e) => {
-                        if !notified {
-                            self.emit(Event::RecordingFailed { path, error: e.clone() });
-                        }
-                        return Err(app(e));
-                    }
+                let status = Status { recording: false, ..before };
+                drop(live);
+                (rec.halt_handle())();
+                let done = self.core.finish_off(id, rec, Tell::Stopped { notified });
+                drop(back);
+                // the answer: what the file holds once finished, or that it is being finished on disk (the events say
+                // when it really ends)
+                let (summary, status) = match done.wait(STOP_ANSWER_WAIT) {
+                    Some(Ok(x)) => x,
+                    Some(Err(e)) => return Err(app(e)),
+                    None => return Ok(json!({"path": status.path, "finishing": true, "status": status})),
                 };
-                self.emit(Event::RecordingStopped { path });
                 Ok(json!({
                     "path": status.path,
                     "duration_s": summary.duration_ns as f64 / 1e9,
@@ -1654,37 +3427,63 @@ impl Daemon {
     /// Serves connections until the listener fails. Each connection gets a thread, up to the limit.
     pub fn serve(self: Arc<Self>, listener: UnixListener) {
         let me = my_uid();
+        // every accepted connection says who sent each piece of its data, from its first byte
+        pass_credentials(&listener);
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
             if !peer_allowed(peer_uid(&conn), me) {
                 // another user (or unknown): closed without a word
                 continue;
             }
-            if self.active.fetch_add(1, Ordering::AcqRel) >= self.limits.connections {
-                self.active.fetch_sub(1, Ordering::AcqRel);
-                let _ = send_line(&mut conn, &error(&Value::Null, -32000, tr("Too many connections")));
+            // (inherited from the listening socket; set again in case a kernel did not)
+            pass_credentials(&conn);
+            let (peer, pidfd) = match peer_identity(&conn) {
+                Some((p, fd)) => (Some(p), fd),
+                None => (None, None),
+            };
+            let pid = peer.as_ref().map_or(0, |p| p.pid);
+            let window = self.is_window(peer.as_ref().and_then(|p| p.start.map(|s| (p.pid, s))));
+            let refused = {
+                let mut places = lock(&self.places);
+                // places are kept for the window only where there is one (a daemon the app started)
+                let r = admit(window, self.handler_secret.is_some(), &places, pid, &self.limits);
+                if r.is_none() {
+                    places.take(window, pid);
+                }
+                r
+            };
+            if let Some(why) = refused {
+                let mut line = error(&Value::Null, -32000, why).to_string();
+                line.push('\n');
+                let _ = conn.write_all(line.as_bytes());
                 continue;
             }
             let d = self.clone();
-            let cred = peer_cred(&conn);
             let spawned = std::thread::Builder::new().name("cast-rpc".into()).spawn(move || {
                 // the connection's end is counted whatever happens in it (a panic must not leak the slot)
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.client(conn, cred)));
-                d.active.fetch_sub(1, Ordering::AcqRel);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.client(conn, peer, pidfd)));
+                lock(&d.places).give_back(window, pid);
             });
             if spawned.is_err() {
-                self.active.fetch_sub(1, Ordering::AcqRel);
+                lock(&self.places).give_back(window, pid);
             }
         }
     }
 
-    fn client(&self, conn: UnixStream, cred: Option<(u32, u32)>) {
+    fn client(&self, conn: UnixStream, peer: Option<Peer>, pidfd: Option<std::os::fd::OwnedFd>) {
+        // a peer that sends and never reads: a reply that cannot be written in `write_wait` drops the connection
+        // (the socket's own deadline, shared by both its descriptors; the window's handler connection sets a shorter one)
+        let _ = conn.set_write_timeout(Some(self.limits.write_wait));
         let Ok(clone) = conn.try_clone() else { return };
         let out: SharedOut = Arc::new(Mutex::new(clone));
+        // who is at the other end (`peer_process`, when it connected): the process (pid and start) a person's approval is for
         let ctx = ConnCtx {
             id: self.next_conn.fetch_add(1, Ordering::Relaxed),
-            uid: cred.map(|c| c.1),
-            process: cred.and_then(|c| process_identity(c.0)),
+            uid: peer.as_ref().map(|p| p.uid),
+            pid: peer.as_ref().map(|p| p.pid),
+            start: peer.as_ref().and_then(|p| p.start),
+            exe: peer.and_then(|p| p.exe),
+            pidfd: pidfd.map(Arc::new),
             out: out.clone(),
         };
         // a panic while serving ends this connection only, and it stops being the handler
@@ -1693,34 +3492,75 @@ impl Daemon {
     }
 
     fn serve_connection(&self, conn: UnixStream, ctx: &ConnCtx) {
-        let mut reader = BufReader::new(conn);
-        let mut buf = Vec::new();
+        // each request must come whole within `idle` of the last one (or of connecting): a connection that sends nothing,
+        // or a byte now and then without ever ending the line, is closed (somebody holding places). The window's
+        // registered connection waits for the daemon's own messages, so it has no such deadline.
+        let mut deadline = Instant::now() + self.limits.idle;
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
         loop {
-            buf.clear();
-            // at most one byte past the limit is read: a longer line is refused without being buffered
-            match (&mut reader).take(self.limits.line as u64 + 1).read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+            // every whole line that came is served
+            while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                if line.len() - 1 > self.limits.line {
+                    let _ = send_line(&ctx.out, &error(&Value::Null, -32600, tr("Request too long")));
+                    return;
+                }
+                if !self.serve_line(ctx, &line) {
+                    return;
+                }
+                deadline = Instant::now() + self.limits.idle;
             }
-            let ends = buf.last() == Some(&b'\n');
-            if buf.len() - usize::from(ends) > self.limits.line {
-                let _ = send_line(&mut *lock(&ctx.out), &error(&Value::Null, -32600, tr("Request too long")));
-                break;
+            // a longer line is refused without being buffered past the limit (one read more at most)
+            if pending.len() > self.limits.line {
+                let _ = send_line(&ctx.out, &error(&Value::Null, -32600, tr("Request too long")));
+                return;
             }
-            let line = String::from_utf8_lossy(&buf);
-            if line.trim().is_empty() {
-                continue;
+            let handler = lock(&self.core.handler).as_ref().is_some_and(|h| h.conn == ctx.id);
+            let wait = if handler { None } else { Some(deadline.saturating_duration_since(Instant::now())) };
+            if wait.is_some_and(|w| w.is_zero()) {
+                return;
             }
-            // counted until its answer is written: the daemon's end waits for it (a stop's answer reaches its caller)
-            let _answering = Answering::new(&self.core.answering);
-            if let Some(reply) = self.handle_from(Some(ctx), &line) {
+            let _ = conn.set_read_timeout(wait);
+            match read_with_sender(&conn, &mut chunk) {
+                // a piece not known to come from the process that connected (another one it shared the socket with,
+                // none said, or descriptors attached): its requests would be told as that one's. Refused, and closed
+                Ok((n, got)) if (n > 0 || got.descriptors) && !from_the_peer(&got, ctx.pid) => {
+                    let why = tr("A request came from another process than the one that connected: the connection is closed");
+                    let _ = send_line(&ctx.out, &error(&Value::Null, -32000, why.to_string()));
+                    return;
+                }
+                Ok((0, _)) => {
+                    // a line cut by the end of the stream is served as it is
+                    if !pending.is_empty() && pending.len() <= self.limits.line {
+                        let line = std::mem::take(&mut pending);
+                        self.serve_line(ctx, &line);
+                    }
+                    return;
+                }
+                Ok((n, _)) => pending.extend_from_slice(&chunk[..n]),
+                // the deadline is checked again above (the registered connection simply waits again)
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Serves one request line; whether the connection can still be written to.
+    fn serve_line(&self, ctx: &ConnCtx, line: &[u8]) -> bool {
+        let line = String::from_utf8_lossy(line);
+        if line.trim().is_empty() {
+            return true;
+        }
+        // counted until its answer is written: the daemon's end waits for it (a stop's answer reaches its caller)
+        let _answering = Answering::new(&self.core.answering);
+        match self.handle_from(Some(ctx), &line) {
+            Some(reply) => {
                 #[cfg(test)]
                 std::thread::sleep(self.answer_delay);
-                let ok = send_line(&mut *lock(&ctx.out), &reply).is_ok();
-                if !ok {
-                    break;
-                }
+                send_line(&ctx.out, &reply)
             }
+            None => true,
         }
     }
 
@@ -1728,35 +3568,39 @@ impl Daemon {
     /// [`SHUTDOWN_WAIT`]), so the file it opened is closed, or removed when empty, before the process goes.
     pub fn shutdown(&self) {
         let rec = {
-            let mut slot = lock(&self.core.slot);
+            let mut slot = self.core.slot.lock();
             self.core.shutting_down.store(true, Ordering::Release);
             match std::mem::take(&mut *slot) {
-                Slot::Running { rec, .. } => Some(rec),
                 s @ Slot::Starting { .. } => {
                     if let Slot::Starting { cancel, .. } = &s {
                         cancel.store(true, Ordering::Release);
                     }
                     *slot = s;
-                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| {
-                        matches!(s, Slot::Starting { .. } | Slot::Stopping { .. } | Slot::Finishing { .. })
-                    });
+                    drop(slot.wait_while(&self.core.changed, SHUTDOWN_WAIT, |s| matches!(s, Slot::Starting { .. } | Slot::Stopping { .. })));
                     None
                 }
-                s @ (Slot::Finishing { .. } | Slot::Stopping { .. }) => {
-                    // a recording being stopped or finished: the process waits for it (its end, or its hidden copy, would
-                    // be lost otherwise)
+                s @ Slot::Stopping { .. } => {
+                    // a recording being stopped: its capture halts, then its file is being finished (waited for below)
                     *slot = s;
-                    let _ = self.core.changed.wait_timeout_while(slot, SHUTDOWN_WAIT, |s| {
-                        matches!(s, Slot::Starting { .. } | Slot::Stopping { .. } | Slot::Finishing { .. })
-                    });
+                    drop(slot.wait_while(&self.core.changed, SHUTDOWN_WAIT, |s| matches!(s, Slot::Starting { .. } | Slot::Stopping { .. })));
                     None
                 }
+                Slot::Running { id, rec, live, notified } => Some((id, rec, live, notified)),
                 Slot::Idle => None,
             }
         };
-        if let Some(r) = rec {
-            let _ = r.stop();
+        if let Some((id, rec, live, notified)) = rec {
+            drop(live);
+            (rec.halt_handle())();
+            self.core.finish_off(id, rec, Tell::Stopped { notified });
         }
+        // what is being finished on disk is waited for, a while (its end, or its hidden copy, would be lost otherwise);
+        // one a stuck disk holds stays for the recovery
+        #[cfg(test)]
+        let wait = self.shutdown_wait.unwrap_or(SHUTDOWN_WAIT);
+        #[cfg(not(test))]
+        let wait = SHUTDOWN_WAIT;
+        self.core.wait_finished(wait);
         // the answers of the calls under way go out before the process does (a stop's caller hears how it ended)
         let end = Instant::now() + ANSWERS_WAIT;
         while self.core.answering.load(Ordering::Acquire) > 0 && Instant::now() < end {
@@ -1767,7 +3611,7 @@ impl Daemon {
 
 /// A mark (or unmark) that names the recording it is meant for is refused when that recording is over: a chapter of one
 /// recording never lands in the next one.
-fn meant_for(params: &Value, rec: &dyn Running) -> Result<(), (i64, String)> {
+fn meant_for(params: &Value, rec: &dyn Live) -> Result<(), (i64, String)> {
     // the recording's start too, when given: a new recording at the same name is another one
     if let Some(o) = params.get("origin_ns").filter(|v| !v.is_null()) {
         if o.as_u64() != Some(rec.status().origin_ns) {
@@ -1792,7 +3636,7 @@ pub const SHUTDOWN_WAIT: Duration = FINISH_WAIT;
 /// A one-shot client: sends one request, returns the reply.
 pub fn request(socket: &Path, method: &str, params: Value) -> std::io::Result<Value> {
     let mut s = UnixStream::connect(socket)?;
-    send_line(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))?;
+    write_line(&mut s, &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line)?;
     serde_json::from_str(&line).map_err(std::io::Error::other)
@@ -1801,9 +3645,50 @@ pub fn request(socket: &Path, method: &str, params: Value) -> std::io::Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Ends the test thread's watch when the test ends (its thread's locals are dropped then).
+    struct Watch(Arc<AtomicBool>);
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    thread_local! {
+        static WATCH: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// How long one test may take, even on a loaded machine.
+    const TEST_BUDGET: Duration = Duration::from_secs(120);
+
+    /// A test that hangs fails the run instead of blocking it: past [`TEST_BUDGET`] the test binary says which test and
+    /// aborts. Armed by the helpers every test of this module uses (once per test thread).
+    fn watch() {
+        WATCH.with(|w| {
+            if w.borrow().is_some() {
+                return;
+            }
+            let done = Arc::new(AtomicBool::new(false));
+            let (d2, name) = (done.clone(), std::thread::current().name().unwrap_or("?").to_string());
+            std::thread::spawn(move || {
+                let end = Instant::now() + TEST_BUDGET;
+                while !d2.load(Ordering::Acquire) {
+                    if Instant::now() >= end {
+                        eprintln!("{name}: still running after {} s: the tests are stopped (a hang fails)", TEST_BUDGET.as_secs());
+                        std::process::abort();
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            *w.borrow_mut() = Some(Watch(done));
+        });
+    }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-rpc-{}-{name}", std::process::id()));
+        watch();
+        let dir = cast_core::testing::path(&format!("kalango-cast-rpc-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1822,15 +3707,59 @@ mod tests {
     }
 
     /// A daemon whose bus does not exist (a start that passes every check fails on the bus, which is not the
-    /// consent error) and a log of the events its trusted channel receives.
+    /// consent error) and a log of the events its trusted channel (the terminal) receives. It has no handler secret:
+    /// consent goes through the terminal, as with a daemon started by hand (see [`spawned_daemon`] for the app's).
     fn daemon(consent: Consent) -> (Daemon, Arc<Mutex<Vec<Event>>>) {
+        watch();
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_consent(consent)
-            .with_handler_secret(SECRET.into())
+            .with_limits(Limits { prompt_gap: Duration::ZERO, read_time: Duration::ZERO, deny_backoff: Duration::ZERO, ..Limits::default() })
+            .with_devices(lab_devices(Arc::default()))
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
+    }
+
+    /// A computer's sound named by a virtual device (a mix, a loopback) is said to possibly carry a microphone, in the
+    /// fixed line and the description; a real output is not.
+    #[test]
+    fn a_virtual_output_is_said_to_maybe_carry_a_microphone() {
+        let dir = scratch("virtual-sink");
+        let (d, log) = daemon(Consent::Ask);
+        let line = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { facts, what, .. }) => (facts.desktop_audio.clone(), what.clone()),
+            other => panic!("{other:?}"),
+        };
+        let mut p = start_params(&dir.join("a.mp4"));
+        p["mic"] = json!(false);
+        p["desktop_audio"] = json!("lab-mix");
+        assert_eq!(call_from(&d, &conn(1, my_uid()).0, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let (row, what) = line(&log);
+        let note = trf("{device} — virtual: it may carry a microphone", &[("device", trf("ON — device {name}", &[("name", quote("lab-mix"))]))]);
+        assert_eq!(row, note);
+        assert!(what.contains(&note), "{what}");
+        p["desktop_audio"] = json!("lab-sink");
+        assert_eq!(call_from(&d, &conn(2, my_uid()).0, "record.start", p)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(line(&log).0, trf("ON — device {name}", &[("name", quote("lab-sink"))]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sound devices of these tests (never the machine's PipeWire): a sink "lab-sink" (serial 41), a source "lab-mic"
+    /// (serial 42), and a source a program named "desligado" (serial 43); `gone` takes names out.
+    fn lab_devices(gone: Arc<Mutex<Vec<String>>>) -> DeviceList {
+        Arc::new(move || {
+            let d = |name: &str, serial: &str, sink: bool| cast_capture::AudioDevice {
+                name: name.into(),
+                description: name.into(),
+                serial: serial.into(),
+                sink,
+                virtual_device: name.contains("mix"),
+            };
+            let all = vec![d("lab-sink", "41", true), d("lab-mic", "42", false), d("desligado", "43", false), d("lab-mix", "44", true)];
+            let gone = gone.lock().unwrap();
+            Ok(all.into_iter().filter(|x| !gone.contains(&x.name)).collect())
+        })
     }
 
     fn token_of(log: &Mutex<Vec<Event>>) -> String {
@@ -1840,9 +3769,13 @@ mod tests {
         }
     }
 
-    /// A recording that is not real: counts what is done to it.
-    #[derive(Default)]
+    /// A recording that is not real: counts what is done to it. Its live side is a copy sharing its state.
+    #[derive(Default, Clone)]
     struct Fake {
+        /// Every call into it looks at this folder first (a real recording's disk: never with the daemon's lock held).
+        touches: Option<PathBuf>,
+        /// Only its end (stop, cancel) does, as a real one's: the rest is memory, and the compositor.
+        quiet: bool,
         path: String,
         error: Arc<Mutex<Option<String>>>,
         halted: Arc<AtomicUsize>,
@@ -1855,7 +3788,14 @@ mod tests {
         stop_takes: Duration,
         stop_panics: bool,
         cancels: Arc<AtomicUsize>,
-        published: Arc<AtomicUsize>,
+        published: Arc<AtomicBool>,
+        /// While set, its stop does not end (its disk does not finish anything).
+        stuck: Option<Arc<AtomicBool>>,
+        /// How long saving a marker takes (its disk), and what it says when it fails.
+        mark_takes: Duration,
+        mark_fails: Option<String>,
+        /// Its replay buffer's copy, and where its clip goes.
+        replay: Option<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf)>,
         /// The destinations of the lives started (name, url; the key is kept apart to check it never shows).
         lives: Arc<Mutex<Vec<(String, String, String)>>>,
         /// The lives ended, and the chapters undone.
@@ -1864,34 +3804,63 @@ mod tests {
         unmarks: Arc<Mutex<Vec<(f64, String)>>>,
     }
 
+    impl Fake {
+        fn touch(&self) {
+            if let Some(dir) = &self.touches {
+                let _ = std::fs::metadata(dir);
+            }
+        }
+        fn touch_unless_quiet(&self) {
+            if !self.quiet {
+                self.touch();
+            }
+        }
+    }
+
     impl Running for Fake {
-        fn status(&self) -> Status {
-            Status { recording: true, path: self.path.clone(), error: self.error.lock().unwrap().clone(), ..Status::default() }
+        fn live(&self) -> Arc<dyn Live> {
+            self.touch_unless_quiet();
+            Arc::new(self.clone())
+        }
+        fn published_flag(&self) -> Arc<AtomicBool> {
+            self.touch_unless_quiet();
+            self.published.clone()
         }
         fn halt_handle(&self) -> Box<dyn FnOnce() + Send> {
+            self.touch_unless_quiet();
             let (halted, takes) = (self.halted.clone(), self.halt_takes);
             Box::new(move || {
                 std::thread::sleep(takes);
                 halted.fetch_add(1, Ordering::SeqCst);
             })
         }
-        fn published(&self) {
-            self.published.fetch_add(1, Ordering::SeqCst);
-        }
         fn cancel(self: Box<Self>) {
+            self.touch();
             std::thread::sleep(self.stop_takes);
             self.cancels.fetch_add(1, Ordering::SeqCst);
         }
         fn stop(self: Box<Self>) -> Result<(cast_mux::Summary, Status), String> {
+            self.touch();
             std::thread::sleep(self.stop_takes);
+            while self.stuck.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             self.stopped.fetch_add(1, Ordering::SeqCst);
             assert!(!self.stop_panics, "the stop panicked");
             if let Some(e) = &self.stop_error {
                 return Err(e.clone());
             }
-            Ok((cast_mux::Summary::default(), Status { path: self.path.clone(), ..Status::default() }))
+            Ok((cast_mux::Summary { duration_ns: 2_500_000_000, ..Default::default() }, Status { path: self.path.clone(), ..Status::default() }))
+        }
+    }
+
+    impl Live for Fake {
+        fn status(&self) -> Status {
+            self.touch_unless_quiet();
+            Status { recording: true, path: self.path.clone(), error: self.error.lock().unwrap().clone(), ..Status::default() }
         }
         fn set_paused(&self, paused: bool) -> Result<(), String> {
+            self.touch_unless_quiet();
             let was = self.paused.swap(paused, Ordering::SeqCst);
             if was == paused {
                 return Err(if paused { "already paused" } else { "not paused" }.into());
@@ -1899,16 +3868,19 @@ mod tests {
             Ok(())
         }
         fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
+            self.touch_unless_quiet();
             self.live_on.store(true, Ordering::SeqCst);
             self.lives.lock().unwrap().extend(dests.into_iter().map(|d| (d.name, d.url, d.key)));
             Ok(())
         }
         fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
+            self.touch_unless_quiet();
             self.live_stops.fetch_add(1, Ordering::SeqCst);
             self.live_on.store(false, Ordering::SeqCst);
             Ok(Vec::new())
         }
         fn live_status(&self) -> Vec<crate::live::DestStatus> {
+            self.touch_unless_quiet();
             if !self.live_on.load(Ordering::SeqCst) {
                 return Vec::new();
             }
@@ -1924,18 +3896,29 @@ mod tests {
                 warning: None,
             }]
         }
-        fn unmark(&self, at_s: f64, label: &str) -> Result<bool, String> {
+        fn unmark(&self, at_s: f64, label: &str) -> Result<(bool, Saving), String> {
+            self.touch_unless_quiet();
             self.unmarks.lock().unwrap().push((at_s, label.to_string()));
-            Ok(true)
+            Ok((true, Box::new(|| Ok(()))))
         }
-        fn mark(&self, label: &str, at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
+        fn mark(&self, label: &str, at_s: Option<f64>) -> Result<(cast_core::markers::Marker, Saving), String> {
+            self.touch_unless_quiet();
             if let Some(t) = at_s {
                 self.marks.lock().unwrap().push(format!("{label}@{t}"));
-                return Ok(cast_core::markers::Marker { at_s: t, label: label.to_string() });
+                return Ok((cast_core::markers::Marker { at_s: t, label: label.to_string() }, Box::new(|| Ok(()))));
             }
             let mut m = self.marks.lock().unwrap();
             m.push(label.to_string());
-            Ok(cast_core::markers::Marker { at_s: m.len() as f64, label: label.to_string() })
+            let (takes, fails) = (self.mark_takes, self.mark_fails.clone());
+            let save: Saving = Box::new(move || {
+                std::thread::sleep(takes);
+                fails.map_or(Ok(()), Err)
+            });
+            Ok((cast_core::markers::Marker { at_s: m.len() as f64, label: label.to_string() }, save))
+        }
+        fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+            self.touch_unless_quiet();
+            self.replay.clone().ok_or_else(|| tr("This recording has no replay buffer").into())
         }
     }
 
@@ -1953,22 +3936,62 @@ mod tests {
         assert!(!paused.load(Ordering::SeqCst));
     }
 
-    /// Resuming captures again: with a handler registered, only the handler may; pausing stays open to anyone.
+    /// Resuming captures again: with a handler registered, only the handler may; pausing is for the program that started
+    /// the recording (and the window).
     #[test]
     fn only_the_registered_handler_resumes() {
         let paused = Arc::new(AtomicBool::new(false));
         let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
         let rec = Box::new(Fake { path: "/home/me/Videos/h.mp4".into(), paused: paused.clone(), ..Fake::default() }) as Box<dyn Running>;
-        *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
         let me = my_uid();
         let (ui, _ui_in) = conn(1, me);
         let (other, _other_in) = conn(2, me);
         assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
-        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true, "anyone may stop capturing");
+        // `other` started it
+        *lock(&d.core.started_by) = Some(StartedBy { requester: requester_of(Some(&other)), exe: None, window: false });
+        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true, "its program may stop capturing");
         assert_eq!(call_from(&d, &other, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "another program may not capture again");
         assert!(paused.load(Ordering::SeqCst), "still paused");
         assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false);
         assert!(!paused.load(Ordering::SeqCst));
+    }
+
+    /// Nothing waits on the handler with the daemon's lock held (round 36: whether a caller is the window was asked
+    /// under it, and the handler's lock is held while an event is pushed to a handler that does not read): with a push
+    /// blocked on a full handler connection, a mark by the recording's program waits for it alone, and a status asked
+    /// meanwhile answers at once.
+    #[test]
+    fn no_call_waits_behind_a_handler_that_does_not_read() {
+        use std::io::Write as _;
+        let d = Arc::new(Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into()));
+        let rec = Box::new(Fake { path: "/home/me/Videos/h.mp4".into(), ..Fake::default() }) as Box<dyn Running>;
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
+        let me = my_uid();
+        let (ui, _ui_in) = conn(1, me);
+        let (other, _other_in) = conn(2, me);
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        *d.core.started_by.lock().unwrap() = Some(StartedBy { requester: requester_of(Some(&other)), exe: None, window: false });
+        // the handler's connection full: nothing it is sent goes until it reads (never)
+        {
+            let out = ui.out.lock().unwrap();
+            out.set_nonblocking(true).unwrap();
+            let chunk = [b'x'; 4096];
+            while (&*out).write(&chunk).is_ok() {}
+            out.set_nonblocking(false).unwrap();
+            out.set_write_timeout(Some(Duration::from_millis(1500))).unwrap();
+        }
+        let d1 = d.clone();
+        let pushing = std::thread::spawn(move || d1.emit(Event::RecordingStarted { path: "/home/me/Videos/h.mp4".into() }));
+        std::thread::sleep(Duration::from_millis(150));
+        let d2 = d.clone();
+        let marking = std::thread::spawn(move || call_from(&d2, &other, "record.mark", json!({"label": "x"})));
+        std::thread::sleep(Duration::from_millis(150));
+        let t0 = Instant::now();
+        let st = call(&d, "record.status", json!({}));
+        assert!(t0.elapsed() < Duration::from_millis(400), "the status waited {:?} behind the handler: {st}", t0.elapsed());
+        assert!(marking.join().unwrap().get("result").is_some());
+        assert!(!pushing.join().unwrap(), "the push to a handler that does not read fails");
     }
 
     #[test]
@@ -1980,8 +4003,9 @@ mod tests {
         }));
         // the recording runs (put in place as an approved start would)
         let rec = Box::new(Fake { path: "/home/me/Videos/n.mp4".into(), paused: paused.clone(), ..Fake::default() }) as Box<dyn Running>;
-        *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
         let (anyone, _in) = conn(7, my_uid());
+        *lock(&d.core.started_by) = Some(StartedBy { requester: requester_of(Some(&anyone)), exe: None, window: false });
         assert_eq!(call_from(&d, &anyone, "record.pause", json!({}))["result"]["paused"], true);
         assert_eq!(call_from(&d, &anyone, "record.resume", json!({}))["error"]["code"], NOT_HANDLER);
         assert_eq!(call(&d, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "nor without a connection");
@@ -2001,7 +4025,7 @@ mod tests {
         assert_eq!(call_from(&d, &ui, "live.start", dest.clone())["error"]["message"], tr("No recording is running"));
         assert_eq!(call_from(&d, &ui, "live.status", json!({}))["result"]["live"], json!([]));
         let rec = Box::new(Fake { path: "/home/me/Videos/l.mp4".into(), lives: lives.clone(), ..Fake::default() }) as Box<dyn Running>;
-        *lock(&d.core.slot) = Slot::Running { id: 1, rec, notified: false };
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
         assert_eq!(call_from(&d, &other, "live.start", dest.clone())["error"]["code"], NOT_HANDLER, "another program may not go live");
         assert_eq!(call(&d, "live.start", dest.clone())["error"]["code"], NOT_HANDLER, "nor without a connection");
         for bad in [
@@ -2050,7 +4074,24 @@ mod tests {
     }
 
     fn call(d: &Daemon, method: &str, params: Value) -> Value {
+        watch();
         d.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string()).unwrap()
+    }
+
+    /// A daemon whose starts take `fakes` in turn; the last start's failure notice goes to the returned slot.
+    #[allow(clippy::type_complexity)]
+    fn daemon_of(fakes: Vec<Fake>) -> (Arc<Daemon>, Arc<Mutex<Vec<Event>>>, Arc<Mutex<Option<FailNotify>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let out: Arc<Mutex<Option<FailNotify>>> = Arc::default();
+        let (l2, o2) = (log.clone(), out.clone());
+        let fakes = Arc::new(Mutex::new(std::collections::VecDeque::from(fakes)));
+        let d = Daemon::default().with_consent(Consent::Allow).with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone()))).with_starter(
+            Arc::new(move |_, notify| {
+                *o2.lock().unwrap() = Some(notify);
+                fakes.lock().unwrap().pop_front().map(|f| Box::new(f) as Box<dyn Running>).ok_or_else(|| StartError::environment("no encoder"))
+            }),
+        );
+        (Arc::new(d), log, out)
     }
 
     fn slow_daemon(delay: Duration, fake: Fake, notify_out: Arc<Mutex<Option<FailNotify>>>) -> (Arc<Daemon>, Arc<Mutex<Vec<Event>>>) {
@@ -2071,7 +4112,7 @@ mod tests {
 
     #[test]
     fn status_and_stop_answer_while_a_start_is_under_way() {
-        let (stopped, cancels, published) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (stopped, cancels, published) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let fake = Fake {
             path: "/home/me/Videos/a.mp4".into(),
             stopped: stopped.clone(),
@@ -2111,38 +4152,35 @@ mod tests {
         let r = starter.join().unwrap();
         assert_eq!(r["error"]["message"], tr("The start was cancelled"), "{r}");
         assert_eq!((cancels.load(Ordering::SeqCst), stopped.load(Ordering::SeqCst)), (1, 0));
-        assert_eq!(published.load(Ordering::SeqCst), 0, "a cancelled start is never published (its replacement never in place)");
+        assert!(!published.load(Ordering::SeqCst), "a cancelled start is never published (its replacement never in place)");
         assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
     }
 
-    /// While a failed recording is being finished, it still holds the place: the status says why, a new recording waits,
-    /// a stop waits for it, and the event carries the final word (where what was recorded was kept).
+    /// A failed recording is finished on a thread of its own and never holds the place: the status says why and that
+    /// it is being finished, a stop waits for it (a while) and says its final word (where what was recorded was kept),
+    /// the event carries that word, and a new recording starts at once (round 34: the place held until it was finished,
+    /// for good on a stuck disk).
     #[test]
-    fn a_failed_recording_being_finished_holds_its_place() {
+    fn a_failed_recording_is_finished_without_holding_the_place() {
         let error = Arc::new(Mutex::new(None));
+        let word = "Disco cheio: o que foi gravado ficou em /home/me/Videos/a · incompleta.mp4";
         let fake = Fake {
             path: "/home/me/Videos/a.mp4".into(),
             error: error.clone(),
-            stop_error: Some("Disco cheio: o que foi gravado ficou em /home/me/Videos/a · incompleta.mp4".into()),
+            stop_error: Some(word.into()),
             stop_takes: Duration::from_millis(400),
             ..Fake::default()
         };
-        let out: Arc<Mutex<Option<FailNotify>>> = Arc::default();
-        let (d, log) = slow_daemon(Duration::ZERO, fake, out.clone());
+        let (d, log, out) = daemon_of(vec![fake, Fake { path: "/home/me/Videos/b.mp4".into(), ..Fake::default() }]);
         assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/a.mp4"))).get("error").is_none());
         *error.lock().unwrap() = Some("Disco cheio".into());
         (out.lock().unwrap().clone().unwrap())("Disco cheio".into());
         let st = call(&d, "record.status", json!({}));
-        assert_eq!(st["result"]["finishing"], true, "{st}");
-        assert_eq!(st["result"]["error"], "Disco cheio", "the reason, not \"it ended elsewhere\"");
-        let again = call(&d, "record.start", start_params(Path::new("/home/me/Videos/b.mp4")));
-        assert!(again["error"].is_object(), "no new recording while this one is finished: {again}");
+        assert_eq!(st["result"]["error"], "Disco cheio", "the reason, not \"it ended elsewhere\": {st}");
+        assert_eq!(st["result"]["finishing"], json!([{"path": "/home/me/Videos/a.mp4", "error": "Disco cheio"}]), "{st}");
         let t0 = Instant::now();
         let stop = call(&d, "record.stop", json!({}));
-        assert_eq!(
-            stop["error"]["message"], "Disco cheio: o que foi gravado ficou em /home/me/Videos/a · incompleta.mp4",
-            "the stop says the final word, not the first reason"
-        );
+        assert_eq!(stop["error"]["message"], word, "the stop says the final word, not the first reason");
         assert!(t0.elapsed() >= Duration::from_millis(200), "the stop waited for the finish");
         assert!(t0.elapsed() < Duration::from_secs(3), "woken when it was done, not at the end of its wait");
         let end = Instant::now() + Duration::from_secs(5);
@@ -2156,9 +4194,23 @@ mod tests {
         while failed().is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(failed(), vec!["Disco cheio: o que foi gravado ficou em /home/me/Videos/a · incompleta.mp4".to_string()], "the final word");
-        assert_eq!(call(&d, "record.status", json!({}))["result"]["recording"], false);
-        assert!(call(&d, "record.status", json!({}))["result"].get("finishing").is_none());
+        assert_eq!(failed(), vec![word.to_string()], "the final word");
+        let st = call(&d, "record.status", json!({}));
+        assert_eq!((st["result"]["recording"].clone(), st["result"]["last_error"].clone()), (json!(false), json!(word)), "{st}");
+        assert!(st["result"].get("finishing").is_none(), "{st}");
+        // and while one that failed is still being finished, a new recording starts at once
+        let error = Arc::new(Mutex::new(None));
+        let slow = Fake { path: "/home/me/Videos/c.mp4".into(), error: error.clone(), stop_takes: Duration::from_secs(2), ..Fake::default() };
+        let (d, _log, out) = daemon_of(vec![slow, Fake { path: "/home/me/Videos/d.mp4".into(), ..Fake::default() }]);
+        assert!(call(&d, "record.start", start_params(Path::new("/home/me/Videos/c.mp4"))).get("error").is_none());
+        *error.lock().unwrap() = Some("Disco cheio".into());
+        (out.lock().unwrap().clone().unwrap())("Disco cheio".into());
+        let t0 = Instant::now();
+        let again = call(&d, "record.start", start_params(Path::new("/home/me/Videos/d.mp4")));
+        assert!(again.get("result").is_some() && t0.elapsed() < Duration::from_secs(1), "a new one starts at once: {again}");
+        let st = call(&d, "record.status", json!({}));
+        assert_eq!(st["result"]["path"], "/home/me/Videos/d.mp4", "{st}");
+        assert_eq!(st["result"]["finishing"][0]["path"], "/home/me/Videos/c.mp4", "{st}");
     }
 
     /// The daemon's end waits for a failed recording being finished (its hidden copy would otherwise stay).
@@ -2184,13 +4236,20 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(3), "woken when it was done");
     }
 
-    /// A stop in progress holds the place: the daemon's end waits for the file to be finished, the status says it is
-    /// being stopped, and a new recording waits.
+    /// A stop holds the place only while the capture halts (never the disk): the status says it is being stopped, a new
+    /// recording and a second stop wait for that; then the file is finished on a thread of its own, listed in the
+    /// status, the stop answers what it holds, and the daemon's end waits for it.
     #[test]
-    fn a_stop_in_progress_holds_its_place() {
+    fn a_stop_holds_the_place_only_while_the_capture_halts() {
         let stopped = Arc::new(AtomicUsize::new(0));
-        let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), stop_takes: Duration::from_millis(500), ..Fake::default() };
-        let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
+        let fake = Fake {
+            path: "/x/a.mp4".into(),
+            stopped: stopped.clone(),
+            halt_takes: Duration::from_millis(500),
+            stop_takes: Duration::from_millis(800),
+            ..Fake::default()
+        };
+        let (d, log, _out) = daemon_of(vec![fake, Fake { path: "/x/b.mp4".into(), ..Fake::default() }]);
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
         let d2 = d.clone();
         let stopper = std::thread::spawn(move || call(&d2, "record.stop", json!({})));
@@ -2199,36 +4258,571 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(call(&d, "record.status", json!({}))["result"]["stopping"], true);
-        assert!(call(&d, "record.start", start_params(Path::new("/x/b.mp4")))["error"].is_object(), "a new one waits");
-        let (d3, stopped3) = (d.clone(), stopped.clone());
-        let second = std::thread::spawn(move || {
-            let r = call(&d3, "record.stop", json!({}));
-            (r, stopped3.load(Ordering::SeqCst))
-        });
+        assert!(call(&d, "record.start", start_params(Path::new("/x/b.mp4")))["error"].is_object(), "a new one waits for the halt");
+        let d3 = d.clone();
+        let second = std::thread::spawn(move || call(&d3, "record.stop", json!({})));
+        // the halt ended: the place is free while the file is finished
+        let end = Instant::now() + Duration::from_secs(2);
+        while call(&d, "record.status", json!({}))["result"]["stopping"] == true && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let st = call(&d, "record.status", json!({}));
+        assert_eq!(st["result"]["finishing"], json!([{"path": "/x/a.mp4"}]), "{st}");
+        assert_eq!(st["result"].get("stopping"), None, "the place is free while the file is finished: {st}");
+        // a new recording starts while the first stop still waits for its file
+        assert!(call(&d, "record.start", start_params(Path::new("/x/b.mp4"))).get("result").is_some(), "the place is free");
+        assert!(!stopper.is_finished(), "the first stop still waits for its file");
+        assert_eq!(second.join().unwrap()["error"]["message"], tr("The recording was already being stopped"));
+        let r = stopper.join().unwrap();
+        assert_eq!((r["result"]["path"].clone(), r["result"]["duration_s"].clone()), (json!("/x/a.mp4"), json!(2.5)), "{r}");
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingStopped { path, duration_ms: 2500 } if path == "/x/a.mp4")));
+        assert!(call(&d, "record.status", json!({}))["result"].get("finishing").is_none());
+        // the end waits for a file being finished
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let fake = Fake { path: "/x/c.mp4".into(), stopped: stopped.clone(), stop_takes: Duration::from_millis(600), ..Fake::default() };
+        let (d, _log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(Path::new("/x/c.mp4"))).get("error").is_none());
         let t0 = Instant::now();
         d.shutdown();
         assert_eq!(stopped.load(Ordering::SeqCst), 1, "the process waited for the file to be finished");
         assert!(t0.elapsed() < Duration::from_secs(3));
-        assert!(stopper.join().unwrap().get("result").is_some(), "the stop itself ended well");
-        let (r, at_its_end) = second.join().unwrap();
-        assert_eq!(r["error"]["message"], tr("The recording was already being stopped"), "{r}");
-        assert_eq!(at_its_end, 1, "the second stop waited for the first");
     }
 
-    /// The event goes out while the place is still taken (a SIGTERM waiting on the place sees it delivered), and the
-    /// daemon's end waits for the answers being written.
+    /// No call waits on a disk that does not finish anything (round 34: `record.stop` did not answer, and every start, on
+    /// any disk, was refused "still being stopped" until the disk came back). With one recording's disk stuck: its stop
+    /// answers within its bound that it is being finished; the status answers and lists it; a recording elsewhere, and
+    /// another on the same disk (its limit is the writer's, docs/GRAVADOR-TEMPO.md item 5), start and stop at once; one
+    /// that fails on the stuck disk frees the place at once too; when the disk comes back, the person is told the file
+    /// really ended (with its length); and the daemon's end waits for what is still stuck only its bound.
     #[test]
-    fn the_event_goes_out_before_the_place_is_given_back() {
+    fn a_stuck_disk_never_holds_a_call() {
+        let quick = Duration::from_secs(1);
+        let bound = STOP_ANSWER_WAIT + Duration::from_secs(1);
+        let (stuck_a, stuck_d) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+        let error = Arc::new(Mutex::new(None));
+        let fakes = vec![
+            Fake { path: "/stuck/a.mp4".into(), stuck: Some(stuck_a.clone()), ..Fake::default() },
+            Fake { path: "/other/b.mp4".into(), ..Fake::default() },
+            Fake { path: "/stuck/c.mp4".into(), ..Fake::default() },
+            Fake { path: "/stuck/d.mp4".into(), stuck: Some(stuck_d.clone()), error: error.clone(), ..Fake::default() },
+            Fake { path: "/other/e.mp4".into(), ..Fake::default() },
+        ];
+        let (d, log, out) = daemon_of(fakes);
+        let timed = |method: &str, params: Value, within: Duration| {
+            let t0 = Instant::now();
+            let r = call(&d, method, params);
+            assert!(t0.elapsed() < within, "{method} took {:?}: {r}", t0.elapsed());
+            r
+        };
+        assert!(timed("record.start", start_params(Path::new("/stuck/a.mp4")), quick).get("result").is_some());
+        let stop = timed("record.stop", json!({}), bound);
+        assert_eq!((stop["result"]["finishing"].clone(), stop["result"]["path"].clone()), (json!(true), json!("/stuck/a.mp4")), "{stop}");
+        let st = timed("record.status", json!({}), quick);
+        assert_eq!((st["result"]["recording"].clone(), st["result"]["finishing"].clone()), (json!(false), json!([{"path": "/stuck/a.mp4"}])));
+        // elsewhere, and on the same disk
+        for path in ["/other/b.mp4", "/stuck/c.mp4"] {
+            assert!(timed("record.start", start_params(Path::new(path)), quick).get("result").is_some(), "{path}");
+            let st = timed("record.status", json!({}), quick);
+            assert_eq!((st["result"]["path"].clone(), st["result"]["finishing"][0]["path"].clone()), (json!(path), json!("/stuck/a.mp4")));
+            let stop = timed("record.stop", json!({}), quick);
+            assert_eq!(stop["result"]["path"], path, "{stop}");
+        }
+        // one that fails on the stuck disk
+        assert!(timed("record.start", start_params(Path::new("/stuck/d.mp4")), quick).get("result").is_some());
+        *error.lock().unwrap() = Some("Disco cheio".into());
+        let t0 = Instant::now();
+        (out.lock().unwrap().clone().unwrap())("Disco cheio".into());
+        assert!(t0.elapsed() < quick, "the failure notice waited");
+        let st = timed("record.status", json!({}), quick);
+        assert_eq!(st["result"]["error"], "Disco cheio", "{st}");
+        assert!(timed("record.start", start_params(Path::new("/other/e.mp4")), quick).get("result").is_some(), "a new one after a failure");
+        assert!(timed("record.stop", json!({}), quick).get("result").is_some());
+        // the disk comes back for the first: the person is told it really ended, with its length
+        stuck_a.store(false, Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(5);
+        let told = || log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingStopped { path, duration_ms: 2500 } if path == "/stuck/a.mp4"));
+        while !told() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(told(), "{:?}", log.lock().unwrap());
+        let st = timed("record.status", json!({}), quick);
+        assert_eq!(st["result"]["finishing"], json!([{"path": "/stuck/d.mp4", "error": "Disco cheio"}]), "{st}");
+        // the end waits for what is still stuck only its bound (it stays for the recovery)
+        let mut d = Arc::try_unwrap(d).ok().expect("one owner");
+        d.shutdown_wait = Some(Duration::from_millis(500));
+        let t0 = Instant::now();
+        d.shutdown();
+        assert!(t0.elapsed() < Duration::from_secs(2), "the end waited {:?}", t0.elapsed());
+        stuck_d.store(false, Ordering::SeqCst);
+    }
+
+    /// A replay buffer's copy for a fake recording: two seconds of frames, its clip in `dir`.
+    fn a_replay(dir: &Path) -> (cast_mux::Config, Vec<crate::replay::Sample>, PathBuf) {
+        const PARAMS: &[u8] =
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let video =
+            cast_mux::VideoTrack { codec: cast_core::VideoCodec::H264, width: 640, height: 360, config: cast_mux::avc::avcc(PARAMS).unwrap() };
+        let config = cast_mux::Config { video: Some(video), audio: vec![], fragment_ns: 2_000_000_000, sync: false };
+        let samples = (0..60u64)
+            .map(|i| crate::replay::Sample::Video {
+                data: vec![0, 0, 0, 4, if i == 0 { 0x65 } else { 0x41 }, 1, 2, 3],
+                pts_ns: i * 33_333_333,
+                key: i == 0,
+            })
+            .collect();
+        (config, samples, dir.join("a · replay 00-00-02.mp4"))
+    }
+
+    /// No call waits on the recorder or the disk while another one is under way (round 35: with the disk stuck, a
+    /// replay held the daemon's lock 5 s waiting for the mux, said "the buffer is empty", and status, mark and stop
+    /// waited behind it). With a clip's disk stuck: the replay answers within its bound that the clip is being finished
+    /// (listed as such); a status, a mark, a stop and a start elsewhere asked meanwhile answer within theirs; a mark
+    /// whose save waits on its disk holds no other call; and when the disk comes back, `replay_saved` says the clip
+    /// ended, with its length.
+    #[test]
+    fn no_call_waits_behind_a_replay_or_a_mark_on_a_stuck_disk() {
+        let quick = Duration::from_millis(500);
+        let dir = cast_core::testing::path("cast-rpc-replay");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let clip = replay.2.display().to_string();
+        let fakes = vec![
+            Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), mark_takes: Duration::from_millis(1500), ..Fake::default() },
+            Fake { path: "/other/b.mp4".into(), ..Fake::default() },
+        ];
+        let (d, log, _out) = daemon_of(fakes);
+        let mut d = Arc::try_unwrap(d).ok().expect("one owner");
+        let stuck = Arc::new(AtomicBool::new(true));
+        d.clip_stuck = Some(stuck.clone());
+        let d = Arc::new(d);
+        let timed = |d: &Arc<Daemon>, method: &str, params: Value, within: Duration| {
+            let t0 = Instant::now();
+            let r = call(d, method, params);
+            assert!(t0.elapsed() < within, "{method} took {:?}: {r}", t0.elapsed());
+            r
+        };
+        assert!(timed(&d, "record.start", start_params(&dir.join("a.mp4")), quick).get("result").is_some());
+        // a mark whose save waits on its disk: nothing waits behind it
+        let d2 = d.clone();
+        let marking = std::thread::spawn(move || call(&d2, "record.mark", json!({"label": "x"})));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(timed(&d, "record.status", json!({}), quick)["result"]["path"], dir.join("a.mp4").display().to_string());
+        assert_eq!(marking.join().unwrap()["result"]["label"], "x");
+        // a replay on the stuck disk, and every other call while it is under way
+        let d3 = d.clone();
+        let replaying = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            (call(&d3, "record.replay", json!({})), t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let st = timed(&d, "record.status", json!({}), quick);
+        let listed = &st["result"]["finishing"][0];
+        assert_eq!((listed["path"].clone(), listed["clip"].clone()), (json!(clip), json!(true)), "{st}");
+        assert!(listed["id"].is_u64(), "{st}");
+        assert!(timed(&d, "record.mark", json!({"label": "y"}), Duration::from_secs(2)).get("result").is_some());
+        assert!(timed(&d, "record.stop", json!({}), quick).get("result").is_some(), "the stop waits for nothing of the clip");
+        assert!(timed(&d, "record.start", start_params(Path::new("/other/b.mp4")), quick).get("result").is_some());
+        let (r, took) = replaying.join().unwrap();
+        assert!(took < STOP_ANSWER_WAIT + Duration::from_secs(1), "the replay took {took:?}");
+        assert_eq!((r["result"]["finishing"].clone(), r["result"]["path"].clone()), (json!(true), json!(clip)), "said truly: being finished: {r}");
+        // the disk comes back: the clip is told saved, with its length, and leaves the list (its end is the disk's: a
+        // loaded machine may take a while, never a call's answer)
+        stuck.store(false, Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(30);
+        let saved =
+            || log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplaySaved { path, duration_ms, .. } if *path == clip && *duration_ms >= 1900));
+        while !saved() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saved(), "{:?}", log.lock().unwrap());
+        let st = call(&d, "record.status", json!({}));
+        assert!(st["result"].get("finishing").is_none());
+        // and the status says it too (a window that did not hear the event learns it there, never from the file)
+        let said = &st["result"]["clips"][0];
+        assert_eq!((said["path"].clone(), said["saved"].clone()), (json!(clip), json!(true)), "{st}");
+        assert!(cast_mux::inspect::inspect_file(Path::new(&clip)).is_ok_and(|i| !i.is_unfinished()), "the clip finished");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing reachable with the daemon's lock held touches the filesystem (round 36: a replay looked whether its clip's
+    /// name was taken, with the lock held, and with the disk's metadata stalled every call waited 6 s behind it). Every
+    /// call into these recordings looks at their folder first (as a real one may, at its disk); a seccomp filter on the
+    /// threads of this test sees every filesystem syscall, and one made with the lock held fails it. Each way through
+    /// the daemon goes: start, status, mark, pause, resume, replay, a start over a recording that failed, a failure
+    /// from the writer, stop, and the end.
+    #[test]
+    fn nothing_touches_the_disk_with_the_daemons_lock_held() {
+        let dir = cast_core::testing::path("cast-rpc-lockwatch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d2 = dir.clone();
+        let (seen, under_lock) = std::thread::spawn(move || {
+            let dir = d2;
+            let w = crate::lockwatch::watch_this_thread().expect("seccomp's user notification (the test needs it)");
+            let error = Arc::new(Mutex::new(None));
+            let fake = |name: &str| Fake { path: dir.join(name).display().to_string(), touches: Some(dir.clone()), ..Fake::default() };
+            let fakes =
+                vec![Fake { replay: Some(a_replay(&dir)), error: error.clone(), ..fake("a.mp4") }, fake("b.mp4"), fake("c.mp4"), fake("e.mp4")];
+            let (d, log, out) = daemon_of(fakes);
+            // the watch sees what is done with the lock held
+            {
+                let _held = d.core.slot.lock();
+                let _ = std::fs::metadata(&dir);
+            }
+            assert!(!w.under_lock.lock().unwrap().is_empty(), "the watch sees a call made with the lock held");
+            w.under_lock.lock().unwrap().clear();
+            let ok = |method: &str, params: Value| {
+                let r = call(&d, method, params);
+                assert!(r.get("result").is_some(), "{method}: {r}");
+                r
+            };
+            ok("record.start", start_params(&dir.join("a.mp4")));
+            ok("record.status", json!({}));
+            ok("record.mark", json!({"label": "x"}));
+            ok("record.pause", json!({}));
+            ok("record.resume", json!({}));
+            assert!(ok("record.replay", json!({}))["result"]["bytes"].as_u64().is_some_and(|b| b > 0));
+            // it failed: a new start takes its place
+            *error.lock().unwrap() = Some("Disco cheio".into());
+            ok("record.start", start_params(&dir.join("b.mp4")));
+            ok("record.stop", json!({}));
+            // a failure told by the writer
+            ok("record.start", start_params(&dir.join("c.mp4")));
+            let notify = out.lock().unwrap().clone().unwrap();
+            notify("Disco cheio".into());
+            ok("record.status", json!({}));
+            // the end, with one running
+            ok("record.start", start_params(&dir.join("e.mp4")));
+            d.shutdown();
+            assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplaySaved { .. })));
+            let under_lock = w.under_lock.lock().unwrap().clone();
+            (w.seen.load(Ordering::Relaxed), under_lock)
+        })
+        .join()
+        .unwrap();
+        assert!(seen > 20, "the watch saw the recordings' filesystem calls ({seen})");
+        assert!(under_lock.is_empty(), "filesystem syscalls (number, thread) with the daemon's lock held: {under_lock:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every filesystem syscall stalled (a disk that does not answer, its metadata too: the critic's round-36 shim):
+    /// a replay says at its bound that its clip is being finished, a stop says so of its file, and a status and a mark
+    /// asked meanwhile answer at once; when the disk comes back both end and are told.
+    #[test]
+    fn every_call_keeps_its_bound_with_every_filesystem_call_stalled() {
+        let dir = cast_core::testing::path("cast-rpc-stalled");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d2 = dir.clone();
+        std::thread::spawn(move || {
+            let dir = d2;
+            let w = crate::lockwatch::watch_this_thread().expect("seccomp's user notification (the test needs it)");
+            let path = dir.join("a.mp4");
+            let fake =
+                Fake { path: path.display().to_string(), touches: Some(dir.clone()), quiet: true, replay: Some(a_replay(&dir)), ..Fake::default() };
+            let (d, log, _out) = daemon_of(vec![fake]);
+            assert!(call(&d, "record.start", start_params(&path)).get("result").is_some());
+            w.stuck.store(true, Ordering::Release);
+            let timed = |method: &str, within: Duration| {
+                let t0 = Instant::now();
+                let r = call(&d, method, json!({}));
+                assert!(t0.elapsed() < within, "{method} took {:?}: {r}", t0.elapsed());
+                r
+            };
+            let d3 = d.clone();
+            let replaying = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                (call(&d3, "record.replay", json!({})), t0.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let quick = Duration::from_millis(300);
+            let st = timed("record.status", quick);
+            assert_eq!(st["result"]["finishing"][0]["clip"], true, "{st}");
+            assert!(timed("record.mark", quick).get("result").is_some());
+            let stop = timed("record.stop", STOP_ANSWER_WAIT + Duration::from_secs(1));
+            assert_eq!(stop["result"]["finishing"], true, "{stop}");
+            assert!(timed("record.status", quick).get("result").is_some());
+            let (r, took) = replaying.join().unwrap();
+            assert!(took < STOP_ANSWER_WAIT + Duration::from_secs(1), "the replay took {took:?}: {r}");
+            assert_eq!(r["result"]["finishing"], true, "{r}");
+            // the disk comes back
+            w.stuck.store(false, Ordering::Release);
+            let end = Instant::now() + Duration::from_secs(10);
+            let told = || {
+                let log = log.lock().unwrap();
+                log.iter().any(|e| matches!(e, Event::ReplaySaved { .. })) && log.iter().any(|e| matches!(e, Event::RecordingStopped { .. }))
+            };
+            while !told() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(told(), "{:?}", log.lock().unwrap());
+        })
+        .join()
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clips asked in the same second never collide (round 36: the second one failed "File exists (os error 17)", and
+    /// its name was told both failed and saved): each goes by a name of its own, made exclusively; a file already at
+    /// the name is never touched; each end is told once, by that name, and never two of one name.
+    #[test]
+    fn clips_in_the_same_second_each_go_by_a_name_of_their_own() {
+        let dir = cast_core::testing::path("cast-rpc-same-second");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let meant = replay.2.clone();
+        std::fs::write(&meant, b"someone's").unwrap();
+        let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+        // one after the other, then three at once (the copy names the same second each time)
+        let mut answers: Vec<Value> = (0..2).map(|_| call(&d, "record.replay", json!({}))).collect();
+        let at_once: Vec<_> = (0..3)
+            .map(|_| {
+                let d = d.clone();
+                std::thread::spawn(move || call(&d, "record.replay", json!({})))
+            })
+            .collect();
+        answers.extend(at_once.into_iter().map(|t| t.join().unwrap()));
+        let paths: Vec<String> = answers.iter().map(|r| r["result"]["path"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()).collect();
+        let distinct: std::collections::HashSet<&String> = paths.iter().collect();
+        assert_eq!(distinct.len(), 5, "{paths:?}");
+        assert!(!distinct.contains(&meant.display().to_string()), "the file already there is not the clip's");
+        assert_eq!(std::fs::read(&meant).unwrap(), b"someone's", "never touched");
+        for p in &paths {
+            assert!(cast_mux::inspect::inspect_file(Path::new(p)).is_ok_and(|i| !i.is_unfinished()), "{p}");
+        }
+        let log = log.lock().unwrap();
+        let told: Vec<&String> = log
+            .iter()
+            .filter_map(|e| match e {
+                Event::ReplaySaved { path, .. } | Event::ReplayFailed { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(!log.iter().any(|e| matches!(e, Event::ReplayFailed { .. })), "{log:?}");
+        assert_eq!(told.len(), 5, "{told:?}");
+        assert_eq!(told.iter().collect::<std::collections::HashSet<_>>().len(), 5, "never two ends of one name: {told:?}");
+        drop(log);
+        // ended: their names are free again (round 37: the set only grew); the files keep them taken on disk
+        assert!(lock(&d.core.clip_names).is_empty(), "{:?}", lock(&d.core.clip_names));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clip ids are not the same in two daemons (round 38: each counted from 0, the first clip of each was 2, and the
+    /// window took a new daemon's clip for the earlier one's, saved): two daemons, one clip each, two ids (exact in any
+    /// JSON); a clip that fails names its id in the error reply, and its `replay_failed` the same.
+    #[test]
+    fn clip_ids_are_never_the_same_in_two_daemons() {
+        let dir = cast_core::testing::path("cast-rpc-two-daemons");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids: Vec<u64> = (0..2)
+            .map(|_| {
+                let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(a_replay(&dir)), ..Fake::default() };
+                let (d, _log, _out) = daemon_of(vec![fake]);
+                assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+                let r = call(&d, "record.replay", json!({}));
+                r["result"]["id"].as_u64().unwrap_or_else(|| panic!("{r}"))
+            })
+            .collect();
+        assert_ne!(ids[0], ids[1], "{ids:?}");
+        assert!(ids.iter().all(|id| *id < 1 << 53), "{ids:?}");
+        // a clip that fails: its id in the error reply, and in its event
+        let gone = dir.join("not-there");
+        let (config, samples, _) = a_replay(&gone);
+        let fake = Fake { path: gone.join("a.mp4").display().to_string(), replay: Some((config, samples, gone.join("c.mp4"))), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&gone.join("a.mp4"))).get("result").is_some());
+        let r = call(&d, "record.replay", json!({}));
+        let id = r["error"]["data"]["id"].as_u64().unwrap_or_else(|| panic!("{r}"));
+        assert!(!r["error"]["message"].as_str().unwrap().contains('\u{1}'), "{r}");
+        assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplayFailed { clip, .. } if *clip == id)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clip's events carry its id on the wire, as the window reads them (round 37: the id is what names the clip).
+    #[test]
+    fn a_clips_events_carry_its_id() {
+        let saved = event_json(&Event::ReplaySaved { clip: 7, path: "/v/a · replay (2).mp4".into(), duration_ms: 6000 });
+        assert_eq!(
+            (saved["type"].clone(), saved["id"].clone(), saved["path"].clone()),
+            (json!("replay_saved"), json!(7), json!("/v/a · replay (2).mp4"))
+        );
+        assert_eq!(saved["duration_s"], json!(6.0));
+        let failed = event_json(&Event::ReplayFailed { clip: 8, path: "/v/b.mp4".into(), error: "x".into() });
+        assert_eq!((failed["type"].clone(), failed["id"].clone(), failed["error"].clone()), (json!("replay_failed"), json!(8), json!("x")));
+    }
+
+    /// A clip is named by its id, whatever name it ends up with (round 37: the answer named it by the name it was to
+    /// have, it was renamed on its thread, and the window, matching by path, never heard how it ended): the answer, the
+    /// list of what is being finished, the event and the status's list of ends all carry the same id; the path is only
+    /// where it is, or is to be.
+    #[test]
+    fn a_clip_is_named_by_its_id_whatever_name_it_ends_up_with() {
+        let dir = cast_core::testing::path("cast-rpc-clip-id");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let meant = replay.2.clone();
+        std::fs::write(&meant, b"someone's").unwrap();
+        let names: Vec<PathBuf> = crate::replay::names(&meant).take(3).collect();
+        let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        let mut d = Arc::try_unwrap(d).ok().expect("one owner");
+        let stuck = Arc::new(AtomicBool::new(true));
+        d.clip_stuck = Some(stuck.clone());
+        let d = Arc::new(d);
+        assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+        lock(&d.core.clip_names).insert(names[1].clone(), u64::MAX);
+        let r = call(&d, "record.replay", json!({}));
+        let id = r["result"]["id"].as_u64().unwrap_or_else(|| panic!("{r}"));
+        assert_eq!((r["result"]["finishing"].clone(), r["result"]["path"].clone()), (json!(true), json!(meant.display().to_string())), "{r}");
+        let st = call(&d, "record.status", json!({}));
+        assert_eq!(st["result"]["finishing"][0]["id"], json!(id), "{st}");
+        stuck.store(false, Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(30);
+        let told = || {
+            log.lock().unwrap().iter().find_map(|e| match e {
+                Event::ReplaySaved { clip, path, .. } if *clip == id => Some(path.clone()),
+                _ => None,
+            })
+        };
+        while told().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(told(), Some(names[2].display().to_string()), "told by its id, at the name it ended up with");
+        let said = call(&d, "record.status", json!({}))["result"]["clips"][0].clone();
+        assert_eq!(
+            (said["id"].clone(), said["path"].clone(), said["saved"].clone()),
+            (json!(id), json!(names[2].display().to_string()), json!(true))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name another clip of this service holds (asked, its file not made yet) is never taken by the next one, even
+    /// when that one moves on from a name taken on disk: two clips never go by one name, in the list or in the events.
+    #[test]
+    fn a_name_another_clip_holds_is_never_taken() {
+        let dir = cast_core::testing::path("cast-rpc-held-name");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let meant = replay.2.clone();
+        std::fs::write(&meant, b"someone's").unwrap();
+        let names: Vec<PathBuf> = crate::replay::names(&meant).take(3).collect();
+        let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), ..Fake::default() };
+        let (d, _log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+        // another clip holds the second name
+        lock(&d.core.clip_names).insert(names[1].clone(), u64::MAX);
+        let r = call(&d, "record.replay", json!({}));
+        assert_eq!(r["result"]["path"], json!(names[2].display().to_string()), "{r}");
+        assert!(!names[1].exists(), "the held name is not taken");
+        assert_eq!(std::fs::read(&meant).unwrap(), b"someone's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clip that cannot be written is said so: in the answer, in `replay_failed`, and in the status's list of how the
+    /// last clips ended (round 36: the window judged the file, and said "Saved" of one the service said was not).
+    #[test]
+    fn a_clip_that_fails_is_said_so_in_the_status_too() {
+        let gone = cast_core::testing::path("cast-rpc-no-folder").join("x");
+        let (config, samples, _) = a_replay(&gone);
+        let path = gone.join("a · replay 00-00-02.mp4");
+        let fake = Fake { path: gone.join("a.mp4").display().to_string(), replay: Some((config, samples, path.clone())), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&gone.join("a.mp4"))).get("result").is_some());
+        let r = call(&d, "record.replay", json!({}));
+        assert!(r["error"]["message"].as_str().is_some_and(|m| m.starts_with(tr("The clip could not be saved"))), "{r}");
+        let shown = path.display().to_string();
+        assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::ReplayFailed { path, .. } if *path == shown)), "{:?}", log.lock().unwrap());
+        let st = call(&d, "record.status", json!({}));
+        let said = &st["result"]["clips"][0];
+        assert_eq!((said["path"].clone(), said["saved"].clone()), (json!(shown), json!(false)), "{st}");
+        assert!(said["error"].as_str().is_some_and(|e| !e.is_empty()));
+        // said in plain words everywhere (round 36: "No such file or directory (os error 2)")
+        let plain = cast_core::text::os_error(libc::ENOENT);
+        let error_of = |e: &Event| match e {
+            Event::ReplayFailed { error, .. } => Some(error.clone()),
+            _ => None,
+        };
+        let told = log.lock().unwrap().iter().find_map(error_of).unwrap();
+        for text in [r["error"]["message"].as_str().unwrap().to_string(), said["error"].as_str().unwrap().to_string(), told] {
+            assert!(text.contains(&plain) && !text.contains("os error"), "{text}");
+        }
+        // a clip that failed frees its name too
+        assert!(lock(&d.core.clip_names).is_empty(), "{:?}", lock(&d.core.clip_names));
+    }
+
+    /// With no thread to finish a clip on, it is told as a clip that failed: `replay_failed`, never `recording_stopped`
+    /// (round 36); and a recording stopped with none is told as a recording that failed.
+    #[test]
+    fn with_no_thread_to_finish_on_each_is_told_as_what_it_is() {
+        let dir = cast_core::testing::path("cast-rpc-no-thread");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay = a_replay(&dir);
+        let clip = replay.2.display().to_string();
+        let fake = Fake { path: dir.join("a.mp4").display().to_string(), replay: Some(replay), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(&dir.join("a.mp4"))).get("result").is_some());
+        NO_FINISHER.with(|n| n.set(true));
+        let r = call(&d, "record.replay", json!({}));
+        assert!(r["error"]["message"].as_str().is_some_and(|m| m.starts_with(tr("The clip could not be saved"))), "{r}");
+        let stop = call(&d, "record.stop", json!({}));
+        NO_FINISHER.with(|n| n.set(false));
+        assert!(stop.get("error").is_some(), "{stop}");
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|e| matches!(e, Event::ReplayFailed { path, .. } if *path == clip)), "{log:?}");
+        assert!(!log.iter().any(|e| matches!(e, Event::RecordingStopped { path, .. } if *path == clip)), "{log:?}");
+        assert!(log.iter().any(|e| matches!(e, Event::RecordingFailed { .. })), "{log:?}");
+        drop(log);
+        assert_eq!(call(&d, "record.status", json!({}))["result"]["clips"][0]["saved"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stopped recording whose file cannot be finished in the end is told as failed (round 35: no test said so).
+    #[test]
+    fn a_stopped_file_whose_end_fails_is_told_failed() {
+        let fake = Fake { path: "/x/a.mp4".into(), stop_error: Some("Disco cheio".into()), ..Fake::default() };
+        let (d, log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        let stop = call(&d, "record.stop", json!({}));
+        assert_eq!(stop["error"]["message"], "Disco cheio", "{stop}");
+        let told =
+            log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingFailed { path, error } if path == "/x/a.mp4" && error == "Disco cheio"));
+        assert!(told, "{:?}", log.lock().unwrap());
+        assert!(!log.lock().unwrap().iter().any(|e| matches!(e, Event::RecordingStopped { .. })), "never said stopped");
+    }
+
+    /// A mark whose markers cannot be saved says so (round 35: no test said so).
+    #[test]
+    fn a_mark_that_cannot_be_saved_says_so() {
+        let fake = Fake { path: "/x/a.mp4".into(), mark_fails: Some("Os marcadores não foram salvos: disco cheio".into()), ..Fake::default() };
+        let (d, _log, _out) = daemon_of(vec![fake]);
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        let r = call(&d, "record.mark", json!({"label": "x"}));
+        assert_eq!(r["error"]["message"], "Os marcadores não foram salvos: disco cheio", "{r}");
+    }
+
+    /// The event goes out while the finish is still listed (a SIGTERM waiting on what is being finished sees it
+    /// delivered), and the daemon's end waits for the answers being written.
+    #[test]
+    fn the_event_goes_out_before_the_finish_leaves_the_list() {
         let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
         let weak: Arc<std::sync::OnceLock<std::sync::Weak<Daemon>>> = Arc::default();
         let (seen2, weak2) = (seen.clone(), weak.clone());
-        let published = Arc::new(AtomicUsize::new(0));
+        let published = Arc::new(AtomicBool::new(false));
         let fake = Arc::new(Mutex::new(Some(Fake { path: "/x/a.mp4".into(), published: published.clone(), ..Fake::default() })));
         let d = Arc::new(
             Daemon::default()
                 .with_consent(Consent::Allow)
                 .with_hook(Box::new(move |e| {
-                    let held = weak2.get().and_then(std::sync::Weak::upgrade).is_some_and(|d| !matches!(*lock(&d.core.slot), Slot::Idle));
+                    let held = weak2.get().and_then(std::sync::Weak::upgrade).is_some_and(|d| !lock(&d.core.finishing).is_empty());
                     let kind = match e {
                         Event::RecordingStopped { .. } => "stopped",
                         Event::RecordingStarted { .. } => "started",
@@ -2240,7 +4834,7 @@ mod tests {
         );
         let _ = weak.set(Arc::downgrade(&d));
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
-        assert_eq!(published.load(Ordering::SeqCst), 1, "a started recording is published (its replacement may take the place)");
+        assert!(published.load(Ordering::SeqCst), "a started recording is published (its replacement may take the place)");
         assert!(call(&d, "record.stop", json!({})).get("result").is_some());
         assert!(seen.lock().unwrap().iter().any(|(k, held)| k == "stopped" && *held), "{:?}", seen.lock().unwrap());
         // an answer being written holds the end
@@ -2256,6 +4850,39 @@ mod tests {
         let _ = t.join();
     }
 
+    /// After a recording failed, the status keeps saying why (and where what was recorded is) until the next start: a
+    /// client that only polls `record.status` learns it.
+    #[test]
+    fn the_status_keeps_the_last_failure_until_the_next_start() {
+        let notify_out: Arc<Mutex<Option<FailNotify>>> = Arc::default();
+        let n2 = notify_out.clone();
+        let first = Arc::new(AtomicBool::new(true));
+        let d = Daemon::default().with_consent(Consent::Allow).with_starter(Arc::new(move |_, notify| {
+            *n2.lock().unwrap() = Some(notify);
+            let failing = first.swap(false, Ordering::SeqCst);
+            let stop_error = failing.then(|| "Disco cheio: o que foi gravado está em /x/a.mp4".to_string());
+            Ok(Box::new(Fake { path: "/x/a.mp4".into(), stop_error, ..Fake::default() }) as Box<dyn Running>)
+        }));
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        let fail = notify_out.lock().unwrap().take().unwrap();
+        fail("Disco cheio".into());
+        let until = Instant::now() + Duration::from_secs(20);
+        let st = loop {
+            let st = call(&d, "record.status", json!({}))["result"].clone();
+            if st == json!({"recording": false}) || st.get("last_error").is_some() || Instant::now() > until {
+                break st;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(st["recording"], false, "{st}");
+        assert!(st["last_error"].as_str().is_some_and(|e| e.contains("/x/a.mp4")), "the final word, with where: {st}");
+        assert_eq!(call(&d, "record.status", json!({}))["result"], st, "and it stays");
+        // the next start: the old failure is no longer said
+        assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
+        assert!(call(&d, "record.stop", json!({})).get("error").is_none());
+        assert_eq!(call(&d, "record.status", json!({}))["result"], json!({"recording": false}));
+    }
+
     /// The daemon's end waits for an answer being written over a real connection: the stop's caller hears how it ended
     /// before the process goes. Nothing is timed: the end is asked for once the stop is under way, and when it returns
     /// the answer is in the caller's socket already (read without waiting).
@@ -2263,7 +4890,7 @@ mod tests {
     fn the_end_waits_for_the_answer_on_the_wire() {
         use std::io::Write as _;
         let dir = scratch("answer-on-the-wire");
-        let sock = dir.join("cast.sock");
+        let sock = dir.join("kalango").join("cast.sock");
         let stopped = Arc::new(AtomicUsize::new(0));
         let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), stop_takes: Duration::from_millis(100), ..Fake::default() };
         let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
@@ -2272,7 +4899,8 @@ mod tests {
         d.answer_delay = Duration::from_millis(300);
         let d = Arc::new(d);
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
-        let listener = UnixListener::bind(&sock).unwrap();
+        // the daemon's own socket (each piece of a request says who sent it, from the first byte)
+        let listener = bind(&sock).unwrap();
         let d2 = d.clone();
         std::thread::spawn(move || d2.serve(listener));
         let mut c = UnixStream::connect(&sock).unwrap();
@@ -2294,9 +4922,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A panic while a failed recording is finished gives the place back and still tells the person.
+    /// A panic while a failed recording is finished takes it off the list and still tells the person why it failed.
     #[test]
-    fn a_panic_while_finishing_gives_the_place_back() {
+    fn a_panic_while_finishing_still_ends_the_finish() {
         let error = Arc::new(Mutex::new(None));
         let fake = Fake { path: "/x/a.mp4".into(), error: error.clone(), stop_panics: true, ..Fake::default() };
         let out: Arc<Mutex<Option<FailNotify>>> = Arc::default();
@@ -2356,10 +4984,12 @@ mod tests {
     /// An approved request whose start fails with `error` after `delay`; returns the daemon and its params.
     fn approved_start(ttl: Duration, delay: Duration, error: StartError, name: &str) -> (Daemon, Value) {
         let (d, log) = daemon(Consent::Ask);
-        let d = d.with_limits(Limits { ttl, ..Limits::default() }).with_starter(Arc::new(move |_, _| {
-            std::thread::sleep(delay);
-            Err(error.clone())
-        }));
+        let d = d
+            .with_limits(Limits { ttl, prompt_gap: Duration::ZERO, read_time: Duration::ZERO, deny_backoff: Duration::ZERO, ..Limits::default() })
+            .with_starter(Arc::new(move |_, _| {
+                std::thread::sleep(delay);
+                Err(error.clone())
+            }));
         let params = start_params(&scratch(name).join("a.mp4"));
         assert_eq!(start(&d, &params)["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
@@ -2511,7 +5141,7 @@ mod tests {
     #[test]
     fn the_description_names_the_window_and_quotes_names_without_debug() {
         let o = opts(json!({"source": {"kind": "window", "id": 3}}));
-        let t = describe_with(&o, Some(("org.mozilla.firefox", "Bank \"login\"\u{202e}")));
+        let t = describe_with(&o, Some(("org.mozilla.firefox", "Bank \"login\"\u{202e}")), false);
         assert!(t.contains("org.mozilla.firefox") && t.contains("Bank \\\"login\\\"\\u{202e}"), "{t}");
         assert!(!t.contains('\u{202e}'));
         let mut o = opts(json!({}));
@@ -2569,7 +5199,7 @@ mod tests {
         let fake = Fake { path: "/x/a.mp4".into(), stopped: stopped.clone(), ..Fake::default() };
         let (d, _log) = slow_daemon(Duration::ZERO, fake, Arc::default());
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
-        poison(&d.core.slot);
+        poison(&d.core.slot.0);
         poison(&d.core.handler);
         poison(&d.pending);
         let st = call(&d, "record.status", json!({}));
@@ -2620,20 +5250,23 @@ mod tests {
         writeln!(c, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "record.start", "params": start_params(&dir.join("a.mp4"))})).unwrap();
         let mut rest = String::new();
         let _ = c.read_to_string(&mut rest);
-        // the connection died with the panic; its slot is free for the next one (once the dying thread let go of it:
-        // a moment after the socket closed)
-        let end = Instant::now() + Duration::from_secs(5);
-        loop {
+        // the connection died with the panic; its slot is free for the next one (given back as its thread ends, a moment
+        // after the connection closed: a connection made in between is told "too many" and closed, and is made again)
+        let end = Instant::now() + Duration::from_secs(10);
+        let reply = loop {
             let mut c = UnixStream::connect(&sock).unwrap();
-            let _ = writeln!(c, r#"{{"jsonrpc":"2.0","id":1,"method":"record.status"}}"#);
-            let r = read_reply(&c);
-            if r.get("result").is_some() {
-                assert_eq!(r["result"]["recording"], false);
-                break;
+            let sent = c.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"record.status\"}\n");
+            let mut line = String::new();
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+            let got = sent.and_then(|_| BufReader::new(c).read_line(&mut line));
+            let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if got.is_ok() && v.get("result").is_some() {
+                break v;
             }
-            assert!(Instant::now() < end, "the slot was never freed: {r}");
+            assert!(Instant::now() < end, "the slot never came back: {line:?}");
             std::thread::sleep(Duration::from_millis(20));
-        }
+        };
+        assert_eq!(reply["result"]["recording"], false);
     }
 
     #[test]
@@ -2658,6 +5291,65 @@ mod tests {
             assert!(!quote(hidden).chars().any(is_unsafe_char), "{hidden:?}");
         }
         assert!(plain("x", "Café 日本").is_ok());
+    }
+
+    /// An area too small to show anything, past any screen, or not wholly on its monitor is refused with a reason
+    /// before anybody is asked (it is never recorded as the whole monitor: the capture also fails closed, see
+    /// `recorder`'s test); an area wholly on its monitor is asked about as before.
+    #[test]
+    fn a_tiny_or_off_screen_area_is_refused_before_anything_is_asked() {
+        let area = |x: u32, y: u32, w: u32, h: u32| json!({"kind": "area", "connector": "DP-1", "x": x, "y": y, "width": w, "height": h});
+        let path = "/home/me/Videos/a.mp4";
+        for tiny in [area(0, 0, 1, 1), area(0, 0, 0, 0), area(10, 10, 15, 300), area(u32::MAX, 0, 16, 16)] {
+            let e = parse_start(&json!({"source": tiny, "path": path})).unwrap_err();
+            assert_eq!(e.0, -32602, "{tiny}: {e:?}");
+        }
+        let want = trf(
+            "An area of the screen is at least {n}×{n} pixels (this one is {w}×{h})",
+            &[("n", "16".into()), ("w", "1".into()), ("h", "1".into())],
+        );
+        assert_eq!(parse_start(&json!({"source": area(0, 0, 1, 1), "path": path})).unwrap_err().1, want);
+        // with the monitor known (1920 × 1080): an area not wholly on it is refused, nobody asked
+        let list: SourceList = Arc::new(|| {
+            Ok(cast_capture::Sources {
+                monitors: vec![cast_capture::screencast::Monitor {
+                    connector: "DP-1".into(),
+                    name: "Lab".into(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60.0,
+                    x: 0,
+                    y: 0,
+                    scale: 1.0,
+                }],
+                windows: vec![],
+            })
+        });
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(list);
+        for tiny in [area(0, 0, 1, 1), area(5000, 0, 640, 360)] {
+            let r = call(&d, "record.start", json!({"source": tiny, "path": path}));
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+        }
+        for off in [area(5000, 0, 640, 360), area(1900, 0, 640, 360), area(0, 1000, 640, 360)] {
+            let r = call(&d, "record.start", json!({"source": off.clone(), "path": path}));
+            let want = trf(
+                "The area {w}×{h} at {x},{y} is not on the monitor {name} ({mw}×{mh})",
+                &[
+                    ("w", off["width"].to_string()),
+                    ("h", off["height"].to_string()),
+                    ("x", off["x"].to_string()),
+                    ("y", off["y"].to_string()),
+                    ("name", quote_short("DP-1")),
+                    ("mw", "1920".into()),
+                    ("mh", "1080".into()),
+                ],
+            );
+            assert_eq!(r["error"]["message"], json!(want), "{off}: {r}");
+        }
+        assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 0, "nobody was asked");
+        let r = call(&d, "record.start", json!({"source": area(1280, 720, 640, 360), "path": path}));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
     }
 
     #[test]
@@ -2694,7 +5386,7 @@ mod tests {
         // and whatever got past (a title from the compositor) is cut to a few lines of bounded length
         let mut o = opts(json!({"source": {"kind": "window", "id": 3}}));
         o.mic = Some(AudioChoice::Named(huge.clone()));
-        let text = describe_with(&o, Some((&huge, &huge)));
+        let text = describe_with(&o, Some((&huge, &huge)), false);
         assert!(text.len() < 4096, "{} bytes", text.len());
         let mode = text.lines().next().unwrap();
         assert!(mode.starts_with(&format!("{}: ", tr("Mode"))));
@@ -2812,7 +5504,65 @@ mod tests {
         let text = describe(&o);
         assert!(text.contains(&quote(&deep)), "the whole folder: {text}");
         assert!(text.contains("\"a.mp4\""));
-        assert!(!text.lines().take(3).any(|l| l.contains('…')), "nothing cut in mode, file or folder");
+        let lines: Vec<_> = text.lines().collect();
+        assert!(!lines[..2].iter().any(|l| l.contains('…')), "nothing cut in mode or file");
+        assert!(lines.last().unwrap().starts_with(&format!("{}: ", tr("Folder"))), "the folder last: {text}");
+        assert!(!lines.last().unwrap().contains('…'), "the folder whole");
+    }
+
+    /// The longest description a request can make (a 4096-character folder of characters that need escaping, the
+    /// longest window title and device names) fits in what the window lays out without cutting (its `MAX_WHAT_CHARS`,
+    /// 12 000), and the source and the sounds come before the folder, so even a window that cut it would show them.
+    #[test]
+    fn the_longest_description_fits_the_window_and_the_folder_is_last() {
+        let folder = format!("/{}", "\\".repeat(4000));
+        let mut o = opts(json!({"source": {"kind": "window", "id": 3}}));
+        o.path = PathBuf::from(format!("{folder}/{}.mp4", "\"".repeat(250)));
+        o.mic = Some(AudioChoice::Named("\\".repeat(300)));
+        o.desktop_audio = Some(AudioChoice::Named("\"".repeat(300)));
+        o.iso_audio = true;
+        o.replay_s = 120;
+        let long = "\\".repeat(10_000);
+        // and the longest program path (PATH_MAX, all needing escape) and pid
+        let program = trf("pid {pid} · {exe}", &[("exe", quote_short(&"\\".repeat(4095))), ("pid", u32::MAX.to_string())]);
+        let text = describe_request(&program, &o, Some((&long, &long)), false);
+        assert!(text.chars().count() < 12_000, "{} characters", text.chars().count());
+        let labels: Vec<_> = text.lines().map(|l| l.split(": ").next().unwrap_or_default().to_string()).collect();
+        let at = |label: &str| labels.iter().position(|l| l == label).unwrap_or_else(|| panic!("{label} missing: {labels:?}"));
+        for label in [tr("Source"), tr("Desktop sound"), tr("Microphone"), tr("Video")] {
+            assert!(at(label) < at(tr("Folder")), "{label} before the folder");
+        }
+        assert_eq!(at(tr("Folder")), labels.len() - 1);
+        assert!(text.lines().last().unwrap().contains(&quote(&folder)), "the folder whole");
+    }
+
+    /// Only a window that is open can be asked for: a request for a window the compositor does not list (one that does
+    /// not exist yet, as the next id) is refused before anyone is asked; an open one is described with its app and title.
+    #[test]
+    fn a_window_that_does_not_exist_cannot_be_asked_for() {
+        let dir = scratch("no-window");
+        let list: SourceList = Arc::new(|| {
+            Ok(cast_capture::Sources {
+                monitors: vec![],
+                windows: vec![cast_capture::Window { id: 7, title: "Notes".into(), app_id: "editor".into() }],
+            })
+        });
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(list);
+        let window = |id: u64| json!({"source": {"kind": "window", "id": id}, "path": dir.join("w.mp4")});
+        let r = start(&d, &window(8));
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(log.lock().unwrap().is_empty(), "nobody was asked");
+        assert!(lock(&d.pending).is_none());
+        assert_eq!(start(&d, &window(7))["error"]["code"], CONSENT_REQUIRED);
+        match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, .. }) => assert!(what.contains("\"editor\"") && what.contains("\"Notes\""), "{what}"),
+            other => panic!("{other:?}"),
+        }
+        // a compositor that cannot be asked cannot say the window exists: refused too
+        let (d, _) = daemon(Consent::Ask);
+        assert_eq!(start(&d, &window(7))["error"]["code"], -32602);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2871,7 +5621,7 @@ mod tests {
             "8000".to_string(),
             "HEVC".to_string(),
             line("Microphone", tr("off").into()),
-            line("Desktop sound", tr("default device").into()),
+            line("Desktop sound", tr("ON — the default device").into()),
             line("Folder", "\"/home/me/Videos\"".into()),
             line("File", "\"a.mp4\"".into()),
         ] {
@@ -2981,7 +5731,13 @@ mod tests {
     fn an_expired_code_cannot_approve_and_an_expired_approval_is_not_used() {
         let dir = scratch("ttl");
         let params = start_params(&dir.join("a.mp4"));
-        let limits = Limits { ttl: Duration::from_millis(150), ..Limits::default() };
+        let limits = Limits {
+            ttl: Duration::from_millis(150),
+            prompt_gap: Duration::ZERO,
+            read_time: Duration::ZERO,
+            deny_backoff: Duration::ZERO,
+            ..Limits::default()
+        };
         // the code expires before it is used
         let (d, log) = daemon(Consent::Ask);
         let d = d.with_limits(limits);
@@ -3013,7 +5769,8 @@ mod tests {
         let r = start(&d, &start_params(Path::new("/usr/kalango-cast-test.mp4")));
         assert_eq!(r["error"]["code"], -32000, "{r}");
         let msg = r["error"]["message"].as_str().unwrap();
-        assert!(msg.contains("/usr") && msg.contains("not yours"), "{msg}");
+        let why = trf("the folder {path} is not yours: record into a folder you own (for example ~/Videos)", &[("path", "/usr".into())]);
+        assert!(msg.ends_with(&why), "{msg}");
         assert!(!Path::new("/usr/kalango-cast-test.mp4").exists());
     }
 
@@ -3110,15 +5867,14 @@ mod tests {
         let ok = format!("{{\"id\":1,\"method\":\"record.status\"{}}}", " ".repeat(64 - 33));
         assert_eq!(ok.len(), 64);
         let mut c = UnixStream::connect(&sock).unwrap();
-        writeln!(c, "{ok}").unwrap();
+        c.write_all(format!("{ok}\n").as_bytes()).unwrap();
         assert_eq!(read_reply(&c)["result"]["recording"], false);
-        // one byte more is refused
+        // one byte more is refused (the service may close before the newline is taken: a broken pipe is that too)
         let long = format!("{{\"id\":1,\"method\":\"record.status\"{}}}", " ".repeat(64 - 32));
         assert_eq!(long.len(), 65);
-        // (one write: the server may refuse and close after the limit, before a newline written apart arrives; a
-        // broken pipe on the bytes past the limit is that, as expected)
-        let sent = c.write_all(format!("{long}\n").as_bytes());
-        assert!(sent.as_ref().map_or_else(|e| e.kind() == std::io::ErrorKind::BrokenPipe, |_| true), "{sent:?}");
+        if let Err(e) = c.write_all(format!("{long}\n").as_bytes()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         assert_eq!(read_reply(&c)["error"]["code"], -32600);
         let mut rest = String::new();
         // closed: a clean end, or a reset when the server closes with the rest of the line unread
@@ -3153,14 +5909,279 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             let mut d = UnixStream::connect(&sock).unwrap();
-            // still full: the daemon answers with the error and closes, maybe before this is written (EPIPE)
-            let _ = writeln!(d, r#"{{"id":1,"method":"record.status"}}"#);
-            if read_reply(&d).get("result").is_some() {
+            // (still full: the service may have told it why and closed it before this write)
+            if writeln!(d, r#"{{"id":1,"method":"record.status"}}"#).is_ok() && read_reply(&d).get("result").is_some() {
                 break;
             }
             assert!(Instant::now() < end, "the slot was never freed");
             std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A connection that asks nothing for `idle` is closed (it frees its place); the window's registered one stays.
+    /// One program holds at most `per_peer` connections; the next is told why and closed.
+    #[test]
+    fn idle_connections_are_closed_and_one_program_does_not_take_every_place() {
+        let dir = scratch("idle");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let idle = Duration::from_millis(300);
+        let (d, _log) = spawned_daemon();
+        let d = Arc::new(d.with_limits(Limits {
+            idle,
+            per_peer: 3,
+            prompt_gap: Duration::ZERO,
+            read_time: Duration::ZERO,
+            deny_backoff: Duration::ZERO,
+            ..Limits::default()
+        }));
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let mut ui = UnixStream::connect(&sock).unwrap();
+        writeln!(ui, "{}", json!({"jsonrpc":"2.0","id":1,"method":"consent.handler.register","params":{"secret": SECRET}})).unwrap();
+        assert_eq!(read_reply(&ui)["result"]["registered"], true);
+        // an idle one (another place of this same process, before it is known as the window's)
+        let quiet = UnixStream::connect(&sock).unwrap();
+        let t = Instant::now();
+        let mut rest = Vec::new();
+        quiet.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = (&quiet).read_to_end(&mut rest);
+        assert!(t.elapsed() >= idle && t.elapsed() < idle * 5, "closed after {:?}", t.elapsed());
+        // the registered one is still served after being idle
+        std::thread::sleep(idle * 2);
+        writeln!(ui, "{}", json!({"jsonrpc":"2.0","id":2,"method":"record.status"})).unwrap();
+        assert_eq!(read_reply(&ui)["result"]["recording"], false);
+        // per program: the window's process is not limited, another's is (here a stand-in: this process is the window's,
+        // so the limit is checked on a daemon with no window registered)
+        let dir2 = scratch("per-peer");
+        let sock2 = dir2.join("kalango").join("cast.sock");
+        let listener2 = bind(&sock2).unwrap();
+        let d3 = Arc::new(daemon(Consent::Ask).0.with_limits(Limits { per_peer: 3, ..Limits::default() }));
+        std::thread::spawn(move || d3.serve(listener2));
+        let held: Vec<_> = (0..3).map(|_| UnixStream::connect(&sock2).unwrap()).collect();
+        for c in &held {
+            writeln!(&*c, "{}", json!({"jsonrpc":"2.0","id":1,"method":"record.status"})).unwrap();
+            assert_eq!(read_reply(c)["result"]["recording"], false);
+        }
+        let fourth = UnixStream::connect(&sock2).unwrap();
+        let r = read_reply(&fourth);
+        assert_eq!(r["error"]["message"], tr("Too many connections from one program"), "{r}");
+        drop(held);
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let c = UnixStream::connect(&sock2).unwrap();
+            writeln!(&c, "{}", json!({"jsonrpc":"2.0","id":1,"method":"record.status"})).unwrap();
+            if read_reply(&c).get("result").is_some() {
+                break;
+            }
+            assert!(Instant::now() < end, "the places were never given back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&dir2));
+    }
+
+    /// Events and replies go out in one write each: a handler that reads them a moment later finds many of them waiting,
+    /// none dropped (writing every piece of the JSON on its own filled the socket after three or four).
+    #[test]
+    fn many_pushed_events_wait_for_a_handler_that_reads_later() {
+        let dir = scratch("many-events");
+        let (d, _log) = spawned_daemon();
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        let (asker, _a) = conn(2, my_uid());
+        // 60 requests, each replacing the last: 119 events, none read until the end
+        for i in 0..60 {
+            let r = call_from(&d, &asker, "record.start", start_params(&dir.join(format!("{i}.mp4"))));
+            assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{i}: {r}");
+        }
+        assert!(lock(&d.core.handler).is_some(), "the handler was never dropped");
+        let mut n = 0;
+        while n < 119 {
+            next_event(&mut ui_in);
+            n += 1;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Who gets a place: the window may use every one; where there is a window, all the other programs together (a
+    /// program that forks is still one of them) never take the last `WINDOW_PLACES`, and each at most `per_peer`.
+    #[test]
+    fn places_are_kept_for_the_window_and_a_fork_does_not_double_a_program() {
+        let limits = Limits { connections: 16, per_peer: 8, ..Limits::default() };
+        let mut places = Places::default();
+        // a program (pid 100) and its fork (pid 101), eight places each as they can
+        for pid in [100, 101] {
+            for _ in 0..8 {
+                if admit(false, true, &places, pid, &limits).is_none() {
+                    places.take(false, pid);
+                }
+            }
+        }
+        assert_eq!(places.others, 16 - WINDOW_PLACES, "together they stop short of the window's places");
+        assert_eq!(admit(false, true, &places, 102, &limits), Some(tr("Too many connections")), "a third process too");
+        // the window still gets in, up to the last place
+        for _ in 0..WINDOW_PLACES {
+            assert_eq!(admit(true, true, &places, 1, &limits), None);
+            places.take(true, 1);
+        }
+        assert_eq!(admit(true, true, &places, 1, &limits), Some(tr("Too many connections")), "16 in all");
+        // one program alone stops at per_peer
+        let mut places = Places::default();
+        for _ in 0..8 {
+            places.take(false, 7);
+        }
+        assert_eq!(admit(false, true, &places, 7, &limits), Some(tr("Too many connections from one program")));
+        assert_eq!(admit(false, true, &places, 8, &limits), None);
+        // a daemon with no window (started by hand) keeps no places
+        let mut places = Places::default();
+        for pid in 0..14u32 {
+            places.take(false, pid);
+        }
+        assert_eq!(admit(false, false, &places, 99, &limits), None);
+        assert_eq!(admit(false, true, &places, 99, &limits), Some(tr("Too many connections")));
+        // places given back
+        places.give_back(false, 3);
+        assert_eq!(places.others, 13);
+        assert!(!places.per_pid.contains_key(&3));
+    }
+
+    /// Idleness is about whole requests: a connection that sends a byte now and then without ever ending the line is
+    /// closed when `idle` has passed since its last whole request (or since it connected), not kept by each byte; one that
+    /// sends whole requests stays.
+    #[test]
+    fn a_line_that_never_ends_does_not_hold_a_place() {
+        let dir = scratch("drip");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let idle = Duration::from_millis(400);
+        let (d, _) = daemon(Consent::Ask);
+        let d = Arc::new(d.with_limits(Limits {
+            idle,
+            prompt_gap: Duration::ZERO,
+            read_time: Duration::ZERO,
+            deny_backoff: Duration::ZERO,
+            ..Limits::default()
+        }));
+        std::thread::spawn(move || d.serve(listener));
+        // a byte every 100 ms, never a newline
+        let mut drip = UnixStream::connect(&sock).unwrap();
+        let t = Instant::now();
+        let closed = loop {
+            if drip.write_all(b" ").is_err() {
+                break t.elapsed();
+            }
+            let mut b = [0u8; 1];
+            drip.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            if matches!((&drip).read(&mut b), Ok(0)) {
+                break t.elapsed();
+            }
+            assert!(t.elapsed() < idle * 5, "still open after {:?}", t.elapsed());
+        };
+        assert!(closed >= idle && closed < idle * 3, "closed after {closed:?}");
+        // whole requests every 150 ms: served for longer than `idle`
+        let talker = UnixStream::connect(&sock).unwrap();
+        for _ in 0..8 {
+            writeln!(&talker, "{}", json!({"jsonrpc":"2.0","id":1,"method":"record.status"})).unwrap();
+            assert_eq!(read_reply(&talker)["result"]["recording"], false);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder that never answers (a FUSE or network mount that hangs) stalls nobody: the file check runs off every
+    /// lock with a deadline, so its request is refused in `fs_wait` ("does not answer"), and another program's request
+    /// meanwhile is answered at once. Programs other than the window have at most `MAX_FS_CHECKS` checks stuck at once;
+    /// past that they are refused without waiting, while the window's own still goes.
+    #[test]
+    fn a_folder_that_never_answers_stalls_nobody() {
+        let dir = scratch("hang");
+        let fs: FileExists = Arc::new(|p: &Path| {
+            if p.to_string_lossy().contains("/hang/") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            false
+        });
+        let (d, log) = daemon(Consent::Ask);
+        let fs_wait = Duration::from_millis(300);
+        let d = Arc::new(d.with_file_exists(fs).with_limits(Limits {
+            fs_wait,
+            prompt_gap: Duration::ZERO,
+            read_time: Duration::ZERO,
+            ..Limits::default()
+        }));
+        // A asks for a file in the folder that hangs
+        let d2 = d.clone();
+        let a_params = start_params(&dir.join("hang").join("a.mp4"));
+        let a = std::thread::spawn(move || {
+            let t = Instant::now();
+            let (who, _w) = conn(1, my_uid());
+            (call_from(&d2, &who, "record.start", a_params), t.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        // B, meanwhile: answered at once
+        let t = Instant::now();
+        let (b, _b) = conn(2, my_uid());
+        let r = call_from(&d, &b, "record.start", start_params(&dir.join("b.mp4")));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        assert!(t.elapsed() < Duration::from_millis(200), "B waited {:?}", t.elapsed());
+        let (r, took) = a.join().unwrap();
+        assert!(r["error"]["message"].as_str().unwrap().contains(&quote_short(&dir.join("hang").join("a.mp4").display().to_string())), "{r}");
+        assert!(took >= fs_wait && took < fs_wait * 4, "A was refused after {took:?}");
+        assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 1, "only B's question");
+        // stuck checks are bounded: with MAX_FS_CHECKS stuck (A's included), the next program is refused at once
+        let mut stuck = Vec::new();
+        for i in 0..MAX_FS_CHECKS - 1 {
+            let d2 = d.clone();
+            stuck.push(std::thread::spawn(move || {
+                let (who, _w) = conn(10 + i as u64, my_uid());
+                call_from(&d2, &who, "record.start", start_params(&scratch("hang-more").join("hang").join(format!("{i}.mp4"))))
+            }));
+        }
+        std::thread::sleep(fs_wait * 2);
+        let t = Instant::now();
+        let (c, _c) = conn(20, my_uid());
+        let r = call_from(&d, &c, "record.start", start_params(&dir.join("c.mp4")));
+        assert_eq!(r["error"]["code"], -32000, "{r}");
+        assert!(t.elapsed() < Duration::from_millis(100), "refused without waiting: {:?}", t.elapsed());
+        for h in stuck {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer that sends requests and never reads the replies does not hold a daemon thread for ever: a reply that cannot
+    /// be written within `write_wait` drops the connection, and its place is given back.
+    #[test]
+    fn a_peer_that_never_reads_is_dropped() {
+        let dir = scratch("no-read");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let big: SourceList = Arc::new(|| {
+            let windows = (0..2000).map(|id| cast_capture::Window { id, title: "x".repeat(200), app_id: "y".repeat(50) }).collect();
+            Ok(cast_capture::Sources { monitors: vec![], windows })
+        });
+        let (d, _) = daemon(Consent::Allow);
+        let write_wait = Duration::from_millis(300);
+        let d = Arc::new(d.with_sources(big).with_limits(Limits { write_wait, ..Limits::default() }));
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let mut quiet = UnixStream::connect(&sock).unwrap();
+        quiet.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        for _ in 0..40 {
+            if writeln!(quiet, "{}", json!({"jsonrpc":"2.0","id":1,"method":"sources.list"})).is_err() {
+                break;
+            }
+        }
+        let t = Instant::now();
+        loop {
+            if lock(&d.places).others == 0 {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "the connection was never dropped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(quiet);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3180,15 +6201,28 @@ mod tests {
         assert_eq!(start_of("4242 (x) S 1"), None, "cut short");
     }
 
-    /// A connection `id` from a process of its own (pid 1000 + id).
+    /// A connection `id` from a process of its own (pid 10 000 + id).
     fn conn(id: u64, uid: u32) -> (ConnCtx, BufReader<UnixStream>) {
-        conn_of(id, uid, Some((1000 + id as u32, 7)))
+        conn_of(id, uid, Some((10_000 + id as u32, 1)))
     }
 
+    /// A connection `id` from `process` (its pid and start; None: a process the kernel did not name).
     fn conn_of(id: u64, uid: u32, process: Option<(u32, u64)>) -> (ConnCtx, BufReader<UnixStream>) {
+        watch();
         let (a, b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        (ConnCtx { id, uid: Some(uid), process, out: Arc::new(Mutex::new(a)) }, BufReader::new(b))
+        (
+            ConnCtx {
+                id,
+                uid: Some(uid),
+                pid: process.map(|p| p.0),
+                start: process.map(|p| p.1),
+                exe: None,
+                pidfd: None,
+                out: Arc::new(Mutex::new(a)),
+            },
+            BufReader::new(b),
+        )
     }
 
     /// The live's watcher in tests: it looks every 50 ms, and the app may go 400 ms without asking.
@@ -3210,7 +6244,7 @@ mod tests {
     #[test]
     fn a_registered_handler_gets_the_code_and_the_terminal_stays_quiet() {
         let dir = scratch("handler");
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = spawned_daemon();
         let me = my_uid();
         let (ui, mut ui_in) = conn(1, me);
         let (other, _other_in) = conn(2, me);
@@ -3237,10 +6271,202 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Only the program that started a recording, or the window, may pause, resume, mark, save a replay of or stop it:
+    /// any other program of the person is refused (round 20: a python3 with no approval put a mark in the app's file,
+    /// saved a replay in the person's folder and paused it). A recording another program started is that program's
+    /// (and the window's); a later process of the same executable may control it (a terminal's stop after its start).
+    #[test]
+    fn only_who_started_a_recording_or_the_window_controls_it() {
+        let dir = scratch("owner-controls");
+        let marks = Arc::new(Mutex::new(Vec::new()));
+        let paused = Arc::new(AtomicBool::new(false));
+        let (m2, p2) = (marks.clone(), paused.clone());
+        let (d, _log) = spawned_daemon();
+        let d = d.with_starter(Arc::new(move |o, _| {
+            Ok(Box::new(Fake { path: o.path.display().to_string(), marks: m2.clone(), paused: p2.clone(), ..Fake::default() }) as Box<dyn Running>)
+        }));
+        let me = my_uid();
+        let (ui, mut ui_in) = conn(1, me);
+        let (intruder, _i) = conn(2, me);
+        let mut code = || loop {
+            let ev = next_event(&mut ui_in);
+            if ev["type"] == "consent_requested" {
+                return ev["token"].as_str().unwrap().to_string();
+            }
+        };
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        // the window's own recording (asked, and allowed by the person)
+        let params = start_params(&dir.join("a.mp4"));
+        assert_eq!(call_from(&d, &ui, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = code();
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        assert!(call_from(&d, &ui, "record.start", params.clone())["result"].is_object());
+        for (method, p) in
+            [("record.mark", json!({"label": "intruso"})), ("record.replay", json!({})), ("record.pause", json!({})), ("record.stop", json!({}))]
+        {
+            let r = call_from(&d, &intruder, method, p);
+            assert_eq!(r["error"]["code"], NOT_YOURS, "{method}: {r}");
+        }
+        assert_eq!(call_from(&d, &intruder, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "resuming is the window's");
+        assert!(marks.lock().unwrap().is_empty(), "no mark written");
+        assert!(!paused.load(Ordering::SeqCst), "not paused");
+        assert_eq!(call_from(&d, &intruder, "record.status", json!({}))["result"]["recording"], true, "still recording");
+        // the window may
+        assert!(call_from(&d, &ui, "record.mark", json!({"label": "meu"}))["result"].is_object());
+        assert_eq!(call_from(&d, &ui, "record.pause", json!({}))["result"]["paused"], true);
+        assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false);
+        assert!(call_from(&d, &ui, "record.stop", json!({}))["result"].is_object());
+        // another program's recording: it, and the window, control it; a third program does not
+        let (other, _o) = conn(3, me);
+        let params = start_params(&dir.join("b.mp4"));
+        assert_eq!(call_from(&d, &other, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = code();
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        assert!(call_from(&d, &other, "record.start", params)["result"].is_object());
+        assert_eq!(call_from(&d, &intruder, "record.pause", json!({}))["error"]["code"], NOT_YOURS);
+        assert_eq!(call_from(&d, &other, "record.pause", json!({}))["result"]["paused"], true);
+        assert_eq!(call_from(&d, &ui, "record.resume", json!({}))["result"]["paused"], false, "the window may");
+        assert!(call_from(&d, &other, "record.stop", json!({}))["result"].is_object());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "The same executable" lets a later process of a program control the recording that program started (a
+    /// terminal's stop after its start), never the window's: another process running the window's executable (a second
+    /// copy of the app, or anything run as it) controls nothing of the window's recording. Real processes here (two
+    /// `sleep`s: the same executable), since what a process runs is read from the kernel.
+    #[test]
+    fn the_windows_executable_does_not_make_a_program_the_window() {
+        let dir = scratch("same-exe");
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).expect("sleep");
+        let mut kids: Vec<std::process::Child> = (0..4).map(|_| std::process::Command::new(sleep).arg("30").spawn().unwrap()).collect();
+        let me = my_uid();
+        // a child just spawned may not have run `sleep` yet (it is still a copy of this test binary): waited for
+        let sleep_real = std::fs::canonicalize(sleep).unwrap();
+        for k in &kids {
+            let end = Instant::now() + Duration::from_secs(10);
+            while std::fs::read_link(format!("/proc/{}/exe", k.id())).ok().as_deref() != Some(sleep_real.as_path()) {
+                assert!(Instant::now() < end, "the child never ran sleep");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let real = |id: u64, k: &std::process::Child| {
+            let (mut c, r) = conn(id, me);
+            c.pid = Some(k.id());
+            c.start = process_start(k.id());
+            c.exe = exe_of(k.id());
+            assert!(c.start.is_some() && c.exe.is_some(), "a real process");
+            (c, r)
+        };
+        let (window, mut window_in) = real(1, &kids[0]);
+        let (twin, _t) = real(2, &kids[1]);
+        let (starter, _s) = real(3, &kids[2]);
+        let (later, _l) = real(4, &kids[3]);
+        assert_eq!(twin.exe, window.exe);
+        let (d, _log) = spawned_daemon();
+        let d =
+            d.with_starter(Arc::new(move |o, _| Ok(Box::new(Fake { path: o.path.display().to_string(), ..Fake::default() }) as Box<dyn Running>)));
+        assert_eq!(call_from(&d, &window, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        let mut code = || loop {
+            let ev = next_event(&mut window_in);
+            if ev["type"] == "consent_requested" {
+                return ev["token"].as_str().unwrap().to_string();
+            }
+        };
+        // the window's recording: a process of the same executable is not the window
+        let p = start_params(&dir.join("w.mp4"));
+        assert_eq!(call_from(&d, &window, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = code();
+        assert_eq!(call_from(&d, &window, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        assert!(call_from(&d, &window, "record.start", p)["result"].is_object());
+        for method in ["record.mark", "record.pause", "record.stop"] {
+            assert_eq!(call_from(&d, &twin, method, json!({}))["error"]["code"], NOT_YOURS, "{method} by the window's twin");
+        }
+        assert!(call_from(&d, &window, "record.stop", json!({}))["result"].is_object());
+        // another program's recording: a later process of its executable may (a terminal's stop after its start)
+        let p = start_params(&dir.join("s.mp4"));
+        assert_eq!(call_from(&d, &starter, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = code();
+        assert_eq!(call_from(&d, &window, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        assert!(call_from(&d, &starter, "record.start", p)["result"].is_object());
+        assert!(call_from(&d, &later, "record.stop", json!({}))["result"].is_object(), "the same program, a later process");
+        for k in &mut kids {
+            let _ = (k.kill(), k.wait());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner is known from the moment the recording's place is taken (set with the slot, under its lock): while the
+    /// window's start is under way, and the instant it is running, another program's stop (which would cancel the start),
+    /// mark or pause is refused; nothing ever reads "owner unknown" as "anyone".
+    #[test]
+    fn the_owner_is_known_from_the_start_on() {
+        let dir = scratch("owner-from-start");
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Arc::new(Mutex::new(go_rx));
+        let marks = Arc::new(Mutex::new(Vec::new()));
+        let m2 = marks.clone();
+        let (d, _log) = spawned_daemon();
+        let d = Arc::new(d.with_starter(Arc::new(move |o, _| {
+            // the start takes as long as the test wants
+            let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            Ok(Box::new(Fake { path: o.path.display().to_string(), marks: m2.clone(), ..Fake::default() }) as Box<dyn Running>)
+        })));
+        let me = my_uid();
+        let (ui, mut ui_in) = conn(1, me);
+        let (intruder, _i) = conn(2, me);
+        assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        // before anything was ever started: nobody's, so only the window
+        assert_eq!(call_from(&d, &intruder, "record.stop", json!({}))["error"]["code"], NOT_YOURS);
+        let params = start_params(&dir.join("a.mp4"));
+        assert_eq!(call_from(&d, &ui, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let token = loop {
+            let ev = next_event(&mut ui_in);
+            if ev["type"] == "consent_requested" {
+                break ev["token"].as_str().unwrap().to_string();
+            }
+        };
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        let starting = {
+            let ui = ConnCtx { id: ui.id, uid: ui.uid, pid: ui.pid, start: ui.start, exe: ui.exe.clone(), pidfd: None, out: ui.out.clone() };
+            let d = d.clone();
+            std::thread::spawn(move || call_from(&d, &ui, "record.start", params))
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while !matches!(*d.core.slot.lock(), Slot::Starting { .. }) {
+            assert!(Instant::now() < end, "the start never began");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // mid start: the place is taken and its owner known
+        for method in ["record.stop", "record.mark", "record.pause"] {
+            assert_eq!(call_from(&d, &intruder, method, json!({}))["error"]["code"], NOT_YOURS, "{method} mid start");
+        }
+        go_tx.send(()).unwrap();
+        assert!(starting.join().unwrap()["result"].is_object(), "the start was not cancelled by the intruder");
+        assert_eq!(call_from(&d, &intruder, "record.mark", json!({"label": "x"}))["error"]["code"], NOT_YOURS);
+        assert!(marks.lock().unwrap().is_empty());
+        assert!(call_from(&d, &ui, "record.stop", json!({}))["result"].is_object());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second window (another Kalango Cast) cannot be the handler while the first is, and is told so with its own code,
+    /// with or without a secret, so it can tell the person that the questions go to the other window.
+    #[test]
+    fn a_second_window_is_told_another_one_is_the_handler() {
+        let (d, _log) = spawned_daemon();
+        let (first, _f) = conn(1, my_uid());
+        let (second, _s) = conn(2, my_uid());
+        let (nobody, _n) = conn(3, my_uid());
+        assert_eq!(call_from(&d, &nobody, "consent.handler.register", json!({}))["error"]["code"], NOT_HANDLER, "no handler yet, no secret");
+        assert_eq!(call_from(&d, &first, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+        assert_eq!(call_from(&d, &second, "consent.handler.register", json!({}))["error"]["code"], HANDLER_TAKEN);
+        assert_eq!(call_from(&d, &second, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"], HANDLER_TAKEN);
+        assert_eq!(call_from(&d, &first, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true, "again, itself");
+    }
+
     #[test]
     fn denying_drops_the_request_and_the_next_start_asks_again() {
         let dir = scratch("deny");
-        let (d, _log) = daemon(Consent::Ask);
+        let (d, _log) = spawned_daemon();
         let (ui, mut ui_in) = conn(1, my_uid());
         call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
         let params = start_params(&dir.join("a.mp4"));
@@ -3254,9 +6480,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A "no" is for the request whose code it carries: a stale code (of a request that another one replaced since, as
+    /// when the person denies what the dialog showed a moment ago) neither drops nor touches the request held now.
+    #[test]
+    fn a_deny_with_a_stale_code_does_not_drop_the_request_that_replaced_it() {
+        let dir = scratch("deny-stale");
+        let (d, _log) = spawned_daemon();
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        let (asker, _a) = conn(2, my_uid());
+        call_from(&d, &asker, "record.start", start_params(&dir.join("a.mp4")));
+        let old = next_event(&mut ui_in)["token"].as_str().unwrap().to_string();
+        let b = call_from(&d, &asker, "record.start", start_params(&dir.join("b.mp4")));
+        assert_eq!(next_event(&mut ui_in)["type"], "consent_superseded");
+        let new = next_event(&mut ui_in);
+        assert_eq!(new["request_id"], b["error"]["data"]["request_id"]);
+        // the stale "no"
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": old}))["error"]["code"], -32002);
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.id == new["request_id"].as_str().unwrap()), "the new request is still held");
+        // and it is still the person's to answer
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": new["token"]}))["result"]["approved"], true);
+        // the same on a daemon without a handler (the terminal)
+        let (d, log) = daemon(Consent::Ask);
+        start(&d, &start_params(&dir.join("a.mp4")));
+        let old = token_of(&log);
+        start(&d, &start_params(&dir.join("b.mp4")));
+        let new = token_of(&log);
+        assert_eq!(call(&d, "consent.deny", json!({"token": old}))["error"]["code"], -32002);
+        assert_eq!(approve(&d, &new)["result"]["approved"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn only_the_daemons_own_user_can_register_and_only_one_handler_at_a_time() {
-        let (d, _log) = daemon(Consent::Ask);
+        let (d, _log) = spawned_daemon();
         let me = my_uid();
         let (stranger, _s) = conn(1, me.wrapping_add(1));
         assert_eq!(call_from(&d, &stranger, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"], NOT_HANDLER);
@@ -3269,7 +6526,7 @@ mod tests {
         assert_eq!(call_from(&d, &first, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
         assert_eq!(
             call_from(&d, &second, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"],
-            NOT_HANDLER,
+            HANDLER_TAKEN,
             "no hijacking a live handler"
         );
         assert_eq!(
@@ -3576,44 +6833,966 @@ mod tests {
         assert_eq!(*unmarks.lock().unwrap(), vec![(12.5, "Pão".to_string())]);
     }
 
+    /// The person's approval is for the program that asked: another program sending the very same request neither uses
+    /// it, nor replaces it, nor learns its id; the one that asked can, and so can whoever shows the id (only it was
+    /// given it).
     #[test]
-    fn without_a_handler_or_after_it_leaves_the_terminal_gets_the_code() {
+    fn an_approval_is_for_who_asked() {
+        let dir = scratch("approval-owner");
+        let (d, log) = daemon(Consent::Ask);
+        let busy = tr("Another recording request was allowed and is about to start: try again in a moment");
+        let params = start_params(&dir.join("a.mp4"));
+        let (asker, _a) = conn(1, my_uid());
+        let (other, _o) = conn(2, my_uid());
+        let first = call_from(&d, &asker, "record.start", params.clone());
+        assert_eq!(first["error"]["code"], CONSENT_REQUIRED);
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
+        // after the yes: the other program does not get to use it, nor to replace it, nor its id
+        let stolen = call_from(&d, &other, "record.start", params.clone());
+        assert_eq!(stolen["error"]["message"], busy, "{stolen}");
+        assert!(!stolen.to_string().contains(&id), "{stolen}");
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.approved && p.id == id), "the approved request stays");
+        let mut with_wrong = params.clone();
+        with_wrong["request_id"] = json!("0123456789abcdef");
+        let wrong = call_from(&d, &other, "record.start", with_wrong);
+        assert_eq!(
+            wrong["error"]["message"],
+            tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again"),
+            "{wrong}"
+        );
+        // whoever shows the id (the program that asked, run again) does
+        let mut shown = params.clone();
+        shown["request_id"] = json!(id);
+        let ok = call_from(&d, &other, "record.start", shown);
+        // past the person's consent (it goes on to the compositor, absent in a test)
+        assert_ne!(ok["error"]["code"], CONSENT_REQUIRED, "{ok}");
+        // a start that failed for the environment gives the approval back once: still the asker's (same id), so a third
+        // program without the id does not get it
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.restored && p.id == id), "given back to who asked");
+        let (third, _t) = conn(3, my_uid());
+        assert_eq!(call_from(&d, &third, "record.start", params.clone())["error"]["message"], busy);
+        // the program that asked uses it again with no id: it is its own (checked below, after the unknown ones)
+        assert_ne!(call_from(&d, &asker, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program sending the very request that is held learns nothing about it: it is answered as any new
+    /// request (its own code goes to the person, its own id to it, and the held one is replaced, announced), and once
+    /// the person approved the held one, the same and a different request get the same answer. An approved request is
+    /// replaced by no other program; its own asker may replace it, announced.
+    #[test]
+    fn the_same_request_from_another_program_learns_nothing_and_an_approved_one_stays() {
+        let dir = scratch("same-other");
+        let (d, log) = spawned_daemon();
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        let (asker, _a) = conn(2, my_uid());
+        let (prober, _p) = conn(3, my_uid());
+        let a = start_params(&dir.join("a.mp4"));
+        let held = call_from(&d, &asker, "record.start", a.clone());
+        let held_id = held["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert_eq!(next_event(&mut ui_in)["request_id"], held_id.as_str());
+        // the same request, and a different one, from the prober: answers of the same shape, and a new request each
+        let same = call_from(&d, &prober, "record.start", a.clone());
+        let shape = |r: &Value| (r["error"]["code"].clone(), r["error"]["message"].clone(), r["error"]["data"]["request_id"].as_str().map(str::len));
+        let different = call_from(&d, &prober, "record.start", start_params(&dir.join("z.mp4")));
+        assert_eq!(shape(&same), shape(&different), "{same} / {different}");
+        assert_eq!(shape(&same), (json!(CONSENT_REQUIRED), json!("consent_required"), Some(16)));
+        assert_ne!(same["error"]["data"]["request_id"], held_id.as_str(), "never the held request's id");
+        let gone = next_event(&mut ui_in);
+        assert_eq!((gone["type"].as_str(), gone["request_id"].as_str()), (Some("consent_superseded"), Some(held_id.as_str())), "announced");
+        // the asker asks again and the person allows it
+        let again = call_from(&d, &asker, "record.start", a.clone());
+        let mine = again["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let token = loop {
+            let ev = next_event(&mut ui_in);
+            if ev["type"] == "consent_requested" && ev["request_id"] == mine.as_str() {
+                break ev["token"].as_str().unwrap().to_string();
+            }
+        };
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token}))["result"]["approved"], true);
+        // now the same and a different request from the prober get the same answer, and replace nothing
+        let same = call_from(&d, &prober, "record.start", a.clone());
+        let different = call_from(&d, &prober, "record.start", start_params(&dir.join("z.mp4")));
+        assert_eq!(same["error"], different["error"]);
+        assert_eq!(same["error"]["message"], tr("Another recording request was allowed and is about to start: try again in a moment"));
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| p.approved && p.id == mine), "the approved request stays");
+        // its own asker may replace it (another file), and the app is told the approved one is gone
+        let b = call_from(&d, &asker, "record.start", start_params(&dir.join("b.mp4")));
+        assert_eq!(b["error"]["code"], CONSENT_REQUIRED);
+        let gone = next_event(&mut ui_in);
+        assert_eq!((gone["type"].as_str(), gone["request_id"].as_str()), (Some("consent_superseded"), Some(mine.as_str())));
+        assert!(log.lock().unwrap().is_empty(), "a daemon with a handler prints no consent event");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The error says how long the held request has left (the same clock as its code): a client that waits for the
+    /// person waits that long, never less.
+    #[test]
+    fn the_error_says_how_long_the_request_has_left() {
+        let dir = scratch("ttl-left");
+        let (d, _log) = daemon(Consent::Ask);
+        let d = d.with_limits(Limits { ttl: Duration::from_secs(3), ..Limits::default() });
+        let params = start_params(&dir.join("a.mp4"));
+        assert_eq!(start(&d, &params)["error"]["data"]["ttl_s"], 2);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(start(&d, &params)["error"]["data"]["ttl_s"], 1, "the same request, a second later");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A flood of requests (each a new one) puts one question to the person, not thousands: after a new question from a
+    /// program other than the window, the next new one within `prompt_gap` is refused at once (-32005, nothing pushed,
+    /// nothing held). The window's own request (the person pressed Record) is never held back, and no program replaces
+    /// it; asking again for a held request, or naming it, is not a new question.
+    #[test]
+    fn a_flood_puts_one_question_to_the_person_and_the_window_still_asks() {
+        let dir = scratch("flood");
+        let (d, log) = spawned_daemon();
+        let gap = Duration::from_millis(600);
+        // (no reading time: what keeps the window's question below is that it is the window's)
+        let d = d.with_limits(Limits {
+            handler_wait: TEST_HANDLER_WAIT,
+            prompt_gap: gap,
+            read_time: Duration::ZERO,
+            deny_backoff: Duration::ZERO,
+            ..Limits::default()
+        });
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        let (flooder, _f) = conn(2, my_uid());
+        let t = Instant::now();
+        let mut held = 0;
+        let mut refused = 0;
+        for i in 0..2000 {
+            let r = call_from(&d, &flooder, "record.start", start_params(&dir.join(format!("f{i}.mp4"))));
+            match r["error"]["code"].as_i64() {
+                Some(CONSENT_REQUIRED) => held += 1,
+                Some(TOO_MANY) => refused += 1,
+                other => panic!("{other:?}: {r}"),
+            }
+            if t.elapsed() >= gap / 2 {
+                break;
+            }
+        }
+        assert_eq!(held, 1, "one question");
+        assert!(refused > 10, "{refused}");
+        let first = next_event(&mut ui_in);
+        assert_eq!(first["type"], "consent_requested");
+        ui_in.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut more = String::new();
+        assert!(ui_in.read_line(&mut more).is_err() || more.is_empty(), "nothing else pushed: {more}");
+        ui_in.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // asking again for the held one is not a new question
+        assert_eq!(call_from(&d, &flooder, "record.start", start_params(&dir.join("f0.mp4")))["error"]["code"], CONSENT_REQUIRED);
+        // the window asks: at once, whatever the flood did
+        let window = ConnCtx { id: 9, uid: Some(my_uid()), pid: ui.pid, start: ui.start, exe: None, pidfd: None, out: conn(9, my_uid()).0.out };
+        let mine = call_from(&d, &window, "record.start", start_params(&dir.join("mine.mp4")));
+        assert_eq!(mine["error"]["code"], CONSENT_REQUIRED, "{mine}");
+        assert_eq!(next_event(&mut ui_in)["type"], "consent_superseded");
+        assert_eq!(next_event(&mut ui_in)["request_id"], mine["error"]["data"]["request_id"]);
+        // and no program replaces it, even after the gap
+        std::thread::sleep(gap);
+        let r = call_from(&d, &flooder, "record.start", start_params(&dir.join("late.mp4")));
+        assert_eq!(r["error"]["message"], tr("Another recording request is waiting for the person's answer: try again in a moment"), "{r}");
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| Some(p.id.as_str()) == mine["error"]["data"]["request_id"].as_str()));
+        assert!(log.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A flood is refused before the compositor is asked anything: of a burst of requests for a window, only the one
+    /// that becomes the person's question looks the window up.
+    #[test]
+    fn a_flood_never_reaches_the_compositor() {
+        let dir = scratch("flood-compositor");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a2 = asked.clone();
+        let list: SourceList = Arc::new(move || {
+            a2.fetch_add(1, Ordering::SeqCst);
+            Ok(cast_capture::Sources {
+                monitors: vec![],
+                windows: vec![cast_capture::Window { id: 7, title: "Notes".into(), app_id: "editor".into() }],
+            })
+        });
+        let (d, _log) = daemon(Consent::Ask);
+        let d = d.with_sources(list).with_limits(Limits { prompt_gap: Duration::from_secs(60), ..Limits::default() });
+        let (flooder, _f) = conn(2, my_uid());
+        let codes: Vec<_> = (0..300)
+            .map(|i| {
+                call_from(&d, &flooder, "record.start", json!({"source": {"kind": "window", "id": 7}, "path": dir.join(format!("w{i}.mp4"))}))
+                    ["error"]["code"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(codes.iter().filter(|c| **c == CONSENT_REQUIRED).count(), 1);
+        // its own question is on the screen: never changed while the person reads it
+        assert_eq!(codes.iter().filter(|c| **c == BUSY).count(), 299);
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the compositor was asked once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sound named by device: never an empty name; only a device that exists now (of the right kind), else refused
+    /// before anyone is asked; its line says ON and which device as fixed words of ours (a device a program named
+    /// "desligado" reads `ON — device "desligado"`); and the start takes that very device (its serial), never another,
+    /// also when it went away after the person allowed it (refused, the approval kept).
+    #[test]
+    fn a_named_sound_device_is_resolved_or_refused_and_its_state_is_a_fixed_word() {
+        let dir = scratch("named-sound");
+        let gone = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let (d, log) = daemon(Consent::Ask);
+        let st = started.clone();
+        let d = d.with_devices(lab_devices(gone.clone())).with_starter(Arc::new(move |o, _| {
+            st.lock().unwrap().push((o.desktop_serial.clone(), o.mic_serial.clone()));
+            Err(StartError::environment("no encoder"))
+        }));
+        let ask = |desktop: Value, mic: Value, name: &str| json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": dir.join(name), "desktop_audio": desktop, "mic": mic});
+        // empty names, refused at the door
+        for empty in ["", "   "] {
+            let r = start(&d, &ask(json!(false), json!(empty), "e.mp4"));
+            assert_eq!((r["error"]["code"].as_i64(), r["error"]["message"].as_str()), (Some(-32602), Some("mic")), "mic {empty:?}: {r}");
+            let r = start(&d, &ask(json!(empty), json!(false), "e.mp4"));
+            assert_eq!(
+                (r["error"]["code"].as_i64(), r["error"]["message"].as_str()),
+                (Some(-32602), Some("desktop_audio")),
+                "desktop {empty:?}: {r}"
+            );
+        }
+        // names that are no device, look-alikes of "off" included: refused before anyone is asked
+        for name in ["Desligado", "desligado ", "off", "nao-existe", "desliga\u{200b}do", "lab-sink"] {
+            let r = start(&d, &ask(json!(false), json!(name), "n.mp4"));
+            assert_eq!(r["error"]["code"], -32602, "mic {name:?}: {r}");
+        }
+        assert_eq!(start(&d, &ask(json!("lab-mic"), json!(false), "n.mp4"))["error"]["code"], -32602, "a source is not the computer's sound");
+        assert!(log.lock().unwrap().is_empty(), "nobody was asked: {:?}", log.lock().unwrap());
+        assert!(lock(&d.pending).is_none());
+        // a device a program named "desligado" exists: the line says it is ON, the name in quotes
+        assert_eq!(start(&d, &ask(json!(false), json!("desligado"), "d.mp4"))["error"]["code"], CONSENT_REQUIRED);
+        let (what, facts) = match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, facts, .. }) => (what.clone(), facts.clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(facts.mic, trf("ON — device {name}", &[("name", "\"desligado\"".into())]));
+        assert_eq!(facts.desktop_audio, tr("off"));
+        assert!(what.contains(&facts.mic) && what.contains(&format!("{}: {}", tr("Desktop sound"), tr("off"))), "{what}");
+        assert!(facts.mic.starts_with(tr("ON — device {name}").split('{').next().unwrap()), "the state is our word, first");
+        // the defaults read ON too, with no name
+        assert_eq!(audio_text(&Some(AudioChoice::Default)), tr("ON — the default device"));
+        // the start takes the devices by serial: the person allows "lab-mic" with "lab-sink"
+        let both = ask(json!("lab-sink"), json!("lab-mic"), "b.mp4");
+        assert_eq!(start(&d, &both)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
+        // the microphone goes away after the yes: the start is refused (never the default device), the approval kept
+        gone.lock().unwrap().push("lab-mic".into());
+        let r = start(&d, &both);
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(started.lock().unwrap().is_empty(), "nothing started without the device");
+        gone.lock().unwrap().clear();
+        assert_eq!(message(&start(&d, &both)), "no encoder", "the approval was kept for when it is back");
+        assert_eq!(started.lock().unwrap().last(), Some(&(Some("41".to_string()), Some("42".to_string()))), "by serial");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The executable is read when the connection is accepted and checked again when the process asks and when an
+    /// approval is used: a process that ran another file since (the critic's: connect, fork, the parent exec()s
+    /// /usr/bin/sleep while the child keeps the socket) is refused and nobody is asked; an approval is used only by a
+    /// process running the very executable that asked (dropped otherwise).
+    #[test]
+    fn a_program_that_runs_another_executable_after_connecting_is_refused() {
+        let dir = scratch("exec-spoof");
+        let (d, log) = daemon(Consent::Ask);
+        let me = std::process::id();
+        let start = process_start(me).unwrap();
+        let mine = exe_of(me).unwrap();
+        let (base, _b) = conn(1, my_uid());
+        let accepted = |exe: Option<Exe>| ConnCtx { pid: Some(me), start: Some(start), exe, ..conn(1, my_uid()).0 };
+        // it connected as python3 and runs this test binary now
+        let python = Exe { path: "/usr/bin/python3".into(), dev: mine.dev, ino: mine.ino.wrapping_add(1) };
+        let r = call_from(&d, &accepted(Some(python)), "record.start", start_params(&dir.join("a.mp4")));
+        assert_eq!(r["error"]["message"], program_changed().1, "{r}");
+        // it hid its executable when connecting and shows one now: refused too
+        let r = call_from(&d, &accepted(None), "record.start", start_params(&dir.join("a.mp4")));
+        assert_eq!(r["error"]["message"], program_changed().1, "{r}");
+        assert!(log.lock().unwrap().is_empty(), "nobody was asked");
+        // the same executable: asked, shown by the path read when it connected
+        let honest = accepted(Some(mine.clone()));
+        let r = call_from(&d, &honest, "record.start", start_params(&dir.join("a.mp4")));
+        let id = r["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert!(matches!(log.lock().unwrap().last(), Some(Event::ConsentRequested { facts, .. }) if facts.program.contains(&mine.path)));
+        // approved; used by a process that runs another file than the one that asked: refused, the approval dropped
+        lock(&d.pending).as_mut().unwrap().approved = true;
+        lock(&d.pending).as_mut().unwrap().exe = Some(Exe { ino: mine.ino.wrapping_add(1), ..mine.clone() });
+        let mut again = start_params(&dir.join("a.mp4"));
+        again["request_id"] = json!(id);
+        assert_eq!(call_from(&d, &honest, "record.start", again)["error"]["message"], program_changed().1);
+        assert!(lock(&d.pending).is_none(), "the approval is gone");
+        drop(base);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request sent on a connection by another process than the one that connected (a child it shared the socket
+    /// with, as in the critic's fork + exec) is refused and the connection closed, by the kernel's word on who sent each
+    /// piece (`SCM_CREDENTIALS`); the process that connected, on the same kind of connection, is answered.
+    #[test]
+    fn a_request_from_another_process_on_the_connection_is_refused() {
+        use std::os::fd::OwnedFd;
+        let dir = scratch("other-sender");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let (d, _log) = daemon(Consent::Ask);
+        let d = Arc::new(d);
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "record.status", "params": {}}).to_string();
+        // from this process: answered
+        let mut mine = UnixStream::connect(&sock).unwrap();
+        mine.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(mine, "{line}").unwrap();
+        let mut reply = String::new();
+        BufReader::new(mine.try_clone().unwrap()).read_line(&mut reply).unwrap();
+        assert!(reply.contains("\"result\""), "{reply}");
+        // from a child that holds a copy of the connection (its standard input): refused, and closed
+        let theirs = UnixStream::connect(&sock).unwrap();
+        theirs.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s\\n' \"$REQ\" >&0"])
+            .env("REQ", &line)
+            .stdin(std::process::Stdio::from(OwnedFd::from(theirs.try_clone().unwrap())))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut r = BufReader::new(theirs);
+        let mut reply = String::new();
+        r.read_line(&mut reply).unwrap();
+        assert!(reply.contains(tr("A request came from another process than the one that connected: the connection is closed")), "{reply}");
+        let mut more = String::new();
+        assert_eq!(r.read_line(&mut more).unwrap(), 0, "closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fail closed on who sent the data: no sender said, pid 0, another process, or descriptors attached, and nothing is
+    /// served. Descriptors a peer attaches (`SCM_RIGHTS`, on every write) are closed at once and drop the connection: the
+    /// service's descriptors stay as they were.
+    #[test]
+    fn data_without_its_sender_or_with_descriptors_is_refused_and_their_descriptors_closed() {
+        let peer = Some(42);
+        let ok = |sender| Received { sender, descriptors: false };
+        assert!(from_the_peer(&ok(Some(42)), peer));
+        assert!(!from_the_peer(&ok(None), peer), "no sender said");
+        assert!(!from_the_peer(&ok(Some(0)), peer), "pid 0");
+        assert!(!from_the_peer(&ok(Some(43)), peer), "another process");
+        assert!(!from_the_peer(&ok(Some(42)), None), "no peer known");
+        assert!(!from_the_peer(&Received { sender: Some(42), descriptors: true }, peer), "descriptors attached");
+        // a socket without SO_PASSCRED: the kernel says nothing
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(b"x\n").unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(read_with_sender(&a, &mut buf).unwrap(), (2, Received { sender: None, descriptors: false }));
+        // through the service: a peer that attaches a descriptor of a marked file to every write
+        let dir = scratch("scm-rights");
+        let marker = dir.join("marker");
+        std::fs::write(&marker, b"").unwrap();
+        let open_markers =
+            || std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|e| std::fs::read_link(e.ok()?.path()).ok()).filter(|p| *p == marker).count();
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let (d, _log) = daemon(Consent::Ask);
+        let d = Arc::new(d);
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let line = format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "record.status", "params": {}}));
+        for _ in 0..20 {
+            let s = UnixStream::connect(&sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let file = std::fs::File::open(&marker).unwrap();
+            for _ in 0..10 {
+                if send_with_fds(&s, line.as_bytes(), &[file.as_raw_fd(); 4]).is_err() {
+                    break;
+                }
+            }
+            drop(file);
+            let mut reply = String::new();
+            BufReader::new(&s).read_line(&mut reply).unwrap();
+            assert!(reply.contains(tr("A request came from another process than the one that connected: the connection is closed")), "{reply}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(open_markers(), 0, "the service kept none of the descriptors it was sent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sends `data` with `fds` attached (`SCM_RIGHTS`), as a hostile peer would.
+    fn send_with_fds(s: &UnixStream, data: &[u8], fds: &[libc::c_int]) -> std::io::Result<()> {
+        let mut space = [0u64; 16];
+        let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
+        // SAFETY: a zeroed msghdr is valid; it points at buffers that outlive the call, and the control message is built
+        // inside `space` with the CMSG_* macros (which stay within `msg_controllen`).
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = space.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of_val(fds) as u32) as _;
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast::<libc::c_int>(), fds.len());
+            if libc::sendmsg(s.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// A connection whose process has ended (its pidfd says so) is somebody else's now: nothing is asked or allowed on
+    /// it. Without a pidfd, the program line says it is not verified.
+    #[test]
+    fn a_connection_whose_process_ended_asks_nothing_and_no_pidfd_is_not_verified() {
+        use std::os::fd::FromRawFd;
+        let dir = scratch("ended");
+        let (d, log) = daemon(Consent::Ask);
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let pid = child.id();
+        // SAFETY: pidfd_open returns a new descriptor (or -1); nothing else owns it.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) } as libc::c_int;
+        assert!(fd >= 0);
+        // SAFETY: `fd` was just opened for us above.
+        let pidfd = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let start = process_start(pid).unwrap_or(1);
+        child.wait().unwrap();
+        let gone = ConnCtx { pid: Some(pid), start: Some(start), exe: None, pidfd: Some(pidfd), ..conn(1, my_uid()).0 };
+        let r = call_from(&d, &gone, "record.start", start_params(&dir.join("a.mp4")));
+        assert_eq!(r["error"]["code"], -32000, "{r}");
+        assert!(r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&tr("The program that connected has ended: another process holds its connection. Nothing is asked or allowed")[..20]));
+        assert!(log.lock().unwrap().is_empty());
+        // this process, known without a pidfd: asked, and said not verified
+        let me = std::process::id();
+        let exe = exe_of(me);
+        let unverified = ConnCtx { pid: Some(me), start: process_start(me), exe: exe.clone(), pidfd: None, ..conn(2, my_uid()).0 };
+        assert_eq!(call_from(&d, &unverified, "record.start", start_params(&dir.join("b.mp4")))["error"]["code"], CONSENT_REQUIRED);
+        let expected = trf("pid {pid} · {exe} (not verified)", &[("exe", quote_short(&exe.unwrap().path)), ("pid", me.to_string())]);
+        assert!(matches!(log.lock().unwrap().last(), Some(Event::ConsentRequested { facts, .. }) if facts.program == expected));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The dialog says who asks, from what the kernel says of the process at the other end: its executable
+    /// (`/proc/<pid>/exe`, never a name it set) and pid; the window is "Kalango Cast"; a process that cannot be told is
+    /// "an unknown program". A `request_id` that is not text is refused, never taken for none.
+    #[test]
+    fn the_dialog_says_which_program_asks_and_a_request_id_is_text() {
+        let dir = scratch("who-asks");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let (d, log) = daemon(Consent::Ask);
+        let d = Arc::new(d);
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        assert_eq!(request(&sock, "record.start", start_params(&dir.join("a.mp4"))).unwrap()["error"]["code"], CONSENT_REQUIRED);
+        let program = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { facts, .. }) => facts.program.clone(),
+            other => panic!("{other:?}"),
+        };
+        let me = std::process::id();
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        assert_eq!(program(&log), trf("pid {pid} · {exe}", &[("exe", quote_short(&exe.to_string_lossy())), ("pid", me.to_string())]));
+        // and it is the first line of what the person reads in full
+        match log.lock().unwrap().last() {
+            Some(Event::ConsentRequested { what, facts, .. }) => {
+                assert_eq!(what.lines().next().unwrap(), format!("{}: {}", tr("Program"), facts.program))
+            }
+            other => panic!("{other:?}"),
+        }
+        // a process whose executable cannot be seen (no such pid now, as one that hides it): said plainly
+        let (ghost, _g) = conn(1, my_uid());
+        call_from(&d, &ghost, "record.start", start_params(&dir.join("b.mp4")));
+        assert_eq!(program(&log), trf("pid {pid} · a program that does not let its executable be seen", &[("pid", "10001".into())]));
+        assert_eq!(program_of(None, false, None, true), tr("an unknown program"));
+        assert_eq!(program_of(Some((42, 1)), true, None, true), trf("pid {pid} · Kalango Cast", &[("pid", "42".into())]));
+        // a pid given to another process since (another start) is not read as the one that asked
+        let start = process_start(me).unwrap();
+        assert_eq!(exe_now(me, start + 1), None);
+        assert_eq!(exe_now(me, start), exe_of(me));
+        // request_id: text or nothing
+        for bad in [json!(7), json!(null), json!(["x"]), json!({"id": "x"}), json!(true)] {
+            let mut p = start_params(&dir.join("c.mp4"));
+            p["request_id"] = bad.clone();
+            let r = call_from(&d, &ghost, "record.start", p);
+            assert_eq!(r["error"]["code"], -32602, "{bad}: {r}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request that names a `request_id` is that request or nothing: a made-up id (or one of a request that is gone) is
+    /// refused at once, before the compositor is asked, and is never a new question; asking again for the held request
+    /// does not ask the compositor again either (it was described when it was asked).
+    #[test]
+    fn a_made_up_request_id_never_reaches_the_compositor() {
+        let dir = scratch("bogus-id");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a2 = asked.clone();
+        let list: SourceList = Arc::new(move || {
+            a2.fetch_add(1, Ordering::SeqCst);
+            Ok(cast_capture::Sources {
+                monitors: vec![],
+                windows: vec![cast_capture::Window { id: 7, title: "Notes".into(), app_id: "editor".into() }],
+            })
+        });
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(list);
+        let window = |name: &str| json!({"source": {"kind": "window", "id": 7}, "path": dir.join(name)});
+        let (asker, _a) = conn(1, my_uid());
+        let first = call_from(&d, &asker, "record.start", window("a.mp4"));
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let gone = tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again");
+        let (other, _o) = conn(2, my_uid());
+        for i in 0..300 {
+            let mut p = window(&format!("w{i}.mp4"));
+            p["request_id"] = json!(format!("{i:016x}"));
+            let who = if i % 2 == 0 { &asker } else { &other };
+            assert_eq!(call_from(&d, who, "record.start", p)["error"]["message"], gone);
+        }
+        // asking again for the held one, as the program that asked, many times
+        for _ in 0..300 {
+            assert_eq!(call_from(&d, &asker, "record.start", window("a.mp4"))["error"]["data"]["request_id"], id.as_str());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the compositor was asked once, for the one question");
+        assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 1);
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A question on the screen is never changed under the person's click, by the program that asked it either (the
+    /// critic's swap: the same file name in another folder, the microphone on, ten minutes of replay, 2 s later): it is
+    /// refused for `read_time`, from that program's every connection; then it is a new question (the old one withdrawn,
+    /// announced). A program that changes its mind withdraws its question (`consent.cancel`, by its id: the dialog is
+    /// told), and its next one still waits for the person to have read the first. The facts say the whole destination,
+    /// and the ISO files and the replay buffer when asked.
+    #[test]
+    fn a_question_on_the_screen_is_never_swapped_by_its_own_program() {
+        let dir = scratch("swap");
+        let read_time = Duration::from_millis(600);
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_limits(Limits { prompt_gap: Duration::from_millis(100), read_time, ..Limits::default() });
+        let (asker, _a) = conn(1, my_uid());
+        // the same program on another connection (same process)
+        let again = ConnCtx { id: 99, uid: asker.uid, pid: asker.pid, start: asker.start, exe: None, pidfd: None, out: asker.out.clone() };
+        let q1 = start_params(&dir.join("Cast.mp4"));
+        let mut q2 = start_params(&dir.join("Sync-Publico").join("Cast.mp4"));
+        q2["mic"] = json!(true);
+        q2["replay_s"] = json!(600);
+        q2["iso_audio"] = json!(true);
+        let first = call_from(&d, &asker, "record.start", q1.clone());
+        let q1_id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let facts = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().iter().rev().find(|e| matches!(e, Event::ConsentRequested { .. })) {
+            Some(Event::ConsentRequested { facts, .. }) => facts.clone(),
+            _ => panic!("no question"),
+        };
+        let f1 = facts(&log);
+        assert_eq!(f1.file, quote(&dir.join("Cast.mp4").to_string_lossy()), "the whole destination");
+        assert_eq!((f1.iso_audio.as_str(), f1.replay.as_str()), ("", ""));
+        // 2 s later (its turn is back): refused, from either connection, and the question on the screen stays
+        std::thread::sleep(Duration::from_millis(150));
+        let own = tr("Your question is still on the person's screen and is not changed while they read it: withdraw it (consent.cancel) or wait for the answer");
+        for who in [&asker, &again] {
+            let r = call_from(&d, who, "record.start", q2.clone());
+            assert_eq!((r["error"]["code"].clone(), r["error"]["message"].clone()), (json!(BUSY), json!(own)), "{r}");
+        }
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(q1_id.clone()));
+        assert_eq!(log.lock().unwrap().len(), 1, "nothing sent to the window");
+        // read long enough: a new question, the old one withdrawn first (announced), with its own facts
+        std::thread::sleep(read_time);
+        let second = call_from(&d, &asker, "record.start", q2.clone());
+        let q2_id = second["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert_ne!(q2_id, q1_id);
+        assert!(matches!(&log.lock().unwrap()[1], Event::ConsentSuperseded { request_id } if *request_id == q1_id));
+        let f2 = facts(&log);
+        assert_eq!(f2.file, quote(&dir.join("Sync-Publico").join("Cast.mp4").to_string_lossy()));
+        assert_eq!(f2.iso_audio, tr("one per sound, next to the file"));
+        assert_eq!(f2.replay, trf("the last {n} s in memory (not on disk), saved as a clip only when asked", &[("n", "600".into())]));
+        // withdrawing: only by the request's id; the dialog is told; the next question waits for the read time
+        let gone = tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again");
+        assert_eq!(call_from(&d, &asker, "consent.cancel", json!({"request_id": q1_id}))["error"]["message"], gone, "an old id");
+        assert_eq!(call_from(&d, &asker, "consent.cancel", json!({}))["error"]["code"], -32602);
+        let (other, _o) = conn(2, my_uid());
+        assert_eq!(call_from(&d, &other, "consent.cancel", json!({"request_id": "0".repeat(16)}))["error"]["message"], gone);
+        assert!(lock(&d.pending).is_some());
+        assert_eq!(call_from(&d, &asker, "consent.cancel", json!({"request_id": q2_id}))["result"]["cancelled"], true);
+        assert!(lock(&d.pending).is_none());
+        assert!(matches!(log.lock().unwrap().last(), Some(Event::ConsentSuperseded { request_id }) if *request_id == q2_id));
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(call_from(&d, &asker, "record.start", q1.clone())["error"]["code"], TOO_MANY, "not before the person read the withdrawn one");
+        std::thread::sleep(read_time);
+        assert_eq!(call_from(&d, &asker, "record.start", q1)["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After the person's no, the program that asked waits before it may ask again, twice as long after each no in a
+    /// row (a program that asks again right after each "Deny" no longer gets a question every 2 s); "deny and do not ask
+    /// again" (`"again": false`) leaves it unasked while the service runs. Another program, and the window, are not held
+    /// back; a yes ends the row.
+    #[test]
+    fn a_no_makes_the_program_wait_and_do_not_ask_again_is_kept() {
+        let dir = scratch("backoff");
+        let base = Duration::from_millis(300);
+        let (d, log) = daemon(Consent::Ask);
+        // the window: the app that started the service (conn 3's process); the person answers on the terminal here
+        let window = Peer { pid: 10_003, uid: my_uid(), start: Some(1), exe: None };
+        let d = d
+            .with_limits(Limits { prompt_gap: Duration::ZERO, read_time: Duration::ZERO, deny_backoff: base, ..Limits::default() })
+            .with_owner(Some(window));
+        let (nagger, _n) = conn(1, my_uid());
+        let (other, _o) = conn(2, my_uid());
+        let (ui, _u) = conn(3, my_uid());
+        let token = |log: &Mutex<Vec<Event>>| match log.lock().unwrap().iter().rev().find(|e| matches!(e, Event::ConsentRequested { .. })) {
+            Some(Event::ConsentRequested { token, .. }) => token.clone(),
+            _ => panic!("no question"),
+        };
+        let ask = |who: &ConnCtx, name: &str| call_from(&d, who, "record.start", start_params(&dir.join(name)));
+        assert_eq!(ask(&nagger, "a.mp4")["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log), "again": "no"}))["error"]["code"], -32602);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log)}))["result"]["denied"], true);
+        // at once: told to wait; another program is not held back
+        let r = ask(&nagger, "a.mp4");
+        assert_eq!(r["error"]["code"], TOO_MANY, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(" s"), "{r}");
+        assert_eq!(ask(&other, "o.mp4")["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log)}))["result"]["denied"], true);
+        // after the wait it may ask; a second no doubles it
+        std::thread::sleep(base + Duration::from_millis(50));
+        assert_eq!(ask(&nagger, "a.mp4")["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log)}))["result"]["denied"], true);
+        std::thread::sleep(base + Duration::from_millis(50));
+        assert_eq!(ask(&nagger, "a.mp4")["error"]["code"], TOO_MANY, "twice as long after the second no");
+        std::thread::sleep(base);
+        assert_eq!(ask(&nagger, "a.mp4")["error"]["code"], CONSENT_REQUIRED);
+        // a yes ends the row: the next no waits the first wait again
+        assert_eq!(call_from(&d, &ui, "consent.approve", json!({"token": token(&log)}))["result"]["approved"], true);
+        *lock(&d.pending) = None;
+        assert_eq!(ask(&nagger, "b.mp4")["error"]["code"], CONSENT_REQUIRED);
+        call_from(&d, &ui, "consent.deny", json!({"token": token(&log)}));
+        std::thread::sleep(base + Duration::from_millis(50));
+        // "deny and do not ask again": never again while the service runs, whatever the wait
+        assert_eq!(ask(&nagger, "c.mp4")["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(call_from(&d, &ui, "consent.deny", json!({"token": token(&log), "again": false}))["result"]["asked_again"], false);
+        std::thread::sleep(deny_wait(base, 4) + Duration::from_millis(50));
+        let r = ask(&nagger, "c.mp4");
+        assert_eq!(r["error"]["code"], BLOCKED, "{r}");
+        // the window's own request is the person's: never held back
+        let mut mine = start_params(&dir.join("mine.mp4"));
+        mine["mic"] = json!(false);
+        assert_eq!(call_from(&d, &ui, "record.start", mine)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(deny_wait(Duration::from_secs(10), 1), Duration::from_secs(10));
+        assert_eq!(deny_wait(Duration::from_secs(10), 3), Duration::from_secs(40));
+        assert_eq!(deny_wait(Duration::from_secs(10), 40), DENY_MAX);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each program has its own turn (one new question per `prompt_gap`), so one that asks all the time takes nobody
+    /// else's; and a program's question is read before another program's replaces it (`read_time`): the newcomer is told
+    /// to try again (-32006), before the compositor is asked.
+    #[test]
+    fn each_program_has_its_own_turn_and_a_question_is_read_before_another_replaces_it() {
+        let dir = scratch("turns");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a2 = asked.clone();
+        let list: SourceList = Arc::new(move || {
+            a2.fetch_add(1, Ordering::SeqCst);
+            Ok(cast_capture::Sources {
+                monitors: vec![],
+                windows: vec![cast_capture::Window { id: 7, title: "Notes".into(), app_id: "editor".into() }],
+            })
+        });
+        let read_time = Duration::from_millis(400);
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_sources(list).with_limits(Limits { prompt_gap: Duration::from_secs(60), read_time, ..Limits::default() });
+        let window = |name: &str| json!({"source": {"kind": "window", "id": 7}, "path": dir.join(name)});
+        let (a, _a) = conn(1, my_uid());
+        let (b, _b) = conn(2, my_uid());
+        let (c, _c) = conn(3, my_uid());
+        let first = call_from(&d, &a, "record.start", window("a.mp4"));
+        let a_id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        // another program at once: A's question is not replaced before it is read; not "too many" (B's turn is its own)
+        let r = call_from(&d, &b, "record.start", window("b.mp4"));
+        assert_eq!(r["error"]["code"], BUSY, "{r}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "refused before the compositor");
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(a_id.clone()));
+        // A asking something else at once: its own question is not changed while the person reads it
+        assert_eq!(call_from(&d, &a, "record.start", window("a2.mp4"))["error"]["code"], BUSY);
+        // once A's question was there long enough, B's replaces it (announced) and takes B's turn
+        std::thread::sleep(read_time);
+        let r = call_from(&d, &b, "record.start", window("b.mp4"));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        assert!(matches!(&log.lock().unwrap()[1], Event::ConsentSuperseded { request_id } if *request_id == a_id));
+        // and C, at once, waits for B's to be read
+        assert_eq!(call_from(&d, &c, "record.start", window("c.mp4"))["error"]["code"], BUSY);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "only the two questions asked the compositor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client asking again while it waits names its request (`request_id`, kept in its memory): such a request never
+    /// makes a new one, which would replace whatever another program asked meanwhile, and a stale or wrong id is told so.
+    #[test]
+    fn a_request_that_names_one_never_makes_a_new_one() {
+        let dir = scratch("retry-id");
+        let (d, log) = daemon(Consent::Ask);
+        let gone = tr("This request is no longer waiting: it was answered, replaced or has expired. Ask again");
+        let (cli, _c) = conn(1, my_uid());
+        let (other, _o) = conn(2, my_uid());
+        let a = start_params(&dir.join("a.mp4"));
+        let first = call_from(&d, &cli, "record.start", a.clone());
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let mut again = a.clone();
+        again["request_id"] = json!(id);
+        // waiting: the same answer, no new code
+        assert_eq!(call_from(&d, &cli, "record.start", again.clone())["error"]["data"]["request_id"], id.as_str());
+        assert_eq!(log.lock().unwrap().len(), 1);
+        // with that id, other parameters are not that request (and never replace it)
+        let mut changed = start_params(&dir.join("b.mp4"));
+        changed["request_id"] = json!(id);
+        assert_eq!(call_from(&d, &cli, "record.start", changed)["error"]["message"], gone);
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(id.clone()), "the held request stays");
+        // another program's request replaces it meanwhile: asking again with the old id is told so and replaces nothing
+        let theirs = call_from(&d, &other, "record.start", start_params(&dir.join("c.mp4")));
+        let their_id = theirs["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let r = call_from(&d, &cli, "record.start", again.clone());
+        assert_eq!(r["error"]["message"], gone, "{r}");
+        assert_eq!(lock(&d.pending).as_ref().map(|p| p.id.clone()), Some(their_id), "the other program's request stays");
+        assert_eq!(log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count(), 2, "no third code");
+        // nothing held at all: the same
+        *lock(&d.pending) = None;
+        assert_eq!(call_from(&d, &cli, "record.start", again)["error"]["message"], gone);
+        assert!(lock(&d.pending).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Processes whose pid is not known (another namespace gives 0) are never taken for one another: an approval asked
+    /// by one of them goes only to whoever shows its id.
+    #[test]
+    fn unknown_processes_are_never_the_same_asker() {
+        let dir = scratch("approval-unknown");
+        let (d, log) = daemon(Consent::Ask);
+        let params = start_params(&dir.join("a.mp4"));
+        let (one, _a) = conn(1, my_uid());
+        let one = ConnCtx { pid: None, start: None, ..one };
+        let (two, _b) = conn(2, my_uid());
+        let two = ConnCtx { pid: None, start: None, ..two };
+        let first = call_from(&d, &one, "record.start", params.clone());
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
+        let two_r = call_from(&d, &two, "record.start", params.clone());
+        assert_eq!(
+            two_r["error"]["message"],
+            tr("Another recording request was allowed and is about to start: try again in a moment"),
+            "another unknown process: {two_r}"
+        );
+        let mut shown = params.clone();
+        shown["request_id"] = json!(id);
+        assert_ne!(call_from(&d, &one, "record.start", shown)["error"]["code"], CONSENT_REQUIRED, "with the id it was given");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process that ended and whose pid was given to another one is not the one that asked (the start differs): the
+    /// terminal's way, a new process sending the request again, goes with the request's id, which the approval says.
+    #[test]
+    fn a_reused_pid_is_not_the_one_that_asked() {
+        let dir = scratch("approval-reused");
+        let (d, log) = daemon(Consent::Ask);
+        let params = start_params(&dir.join("a.mp4"));
+        let (asker, _a) = conn(1, my_uid());
+        let first = call_from(&d, &asker, "record.start", params.clone());
+        let id = first["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        let ok = approve(&d, &token_of(&log));
+        assert_eq!(ok["result"], json!({"approved": true}), "the id is not handed to whoever approves (a terminal)");
+        // the same pid, another process (it started later)
+        let (thief, _t) = conn(1, my_uid());
+        let thief = ConnCtx { start: Some(2), ..thief };
+        let stolen = call_from(&d, &thief, "record.start", params.clone());
+        assert_eq!(
+            stolen["error"]["message"],
+            tr("Another recording request was allowed and is about to start: try again in a moment"),
+            "a reused pid: {stolen}"
+        );
+        // the terminal: a new process, with the id
+        let (terminal, _r) = conn(5, my_uid());
+        let mut again = params.clone();
+        again["request_id"] = json!(id);
+        assert_ne!(call_from(&d, &terminal, "record.start", again)["error"]["code"], CONSENT_REQUIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Who asks: a known process by pid and start; pid 0 (another namespace) or no start is unknown; inside the daemon,
+    /// the daemon itself. A process's start is read from /proc.
+    #[test]
+    fn who_asks_is_known_only_by_pid_and_start() {
+        let (c, _r) = conn(1, my_uid());
+        assert_eq!(requester_of(Some(&c)), Some((10_001, 1)));
+        assert_eq!(requester_of(Some(&ConnCtx { pid: Some(0), ..conn(2, my_uid()).0 })), None, "pid 0");
+        assert_eq!(requester_of(Some(&ConnCtx { start: None, ..conn(3, my_uid()).0 })), None, "no start");
+        assert_eq!(requester_of(None), Some((0, 0)));
+        let mine = process_start(std::process::id()).expect("this process's start");
+        assert_eq!(process_start(std::process::id()), Some(mine), "the same each time");
+        assert!(mine > 0, "ticks since boot");
+        let mut later = std::process::Command::new("sleep").arg("2").spawn().unwrap();
+        let theirs = process_start(later.id()).expect("the child's start");
+        assert!(theirs >= mine, "a process started later starts later: {theirs} < {mine}");
+        let _ = (later.kill(), later.wait());
+        assert!(process_start(u32::MAX).is_none());
+    }
+
+    /// A daemon started by hand (no secret) has no handler: the code goes to its terminal, and whoever holds it decides.
+    /// Who asks, over the real socket: the connection's process by its pid and its real start (read when it connected),
+    /// so an approval is for that very process. The same process, on another connection, uses it.
+    #[test]
+    fn who_asks_over_the_real_socket_is_this_very_process() {
+        let dir = scratch("peer-start");
+        let sock = dir.join("kalango").join("cast.sock");
+        let listener = bind(&sock).unwrap();
+        let (d, log) = daemon(Consent::Ask);
+        let d = Arc::new(d);
+        let d2 = d.clone();
+        std::thread::spawn(move || d2.serve(listener));
+        let params = start_params(&dir.join("a.mp4"));
+        assert_eq!(request(&sock, "record.start", params.clone()).unwrap()["error"]["code"], CONSENT_REQUIRED);
+        let me = std::process::id();
+        let start = process_start(me).expect("this process's start");
+        assert_eq!(lock(&d.pending).as_ref().and_then(|p| p.requester), Some((me, start)), "this process, by pid and start");
+        assert_eq!(approve(&d, &token_of(&log))["result"]["approved"], true);
+        // a reused pid (another start) would not be it; this process is
+        let r = request(&sock, "record.start", params).unwrap();
+        assert_ne!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The peer of a connection: pid, uid and start of the process at the other end, the start kept only while a pidfd
+    /// (Linux 6.5+) says that process is still the one holding the pid.
+    #[test]
+    fn the_peer_is_known_by_pid_uid_and_start_and_a_gone_one_has_no_start() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let me = std::process::id();
+        assert_eq!(peer_process(&a), Some(Peer { pid: me, uid: my_uid(), start: process_start(me), exe: exe_of(me) }));
+        assert!(exe_of(me).is_some_and(|e| e.path == std::fs::read_link("/proc/self/exe").unwrap().to_string_lossy()));
+        if let Some(fd) = peer_pidfd(&a) {
+            assert!(pidfd_alive(&fd), "this process is alive");
+        }
+        // a process that ended (and was reaped): its pidfd says it is gone
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        // SAFETY: pidfd_open with a live child's pid and no flags; on success the new descriptor is ours.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) } as libc::c_int;
+        assert!(raw >= 0, "pidfd_open (Linux 5.3+)");
+        // SAFETY: `raw` is the new descriptor pidfd_open gave us, owned by nothing else.
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+        assert!(pidfd_alive(&fd));
+        let _ = (child.kill(), child.wait());
+        assert!(!pidfd_alive(&fd), "gone");
+        // the start read is kept unless the pidfd says the process was gone after the read
+        assert_eq!(still_theirs(Some(7), Some(true)), Some(7));
+        assert_eq!(still_theirs(Some(7), None), Some(7), "no pidfd (an older kernel): as read");
+        assert_eq!(still_theirs(Some(7), Some(false)), None, "its pid may be another process's now");
+        assert_eq!(still_theirs(None, Some(true)), None);
+    }
+
+    #[test]
+    fn without_a_secret_the_terminal_gets_the_code() {
         let dir = scratch("fallback");
         let (d, log) = daemon(Consent::Ask);
         let params = start_params(&dir.join("a.mp4"));
         assert_eq!(start(&d, &params)["error"]["code"], CONSENT_REQUIRED);
         let t1 = token_of(&log);
-        assert_eq!(approve(&d, &t1)["result"]["approved"], true, "terminal flow unchanged: whoever holds the code");
-        // a handler that registers and then goes away (its connection closes): back to the terminal
-        let (ui, ui_in) = conn(1, my_uid());
-        call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
-        d.connection_closed(1);
-        drop(ui_in);
+        let (anyone, _in) = conn(1, my_uid());
+        assert_eq!(call_from(&d, &anyone, "consent.approve", json!({"token": t1}))["result"]["approved"], true, "whoever holds the code");
+        // nobody can become its handler, so the terminal keeps the codes
+        assert_eq!(call_from(&d, &anyone, "consent.handler.register", json!({"secret": SECRET}))["error"]["code"], NOT_HANDLER);
         let b = start_params(&dir.join("b.mp4"));
         assert_eq!(start(&d, &b)["error"]["code"], CONSENT_REQUIRED);
-        assert_eq!(log.lock().unwrap().len(), 2);
         assert_ne!(token_of(&log), t1);
-        // a handler whose connection is dead without being closed is dropped on the first push
-        let (ui2, ui2_in) = conn(2, my_uid());
-        call_from(&d, &ui2, "consent.handler.register", json!({"secret": SECRET}));
-        drop(ui2_in);
-        let c = start_params(&dir.join("c.mp4"));
-        assert_eq!(start(&d, &c)["error"]["code"], CONSENT_REQUIRED);
-        assert_eq!(log.lock().unwrap().len(), 4, "the dead handler did not swallow the code (the replaced request b is announced too)");
-        assert!(matches!(log.lock().unwrap().last(), Some(Event::ConsentRequested { .. })));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A daemon the app started never prints a code: with no handler registered (the app not there yet, or gone), a new
+    /// request waits for one and is then refused, nobody may decide, and a handler that died takes no code with it to
+    /// the terminal.
     #[test]
-    fn a_request_held_before_the_ui_registered_is_handed_over() {
-        let dir = scratch("late");
-        let (d, log) = daemon(Consent::Ask);
-        assert_eq!(start(&d, &start_params(&dir.join("a.mp4")))["error"]["code"], CONSENT_REQUIRED);
-        let token = token_of(&log);
+    fn with_a_secret_the_code_never_reaches_the_terminal() {
+        let dir = scratch("no-terminal");
+        let (d, log) = spawned_daemon();
+        let (anyone, _in) = conn(9, my_uid());
+        let params = start_params(&dir.join("a.mp4"));
+        // nobody registered: the request waits for the handler, then is refused (not held, not printed)
+        let t0 = Instant::now();
+        let r = call_from(&d, &anyone, "record.start", params.clone());
+        assert_eq!(r["error"]["code"], NO_HANDLER, "{r}");
+        assert!(t0.elapsed() >= TEST_HANDLER_WAIT, "it waited for a handler: {:?}", t0.elapsed());
+        assert!(t0.elapsed() < TEST_HANDLER_WAIT * 10, "the wait is bounded: {:?}", t0.elapsed());
+        assert!(lock(&d.pending).is_none(), "nothing is held");
+        assert!(log.lock().unwrap().is_empty(), "nothing reached the terminal: {:?}", log.lock().unwrap());
+        // with no handler, nobody decides, not even with a code (there is none to have)
+        assert_eq!(call_from(&d, &anyone, "consent.approve", json!({"token": "0".repeat(32)}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call_from(&d, &anyone, "consent.deny", json!({"token": "0".repeat(32)}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(approve(&d, "x")["error"]["code"], NOT_HANDLER, "nor from inside without a connection");
+        // a handler that registers and leaves (its connection closes): the next request waits and is refused again
         let (ui, mut ui_in) = conn(1, my_uid());
-        call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
+        assert_eq!(call_from(&d, &anyone, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED);
+        let held = next_event(&mut ui_in);
+        // its connection closes while the request is held: no decision is possible, and the code stays off the terminal
+        d.connection_closed(1);
+        drop(ui_in);
+        let token = held["token"].as_str().unwrap().to_string();
+        assert_eq!(call_from(&d, &anyone, "consent.approve", json!({"token": token}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(call_from(&d, &anyone, "record.start", params.clone())["error"]["code"], CONSENT_REQUIRED, "still held, still not approved");
+        let b = start_params(&dir.join("b.mp4"));
+        assert_eq!(call_from(&d, &anyone, "record.start", b.clone())["error"]["code"], NO_HANDLER);
+        // a handler whose connection is dead without being closed is dropped on the first push, and the request with it
+        let (ui2, ui2_in) = conn(2, my_uid());
+        assert_eq!(reg(&d, &ui2, Some(SECRET))["result"]["registered"], true);
+        drop(ui2_in);
+        let c = start_params(&dir.join("c.mp4"));
+        assert_eq!(call_from(&d, &anyone, "record.start", c)["error"]["code"], NO_HANDLER);
+        assert!(lock(&d.pending).as_ref().is_none_or(|p| p.what.contains("\"a.mp4\"")), "the request nobody got is not held");
+        assert!(!printed(&log, &token), "the held code never reached the terminal");
+        assert!(!log.lock().unwrap().iter().any(|e| matches!(e, Event::ConsentRequested { .. })), "{:?}", log.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request that comes before the app registers (the daemon answers before the app has its secret) waits for it
+    /// and reaches it; a request held when the handler's connection dropped is handed over when it registers again.
+    #[test]
+    fn a_request_that_comes_before_the_handler_waits_for_it() {
+        let dir = scratch("late");
+        let (d, log) = spawned_daemon();
+        let d = Arc::new(d.with_limits(Limits { handler_wait: Duration::from_secs(5), ..Limits::default() }));
+        let (asker, _a) = conn(7, my_uid());
+        let params = start_params(&dir.join("a.mp4"));
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || call_from(&d2, &asker, "record.start", params));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(lock(&d.pending).is_none(), "nothing is held (nor printed) before a handler is there");
+        let (ui, mut ui_in) = conn(1, my_uid());
+        assert_eq!(reg(&d, &ui, Some(SECRET))["result"]["registered"], true);
         let ev = next_event(&mut ui_in);
-        assert_eq!(ev["token"], token.as_str());
+        assert_eq!(ev["type"], "consent_requested");
+        let r = t.join().unwrap();
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        assert_eq!(r["error"]["data"]["request_id"], ev["request_id"]);
+        assert!(log.lock().unwrap().is_empty(), "the terminal heard nothing: {:?}", log.lock().unwrap());
+        // the handler's connection drops and it registers again: the held request is handed over again, with the time
+        // it has left (not a new request's whole time)
+        assert_eq!(ev["ttl_s"], 120, "a new request: its whole time");
+        d.connection_closed(1);
+        let left = |d: &Daemon| lock(&d.pending).as_ref().map(|p| Duration::from_secs(120).saturating_sub(p.created.elapsed()).as_secs()).unwrap();
+        lock(&d.pending).as_mut().unwrap().created -= Duration::from_secs(50);
+        let expected = left(&d);
+        let (ui2, mut ui2_in) = conn(2, my_uid());
+        assert_eq!(reg(&d, &ui2, Some(SECRET))["result"]["registered"], true);
+        let again = next_event(&mut ui2_in);
+        assert_eq!(again["token"], ev["token"]);
+        assert!((expected.saturating_sub(1)..=expected).contains(&again["ttl_s"].as_u64().unwrap()), "{again} vs {expected}");
+        assert!(again["ttl_s"].as_u64().unwrap() <= 70, "{again}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3622,7 +7801,7 @@ mod tests {
         let dir = scratch("handler-sock");
         let sock = dir.join("kalango").join("cast.sock");
         let listener = bind(&sock).unwrap();
-        let d = Arc::new(daemon(Consent::Ask).0);
+        let d = Arc::new(spawned_daemon().0);
         let d2 = d.clone();
         std::thread::spawn(move || d2.serve(listener));
         let mut ui = UnixStream::connect(&sock).unwrap();
@@ -3654,14 +7833,32 @@ mod tests {
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-    /// A daemon the app spawned: it holds a secret, and no development mode.
+    /// How long a request waits for a handler in these tests.
+    const TEST_HANDLER_WAIT: Duration = Duration::from_millis(300);
+
+    /// A daemon the app spawned: it holds a secret (consent goes through the handler only), and a log of what reaches
+    /// its terminal (the app's log file).
     fn spawned_daemon() -> (Daemon, Arc<Mutex<Vec<Event>>>) {
+        watch();
         let log = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
         let d = Daemon::with_bus(Some("unix:path=/nonexistent/kalango-cast-test-bus".into()))
             .with_handler_secret(SECRET.into())
+            .with_limits(Limits {
+                handler_wait: TEST_HANDLER_WAIT,
+                prompt_gap: Duration::ZERO,
+                read_time: Duration::ZERO,
+                deny_backoff: Duration::ZERO,
+                ..Limits::default()
+            })
+            .with_devices(lab_devices(Arc::default()))
             .with_hook(Box::new(move |e| l2.lock().unwrap().push(e.clone())));
         (d, log)
+    }
+
+    /// Whether anything that reached the terminal holds `token` (an approval code).
+    fn printed(log: &Mutex<Vec<Event>>, token: &str) -> bool {
+        log.lock().unwrap().iter().any(|e| format!("{e:?}").contains(token))
     }
 
     fn reg(d: &Daemon, c: &ConnCtx, secret: Option<&str>) -> Value {
@@ -3681,19 +7878,17 @@ mod tests {
         assert_eq!(reg(&d, &rogue, Some(""))["error"]["code"], NOT_HANDLER);
         assert_eq!(reg(&d, &rogue, Some("0123456789abcdef0123456789abcdeX"))["error"]["code"], NOT_HANDLER, "one wrong byte");
         assert_eq!(call_from(&d, &rogue, "capabilities", json!({}))["result"]["consent_handler"], false);
-        // a request is held: the code goes to the terminal (not silenced), never to the rogue
+        // a request comes: with no handler it is refused after the wait, its code shown to nobody (not the rogue, not
+        // the terminal)
         let params = start_params(&dir.join("a.mp4"));
-        assert_eq!(start(&d, &params)["error"]["code"], CONSENT_REQUIRED);
-        let token = token_of(&log);
+        assert_eq!(start(&d, &params)["error"]["code"], NO_HANDLER);
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
         rogue.out.lock().unwrap().set_nonblocking(true).unwrap();
         rogue_in.get_ref().set_nonblocking(true).unwrap();
         let mut line = String::new();
         assert!(rogue_in.read_line(&mut line).is_err() || line.is_empty(), "nothing was pushed to the rogue: {line:?}");
-        // the rogue cannot approve or deny with the code it somehow got; the terminal flow still works
-        assert!(
-            call_from(&d, &rogue, "consent.approve", json!({"token": token}))["result"]["approved"] == true,
-            "no handler: the code is the credential, as on the terminal"
-        );
+        // and the rogue cannot decide anything
+        assert_eq!(call_from(&d, &rogue, "consent.approve", json!({"token": "0".repeat(32)}))["error"]["code"], NOT_HANDLER);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3707,7 +7902,7 @@ mod tests {
         assert_eq!(reg(&d, &rogue, Some("nope"))["error"]["code"], NOT_HANDLER);
         assert_eq!(reg(&d, &app, Some(SECRET))["result"]["registered"], true);
         // a second registration is refused even with the right secret (one handler at a time)
-        assert_eq!(reg(&d, &rogue, Some(SECRET))["error"]["code"], NOT_HANDLER);
+        assert_eq!(reg(&d, &rogue, Some(SECRET))["error"]["code"], HANDLER_TAKEN);
         let dir = scratch("secret-app");
         assert_eq!(start(&d, &start_params(&dir.join("a.mp4")))["error"]["code"], CONSENT_REQUIRED);
         let ev = next_event(&mut app_in);
@@ -3758,7 +7953,20 @@ mod tests {
         assert_eq!(b[0], READY);
         app_end.write_all(SECRET.as_bytes()).unwrap();
         app_end.shutdown(std::net::Shutdown::Write).unwrap();
-        assert_eq!(t.join().unwrap().unwrap(), SECRET);
+        let (secret, owner) = t.join().unwrap().unwrap();
+        assert_eq!(secret, SECRET);
+        // the app keeps its end while it lives: shut for writing is not gone; closed is
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            wait_until_owner_gone(&owner);
+            let _ = tx.send(Instant::now());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the app is still there");
+        let gone = Instant::now();
+        drop(app_end);
+        let seen = rx.recv_timeout(Duration::from_secs(5)).expect("the app's going is seen");
+        assert!(seen.duration_since(gone) < Duration::from_millis(500), "at once: {:?}", seen.duration_since(gone));
+        watcher.join().unwrap();
     }
 
     #[test]
@@ -3787,22 +7995,9 @@ mod tests {
     }
 
     #[test]
-    fn a_handler_that_dies_falls_back_to_the_terminal_even_with_a_secret() {
-        let dir = scratch("secret-death");
-        let (d, log) = spawned_daemon();
-        let (app, app_in) = conn(1, my_uid());
-        assert_eq!(reg(&d, &app, Some(SECRET))["result"]["registered"], true);
-        d.connection_closed(1);
-        drop(app_in);
-        assert_eq!(start(&d, &start_params(&dir.join("a.mp4")))["error"]["code"], CONSENT_REQUIRED);
-        assert_eq!(log.lock().unwrap().len(), 1, "the terminal has the code again");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn the_error_and_the_pushed_request_carry_the_same_id_so_a_ui_can_tell_whose_it_is() {
         let dir = scratch("request-id");
-        let (d, _log) = daemon(Consent::Ask);
+        let (d, _log) = spawned_daemon();
         let (ui, mut ui_in) = conn(1, my_uid());
         call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
         let r = start(&d, &start_params(&dir.join("a.mp4")));
@@ -3812,6 +8007,32 @@ mod tests {
         let id = r["error"]["data"]["request_id"].as_str().unwrap();
         assert_eq!(id.len(), 16);
         assert_eq!(ev["request_id"], id);
+        // how long it stays valid, as the code does (the same clock): a client waiting for the person waits that long
+        assert!((119..=120).contains(&r["error"]["data"]["ttl_s"].as_u64().unwrap()), "{r}");
+        // what is captured, apart, for the window to keep in view (the same words as the description)
+        assert_eq!(
+            ev["facts"],
+            json!({
+                "program": tr("an unknown program"),
+                "source": trf("monitor {name}", &[("name", "\"DP-1\"".into())]),
+                "desktop_audio": tr("ON — the default device"),
+                "mic": tr("ON — the default device"),
+                "file": quote(&dir.join("a.mp4").to_string_lossy()),
+                "iso_audio": "",
+                "replay": "",
+                // (a request without a connection is not the window's)
+                "window": false,
+                // (nor may it be allowed for longer: who asks is not known)
+                "scopes": [],
+                "grant_note": tr("the program does not let the service see its executable"),
+            })
+        );
+        let what = ev["what"].as_str().unwrap();
+        for key in ["source", "desktop_audio", "mic"] {
+            assert!(what.contains(ev["facts"][key].as_str().unwrap()), "{key} is in the description too");
+        }
+        // the destination: the file and the folder, on lines of their own there
+        assert!(what.contains(&quote("a.mp4")) && what.contains(&quote(&dir.to_string_lossy())), "{what}");
         assert!(!r.to_string().contains(ev["token"].as_str().unwrap()), "the id is not the code");
         // asking again for the same thing: same id, no new event
         let again = start(&d, &start_params(&dir.join("a.mp4")));
@@ -3819,13 +8040,23 @@ mod tests {
         // a different request has a different id
         let other = start(&d, &start_params(&dir.join("b.mp4")));
         assert_ne!(other["error"]["data"]["request_id"], id);
+        // the window's own request is said to be its own
+        let r = call_from(&d, &ui, "record.start", start_params(&dir.join("c.mp4")));
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        let ev2 = loop {
+            let e = next_event(&mut ui_in);
+            if e["type"] == "consent_requested" && e["facts"]["file"].as_str().is_some_and(|f| f.contains("c.mp4")) {
+                break e;
+            }
+        };
+        assert_eq!(ev2["facts"]["window"], true, "{ev2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn replacing_a_held_request_is_announced_not_silent() {
         let dir = scratch("superseded");
-        let (d, log) = daemon(Consent::Ask);
+        let (d, log) = spawned_daemon();
         let (ui, mut ui_in) = conn(1, my_uid());
         call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}));
         start(&d, &start_params(&dir.join("a.mp4")));
@@ -3848,6 +8079,346 @@ mod tests {
         let l = log2.lock().unwrap();
         assert!(matches!(l[1], Event::ConsentSuperseded { .. }), "{l:?}");
         assert_eq!(l.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// This test process, connected and checked with its pidfd (as the service accepts a program it can be sure of).
+    fn verified(pid: u32, id: u64) -> ConnCtx {
+        use std::os::fd::FromRawFd;
+        // SAFETY: pidfd_open with a pid and no flags; the descriptor is owned below.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) } as libc::c_int;
+        assert!(fd >= 0, "pidfd_open");
+        // SAFETY: `fd` was just opened for us above.
+        let pidfd = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        ConnCtx { pid: Some(pid), start: process_start(pid), exe: exe_of(pid), pidfd: Some(pidfd), ..conn(id, my_uid()).0 }
+    }
+
+    /// The last question's code and facts.
+    fn asked(log: &Mutex<Vec<Event>>) -> (String, Facts) {
+        match log.lock().unwrap().iter().rev().find(|e| matches!(e, Event::ConsentRequested { .. })) {
+            Some(Event::ConsentRequested { token, facts, .. }) => (token.clone(), facts.clone()),
+            _ => panic!("nobody was asked"),
+        }
+    }
+
+    fn approve_for(d: &Daemon, token: &str, scope: &str) -> Value {
+        d.handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "consent.approve", "params": {"token": token, "scope": scope}}).to_string()).unwrap()
+    }
+
+    fn questions(log: &Mutex<Vec<Event>>) -> usize {
+        log.lock().unwrap().iter().filter(|e| matches!(e, Event::ConsentRequested { .. })).count()
+    }
+
+    fn auto(log: &Mutex<Vec<Event>>) -> Vec<&'static str> {
+        log.lock().unwrap().iter().filter_map(|e| if let Event::ConsentAutoApproved { scope, .. } = e { Some(*scope) } else { None }).collect()
+    }
+
+    /// A long-running copy of `sleep` at `path` (with `extra` bytes after it: another file, the same program), and its
+    /// connection as the service would check it.
+    fn program_at(path: &Path, extra: &[u8], id: u64) -> (std::process::Child, ConnCtx) {
+        let mut bytes = std::fs::read("/usr/bin/sleep").unwrap();
+        bytes.extend_from_slice(extra);
+        let _ = std::fs::remove_file(path);
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        program_with(path, &[], id, std::process::Command::new(path).arg("30"))
+    }
+
+    /// `cmd` run with only `env` (and a plain PATH): its connection as the service would check it, once it runs `exe`.
+    fn program_with(exe: &Path, env: &[(&str, &str)], id: u64, cmd: &mut std::process::Command) -> (std::process::Child, ConnCtx) {
+        let path = exe;
+        cmd.env_clear().env("PATH", "/usr/bin:/bin").envs(env.iter().copied());
+        // (a file just written can be "busy" for a moment: another test's fork held it open until its exec)
+        let end = Instant::now() + Duration::from_secs(5);
+        let child = loop {
+            match cmd.spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+                other => break other.unwrap(),
+            }
+        };
+        // (until it runs the copy: its exe is the copy, not this test)
+        let end = Instant::now() + Duration::from_secs(5);
+        while exe_of(child.id()).is_none_or(|e| e.path != path.display().to_string()) {
+            assert!(Instant::now() < end, "it never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ctx = verified(child.id(), id);
+        (child, ctx)
+    }
+
+    /// "This session" for another program is bound to its very process: its next starts are not asked (told as allowed
+    /// without asking, never a secret); another process of the same file is asked; when the process ends the grant is
+    /// gone (listed no more); the next service asks; it covers no more than it captured (the microphone added: asked);
+    /// it is listed, and removed at once.
+    #[test]
+    fn a_session_grant_is_bound_to_one_process() {
+        let dir = scratch("grant-session");
+        let (mut d, log) = daemon(Consent::Ask);
+        // (where a grant can be bound to a process: Yama ptrace_scope 2)
+        d.ptrace_scope = Some(Some("2\n".into()));
+        let prog = dir.join("prog");
+        let (mut child, me) = program_at(&prog, b"", 1);
+        let mut p = start_params(&dir.join("a.mp4"));
+        p["mic"] = json!(false);
+        let r = call_from(&d, &me, "record.start", p.clone());
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        let (token, facts) = asked(&log);
+        assert_eq!(facts.scopes, vec!["session"], "another program: this session at most: {facts:?}");
+        assert!(facts.grant_note.is_empty(), "{facts:?}");
+        assert_eq!(approve_for(&d, &token, "session")["result"]["approved"], true);
+        // its own request, asked again with its id: the approval is used
+        let mut again = p.clone();
+        again["request_id"] = r["error"]["data"]["request_id"].clone();
+        assert_ne!(call_from(&d, &me, "record.start", again)["error"]["code"], CONSENT_REQUIRED);
+        // then: not asked, told
+        for _ in 0..2 {
+            let r = call_from(&d, &me, "record.start", p.clone());
+            assert_ne!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        }
+        assert_eq!(questions(&log), 1, "asked once");
+        assert_eq!(auto(&log), vec!["session", "session"]);
+        // the microphone it was not allowed: asked
+        let mut with_mic = p.clone();
+        with_mic["mic"] = json!(true);
+        assert_eq!(call_from(&d, &me, "record.start", with_mic)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(questions(&log), 2);
+        lock(&d.pending).take();
+        // another process of the very same file: asked
+        let (mut twin, other) = program_with(&prog, &[], 2, std::process::Command::new(&prog).arg("30"));
+        assert_eq!(call_from(&d, &other, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "another process");
+        lock(&d.pending).take();
+        let _ = (twin.kill(), twin.wait());
+        // listed (the process, by pid and start), and removed: asked again at once
+        let list = d.handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "consent.grants"}).to_string()).unwrap();
+        let grants = list["result"]["grants"].as_array().unwrap().clone();
+        assert_eq!(grants.len(), 1, "{list}");
+        assert_eq!((grants[0]["scope"].clone(), grants[0]["mic"].clone(), grants[0]["sound"].clone()), (json!("session"), json!(false), json!(true)));
+        assert_eq!((grants[0]["who"]["pid"].clone(), grants[0]["who"]["path"].clone()), (json!(child.id()), json!(prog.display().to_string())));
+        let key = grants[0]["key"].as_str().unwrap();
+        let r = d.handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "consent.revoke", "params": {"key": key}}).to_string()).unwrap();
+        assert_eq!(r["result"]["revoked"], true, "{r}");
+        assert_eq!(call_from(&d, &me, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let (token, _) = asked(&log);
+        assert_eq!(approve_for(&d, &token, "session")["result"]["approved"], true);
+        lock(&d.pending).take();
+        // another service (the session over): asked
+        let (d2, log2) = daemon(Consent::Ask);
+        assert_eq!(call_from(&d2, &me, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(questions(&log2), 1);
+        // the process ends: its grant is gone
+        let _ = (child.kill(), child.wait());
+        let list = d.handle(&json!({"jsonrpc": "2.0", "id": 5, "method": "consent.grants"}).to_string()).unwrap();
+        assert_eq!(list["result"]["grants"], json!([]), "ended with its process: {list}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Always" is for Kalango Cast's own window only: another program asking for it is refused (nothing allowed), and
+    /// is offered this session at most.
+    #[test]
+    fn another_program_is_never_allowed_always() {
+        let dir = scratch("grant-always-other");
+        let file = dir.join("cast-grants");
+        let (mut d, log) = daemon(Consent::Ask);
+        d.ptrace_scope = Some(Some("3".into()));
+        let d = d.with_grants(Grants::from_file(file.clone()));
+        let (mut child, ctx) = program_at(&dir.join("prog"), b"", 1);
+        let p = start_params(&dir.join("a.mp4"));
+        assert_eq!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let (token, facts) = asked(&log);
+        assert!(!facts.scopes.contains(&"always"), "{facts:?}");
+        assert_eq!(approve_for(&d, &token, "always")["error"]["code"], -32602);
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| !p.approved), "nothing allowed");
+        assert!(!file.exists(), "nothing kept");
+        let _ = (child.kill(), child.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "This session" for another program only where a grant can be bound to its process: Yama ptrace_scope 2 or 3; at 1
+    /// (Ubuntu's default: the program that started it may still change its memory), at 0 or with no Yama, "only now",
+    /// with why (security review: scope 1 was taken as sound).
+    #[test]
+    fn a_session_for_another_program_only_where_its_process_cannot_be_changed() {
+        let dir = scratch("grant-yama");
+        let (mut child, ctx) = program_at(&dir.join("prog"), b"", 1);
+        let p = start_params(&dir.join("a.mp4"));
+        for (scope, offered) in [(None, false), (Some("0\n"), false), (Some("1\n"), false), (Some("2\n"), true), (Some("3\n"), true)] {
+            let (mut d, log) = daemon(Consent::Ask);
+            d.ptrace_scope = Some(scope.map(String::from));
+            assert_eq!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+            let (token, facts) = asked(&log);
+            if offered {
+                assert_eq!((facts.scopes.clone(), facts.grant_note.as_str()), (vec!["session"], ""), "{scope:?}");
+            } else {
+                assert!(facts.scopes.is_empty() && facts.grant_note.contains("ptrace_scope"), "{scope:?}: {facts:?}");
+                assert_eq!(approve_for(&d, &token, "session")["error"]["code"], -32602, "{scope:?}");
+            }
+        }
+        // (the window is offered every scope whatever the system: its grants are bound to the secret, not a process)
+        let me = std::process::id();
+        let (mut d, log) = daemon(Consent::Ask);
+        d.ptrace_scope = Some(Some("1".into()));
+        let d = d.with_owner(Some(Peer { pid: me, uid: my_uid(), start: process_start(me), exe: None }));
+        let mut window = verified(me, 2);
+        window.exe = None;
+        assert_eq!(call_from(&d, &window, "record.start", p)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(asked(&log).1.scopes, vec!["session", "always"]);
+        let _ = (child.kill(), child.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a process the service can be sure of may be allowed for this session: one that runs others' scripts (an
+    /// interpreter), or one not checked with its pidfd, is allowed only once (the window is told why), and asking for
+    /// longer is refused without allowing anything.
+    #[test]
+    fn a_program_the_service_cannot_be_sure_of_is_allowed_only_once() {
+        let dir = scratch("grant-once");
+        let (d, log) = daemon(Consent::Ask);
+        let mut python = std::process::Command::new("/usr/bin/python3").args(["-c", "import time; time.sleep(30)"]).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while exe_of(python.id()).is_none_or(|e| !e.path.contains("python")) {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ctx = verified(python.id(), 1);
+        let p = start_params(&dir.join("a.mp4"));
+        assert_eq!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let (token, facts) = asked(&log);
+        assert!(facts.scopes.is_empty(), "{facts:?}");
+        assert_eq!(facts.grant_note, tr("it runs other programs and scripts: allowing it for longer would allow all of them"));
+        for scope in ["session", "always"] {
+            assert_eq!(approve_for(&d, &token, scope)["error"]["code"], -32602, "{scope}");
+        }
+        assert!(lock(&d.pending).as_ref().is_some_and(|p| !p.approved), "nothing allowed");
+        assert_eq!(approve_for(&d, &token, "bogus")["error"]["code"], -32602);
+        lock(&d.pending).take();
+        let _ = (python.kill(), python.wait());
+        // not checked with its pidfd: only once
+        let mut unchecked = verified(std::process::id(), 2);
+        unchecked.pidfd = None;
+        assert_eq!(call_from(&d, &unchecked, "record.start", p)["error"]["code"], CONSENT_REQUIRED);
+        let (_, facts) = asked(&log);
+        assert!(facts.scopes.is_empty() && !facts.grant_note.is_empty(), "{facts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Defence in depth on top of the binding to one process: a process started with code put into it (LD_PRELOAD and
+    /// the like, or an option that loads code), the dynamic loader run by hand, or a text tool that runs programs, is
+    /// offered only this request; a process allowed for the session that is then traced (a debugger) is asked.
+    #[test]
+    fn a_process_with_code_put_into_it_is_allowed_only_once() {
+        use std::os::unix::process::CommandExt;
+        let dir = scratch("grant-tampered");
+        let (mut d, log) = daemon(Consent::Ask);
+        d.ptrace_scope = Some(Some("2\n".into()));
+        let prog = dir.join("prog");
+        let (mut clean, clean_ctx) = program_at(&prog, b"", 1);
+        let p = start_params(&dir.join("a.mp4"));
+        let once_only = |ctx: &ConnCtx, what: &str| {
+            let n = questions(&log);
+            let r = call_from(&d, ctx, "record.start", p.clone());
+            assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{what}: {r}");
+            assert_eq!(questions(&log), n + 1, "{what}");
+            let (token, facts) = asked(&log);
+            assert!(facts.scopes.is_empty() && !facts.grant_note.is_empty(), "{what}: {facts:?}");
+            assert_eq!(approve_for(&d, &token, "session")["error"]["code"], -32602, "{what}");
+            lock(&d.pending).take();
+        };
+        for (var, value) in
+            [("LD_PRELOAD", "/nonexistent/x.so"), ("LD_AUDIT", "/nonexistent/a.so"), ("GCONV_PATH", "/tmp"), ("NODE_OPTIONS", "--require x")]
+        {
+            let (mut c, ctx) = program_with(&prog, &[(var, value)], 2, std::process::Command::new(&prog).arg("30"));
+            once_only(&ctx, var);
+            let _ = (c.kill(), c.wait());
+        }
+        let (mut c, ctx) = program_with(&prog, &[], 3, std::process::Command::new(&prog).arg0("--gtk-module=/tmp/x.so").arg("30"));
+        once_only(&ctx, "an option that loads code");
+        let _ = (c.kill(), c.wait());
+        let loader = Path::new("/lib64/ld-linux-x86-64.so.2");
+        if loader.exists() {
+            let real = std::fs::canonicalize(loader).unwrap();
+            let (mut c, ctx) = program_with(&real, &[], 4, std::process::Command::new(loader).arg(&prog).arg("30"));
+            once_only(&ctx, "the loader");
+            let _ = (c.kill(), c.wait());
+        }
+        let awk = ["/usr/bin/gawk", "/usr/bin/mawk", "/usr/bin/awk"].into_iter().map(Path::new).find(|a| a.exists());
+        if let Some(awk) = awk {
+            let real = std::fs::canonicalize(awk).unwrap();
+            // (reading a pipe this test holds: nothing else is started)
+            let (mut c, ctx) = program_with(&real, &[], 5, std::process::Command::new(awk).arg("{ }").stdin(std::process::Stdio::piped()));
+            once_only(&ctx, "awk");
+            let _ = (c.kill(), c.wait());
+        }
+        // the clean process, allowed for the session, then traced: asked while traced
+        assert_eq!(call_from(&d, &clean_ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+        let (token, _) = asked(&log);
+        assert_eq!(approve_for(&d, &token, "session")["result"]["approved"], true);
+        lock(&d.pending).take();
+        assert_ne!(call_from(&d, &clean_ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "allowed");
+        // SAFETY: PTRACE_SEIZE of our own child (it is not stopped), then PTRACE_DETACH below.
+        assert_eq!(unsafe { libc::ptrace(libc::PTRACE_SEIZE, clean.id() as libc::pid_t, 0, 0) }, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(call_from(&d, &clean_ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED, "traced: asked");
+        lock(&d.pending).take();
+        // SAFETY: interrupts the tracee we seized, waits for its stop, and detaches from it.
+        unsafe {
+            libc::ptrace(libc::PTRACE_INTERRUPT, clean.id() as libc::pid_t, 0, 0);
+            let mut st = 0;
+            libc::waitpid(clean.id() as libc::pid_t, &mut st, 0);
+            libc::ptrace(libc::PTRACE_DETACH, clean.id() as libc::pid_t, 0, 0);
+        }
+        assert_ne!(call_from(&d, &clean_ctx, "record.start", p)["error"]["code"], CONSENT_REQUIRED, "no longer traced: allowed");
+        let _ = (clean.kill(), clean.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window (the app that started this service) allowed always: offered every scope; its starts made by hand are
+    /// not asked, by the next service it starts too; a start it relays from elsewhere (not by hand: obs-websocket, a
+    /// script, an agent) is asked. A file of grants written by another program (it can, as the person) can at most skip
+    /// the dialog for a start the person made by hand in the window; another program is never covered by it.
+    #[test]
+    fn the_windows_always_grant_covers_only_starts_made_by_hand() {
+        let dir = scratch("grant-window");
+        let file = dir.join("cast-grants");
+        let me = std::process::id();
+        let owner = Peer { pid: me, uid: my_uid(), start: process_start(me), exe: None };
+        let window_daemon = || {
+            let (d, log) = daemon(Consent::Ask);
+            (d.with_owner(Some(owner.clone())).with_grants(Grants::from_file(file.clone())), log)
+        };
+        let (d, log) = window_daemon();
+        let mut window = verified(me, 1);
+        window.exe = None;
+        let mut by_hand = start_params(&dir.join("a.mp4"));
+        by_hand["by_hand"] = json!(true);
+        let relayed = start_params(&dir.join("a.mp4"));
+        let r = call_from(&d, &window, "record.start", by_hand.clone());
+        assert_eq!(r["error"]["code"], CONSENT_REQUIRED, "{r}");
+        let (token, facts) = asked(&log);
+        assert!(facts.window && facts.scopes == vec!["session", "always"], "{facts:?}");
+        assert_eq!(approve_for(&d, &token, "always")["result"]["approved"], true);
+        drop(d);
+        let (d, log) = window_daemon();
+        assert_ne!(call_from(&d, &window, "record.start", by_hand.clone())["error"]["code"], CONSENT_REQUIRED, "by hand: not asked");
+        assert_eq!(auto(&log), vec!["always"]);
+        assert_eq!(call_from(&d, &window, "record.start", relayed.clone())["error"]["code"], CONSENT_REQUIRED, "relayed: asked");
+        lock(&d.pending).take();
+        let mut odd = by_hand.clone();
+        odd["by_hand"] = json!("yes");
+        assert_eq!(call_from(&d, &window, "record.start", odd)["error"]["code"], -32602);
+        // a file written by another program of the person: the same at most
+        let forged = dir.join("forged");
+        std::fs::write(&forged, "# kalango-cast grants v2\n{\"who\":\"window\",\"mic\":true,\"sound\":true,\"since\":1}\n").unwrap();
+        std::fs::set_permissions(&forged, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (f, flog) = daemon(Consent::Ask);
+        let f = f.with_owner(Some(owner.clone())).with_grants(Grants::from_file(forged));
+        assert_eq!(call_from(&f, &window, "record.start", relayed)["error"]["code"], CONSENT_REQUIRED, "forged + relayed: asked");
+        lock(&f.pending).take();
+        assert_ne!(call_from(&f, &window, "record.start", by_hand.clone())["error"]["code"], CONSENT_REQUIRED, "forged + by hand");
+        assert_eq!(questions(&flog), 1);
+        // a service whose window is another process: that grant is not its (this process is a program like any other)
+        let (other, olog) = daemon(Consent::Ask);
+        let other = other.with_grants(Grants::from_file(file.clone()));
+        assert_eq!(call_from(&other, &verified(me, 2), "record.start", by_hand)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(questions(&olog), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

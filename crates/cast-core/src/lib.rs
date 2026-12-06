@@ -5,6 +5,9 @@ pub mod clock;
 pub mod fork;
 pub mod i18n;
 pub mod markers;
+pub mod rate;
+#[doc(hidden)]
+pub mod testing;
 pub mod text;
 pub mod types;
 

@@ -73,6 +73,30 @@ fn installed(bin: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
 }
 
+/// What can be pressed, worked out again from what there is each time the page is filled (never from what was
+/// pressable before): a recording to act on, and each Craft app installed here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Actions {
+    reveal: bool,
+    film: bool,
+    craft: [bool; CRAFT.len()],
+    /// The "Arquivo final" card (shows the recording in its folder).
+    final_file: bool,
+}
+
+fn actions(have: bool, installed: impl Fn(&str) -> bool) -> Actions {
+    Actions { reveal: have, film: have && installed("filmcraft"), craft: CRAFT.map(|(_, bin, _)| have && installed(bin)), final_file: have }
+}
+
+/// What a Craft app's card says: whether it is here, and whether there is a recording for it.
+fn craft_note(installed: bool, have: bool) -> &'static str {
+    match (installed, have) {
+        (false, _) => tr("Not installed"),
+        (true, true) => tr("Installed: opens the recording"),
+        (true, false) => tr("Installed: no recording to open yet"),
+    }
+}
+
 fn open_in(bin: &str, file: &Path) {
     // the app starts as the person's own program, off the GTK thread
     let (bin, file) = (bin.to_string(), file.to_path_buf());
@@ -217,6 +241,9 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     );
     let s2 = share_card(tr("Highlights in 9:16"), tr("Not in the engine yet: the AI Director finds them."), "phone", false);
     let s3 = share_card(tr("Final file"), tr("The MP4 as recorded, with no re-encoding: show it in its folder."), "folder", true);
+    // on only with a recording to show (set when the page is filled)
+    s3.set_sensitive(false);
+    s3.set_tooltip_text(Some(tr("No recording in this folder yet: press Record in the Studio.")));
     share.append(&s1);
     share.append(&s2);
     share.append(&s3);
@@ -231,7 +258,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     right.set_size_request(420, -1);
     right.append(&label(tr("Open in…"), &["t14", "semibold"]));
     right.append(&later_note(tr("The file goes as it is, with no re-encoding.")));
-    let mut craft_btns: Vec<(gtk::Button, &'static str)> = Vec::new();
+    let mut craft_btns: Vec<(gtk::Button, &'static str, gtk::Label)> = Vec::new();
     for (name, bin, ic) in CRAFT {
         let r = hbox(12);
         let tile = hbox(0);
@@ -243,14 +270,14 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
         let col = vbox(2);
         col.set_valign(gtk::Align::Center);
         col.append(&label(name, &["t12", "semibold"]));
-        let have = installed(bin);
-        col.append(&label(if have { tr("Installed: opens the recording") } else { tr("Not installed") }, &["t11", "muted"]));
+        // what it says and whether it can be pressed: set when the page is filled (the folder's recordings are known)
+        let note = label(craft_note(installed(bin), false), &["t11", "muted"]);
+        col.append(&note);
         r.append(&col);
-        let b = gtk::Button::builder().child(&r).css_classes(["after-open"]).build();
+        let b = gtk::Button::builder().child(&r).css_classes(["after-open"]).sensitive(false).build();
         b.set_size_request(388, 52);
-        b.set_sensitive(have);
         right.append(&b);
-        craft_btns.push((b, bin));
+        craft_btns.push((b, bin, note));
     }
     let others = label(tr("Other editors (project file)"), &["t11", "medium", "muted"]);
     others.set_margin_top(10);
@@ -343,9 +370,9 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     }
     // filling: the folder's recordings, read off the GTK thread
     let fill = {
-        let (rows, empty, summary, film, reveal, chip_l, current, pick) =
-            (rows.clone(), empty.clone(), summary.clone(), film.clone(), reveal.clone(), chip_l.clone(), current.clone(), pick.clone());
-        let craft = craft_btns.iter().map(|(b, _)| b.clone()).collect::<Vec<_>>();
+        let (rows, empty, summary, film, reveal, chip_l, current, pick, s3) =
+            (rows.clone(), empty.clone(), summary.clone(), film.clone(), reveal.clone(), chip_l.clone(), current.clone(), pick.clone(), s3.clone());
+        let craft = craft_btns.iter().map(|(b, bin, note)| (b.clone(), *bin, note.clone())).collect::<Vec<_>>();
         let folder = folder.clone();
         move || {
             let dir = folder.borrow().clone();
@@ -354,7 +381,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             std::thread::spawn(move || {
                 let _ = tx.send_blocking(list(&d2));
             });
-            let (rows, empty, summary, film, reveal, craft, chip_l, current, pick) = (
+            let (rows, empty, summary, film, reveal, craft, chip_l, current, pick, s3) = (
                 rows.clone(),
                 empty.clone(),
                 summary.clone(),
@@ -364,6 +391,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 chip_l.clone(),
                 current.clone(),
                 pick.clone(),
+                s3.clone(),
             );
             glib::spawn_future_local(async move {
                 let Ok(recs) = rx.recv().await else { return };
@@ -404,10 +432,14 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                     rows.append(&gtk::ListBoxRow::builder().child(&b).build());
                 }
                 let have = !recs.is_empty();
-                film.set_sensitive(have && installed("filmcraft"));
-                reveal.set_sensitive(have);
-                for b in &craft {
-                    b.set_sensitive(have && b.is_sensitive());
+                let can = actions(have, installed);
+                film.set_sensitive(can.film);
+                reveal.set_sensitive(can.reveal);
+                s3.set_sensitive(can.final_file);
+                s3.set_tooltip_text(if can.final_file { None } else { Some(tr("No recording in this folder yet: press Record in the Studio.")) });
+                for ((b, bin, note), on) in craft.iter().zip(can.craft) {
+                    b.set_sensitive(on);
+                    note.set_label(craft_note(installed(bin), have));
                 }
                 *current.borrow_mut() = recs.clone();
                 pick(recs.first());
@@ -470,7 +502,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             }
         });
     }
-    for (b, bin) in craft_btns {
+    for (b, bin, _) in craft_btns {
         let selected = selected.clone();
         b.connect_clicked(move |_| {
             if let Some(r) = selected.borrow().as_ref() {
@@ -512,7 +544,7 @@ mod tests {
 
     #[test]
     fn only_mp4_files_are_listed_newest_first() {
-        let d = std::env::temp_dir().join(format!("cast-after-{}", std::process::id()));
+        let d = cast_core::testing::path("cast-after");
         std::fs::create_dir_all(&d).unwrap();
         for (n, body) in [("a.mp4", "aa"), ("b.MP4", "bbbb"), ("notas.txt", "x")] {
             std::fs::write(d.join(n), body).unwrap();
@@ -524,6 +556,21 @@ mod tests {
         assert!(names.contains(&"a.mp4".to_string()) && names.contains(&"b.MP4".to_string()));
         assert!(l.windows(2).all(|w| w[0].modified >= w[1].modified));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What can be pressed comes from what there is, every time: an empty folder greys the Craft cards, a recording that
+    /// shows up afterwards turns the installed ones on again (they never stay grey once they were).
+    #[test]
+    fn the_craft_cards_follow_the_folder_and_what_is_installed() {
+        let here = |bin: &str| bin != "soundcraft";
+        let none = actions(false, here);
+        assert_eq!(none, Actions { reveal: false, film: false, craft: [false; 3], final_file: false }, "nothing to act on: all off");
+        let some = actions(true, here);
+        assert_eq!(some, Actions { reveal: true, film: true, craft: [true, true, false], final_file: true }, "after an empty folder too");
+        assert_eq!(actions(false, here), none, "and back when the folder empties");
+        assert_eq!(craft_note(true, false), tr("Installed: no recording to open yet"));
+        assert_eq!(craft_note(true, true), tr("Installed: opens the recording"));
+        assert_eq!(craft_note(false, true), tr("Not installed"));
     }
 
     #[test]

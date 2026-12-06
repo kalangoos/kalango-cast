@@ -12,13 +12,73 @@ use gtk::prelude::*;
 use crate::model::Profile;
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
-/// The file that says the first use is done (`$XDG_CONFIG_HOME/kalango/cast/primeiro-uso.feito`).
-fn done_marker() -> Option<PathBuf> {
+/// The app's settings folder (`$XDG_CONFIG_HOME/kalango/cast`).
+fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("kalango").join("cast").join("primeiro-uso.feito"))
+    Some(base.join("kalango").join("cast"))
+}
+
+/// The file that says the first use is done (`$XDG_CONFIG_HOME/kalango/cast/primeiro-uso.feito`).
+fn done_marker() -> Option<PathBuf> {
+    Some(config_dir()?.join("primeiro-uso.feito"))
+}
+
+/// The file that keeps the profile the person chose (`$XDG_CONFIG_HOME/kalango/cast/perfil`: its key).
+fn profile_file() -> Option<PathBuf> {
+    Some(config_dir()?.join("perfil"))
+}
+
+fn profile_key(p: Profile) -> &'static str {
+    match p {
+        Profile::Gamer => "gamer",
+        Profile::Work => "trabalho",
+        Profile::Podcast => "podcast",
+    }
+}
+
+/// The profile kept in `path`, if it holds one (a link there is not followed).
+fn read_profile(path: &std::path::Path) -> Option<Profile> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut text = String::new();
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?.take(64).read_to_string(&mut text).ok()?;
+    Profile::ALL.into_iter().find(|p| profile_key(*p) == text.trim())
+}
+
+/// Keeps `p` in `path` (the folder made when missing), at once and never through a link: written to a new file of its
+/// own (0600, created there, not followed), then renamed over `path` (a link at `path` is replaced, its target untouched).
+fn write_profile(path: &std::path::Path, p: Profile) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".perfil-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    let written = f.write_all(format!("{}\n", profile_key(p)).as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The profile the person chose last (on first use or since), if any.
+pub fn saved_profile() -> Option<Profile> {
+    read_profile(&profile_file()?)
+}
+
+/// Keeps the profile the person chose, for the next time the window opens.
+pub fn save_profile(p: Profile) {
+    if let Some(f) = profile_file() {
+        if let Err(e) = write_profile(&f, p) {
+            crate::say!("kalango-cast-app: {}: {e}", f.display());
+        }
+    }
 }
 
 /// Whether the window opens on the first use (`$KALANGO_CAST_PRIMEIRO_USO=1` forces it, for captures).
@@ -512,3 +572,42 @@ button.first-secondary { min-height: 36px; padding: 0 12px 0 10px; border-radius
 .first-measure { padding: 12px 16px; border-radius: 8px; background: @k_sunken; border: 1px solid @k_border; }
 .first-measure-value { font-size: 18px; font-weight: 600; color: @k_text; }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The profile chosen (on first use or later) is kept and read back; anything else in the file is no profile.
+    #[test]
+    fn the_chosen_profile_is_kept() {
+        let dir = cast_core::testing::path("kalango-cast-app-profile");
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("kalango").join("cast").join("perfil");
+        assert_eq!(read_profile(&f), None, "nothing chosen yet");
+        for p in Profile::ALL {
+            write_profile(&f, p).unwrap();
+            assert_eq!(read_profile(&f), Some(p));
+        }
+        std::fs::write(&f, "cinema\n").unwrap();
+        assert_eq!(read_profile(&f), None);
+        // a link put there: never followed, neither to read nor to write; the file is the person's alone
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let target = dir.join("alvo");
+        std::fs::write(&target, "gamer\n").unwrap();
+        std::fs::remove_file(&f).unwrap();
+        std::os::unix::fs::symlink(&target, &f).unwrap();
+        assert_eq!(read_profile(&f), None, "a link is not read");
+        write_profile(&f, Profile::Podcast).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "gamer\n", "the link's target is untouched");
+        let meta = std::fs::symlink_metadata(&f).unwrap();
+        assert!(meta.file_type().is_file(), "the link was replaced by the file");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // SAFETY: getuid has no preconditions
+        assert_eq!(meta.uid(), unsafe { libc::getuid() });
+        assert_eq!(read_profile(&f), Some(Profile::Podcast));
+        let leftovers: Vec<_> =
+            std::fs::read_dir(f.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".perfil-")).collect();
+        assert!(leftovers.is_empty(), "no temporary file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

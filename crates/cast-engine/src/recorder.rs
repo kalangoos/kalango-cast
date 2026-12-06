@@ -82,6 +82,22 @@ pub struct RecordOptions {
     /// Each sound also in a file of its own next to the recording (`<name> · ISO <sound>.mp4`).
     #[serde(default)]
     pub iso_audio: bool,
+    /// The named sink's and source's `object.serial`, which the service resolves before it asks and again before it
+    /// starts (never from a request): the capture takes that very device, and never falls back to the default one.
+    #[serde(skip)]
+    pub desktop_serial: Option<String>,
+    #[serde(skip)]
+    pub mic_serial: Option<String>,
+    /// The computer's sound named is a virtual device (a mix, a loopback): it may carry a microphone (said to the person).
+    #[serde(skip)]
+    pub desktop_virtual: bool,
+}
+
+/// What a recording with these sound `targets` captures: (the computer's sound, the microphone); nothing when its sound
+/// did not start.
+fn captures_of(targets: &[(AudioTarget, &'static str)], started: bool) -> (bool, bool) {
+    let has = |desktop: bool| started && targets.iter().any(|(t, _)| matches!(t, AudioTarget::Desktop { .. }) == desktop);
+    (has(true), has(false))
 }
 
 /// The longest replay buffer, seconds.
@@ -119,6 +135,9 @@ impl RecordOptions {
             overwrite: false,
             replay_s: 0,
             iso_audio: false,
+            desktop_serial: None,
+            mic_serial: None,
+            desktop_virtual: false,
         }
     }
 
@@ -141,15 +160,17 @@ impl RecordOptions {
 
     fn audio_targets(&self) -> Vec<(AudioTarget, &'static str)> {
         let mut t = Vec::new();
-        let named = |c: &AudioChoice| match c {
-            AudioChoice::Named(n) => Some(n.clone()),
+        // a named device by its serial when the service resolved it (that very node), else by its name; either way that
+        // device only (the capture never falls back to the default one)
+        let named = |c: &AudioChoice, serial: &Option<String>| match c {
+            AudioChoice::Named(n) => Some(serial.clone().unwrap_or_else(|| n.clone())),
             _ => None,
         };
         if let Some(c) = self.desktop_audio.as_ref().filter(|c| **c != AudioChoice::Off) {
-            t.push((AudioTarget::Desktop { sink: named(c) }, n_("Desktop")));
+            t.push((AudioTarget::Desktop { sink: named(c, &self.desktop_serial) }, n_("Desktop")));
         }
         if let Some(c) = self.mic.as_ref().filter(|c| **c != AudioChoice::Off) {
-            t.push((AudioTarget::Mic { source: named(c) }, n_("Microphone")));
+            t.push((AudioTarget::Mic { source: named(c, &self.mic_serial) }, n_("Microphone")));
         }
         t
     }
@@ -158,69 +179,192 @@ impl RecordOptions {
 /// The recording's markers, and whether its file is at its name yet. A replacement is not until its first fragment is on
 /// disk: until then the markers stay in memory, so the old recording's chapters are never overwritten by a new one that
 /// may still fail; when it takes the old one's place, its markers (or none: the old file's go) are written for it.
+/// They are written by a thread of their own: a disk that does not finish anything holds a mark's answer a while at
+/// most (round 34: a sync held the daemon's lock, and every call with it). Each change makes a new generation of the
+/// list; the writer, woken, always writes the list as it is NOW (never a copy handed to it: round 36, two marks at once
+/// could hand their copies in the wrong order, and the older one, written last, lost the newer marker), and says the
+/// generation it wrote. A mark waits for its generation (or a newer one); the end has the newest written and waits for
+/// it.
 pub(crate) struct MarkerBook {
-    state: Mutex<(Vec<cast_core::markers::Marker>, bool)>,
+    /// The markers, whether the file is at its name, and the list's generation.
+    state: Arc<Mutex<Book>>,
     path: PathBuf,
     /// The recording file's inode (the markers carry it; None: unknown, markers cannot be saved).
     ino: Option<u64>,
+    /// The writer's wake-up (started at the first write).
+    writer: Mutex<Option<Sender<()>>>,
+    /// The last generation written and how it went.
+    written: Arc<Written>,
+    /// Test seam: while set, the writer does not write (a disk that does not finish anything).
+    #[cfg(test)]
+    stuck: Arc<AtomicBool>,
 }
+
+/// The markers as they are: the list, whether the recording is at its name, and the list's generation (one more at
+/// each change).
+#[derive(Default)]
+struct Book {
+    list: Vec<cast_core::markers::Marker>,
+    placed: bool,
+    generation: u64,
+}
+
+/// The last generation of the markers written and how it went; signalled at each.
+type Written = (Mutex<(u64, Result<(), String>)>, std::sync::Condvar);
+
+/// How long a mark waits for its markers to be written before it answers (kept in memory meanwhile, written when the
+/// disk finishes, and with the file at its end).
+const MARK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl MarkerBook {
     fn new(path: PathBuf, ino: Option<u64>, placed: bool) -> MarkerBook {
-        MarkerBook { state: Mutex::new((Vec::new(), placed)), path, ino }
+        MarkerBook {
+            state: Arc::new(Mutex::new(Book { placed, ..Book::default() })),
+            path,
+            ino,
+            writer: Mutex::new(None),
+            written: Arc::new((Mutex::new((0, Ok(()))), std::sync::Condvar::new())),
+            #[cfg(test)]
+            stuck: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn list(&self) -> Vec<cast_core::markers::Marker> {
-        lock(&self.state).0.clone()
+        lock(&self.state).list.clone()
     }
 
-    fn save(&self, all: &[cast_core::markers::Marker]) -> Result<(), String> {
-        let ino = self.ino.ok_or_else(|| tr("The markers could not be saved").to_string())?;
-        cast_core::markers::write(&self.path, ino, all).map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))
+    /// Wakes the writer (started the first time): it writes the list as it is then.
+    fn wake(&self) -> Result<(), String> {
+        let mut w = lock(&self.writer);
+        if w.is_none() {
+            let (tx, rx) = mpsc::channel::<()>();
+            let (path, ino, state, written) = (self.path.clone(), self.ino, self.state.clone(), self.written.clone());
+            #[cfg(test)]
+            let stuck = self.stuck.clone();
+            std::thread::Builder::new()
+                .name("cast-markers".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        #[cfg(test)]
+                        while stuck.load(Ordering::SeqCst) {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        // the wake-ups meanwhile are this one: the list as it is now holds all they were for
+                        while rx.try_recv().is_ok() {}
+                        // the list and its generation in one take: a mark between two takes would be confirmed (its
+                        // generation said written) without being in the list written
+                        let (generation, list) = {
+                            let b = lock(&state);
+                            (b.generation, b.list.clone())
+                        };
+                        let r = match (list.is_empty(), ino) {
+                            // none (the recording took an old one's place with none): the old file's go
+                            (true, _) => {
+                                cast_core::markers::forget(&path);
+                                Ok(())
+                            }
+                            (false, Some(ino)) => cast_core::markers::write(&path, ino, &list),
+                            (false, None) => Err(std::io::Error::other(tr("the recording's file is not known"))),
+                        }
+                        .map_err(|e| format!("{}: {e}", tr("The markers could not be saved")));
+                        *lock(&written.0) = (generation, r);
+                        written.1.notify_all();
+                    }
+                })
+                .map_err(|e| format!("{}: {e}", tr("The markers could not be saved")))?;
+            *w = Some(tx);
+        }
+        w.as_ref().map(|tx| tx.send(())).transpose().map_err(|_| tr("The markers could not be saved").to_string())?;
+        Ok(())
     }
 
-    fn add(&self, m: cast_core::markers::Marker) -> Result<(), String> {
+    /// Adds `m` in memory: the list's generation to save (None: not to be saved yet, the recording not at its name).
+    fn push(&self, m: cast_core::markers::Marker) -> Result<Option<u64>, String> {
         use cast_core::markers::MAX_MARKERS;
-        let mut st = lock(&self.state);
-        if st.0.len() >= MAX_MARKERS {
+        let mut b = lock(&self.state);
+        if b.list.len() >= MAX_MARKERS {
             return Err(trf("A recording keeps at most {n} markers", &[("n", MAX_MARKERS.to_string())]));
         }
-        st.0.push(m);
-        if st.1 {
-            self.save(&st.0)?;
+        b.list.push(m);
+        b.generation += 1;
+        Ok(b.placed.then_some(b.generation))
+    }
+
+    /// [`MarkerBook::push`], then [`MarkerBook::save`].
+    #[cfg(test)]
+    fn add(&self, m: cast_core::markers::Marker) -> Result<(), String> {
+        self.push(m)?.map_or(Ok(()), |g| self.save(g))
+    }
+
+    /// Has the list written (generation `generation`, or a newer one) and waits a while for it: what writing it said,
+    /// if it is done by then.
+    fn save(&self, generation: u64) -> Result<(), String> {
+        if self.ino.is_none() {
+            return Err(tr("The markers could not be saved").to_string());
+        }
+        self.wake()?;
+        // what writing it said, if it is done in a moment; otherwise it is kept and written when the disk finishes
+        let g = lock(&self.written.0);
+        let (g, _) = self.written.1.wait_timeout_while(g, MARK_WAIT, |w| w.0 < generation).unwrap_or_else(|e| e.into_inner());
+        if g.0 >= generation {
+            return g.1.clone();
         }
         Ok(())
+    }
+
+    /// Has the list as it is now written, and waits for it (the end of the recording, on the thread that finishes its
+    /// file: the markers are on disk when it is). By construction: the newest generation itself, never a number kept
+    /// beside it (round 36: the end waited for what was handed over, which could be an older list). Nothing to write
+    /// while the recording is not at its name (its markers stay in memory for [`MarkerBook::write_for`]).
+    fn flush(&self) {
+        let (placed, generation) = {
+            let b = lock(&self.state);
+            (b.placed, b.generation)
+        };
+        if !placed || lock(&self.written.0).0 >= generation || self.wake().is_err() {
+            return;
+        }
+        let g = lock(&self.written.0);
+        drop(self.written.1.wait_while(g, |w| w.0 < generation));
     }
 
     /// The markers written for a recording kept under another name (a replacement that did not take the old one's place).
     fn write_for(&self, kept: &std::path::Path) {
         use std::os::unix::fs::MetadataExt;
-        let st = lock(&self.state);
-        if let (false, Ok(meta)) = (st.0.is_empty(), std::fs::metadata(kept)) {
-            let _ = cast_core::markers::write(kept, meta.ino(), &st.0);
+        let list = self.list();
+        if let (false, Ok(meta)) = (list.is_empty(), std::fs::metadata(kept)) {
+            let _ = cast_core::markers::write(kept, meta.ino(), &list);
         }
     }
 
-    /// Takes back the marker at `at_s` with `label` (the Director's undo); false when there is none.
+    /// Takes back the marker at `at_s` with `label` in memory (the Director's undo): None when there is none; else the
+    /// list's generation to save (None: not to be saved yet, the recording not at its name).
+    fn take_back(&self, at_s: f64, label: &str) -> Option<Option<u64>> {
+        let mut b = lock(&self.state);
+        let i = b.list.iter().position(|m| (m.at_s - at_s).abs() < 0.001 && m.label == label)?;
+        b.list.remove(i);
+        b.generation += 1;
+        Some(b.placed.then_some(b.generation))
+    }
+
+    /// [`MarkerBook::take_back`], then [`MarkerBook::save`]: false when there was none.
+    #[cfg(test)]
     fn remove(&self, at_s: f64, label: &str) -> Result<bool, String> {
-        let mut st = lock(&self.state);
-        let Some(i) = st.0.iter().position(|m| (m.at_s - at_s).abs() < 0.001 && m.label == label) else { return Ok(false) };
-        st.0.remove(i);
-        if st.1 {
-            self.save(&st.0)?;
+        match self.take_back(at_s, label) {
+            None => Ok(false),
+            Some(generation) => generation.map_or(Ok(()), |g| self.save(g)).map(|()| true),
         }
-        Ok(true)
     }
 
-    /// The recording is now at its name: its markers are written for it, or the old file's go.
+    /// The recording is now at its name: its markers are written for it, or the old file's go (by the writer, in
+    /// order with the marks after it).
     fn placed(&self) {
-        let mut st = lock(&self.state);
-        st.1 = true;
-        if st.0.is_empty() {
-            cast_core::markers::forget(&self.path);
-        } else {
-            let _ = self.save(&st.0);
+        {
+            let mut b = lock(&self.state);
+            b.placed = true;
+            b.generation += 1;
         }
+        let _ = self.wake();
     }
 }
 
@@ -262,8 +406,6 @@ enum MuxMsg {
     },
     /// The live starts (its tap and a pool for the FLV bodies) or ends (None).
     Live(Option<LiveTap>),
-    /// A copy of the replay buffer, with the file's configuration (None without a buffer or before the video track).
-    Replay(Sender<Option<(cast_mux::Config, Vec<crate::replay::Sample>)>>),
     /// The media time the recording was stopped at (the last picture lasts until it).
     EndAt(u64),
     Finish,
@@ -276,13 +418,47 @@ fn closed_gate() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
+/// How often [`watch_running`] looks.
+const RUN_TICK: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Watches that the recording's process runs ([`Pauses::running_at`] each [`RUN_TICK`]): time it did not run (SIGSTOP,
+/// a freeze, the machine asleep) is taken off the recording's media time, so its duration says what was recorded (a
+/// service frozen 40 s and then stopped was a file claiming 70 s with 38 s of pictures). Ends with the recording.
+fn watch_running(pauses: std::sync::Weak<Pauses>) {
+    if let Some(p) = pauses.upgrade() {
+        p.running_at(monotonic_ns(), RUN_TICK.as_nanos() as u64);
+    }
+    let _ = std::thread::Builder::new().name("cast-running".into()).spawn(move || loop {
+        std::thread::sleep(RUN_TICK);
+        let Some(p) = pauses.upgrade() else { return };
+        p.running_at(monotonic_ns(), RUN_TICK.as_nanos() as u64);
+    });
+}
+
+/// A recording's pauses, with the watch that takes off the time its process does not run ([`watch_running`]).
+fn watched_pauses() -> Arc<Pauses> {
+    let pauses = Arc::new(Pauses::default());
+    watch_running(Arc::downgrade(&pauses));
+    pauses
+}
+
 /// The media time a recording stopped at: now, or the start of the pause it is in (the last picture lasts until then).
 fn stop_time(pauses: &Pauses, clock: &MediaClock) -> u64 {
+    // a freeze just before the stop (SIGSTOP, then SIGTERM) is seen now, before the end is set
+    pauses.running_at(monotonic_ns(), RUN_TICK.as_nanos() as u64);
     pauses.media_now(clock).max(0) as u64
 }
 
 /// The writer's end: the media time it was stopped at (the last picture lasts until it), then the file is finished.
-fn finish_at(mux_tx: &SyncSender<MuxMsg>, end_ns: u64, mux: Option<JoinHandle<Result<Summary, String>>>) -> Result<Summary, String> {
+/// First of all, `released`: nobody records into its files any more, so that held in a sync by their disk from now on
+/// they count in its limit ([`MuxExtras::released`]).
+fn finish_at(
+    mux_tx: &SyncSender<MuxMsg>,
+    end_ns: u64,
+    mux: Option<JoinHandle<Result<Summary, String>>>,
+    released: &AtomicBool,
+) -> Result<Summary, String> {
+    released.store(true, Ordering::SeqCst);
     let _ = mux_tx.send(MuxMsg::EndAt(end_ns));
     let _ = mux_tx.send(MuxMsg::Finish);
     mux.map(|m| m.join().unwrap_or_else(|_| Err("mux thread panicked".into()))).unwrap_or(Err(String::new()))
@@ -308,8 +484,14 @@ fn unfinished_at_its_name(why: &str, f: &std::fs::File, path: &std::path::Path) 
     let (m, there) = (f.metadata().ok()?, std::fs::symlink_metadata(path).ok()?);
     (there.is_file() && there.ino() == m.ino() && there.dev() == m.dev()).then(|| {
         trf(
-            "{why}: what was recorded is in {path}, unfinished; Kalango Cast's recovery finishes it (it looks in the recordings folder when the app opens)",
-            &[("why", why.to_string()), ("path", path.display().to_string())],
+            "{why}: what was recorded is in {path}, unfinished; finish it with: kalango-cast recover -- {quoted} (the app also does, when the file is in its recordings folder)",
+            // the name as shown, escaped; and as one inert shell word in the command the person may paste (a name with
+            // $(…), quotes, `;` or a newline never runs anything nor breaks the command onto a second line)
+            &[
+                ("why", why.to_string()),
+                ("path", cast_core::text::escape_unsafe(&path.display().to_string())),
+                ("quoted", cast_core::text::shell_quote(&path.to_string_lossy())),
+            ],
         )
     })
 }
@@ -413,10 +595,11 @@ fn finish_recording(
     clock: &MediaClock,
     mux_tx: &SyncSender<MuxMsg>,
     mux: Option<JoinHandle<Result<Summary, String>>>,
+    released: &AtomicBool,
 ) -> Result<Summary, String> {
     let end_ns = stop_time(pauses, clock);
     let _ = end_live(live, sound, mux_tx);
-    finish_at(mux_tx, end_ns, mux)
+    finish_at(mux_tx, end_ns, mux, released)
 }
 
 /// A keyframe every 2 s of media time, which is also the MP4 fragment length.
@@ -460,20 +643,37 @@ impl Capture {
 }
 
 pub struct Recorder {
+    /// What is asked of it while it runs (shared: the daemon asks it with no lock held).
+    view: Arc<View>,
+    /// A handle on the output file we opened (to remove it, by identity, when nothing was recorded).
+    output: Option<std::fs::File>,
+    mux_tx: SyncSender<MuxMsg>,
+    mux: Option<JoinHandle<Result<Summary, String>>>,
+    /// Where the file was opened when it replaces an old recording (until its first frame).
+    replacement: Option<PathBuf>,
+    /// Set when it stops ([`MuxExtras::released`]).
+    released: Arc<AtomicBool>,
+}
+
+/// A running recording as it is asked about while it runs: its status, a marker, a pause, a copy of its replay
+/// buffer. All of it from memory (never the disk nor a driver: docs/GRAVADOR-TEMPO.md item 6), and shared out of the
+/// recorder, so the daemon calls it with no lock of its own held (round 36).
+pub struct View {
     /// Set once the start is published: only then may a replacement take the old recording's place.
     placeable: Arc<AtomicBool>,
     options: RecordOptions,
     counters: Arc<Counters>,
     capture: Arc<Capture>,
-    /// A handle on the output file we opened (to remove it, by identity, when nothing was recorded).
-    output: Option<std::fs::File>,
-    mux_tx: SyncSender<MuxMsg>,
-    mux: Option<JoinHandle<Result<Summary, String>>>,
     info: EncoderInfo,
     size: (u32, u32),
     audio_tracks: u32,
+    /// What it captures: (the computer's sound, the microphone).
+    captures: (bool, bool),
     cpu_start: u64,
-    nvml: Option<Nvml>,
+    /// What a status says that is not in memory (the process's CPU time and memory, the GPU): read by a thread of its
+    /// own each second, so a status never touches the filesystem or a driver (it answers at once, whatever the disk
+    /// or the driver do: round 36).
+    sampled: Arc<Mutex<Sampled>>,
     error: Arc<Mutex<Option<String>>>,
     audio_error: Option<String>,
     markers: Arc<MarkerBook>,
@@ -481,10 +681,13 @@ pub struct Recorder {
     pauses: Arc<Pauses>,
     /// The names of the sound tracks (for the ISO files' paths).
     iso_names: Vec<String>,
-    /// Where the file was opened when it replaces an old recording (until its first frame).
-    replacement: Option<PathBuf>,
+    /// The replay buffer (with `replay_s`).
+    replay: Option<SharedReplay>,
+    /// The live, when on, and its sound tap (shared with the sound thread).
     live: Mutex<Option<crate::live::Live>>,
     live_sound: LiveSound,
+    /// The writer's queue, to hand it the live's tap (never waited on: [`hand_to_writer`]).
+    live_mux: SyncSender<MuxMsg>,
 }
 
 struct VideoState {
@@ -507,6 +710,9 @@ struct VideoState {
     pauses: Arc<Pauses>,
     /// Frames were left out (a pause): the next one starts with a keyframe.
     after_pause: bool,
+    /// The recording's rate: frames above it are left out (round 30), an early one held back to its place, so the last
+    /// state of a change goes in (round 31; docs/GRAVADOR-TEMPO.md).
+    rate: cast_core::rate::Rate,
 }
 
 impl VideoState {
@@ -529,7 +735,25 @@ impl VideoSink for VideoState {
             return;
         }
         let (mut w, mut h) = (f.width, f.height);
-        if let Some(c) = self.crop.and_then(|c| c.clipped(f.width, f.height)) {
+        if let Some(c) = self.crop {
+            // the area approved must be on the monitor: never the whole monitor instead
+            // wholly on it (a part of it is not what was asked), and big enough
+            let Some(c) = c
+                .clipped(f.width, f.height)
+                .filter(|k| *k == c && c.inside(f.width, f.height) && c.width >= cast_core::MIN_AREA_SIDE && c.height >= cast_core::MIN_AREA_SIDE)
+            else {
+                return self.fail(trf(
+                    "The area {w}×{h} at {x},{y} is not on the monitor ({mw}×{mh}): nothing is recorded",
+                    &[
+                        ("w", c.width.to_string()),
+                        ("h", c.height.to_string()),
+                        ("x", c.x.to_string()),
+                        ("y", c.y.to_string()),
+                        ("mw", f.width.to_string()),
+                        ("mh", f.height.to_string()),
+                    ],
+                ));
+            };
             (w, h) = (c.width, c.height);
         }
         let settings =
@@ -546,22 +770,34 @@ impl VideoSink for VideoState {
                 }
                 self.encoder = Some(enc);
             }
+            // an area the encoder cannot take (too small for it): said in words, never the driver's raw status
+            Err(e) if self.crop.is_some() && (e.0.contains("Dimension") || e.0.contains("NVENCSTATUS 8")) => self.fail(trf(
+                "The area {w}×{h} is too small for the encoder {encoder}: choose a larger area",
+                &[("w", settings.width.to_string()), ("h", settings.height.to_string()), ("encoder", self.kind.name().to_string())],
+            )),
             Err(e) => self.fail(e.0),
         }
     }
 
-    fn frame(&mut self, frame: &VideoFrame, received_ns: u64) {
+    fn frame(&mut self, frame: &VideoFrame, received_ns: u64) -> Option<u64> {
         if self.counters.failed.load(Ordering::Acquire) {
-            return;
+            return None;
         }
-        let Some(enc) = self.encoder.as_mut() else { return };
+        let enc = self.encoder.as_mut()?;
         // a paused recording leaves the frame out; the media time after a pause has the paused time taken off
         let Some(pts) = self.pauses.media_ns(&self.clock, received_ns) else {
             self.after_pause = true;
-            return;
+            return None;
         };
         if pts < 0 {
-            return;
+            return None;
+        }
+        // the recording's rate: a source sending more frames (a 30 fps one for a 10 fps recording) has the extra ones
+        // left out by their times, so the file has the rate it says (round 30: 299 frames in 10.5 s at "10 fps"); an
+        // early one is held back (its buffer kept) and handed again at its time unless a newer one comes: the last
+        // state of a change always goes in (round 31: a keystroke 10 ms after a frame never showed)
+        if let cast_core::rate::Offer::Hold { until } = self.rate.offer(pts as u64) {
+            return Some(received_ns.saturating_add(until.saturating_sub(pts as u64)));
         }
         if std::mem::take(&mut self.after_pause) {
             enc.force_keyframe();
@@ -577,15 +813,15 @@ impl VideoSink for VideoState {
             self.counters.encode_errors.fetch_add(1, Ordering::Relaxed);
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             if self.counters.encode_errors.load(Ordering::Relaxed) == 1 {
-                eprintln!("{}: {e}", tr("encode failed"));
+                eprintln!("{}", cast_core::text::humane(&format!("{}: {e}", tr("encode failed"))));
             }
             enc.force_keyframe();
-            return;
+            return None;
         }
         let t1 = monotonic_ns();
         Counters::add_max(&self.counters.encode_ns_sum, &self.counters.encode_ns_max, t1 - t0);
         if self.out.data.is_empty() {
-            return;
+            return None;
         }
         let mut sample = self.pool.get();
         let key = avc::annexb_to_sample(self.codec, &self.out.data, &mut sample) || self.out.keyframe;
@@ -603,6 +839,7 @@ impl VideoSink for VideoState {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             self.last_key_pts = None;
         }
+        None
     }
 
     fn skipped(&mut self) {
@@ -752,22 +989,71 @@ fn fail_mux(
         slot.get_or_insert_with(|| e.clone());
     }
     failure.get_or_insert(e.clone());
-    *writer = None;
-    // the person is told now, not when they stop (the daemon also stops the capture)
+    // the person is told now, not when they stop (the daemon also stops the capture), before anything of the writer
+    // goes: nothing here waits for the disk (round 32: told 4 s late, never with a stuck disk)
     notify(e);
+    // given up: what its publisher was given goes on alone, never waited for (`cast_mux::Writer`'s publisher)
+    drop(writer.take());
+}
+
+/// A start whose file is open ([`Recorder::prepare`]) and whose slow part ([`Starting::start`]) is still to come.
+pub struct Starting {
+    options: RecordOptions,
+    file: std::fs::File,
+    /// The hidden replacement's path, when this start replaces a recording.
+    tmp: Option<PathBuf>,
+    ours: Option<std::fs::File>,
+    /// What this start opened: the new file, or the hidden replacement.
+    path: PathBuf,
+}
+
+impl Starting {
+    /// The slow part of the start: the encoder, the compositor, the capture. A panic in it (an encoder, a driver) is an
+    /// error of the environment, and nothing is left behind.
+    pub fn start(self, notify: FailNotify) -> Result<Recorder, StartError> {
+        let Starting { options, file, tmp, ours, path } = self;
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Recorder::start_with_file(options, file, notify, ours.as_ref(), tmp)))
+            .unwrap_or_else(|p| Err(format!("{}: {}", tr("The start failed unexpectedly"), cast_capture::guard::panic_text(&*p))));
+        started.map_err(StartError::environment).inspect_err(|_| {
+            // nothing was recorded: do not leave an empty file behind (ours, by identity: never another file of that name)
+            if let Some(f) = &ours {
+                cast_mux::remove_if_ours_and_unrecorded(f, &path);
+            }
+        })
+    }
+
+    /// Undoes what this start opened (the new file, or the hidden replacement; the old recording is never touched), by
+    /// identity: never another file of that name. For a start abandoned while its slow part is still under way.
+    pub fn undoer(&self) -> impl FnOnce() + Send + 'static {
+        let (ours, path) = (self.ours.as_ref().and_then(|f| f.try_clone().ok()), self.path.clone());
+        move || {
+            if let Some(f) = ours {
+                cast_mux::remove_if_ours(&f, &path);
+            }
+        }
+    }
 }
 
 /// What the writer does besides the recording: the replay buffer, the ISO sound files, and the old recording the new
 /// one replaces once it has frames (temporary path, final path).
 #[derive(Default)]
 struct MuxExtras {
-    replay: Option<crate::replay::Ring>,
+    replay: Option<SharedReplay>,
     iso_paths: Vec<PathBuf>,
     swap: Option<(PathBuf, PathBuf)>,
     markers: Option<Arc<MarkerBook>>,
     /// The replacement may take the old recording's place only once this is set: the start was published (a start
     /// still under way can be cancelled, and then the old one stays). None: at once.
     placeable: Option<Arc<AtomicBool>>,
+    /// The media time now (None while paused): when nothing comes for a moment the writer is told the time goes on
+    /// ([`Writer::tick`]: a still screen without sound still reaches the disk).
+    media_now: Option<MediaNow>,
+    /// Set when the recording stops: its writers (the file, the ISO files) are told, so that from then on, held in a
+    /// sync by their disk while the file is finished, they count in that disk's limit (`cast_mux::Writer::released_by`).
+    released: Option<Arc<AtomicBool>>,
+    /// Test seam: called with each ISO writer as it opens.
+    #[cfg(test)]
+    on_iso: Option<OnWriter>,
     /// Test seam: the writer fails after this many frames (a disk that fills up).
     #[cfg(test)]
     fail_after_frames: Option<u32>,
@@ -775,6 +1061,98 @@ struct MuxExtras {
     #[cfg(test)]
     fail_after_packets: Option<u32>,
 }
+
+/// Test seam: what is done with a writer as it opens.
+#[cfg(test)]
+type OnWriter = Arc<dyn Fn(&Writer) + Send + Sync>;
+
+/// What a status says that is not in memory, read each second by a thread of its own ([`View::status`] is all memory:
+/// it never touches the filesystem nor a driver, round 36).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Sampled {
+    cpu_ns: u64,
+    rss_mb: f64,
+    gpu: Option<u32>,
+    encoder: Option<u32>,
+}
+
+impl Sampled {
+    /// Read now, and then each second by a thread that ends with the recording (when nothing holds them any more).
+    fn started() -> Arc<Mutex<Sampled>> {
+        let read = |nvml: Option<&Nvml>| {
+            let (gpu, encoder) = nvml.map(Nvml::sample).unwrap_or((None, None));
+            Sampled { cpu_ns: stats::cpu_time_ns(), rss_mb: stats::rss_mb(), gpu, encoder }
+        };
+        let shared = Arc::new(Mutex::new(read(None)));
+        let weak = Arc::downgrade(&shared);
+        let _ = std::thread::Builder::new().name("cast-sample".into()).spawn(move || {
+            let nvml = Nvml::open();
+            while let Some(s) = weak.upgrade() {
+                let now = read(nvml.as_ref());
+                *lock(&s) = now;
+                drop(s);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+        shared
+    }
+}
+
+/// The replay buffer: the mux fills it, a clip copies it. It lives in memory, shared: a copy never waits for the mux,
+/// which may be held by its disk (round 35: a clip asked on a stuck disk waited 5 s for the mux under the daemon's
+/// lock, and then said, falsely, that the buffer was empty). The file's configuration is there once its video track is
+/// known.
+pub(crate) struct Replay {
+    ring: crate::replay::Ring,
+    config: Option<cast_mux::Config>,
+}
+
+pub(crate) type SharedReplay = Arc<Mutex<Replay>>;
+
+impl Replay {
+    pub(crate) fn shared(ring: crate::replay::Ring) -> SharedReplay {
+        Arc::new(Mutex::new(Replay { ring, config: None }))
+    }
+}
+
+/// The media time now, None while paused.
+type MediaNow = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// The media time of a recording now (its clock, its pauses taken off; None while paused): what the mux tells the
+/// writer when nothing comes ([`Writer::tick`]).
+fn recording_media_now(clock: MediaClock, pauses: Arc<Pauses>) -> MediaNow {
+    Arc::new(move || pauses.media_ns(&clock, monotonic_ns()).and_then(|n| u64::try_from(n).ok()))
+}
+
+/// What a recording's mux is given besides its file and channels.
+fn recording_extras(
+    replay: Option<SharedReplay>,
+    iso_paths: Vec<PathBuf>,
+    swap: Option<(PathBuf, PathBuf)>,
+    markers: Arc<MarkerBook>,
+    placeable: Arc<AtomicBool>,
+    media_now: MediaNow,
+    released: Arc<AtomicBool>,
+) -> MuxExtras {
+    MuxExtras {
+        replay,
+        iso_paths,
+        swap,
+        markers: Some(markers),
+        placeable: Some(placeable),
+        media_now: Some(media_now),
+        released: Some(released),
+        #[cfg(test)]
+        on_iso: None,
+        #[cfg(test)]
+        fail_after_frames: None,
+        #[cfg(test)]
+        fail_after_packets: None,
+    }
+}
+
+/// How long the mux waits for something before telling the writer the time goes on.
+const MUX_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn mux_thread(
     open: Opener,
@@ -791,7 +1169,14 @@ fn mux_thread(
     let (fail_after, mut frames_in) = (extras.fail_after_frames, 0u32);
     #[cfg(test)]
     let (fail_after_packets, mut packets_in) = (extras.fail_after_packets, 0u32);
-    let MuxExtras { mut replay, iso_paths, mut swap, markers, placeable, .. } = extras;
+    #[cfg(test)]
+    let on_iso = extras.on_iso.clone();
+    let MuxExtras { replay, iso_paths, mut swap, markers, placeable, media_now, released, .. } = extras;
+    let release = |w: &Writer| {
+        if let Some(r) = &released {
+            w.released_by(r.clone());
+        }
+    };
     let may_place = || placeable.as_ref().is_none_or(|p| p.load(Ordering::Acquire));
     let markers = markers.as_deref();
     // sound reached the file (a recording whose encoder lost every frame still has its sound)
@@ -804,8 +1189,6 @@ fn mux_thread(
     // ISO files that replace old ones (temporary, final), put in place with the main file
     let mut iso_swaps: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut open = Some(open);
-    // the file's configuration, for the replay clips
-    let mut file_config: Option<cast_mux::Config> = None;
     let mut writer: Option<Writer> = None;
     let mut failure: Option<String> = None;
     // audio that comes before the video track is known (the encoder opens on the first format)
@@ -813,8 +1196,28 @@ fn mux_thread(
     let mut fragments_seen = 0;
     let mut discard = false;
     let mut live: Option<LiveTap> = None;
+    // the video track, once known (a live started later gets its header from it)
+    let mut video_track: Option<VideoTrack> = None;
     // After a failure the loop keeps draining, so the capture side never blocks and buffers keep cycling.
-    for msg in rx {
+    loop {
+        let msg = match rx.recv_timeout(MUX_TICK) {
+            Ok(m) => m,
+            // nothing came for a moment, nothing is waiting: the time goes on for the writer. Only then: never before a
+            // message waiting in the queue (the mux behind a slow disk is no still screen: round 31)
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let (Some(w), Some(now), None) = (writer.as_mut(), media_now.as_ref().and_then(|f| f()), failure.as_ref()) {
+                    if let Err(e) = w.tick(now) {
+                        fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify);
+                    }
+                }
+                // (fragments are published off this thread: the first one with video may have reached the disk since)
+                if writer.as_ref().is_some_and(|w| w.video_fragments() > 0) && may_place() {
+                    put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if failure.is_some() {
             match msg {
                 MuxMsg::Finish => break,
@@ -830,16 +1233,13 @@ fn mux_thread(
                     let _ = recycle_audio.try_send(data);
                 }
                 MuxMsg::Start(_) | MuxMsg::Live(_) => {}
-                MuxMsg::Replay(reply) => {
-                    let _ = reply.send(None);
-                }
             }
             continue;
         }
         match msg {
             MuxMsg::Live(tap) => {
                 live = tap;
-                if let (Some(t), Some(v)) = (&live, file_config.as_ref().and_then(|c| c.video.as_ref())) {
+                if let (Some(t), Some(v)) = (&live, video_track.as_ref()) {
                     t.header(v);
                 }
             }
@@ -847,8 +1247,12 @@ fn mux_thread(
                 if let Some(t) = &live {
                     t.header(&video);
                 }
+                video_track = Some(video.clone());
                 let config = cast_mux::Config { video: Some(video), audio: audio.clone(), fragment_ns: KEYFRAME_NS, sync: true };
-                file_config = Some(config.clone());
+                // (for the replay clips: written at once, no sync of each fragment)
+                if let Some(r) = &replay {
+                    lock(r).config = Some(cast_mux::Config { sync: false, ..config.clone() });
+                }
                 for (i, p) in iso_paths.iter().enumerate() {
                     let Some(track) = audio.get(i) else { break };
                     let c = cast_mux::Config { video: None, audio: vec![track.clone()], fragment_ns: KEYFRAME_NS, sync: true };
@@ -870,7 +1274,14 @@ fn mux_thread(
                         Writer::create(p, &c, false).inspect(|_| iso_created.push(p.clone()))
                     };
                     iso.push(match opened {
-                        Ok(w) => Some(w),
+                        Ok(w) => {
+                            release(&w);
+                            #[cfg(test)]
+                            if let Some(f) = &on_iso {
+                                f(&w);
+                            }
+                            Some(w)
+                        }
                         Err(e) => {
                             note_iso_error(&error, &counters, format!("{}: {e}", p.display()));
                             None
@@ -880,11 +1291,26 @@ fn mux_thread(
                 let Some(open) = open.take() else { continue };
                 match open(&config) {
                     Ok(mut w) => {
+                        release(&w);
                         let mut result = Ok(());
                         for (track, data, pts) in early.drain(..) {
                             if result.is_ok() {
                                 result = w.write_audio(track, &data, pts, FRAME_SAMPLES as u32);
                                 wrote_audio |= result.is_ok();
+                            }
+                            // where any other sound goes: its ISO file and the replay too (round 34: sound that came
+                            // before the encoder opened went to the main file only, and the ISO file started up to
+                            // half a second later)
+                            if let Some(slot) = iso.get_mut(track) {
+                                if let Some(iw) = slot.as_mut() {
+                                    if let Err(e) = iw.write_audio(0, &data, pts, FRAME_SAMPLES as u32) {
+                                        note_iso_error(&error, &counters, e.to_string());
+                                        *slot = None;
+                                    }
+                                }
+                            }
+                            if let Some(r) = &replay {
+                                lock(r).ring.push_audio(track, &data, pts);
                             }
                             let _ = recycle_audio.try_send(data);
                         }
@@ -924,9 +1350,10 @@ fn mux_thread(
                         }
                         Err(e) => fail_mux(e.to_string(), &mut failure, &error, &counters, &mut writer, &*notify),
                     }
-                    if let Some(ring) = replay.as_mut() {
-                        ring.push_video(&data, pts_ns, key);
-                        counters.replay_ms.store((ring.held_s() * 1000.0) as u64, Ordering::Relaxed);
+                    if let Some(r) = &replay {
+                        let mut r = lock(r);
+                        r.ring.push_video(&data, pts_ns, key);
+                        counters.replay_ms.store((r.ring.held_s() * 1000.0) as u64, Ordering::Relaxed);
                     }
                 }
                 if let Some(t) = &live {
@@ -957,8 +1384,8 @@ fn mux_thread(
                             fail_mux("injected write failure".into(), &mut failure, &error, &counters, &mut writer, &*notify);
                         }
                     }
-                    if let Some(ring) = replay.as_mut() {
-                        ring.push_audio(track, &data, pts_ns);
+                    if let Some(r) = &replay {
+                        lock(r).ring.push_audio(track, &data, pts_ns);
                     }
                     if let Some(slot) = iso.get_mut(track) {
                         if let Some(w) = slot.as_mut() {
@@ -977,13 +1404,6 @@ fn mux_thread(
                     let _ = recycle_audio.try_send(data);
                 }
             },
-            MuxMsg::Replay(reply) => {
-                let snap = match (&replay, &file_config) {
-                    (Some(ring), Some(c)) => Some((cast_mux::Config { sync: false, ..c.clone() }, ring.snapshot())),
-                    _ => None,
-                };
-                let _ = reply.send(snap);
-            }
             MuxMsg::EndAt(ns) => {
                 if let Some(w) = writer.as_mut() {
                     w.end_at(ns);
@@ -1018,6 +1438,13 @@ fn mux_thread(
             note_iso_error(&error, &counters, e.to_string());
         }
     }
+    // (the markers' last list on disk with the file; and once more after it takes its place, below)
+    let flush_markers = || {
+        if let Some(m) = markers {
+            m.flush();
+        }
+    };
+    flush_markers();
     let finished = match (failure, writer) {
         (Some(e), _) => Err(e),
         (None, Some(w)) => w.finish().map_err(|e| {
@@ -1031,6 +1458,7 @@ fn mux_thread(
     if finished.is_ok() && !(replacing && !wrote_frame) && (!replacing || may_place()) {
         // a short recording that ended before its first fragment: finished (on disk) now, so it takes the old one's place now
         put_in_place(&mut swap, &mut iso_swaps, &counters.replace_warning, markers);
+        flush_markers();
         return finished;
     }
     // a replacement not in place (sound but no picture, or the writer failed, a full disk): the old recording and its
@@ -1063,7 +1491,7 @@ fn mux_thread(
 
 /// What a failed replacement says: the reason, the files that play, and the ones with only unfinished data (a torn
 /// fragment, nothing a player can show yet), each said as it is.
-fn kept_message(why: String, kept: &[PathBuf]) -> String {
+pub(crate) fn kept_message(why: String, kept: &[PathBuf]) -> String {
     if kept.is_empty() {
         return why;
     }
@@ -1102,7 +1530,7 @@ fn keep_or_remove(tmp: &std::path::Path, beside: &std::path::Path, label: &str) 
 /// Gives the hidden file `tmp` a visible name of its own next to `beside` (`<name> · <label>.mp4`, `… (2)`…), never over
 /// another file: a hard link to the free name, then the hidden one goes; where hard links are not possible (vfat,
 /// exfat), a rename that refuses to replace (RENAME_NOREPLACE). Returns where it is.
-fn keep_beside(tmp: &std::path::Path, beside: &std::path::Path, label: &str) -> Option<PathBuf> {
+pub(crate) fn keep_beside(tmp: &std::path::Path, beside: &std::path::Path, label: &str) -> Option<PathBuf> {
     keep_beside_with(tmp, beside, label, |a, b| std::fs::hard_link(a, b))
 }
 
@@ -1194,7 +1622,7 @@ fn note_replace_error(error: &Mutex<Option<String>>, at: &std::path::Path, e: &s
 
 /// An ISO sound file that could not be written: said in the status (the recording itself goes on).
 fn note_iso_error(_error: &Mutex<Option<String>>, counters: &Counters, why: String) {
-    eprintln!("{}: {why}", tr("ISO sound track"));
+    eprintln!("{}", cast_core::text::humane(&format!("{}: {why}", tr("ISO sound track"))));
     {
         let mut slot = lock(&counters.iso_error);
         slot.get_or_insert(why);
@@ -1223,6 +1651,13 @@ impl Recorder {
 
     /// Like [`Recorder::start`]; `notify` is called when the recording fails later (a full disk).
     pub fn start_notify(options: RecordOptions, notify: FailNotify) -> Result<Recorder, StartError> {
+        Self::prepare(options)?.start(notify)
+    }
+
+    /// The quick first part of a start: the checks and the file opened (see below). The slow rest (the encoder, the
+    /// compositor, which may never answer) is [`Starting::start`], on any thread; what this opened can be undone meanwhile
+    /// from another one ([`Starting::undoer`]): the command line cancels a start stuck on the compositor at once.
+    pub fn prepare(options: RecordOptions) -> Result<Starting, StartError> {
         if !options.path.is_absolute() {
             return Err(StartError::request(tr("The path must be absolute")));
         }
@@ -1256,15 +1691,7 @@ impl Recorder {
             cast_core::markers::forget(&options.path);
         }
         let ours = file.try_clone().ok();
-        // a panic in the start (an encoder, a driver) is an error of the environment, and nothing is left behind
-        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::start_with_file(options, file, notify, ours.as_ref(), tmp)))
-            .unwrap_or_else(|p| Err(format!("{}: {}", tr("The start failed unexpectedly"), cast_capture::guard::panic_text(&*p))));
-        started.map_err(StartError::environment).inspect_err(|_| {
-            // nothing was recorded: do not leave an empty file behind (ours, by identity: never another file of that name)
-            if let Some(f) = &ours {
-                cast_mux::remove_if_ours_and_unrecorded(f, &path);
-            }
-        })
+        Ok(Starting { options, file, tmp, ours, path })
     }
 
     fn start_with_file(
@@ -1292,7 +1719,7 @@ impl Recorder {
         .map_err(|e| e.0)?;
 
         let clock = MediaClock::starting_now();
-        let pauses = Arc::new(Pauses::default());
+        let pauses = watched_pauses();
         let counters = Arc::new(Counters::default());
         counters.started_ns.store(clock.origin_ns(), Ordering::Relaxed);
         let error = Arc::new(Mutex::new(None));
@@ -1318,10 +1745,11 @@ impl Recorder {
         let swap = replacement.clone().map(|tmp| (tmp, options.path.clone()));
         let (mux_tx, mux_rx) = mpsc::sync_channel::<MuxMsg>(512);
         // the replay buffer, sized from the window and the bitrate (allocated once, here)
-        let ring = (options.replay_s > 0).then(|| {
+        let replay = (options.replay_s > 0).then(|| {
             let kbps = if options.bitrate_kbps > 0 { options.bitrate_kbps } else { 12_000 };
-            crate::replay::Ring::new(options.replay_s, crate::replay::Ring::bytes_for(options.replay_s, kbps))
+            Replay::shared(crate::replay::Ring::new(options.replay_s, crate::replay::Ring::bytes_for(options.replay_s, kbps)))
         });
+        let ring = replay.clone();
         let (video_pool, recycle_video) = Pool::new(256 << 10);
         let (audio_pool, recycle_audio) = Pool::new(2 << 10);
         let c2 = counters.clone();
@@ -1329,8 +1757,11 @@ impl Recorder {
         let mux_notify = notify.clone();
         let vnotify = notify.clone();
         let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let media_now = recording_media_now(clock, pauses.clone());
         let placeable = closed_gate();
         let p2 = placeable.clone();
+        let released = Arc::new(AtomicBool::new(false));
+        let r2 = released.clone();
         let mux = std::thread::Builder::new()
             .name("cast-mux".into())
             .spawn(move || {
@@ -1345,17 +1776,7 @@ impl Recorder {
                         c2,
                         e2,
                         n3.clone(),
-                        MuxExtras {
-                            replay: ring,
-                            iso_paths,
-                            swap,
-                            markers: Some(mux_markers),
-                            placeable: Some(p2),
-                            #[cfg(test)]
-                            fail_after_frames: None,
-                            #[cfg(test)]
-                            fail_after_packets: None,
-                        },
+                        recording_extras(ring, iso_paths, swap, mux_markers, p2, media_now, r2),
                     )
                 }))
                 .unwrap_or_else(|p| {
@@ -1396,6 +1817,7 @@ impl Recorder {
                 last_key_pts: None,
                 pauses: vpauses,
                 after_pause: false,
+                rate: cast_core::rate::Rate::new(options.fps),
             };
             Ok((Box::new(st) as Box<dyn VideoSink>, modifiers))
         })
@@ -1435,41 +1857,117 @@ impl Recorder {
             };
             let (audio, why) = audio_outcome(AudioCapture::start(targets.iter().map(|(t, _)| t.clone()).collect(), Box::new(state)));
             if let Some(why) = &why {
-                eprintln!("{why}");
+                eprintln!("{}", cast_core::text::humane(why));
             }
             (audio, why)
         };
-        Ok(Recorder {
+        let view = Arc::new(View {
             audio_tracks: if audio.is_some() { targets.len() as u32 } else { 0 },
             placeable,
+            replay,
+            captures: captures_of(&targets, audio.is_some()),
             options,
             counters,
-            output: ours.and_then(|f| f.try_clone().ok()),
             capture: Arc::new(Capture {
                 video: Mutex::new(Some(video)),
                 audio: Mutex::new(audio),
                 stream: Mutex::new(stream),
                 halted: std::sync::atomic::AtomicBool::new(false),
             }),
-            mux_tx,
-            mux: Some(mux),
             info,
             size: (w, h),
             cpu_start: stats::cpu_time_ns(),
-            nvml: Nvml::open(),
+            sampled: Sampled::started(),
             error,
             audio_error,
             markers,
             clock,
             pauses,
             iso_names: targets.iter().map(|(_, n)| tr(n).to_string()).collect(),
-            replacement,
             live: Mutex::new(None),
             live_sound,
-        })
+            live_mux: mux_tx.clone(),
+        });
+        Ok(Recorder { view, released, output: ours.and_then(|f| f.try_clone().ok()), mux_tx, mux: Some(mux), replacement })
     }
 
+    /// What is asked of it while it runs, shared ([`View`]).
+    pub fn view(&self) -> Arc<View> {
+        self.view.clone()
+    }
+
+    pub fn pause(&self) -> Result<(), String> {
+        self.view.pause()
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        self.view.resume()
+    }
+
+    pub fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+        self.view.replay_snapshot()
+    }
+
+    pub fn mark(&self, label: &str, at_s: Option<f64>) -> Result<(cast_core::markers::Marker, crate::rpc::Saving), String> {
+        self.view.mark(label, at_s)
+    }
+
+    pub fn status(&self) -> Status {
+        self.view.status()
+    }
+
+    /// The capture side, to stop it from another thread (a recording that failed) without touching the recorder.
+    pub fn capture(&self) -> Arc<Capture> {
+        self.view.capture.clone()
+    }
+
+    /// Ends a start that was cancelled: the capture halts, its live ends, and nothing it recorded is kept, never put in
+    /// the old recording's place; what it created (the new file, its ISO files, a hidden replacement) goes.
+    pub fn cancel(mut self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.view.capture.halt();
+        undo_writer(&self.view.live, &self.view.live_sound, &self.mux_tx, self.mux.take());
+        if let Some(f) = &self.output {
+            undo_files(f, &self.view.options.path, self.replacement.as_deref());
+        }
+    }
+
+    /// The start is the person's now (published as running): a replacement may take the old recording's place.
+    pub fn publish(&self) {
+        self.view.publish()
+    }
+
+    /// Stops capturing (and the live), writes the last fragment and the index; returns what the file holds.
+    pub fn stop(mut self) -> Result<(Summary, Status), String> {
+        self.view.capture.halt();
+        // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
+        let v = &self.view;
+        let summary = finish_recording(&v.live, &v.live_sound, &v.pauses, &v.clock, &self.mux_tx, self.mux.take(), &self.released);
+        // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
+        let status = Status { recording: false, ..self.status() };
+        if summary.is_err() {
+            // nothing usable was written: the file we opened, empty or with our header only, does not stay behind
+            // (where it was opened, or where it went), and an old recording it was to replace is still there
+            if let Some(f) = &self.output {
+                if let Some(tmp) = &self.replacement {
+                    cast_mux::remove_if_ours_and_unrecorded(f, tmp);
+                }
+                cast_mux::remove_if_ours_and_unrecorded(f, &self.view.options.path);
+                // what was recorded is at its name but not finished (a full disk after it took its place): said so
+                if let Err(why) = &summary {
+                    if let Some(said) = unfinished_at_its_name(why, f, &self.view.options.path) {
+                        return Err(said);
+                    }
+                }
+            }
+        }
+        Ok((summary?, status))
+    }
+}
+
+impl View {
     /// Starts the live: what is recorded also goes to `dests` (RTMP), as it is made. H.264 only (what RTMP carries).
+    /// Never waits (the writer is handed the tap without waiting; the destinations connect on threads of their own).
     pub fn live_start(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
         if self.options.codec != VideoCodec::H264 {
             return Err(tr("The live needs a recording in H.264").into());
@@ -1483,8 +1981,8 @@ impl Recorder {
         let live = crate::live::Live::start(dests, self.audio_tracks as usize, recycle_video.clone(), recycle_sound.clone())?;
         *lock(&self.live_sound) = Some(LiveSoundTap { tx: live.tap(), pool: sound_pool, recycle: recycle_sound });
         let tap = LiveTap { tx: live.tap(), pool: video_pool, recycle: recycle_video, fps: self.options.fps, kbps: self.options.bitrate_kbps };
-        // never a wait on the writer here (the daemon's lock is held): a writer that is behind says try again
-        if let Err(e) = hand_to_writer(&self.mux_tx, MuxMsg::Live(Some(tap))) {
+        // never a wait on the writer here: a writer that is behind says try again
+        if let Err(e) = hand_to_writer(&self.live_mux, MuxMsg::Live(Some(tap))) {
             *lock(&self.live_sound) = None;
             live.stop();
             return Err(e);
@@ -1495,7 +1993,7 @@ impl Recorder {
 
     /// Ends the live (the recording goes on); what each destination did.
     pub fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
-        end_live(&self.live, &self.live_sound, &self.mux_tx).ok_or_else(|| tr("The live is not on").to_string())
+        end_live(&self.live, &self.live_sound, &self.live_mux).ok_or_else(|| tr("The live is not on").to_string())
     }
 
     pub fn live_status(&self) -> Vec<crate::live::DestStatus> {
@@ -1524,36 +2022,23 @@ impl Recorder {
         if self.options.replay_s == 0 {
             return Err(tr("This recording has no replay buffer").into());
         }
-        let (tx, rx) = mpsc::channel();
-        let mut msg = Some(MuxMsg::Replay(tx));
-        // the queue may be full for a moment: a few short tries, never blocking the caller for long
-        for _ in 0..50 {
-            match self.mux_tx.try_send(msg.take().expect("message")) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(m)) => {
-                    msg = Some(m);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => return Err(tr("The recording has ended").into()),
+        // copied from memory, whatever the mux is doing (held by its disk, even): never waits for it (round 35)
+        let (config, samples) = match &self.replay {
+            Some(r) => {
+                let r = lock(r);
+                (r.config.clone(), r.ring.snapshot())
             }
-        }
-        if msg.is_some() {
-            return Err(tr("The recording is busy: try again").into());
-        }
-        let (config, samples) =
-            rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten().ok_or_else(|| tr("The replay buffer is empty").to_string())?;
-        if samples.is_empty() {
+            None => (None, Vec::new()),
+        };
+        // (truly empty: no picture yet, or nothing kept)
+        let Some(config) = config.filter(|_| !samples.is_empty()) else {
             return Err(tr("The replay buffer is empty").into());
-        }
+        };
         let stem = self.options.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        // its name, from memory only (never the disk: round 36); the clip's thread makes it, exclusively, with a number
+        // after it if that name is taken
         let at = cast_core::markers::clock(self.media_s()).replace(':', "-");
-        let mut path = self.options.path.with_file_name(format!("{stem} · replay {at}.mp4"));
-        let mut n = 2;
-        while path.exists() {
-            path = self.options.path.with_file_name(format!("{stem} · replay {at} ({n}).mp4"));
-            n += 1;
-        }
-        Ok((config, samples, path))
+        Ok((config, samples, self.options.path.with_file_name(format!("{stem} · replay {at}.mp4"))))
     }
 
     /// Seconds of media so far (pauses excluded).
@@ -1562,20 +2047,29 @@ impl Recorder {
     }
 
     /// Marks this moment (media time), or an earlier one (`at_s`: where the Director heard a new subject start), with
-    /// `label`; the markers file next to the recording is written again.
-    pub fn mark(&self, label: &str, at_s: Option<f64>) -> Result<cast_core::markers::Marker, String> {
+    /// `label`: the marker (in memory at once) and what saves it, the markers file next to the recording written again
+    /// ([`crate::rpc::Saving`]).
+    pub fn mark(&self, label: &str, at_s: Option<f64>) -> Result<(cast_core::markers::Marker, crate::rpc::Saving), String> {
         use cast_core::markers::Marker;
         let at_s = mark_moment(self.media_s(), at_s)?;
         let m = Marker { at_s, label: label.to_string() };
         // the markers carry the recording's identity (its inode): an old recording's markers, left at the same name,
         // are not shown as this one's; a replacement's are written once it is in place
-        self.markers.add(m.clone())?;
-        Ok(m)
+        let generation = self.markers.push(m.clone())?;
+        let book = self.markers.clone();
+        Ok((m, Box::new(move || generation.map_or(Ok(()), |g| book.save(g)))))
     }
 
-    /// Takes back a marker (the Director's undo).
-    pub fn unmark(&self, at_s: f64, label: &str) -> Result<bool, String> {
-        self.markers.remove(at_s, label)
+    /// Takes back a marker (the Director's undo): whether there was one, and what saves the markers file without it
+    /// ([`crate::rpc::Saving`]).
+    pub fn unmark(&self, at_s: f64, label: &str) -> (bool, crate::rpc::Saving) {
+        match self.markers.take_back(at_s, label) {
+            None => (false, Box::new(|| Ok(()))),
+            Some(generation) => {
+                let book = self.markers.clone();
+                (true, Box::new(move || generation.map_or(Ok(()), |g| book.save(g))))
+            }
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -1585,7 +2079,7 @@ impl Recorder {
         // the recording's length: media time, the pauses left out
         let elapsed = self.media_s().max(1e-3);
         let disk_n = c.disk_samples.load(Ordering::Relaxed).max(1);
-        let (gpu, enc) = self.nvml.as_ref().map(|n| n.sample()).unwrap_or((None, None));
+        let sampled = *lock(&self.sampled);
         Status {
             recording: !self.capture.halted.load(Ordering::Acquire) && !c.failed.load(Ordering::Acquire),
             path: self.options.path.display().to_string(),
@@ -1603,6 +2097,8 @@ impl Recorder {
             audio_dropped: c.audio_dropped.load(Ordering::Relaxed),
             bitrate_kbps: (c.video_bytes.load(Ordering::Relaxed) + c.audio_bytes.load(Ordering::Relaxed)) as f64 * 8.0 / elapsed / 1000.0,
             audio_tracks: self.audio_tracks,
+            captures_desktop: self.captures.0,
+            captures_mic: self.captures.1,
             audio_packets: c.audio_packets.load(Ordering::Relaxed),
             audio_corrections: c.audio_corrections.load(Ordering::Relaxed),
             encode_ms_avg: c.encode_ns_sum.load(Ordering::Relaxed) as f64 / frames.max(1) as f64 / 1e6,
@@ -1611,10 +2107,10 @@ impl Recorder {
             latency_ms_max: c.disk_ns_max.load(Ordering::Relaxed) as f64 / 1e6,
             fragments: c.fragments.load(Ordering::Relaxed),
             // the process's CPU over the wall-clock time (a pause still spends time)
-            cpu_percent: (stats::cpu_time_ns().saturating_sub(self.cpu_start)) as f64 / 1e9 / stats::now_s(started).max(1e-3) * 100.0,
-            rss_mb: stats::rss_mb(),
-            gpu_percent: gpu,
-            gpu_encoder_percent: enc,
+            cpu_percent: (sampled.cpu_ns.saturating_sub(self.cpu_start)) as f64 / 1e9 / stats::now_s(started).max(1e-3) * 100.0,
+            rss_mb: sampled.rss_mb,
+            gpu_percent: sampled.gpu,
+            gpu_encoder_percent: sampled.encoder,
             error: lock(&self.error).clone(),
             audio_error: self.audio_error.clone(),
             origin_ns: started,
@@ -1631,50 +2127,14 @@ impl Recorder {
         }
     }
 
-    /// The capture side, to stop it from another thread (a recording that failed) without touching the recorder.
-    pub fn capture(&self) -> Arc<Capture> {
-        self.capture.clone()
-    }
-
-    /// Stops capturing, writes the last fragment and the index; returns what the file holds.
-    /// Ends a start that was cancelled: the capture halts and nothing it recorded is kept, never put in the old
-    /// recording's place; what it created (the new file, its ISO files, a hidden replacement) goes.
-    pub fn cancel(mut self) {
-        self.capture.halt();
-        undo_writer(&self.live, &self.live_sound, &self.mux_tx, self.mux.take());
-        if let Some(f) = &self.output {
-            undo_files(f, &self.options.path, self.replacement.as_deref());
-        }
-    }
-
     /// The start is the person's now (published as running): a replacement may take the old recording's place.
     pub fn publish(&self) {
         self.placeable.store(true, Ordering::Release);
     }
 
-    pub fn stop(mut self) -> Result<(Summary, Status), String> {
-        self.capture.halt();
-        // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
-        let summary = finish_recording(&self.live, &self.live_sound, &self.pauses, &self.clock, &self.mux_tx, self.mux.take());
-        // read after the writer finished: what it said (a replacement that could not take the old one's place) is in it
-        let status = Status { recording: false, ..self.status() };
-        if summary.is_err() {
-            // nothing usable was written: the file we opened, empty or with our header only, does not stay behind
-            // (where it was opened, or where it went), and an old recording it was to replace is still there
-            if let Some(f) = &self.output {
-                if let Some(tmp) = &self.replacement {
-                    cast_mux::remove_if_ours_and_unrecorded(f, tmp);
-                }
-                cast_mux::remove_if_ours_and_unrecorded(f, &self.options.path);
-                // what was recorded is at its name but not finished (a full disk after it took its place): said so
-                if let Err(why) = &summary {
-                    if let Some(said) = unfinished_at_its_name(why, f, &self.options.path) {
-                        return Err(said);
-                    }
-                }
-            }
-        }
-        Ok((summary?, status))
+    /// The flag [`View::publish`] sets (the daemon sets it with its lock held: a flag, not a call).
+    pub fn placeable(&self) -> Arc<AtomicBool> {
+        self.placeable.clone()
     }
 }
 
@@ -1758,8 +2218,94 @@ mod tests {
             last_key_pts: None,
             pauses,
             after_pause: false,
+            rate: cast_core::rate::Rate::new(30),
         };
         (st, rx)
+    }
+
+    /// A recording's pauses are watched from the start: the process is seen running every moment (so a freeze is
+    /// time taken off), and the watch ends with the recording.
+    #[test]
+    fn a_recordings_pauses_are_watched() {
+        let p = watched_pauses();
+        let first = p.last_seen().expect("seen at once");
+        std::thread::sleep(RUN_TICK * 3);
+        assert!(p.last_seen().unwrap() > first, "seen again while it runs");
+        let weak = Arc::downgrade(&p);
+        drop(p);
+        std::thread::sleep(RUN_TICK * 2);
+        assert!(weak.upgrade().is_none(), "the watch holds nothing of it");
+    }
+
+    /// The stop sees a freeze just before it (SIGSTOP, then SIGTERM: the watch had no moment to look): the frozen time is
+    /// not in the recording's length.
+    #[test]
+    fn the_stop_does_not_count_a_freeze_just_before_it() {
+        let now = monotonic_ns();
+        let clock = MediaClock::with_origin(now - 50_000_000_000);
+        let p = Pauses::default();
+        // last seen 40 s ago (frozen since)
+        p.running_at(now - 40_000_000_000, RUN_TICK.as_nanos() as u64);
+        let end = stop_time(&p, &clock);
+        assert!((10_000_000_000..10_500_000_000).contains(&end), "{end}");
+    }
+
+    /// The recording of an area with nothing of it on the monitor (or too little to show anything) fails with a
+    /// reason: no encoder is opened on the whole monitor instead.
+    #[test]
+    fn the_recording_of_an_area_off_the_monitor_fails_instead_of_recording_the_monitor() {
+        for off in [
+            Rect { x: 5000, y: 0, width: 640, height: 360 },
+            Rect { x: 0, y: 0, width: 1, height: 1 },
+            Rect { x: 1910, y: 0, width: 640, height: 360 },
+        ] {
+            let (mut st, _rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
+            st.encoder = None;
+            st.crop = Some(off);
+            st.format(&StreamFormat { width: 1920, height: 1080, fourcc: fourcc::XRGB8888, modifier: None });
+            assert!(st.encoder.is_none(), "{off:?}: no encoder");
+            let e = lock(&st.error).clone().expect("an error");
+            let want = trf(
+                "The area {w}×{h} at {x},{y} is not on the monitor ({mw}×{mh}): nothing is recorded",
+                &[
+                    ("w", off.width.to_string()),
+                    ("h", off.height.to_string()),
+                    ("x", off.x.to_string()),
+                    ("y", off.y.to_string()),
+                    ("mw", "1920".into()),
+                    ("mh", "1080".into()),
+                ],
+            );
+            assert_eq!(e, want);
+        }
+    }
+
+    /// What a recording captures, for the window: the sounds it asked for, when its sound started.
+    #[test]
+    fn what_a_recording_captures() {
+        let d = (AudioTarget::Desktop { sink: None }, "Desktop");
+        let m = (AudioTarget::Mic { source: None }, "Microphone");
+        assert_eq!(captures_of(&[d.clone(), m.clone()], true), (true, true));
+        assert_eq!(captures_of(std::slice::from_ref(&m), true), (false, true));
+        assert_eq!(captures_of(std::slice::from_ref(&d), true), (true, false));
+        assert_eq!(captures_of(&[d, m], false), (false, false), "the sound did not start");
+        assert_eq!(captures_of(&[], true), (false, false));
+    }
+
+    /// A named device is taken by the serial the service resolved (that very node), else by its name; the defaults
+    /// name none.
+    #[test]
+    fn a_named_device_is_taken_by_its_serial() {
+        let mut o = RecordOptions::new(Source::Monitor { connector: "DP-1".into() }, PathBuf::from("/x/a.mp4"));
+        assert_eq!(
+            o.audio_targets().iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
+            vec![AudioTarget::Desktop { sink: None }, AudioTarget::Mic { source: None }]
+        );
+        o.mic = Some(AudioChoice::Named("lab-mic".into()));
+        o.desktop_audio = Some(AudioChoice::Off);
+        assert_eq!(o.audio_targets()[0].0, AudioTarget::Mic { source: Some("lab-mic".into()) });
+        o.mic_serial = Some("42".into());
+        assert_eq!(o.audio_targets()[0].0, AudioTarget::Mic { source: Some("42".into()) });
     }
 
     /// A sink told of a failure (a panic the capture's guard caught) fails the recording visibly: the threads stop, the
@@ -1817,6 +2363,39 @@ mod tests {
         assert_eq!(KEYFRAME_NS, 2_000_000_000);
     }
 
+    /// The video sink keeps the recording's rate (round 30: a 30 fps source in a "10 fps" recording gave 299 frames in
+    /// 10.5 s) and the last state of a change (round 31: a frame 10 ms after another, then a still screen, never went
+    /// in): an early frame is held back, the capture told when to hand it again, and handed again it goes in at that
+    /// time; a 60 fps source at 30 gives 30 frames a second.
+    #[test]
+    fn the_video_sink_keeps_the_rate_and_the_last_change() {
+        const S: u64 = 1_000_000_000;
+        let (mut st, rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
+        let px = [0u8; 16];
+        let frame = VideoFrame::Shm(cast_core::ShmFrame { width: 2, height: 2, stride: 8, fourcc: fourcc::XRGB8888, data: &px });
+        let pts = |rx: &Receiver<MuxMsg>| {
+            rx.try_iter().filter_map(|m| if let MuxMsg::Video { pts_ns, .. } = m { Some(pts_ns) } else { None }).collect::<Vec<_>>()
+        };
+        // (the clock's origin at 1 s: a frame received at 2 s is at 1 s of media)
+        assert_eq!(st.frame(&frame, 2 * S), None, "the first goes in");
+        let again = st.frame(&frame, 2 * S + 10_000_000).expect("10 ms later: held back");
+        assert!((2 * S + 10_000_000..2 * S + 34_000_000).contains(&again), "handed again within a frame: {again}");
+        assert_eq!(pts(&rx), [S], "held: not encoded yet");
+        assert_eq!(st.frame(&frame, again), None, "handed again, it goes in");
+        assert_eq!(pts(&rx), [again - S], "at its time");
+        // a 60 fps source for 2 s: 60 frames (each early one held back, then a newer one comes first)
+        let from = 3 * S;
+        let mut held = 0;
+        for k in 0..120 {
+            if st.frame(&frame, from + k * S / 60).is_some() {
+                held += 1;
+            }
+        }
+        let got = pts(&rx);
+        assert!((59..=61).contains(&got.len()), "{} frames in 2 s at 30 fps", got.len());
+        assert!((59..=61).contains(&held), "{held} held back");
+    }
+
     #[test]
     fn normalize_limits_fps_and_bitrate_for_every_caller() {
         let mut o = RecordOptions::new(Source::Window { id: 1 }, "/x/a.mp4".into());
@@ -1829,7 +2408,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-recorder-{name}-{}", std::process::id()));
+        let dir = cast_core::testing::path(&format!("kalango-cast-recorder-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1913,42 +2492,273 @@ mod tests {
         assert_eq!(serde_json::to_value(&status).unwrap()["audio_error"], "x");
     }
 
+    /// The video samples of a file's published fragments: (start, duration) in 90 kHz ticks.
+    fn video_samples(p: &std::path::Path) -> Vec<(u64, u64)> {
+        video_fragments_of(p).into_iter().flatten().map(|(t, d, _)| (t, d)).collect()
+    }
+
+    /// The video samples of each published fragment: (start, duration, flags).
+    fn video_fragments_of(p: &std::path::Path) -> Vec<Vec<(u64, u64, u32)>> {
+        let d = std::fs::read(p).unwrap();
+        let be32 = |at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
+        let boxes = |at: usize, end: usize| {
+            let mut out = Vec::new();
+            let mut i = at;
+            while i + 8 <= end {
+                let size = be32(i) as usize;
+                if size < 8 || i + size > end {
+                    break;
+                }
+                out.push((d[i + 4..i + 8].to_vec(), i, size));
+                i += size;
+            }
+            out
+        };
+        let mut fragments = Vec::new();
+        for (k, m, size) in boxes(0, d.len()) {
+            if k != b"moof" {
+                continue;
+            }
+            let mut samples = Vec::new();
+            for (k, t, tsize) in boxes(m + 8, m + size) {
+                if k != b"traf" {
+                    continue;
+                }
+                let parts = boxes(t + 8, t + tsize);
+                let at = |kind: &[u8]| parts.iter().find(|p| p.0 == kind).unwrap().1;
+                if be32(at(b"tfhd") + 12) != 1 {
+                    continue;
+                }
+                let mut time = u64::from_be_bytes(d[at(b"tfdt") + 12..at(b"tfdt") + 20].try_into().unwrap());
+                let trun = at(b"trun");
+                for j in 0..be32(trun + 12) as usize {
+                    let dur = u64::from(be32(trun + 20 + j * 12));
+                    samples.push((time, dur, be32(trun + 28 + j * 12)));
+                    time += dur;
+                }
+            }
+            if !samples.is_empty() {
+                fragments.push(samples);
+            }
+        }
+        fragments
+    }
+
+    /// While messages keep coming the mux never tells the writer the time goes on (only when nothing came for a
+    /// moment): a "now" far ahead of the frames (a capture clock running ahead of a busy mux) never cuts a fragment
+    /// off its keyframe (round 31: a tick before each queued message pushed the picture to disk at every frame).
     #[test]
-    fn the_writer_keeps_a_replay_and_hands_out_a_copy() {
+    fn the_mux_never_ticks_while_messages_come() {
+        let dir = cast_core::testing::path("cast-mux-busy");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("busy.mp4");
+        let p2 = path.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&p2, config, false));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        let media_now: MediaNow = Arc::new(|| Some(100_000_000_000));
+        let extras = MuxExtras { media_now: Some(media_now), ..MuxExtras::default() };
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        // 4.5 s of frames 50 ms apart, sent in real time (never 250 ms without one), a keyframe every 2 s
+        for k in 0..90u64 {
+            tx.send(video(k * 50, k % 40 == 0)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        tx.send(MuxMsg::EndAt(4_500_000_000)).unwrap();
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let fragments = video_fragments_of(&path);
+        assert_eq!(fragments.len(), 3, "a fragment at each keyframe: {:?}", fragments.iter().map(Vec::len).collect::<Vec<_>>());
+        assert!(fragments.iter().all(|f| f[0].2 == 0x0200_0000), "each starts at its keyframe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recording's mux as the recorder makes it ([`recording_extras`], [`recording_media_now`]): when nothing comes,
+    /// it tells the writer the time goes on, so a still screen reaches the disk (round 31: the recorder's wiring was
+    /// untested; without it a picture held 1.6 s would not be on disk).
+    #[test]
+    fn a_recordings_mux_puts_a_still_picture_on_disk() {
+        let dir = cast_core::testing::path("cast-mux-still");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("still.mp4");
+        let p2 = path.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&p2, config, false));
         let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
         let (rv, _) = mpsc::sync_channel(1);
         let (ra, _) = mpsc::sync_channel(1);
-        let open: Opener = Box::new(|config| {
-            // SAFETY: memfd_create with a static NUL-terminated name; the fd is owned by the File made from it.
-            let fd = unsafe { libc::memfd_create(c"cast-replay".as_ptr(), 0) };
-            assert!(fd >= 0);
-            // SAFETY: fd is a fresh valid descriptor nothing else owns.
-            Writer::from_file(unsafe { std::fs::File::from_raw_fd(fd) }, config)
+        let markers = Arc::new(MarkerBook::new(path.clone(), None, true));
+        let gate = Arc::new(AtomicBool::new(true));
+        let extras = recording_extras(
+            None,
+            vec![],
+            None,
+            markers,
+            gate,
+            recording_media_now(MediaClock::starting_now(), Arc::new(Pauses::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(extras.media_now.is_some());
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        tx.send(video(0, true)).unwrap();
+        // the screen still: nothing comes; within about a second the picture is on disk, lasting a second or more
+        // (waited for up to 20 s: a loaded machine syncs slowly)
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let on_disk = loop {
+            std::thread::sleep(Duration::from_millis(100));
+            // (the file is made when the mux takes the start: on a loaded machine, maybe not yet)
+            let i = cast_mux::inspect::inspect_file(&path);
+            if i.as_ref().is_ok_and(|i| i.fragments >= 1) || std::time::Instant::now() > until {
+                break i.unwrap();
+            }
+        };
+        let video_end = on_disk.video().map_or(0, |v| v.end_ticks);
+        assert!(on_disk.fragments >= 1 && video_end >= 90_000, "the still picture on disk: {on_disk:?}");
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mux falls behind (frames queued while a tick's "now" is already 4.5 s): the frames that come after keep
+    /// their own times, none squeezed, no hole (round 31: a slow fsync crushed 129 of 544 frames to 0 spacing).
+    #[test]
+    fn frames_queued_behind_a_tick_keep_their_times() {
+        let dir = cast_core::testing::path("cast-mux-behind");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("behind.mp4");
+        let p2 = path.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&p2, config, false));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        // "now" as the mux sees it: set by the test
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let n2 = now.clone();
+        let media_now: MediaNow = Arc::new(move || Some(n2.load(Ordering::Acquire)));
+        let extras = MuxExtras { media_now: Some(media_now), ..MuxExtras::default() };
+        let mux = std::thread::spawn(move || {
+            mux_thread(open, vec![], rx, rv, ra, Arc::new(Counters::default()), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras)
+        });
+        tx.send(MuxMsg::Start(track())).unwrap();
+        let frame = |ms: u64| video(ms, ms % 2_000 == 0);
+        let mut sent = Vec::new();
+        let mut ms = 0;
+        while ms < 3_000 {
+            tx.send(frame(ms)).unwrap();
+            sent.push(ms);
+            ms += 50;
+        }
+        // the mux is 1.5 s behind: its clock says 4.5 s and ticks (nothing queued for a moment), then the frames come
+        now.store(4_500_000_000, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(700));
+        while ms < 8_000 {
+            tx.send(frame(ms)).unwrap();
+            sent.push(ms);
+            ms += 50;
+        }
+        tx.send(MuxMsg::EndAt(8_000_000_000)).unwrap();
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let samples = video_samples(&path);
+        assert_eq!(samples.len(), sent.len());
+        for (k, (start, _)) in samples.iter().enumerate().skip(1) {
+            assert_eq!(*start, sent[k] * 90, "frame {k} at its own time");
+        }
+        for w in samples.windows(2) {
+            assert_eq!(w[0].0 + w[0].1, w[1].0, "each lasts until the next");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mux fills the replay buffer, which lives in memory: a copy is taken from it at any time, never through the
+    /// mux, so a mux held by a stuck disk (its publisher's queue full, round 35) does not hold the copy back, nor makes
+    /// it look empty.
+    #[test]
+    fn the_writer_keeps_a_replay_copied_from_memory_even_when_its_disk_is_stuck() {
+        let dir = cast_core::testing::path("cast-replay-stuck");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(64);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        let stuck: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+        let (p2, s2) = (path.clone(), stuck.clone());
+        let open: Opener = Box::new(move |config| {
+            let w = Writer::create(&p2, config, false)?;
+            w.stuck_disk().store(true, Ordering::SeqCst);
+            *s2.lock().unwrap() = Some(w.stuck_disk());
+            Ok(w)
         });
         let counters = Arc::new(Counters::default());
         let c2 = counters.clone();
-        let ring = Some(crate::replay::Ring::new(10, 1 << 20));
+        let replay = Replay::shared(crate::replay::Ring::new(30, 64 << 20));
+        let r2 = replay.clone();
         let mux = std::thread::spawn(move || {
-            mux_thread(open, vec![], rx, rv, ra, c2, Arc::new(Mutex::new(None)), Arc::new(|_| {}), MuxExtras { replay: ring, ..MuxExtras::default() })
+            mux_thread(
+                open,
+                vec![],
+                rx,
+                rv,
+                ra,
+                c2,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_| {}),
+                MuxExtras { replay: Some(r2), ..MuxExtras::default() },
+            )
         });
         tx.send(MuxMsg::Start(track())).unwrap();
-        for i in 0..10 {
-            tx.send(video(1000 + i * 100, i % 5 == 0)).unwrap();
+        // 12 s of frames, a keyframe every 2 s: fragments pile up behind the stuck disk until the mux is held
+        let feeder = std::thread::spawn(move || {
+            for i in 0..360u64 {
+                if tx.send(video(i * 33, i % 60 == 0)).is_err() {
+                    break;
+                }
+            }
+            tx
+        });
+        let end = Instant::now() + Duration::from_secs(10);
+        // (the buffer grows until the mux is held: then it stays)
+        let mut last = (0, Instant::now());
+        while Instant::now() < end {
+            let now = counters.replay_ms.load(Ordering::Relaxed);
+            if now != last.0 {
+                last = (now, Instant::now());
+            } else if now >= 2_000 && last.1.elapsed() > Duration::from_millis(500) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        let (rtx, rrx) = mpsc::channel();
-        tx.send(MuxMsg::Replay(rtx)).unwrap();
-        let (config, samples) = rrx.recv_timeout(Duration::from_secs(5)).unwrap().expect("a copy");
+        assert!(!feeder.is_finished(), "the mux is held by its disk (the frames wait in its queue)");
+        let t0 = Instant::now();
+        let (config, samples) = {
+            let r = lock(&replay);
+            (r.config.clone().expect("the file's configuration"), r.ring.snapshot())
+        };
+        assert!(t0.elapsed() < Duration::from_millis(200), "the copy waited {:?}", t0.elapsed());
         assert!(!config.sync, "a clip is written without syncing each fragment");
-        assert_eq!(samples.len(), 10);
-        assert!(matches!(samples[0], crate::replay::Sample::Video { pts_ns: 0, key: true, .. }), "from zero, on a keyframe");
-        assert!(counters.replay_ms.load(Ordering::Relaxed) >= 800);
+        assert!(samples.len() > 100, "a buffer that is not empty: {}", samples.len());
+        assert!(matches!(samples[0], crate::replay::Sample::Video { key: true, .. }), "from a keyframe");
+        // the disk comes back: everything goes on
+        stuck.lock().unwrap().as_ref().unwrap().store(false, Ordering::SeqCst);
+        let tx = feeder.join().unwrap();
         tx.send(MuxMsg::Finish).unwrap();
         assert!(mux.join().unwrap().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn each_sound_also_goes_to_its_iso_file() {
-        let dir = std::env::temp_dir().join(format!("cast-iso-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-iso");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let iso = dir.join("a · ISO microphone.mp4");
@@ -1997,12 +2807,189 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A clip has sound over its whole span (round 36: with the sound no longer put in the replay buffer once the
+    /// video was known, a clip kept only the sound from before the first picture: a silent clip, and no test said so).
+    /// Sound before the picture, then 10 s of both; the buffer's copy holds sound from its first picture to its last.
+    #[test]
+    fn a_clip_has_sound_over_its_whole_span() {
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(1024);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        let open: Opener = Box::new(|config| {
+            // SAFETY: memfd_create with a static NUL-terminated name; the fd is owned by the File made from it.
+            let fd = unsafe { libc::memfd_create(c"cast-clip-sound".as_ptr(), 0) };
+            assert!(fd >= 0);
+            // SAFETY: fd is a fresh valid descriptor nothing else owns.
+            Writer::from_file(unsafe { std::fs::File::from_raw_fd(fd) }, config)
+        });
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let replay = Replay::shared(crate::replay::Ring::new(30, 64 << 20));
+        let r2 = replay.clone();
+        let mux = std::thread::spawn(move || {
+            mux_thread(
+                open,
+                audio,
+                rx,
+                rv,
+                ra,
+                Arc::new(Counters::default()),
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_| {}),
+                MuxExtras { replay: Some(r2), ..MuxExtras::default() },
+            )
+        });
+        // sound before the first picture (kept aside until the video is known), then both for 10 s
+        for i in 0..5u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+        }
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 5..500u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+            if i % 3 == 0 {
+                // a picture every 60 ms, a keyframe every 2 s
+                tx.send(video(i * 20, i % 99 == 0)).unwrap();
+            }
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let samples = lock(&replay).ring.snapshot();
+        let video: Vec<u64> =
+            samples.iter().filter_map(|s| if let crate::replay::Sample::Video { pts_ns, .. } = s { Some(*pts_ns) } else { None }).collect();
+        let sound: Vec<u64> =
+            samples.iter().filter_map(|s| if let crate::replay::Sample::Audio { pts_ns, .. } = s { Some(*pts_ns) } else { None }).collect();
+        let (first, last) = (*video.first().expect("pictures"), *video.last().unwrap());
+        assert!(last - first > 5_000_000_000, "seconds of pictures: {first}..{last}");
+        let covered = sound.iter().filter(|p| (first..=last).contains(*p)).count() as u64 * 20_000_000;
+        assert!(covered * 10 >= (last - first) * 9, "sound over {covered} ns of the {} ns of pictures", last - first);
+        assert!(sound.last().is_some_and(|p| *p + 100_000_000 >= last), "sound up to the last picture");
+    }
+
+    /// A recording's writers (the file and its ISO files) are told when it stops: from then on, held in a sync by their
+    /// disk while the file is finished, they count in that disk's limit (round 34: a stuck disk could pile up stopped
+    /// recordings without end). Before, while it records, they do not.
+    #[test]
+    fn a_stopped_recordings_writers_count_in_their_disks_limit() {
+        let dir = cast_core::testing::path("cast-released");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (main, iso) = (dir.join("a.mp4"), dir.join("a · ISO microphone.mp4"));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        // the disk does not finish anything: each writer's syncs held, and a watch on each one's publisher (its own
+        // state: the disk's count is the process's, and other tests write on that disk too)
+        type Held = Arc<Mutex<Vec<(Arc<AtomicBool>, cast_mux::PublisherWatch)>>>;
+        let held: Held = Arc::default();
+        let hold = |held: &Held, w: &Writer| {
+            w.stuck_disk().store(true, Ordering::SeqCst);
+            held.lock().unwrap().push((w.stuck_disk(), w.publisher_watch().unwrap()));
+        };
+        let (m2, h2, h3) = (main.clone(), held.clone(), held.clone());
+        let open: Opener = Box::new(move |config| {
+            let w = Writer::create(&m2, config, false)?;
+            hold(&h2, &w);
+            Ok(w)
+        });
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let released = Arc::new(AtomicBool::new(false));
+        let extras = MuxExtras {
+            iso_paths: vec![iso.clone()],
+            released: Some(released.clone()),
+            on_iso: Some(Arc::new(move |w: &Writer| hold(&h3, w))),
+            ..MuxExtras::default()
+        };
+        let mux =
+            std::thread::spawn(move || mux_thread(open, audio, rx, rv, ra, Arc::default(), Arc::new(Mutex::new(None)), Arc::new(|_| {}), extras));
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 0..160u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
+            if i % 2 == 0 {
+                tx.send(video(i * 20, i % 100 == 0)).unwrap();
+            }
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while held.lock().unwrap().len() < 2 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(held.lock().unwrap().len(), 2, "the file and its ISO file");
+        let waiting = || held.lock().unwrap().iter().map(|(_, w)| w.waits()).collect::<Vec<_>>();
+        assert_eq!(waiting(), [false, false], "a recording that goes on does not count");
+        // the recording's end (as `Recorder::stop` does it), on a thread: it waits for the stuck disk
+        let r2 = released.clone();
+        let ending = std::thread::spawn(move || finish_at(&tx, 3_200_000_000, Some(mux), &r2));
+        let end = Instant::now() + Duration::from_secs(10);
+        while waiting() != [true, true] && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(waiting(), [true, true], "the file and its ISO file, told it stopped, count while their disk holds them");
+        for (stuck, _) in held.lock().unwrap().iter() {
+            stuck.store(false, Ordering::SeqCst);
+        }
+        assert!(ending.join().unwrap().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sound that comes before the encoder opens (a slow encoder, a pause at the start) reaches the ISO file as it reaches
+    /// the main one: the ISO file starts with the main file's sound, at the same time (round 34: it started half a
+    /// second later once).
+    #[test]
+    fn early_sound_reaches_the_iso_file_too() {
+        let dir = cast_core::testing::path("cast-iso-early");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (main, iso) = (dir.join("a.mp4"), dir.join("a · ISO microphone.mp4"));
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(512);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        let m2 = main.clone();
+        let open: Opener = Box::new(move |config| Writer::create(&m2, config, false));
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
+        let counters = Arc::new(Counters::default());
+        let c2 = counters.clone();
+        let paths = vec![iso.clone()];
+        let mux = std::thread::spawn(move || {
+            mux_thread(
+                open,
+                audio,
+                rx,
+                rv,
+                ra,
+                c2,
+                Arc::new(Mutex::new(None)),
+                Arc::new(|_| {}),
+                MuxExtras { iso_paths: paths, ..MuxExtras::default() },
+            )
+        });
+        // half a second of sound before the encoder opens
+        for i in 0..25u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe, i as u8], pts_ns: i * 20_000_000 }).unwrap();
+        }
+        tx.send(MuxMsg::Start(track())).unwrap();
+        for i in 25..150u64 {
+            tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe, i as u8], pts_ns: i * 20_000_000 }).unwrap();
+            if i % 2 == 0 {
+                tx.send(video(i * 20, i == 26)).unwrap();
+            }
+        }
+        tx.send(MuxMsg::Finish).unwrap();
+        assert!(mux.join().unwrap().is_ok());
+        let (m, i) = (cast_mux::inspect::inspect_file(&main).unwrap(), cast_mux::inspect::inspect_file(&iso).unwrap());
+        let (ms, is) = (m.audio().next().unwrap().clone(), i.audio().next().unwrap().clone());
+        assert_eq!(is.samples, 150, "every packet of the sound in the ISO file, the early ones too");
+        assert_eq!(is.samples, ms.samples, "as many as in the main file");
+        assert_eq!(is.first_ticks, Some(0), "from the recording's start");
+        assert_eq!(is.end_ticks, ms.end_ticks, "ending where the main file's sound ends");
+        assert!(counters.iso_error.lock().unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The writer with a replacement: the old recording, the file opened beside it, and the writer's thread.
     /// (old recording's path, its bytes, the replacement's path, the writer's queue, the writer's thread)
     type ReplacingRig = (PathBuf, Vec<u8>, PathBuf, SyncSender<MuxMsg>, JoinHandle<Result<Summary, String>>);
 
     fn replacing_rig(name: &str) -> ReplacingRig {
-        let dir = std::env::temp_dir().join(format!("cast-replace-{name}-{}", std::process::id()));
+        let dir = cast_core::testing::path(&format!("cast-replace-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mp4");
@@ -2077,7 +3064,7 @@ mod tests {
     /// no frame ever came.
     #[test]
     fn iso_files_follow_the_recording() {
-        let dir = std::env::temp_dir().join(format!("cast-replace-iso-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-replace-iso");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |name: &str, old_iso: bool, frames: u64| -> (PathBuf, PathBuf) {
@@ -2180,6 +3167,131 @@ mod tests {
     /// A replacement's markers wait until it is in place (the old recording keeps its chapters while the new one may
     /// still fail); in place, they are written for it, and one without markers takes the old file's away (the deleted
     /// file's inode can come back).
+    /// A marker that cannot be written says why (round 35: nothing tested it), and stays in memory.
+    #[test]
+    fn a_marker_that_cannot_be_written_says_why() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = cast_core::testing::path("kalango-cast-marks-ro");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
+        std::fs::write(&path, b"x").unwrap();
+        let book = MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), true);
+        // a folder it cannot write in
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = book.add(cast_core::markers::Marker { at_s: 1.0, label: "um".into() });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = r.expect_err("a marker that could not be written");
+        assert!(e.starts_with(tr("The markers could not be saved")), "{e}");
+        assert_eq!(book.list().len(), 1, "kept in memory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two marks at once never lose one (round 36: each handed its own copy of the list to the writer, the copies could
+    /// arrive in the wrong order, and the older one, written last, lost the newer marker, the end too). The newer mark
+    /// saves first, then the older one: the file has both. And many marks from many threads, the disk held now and
+    /// then: every one is on disk at the end.
+    #[test]
+    fn marks_at_once_never_lose_one() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = cast_core::testing::path("kalango-cast-marks-race");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
+        std::fs::write(&path, b"x").unwrap();
+        let mark = |at: f64, label: &str| cast_core::markers::Marker { at_s: at, label: label.into() };
+        let labels = |p: &std::path::Path| cast_core::markers::read(p).into_iter().map(|m| m.label).collect::<Vec<_>>();
+        let book = Arc::new(MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), true));
+        let older = book.push(mark(1.0, "a")).unwrap().unwrap();
+        let newer = book.push(mark(2.0, "b")).unwrap().unwrap();
+        book.save(newer).unwrap();
+        book.save(older).unwrap();
+        book.flush();
+        assert_eq!(labels(&path), ["a", "b"]);
+        // many at once
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let book = book.clone();
+                std::thread::spawn(move || {
+                    for k in 0..25 {
+                        let g = book.push(mark(3.0 + k as f64, &format!("{t}-{k}"))).unwrap().unwrap();
+                        if k % 7 == 3 {
+                            book.stuck.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(3));
+                            book.stuck.store(false, Ordering::SeqCst);
+                        }
+                        book.save(g).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        book.stuck.store(false, Ordering::SeqCst);
+        book.flush();
+        let on_disk = labels(&path);
+        assert_eq!(on_disk.len(), 2 + 8 * 25, "every marker on disk");
+        // the end has the newest list written, by construction: even marks whose saving never ran
+        assert!(book.push(mark(500.0, "unsaved-1")).unwrap().is_some());
+        assert!(book.push(mark(501.0, "unsaved-2")).unwrap().is_some());
+        book.flush();
+        let at_end = labels(&path);
+        assert_eq!(at_end.len(), 2 + 8 * 25 + 2);
+        assert_eq!(at_end[at_end.len() - 2..], ["unsaved-1", "unsaved-2"]);
+        // the end waits for the newest list itself, never one before it (round 37: a mutant that waited for the
+        // generation before the newest survived): with the disk holding the writer, the end does not end
+        assert!(book.push(mark(502.0, "last")).unwrap().is_some());
+        book.stuck.store(true, Ordering::SeqCst);
+        let b2 = book.clone();
+        let ending = std::thread::spawn(move || b2.flush());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!ending.is_finished(), "the end came before the newest list was written");
+        book.stuck.store(false, Ordering::SeqCst);
+        ending.join().unwrap();
+        assert_eq!(labels(&path).last().map(String::as_str), Some("last"), "on disk when the end comes");
+        for t in 0..8 {
+            for k in 0..25 {
+                assert!(on_disk.contains(&format!("{t}-{k}")), "{t}-{k} lost");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mark never waits on a disk that does not finish anything (round 34: it held the daemon's lock): it
+    /// answers within its wait, kept in memory, listed at once, and on disk once the disk finishes; and only the newest
+    /// list is written.
+    #[test]
+    fn a_mark_never_waits_on_a_stuck_disk() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = cast_core::testing::path("kalango-cast-marks-stuck");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
+        std::fs::write(&path, b"x").unwrap();
+        let book = MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), true);
+        book.add(cast_core::markers::Marker { at_s: 0.5, label: "one".into() }).unwrap();
+        // (a disk that finishes: written, usually before the answer; under load it may take longer than the wait)
+        book.flush();
+        assert_eq!(cast_core::markers::read(&path).len(), 1, "a disk that finishes: written");
+        book.stuck.store(true, Ordering::SeqCst);
+        for (k, label) in ["two", "three"].into_iter().enumerate() {
+            let t0 = Instant::now();
+            book.add(cast_core::markers::Marker { at_s: 1.0 + k as f64, label: label.into() }).unwrap();
+            // (its wait, and room for a loaded machine: never the disk's)
+            assert!(t0.elapsed() < MARK_WAIT + Duration::from_secs(2), "the mark waited {:?}", t0.elapsed());
+        }
+        let t0 = Instant::now();
+        assert_eq!(book.list().len(), 3, "listed at once");
+        assert!(t0.elapsed() < Duration::from_secs(1), "the list waited {:?}", t0.elapsed());
+        assert_eq!(cast_core::markers::read(&path).len(), 1, "not on disk yet");
+        book.stuck.store(false, Ordering::SeqCst);
+        book.flush();
+        let on_disk: Vec<String> = cast_core::markers::read(&path).into_iter().map(|m| m.label).collect();
+        assert_eq!(on_disk, ["one", "two", "three"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn markers_follow_the_replacement() {
         use std::os::unix::fs::MetadataExt;
@@ -2267,7 +3379,7 @@ mod tests {
         fail_after_frames: Option<u32>,
         fail_after_packets: Option<u32>,
     ) -> (IsoRig, Arc<Counters>, Arc<Mutex<Option<String>>>) {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-recorder-{name}-{}", std::process::id()));
+        let dir = cast_core::testing::path(&format!("kalango-cast-recorder-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.mp4");
         let iso = dir.join("a · ISO microphone.mp4");
@@ -2375,17 +3487,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// A replacement with frames (still only in memory) that fails: what reached the disk (its ISO sound) is kept as
-    /// "incompleta", and the message says where.
+    /// A replacement with a frame (still only in memory: it came late, after 3 s of sound) that fails: what reached
+    /// the disk (its ISO sound) is kept as "incompleta", and the message says where.
     #[test]
     fn a_failed_replacement_with_frames_is_kept_as_unfinished() {
-        let (path, old, _iso, _old_iso, _tmp, tx, mux) = iso_rig_with("replace-unfinished", None, None, Some(150));
+        let (path, old, _iso, _old_iso, _tmp, tx, mux) = iso_rig("replace-unfinished", None, Some(1));
         tx.send(MuxMsg::Start(track())).unwrap();
-        tx.send(video(0, true)).unwrap();
-        tx.send(video(33, false)).unwrap();
-        for i in 0..200u64 {
+        for i in 0..150u64 {
             tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
         }
+        tx.send(video(3_000, true)).unwrap();
         tx.send(MuxMsg::Finish).unwrap();
         let e = mux.join().unwrap().expect_err("it failed");
         let dir = path.parent().unwrap();
@@ -2565,15 +3676,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// A start cancelled after its first frames (and its first fragment on disk) never takes the old recording's place:
+    /// A start cancelled after its first frames (its picture not on disk yet; with it on disk, the start is held back
+    /// until published: `a_replacement_waits_for_the_start_to_be_published`) never takes the old recording's place:
     /// the old one and its ISO file stay as they were, and nothing hidden is left.
     #[test]
     fn a_cancelled_start_never_replaces_the_old_recording() {
         let (path, old, iso, old_iso, tmp, tx, mux) = iso_rig("cancelled", None, None);
         tx.send(MuxMsg::Start(track())).unwrap();
-        for i in 0..90u64 {
+        for i in 0..25u64 {
             tx.send(MuxMsg::Audio { track: 0, data: vec![0xfc, 0xff, 0xfe], pts_ns: i * 20_000_000 }).unwrap();
-            tx.send(video(i * 33, i % 30 == 0)).unwrap();
+            tx.send(video(i * 33, i == 0)).unwrap();
         }
         tx.send(MuxMsg::Discard).unwrap();
         let e = mux.join().unwrap().expect_err("cancelled");
@@ -2642,6 +3754,29 @@ mod tests {
         assert!((4 * S - S / 100..=4 * S).contains(&t), "paused at 4 s: {t}");
     }
 
+    /// A start abandoned while its slow part is still under way (the compositor not answering) is undone from another
+    /// thread: the new file it opened goes; a replacement's hidden file goes and the old recording stays as it was.
+    #[test]
+    fn a_start_abandoned_midway_is_undone() {
+        let dir = scratch("abandoned");
+        let path = dir.join("a.mp4");
+        let starting = Recorder::prepare(RecordOptions::new(Source::Window { id: 1 }, path.clone())).unwrap();
+        assert!(path.exists(), "the file is opened first");
+        std::thread::spawn(starting.undoer()).join().unwrap();
+        assert!(!path.exists(), "undone: the new file goes");
+        drop(starting);
+        let old = [&[0u8, 0, 0, 16][..], b"ftypisom", &[0, 0, 0, 0], b"old"].concat();
+        std::fs::write(&path, &old).unwrap();
+        let mut o = RecordOptions::new(Source::Window { id: 1 }, path.clone());
+        o.overwrite = true;
+        let starting = Recorder::prepare(o).unwrap();
+        assert_eq!(hidden_in(&dir).len(), 1, "the replacement's hidden file");
+        (starting.undoer())();
+        assert_eq!(std::fs::read(&path).unwrap(), old, "the old recording stays");
+        assert!(hidden_in(&dir).is_empty(), "{:?}", hidden_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A recording stopped while paused ends at the pause: its still picture lasts until then, not until now.
     #[test]
     fn a_recording_stopped_while_paused_ends_at_the_pause() {
@@ -2662,10 +3797,81 @@ mod tests {
         let pauses = Pauses::default();
         pauses.pause(clock.origin_ns() + 2 * S);
         let no_live = Mutex::new(None);
-        assert!(finish_recording(&no_live, &LiveSound::default(), &pauses, &clock, &tx, Some(mux)).is_ok());
+        assert!(finish_recording(&no_live, &LiveSound::default(), &pauses, &clock, &tx, Some(mux), &AtomicBool::new(false)).is_ok());
         let end = cast_mux::inspect::inspect_file(&path).unwrap().video().map(|v| v.end_s()).unwrap_or(0.0);
         assert!((end - 2.0).abs() < 0.05, "it ends at the pause (2 s), not now (6 s): {end}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file the system will not let grow (the size limit of the process: EFBIG, as a full disk gives ENOSPC) fails the
+    /// recording at once: the failure is told with the system's reason (the terminal and the service stop on it), and
+    /// what was written stays. Run in a child process of its own (the limit is the whole process's).
+    #[test]
+    fn a_file_that_cannot_grow_fails_the_recording_at_once() {
+        if let Some(dir) = std::env::var_os("KALANGO_CAST_EFBIG_CHILD") {
+            return file_that_cannot_grow(std::path::Path::new(&dir));
+        }
+        let dir = scratch("efbig");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recorder::tests::a_file_that_cannot_grow_fails_the_recording_at_once", "--nocapture", "--test-threads=1"])
+            .env("KALANGO_CAST_EFBIG_CHILD", &dir)
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("TOLD: File too large (os error 27)"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The child's side: a 40 KiB limit, SIGXFSZ ignored (the write fails with EFBIG instead of the process dying), then
+    /// frames until the writer fails.
+    fn file_that_cannot_grow(dir: &std::path::Path) {
+        const LIMIT: u64 = 40 * 1024;
+        // SAFETY: SIGXFSZ ignored and a file size limit for this process, which runs this test only
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let lim = libc::rlimit { rlim_cur: LIMIT, rlim_max: LIMIT };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+        }
+        let path = dir.join("a.mp4");
+        let file = cast_mux::open_output(&path, false).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<MuxMsg>(1024);
+        let (rv, _) = mpsc::sync_channel(1);
+        let (ra, _) = mpsc::sync_channel(1);
+        let told = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (counters, error) = (Arc::new(Counters::default()), Arc::new(Mutex::new(None)));
+        let open: Opener = Box::new(move |config| Writer::from_file(file, config));
+        let mux = {
+            let (counters, error, told) = (counters.clone(), error.clone(), told.clone());
+            std::thread::spawn(move || {
+                mux_thread(open, vec![], rx, rv, ra, counters, error, Arc::new(move |e| told.lock().unwrap().push(e)), MuxExtras::default())
+            })
+        };
+        tx.send(MuxMsg::Start(track())).unwrap();
+        // 2 KiB frames, a keyframe (a fragment) every 2 s: the first fragment alone passes the limit
+        for i in 0..600u64 {
+            let frame = MuxMsg::Video {
+                data: vec![if i % 60 == 0 { 0x65 } else { 0x41 }; 2048],
+                pts_ns: i * 33_333_333,
+                key: i % 60 == 0,
+                arrived_ns: monotonic_ns(),
+            };
+            if !told.lock().unwrap().is_empty() || tx.try_send(frame).is_err() {
+                break;
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while told.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1, "told once: {told:?}");
+        assert!(counters.failed.load(Ordering::Acquire), "the capture threads see it");
+        assert_eq!(lock(&error).as_deref(), Some(told[0].as_str()), "and the status says it");
+        let _ = tx.send(MuxMsg::Finish);
+        assert!(mux.join().unwrap().is_err(), "the writer's end is the failure");
+        assert!(std::fs::metadata(&path).unwrap().len() <= LIMIT, "what was written stays");
+        println!("TOLD: {}", told[0]);
     }
 
     /// Not published: neither the sound (a still screen) nor the end puts a replacement in the old one's place; ended
@@ -2742,14 +3948,35 @@ mod tests {
         tx.send(MuxMsg::Start(track())).unwrap();
         tx.send(video(0, true)).unwrap();
         tx.send(video(33, false)).unwrap();
-        assert!(finish_at(&tx, 3_000_000_000, Some(mux)).is_ok());
+        assert!(finish_at(&tx, 3_000_000_000, Some(mux), &AtomicBool::new(false)).is_ok());
         let end = cast_mux::inspect::inspect_file(&path).unwrap().video().map(|v| v.end_s()).unwrap_or(0.0);
         assert!((end - 3.0).abs() < 0.01, "{end}");
         // the words of a failure after the file took its name
         let f = std::fs::File::open(&path).unwrap();
         let said = unfinished_at_its_name("Disco cheio", &f, &path).expect("it is there");
         assert!(said.contains("Disco cheio") && said.contains(&path.display().to_string()), "{said}");
+        // what finishes it, wherever the file is (the app's recovery looks only in its recordings folder)
+        assert!(said.contains(&format!("kalango-cast recover -- '{}'", path.display())), "{said}");
         assert!(unfinished_at_its_name("x", &f, &kept).is_none(), "another file at the name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The command the message suggests is safe to paste whatever the file is called: a name with a quote, `$(touch x)`,
+    /// spaces and a newline is one inert shell word in it, on the message's one line (the newline shown escaped), and
+    /// a real bash gives back the name as it is and runs nothing.
+    #[test]
+    fn the_suggested_command_quotes_any_name() {
+        let dir = scratch("quoted-name");
+        let path = dir.join("it's $(touch x) aula\nlinha 2; touch y.mp4");
+        std::fs::write(&path, b"").unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let said = unfinished_at_its_name("Disco cheio", &f, &path).expect("it is there");
+        let quoted = cast_core::text::shell_quote(&path.to_string_lossy());
+        assert!(said.contains(&format!("kalango-cast recover -- {quoted}")), "{said}");
+        assert!(!said.contains('\n'), "one line: {said:?}");
+        let out = std::process::Command::new("bash").arg("-c").arg(format!("printf %s {quoted}")).current_dir(&dir).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), path.to_string_lossy(), "the name, as it is");
+        assert!(!dir.join("x").exists() && !dir.join("y.mp4").exists(), "nothing ran");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2804,6 +4031,8 @@ mod tests {
         let book = MarkerBook::new(path.clone(), Some(std::fs::metadata(&path).unwrap().ino()), false);
         book.placed();
         book.add(cast_core::markers::Marker { at_s: 3.0, label: "depois".into() }).unwrap();
+        // (written by its own thread: on disk once it is done, as at the end of the recording)
+        book.flush();
         assert_eq!(cast_core::markers::read(&path).into_iter().map(|m| m.label).collect::<Vec<_>>(), ["depois"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3058,7 +4287,7 @@ mod tests {
         let clock = MediaClock::with_origin(monotonic_ns().saturating_sub(6_000_000_000));
         let pauses = Pauses::default();
         pauses.pause(clock.origin_ns() + 2_000_000_000);
-        assert!(finish_recording(&slot, &sound, &pauses, &clock, &mux_tx, Some(writer)).is_ok());
+        assert!(finish_recording(&slot, &sound, &pauses, &clock, &mux_tx, Some(writer), &AtomicBool::new(false)).is_ok());
         assert_eq!(said_rx.try_iter().collect::<Vec<_>>(), ["live ended", "end at 2.0 s", "finish"], "the live ended, then the file at the pause");
         assert!(t0.elapsed() < Duration::from_secs(4), "bounded");
         let mut b = [0u8; 4096];
@@ -3129,6 +4358,10 @@ mod tests {
         file: Arc<Mutex<Option<std::fs::File>>>,
         opened: Receiver<()>,
         notified: Arc<Mutex<Vec<String>>>,
+        /// While set, the writer's syncs wait (a disk that does not finish them).
+        stuck: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+        /// At each notice: whether the writer had already been given up (its publisher dropped).
+        given_up_when_told: Arc<Mutex<Vec<bool>>>,
     }
 
     fn rig(open_dev_full: bool) -> Rig {
@@ -3140,6 +4373,10 @@ mod tests {
         let file = Arc::new(Mutex::new(None));
         let (otx, opened) = mpsc::channel();
         let slot = file.clone();
+        let stuck = Arc::new(Mutex::new(None));
+        let stuck_slot = stuck.clone();
+        let watch: Arc<Mutex<Option<cast_mux::PublisherWatch>>> = Arc::new(Mutex::new(None));
+        let watch_slot = watch.clone();
         let open: Opener = Box::new(move |config| {
             let f = if open_dev_full {
                 std::fs::OpenOptions::new().write(true).open("/dev/full")?
@@ -3152,15 +4389,24 @@ mod tests {
             };
             *slot.lock().unwrap() = Some(f.try_clone()?);
             let w = Writer::from_file(f, config);
+            if let Ok(w) = &w {
+                *stuck_slot.lock().unwrap() = Some(w.stuck_disk());
+                *watch_slot.lock().unwrap() = w.publisher_watch();
+            }
             let _ = otx.send(());
             w
         });
         let (c2, e2) = (counters.clone(), error.clone());
         let notified = Arc::new(Mutex::new(Vec::new()));
         let log = notified.clone();
-        let notify: FailNotify = Arc::new(move |e| log.lock().unwrap().push(e));
+        let given_up_when_told = Arc::new(Mutex::new(Vec::new()));
+        let given_up = given_up_when_told.clone();
+        let notify: FailNotify = Arc::new(move |e| {
+            given_up.lock().unwrap().push(watch.lock().unwrap().as_ref().is_some_and(cast_mux::PublisherWatch::given_up));
+            log.lock().unwrap().push(e)
+        });
         let mux = std::thread::spawn(move || mux_thread(open, vec![], rx, rv, ra, c2, e2, notify, MuxExtras::default()));
-        Rig { tx, mux, counters, error, file, opened, notified }
+        Rig { tx, mux, counters, error, file, opened, notified, stuck, given_up_when_told }
     }
 
     fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -3197,11 +4443,22 @@ mod tests {
         assert_eq!(r.counters.audio_dropped.load(Ordering::Relaxed), 50);
     }
 
+    /// A write error while the disk still has the writer's earlier syncs (a disk that does not finish them): the
+    /// person is told at once, nothing on the way waits for the disk, and the queue keeps draining (round 32: told 4 s
+    /// after the error with a slow disk, never with a stuck one; this test was flaky with the notice after the drop).
     #[test]
     fn a_write_error_midway_is_reported_and_the_queue_keeps_draining() {
         let r = rig(false);
         r.tx.send(MuxMsg::Start(track())).unwrap();
         r.opened.recv_timeout(Duration::from_secs(5)).unwrap();
+        let stuck = r.stuck.lock().unwrap().clone().unwrap();
+        let len = || r.file.lock().unwrap().as_ref().unwrap().metadata().unwrap().len();
+        let header = len();
+        // a first fragment (a keyframe 2.1 s on closes it) goes to the publisher, whose disk does not finish it
+        stuck.store(true, Ordering::Release);
+        r.tx.send(video(0, true)).unwrap();
+        r.tx.send(video(2_100, true)).unwrap();
+        wait_for("the first fragment written", || (len() > header).then_some(()));
         // the disk stops accepting data (a sealed memfd refuses writes, like a full disk)
         {
             let f = r.file.lock().unwrap();
@@ -3209,18 +4466,23 @@ mod tests {
             // SAFETY: F_ADD_SEALS on a memfd we own, with a plain int argument.
             assert_eq!(unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(f.as_ref().unwrap()), libc::F_ADD_SEALS, seals) }, 0);
         }
-        // a keyframe after 2.1 s closes the first fragment, which must now be written
-        r.tx.send(video(0, true)).unwrap();
-        r.tx.send(video(2_100, true)).unwrap();
+        // the next keyframe closes the second fragment, which cannot be written
+        r.tx.send(video(4_200, true)).unwrap();
         let why = wait_for("the error", || r.error.lock().unwrap().clone());
         assert!(!why.is_empty());
-        // the failure is announced the moment it happens, with no stop in sight
-        assert_eq!(*r.notified.lock().unwrap(), vec![why.clone()], "told once, now");
+        // the failure is announced the moment it happens, with no stop in sight and the disk still stuck
+        let told = wait_for("the notice", || r.notified.lock().unwrap().first().cloned());
+        assert_eq!(told, why);
+        assert!(stuck.load(Ordering::Acquire), "told while the disk still had the first fragment");
+        assert_eq!(r.notified.lock().unwrap().len(), 1, "told once");
+        assert_eq!(*r.given_up_when_told.lock().unwrap(), [false], "told before anything of the writer went");
         assert!(r.counters.failed.load(Ordering::Acquire), "capture is told to stop");
         flood_must_not_block(r.tx.clone());
         r.tx.send(MuxMsg::Finish).unwrap();
         let res = r.mux.join().unwrap();
         assert_eq!(res.unwrap_err(), why, "stop() reports the same error");
+        // the disk comes back: the publisher given up ends on its own
+        stuck.store(false, Ordering::Release);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! new fragmented MP4 from its first keyframe, with the times starting at zero.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cast_mux::{Config, Summary, Writer};
 
@@ -118,16 +118,108 @@ impl Ring {
     }
 }
 
-/// Writes a snapshot as a new recording at `path` (created exclusively in a folder of this user, as recordings are).
-pub fn write_clip(path: &Path, config: &Config, samples: &[Sample]) -> std::io::Result<Summary> {
-    let mut w = Writer::create(path, config, false)?;
-    for s in samples {
-        match s {
-            Sample::Video { data, pts_ns, key } => w.write_video(data, *pts_ns, *key)?,
-            Sample::Audio { track, data, pts_ns } => w.write_audio(*track, data, *pts_ns, AUDIO_FRAME)?,
+/// Writes a snapshot as a new recording at `path`, or, that name taken, at "<name> (2).mp4", "(3)"… (each created
+/// exclusively in a folder of this user, as recordings are: never over a file). The name is looked for here, on the
+/// clip's thread, never with the daemon's lock held (round 36). Each name is first `claim`ed (false: another clip of
+/// this service has it, even one that never made its file: skipped), so no two clips ever go by one name, nor are two
+/// ends ever told of one (round 36: two clips in the same second collided, and one name was told both failed and
+/// saved). What it holds, and where it went.
+pub fn write_clip(path: &Path, config: &Config, samples: &[Sample], claim: impl FnMut(&Path) -> bool) -> std::io::Result<(Summary, PathBuf)> {
+    write_clip_with(path, config, samples, claim, |_| {})
+}
+
+/// A clip's names, from `path` on: `path`, then "<name> (2).mp4", "(3)"…
+pub fn names(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    (1..1000u32).map(move |n| if n == 1 { path.to_path_buf() } else { path.with_file_name(format!("{stem} ({n}).mp4")) })
+}
+
+/// The first name from `path` on that this clip claims and that is free on disk, made exclusively.
+fn create_free(path: &Path, mut claim: impl FnMut(&Path) -> bool) -> std::io::Result<(std::fs::File, PathBuf)> {
+    for p in names(path) {
+        if !claim(&p) {
+            continue;
+        }
+        match cast_mux::open_output(&p, false) {
+            Ok(f) => return Ok((f, p)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
-    w.finish()
+    Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+}
+
+/// [`write_clip`], with `prepare` done to its writer once it is open (the tests: a disk that does not finish).
+fn write_clip_with(
+    path: &Path,
+    config: &Config,
+    samples: &[Sample],
+    claim: impl FnMut(&Path) -> bool,
+    prepare: impl FnOnce(&Writer),
+) -> std::io::Result<(Summary, PathBuf)> {
+    let (file, path) = create_free(path, claim)?;
+    // (a handle on it: what failed is removed by identity, never another file put at its name)
+    let ours = match file.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = cast_mux::remove_if_ours(&file, &path);
+            return Err(e);
+        }
+    };
+    let mut w = match Writer::from_file(file, config) {
+        Ok(w) => w,
+        // its header not even written: nothing of it is anything
+        Err(e) => {
+            let _ = cast_mux::remove_if_ours(&ours, &path);
+            return Err(e);
+        }
+    };
+    // nobody records into a clip: held by its disk while it is finished, it counts in that disk's limit (round 35)
+    w.released_by(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    prepare(&w);
+    let written = samples
+        .iter()
+        .try_for_each(|s| match s {
+            Sample::Video { data, pts_ns, key } => w.write_video(data, *pts_ns, *key),
+            Sample::Audio { track, data, pts_ns } => w.write_audio(*track, data, *pts_ns, AUDIO_FRAME),
+        })
+        .and_then(|()| w.finish());
+    match written {
+        Ok(summary) => Ok((summary, path)),
+        Err(e) => Err(set_aside(e, &ours, &path)),
+    }
+}
+
+/// A clip that failed after its header (a full disk, a sync that failed): if nothing of it plays it goes (ours, by
+/// identity), and the error says so; what plays is kept beside, under a name that says it is unfinished (never at the
+/// clip's name, which the service says was not saved), and the error says where (round 36: a failed clip left a 0- or
+/// 756-byte file, and a whole-looking one at its name).
+fn set_aside(e: std::io::Error, ours: &std::fs::File, path: &Path) -> std::io::Error {
+    if cast_mux::remove_if_ours_and_unrecorded(ours, path) {
+        return e;
+    }
+    // (still ours, at its name: anything else there is not touched)
+    let mine = match (ours.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => {
+            use std::os::unix::fs::MetadataExt;
+            b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+        }
+        _ => false,
+    };
+    if !mine {
+        return e;
+    }
+    // nothing in it plays (a header and a piece of a fragment nobody can read back): it goes, and that is said (round 37:
+    // a "· incompleta" of 1 584 bytes with nothing playable was kept); the clip's pictures were in memory only
+    let plays = cast_mux::inspect::inspect_file(path).is_ok_and(|i| i.tracks.iter().any(|t| t.samples > 0));
+    if !plays && cast_mux::remove_if_ours(ours, path) {
+        return std::io::Error::new(
+            e.kind(),
+            cast_core::trf("{why}: nothing playable was written, and the file was removed", &[("why", e.to_string())]),
+        );
+    }
+    let kept = crate::recorder::keep_beside(path, path, cast_core::tr("unfinished")).unwrap_or_else(|| path.to_path_buf());
+    std::io::Error::new(e.kind(), crate::recorder::kept_message(e.to_string(), &[kept]))
 }
 
 #[cfg(test)]
@@ -135,6 +227,119 @@ mod tests {
     use super::*;
 
     const S: u64 = 1_000_000_000;
+
+    /// A clip that fails leaves nothing that looks saved (round 36: a failed clip left a 0- or 756-byte file, and one
+    /// whose last sync failed stayed at its name, looking whole, while the service said it was not saved): with
+    /// pictures in it, what it holds is kept beside under a name that says it is unfinished, and the error says where;
+    /// with nothing recorded, it goes.
+    #[test]
+    fn a_clip_that_fails_leaves_nothing_that_looks_saved() {
+        use std::sync::atomic::Ordering;
+        const PARAMS: &[u8] =
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let dir = cast_core::testing::path("cast-clip-failed");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video =
+            cast_mux::VideoTrack { codec: cast_core::VideoCodec::H264, width: 640, height: 360, config: cast_mux::avc::avcc(PARAMS).unwrap() };
+        let config = Config { video: Some(video), audio: vec![], fragment_ns: 2 * S, sync: false };
+        let samples: Vec<Sample> = (0..90u64)
+            .map(|i| Sample::Video { data: vec![0, 0, 0, 4, if i % 30 == 0 { 0x65 } else { 0x41 }, 1, 2, 3], pts_ns: i * S / 30, key: i % 30 == 0 })
+            .collect();
+        let fails = |w: &Writer| w.last_sync_fails().store(true, Ordering::SeqCst);
+        let path = dir.join("clip.mp4");
+        let e = write_clip_with(&path, &config, &samples, |_| true, fails).unwrap_err();
+        assert!(!path.exists(), "nothing at the clip's name");
+        let kept = dir.join(format!("clip · {}.mp4", cast_core::tr("unfinished")));
+        assert!(cast_mux::inspect::inspect_file(&kept).is_ok_and(|i| i.video().is_some_and(|v| v.samples == 90)), "kept beside, whole");
+        assert!(e.to_string().contains(&kept.display().to_string()), "{e}");
+        // nothing recorded in it: it goes
+        let empty = dir.join("empty.mp4");
+        assert!(write_clip_with(&empty, &config, &[], |_| true, fails).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the one kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed clip with nothing that plays (its header and a piece of a fragment) goes, and that is said (round 37: a
+    /// "· incompleta" of 1 584 bytes with nothing playable was kept); someone else's file at its name is never touched.
+    #[test]
+    fn a_failed_clip_with_nothing_playable_goes() {
+        let dir = cast_core::testing::path("cast-clip-nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config {
+            video: None,
+            audio: vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }],
+            fragment_ns: 2 * S,
+            sync: false,
+        };
+        let path = dir.join("clip.mp4");
+        drop(Writer::create(&path, &config, false).unwrap());
+        // a piece of a fragment after the header
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[0, 0, 3, 0x20, b'f', b'r', b'e', b'e']).unwrap();
+            f.write_all(&[7u8; 800]).unwrap();
+        }
+        let ours = std::fs::File::open(&path).unwrap();
+        assert!(!cast_mux::remove_if_ours_and_unrecorded(&ours, &path), "not provably empty: a piece is there");
+        let e = set_aside(std::io::Error::from_raw_os_error(libc::ENOSPC), &ours, &path);
+        assert!(!path.exists() && std::fs::read_dir(&dir).unwrap().count() == 0, "nothing kept");
+        let said = cast_core::trf(
+            "{why}: nothing playable was written, and the file was removed",
+            &[("why", std::io::Error::from_raw_os_error(libc::ENOSPC).to_string())],
+        );
+        assert_eq!(e.to_string(), said);
+        // someone else's file at the name: never touched
+        std::fs::write(&path, b"someone's").unwrap();
+        let _ = set_aside(std::io::Error::from_raw_os_error(libc::ENOSPC), &ours, &path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clip is released from the start (nobody records into it): held by its disk in its last sync, it counts in
+    /// that disk's limit (round 35: each clip asked on a stuck disk left a thread nobody counted).
+    #[test]
+    fn a_clip_held_by_its_disk_counts_in_its_limit() {
+        use std::sync::atomic::Ordering;
+        const PARAMS: &[u8] =
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let dir = cast_core::testing::path("cast-clip-held");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video =
+            cast_mux::VideoTrack { codec: cast_core::VideoCodec::H264, width: 640, height: 360, config: cast_mux::avc::avcc(PARAMS).unwrap() };
+        let config = Config { video: Some(video), audio: vec![], fragment_ns: 2 * S, sync: false };
+        let samples: Vec<Sample> = (0..30u64)
+            .map(|i| Sample::Video { data: vec![0, 0, 0, 4, if i == 0 { 0x65 } else { 0x41 }, 1, 2, 3], pts_ns: i * S / 30, key: i == 0 })
+            .collect();
+        // (its disk's flag, and a watch on its life)
+        type Held = std::sync::Arc<std::sync::Mutex<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, cast_mux::PublisherWatch)>>>;
+        let held: Held = Default::default();
+        let (h2, path) = (held.clone(), dir.join("clip.mp4"));
+        let writing = std::thread::spawn(move || {
+            write_clip_with(
+                &path,
+                &config,
+                &samples,
+                |_| true,
+                |w| {
+                    w.stuck_disk().store(true, Ordering::SeqCst);
+                    *h2.lock().unwrap() = Some((w.stuck_disk(), w.publisher_watch().unwrap()));
+                },
+            )
+        });
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let waits = || held.lock().unwrap().as_ref().is_some_and(|(_, w)| w.waits());
+        while !waits() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(waits(), "the clip, held in its last sync, does not count");
+        held.lock().unwrap().as_ref().unwrap().0.store(false, Ordering::SeqCst);
+        assert!(writing.join().unwrap().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_ring_keeps_the_window_and_starts_on_a_keyframe() {
@@ -214,18 +419,33 @@ mod tests {
                 r.push_audio(0, &[0xfc, 0xff, 0xfe], pts);
             }
         }
-        let dir = std::env::temp_dir().join(format!("cast-replay-{}", std::process::id()));
+        let dir = cast_core::testing::path("cast-replay");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clip.mp4");
         let _ = std::fs::remove_file(&path);
-        let summary = write_clip(&path, &config, &r.snapshot()).unwrap();
+        let (summary, at) = write_clip(&path, &config, &r.snapshot(), |_| true).unwrap();
         assert!(summary.video_frames > 100, "{summary:?}");
+        assert_eq!(at, path);
         let i = cast_mux::inspect::inspect_file(&path).unwrap();
         assert!(i.has_mfra && i.tail_bytes == 0);
         let v = i.video().unwrap();
         assert_eq!(v.first_ticks, Some(0), "the clip starts at zero");
         assert!(v.sync_samples >= 1);
-        assert!(write_clip(&path, &config, &r.snapshot()).is_err(), "an existing file is never replaced");
+        // a name taken: the next free one, never over the file there (round 36: two clips in the same second collided)
+        let before = std::fs::read(&path).unwrap();
+        let mut claimed = Vec::new();
+        let (_, second) = write_clip(&path, &config, &r.snapshot(), |p| {
+            claimed.push(p.to_path_buf());
+            true
+        })
+        .unwrap();
+        assert_eq!(second, dir.join("clip (2).mp4"));
+        assert_eq!(claimed, [path.clone(), second.clone()], "each name claimed before it is tried");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "an existing file is never replaced");
+        // a name another clip claimed (even one that never made its file) is skipped
+        let (_, fourth) = write_clip(&path, &config, &r.snapshot(), |p| *p != dir.join("clip (3).mp4")).unwrap();
+        assert_eq!(fourth, dir.join("clip (4).mp4"));
+        assert!(!dir.join("clip (3).mp4").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

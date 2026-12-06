@@ -24,7 +24,30 @@ impl Source {
             _ => None,
         }
     }
+
+    /// Whether an area is one that can be shown as asked: at least [`MIN_AREA_SIDE`] pixels each way and with its far
+    /// corner a pixel position (no overflow). Whether it is on its monitor is known only with the monitor's size
+    /// ([`Rect::inside`]). Every other source passes. An area that does not pass is refused, never shown as the whole
+    /// monitor.
+    pub fn check_area(&self) -> Result<(), String> {
+        let Some(r) = self.crop() else { return Ok(()) };
+        if r.width < MIN_AREA_SIDE || r.height < MIN_AREA_SIDE {
+            return Err(crate::i18n::trf(
+                "An area of the screen is at least {n}×{n} pixels (this one is {w}×{h})",
+                &[("n", MIN_AREA_SIDE.to_string()), ("w", r.width.to_string()), ("h", r.height.to_string())],
+            ));
+        }
+        if r.x.checked_add(r.width).is_none_or(|e| e > MAX_AREA_EDGE) || r.y.checked_add(r.height).is_none_or(|e| e > MAX_AREA_EDGE) {
+            return Err(crate::i18n::tr("The area is not on the screen").into());
+        }
+        Ok(())
+    }
 }
+
+/// The smallest side of an area of the screen, pixels (a smaller one is refused: a pixel blown up shows nothing).
+pub const MIN_AREA_SIDE: u32 = 16;
+/// The farthest an area's edge may be, pixels (no screen is wider).
+pub const MAX_AREA_EDGE: u32 = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
@@ -43,6 +66,11 @@ impl Rect {
         let w = self.width.min(width - x) & !1;
         let h = self.height.min(height - y) & !1;
         (w > 0 && h > 0).then_some(Rect { x, y, width: w, height: h })
+    }
+
+    /// Whether the rectangle lies wholly on a `width` × `height` frame.
+    pub fn inside(&self, width: u32, height: u32) -> bool {
+        u64::from(self.x) + u64::from(self.width) <= u64::from(width) && u64::from(self.y) + u64::from(self.height) <= u64::from(height)
     }
 }
 
@@ -180,6 +208,27 @@ mod tests {
         let out = Rect { x: 1900, y: 1000, width: 400, height: 400 };
         assert_eq!(out.clipped(1920, 1080), Some(Rect { x: 1900, y: 1000, width: 20, height: 80 }));
         assert_eq!(Rect { x: 1920, y: 0, width: 10, height: 10 }.clipped(1920, 1080), None);
+        assert!(r.inside(1920, 1080) && !out.inside(1920, 1080));
+        assert!(Rect { x: 0, y: 0, width: 1920, height: 1080 }.inside(1920, 1080));
+        assert!(!Rect { x: u32::MAX, y: 0, width: u32::MAX, height: 1 }.inside(1920, 1080), "no overflow");
+    }
+
+    /// An area too small to show anything, or past any screen, is refused with a reason (it is never shown as the
+    /// whole monitor); other sources always pass.
+    #[test]
+    fn an_area_is_refused_when_empty_tiny_or_past_any_screen() {
+        let area = |x, y, width, height| Source::Area { connector: "DP-1".into(), x, y, width, height };
+        assert_eq!(area(0, 0, 16, 16).check_area(), Ok(()));
+        assert_eq!(area(100, 50, 800, 600).check_area(), Ok(()));
+        for bad in [area(0, 0, 0, 0), area(0, 0, 1, 1), area(0, 0, 15, 900), area(0, 0, 900, 15)] {
+            let e = bad.check_area().unwrap_err();
+            assert!(e.contains("16×16"), "{e}");
+        }
+        for bad in [area(u32::MAX, 0, 16, 16), area(0, u32::MAX - 4, 16, 16), area(70_000, 0, 16, 16)] {
+            assert!(bad.check_area().is_err(), "{bad:?}");
+        }
+        assert_eq!(Source::Monitor { connector: "DP-1".into() }.check_area(), Ok(()));
+        assert_eq!(Source::Window { id: 1 }.check_area(), Ok(()));
     }
 
     #[test]

@@ -94,7 +94,10 @@ impl Section {
     /// What the page needs from the engine that it does not have yet (said on the page, never hidden).
     pub fn missing(self) -> &'static str {
         match self {
-            Section::Studio | Section::Recording | Section::Settings => "",
+            Section::Studio | Section::Recording => "",
+            Section::Settings => tr(
+                "This page is not built yet. Meanwhile each setting is where it acts: the output folder, the profile, the sound and the cursor on the Studio; the keys on Control; the recording service's consent in ~/.config/kalango/cast.toml.",
+            ),
             Section::SceneEditor => tr("The engine has no scenes yet: a scene with its sources and their places comes with the scene editor."),
             Section::Audio => {
                 tr("The engine records the computer's sound and the microphone, but has no live mixer yet (levels, voice isolation, tracks).")
@@ -227,6 +230,84 @@ fn empty_state(icon_name: &'static str, title: &str, body: &str) -> gtk::Box {
     b
 }
 
+/// What the toolbar's menu offers: every entry does something real.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MenuItem {
+    Settings,
+    Folder,
+    Keys,
+    About,
+    Close,
+}
+
+impl MenuItem {
+    const ALL: [MenuItem; 5] = [MenuItem::Settings, MenuItem::Folder, MenuItem::Keys, MenuItem::About, MenuItem::Close];
+
+    fn title(self) -> &'static str {
+        match self {
+            MenuItem::Settings => tr("Settings"),
+            MenuItem::Folder => tr("Open the recordings folder"),
+            MenuItem::Keys => tr("Keys and control"),
+            MenuItem::About => tr("About Kalango Cast"),
+            MenuItem::Close => tr("Close the window"),
+        }
+    }
+}
+
+/// The toolbar's menu: Settings, the recordings folder, the keys (Control), About and closing the window.
+fn menu_popover(
+    button: &gtk::Button,
+    window: &gtk::ApplicationWindow,
+    go: std::rc::Rc<dyn Fn(Section)>,
+    folder: std::rc::Rc<std::cell::RefCell<std::path::PathBuf>>,
+) {
+    let pop = gtk::Popover::new();
+    pop.set_parent(button);
+    pop.add_css_class("app-menu");
+    let col = vbox(2);
+    for item in MenuItem::ALL {
+        let b = gtk::Button::builder().label(item.title()).css_classes(["flat", "app-menu-item"]).build();
+        if let Some(l) = b.child().and_downcast::<gtk::Label>() {
+            l.set_xalign(0.0);
+        }
+        let (pop2, window, go, folder) = (pop.clone(), window.clone(), go.clone(), folder.clone());
+        b.connect_clicked(move |_| {
+            pop2.popdown();
+            match item {
+                MenuItem::Settings => go(Section::Settings),
+                MenuItem::Keys => go(Section::Control),
+                MenuItem::Folder => {
+                    let dir = folder.borrow().clone();
+                    gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir))).launch(Some(&window), gtk::gio::Cancellable::NONE, |_| {});
+                }
+                MenuItem::About => about(&window),
+                MenuItem::Close => window.close(),
+            }
+        });
+        col.append(&b);
+    }
+    pop.set_child(Some(&col));
+    button.connect_clicked(move |_| pop.popup());
+}
+
+/// "Sobre o Kalango Cast": the name, the version, the licence and where the code is.
+fn about(window: &gtk::ApplicationWindow) {
+    let logo = gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)).ok();
+    let d = gtk::AboutDialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .program_name(tr("Kalango Cast"))
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments(tr("Screen recording and streaming studio of KalangoOS."))
+        .license_type(gtk::License::Gpl30)
+        .website(env!("CARGO_PKG_REPOSITORY"))
+        .build();
+    if let Some(t) = logo {
+        d.set_logo(Some(&t));
+    }
+    d.present();
+}
+
 /// The page of a rail destination the engine does not support yet: its title, what it will do and what is missing.
 fn later_page(s: Section) -> gtk::Box {
     let page = vbox(0);
@@ -326,26 +407,79 @@ fn divider_h() -> gtk::Box {
     d
 }
 
-/// The widgets of the window, in the places of the design.
 /// The Studio's breakpoints (the design's "Janela estreita · como a tela cede"): ≥ 1600 px the design's layout; below
 /// 1600 the second row's side panels narrow; below 1280 the scenes column becomes a strip above the rows; below 1100 the
-/// first row stacks (program first); below 1024 the second row becomes tabs. Nothing disappears, nothing scrolls
-/// sideways; recording stays on top.
+/// preview becomes a tab beside the program ("Programa | Prévia"), the transitions a row under them, and the session bar
+/// keeps only what records (no service badge, no studio mode); below 1024 the second row and the Director become tabs
+/// (Mixer open). Nothing disappears, nothing scrolls sideways; recording stays on top.
 pub struct Responsive {
     sidebar: gtk::ScrolledWindow,
     scene_strip: gtk::Box,
     row1: gtk::Box,
     left_col: gtk::Box,
+    top_left: gtk::Box,
+    preview_col: gtk::Box,
     program_col: gtk::Box,
+    /// The headers of the preview and the program ("PRÉVIA", "NO AR"): replaced by the tabs below 1100 px.
+    heads: [gtk::Box; 2],
+    /// "Programa | Prévia" and the ON AIR badge (below 1100 px); `view_seg` holds the two tabs.
+    view_tabs: gtk::Box,
+    view_seg: gtk::Box,
+    transitions: gtk::Box,
+    /// Pushes "Switch" to the end of the transitions' row (below 1100 px).
+    transitions_gap: gtk::Box,
     markers: gtk::Box,
+    /// Where the markers go below 1100 px: after the second row (the design puts the tabs right under the transitions).
+    center: gtk::Box,
     row2: gtk::Box,
     row2_tabs: gtk::Box,
-    panels: [gtk::Box; 3],
-    /// The session bar's "Studio mode" (an off placeholder): it leaves narrow windows, as in the design.
+    /// Sources, mixer, output health, and the Director's panel (a tab below 1024 px, the strip at the right above).
+    panels: [gtk::Box; 4],
+    director_strip: gtk::Box,
+    /// The session bar's "Studio mode" (an off placeholder) and service badge: they leave narrow windows, as in the design.
     studio_mode: gtk::Box,
-    /// The open tab of the second row below 1024 px.
+    service_chip: gtk::Label,
+    /// The session bar: record, broadcast, pause and mark sit in its middle, and at its end in a narrow window (as the
+    /// design), where the service badge and the studio mode leave.
+    session: gtk::CenterBox,
+    session_actions: gtk::Box,
+    session_end: gtk::Box,
+    /// The open tab of the second row below 1024 px (0 Mixer, 1 Sources, 2 Health, 3 Director: the design's order).
     tab: std::cell::Cell<usize>,
+    /// The open view below 1100 px (0 Program, 1 Preview).
+    view: std::cell::Cell<usize>,
     level: std::cell::Cell<i32>,
+}
+
+/// What the Studio shows at a breakpoint level ([`level_of`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    scenes_column: bool,
+    scene_strip: bool,
+    /// "Programa | Prévia" tabs (one view at a time), the transitions as a row under it.
+    view_tabs: bool,
+    /// The service badge and the studio mode in the session bar.
+    bar_extras: bool,
+    /// The second row and the Director as tabs (and no Director strip).
+    panel_tabs: bool,
+}
+
+fn layout(level: i32) -> Layout {
+    Layout { scenes_column: level <= 1, scene_strip: level >= 2, view_tabs: level >= 3, bar_extras: level <= 2, panel_tabs: level >= 4 }
+}
+
+/// The second row's tabs in the design's order, and the panel each opens (an index into `Responsive::panels`).
+const PANEL_TABS: [usize; 4] = [1, 0, 2, 3];
+
+/// Moves `w` to the end of `to` (from whatever box holds it).
+fn move_to(w: &gtk::Box, to: &gtk::Box) {
+    if w.parent().as_ref() == Some(to.upcast_ref()) {
+        return;
+    }
+    if let Some(from) = w.parent().and_downcast::<gtk::Box>() {
+        from.remove(w);
+    }
+    to.append(w);
 }
 
 /// The breakpoint level of a window width.
@@ -370,9 +504,44 @@ impl Responsive {
             return;
         }
         self.level.set(level);
-        self.sidebar.set_visible(level <= 1);
-        self.studio_mode.set_visible(level <= 2);
-        self.scene_strip.set_visible(level >= 2);
+        let l = layout(level);
+        self.sidebar.set_visible(l.scenes_column);
+        self.studio_mode.set_visible(l.bar_extras);
+        self.service_chip.set_visible(l.bar_extras);
+        if l.bar_extras {
+            self.session.set_end_widget(Some(&self.session_end));
+            self.session.set_center_widget(Some(&self.session_actions));
+        } else {
+            self.session.set_center_widget(None::<&gtk::Widget>);
+            self.session.set_end_widget(Some(&self.session_actions));
+        }
+        self.scene_strip.set_visible(l.scene_strip);
+        // one view at a time under "Programa | Prévia"; the transitions a row under it, the markers after the panels
+        self.view_tabs.set_visible(l.view_tabs);
+        for h in &self.heads {
+            h.set_visible(!l.view_tabs);
+        }
+        self.program_col.set_visible(!l.view_tabs || self.view.get() == 0);
+        self.preview_col.set_visible(!l.view_tabs || self.view.get() == 1);
+        let row = if l.view_tabs { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical };
+        self.transitions.set_orientation(row);
+        self.transitions.set_margin_top(if l.view_tabs { 0 } else { 25 });
+        self.transitions_gap.set_visible(l.view_tabs);
+        self.top_left.set_orientation(if l.view_tabs { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
+        self.top_left.set_hexpand(l.view_tabs);
+        self.preview_col.set_hexpand(l.view_tabs);
+        if l.view_tabs {
+            move_to(&self.markers, &self.center);
+        } else {
+            move_to(&self.markers, &self.left_col);
+        }
+        for (i, b) in self.view_seg.observe_children().into_iter().flatten().filter_map(|o| o.downcast::<gtk::Widget>().ok()).enumerate() {
+            if i == self.view.get() {
+                b.add_css_class("on");
+            } else {
+                b.remove_css_class("on");
+            }
+        }
         let stacked = level >= 3;
         self.row1.set_orientation(if stacked { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
         if stacked {
@@ -383,17 +552,21 @@ impl Responsive {
         self.left_col.set_hexpand(stacked);
         self.markers.set_hexpand(stacked);
         self.markers.set_size_request(if stacked { -1 } else { 600 }, 153);
-        let [sources, mixer, health] = &self.panels;
+        let [sources, mixer, health, director] = &self.panels;
         let (sw, hw) = if level == 0 { (360, 320) } else { (300, 280) };
-        let tabs = level >= 4;
+        let tabs = l.panel_tabs;
         self.row2_tabs.set_visible(tabs);
+        self.director_strip.set_visible(!tabs);
+        let open = PANEL_TABS[self.tab.get()];
         for (i, p) in self.panels.iter().enumerate() {
-            p.set_visible(!tabs || i == self.tab.get());
+            // the Director's panel is a tab only; above 1024 px the Director is the strip at the right
+            p.set_visible(if tabs { i == open } else { i != 3 });
             p.set_hexpand(tabs || std::ptr::eq(p, mixer));
         }
         sources.set_size_request(if tabs { -1 } else { sw }, 339);
         health.set_size_request(if tabs { -1 } else { hw }, 339);
         mixer.set_size_request(if tabs { -1 } else { 240 }, 339);
+        director.set_size_request(-1, 339);
         for (i, b) in self.row2_tabs.observe_children().into_iter().flatten().filter_map(|o| o.downcast::<gtk::Widget>().ok()).enumerate() {
             if i == self.tab.get() {
                 b.add_css_class("on");
@@ -494,7 +667,22 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     toolbar.set_widget_name("toolbar");
     let brand = label(tr("Kalango Cast"), &["app-title"]);
     brand.set_widget_name("brand");
+    brand.set_hexpand(false);
     toolbar.append(&brand);
+    // the recording indicator, in the header of every page (a recording of another program the person allowed
+    // included): the red dot, what records, and its time
+    let header_rec = hbox(6);
+    header_rec.add_css_class("header-rec");
+    header_rec.set_valign(gtk::Align::Center);
+    header_rec.set_margin_start(14);
+    let header_dot = gtk::Label::new(Some("●"));
+    header_dot.add_css_class("header-rec-dot");
+    header_rec.append(&header_dot);
+    let header_rec_label = gtk::Label::new(None);
+    header_rec_label.add_css_class("header-rec-text");
+    header_rec.append(&header_rec_label);
+    header_rec.set_visible(false);
+    toolbar.append(&header_rec);
     toolbar.append(&spacer());
     let search = hbox(8);
     search.add_css_class("searchbox");
@@ -651,6 +839,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let banner_icon = icon("alert", 16, &["banner-icon"]);
     banner_icon.set_valign(gtk::Align::Start);
     banner_box.append(&banner_icon);
+    let banner_done = icon("check", 16, &["banner-icon"]);
+    banner_done.set_valign(gtk::Align::Start);
+    banner_done.set_visible(false);
+    banner_box.append(&banner_done);
     banner_box.append(&banner_label);
     banner_box.append(&banner_dismiss);
     let banner = gtk::Revealer::builder().transition_type(gtk::RevealerTransitionType::SlideDown).transition_duration(200).child(&banner_box).build();
@@ -708,6 +900,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
 
     // ---- first row: preview (480 × 270) + transitions (104) + program (780 × 439)
     let preview_col = vbox(7);
+    preview_col.set_hexpand(false);
     let ph = hbox(12);
     ph.set_size_request(-1, 18);
     ph.append(&label(tr("PREVIEW"), &["caps", "accent-text"]));
@@ -763,6 +956,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         b.set_size_request(104, 30);
         transitions.append(&b);
     }
+    let transitions_gap = hbox(0);
+    transitions_gap.set_hexpand(true);
+    transitions_gap.set_visible(false);
+    transitions.append(&transitions_gap);
     let swap = not_yet_button(tr("Switch"), None, Section::SceneEditor.missing());
     swap.add_css_class("swap");
     swap.set_size_request(104, 36);
@@ -796,6 +993,23 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     row1.set_valign(gtk::Align::Start);
     row1.append(&left_col);
     row1.append(&program_col);
+    // below 1100 px: "Programa | Prévia · Próxima cena" (one view at a time) and the ON AIR badge, as the design
+    let view_tabs = hbox(2);
+    view_tabs.set_visible(false);
+    let view_seg = hbox(2);
+    view_seg.add_css_class("approve-seg");
+    let preview_tab = format!("{} · {}", tr("Preview"), tr("Next scene"));
+    let mut view_btns = Vec::new();
+    for t in [tr("Program"), preview_tab.as_str()] {
+        let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
+        view_seg.append(&b);
+        view_btns.push(b);
+    }
+    view_tabs.append(&view_seg);
+    let view_gap = hbox(0);
+    view_gap.set_hexpand(true);
+    view_tabs.append(&view_gap);
+    view_tabs.append(&label(tr("ON AIR"), &["on-air"]));
 
     // ---- second row: sources (360) + mixer (696) + output health (320)
     let (sources_panel, sources_head, sources_body) = panel(tr("Sources"), Some(tr("What the compositor offers")));
@@ -825,14 +1039,66 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let iso_check = gtk::CheckButton::new();
     // the replay buffer's choice: the state behind Performance's switch (the profile sets where it starts)
     let replay_check = gtk::CheckButton::new();
+    // the replay card's button and line: the window drives them, F9 presses the button
+    let replay = crate::iso::ReplayControls::new();
+    // a start made by hand: a real click or key on Record (never the accessibility bus's "click"), or its shortcut
+    // (decided from the very event: a plain real click or key on Record, the window active; the click it makes is the
+    // person's own only while it runs: see `control::Hand`)
+    let hand = crate::control::Hand::default();
+    {
+        let active = |w: &gtk::Button| w.root().and_downcast::<gtk::Window>().is_some_and(|w| w.is_active());
+        // the pointer: ours, before the button's own (the press is claimed, so the button never clicks it a second time)
+        let press = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_PRIMARY).propagation_phase(gtk::PropagationPhase::Capture).build();
+        press.connect_pressed(|g, _, _, _| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+        });
+        let (h, b) = (hand.clone(), record_btn.clone());
+        press.connect_released(move |g, n, x, y| {
+            let inside = b.contains(x, y);
+            if !inside || !b.is_sensitive() {
+                return;
+            }
+            let real = g.current_event().is_some();
+            let state = g.current_event_state();
+            if crate::control::by_hand_release(n, real, inside, state, active(&b)) {
+                h.click(|| b.emit_clicked());
+            } else {
+                b.emit_clicked();
+            }
+        });
+        record_btn.add_controller(press);
+        let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+        let (h, b) = (hand.clone(), record_btn.clone());
+        keys.connect_key_pressed(move |c, k, _, state| {
+            use gtk::gdk::Key;
+            if !matches!(k, Key::space | Key::Return | Key::KP_Enter) || !b.is_sensitive() {
+                return gtk::glib::Propagation::Proceed;
+            }
+            if crate::control::by_hand_key(k, c.current_event().is_some(), state, active(&b)) {
+                h.click(|| b.emit_clicked());
+            } else {
+                b.emit_clicked();
+            }
+            gtk::glib::Propagation::Stop
+        });
+        record_btn.add_controller(keys);
+    }
+    let grants = crate::control::GrantsPanel::new();
     let mic_switch = gtk::Switch::builder().valign(gtk::Align::Center).build();
-    for (name, ic, sw) in [(tr("Computer sound"), "volume", &desktop_switch), (tr("Microphone"), "mic", &mic_switch)] {
+    // under each row while a recording runs: whether that recording captures it (the switch is the next recording's)
+    let desktop_now = label("", &["t11", "semibold"]);
+    let mic_now = label("", &["t11", "semibold"]);
+    // the same, on the Audio page
+    let audio_now = label("", &["t12", "semibold", "capture-on"]);
+    for (name, ic, sw, now) in [(tr("Computer sound"), "volume", &desktop_switch, &desktop_now), (tr("Microphone"), "mic", &mic_switch, &mic_now)] {
         let ch = hbox(10);
         ch.add_css_class("channel");
         ch.append(&icon(ic, 14, &["muted-fg"]));
         let col = vbox(6);
         col.set_hexpand(true);
         col.append(&label(name, &["t12", "medium"]));
+        now.set_visible(false);
+        col.append(now);
         let meter = hbox(0);
         meter.add_css_class("meter");
         meter.set_tooltip_text(Some(Section::Audio.missing()));
@@ -909,19 +1175,27 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     row2.append(&mixer);
     row2.append(&health);
 
-    // below 1024 px the second row becomes tabs (the design's narrow window)
+    // the Director as a tab of the narrow window (above 1024 px it is the strip at the right)
+    let (director_panel, _, director_body) = panel(tr("AI Director"), None);
+    let dn = label(Section::Director.missing(), &["t12", "muted"]);
+    dn.set_wrap(true);
+    director_body.append(&dn);
+    director_panel.set_visible(false);
+    row2.append(&director_panel);
+    // below 1024 px the second row and the Director become tabs (the design's narrow window: Mixer open)
     let row2_tabs = hbox(2);
     row2_tabs.add_css_class("approve-seg");
     row2_tabs.set_halign(gtk::Align::Start);
     row2_tabs.set_visible(false);
     let mut tab_btns = Vec::new();
-    for t in [tr("Sources"), tr("Mixer"), tr("Output health")] {
+    for t in [tr("Mixer"), tr("Sources"), tr("Health"), tr("AI Director")] {
         let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
         row2_tabs.append(&b);
         tab_btns.push(b);
     }
     let center = vbox(16);
     center.add_css_class("studio-center");
+    center.append(&view_tabs);
     center.append(&row1);
     center.append(&row2_tabs);
     center.append(&row2);
@@ -972,13 +1246,27 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         scene_strip,
         row1: row1.clone(),
         left_col: left_col.clone(),
+        top_left: top_left.clone(),
+        preview_col: preview_col.clone(),
         program_col: program_col.clone(),
+        heads: [ph.clone(), pgh.clone()],
+        view_tabs: view_tabs.clone(),
+        view_seg,
+        transitions: transitions.clone(),
+        transitions_gap,
         markers: markers.clone(),
+        center: center.clone(),
         row2: row2.clone(),
         row2_tabs,
-        panels: [sources_panel.clone(), mixer.clone(), health.clone()],
+        panels: [sources_panel.clone(), mixer.clone(), health.clone(), director_panel],
+        director_strip: director.clone(),
         studio_mode: studio_mode.clone(),
+        service_chip: service_chip.clone(),
+        session: session_center.clone(),
+        session_actions: actions.clone(),
+        session_end: session_end.clone(),
         tab: std::cell::Cell::new(0),
+        view: std::cell::Cell::new(0),
         level: std::cell::Cell::new(-1),
     });
     {
@@ -989,8 +1277,16 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         let r = responsive.clone();
         b.connect_clicked(move |_| {
             r.tab.set(i);
-            r.level.set(-1);
-            r.apply(4);
+            let level = r.level.replace(-1);
+            r.apply(level);
+        });
+    }
+    for (i, b) in view_btns.iter().enumerate() {
+        let r = responsive.clone();
+        b.connect_clicked(move |_| {
+            r.view.set(i);
+            let level = r.level.replace(-1);
+            r.apply(level);
         });
     }
     let studio_body = hbox(0);
@@ -1033,10 +1329,16 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 profiles: profile_btns.clone(),
                 folder: out_folder.clone(),
                 folder_label: folder_label.clone(),
+                replay: replay.clone(),
+                hand: hand.clone(),
+                grants: grants.clone(),
             });
             stack.add_named(&page_scroll(&page), Some(s.key()));
         } else if s == Section::Audio {
-            stack.add_named(&page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone(), iso_check.clone())), Some(s.key()));
+            stack.add_named(
+                &page_scroll(&crate::audio::page(desktop_switch.clone(), mic_switch.clone(), iso_check.clone(), audio_now.clone())),
+                Some(s.key()),
+            );
         } else if s == Section::Performance {
             stack.add_named(&page_scroll(&crate::performance::page(replay_check.clone())), Some(s.key()));
         } else if s != Section::Studio && s != Section::Recording {
@@ -1076,6 +1378,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             desktop_switch.clone(),
             mic_switch.clone(),
             pause.clone(),
+            replay.clone(),
         );
         stack.add_named(&page_scroll(&page), Some(Section::Recording.key()));
     }
@@ -1090,6 +1393,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         let go = go.clone();
         b.connect_clicked(move |_| go(s));
     }
+    menu_popover(&menu, &window, go.clone(), out_folder.clone());
     if crate::first_use::needed() {
         stack.set_visible_child_name("first-use");
     } else {
@@ -1138,6 +1442,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         banner_box,
         banner_label,
         banner_dismiss,
+        banner_icons: [banner_icon, banner_done],
         profile_btns,
         sources_list,
         first_sources,
@@ -1159,17 +1464,32 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         folder_btn,
         desktop_switch,
         mic_switch,
+        desktop_now,
+        mic_now,
+        audio_now,
+        header_rec,
+        header_rec_label,
         cursor_check,
         iso_check: iso_check.clone(),
         replay_check: replay_check.clone(),
+        replay,
         scrim,
         out_folder,
         file_label,
+        hand,
+        grants,
     }
 }
 
 /// The rules of the Studio on top of the sibling apps' sheet (`ui::style`): sizes and colours of the design.
 pub const CSS: &str = r#"
+.app-menu > contents { padding: 6px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
+button.app-menu-item { min-height: 30px; padding: 0 12px; border-radius: 4px; background: transparent; box-shadow: none; }
+button.app-menu-item:hover { background: @k_surface2; }
+.header-rec { padding: 2px 10px; border-radius: 6px; background: alpha(@k_red, 0.14); }
+.header-rec-dot { color: @k_red; font-size: 12px; }
+.capture-on { color: @k_red; }
+.header-rec-text { color: @k_red; font-size: 12px; font-weight: 600; }
 .caps { font-size: 10px; font-weight: 600; color: @k_dim; letter-spacing: 0; }
 .accent-text { color: @k_accent_text; }
 .accent-fg { color: @k_accent_text; }
@@ -1231,9 +1551,19 @@ button.approve-opt.on { background: @k_raised; color: @k_text; }
 .approve-warn { padding: 12px; border-radius: 6px; background: @k_surface2; }
 .approve-dot { min-width: 8px; min-height: 8px; border-radius: 99px; background: @k_red; margin-top: 3px; }
 .approve-foot { padding: 14px 20px; }
+.approve-foot button:focus-visible { outline: 2px solid @k_accent_text; outline-offset: 2px; }
+.approve-block-row { padding: 0 20px 14px 20px; }
+.allow-now { min-height: 36px; padding: 0 12px; border-radius: 4px; background: @k_accent; color: @k_accent_fg; font-size: 12px; font-weight: 500; }
+.allow-now:disabled { opacity: 0.5; }
+.allow-now:focus-visible { outline: 2px solid @k_accent_text; outline-offset: 2px; }
+.block-now { min-height: 32px; padding: 0 12px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; color: @k_text; font-size: 12px; }
+.block-now:disabled { opacity: 0.5; }
+.block-now:focus-visible { outline: 2px solid @k_accent_text; outline-offset: 2px; }
 .scrim { background: alpha(@k_scrim, 0.62); }
 .banner { margin: 12px 16px 0 16px; padding: 12px 14px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_gold; }
 .banner.error { border-color: @k_coral; }
+.banner.done { border-color: @k_teal; }
+.banner.done .banner-icon { color: @k_teal; }
 .banner .banner-icon { color: @k_gold; }
 .banner.error .banner-icon { color: @k_coral; }
 button.banner-ok { min-height: 24px; padding: 0 12px; border-radius: 4px; background: transparent; border: none; box-shadow: none; color: @k_text2; font-size: 11px; font-weight: 500; }
@@ -1245,3 +1575,45 @@ list.sources row { min-height: 40px; border-radius: 6px; padding: 0 4px 0 10px; 
 .teal-fg { color: @k_teal; }
 list.sources row:selected { background: @k_control2; }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every destination drawn but not built says what is missing (never "Ainda não disponível" alone).
+    #[test]
+    fn every_page_not_built_yet_says_what_is_missing() {
+        for s in Section::RAIL.into_iter().chain([Section::Settings]) {
+            let built = matches!(s, Section::Studio | Section::Recording);
+            assert_eq!(s.missing().is_empty(), built, "{s:?}");
+        }
+    }
+
+    /// The narrow window as the design draws it (960 px): scenes as a strip, "Programa | Prévia" tabs with the
+    /// transitions under them, Mixer/Fontes/Saúde/Diretor IA tabs, no service badge in the bar; the wide one keeps the
+    /// design's columns.
+    #[test]
+    fn the_narrow_window_follows_the_design() {
+        let narrow = layout(level_of(960));
+        assert_eq!(narrow, Layout { scenes_column: false, scene_strip: true, view_tabs: true, bar_extras: false, panel_tabs: true });
+        let wide = layout(level_of(1792));
+        assert_eq!(wide, Layout { scenes_column: true, scene_strip: false, view_tabs: false, bar_extras: true, panel_tabs: false });
+        let mid = layout(level_of(1050));
+        assert!(mid.view_tabs && !mid.panel_tabs && !mid.bar_extras, "{mid:?}");
+        assert_eq!(PANEL_TABS[0], 1, "the Mixer (the most used) is the first tab and the one open");
+        let mut all = PANEL_TABS;
+        all.sort();
+        assert_eq!(all, [0, 1, 2, 3], "every panel has a tab");
+    }
+
+    /// The toolbar's menu: each entry named, none twice.
+    #[test]
+    fn the_menu_entries_are_named_and_distinct() {
+        let titles: Vec<&str> = MenuItem::ALL.iter().map(|m| m.title()).collect();
+        assert!(titles.iter().all(|t| !t.is_empty()));
+        let mut dedup = titles.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(dedup.len(), titles.len());
+    }
+}

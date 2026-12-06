@@ -4,7 +4,9 @@
 //! creates the GPU context and the encoder there: GL contexts belong to a thread), which says which DMA-BUF
 //! modifiers it can import; those are offered first (the compositor picks one and allocates GPU buffers), then a
 //! shared-memory format as the fallback. Each frame is handed to the sink during PipeWire's `process` callback,
-//! with the buffer's fds (never mapped) or its mapped memory, and given back to the compositor right after.
+//! with the buffer's fds (never mapped) or its mapped memory, and given back to the compositor right after; or, when
+//! the sink holds it back (a frame early for the recording's rate: `cast_core::rate`), kept until the sink's time for
+//! it, handed again then (a loop timer), and given back; a newer frame first gives it back unseen.
 
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,8 +40,10 @@ pub struct StreamFormat {
 pub trait VideoSink {
     /// The format was (re)negotiated: the buffers that come next are of this kind.
     fn format(&mut self, format: &StreamFormat);
-    /// A frame, received at `received_ns` (monotonic). Its buffer goes back to the compositor when this returns.
-    fn frame(&mut self, frame: &VideoFrame, received_ns: u64);
+    /// A frame, received at `received_ns` (monotonic). Its buffer goes back to the compositor when this returns; or,
+    /// when this returns `Some(t)`, it is kept and the frame handed again at monotonic `t` (as received then), unless a
+    /// newer frame comes first (it then goes back unseen). Handed again, it goes back whatever this returns.
+    fn frame(&mut self, frame: &VideoFrame, received_ns: u64) -> Option<u64>;
     /// A frame the compositor sent empty or marked corrupted, or that came while the sink was busy.
     fn skipped(&mut self) {}
     /// A callback panicked (in this sink or below it): the capture stops and nothing else reaches the sink.
@@ -189,6 +193,8 @@ fn meta_header_pod() -> Vec<u8> {
 struct State {
     sink: Guarded<Box<dyn VideoSink>>,
     inner: Inner,
+    /// The buffer the sink held back (not given back to the compositor) and when to hand it again (monotonic ns).
+    held: Option<(*mut pw::sys::pw_buffer, u64)>,
 }
 
 struct Inner {
@@ -252,12 +258,33 @@ where
         Ok(s) => s,
         Err(e) => return fail(e.into()),
     };
-    let state = State { sink: Guarded::new(sink), inner: Inner { format: None, counters, planes: Vec::with_capacity(4) } };
+    let state = std::rc::Rc::new(std::cell::RefCell::new(State {
+        sink: Guarded::new(sink),
+        inner: Inner { format: None, counters, planes: Vec::with_capacity(4) },
+        held: None,
+    }));
     let quit_loop: std::rc::Rc<dyn Fn()> = {
         let ml = mainloop.clone();
         std::rc::Rc::new(move || ml.quit())
     };
-    let (quit_a, quit_b) = (quit_loop.clone(), quit_loop);
+    let (quit_a, quit_b, quit_c) = (quit_loop.clone(), quit_loop.clone(), quit_loop);
+    // the held frame's time came with no newer frame: handed again, then given back
+    let stream_ptr = stream.as_raw_ptr();
+    let timer_state = state.clone();
+    let timer = mainloop.loop_().add_timer(move |_| {
+        let mut st = timer_state.borrow_mut();
+        let Some((buf, at)) = st.held.take() else { return };
+        let State { sink, inner, .. } = &mut *st;
+        sink.call(&*quit_c, |sink| {
+            // SAFETY: `buf` was dequeued from this stream and not given back (held); its data stays valid until it is.
+            let _ = unsafe { deliver(inner, &mut **sink, buf, at, true) };
+        });
+        // SAFETY: the stream outlives this timer (declared before it), and `buf` is given back once.
+        unsafe { pw::sys::pw_stream_queue_buffer(stream_ptr, buf) };
+    });
+    // SAFETY: the timer lives until this function returns, after the listener (declared after it, dropped before it)
+    // whose callbacks are the only ones to use this reference.
+    let timer_ref: &'static pw::loop_::TimerSource<'static> = unsafe { &*std::ptr::from_ref(&timer).cast::<pw::loop_::TimerSource<'static>>() };
     let listener = stream
         .add_local_listener_with_user_data(state)
         .param_changed(move |stream, st, id, param| {
@@ -265,9 +292,10 @@ where
             if id != ParamType::Format.as_raw() {
                 return;
             }
+            let mut st = st.borrow_mut();
             // everything here runs inside the sink's guard (parsing, the sink, building the pods): a panic never
             // unwinds into PipeWire's C frames
-            let State { sink, inner } = st;
+            let State { sink, inner, .. } = &mut *st;
             sink.call(&*quit_a, |sink| {
                 let mut info = VideoInfoRaw::new();
                 if info.parse(param).is_err() {
@@ -287,6 +315,13 @@ where
                 let _ = stream.update_params(&mut [b, m]);
             });
         })
+        .remove_buffer(|_, st, buf| {
+            // a buffer going away (a renegotiation) is never handed again
+            let mut st = st.borrow_mut();
+            if st.held.is_some_and(|(held, _)| held == buf) {
+                st.held = None;
+            }
+        })
         .process(move |stream, st| {
             // SAFETY: dequeue returns null or a buffer owned by the stream until we queue it back below.
             let buf = unsafe { stream.dequeue_raw_buffer() };
@@ -294,11 +329,25 @@ where
                 return;
             }
             let now = monotonic_ns();
+            let mut st = st.borrow_mut();
+            // a newer frame: the one held back goes back unseen (this one stands for it)
+            if let Some((old, _)) = st.held.take() {
+                // SAFETY: it came from this stream's dequeue and was not given back.
+                unsafe { stream.queue_raw_buffer(old) };
+            }
+            let State { sink, inner, held } = &mut *st;
+            let mut until = None;
             // SAFETY: buf is a valid pw_buffer; its spa_buffer and datas stay valid until queued back. A panic in the
             // sink is caught here (it must not unwind into PipeWire's C frames).
-            st.sink.call(&*quit_b, |sink| unsafe { deliver(&mut st.inner, &mut **sink, buf, now) });
-            // SAFETY: the buffer came from this stream's dequeue and is given back once.
-            unsafe { stream.queue_raw_buffer(buf) };
+            sink.call(&*quit_b, |sink| until = unsafe { deliver(inner, &mut **sink, buf, now, false) });
+            match until {
+                Some(at) => {
+                    *held = Some((buf, at));
+                    let _ = timer_ref.update_timer(Some(std::time::Duration::from_nanos(at.saturating_sub(now).max(1))), None);
+                }
+                // SAFETY: the buffer came from this stream's dequeue and is given back once.
+                None => unsafe { stream.queue_raw_buffer(buf) },
+            }
         })
         .register();
     let _listener = match listener {
@@ -324,21 +373,21 @@ where
     Ok(())
 }
 
-/// Hands one buffer to the sink.
+/// Hands one buffer to the sink (`again`: a held one, already counted); what the sink returned for it.
 ///
 /// # Safety
 /// `buf` must be a dequeued, not yet queued pw_buffer of the stream.
-unsafe fn deliver(st: &mut Inner, sink: &mut dyn VideoSink, buf: *mut pw::sys::pw_buffer, now: u64) {
+unsafe fn deliver(st: &mut Inner, sink: &mut dyn VideoSink, buf: *mut pw::sys::pw_buffer, now: u64, again: bool) -> Option<u64> {
     // SAFETY: guaranteed by the caller.
     let spa_buf = unsafe { (*buf).buffer };
     if spa_buf.is_null() {
-        return;
+        return None;
     }
     // SAFETY: spa_buf is valid; datas has n_datas entries.
     let (n, datas) = unsafe { ((*spa_buf).n_datas as usize, (*spa_buf).datas) };
-    let Some(format) = st.format else { return };
+    let format = st.format?;
     if n == 0 || datas.is_null() {
-        return;
+        return None;
     }
     // SAFETY: datas[0] exists (n > 0); its chunk pointer is set by PipeWire.
     let d0 = unsafe { &*datas };
@@ -347,8 +396,13 @@ unsafe fn deliver(st: &mut Inner, sink: &mut dyn VideoSink, buf: *mut pw::sys::p
     if chunk.flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0 || (chunk.size == 0 && d0.type_ != spa::sys::SPA_DATA_DmaBuf) {
         st.counters.skipped.fetch_add(1, Ordering::Relaxed);
         sink.skipped();
-        return;
+        return None;
     }
+    let count = |st: &Inner| {
+        if !again {
+            st.counters.frames.fetch_add(1, Ordering::Relaxed);
+        }
+    };
     match d0.type_ {
         spa::sys::SPA_DATA_DmaBuf => {
             st.planes.clear();
@@ -366,12 +420,12 @@ unsafe fn deliver(st: &mut Inner, sink: &mut dyn VideoSink, buf: *mut pw::sys::p
                 modifier: format.modifier.unwrap_or(cast_core::modifier::INVALID),
                 planes: &st.planes,
             });
-            st.counters.frames.fetch_add(1, Ordering::Relaxed);
-            sink.frame(&frame, now);
+            count(st);
+            sink.frame(&frame, now)
         }
         spa::sys::SPA_DATA_MemFd | spa::sys::SPA_DATA_MemPtr => {
             if d0.data.is_null() {
-                return;
+                return None;
             }
             let offset = chunk.offset as usize % d0.maxsize.max(1) as usize;
             let len = (chunk.size as usize).min(d0.maxsize as usize - offset);
@@ -379,11 +433,12 @@ unsafe fn deliver(st: &mut Inner, sink: &mut dyn VideoSink, buf: *mut pw::sys::p
             let data = unsafe { std::slice::from_raw_parts((d0.data as *const u8).add(offset), len) };
             let stride = if chunk.stride > 0 { chunk.stride as u32 } else { format.width * 4 };
             let frame = VideoFrame::Shm(ShmFrame { width: format.width, height: format.height, stride, fourcc: format.fourcc, data });
-            st.counters.frames.fetch_add(1, Ordering::Relaxed);
-            sink.frame(&frame, now);
+            count(st);
+            sink.frame(&frame, now)
         }
         _ => {
             st.counters.skipped.fetch_add(1, Ordering::Relaxed);
+            None
         }
     }
 }
