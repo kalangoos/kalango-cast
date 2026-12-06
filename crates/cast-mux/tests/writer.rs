@@ -688,3 +688,58 @@ fn a_slow_source_is_cut_by_the_time_between_its_frames() {
     let data = std::fs::read(&path).unwrap();
     assert_eq!(top_boxes(&data).iter().filter(|b| &b.0 == b"moof").count(), 1, "cut by the time, before the next frame");
 }
+
+/// The picture's size and the sound's channels read back as written (the project files for other editors need them):
+/// from `tkhd`, and from the sample entry when `tkhd` says 0 (another writer's file).
+#[test]
+fn the_picture_size_and_the_sound_channels_read_back() {
+    let path = scratch("size").join("a.mp4");
+    let mut config = config(1_000_000_000);
+    config.video = config.video.map(|v| VideoTrack { width: 1366, height: 768, ..v });
+    config.audio = vec![
+        cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Desktop".into() },
+        cast_mux::AudioTrack { channels: 1, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() },
+    ];
+    let mut w = Writer::create(&path, &config, false).unwrap();
+    for i in 0..30u64 {
+        w.write_video(&[(i + 1) as u8; 100], i * 1_000_000_000 / 30, i == 0).unwrap();
+        for a in 0..2 {
+            w.write_audio(a, &[0xfc, 0xff, 0xfe, 1], i * 1_000_000_000 / 30, 960).unwrap();
+        }
+    }
+    w.finish().unwrap();
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    let v = i.video().unwrap();
+    assert_eq!((v.width, v.height, v.channels), (1366, 768, 0));
+    let sound: Vec<(String, u16, u32)> = i.audio().map(|t| (t.name.clone(), t.channels, t.width)).collect();
+    assert_eq!(sound, [("Desktop".to_string(), 2, 0), ("Microphone".to_string(), 1, 0)]);
+
+    // tkhd's width and height zeroed (the 16.16 fields right after its matrix): the sample entry's size is read
+    let mut data = std::fs::read(&path).unwrap();
+    let tkhd = data.windows(4).position(|w| w == b"tkhd").unwrap() - 4;
+    assert_eq!(data[tkhd + 8], 1, "version 1");
+    let at = tkhd + 8 + 88;
+    assert_eq!(u32::from_be_bytes(data[at..at + 4].try_into().unwrap()), 1366 << 16);
+    data[at..at + 8].fill(0);
+    let v = cast_mux::inspect::inspect(&data).video().cloned().unwrap();
+    assert_eq!((v.width, v.height), (1366, 768));
+}
+
+/// A screen that stood still for a second before frames came at 30 a second: the usual frame interval says 33 ms, the
+/// average (25 frames a second) would not.
+#[test]
+fn the_usual_frame_interval_reads_back() {
+    let path = scratch("interval").join("a.mp4");
+    let mut w = Writer::create(&path, &config(1_000_000_000), false).unwrap();
+    w.write_video(&[1; 100], 0, true).unwrap();
+    for i in 0..150u64 {
+        w.write_video(&[(i % 250) as u8 + 2; 100], 1_000_000_000 + i * 1_000_000_000 / 30, i % 30 == 0).unwrap();
+    }
+    w.finish().unwrap();
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    let v = i.video().unwrap();
+    assert!(v.samples as f64 / v.duration_s() < 27.0, "the average is far from 30: {}", v.samples as f64 / v.duration_s());
+    assert_eq!(v.usual_frame_ms(), Some(33), "{:?}", v.frame_ms);
+    assert_eq!(v.frame_ms.get(&1000), Some(&1), "the still second, once");
+    assert!(i.audio().all(|t| t.frame_ms.is_empty()));
+}

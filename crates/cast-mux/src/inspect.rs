@@ -13,6 +13,16 @@ pub struct TrackInfo {
     pub codec: String,
     pub timescale: u32,
     pub name: String,
+    /// The picture's size in pixels (video tracks; 0 for sound): `tkhd`'s 16.16 width and height, or the sample entry's
+    /// when those are 0.
+    pub width: u32,
+    pub height: u32,
+    /// The sample entry's channel count (sound tracks; 0 for video).
+    pub channels: u16,
+    /// Video tracks: how many frames last each whole number of milliseconds (at most [`MAX_FRAME_LENGTHS`] different
+    /// lengths are counted). A screen capture's usual frame interval, which its average hides when the screen stood
+    /// still for a while.
+    pub frame_ms: std::collections::BTreeMap<u32, u64>,
     pub samples: u64,
     pub sync_samples: u64,
     pub bytes: u64,
@@ -33,7 +43,15 @@ impl TrackInfo {
     pub fn duration_s(&self) -> f64 {
         self.end_s() - self.start_s()
     }
+
+    /// The most common frame interval in milliseconds (the shortest of equally common ones), when frames were counted.
+    pub fn usual_frame_ms(&self) -> Option<u32> {
+        self.frame_ms.iter().filter(|(ms, _)| **ms > 0).max_by_key(|(ms, n)| (**n, std::cmp::Reverse(**ms))).map(|(ms, _)| *ms)
+    }
 }
+
+/// The most different frame lengths a track's [`TrackInfo::frame_ms`] counts (a file of ours has a few dozen).
+pub const MAX_FRAME_LENGTHS: usize = 4096;
 
 #[derive(Clone, Debug, Default)]
 pub struct Inspection {
@@ -330,7 +348,12 @@ fn read_moov(moov: &[u8], at: u64, out: &mut Inspection) {
         }
         let mut t = TrackInfo::default();
         if let Some(tkhd) = child(trak, b"tkhd") {
-            t.id = if tkhd.first() == Some(&1) { be32(tkhd, 20) } else { be32(tkhd, 12) }.unwrap_or(0);
+            let v1 = tkhd.first() == Some(&1);
+            t.id = if v1 { be32(tkhd, 20) } else { be32(tkhd, 12) }.unwrap_or(0);
+            // after the matrix: width and height, 16.16 fixed point (version 1 has 64-bit times before them)
+            let at = if v1 { 88 } else { 76 };
+            t.width = be32(tkhd, at).unwrap_or(0) >> 16;
+            t.height = be32(tkhd, at + 4).unwrap_or(0) >> 16;
         }
         if let Some(mdia) = child(trak, b"mdia") {
             if let Some(mdhd) = child(mdia, b"mdhd") {
@@ -343,6 +366,14 @@ fn read_moov(moov: &[u8], at: u64, out: &mut Inspection) {
             let stsd = child(mdia, b"minf").and_then(|m| child(m, b"stbl")).and_then(|s| child(s, b"stsd"));
             if let Some(stsd) = stsd {
                 t.codec = String::from_utf8_lossy(stsd.get(12..16).unwrap_or(b"")).into_owned();
+                // the first sample entry starts at 8: a visual one has its width and height at 32 and 34 of it, a sound
+                // one its channel count at 24
+                let be16 = |at: usize| stsd.get(at..at + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+                match t.handler.as_str() {
+                    "vide" if t.width == 0 || t.height == 0 => (t.width, t.height) = (be16(40).into(), be16(42).into()),
+                    "soun" => t.channels = be16(32),
+                    _ => {}
+                }
             }
         }
         out.tracks.push(t);
@@ -364,6 +395,8 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
         };
         let mut time = base.unwrap_or(t.end_ticks);
         let first_time = time;
+        let video = t.handler == "vide";
+        let timescale = u64::from(t.timescale.max(1));
         let mut first_sync = true;
         let mut first = true;
         if t.first_ticks.is_none() {
@@ -411,6 +444,12 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
                 }
                 time = time.saturating_add(duration as u64);
                 t.samples += 1;
+                if video && duration > 0 {
+                    let ms = ((u64::from(duration) * 1000 + timescale / 2) / timescale).min(u64::from(u32::MAX)) as u32;
+                    if t.frame_ms.len() < MAX_FRAME_LENGTHS || t.frame_ms.contains_key(&ms) {
+                        *t.frame_ms.entry(ms).or_default() += 1;
+                    }
+                }
                 let sample_flags = if first { first_flags.unwrap_or(sflags) } else { sflags };
                 if first {
                     first_sync = sample_flags & 0x0001_0000 == 0;
