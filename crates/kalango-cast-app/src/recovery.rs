@@ -96,6 +96,23 @@ impl OneAtATime {
     }
 }
 
+/// Looks again in `wait` (runs `scan` then, on the GTK thread), in place of any look again asked before; with no
+/// `wait`, none, and the one asked before is dropped too (round 39: every scan set a timer of its own and none was ever
+/// dropped, and the chains of scans piled up).
+fn look_again_in(one: &Rc<OneAtATime>, wait: Option<Duration>, scan: impl FnOnce() + 'static) {
+    let armed = one.arm();
+    if let Some(wait) = wait {
+        let one = one.clone();
+        // (on this thread's main context: the GTK one, or a test's own)
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            glib::timeout_future(wait).await;
+            if one.still_armed(armed) {
+                scan();
+            }
+        });
+    }
+}
+
 /// How soon a scan that could not look (the service was writing a file) looks again.
 const NOT_YET_AGAIN: Duration = Duration::from_secs(3);
 
@@ -1016,22 +1033,18 @@ pub fn page(
                 // what it did not judge: said, and looked at again exactly when it can be (while the card is shown, or
                 // when this scan was to bring the person here: the service came back after a crash)
                 // (only the last scan's: an earlier one's look again is dropped, even when this one needs none)
-                let armed = one.arm();
-                if let Some(wait) = new.again_in(QUIET_FOR) {
+                let wait = new.again_in(QUIET_FOR);
+                if let Some(wait) = wait {
                     *again_at.borrow_mut() = at_time(wait);
-                    let again = scan_slot.borrow().clone();
-                    let one = one.clone();
-                    // (a recording under way after the service came back: looked at when the page is shown again)
-                    let forced = bring && !new.unjudged.iter().any(|u| matches!(u, Unjudged::Busy(b) if *b != Busy::NotAnswering));
-                    glib::timeout_add_local_once(wait, move || {
-                        if !one.still_armed(armed) {
-                            return;
-                        }
-                        if let (Some(scan), true) = (again.upgrade(), forced || shown.upgrade().is_some_and(|r| r.is_mapped())) {
-                            scan(bring);
-                        }
-                    });
                 }
+                let again = scan_slot.borrow().clone();
+                // (a recording under way after the service came back: looked at when the page is shown again)
+                let forced = bring && !new.unjudged.iter().any(|u| matches!(u, Unjudged::Busy(b) if *b != Busy::NotAnswering));
+                look_again_in(&one, wait, move || {
+                    if let (Some(scan), true) = (again.upgrade(), forced || shown.upgrade().is_some_and(|r| r.is_mapped())) {
+                        scan(bring);
+                    }
+                });
                 *unjudged.borrow_mut() = new.unjudged;
                 let new = new.found;
                 let any = !new.is_empty();
@@ -1735,6 +1748,32 @@ mod tests {
         assert!(one.still_armed(second), "until another is asked for");
         let third = one.arm();
         assert!(!one.still_armed(second) && one.still_armed(third));
+        // on a main loop of the test's own: of three asks, only the last runs; one asking for none drops the one before
+        let ctx = glib::MainContext::new();
+        let _owner = ctx.acquire().unwrap();
+        ctx.with_thread_default(|| {
+            let one = Rc::new(OneAtATime::default());
+            let ran = Rc::new(RefCell::new(Vec::new()));
+            for n in 1..=3 {
+                let ran = ran.clone();
+                look_again_in(&one, Some(Duration::from_millis(30 + 10 * n)), move || ran.borrow_mut().push(n));
+            }
+            let run_for = |d: Duration| {
+                let end = std::time::Instant::now() + d;
+                while std::time::Instant::now() < end {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            run_for(Duration::from_millis(200));
+            assert_eq!(*ran.borrow(), vec![3], "only the last");
+            let r = ran.clone();
+            look_again_in(&one, Some(Duration::from_millis(30)), move || r.borrow_mut().push(4));
+            look_again_in(&one, None, || panic!("none asked"));
+            run_for(Duration::from_millis(150));
+            assert_eq!(*ran.borrow(), vec![3], "dropped by a scan that needs none");
+        })
+        .unwrap();
     }
 
     /// A file written a moment ago is left alone (someone may still be writing it, without the lock: an older engine).
