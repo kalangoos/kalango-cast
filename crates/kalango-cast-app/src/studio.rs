@@ -1535,6 +1535,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let out_folder = std::rc::Rc::new(std::cell::RefCell::new(crate::app::default_folder()));
     // what the obs-websocket server asks of the studio (the app answers it)
     let (obs_ask_tx, obs_ask_rx) = async_channel::unbounded::<crate::obsws::Ask>();
+    // what a paired phone asks of the studio (the app answers it)
+    let (phone_ask_tx, phone_ask_rx) = async_channel::unbounded::<crate::phone::Ask>();
     // going live goes out on the app's registered connection (the app answers it)
     let (live_ask_tx, live_ask_rx) = async_channel::bounded::<crate::broadcast::Ask>(1);
     // every profile's scenes (kept in a private file), shared by the Studio's column and the scene editor
@@ -1568,6 +1570,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 flag: flag.clone(),
                 pause: pause.clone(),
                 obs_ask: obs_ask_tx.clone(),
+                phone_ask: phone_ask_tx.clone(),
                 mic: mic_switch.clone(),
                 desktop: desktop_switch.clone(),
                 cursor: cursor_check.clone(),
@@ -1737,6 +1740,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         stats_hint,
         flag_btn: flag.clone(),
         obs_ask: obs_ask_rx,
+        phone_ask: phone_ask_rx,
         live_ask: live_ask_rx,
         pause_btn: pause.clone(),
         markers_list,

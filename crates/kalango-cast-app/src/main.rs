@@ -33,6 +33,7 @@ mod model;
 mod motion;
 mod obsws;
 mod performance;
+mod phone;
 mod planned;
 mod recovery;
 mod scene_editor;

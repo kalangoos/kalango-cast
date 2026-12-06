@@ -590,6 +590,49 @@ com o OBS. É um servidor de rede dentro da janela, e por isso:
   pausa, passa pela pessoa**: a janela pergunta antes, como no botão Gravar, e só um "sim" grava (decidido de novo com
   o estado da hora da resposta). Parar, pausar, marcar capítulo e salvar o replay não perguntam.
 
+## Controle pelo celular
+
+A página Controle serve, da própria janela, uma página pequena para o celular na rede local: Gravar/Parar, Marcar,
+as cenas do perfil e o estado (gravando, pausado, há quanto tempo). Não há app nem nuvem: o navegador do celular abre
+`https://<endereço deste computador>:4460/`. É um servidor de rede dentro da janela; o raciocínio de segurança:
+
+- **Desligado por padrão.** Liga na chave do painel; a escolha, o certificado, a chave dele e a lista de celulares
+  ficam em `$XDG_CONFIG_HOME/kalango/cast/celular/` (pasta 0700, arquivos 0600 escritos ao lado e renomeados, nunca
+  por um link). Desligar fecha a porta na hora.
+- **Só a rede local.** Ouve em todas as interfaces, mas fecha na hora, sem thread, quem não vem de um endereço privado
+  (IPv4 privado ou de enlace local, IPv6 fc00::/7 e fe80::/10) ou desta máquina. Nunca a internet. (`KALANGO_CAST_CELULAR_ENDERECO`
+  limita a escuta a um endereço deste computador.) No máximo 8 conexões; a negociação TLS e o pedido inteiro (cabeçalho até 8 kB, corpo até 4 kB pelo `Content-Length`; corpo em
+  pedaços não é aceito) têm de chegar em 5 s; uma conexão, um pedido.
+- **HTTPS com certificado deste computador.** ECDSA P-256 feito aqui (rcgen) para os endereços locais e guardado; com
+  outro endereço, outro certificado. O navegador avisa uma vez (não há autoridade que o assine); o painel mostra a
+  impressão digital (os 8 primeiros bytes do SHA-256) para a pessoa conferir nos detalhes do aviso. Um navegador não
+  aceita "fixar" um certificado por um QR code, por isso a confiança não depende só dele: vem do emparelhamento.
+- **Emparelhamento.** Nada do estúdio aparece sem ele. O QR code leva o endereço com um segredo de 128 bits depois do
+  `#` (o navegador nunca o manda num pedido nem num Referer; a página o apaga da barra de endereço e o usa uma vez); o
+  código de 6 dígitos é o mesmo convite para digitar. Os dois valem 2 minutos, uma vez só, e só há um convite
+  enquanto a página Controle está à vista; 5 tentativas erradas de um
+  convite fazem outro; 5 falhas de um endereço (códigos ou chaves erradas) o bloqueiam por 10 minutos. Código certo
+  não basta: **a janela pergunta à pessoa** ("Emparelhar este celular?", com o nome que ele deu e o endereço). Com o
+  sim, o celular recebe uma chave própria de 256 bits, que guarda no navegador e manda em cada pedido
+  (`Authorization: Bearer`); aqui fica só o SHA-256 dela, comparado em tempo constante. A lista mostra cada celular,
+  quando foi usado e de onde; "Revogar" vale no próximo pedido.
+- **O que um celular pode.** Ver o estado, parar, marcar e trocar de cena (como os botões e o Alt+1…9 do Estúdio);
+  **começar ou retomar uma gravação
+  sempre pergunta na janela**, mesmo com `consent = "allow"`: Enter, Esc e o silêncio são "não" (a pergunta some
+  sozinha em 55 s, antes de o celular desistir), o sim só vale se o celular ainda está emparelhado e o controle ligado,
+  e é decidido de novo com o estado da hora. Uma pergunta por vez; quem ouviu um "não" espera 20 s. Parar, marcar e ver
+  o estado respondem mesmo com a pergunta aberta. Cada celular faz no máximo 3 pedidos por segundo (5 de uma vez).
+- **A página.** HTML sem nada de fora, `Content-Security-Policy` que só deixa rodar o script e o estilo da própria
+  resposta (nonce novo a cada vez), sem quadros (`frame-ancestors 'none'`, `X-Frame-Options`), `no-store`,
+  `no-referrer`; os textos entram como texto, nunca como marcação. A chave vai num cabeçalho, nunca num cookie: outra
+  página não a envia por engano (sem CSRF); um pedido com o `Origin` de outro site é recusado, e um POST que não é
+  JSON também (o de um formulário de outra página, que o navegador mandaria sem perguntar). O certificado é só para
+  os endereços locais: um nome de outro site que aponte para cá (DNS rebinding) não passa do TLS.
+- **O que sobra.** Alguém na mesma rede que intercepte o celular no momento do emparelhamento e o faça aceitar o
+  certificado dele (o aviso é parecido com o deste) poderia repassar o código e receber a chave, se a pessoa confirmar
+  na janela; por isso a janela mostra o endereço de quem pede, a lista mostra de onde cada celular fala, e com a chave
+  ninguém começa a gravar sem a pessoa. Na rede local o tráfego é cifrado; quem só olha não vê a chave nem os comandos.
+
 ## Usar
 
 ```sh

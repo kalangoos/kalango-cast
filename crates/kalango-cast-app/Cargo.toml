@@ -30,6 +30,12 @@ serde_json.workspace = true
 base64.workspace = true
 sha2.workspace = true
 tungstenite.workspace = true
+# the phone's control page (HTTPS on the local network): rustls with ring (as the live's rtmps://), a certificate made
+# here (rcgen, MIT/Apache-2.0) and the pairing's QR code (qrcodegen, MIT)
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+qrcodegen = "1.8"
 
 [dev-dependencies]
 cast-engine.workspace = true

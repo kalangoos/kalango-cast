@@ -117,6 +117,7 @@ pub(crate) struct Widgets {
     pub(crate) flag_btn: gtk::Button,
     /// What the obs-websocket server asks of the studio.
     pub(crate) obs_ask: async_channel::Receiver<crate::obsws::Ask>,
+    pub(crate) phone_ask: async_channel::Receiver<crate::phone::Ask>,
     pub(crate) live_ask: async_channel::Receiver<crate::broadcast::Ask>,
     /// Pauses and resumes the recording (record.pause / record.resume).
     pub(crate) pause_btn: gtk::Button,
@@ -194,6 +195,8 @@ struct App {
     model: RefCell<Model>,
     w: Widgets,
     st: RefCell<UiState>,
+    /// The window's questions about the phones (one at a time).
+    phone_questions: crate::phone::Questions,
     anim: RefCell<Anim>,
     animating: Cell<bool>,
     tx: Sender<Msg>,
@@ -402,6 +405,7 @@ fn build(application: &gtk::Application) {
     let app = Rc::new(App {
         model: RefCell::new(Model { profile: crate::first_use::saved_profile().unwrap_or(Profile::Work), ..Model::default() }),
         w,
+        phone_questions: crate::phone::Questions::default(),
         st: RefCell::new(UiState {
             selected: None,
             rendered_sources: None,
@@ -665,6 +669,33 @@ impl App {
                         continue;
                     }
                     let _ = ask.reply.send(app.obs_answer(ask.action));
+                }
+            });
+        }
+        // the phone's control page: pairing, and starting (or resuming) a recording, are the person's yes here, always; stop,
+        // mark and the scenes as the Studio's own buttons. Each request is answered on its own: a question open in the
+        // window never holds a Stop or the status back
+        {
+            let app = self.clone();
+            let rx = self.w.phone_ask.clone();
+            glib::spawn_future_local(async move {
+                while let Ok(ask) = rx.recv().await {
+                    let app = app.clone();
+                    glib::spawn_future_local(async move {
+                        match ask {
+                            crate::phone::Ask::Pair { name, ip, still, reply } => {
+                                let detail = trf(
+                                    "\"{name}\" ({ip}, on the local network) typed the pairing code and wants to control Kalango Cast: record, stop, mark and switch scenes. Starting a recording from it will still ask you here.",
+                                    &[("name", cast_core::text::escape_unsafe(&name)), ("ip", ip.to_string())],
+                                );
+                                let yes = app.phone_question(None, tr("Pair this phone?"), &detail, [tr("Don't pair"), tr("Pair")], &still).await;
+                                let _ = reply.send(yes == Ok(true));
+                            }
+                            crate::phone::Ask::Act { id, device, action, still, reply } => {
+                                let _ = reply.send(app.phone_answer(&id, &device, action, &still).await);
+                            }
+                        }
+                    });
                 }
             });
         }
@@ -1214,6 +1245,152 @@ impl App {
             }
             other => Err((code::REQUEST_FAILED, format!("{other:?}"))),
         }
+    }
+
+    /// The studio as a paired phone sees it: recording or not, paused, how long, the profile's scenes and the one on the
+    /// air (or that starts on it).
+    fn phone_status(&self) -> serde_json::Value {
+        let m = self.model.borrow();
+        let names: Vec<String> = self
+            .w
+            .scenes
+            .borrow()
+            .collections
+            .get(crate::scenes::profile_key(m.profile))
+            .map(|c| c.scenes.iter().map(|s| s.name.clone()).collect())
+            .unwrap_or_default();
+        // (a recording of one source has no scenes to switch: none are offered)
+        let names = if m.is_recording() && self.st.borrow().scene_index.is_empty() { Vec::new() } else { names };
+        let scene = if m.is_recording() { self.st.borrow().on_air } else { Some(self.current_scene()) };
+        json!({"recording": m.is_recording(), "paused": m.stats.paused, "duration_s": m.stats.duration_s, "scenes": names, "scene": scene,
+               "can_start": m.can_start()})
+    }
+
+    /// Asks the person about a phone (`who`, its id; none for a pairing): true only for a yes given in time, while the one
+    /// who asked may still ask. Unanswered, the question goes away by itself (before the phone stops waiting).
+    async fn phone_question(
+        &self,
+        who: Option<&str>,
+        message: &str,
+        detail: &str,
+        buttons: [&str; 2],
+        still: &crate::phone::Still,
+    ) -> Result<bool, String> {
+        self.phone_questions.take(who, Instant::now())?;
+        let d = gtk::AlertDialog::builder().message(message).detail(detail).buttons(buttons).cancel_button(0).default_button(0).modal(true).build();
+        let over = gtk::gio::Cancellable::new();
+        // looked at twice a second: out of time, or the phone revoked (the control turned off) with the question open
+        let (o2, s2, since) = (over.clone(), still.clone(), Instant::now());
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            if !o2.is_cancelled() && (since.elapsed() >= crate::phone::QUESTION_LASTS || !s2()) {
+                o2.cancel();
+            }
+            if o2.is_cancelled() {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        let (tx, rx) = async_channel::bounded(1);
+        d.choose(Some(&self.w.window), Some(&over), move |r| {
+            let _ = tx.try_send(r == Ok(1));
+        });
+        let yes = rx.recv().await.unwrap_or(false) && still() && !over.is_cancelled();
+        over.cancel();
+        self.phone_questions.done(who, yes, Instant::now());
+        Ok(yes)
+    }
+
+    /// What a paired phone (`id`; `device`, its name for the questions) asks: the studio's state, or an action as the
+    /// Studio's own buttons do it. Starting or resuming a recording always asks the person first, and is decided again
+    /// with the answer (the recording may have started or ended while the question was open).
+    async fn phone_answer(
+        self: &Rc<Self>,
+        id: &str,
+        device: &str,
+        action: crate::phone::Action,
+        still: &crate::phone::Still,
+    ) -> Result<serde_json::Value, String> {
+        use crate::obsws::{self, AfterYes};
+        use crate::phone::{question, Action, Question};
+        let (recording, paused) = {
+            let m = self.model.borrow();
+            (m.is_recording(), m.stats.paused)
+        };
+        let done = || Ok(json!({"ok": true}));
+        match (question(&action, recording, paused), action) {
+            (Some(q), _) => {
+                let starting = q == Question::Start;
+                if starting && !self.model.borrow().can_start() {
+                    return Err(tr("The studio cannot start now (no source, or the service is not ready).").into());
+                }
+                let who = [("name", cast_core::text::escape_unsafe(device))];
+                let (message, detail, buttons) = if starting {
+                    (
+                        tr("Start recording?"),
+                        trf("A paired phone (\"{name}\") asked to start recording the screen.", &who),
+                        [tr("Don't record"), tr("Record")],
+                    )
+                } else {
+                    (
+                        tr("Resume the recording?"),
+                        trf("A paired phone (\"{name}\") asked to capture the screen again.", &who),
+                        [tr("Keep paused"), tr("Resume")],
+                    )
+                };
+                let yes = self.phone_question(Some(id), message, &detail, buttons, still).await?;
+                let decided = obsws::decide(yes, starting, &self.model.borrow());
+                match decided {
+                    Ok(AfterYes::Start) => self.obs_answer(obsws::Action::StartRecord).map(|_| json!({"ok": true})).map_err(|(_, e)| e),
+                    Ok(AfterYes::Resume) => self.link.resume().map(|_| json!({"ok": true})),
+                    Ok(AfterYes::Nothing) => done(),
+                    Err(why) => Err(why.to_string()),
+                }
+            }
+            (None, Action::Status) => Ok(self.phone_status()),
+            (None, Action::Record) => Err(tr("Already recording.").into()),
+            (None, Action::Stop) if recording => self.obs_answer(obsws::Action::StopRecord).map(|_| json!({"ok": true})).map_err(|(_, e)| e),
+            (None, Action::Mark) if recording => {
+                // as the flag: this moment, by the engine (off the GTK thread)
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let r = client::default_socket()
+                        .ok_or_else(|| tr("not connected to the service").to_string())
+                        .and_then(|s| client::call(&s, "record.mark", json!({}), Duration::from_secs(3)).map_err(|e| e.message()));
+                    let _ = tx.send_blocking(r);
+                });
+                match rx.recv().await {
+                    Ok(Ok(_)) => done(),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(tr("The studio did not answer.").into()),
+                }
+            }
+            (None, Action::Stop | Action::Mark) => Err(tr("Not recording.").into()),
+            (None, Action::Scene(i)) => self.phone_scene(i).and_then(|()| done()),
+        }
+    }
+
+    /// A phone's scene button: while recording scenes, scene `i` goes on the air (its sources are among the ones the
+    /// person approved for the recording); before a recording, it is the one that starts on the air.
+    fn phone_scene(self: &Rc<Self>, i: usize) -> Result<(), String> {
+        let cannot = || tr("That scene cannot be put on the air now.").to_string();
+        if self.model.borrow().is_recording() {
+            {
+                let mut st = self.st.borrow_mut();
+                match st.scene_index.get(i) {
+                    Some(Ok(_)) if st.on_air == Some(i) && st.pending_switch.is_none() => return Ok(()),
+                    Some(Ok(_)) if st.pending_switch.is_none() => st.next_scene = Some(i),
+                    _ => return Err(cannot()),
+                }
+            }
+            self.switch_to_next();
+            return if self.st.borrow().pending_switch == Some(i) { Ok(()) } else { Err(cannot()) };
+        }
+        if !self.model.borrow().can_configure() || i >= self.with_collection(|c| c.scenes.len()) {
+            return Err(cannot());
+        }
+        self.on_scene_clicked(i);
+        Ok(())
     }
 
     fn on_record_clicked(self: &Rc<Self>) {

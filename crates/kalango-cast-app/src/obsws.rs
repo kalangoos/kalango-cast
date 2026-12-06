@@ -39,7 +39,7 @@ fn settings_path() -> PathBuf {
 }
 
 /// `N` bytes from the kernel's generator (getrandom); None if it cannot give them: never a predictable fallback.
-fn random_bytes<const N: usize>() -> Option<[u8; N]> {
+pub(crate) fn random_bytes<const N: usize>() -> Option<[u8; N]> {
     let mut b = [0u8; N];
     let mut got = 0;
     while got < N {
@@ -105,7 +105,7 @@ pub fn auth_string(password: &str, salt: &str, challenge: &str) -> String {
 }
 
 /// Constant-time comparison (the length is not secret).
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
