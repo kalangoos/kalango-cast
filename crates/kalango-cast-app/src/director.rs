@@ -677,13 +677,19 @@ pub fn page() -> gtk::Box {
     // turning it on (Manual mode off, or another choice) asks the local model first: on only if it answers
     let (turning, after): (Rc<Turning>, After) = (Rc::default(), Rc::new(RefCell::new(None)));
     for b in &opts {
-        let (select, note, turning, after) = (select.clone(), note.clone(), turning.clone(), after.clone());
+        let (select, note, turning, after, manual, syncing) =
+            (select.clone(), note.clone(), turning.clone(), after.clone(), manual.clone(), syncing.clone());
         b.connect_clicked(move |me| {
             let level = match me.widget_name().as_str() {
                 "1" => Autonomy::Watches,
                 "3" => Autonomy::Acts,
                 _ => Autonomy::Proposes,
             };
+            // picking a choice turns Manual mode off at once, as the person sees it: while the model is looked at,
+            // turning the switch on again is the person's latest pick and stands (the look then decides nothing)
+            syncing.set(true);
+            manual.set_active(false);
+            syncing.set(false);
             turn_to(level, &select, &note, &turning, &after);
         });
     }
