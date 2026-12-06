@@ -130,6 +130,18 @@ pub fn fit_box(width: f64, height: f64, f: Format) -> (f64, f64, f64, f64, f64) 
     ((width - w) / 2.0, (height - h) / 2.0, w, h, k)
 }
 
+/// The largest box of the shape `width` × `height` inside `place`, centred in it: a cropped layer keeps its proportions
+/// where its kind goes (a shape of nothing leaves `place` as it is).
+pub fn fit_shape(place: Place, width: u32, height: u32) -> Place {
+    if width == 0 || height == 0 || place.width == 0 || place.height == 0 {
+        return place;
+    }
+    let k = (f64::from(place.width) / f64::from(width)).min(f64::from(place.height) / f64::from(height));
+    let w = ((f64::from(width) * k).round() as u32).clamp(1, place.width);
+    let h = ((f64::from(height) * k).round() as u32).clamp(1, place.height);
+    Place { x: place.x + ((place.width - w) / 2) as i32, y: place.y + ((place.height - h) / 2) as i32, width: w, height: h }
+}
+
 /// Stage px to canvas px of format `f`, each axis (the 16:9 stage is filled whole, its axes a hair apart).
 fn stage_scale(f: Format) -> (f64, f64) {
     let (_, _, w, h, _) = fit_box(STAGE.0, STAGE.1, f);
@@ -1523,6 +1535,12 @@ impl Editor {
     /// background), a name tag at the bottom left, the captions in a band across the bottom of each format, a camera in
     /// a corner; a screen or a window fills the canvas when it is the first, else a corner. Never inside a group.
     fn add_layer(self: &Rc<Self>, source: SceneSource) {
+        self.add_layer_with(source, None);
+    }
+
+    /// As [`Editor::add_layer`], the layer showing the part `crop` of its source (source pixels): its place keeps the
+    /// crop's shape, centred where its kind goes. The layer added, picked (None: the scene is full or cannot change).
+    fn add_layer_with(self: &Rc<Self>, source: SceneSource, crop: Option<cast_core::Rect>) -> Option<usize> {
         let si = self.scene.get();
         let mut added = None;
         self.change(|c| {
@@ -1541,7 +1559,11 @@ impl Editor {
                 _ if s.layers.is_empty() => (0, Placement::Full.rect(), Default::default()),
                 _ => (s.layers.len(), Placement::CornerBottomRight.rect(), Default::default()),
             };
-            s.layers.insert(at, SceneLayer { place, places, ..full(source) });
+            let place = match crop {
+                Some(c) => fit_shape(place, c.width, c.height),
+                None => place,
+            };
+            s.layers.insert(at, SceneLayer { place, places, crop, ..full(source) });
             crate::groups::normalize(s);
             added = Some(at);
             true
@@ -1551,6 +1573,63 @@ impl Editor {
             self.more.borrow_mut().clear();
             self.layer.set(added);
         }
+        added
+    }
+
+    /// The sources on offer now (as the app last gave them to the editor).
+    pub fn offered(&self) -> SourceList {
+        self.sources.borrow().clone()
+    }
+
+    /// The scene on the air of the profile shown: its index and its name.
+    pub fn scene_on_air(&self) -> (usize, String) {
+        self.with(|c| {
+            let i = c.selected.min(c.scenes.len().saturating_sub(1));
+            (i, c.scenes.get(i).map(|s| s.name.clone()).unwrap_or_default())
+        })
+    }
+
+    /// Adds a layer of `source` to the scene on the air (the Add source dialog), where its kind goes (see
+    /// [`Editor::add_layer`]), showing the part `crop` of it; the editor then shows that scene with the layer picked.
+    /// Err: why it could not (a recording runs, the scene is full).
+    pub fn add_to_scene_on_air(self: &Rc<Self>, source: SceneSource, crop: Option<cast_core::Rect>) -> Result<(), String> {
+        if !self.editable.get() {
+            return Err(tr("The scenes do not change while recording: add it when the recording ends.").to_string());
+        }
+        let (si, _) = self.scene_on_air();
+        self.show_scene(si);
+        if self.layers().len() >= MAX_LAYERS {
+            return Err(trf("A scene holds at most {n} layers", &[("n", MAX_LAYERS.to_string())]));
+        }
+        match self.add_layer_with(source, crop) {
+            Some(_) => Ok(()),
+            None => Err(tr("The scene could not take the layer.").to_string()),
+        }
+    }
+
+    /// Shows the scene on the air with its screen or window layer picked (the inspector's Crop then cuts its borders).
+    /// Whether there is one.
+    pub fn show_base_layer(self: &Rc<Self>) -> bool {
+        let (si, _) = self.scene_on_air();
+        self.show_scene(si);
+        let base = self.layers().iter().position(|l| l.source.is_screen());
+        if base.is_some() {
+            self.pick(base);
+            // the inspector scrolled to its Crop, once the page that just showed is laid out
+            let crop = self.w.sections[1].clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+                let (Some(stacked), Some(scroll)) =
+                    (crop.parent(), crop.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>())
+                else {
+                    return;
+                };
+                if let Some(p) = crop.compute_point(&stacked, &gtk::graphene::Point::new(0.0, 0.0)) {
+                    let adj = scroll.vadjustment();
+                    adj.set_value(f64::from(p.y()).min(adj.upper() - adj.page_size()));
+                }
+            });
+        }
+        base.is_some()
     }
 
     /// Row `what` dropped on row `on` (see [`crate::groups::drop_on`]); what was dropped stays picked.
@@ -3337,6 +3416,24 @@ menubutton.ed-add-filter > button { background: transparent; border: none; box-s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cropped layer keeps the crop's shape, the largest that fits where its kind goes, centred there.
+    #[test]
+    fn a_shape_is_fitted_and_centred() {
+        let full = Place { x: 0, y: 0, width: 1920, height: 1080 };
+        // a 4:3 area in the 16:9 canvas: the whole height, centred across
+        assert_eq!(fit_shape(full, 800, 600), Place { x: 240, y: 0, width: 1440, height: 1080 });
+        // a wide strip: the whole width, centred down
+        assert_eq!(fit_shape(full, 1000, 100), Place { x: 0, y: 444, width: 1920, height: 192 });
+        // already the place's shape: the place itself
+        assert_eq!(fit_shape(full, 1280, 720), full);
+        // in a corner box: inside it, never past it
+        let corner = Place { x: 1392, y: 760, width: 480, height: 270 };
+        let f = fit_shape(corner, 300, 600);
+        assert_eq!(f, Place { x: 1392 + 172, y: 760, width: 135, height: 270 });
+        // a shape of nothing leaves the place as it is
+        assert_eq!(fit_shape(corner, 0, 600), corner);
+    }
 
     #[test]
     fn the_stage_maps_to_the_canvas_and_a_moved_layer_stays_on_it() {

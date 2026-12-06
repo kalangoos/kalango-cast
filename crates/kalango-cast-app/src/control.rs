@@ -122,6 +122,50 @@ pub fn from_toml(text: &str, base: &Choices) -> Result<Choices, String> {
     Ok(c)
 }
 
+/// Reads the `.kalcast.toml` at `path` strictly ([`from_toml`]; a configuration is small: over 64 kB is not one); what
+/// it leaves out keeps `base`. The Control page's import and the first use's are this one.
+pub fn read_file(path: &std::path::Path, base: &Choices) -> Result<Choices, String> {
+    let text = match std::fs::metadata(path) {
+        Ok(m) if m.len() <= 64 * 1024 => std::fs::read_to_string(path).map_err(|e| cast_core::text::humane(&e.to_string())),
+        Ok(_) => Err(tr("the file is too big for a configuration").into()),
+        Err(e) => Err(cast_core::text::humane(&e.to_string())),
+    };
+    text.and_then(|t| from_toml(&t, base))
+}
+
+/// The Studio's controls a configuration reads and sets (the Control page's and the first use's import alike).
+pub struct ChoiceWidgets<'a> {
+    pub profiles: &'a [(Profile, gtk::ToggleButton)],
+    pub desktop: &'a gtk::Switch,
+    pub mic: &'a gtk::Switch,
+    pub cursor: &'a gtk::CheckButton,
+    pub folder: &'a Rc<RefCell<PathBuf>>,
+    pub folder_label: &'a gtk::Label,
+}
+
+impl ChoiceWidgets<'_> {
+    pub fn choices(&self) -> Choices {
+        Choices {
+            profile: self.profiles.iter().find(|(_, b)| b.is_active()).map(|(p, _)| *p).unwrap_or(Profile::Work),
+            desktop_audio: self.desktop.is_active(),
+            mic: self.mic.is_active(),
+            cursor: self.cursor.is_active(),
+            folder: self.folder.borrow().clone(),
+        }
+    }
+
+    pub fn apply(&self, c: &Choices) {
+        if let Some((_, b)) = self.profiles.iter().find(|(p, _)| *p == c.profile) {
+            b.set_active(true);
+        }
+        self.desktop.set_active(c.desktop_audio);
+        self.mic.set_active(c.mic);
+        self.cursor.set_active(c.cursor);
+        *self.folder.borrow_mut() = c.folder.clone();
+        self.folder_label.set_label(&crate::app::tilde(&c.folder));
+    }
+}
+
 /// A shortcut as drawn: its text, then its keys (19 px caps, 4 apart) at the right, rows 45 px apart.
 fn kbd_row(text: &str, keys: &[&str], live: bool, why: &str) -> gtk::Box {
     let r = hbox(8);
@@ -326,25 +370,23 @@ impl GrantsPanel {
 }
 
 impl Studio {
-    fn choices(&self) -> Choices {
-        Choices {
-            profile: self.profiles.iter().find(|(_, b)| b.is_active()).map(|(p, _)| *p).unwrap_or(Profile::Work),
-            desktop_audio: self.desktop.is_active(),
-            mic: self.mic.is_active(),
-            cursor: self.cursor.is_active(),
-            folder: self.folder.borrow().clone(),
+    fn widgets(&self) -> ChoiceWidgets<'_> {
+        ChoiceWidgets {
+            profiles: &self.profiles,
+            desktop: &self.desktop,
+            mic: &self.mic,
+            cursor: &self.cursor,
+            folder: &self.folder,
+            folder_label: &self.folder_label,
         }
     }
 
+    fn choices(&self) -> Choices {
+        self.widgets().choices()
+    }
+
     fn apply(&self, c: &Choices) {
-        if let Some((_, b)) = self.profiles.iter().find(|(p, _)| *p == c.profile) {
-            b.set_active(true);
-        }
-        self.desktop.set_active(c.desktop_audio);
-        self.mic.set_active(c.mic);
-        self.cursor.set_active(c.cursor);
-        *self.folder.borrow_mut() = c.folder.clone();
-        self.folder_label.set_label(&crate::app::tilde(&c.folder));
+        self.widgets().apply(c)
     }
 }
 
@@ -639,13 +681,7 @@ pub fn page(st: Studio) -> gtk::Box {
             let (st2, msg, refresh) = (st.clone(), msg.clone(), refresh.clone());
             dialog.open(Some(&st.window), gio::Cancellable::NONE, move |res| {
                 let Some(path) = res.ok().and_then(|f| f.path()) else { return };
-                // a configuration is small: anything over 64 kB is not one
-                let text = match std::fs::metadata(&path) {
-                    Ok(m) if m.len() <= 64 * 1024 => std::fs::read_to_string(&path).map_err(|e| cast_core::text::humane(&e.to_string())),
-                    Ok(_) => Err(tr("the file is too big for a configuration").into()),
-                    Err(e) => Err(cast_core::text::humane(&e.to_string())),
-                };
-                match text.and_then(|t| from_toml(&t, &st2.choices())) {
+                match read_file(&path, &st2.choices()) {
                     Ok(c) => {
                         st2.apply(&c);
                         refresh();
