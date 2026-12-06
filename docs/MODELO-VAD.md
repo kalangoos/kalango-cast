@@ -144,11 +144,10 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   ou duas palavras nunca é tradução (uma contração é uma palavra: "I'm coming." são duas). Respostas todas em outro idioma são o que se falou (a pessoa fala outro idioma
   que o escolhido; a página avisa) e são comparadas como vieram. Uma resposta de 4 palavras ou mais de que o modelo
   teve 0,85 de confiança fica quando cada outra quase nada diz, julgada pelas palavras que o modelo deu, qualquer que
-  seja a confiança dele: nada, uma tradução, uma frase de sons dita uma vez (o que o modelo inventa num corte que não
-  entendeu: "Hay que regar las plantas…" / "Thank you."), ou uma ou duas outras palavras ou uma forma que ninguém diz
-  (hesitações, uma palavra repetida). Uma frase de sons repetida ou com uma palavra a mais, em qualquer forma —
-  "Obrigado, mãe.", "Oh, thanks.", "Obrigada a todos.", "Bye, bye." — diz alguma coisa (muitas vezes o que foi dito,
-  rodada 23), como várias outras palavras: não fica legenda.
+  seja a confiança dele: nada, uma tradução, ou uma ou duas outras palavras ou uma forma que ninguém diz (hesitações,
+  uma palavra repetida, uma etiqueta como "[Música]" ou um crédito de legendas). Uma frase de sons em qualquer forma —
+  sozinha, repetida ou com uma palavra a mais: "Obrigado.", "Obrigado, mãe.", "Oh, thanks.", "Bye, bye." — diz alguma
+  coisa (muitas vezes o que foi dito; rodadas 23 e 24), como várias outras palavras: não fica legenda.
 
 Toda legenda, a mostrada e a gravada no `.vtt`, passa por uma máscara de insultos (`mask_slurs`, rodada 19): o modelo
 ouviu "Ni idea." como "Nigga there." duas vezes, e isso era legenda por todas as regras. Uma palavra da lista (`SLURS`,
@@ -832,13 +831,42 @@ consoantes não sobe acima do chão: só a inclinação os separava da parede, e
 Medido em todos os corpora contra a base (51c749d), as medidas do portão gravadas de novo onde o som pôde ser refeito
 (25 conjuntos: os antigos, os harness das rodadas 21 e 22 e o corpus do 22º crítico — as salas, as paredes, a fala
 longe e escura, os de idioma trocado, o do realce): legendas de fala 15 445 → 15 438 — as 7 a menos são as de antes
-desta mudança (duas de idioma trocado e as cinco de resgate da rodada 23, acima), nenhuma pelo abafado —, de som
-1 020 → 991. Só o veredicto de abafado, nos conjuntos refeitos: 25 inventadas a menos, nenhuma legenda de fala. Cada
+desta mudança: duas de idioma ("Tem também aqueles chegaram atrasados no show." do 20º crítico, "Move this series in
+stories." do 19º) e as cinco que só existiam pelo resgate que a rodada 23 tirou ("I'm praying now. Bye! Bye!", "And
+right now, bye! Bye!", "And right now, bye!" — pedaços em português do r10 que o modelo escreveu em inglês, com
+segundas "Agora, bye." —, "Boss, I bye bye.", "It's bye bye, he's…"); nenhuma pelo abafado —, de som 1 020 → 991.
+Desse 991, uma é nova contra a base: "Está o duro ainda." (q22, uma parede de 650 Hz que a folga não vê como
+abafada), cuja segunda resposta, "Está o duelo.", é português para a regra de idioma desde a rodada 20 — a base a
+tomava por espanhol e pedia uma terceira ("Obrigado.") que não concordava com nada; as duas inventadas concordam a 0,8.
+Uma frase inteira inventada através da parede passa quando as duas respostas concordam, como na base (limites,
+abaixo). Só o veredicto de abafado, nos conjuntos refeitos: 25 inventadas a menos, nenhuma legenda de fala. Cada
 pedaço agora recebe a sua própria medida: no r12–r15 o mesmo nome aparece em várias pastas, e a rodada 22 dava a todos
 a medida da última pasta (o "short" e o r12, cujos nomes não se casam um a um, ficam sem medida, como os outros que não
 puderam ser refeitos).
 
-### Limites conhecidos do detector e das regras (medidos da rodada 11 à 23)
+### Rodada 24: uma frase de sons, em qualquer forma, diz alguma coisa
+
+O 23º crítico mediu a exceção da rodada 23 — uma frase de sons dita uma vez como segunda resposta ainda "não dizia
+nada" e deixava ficar uma primeira resposta diferente — em todos os corpora gravados: tirá-la muda só 4 resultados, e
+3 deles são inventadas que caem. A rodada 23 a tinha mantido por um número que não era dela (as 33 legendas a menos
+eram de outra forma da regra, que também fazia "uma ou duas outras palavras" dizerem alguma coisa); "toda frase de sons
+diz alguma coisa" perdia uma.
+
+- **Classe: a segunda resposta diz alguma coisa quando é uma frase de sons em qualquer forma** — sozinha também
+  ("Obrigado.", "Thank you."), repetida, com uma palavra a mais. Fica dizendo nada só o que não é frase de ninguém: nada,
+  hesitação, uma ou duas outras palavras, uma forma que ninguém diz, uma tradução, e as etiquetas e créditos que o
+  modelo escreve sobre som (`NOT_SAID`: "[Música]", "Legendas pela comunidade Amara.org").
+- **Medido** em todos os corpora (os conjuntos com as medidas refeitas e os outros), contra a rodada 23: uma legenda
+  certa a menos — "Hay que regar las plantas del balcón cuando hace tanto calor." (espanhol, 0,997), cuja segunda
+  resposta foi "Thank you." (0,899, o modelo num corte posterior) — e três inventadas a menos: "Um, dois, três, quatro,
+  cinco." (0,918, através da parede de 400 Hz, com "Obrigada, professora." dito; segunda "Obrigado."), "What do you
+  think?" (0,896, através de uma porta, com "Thank you." dito; segunda "Thank you.") e "Please remember to do it
+  again." (0,931, passa-baixa em 500 Hz; segunda "Thank you."). Contra a base: fala 15 445 → 15 437, som 1 020 → 988.
+- **Teste** `a_second_answer_that_says_something_never_rescues_another`: "Obrigado.", "Muito obrigado!", "Thank you."
+  sozinhos dizem alguma coisa; "", "Hmm.", "Uh, um.", "Agora.", "Meus amigos.", uma tradução não.
+  `unclear_pieces_need_two_answers_that_agree`: "[Música]" e "O, o, o, o." continuam dizendo nada.
+
+### Limites conhecidos do detector e das regras (medidos da rodada 11 à 24)
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
   −20 dBFS: a probabilidade passa de 0,5 em só 5 passos (160 ms, máximo 0,83), menos que os 250 ms do portão; mais

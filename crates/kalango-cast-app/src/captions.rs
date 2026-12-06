@@ -417,9 +417,9 @@ type Captioned = (Option<String>, Duration, Option<Option<String>>);
 /// try to the next; what was said does not. A first answer that is part of a fuller second one also stands
 /// ([`part_of`]). An answer in another language than `language`, when another one is in it, is a translation, not a
 /// hearing: it counts as none, and earns one more try on a later cut. An answer of [`RESCUE_WORDS`] or more the model
-/// was [`RESCUE_CONFIDENCE`] sure of stands when every other one says next to nothing (nothing, a stock phrase, one or
-/// two words, a translation, a made-up form). Returns the caption, the time taken and the second answer when one was
-/// asked for.
+/// was [`RESCUE_CONFIDENCE`] sure of stands when every other one says next to nothing (nothing, a tag, one or two words
+/// that are no stock phrase, a translation, a made-up form; a stock phrase in any form says something). Returns the
+/// caption, the time taken and the second answer when one was asked for.
 fn caption_of(
     piece: &[f32],
     heard: Hearing,
@@ -469,17 +469,17 @@ fn caption_of(
         .enumerate()
         .find_map(|(k, (_, a, _))| ours[k + 1..].iter().any(|(_, b, _)| agreement(a, b) >= AGREE || part_of(a, b)).then_some(a.to_string()));
     // one that says next to nothing does not overrule one of several words the model was sure of ("Era uma vez num
-    // tempo em que as máquinas…" / "Obrigado."; "El partido se suspendió…" / "The match was suspended…"). Next to
-    // nothing is judged on the words the model gave, whatever its confidence: none, a translation, a stock phrase said
-    // once (what the model writes out of a later cut it did not make out: "Hay que regar las plantas…" / "Thank you."),
-    // or one or two other words or a form nobody says ([`looks_made_up`]: hesitations, a word over and over). A stock
-    // phrase said over and over or with one more word, in any form ("Obrigado, mãe.", "Oh, thanks.", "Obrigada a
-    // todos.", "Bye, bye."), says something — what was said, often — as do several other words: no caption stands
+    // tempo em que as máquinas…" / nothing; "El partido se suspendió…" / "The match was suspended…"). Next to
+    // nothing is judged on the words the model gave, whatever its confidence: none, a translation, or one or two other
+    // words or a form nobody says ([`looks_made_up`]: hesitations, a word over and over). A stock phrase in any form —
+    // alone, over and over or with one more word ("Obrigado.", "Obrigado, mãe.", "Oh, thanks.", "Bye, bye.") — says
+    // something: what was said, often (round 24: a "Thank you." beside a made-up first answer through a door, where
+    // "Thank you." was said), as do several other words: no caption stands. A tag is no phrase anybody says
+    // ([`NOT_SAID`]: "[Música]", a subtitles credit): it says nothing
     let says_little = |t: &Option<String>| {
         t.as_deref().is_none_or(|t| {
-            let once = stock_phrase(t) && stock_parts(t).1 <= 1;
-            let stock = stock_phrase(t) || stock_with_a_word(t);
-            translated(t) || once || (!stock && (words_of(t).len() <= 2 || looks_made_up(t, heard)))
+            let stock = (stock_phrase(t) || stock_with_a_word(t)) && !NOT_SAID.contains(&stock_form(t).as_str());
+            translated(t) || (!stock && (words_of(t).len() <= 2 || looks_made_up(t, heard)))
         })
     };
     let rescued = || {
@@ -678,6 +678,10 @@ const STRONGER: [&str; 9] = ["muito", "muitíssimo", "very", "much", "so", "a", 
 
 /// Fast speech (4 to 6 words a second).
 const WORDS_PER_S: u32 = 6;
+/// The stock forms ([`OUT_OF_SOUNDS`]) nobody says: tags and credits the model writes over sound ("[Música]",
+/// "Legendas pela comunidade Amara.org").
+const NOT_SAID: [&str; 4] = ["música", "music", "legendas pela comunidade amara org", "subtitles by the amara org community"];
+
 /// What the voice model writes out of a sound it took for speech (a charger's chime: "Obrigado."; music: "Thank you.",
 /// "Legendas pela comunidade Amara.org"; muffled, scrambled or vocoded speech, speech through a wall: "Obrigado." two
 /// and three times, 0.83 to 0.97 sure), in its one form ([`stock_form`]): such an answer alone is a caption only when
@@ -850,8 +854,9 @@ impl Gate {
 /// its consonants' band (1.5 to 4 kHz): the medians over the 32 ms steps the detector heard speech in
 /// ([`SPEECH_THRESHOLD`]) against those of the steps it heard none in (under 0.2; when there are fewer than three, the
 /// quietest tenth). Speech through a wall or a door loses the consonants' band — it barely rises — while a far
-/// microphone keeps it under the room's echo. And the speech's tilt: the consonants' band's mean power against the low
-/// band's, over the speech steps (an equaliser moves it by at most its own gain, and its way).
+/// microphone keeps it under the room's echo. And the speech's tilt: the consonants' band's power against the low
+/// band's, summed over every step, each weighed by how sure the detector was that it is speech (none under 0.35, fully
+/// from 0.65; an equaliser moves it by at most its own gain, and its way).
 fn band_rises(mono: &[f32], probabilities: &[f32]) -> (f32, f32, f32) {
     const N: usize = cast_vad::FRAME;
     let hz = cast_vad::RATE as f32 / N as f32;
@@ -3117,11 +3122,12 @@ mod tests {
 
     /// A different first answer stands only when the other one says next to nothing: every form of a second answer
     /// beside "Eu digo a todos." (4 words, 0.906), through a wall. Says nothing — the first stands: none, a hesitation,
-    /// a translation, a stock phrase said once (the model's invention on a later cut), one or two other words. Says
-    /// something — no caption: a stock phrase said over and over or with one more word in any form ("Obrigado, mãe.",
-    /// "Valeu, irmão.", "Thanks, Mom.", "Gracias, hermano.", "Obrigada a todos.", "Ah, obrigado."), several other
-    /// words. ("A lot of thanks." / "Oh, thanks." is a caption — as in the base — by agreement, not by this: "ohthanks"
-    /// is found in "alotofthanks" at 87%.)
+    /// a translation, one or two other words. Says something — no caption: a stock phrase in any form, alone too
+    /// ("Obrigado.", "Muito obrigado!", "Thank you.", "Obrigado, mãe.", "Valeu, irmão.", "Thanks, Mom.", "Gracias,
+    /// hermano.", "Obrigada a todos.", "Ah, obrigado."; round 24: alone it beat a made-up first answer three times in
+    /// the recorded corpora, and an invention of the model's in a later cut once), several other words. ("A lot of
+    /// thanks." / "Oh, thanks." is a caption — as in the base — by agreement, not by this: "ohthanks" is found in
+    /// "alotofthanks" at 87%.)
     #[test]
     fn a_second_answer_that_says_something_never_rescues_another() {
         let wall = Hearing { speech_ms: 1312, sure_ms: 384, voice_ms: 1344, boosted: true, muffled: true };
@@ -3133,11 +3139,14 @@ mod tests {
             }
         };
         let first = "Eu digo a todos.";
-        for little in ["", "Hmm.", "Uh, um.", "Obrigado.", "Muito obrigado!", "Agora.", "Meus amigos.", "I tell everyone here."] {
+        for little in ["", "Hmm.", "Uh, um.", "Agora.", "Meus amigos.", "I tell everyone here."] {
             let r = caption_of(&speech(), wall, "pt", answers(first, little)).unwrap();
             assert_eq!(r.0.as_deref(), Some(first), "says nothing: {little:?}");
         }
         for something in [
+            "Obrigado.",
+            "Muito obrigado!",
+            "Thank you.",
             "Obrigado, obrigado.",
             "Obrigado, mãe.",
             "Valeu, irmão.",
@@ -3947,13 +3956,13 @@ mod tests {
             .0
         };
         let rescue = |first: f32, second: &'static str| rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", first, second, 0.9);
-        assert!(rescue(0.9, "Obrigado.").is_some(), "a stock phrase second");
+        assert!(rescue(0.9, "Obrigado.").is_none(), "a stock phrase second says something (round 24)");
         assert!(rescue(0.9, "Nossa!").is_some(), "one word second");
         // next to nothing, whatever form it takes: nothing at all, a made-up form, a phrase the model was not sure of
         assert!(rescue(0.9, "").is_some(), "nothing the second time says as little as \"Nossa!\"");
         assert!(rescue(0.9, "[Música]").is_some() && rescue(0.9, "O, o, o, o.").is_some(), "a made-up form");
-        assert!(rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", 0.9, "Obrigado.", 0.3).is_some(), "an unsure \"Obrigado.\"");
-        assert!(rescue(0.7, "Obrigado.").is_none(), "a first the model was not sure enough of");
+        assert!(rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", 0.9, "Nossa!", 0.3).is_some(), "an unsure \"Nossa!\"");
+        assert!(rescue(0.7, "Nossa!").is_none(), "a first the model was not sure enough of");
         assert!(rescue(0.9, "Hoje vamos falar de outra coisa completamente").is_none(), "a real disagreement");
         assert!(
             rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", 0.9, "Hoje vamos falar de outra coisa completamente", 0.2)
@@ -3961,8 +3970,8 @@ mod tests {
             "several other words, even ones the model was not sure of"
         );
         // only an answer of RESCUE_WORDS words or more is rescued: a short one is what the model makes up out of sounds
-        assert!(rescue_of("Era uma vez", 0.99, "Obrigado.", 0.9).is_none() && rescue_of("Era uma vez", 0.99, "", 0.9).is_none(), "three words");
-        assert!(rescue_of("Era uma vez assim", 0.99, "Obrigado.", 0.9).is_some(), "four words");
+        assert!(rescue_of("Era uma vez", 0.99, "Nossa!", 0.9).is_none() && rescue_of("Era uma vez", 0.99, "", 0.9).is_none(), "three words");
+        assert!(rescue_of("Era uma vez assim", 0.99, "Nossa!", 0.9).is_some(), "four words");
         let ((text, _, _), _) = ask(vec!["O nosso foco é a justiça e a paz", ""]);
         assert_eq!(text, None, "nothing the second time");
         // clearly speech: one answer
