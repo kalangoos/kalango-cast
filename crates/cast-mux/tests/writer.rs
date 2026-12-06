@@ -7,11 +7,31 @@ use std::path::{Path, PathBuf};
 use cast_core::VideoCodec;
 use cast_mux::{avc, open_output, remove_if_ours_and_empty, Config, VideoTrack, Writer};
 
+/// This test binary's folder (one per run), removed when the binary ends, pass or fail (round 35: the tests left their
+/// files in target/tmp).
+static TEST_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn test_root() -> &'static std::path::Path {
+    TEST_ROOT.get_or_init(|| {
+        extern "C" fn clean() {
+            if let Some(d) = TEST_ROOT.get() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{}", env!("CARGO_CRATE_NAME"), std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        // SAFETY: registers a plain function with no arguments, run once at the process's end
+        unsafe { libc::atexit(clean) };
+        d
+    })
+}
+
 const PARAMS: &[u8] =
     &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0x84, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("kalango-cast-mux-{}-{name}", std::process::id()));
+    // (under this binary's folder, which goes when it ends: round 36, each run left these in /tmp)
+    let dir = test_root().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -69,19 +89,38 @@ fn the_trun_data_offset_points_at_the_samples_bytes() {
     }
 }
 
+/// The first sample's byte of each fragment (the frames' bytes are their number from 1).
+fn fragment_starts(path: &Path) -> Vec<u8> {
+    let data = std::fs::read(path).unwrap();
+    top_boxes(&data)
+        .into_iter()
+        .filter(|b| &b.0 == b"moof")
+        .map(|(_, start, size)| {
+            let moof = &data[start..start + size];
+            let at = moof.windows(4).position(|w| w == b"trun").expect("trun");
+            data[start + u32::from_be_bytes(moof[at + 12..at + 16].try_into().unwrap()) as usize]
+        })
+        .collect()
+}
+
+/// Fragments are cut at keyframes (every fragment); without keyframes, never more than a fragment and a quarter waits
+/// (docs/GRAVADOR-TEMPO.md: the bound on a crash's loss); after such a cut, the next keyframe half a fragment on is a
+/// cut again, so the fragments are back at keyframes.
 #[test]
-fn fragments_are_cut_on_keyframes_only() {
+fn fragments_are_cut_at_keyframes_and_never_wait_long() {
     let dir = scratch("cut");
+    // 5 s at 30 fps, a keyframe every 2 s, 2 s fragments: cut at each keyframe
     let path = dir.join("a.mp4");
-    // 5 s at 30 fps with a 1 s fragment target but a single keyframe: no early cut on a non-key frame
-    write(&path, 1_000_000_000, 150, &[0]);
-    let data = std::fs::read(&path).unwrap();
-    assert_eq!(top_boxes(&data).iter().filter(|b| &b.0 == b"moof").count(), 1);
-    // a second keyframe at 2.5 s: exactly one more fragment
+    write(&path, 2_000_000_000, 150, &[0, 60, 120]);
+    assert_eq!(fragment_starts(&path), [1, 61, 121]);
+    // a single keyframe and 1 s fragments: cut every 1.27 s (38 frames), never more waiting
     let path = dir.join("b.mp4");
+    write(&path, 1_000_000_000, 150, &[0]);
+    assert_eq!(fragment_starts(&path), [1, 39, 77, 115]);
+    // a second keyframe at 2.5 s: a cut there, back on the keyframe
+    let path = dir.join("c.mp4");
     write(&path, 1_000_000_000, 150, &[0, 75]);
-    let data = std::fs::read(&path).unwrap();
-    assert_eq!(top_boxes(&data).iter().filter(|b| &b.0 == b"moof").count(), 2);
+    assert_eq!(fragment_starts(&path), [1, 39, 76, 114]);
 }
 
 #[test]
@@ -167,7 +206,8 @@ fn the_folder_must_be_a_real_folder_of_ours() {
     if unsafe { libc::geteuid() } != 0 {
         let e = open_output(Path::new("/usr/kalango-cast-test.mp4"), false).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::PermissionDenied);
-        assert!(e.to_string().contains("not yours"), "{e}");
+        let why = cast_core::trf("the folder {path} is not yours: record into a folder you own (for example ~/Videos)", &[("path", "/usr".into())]);
+        assert_eq!(e.to_string(), why);
         assert!(!Path::new("/usr/kalango-cast-test.mp4").exists());
     }
 }
@@ -240,7 +280,7 @@ fn a_replacement_keeps_the_old_recording_until_it_takes_its_place() {
 /// time anyway (a crash never loses it), and those fragments do not count as having a picture.
 #[test]
 fn sound_without_frames_reaches_the_disk_on_time() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-sound-no-frames");
+    let dir = test_root().join("cast-sound-no-frames");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("s.mp4");
@@ -259,9 +299,15 @@ fn sound_without_frames_reaches_the_disk_on_time() {
     for i in 0..400u64 {
         w.write_audio(0, &[0xfc, 0xff, 0xfe], i * 20_000_000, 960).unwrap();
     }
-    // not finished (as after a crash): the sound of the first seconds is on disk (every 6 s at most)
-    let i = cast_mux::inspect::inspect_file(&path).unwrap();
-    assert!(i.audio().next().map(|a| a.samples).unwrap_or(0) >= 300, "{:?}", i.audio().next().map(|a| a.samples));
+    // not finished (as after a crash): the sound of the first seconds is on disk (every 2 s; published off the writer's
+    // thread a moment after it is written)
+    let on_disk = || cast_mux::inspect::inspect_file(&path).unwrap().audio().next().map(|a| a.samples).unwrap_or(0);
+    // (the disk decides how long publishing takes: a busy one is given time, never a reason to fail)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while on_disk() < 300 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(on_disk() >= 300, "{}", on_disk());
     assert!(w.fragments() > 0);
     assert_eq!(w.video_fragments(), 0, "no picture yet");
     let mut sample = Vec::new();
@@ -270,6 +316,7 @@ fn sound_without_frames_reaches_the_disk_on_time() {
         cast_mux::avc::annexb_to_sample(cast_core::VideoCodec::H264, &au, &mut sample);
         w.write_video(&sample, 8_000_000_000 + k * 33_000_000, k % 30 == 0).unwrap();
     }
+    assert!(w.wait_published(std::time::Duration::from_secs(120)));
     assert!(w.video_fragments() > 0, "now one holds a picture");
     w.finish().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -278,7 +325,7 @@ fn sound_without_frames_reaches_the_disk_on_time() {
 /// A start that recorded nothing leaves no file with only our header; a file with something in it is never removed.
 #[test]
 fn an_unrecorded_file_goes_and_a_recorded_one_stays() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-unrecorded");
+    let dir = test_root().join("cast-unrecorded");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
@@ -306,7 +353,7 @@ fn an_unrecorded_file_goes_and_a_recorded_one_stays() {
 /// Some frames, then the screen stops (no frame for a minute): the sound still reaches the disk on time.
 #[test]
 fn sound_after_some_frames_and_a_still_screen_reaches_the_disk() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-still-screen");
+    let dir = test_root().join("cast-still-screen");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("s.mp4");
@@ -342,7 +389,7 @@ fn sound_after_some_frames_and_a_still_screen_reaches_the_disk() {
 #[test]
 fn a_torn_fragment_or_a_link_is_not_removed() {
     use std::io::Write;
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-torn-unrecorded");
+    let dir = test_root().join("cast-torn-unrecorded");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Microphone".into() }];
@@ -373,7 +420,7 @@ fn a_torn_fragment_or_a_link_is_not_removed() {
 /// it); the frames after it start again at their own time; a fragment that starts between keyframes is no place to seek.
 #[test]
 fn a_still_screen_keeps_its_picture_on_disk() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-still-picture");
+    let dir = test_root().join("cast-still-picture");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("p.mp4");
@@ -427,7 +474,7 @@ fn a_still_screen_keeps_its_picture_on_disk() {
 /// last frame of the file keeps a frame's duration, not the still period's.
 #[test]
 fn frames_after_a_still_screen_are_kept_with_their_times() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-late-frame");
+    let dir = test_root().join("cast-late-frame");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let video = cast_mux::VideoTrack {
@@ -506,7 +553,7 @@ fn frames_after_a_still_screen_are_kept_with_their_times() {
 /// cancelled start created is removed only while it is still ours.
 #[test]
 fn the_last_picture_lasts_until_the_stop() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast-end-at");
+    let dir = test_root().join("cast-end-at");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let video = cast_mux::VideoTrack {
@@ -553,8 +600,8 @@ fn the_last_picture_lasts_until_the_stop() {
     w.end_at(9_500_000_000);
     w.finish().unwrap();
     assert!((end(&path) - 9.5).abs() < 0.01, "the picture lasts until the stop: {}", end(&path));
-    // the picture that went early is not a keyframe: never shown again on its own (a P-frame decoded twice would break
-    // the picture); the video ends where it went to disk
+    // the picture that went early is not a keyframe: never repeated (a P-frame decoded twice would break the picture);
+    // its own length on disk lasts until the stop
     let path = dir.join("still-sound-p.mp4");
     let mut w = cast_mux::Writer::create(&path, &config, false).unwrap();
     frame(&mut w, 0, true);
@@ -566,7 +613,7 @@ fn the_last_picture_lasts_until_the_stop() {
     w.finish().unwrap();
     let v = cast_mux::inspect::inspect_file(&path).unwrap();
     assert_eq!(v.video().map(|v| v.samples), Some(2), "no repeated P-frame");
-    assert!(end(&path) < 7.0, "{}", end(&path));
+    assert!((end(&path) - 9.5).abs() < 0.01, "{}", end(&path));
     // what a cancelled start created goes, only while it is ours
     let mine = dir.join("mine.mp4");
     let f = cast_mux::open_output(&mine, false).unwrap();
@@ -575,4 +622,69 @@ fn the_last_picture_lasts_until_the_stop() {
     std::fs::write(&mine, b"someone else's").unwrap();
     assert!(!cast_mux::remove_if_ours(&f, &mine), "another file at that name is not touched");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sound packet whose time is already covered (sent again) is left out: what comes after stays at its time, and the
+/// sound never runs ahead of the picture (round 32).
+#[test]
+fn sound_keeps_its_time_when_a_packet_repeats() {
+    let dir = scratch("repeat");
+    let path = dir.join("a.mp4");
+    let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }];
+    let config = cast_mux::Config { video: None, audio, fragment_ns: 2_000_000_000, sync: false };
+    let mut w = Writer::create(&path, &config, false).unwrap();
+    for (ms, b) in [(0u64, 1u8), (20, 2), (40, 3), (20, 9), (60, 4)] {
+        w.write_audio(0, &[0xfc, 0xff, 0xfe, b], ms * 1_000_000, 960).unwrap();
+    }
+    w.finish().unwrap();
+    let i = cast_mux::inspect::inspect_file(&path).unwrap();
+    let sound = i.audio().next().unwrap();
+    assert_eq!(sound.samples, 4, "the repeated one left out");
+    assert_eq!(sound.end_ticks, 4 * 960, "the last at 60 ms, ending at 80 ms");
+    let data = std::fs::read(&path).unwrap();
+    assert!(!data.windows(4).any(|w| w == [0xfc, 0xff, 0xfe, 9]), "the repeated packet is not in the file");
+}
+
+/// A repeat of the last packet (the one that ends where the track ends) is left out too, mid-recording and as the very
+/// last packet: written, it would go after it and push the next one 20 ms late, or be dropped in its place (round 33:
+/// the `<=` made `<` survived, the test repeated only an earlier packet).
+#[test]
+fn sound_keeps_its_time_when_the_last_packet_repeats() {
+    let dir = scratch("repeat-last");
+    for (name, packets, kept) in [
+        ("mid", &[(0u64, 1u8), (20, 2), (40, 3), (40, 9), (60, 4)][..], &[1u8, 2, 3, 4][..]),
+        ("end", &[(0, 1), (20, 2), (40, 3), (40, 9)][..], &[1, 2, 3][..]),
+        ("twice", &[(0, 1), (0, 9), (20, 2), (20, 9), (40, 3)][..], &[1, 2, 3][..]),
+    ] {
+        let path = dir.join(format!("{name}.mp4"));
+        let audio = vec![cast_mux::AudioTrack { channels: 2, pre_skip: 312, input_sample_rate: 48_000, name: "Som".into() }];
+        let config = cast_mux::Config { video: None, audio, fragment_ns: 2_000_000_000, sync: false };
+        let mut w = Writer::create(&path, &config, true).unwrap();
+        for (ms, b) in packets {
+            w.write_audio(0, &[0xfc, 0xff, 0xfe, *b], ms * 1_000_000, 960).unwrap();
+        }
+        w.finish().unwrap();
+        let sound = cast_mux::inspect::inspect_file(&path).unwrap().audio().next().unwrap().clone();
+        assert_eq!(sound.samples, kept.len() as u64, "{name}: the repeats left out");
+        assert_eq!(sound.end_ticks, 960 * kept.len() as u64, "{name}: each at its own time");
+        let data = std::fs::read(&path).unwrap();
+        let found: Vec<u8> = data.windows(4).filter(|w| w[..3] == [0xfc, 0xff, 0xfe]).map(|w| w[3]).collect();
+        assert_eq!(found, kept, "{name}: the packets in the file, in order");
+    }
+}
+
+/// A slow source whose keyframes do not come (an encoder's keyframes by count): between two of its frames, the time going
+/// on cuts the fragment once a fragment and a quarter waits (docs/GRAVADOR-TEMPO.md, item 4), not only the next frame.
+#[test]
+fn a_slow_source_is_cut_by_the_time_between_its_frames() {
+    let dir = scratch("slow-cut");
+    let path = dir.join("a.mp4");
+    let mut w = Writer::create(&path, &config(2_000_000_000), false).unwrap();
+    for (ms, key) in [(0u64, true), (900, false), (1_800, false)] {
+        w.write_video(&[(ms / 100) as u8 + 1; 100], ms * 1_000_000, key).unwrap();
+    }
+    // 2.6 s: 2.6 s wait since the fragment's start, the picture on screen only 0.8 s
+    w.tick(2_600_000_000).unwrap();
+    let data = std::fs::read(&path).unwrap();
+    assert_eq!(top_boxes(&data).iter().filter(|b| &b.0 == b"moof").count(), 1, "cut by the time, before the next frame");
 }

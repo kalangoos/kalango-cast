@@ -585,18 +585,18 @@ impl VideoSink for LayerSink {
         self.gl.forget_imports();
     }
 
-    fn frame(&mut self, frame: &VideoFrame, _received_ns: u64) {
+    fn frame(&mut self, frame: &VideoFrame, _received_ns: u64) -> Option<u64> {
         let (src, w, h) = match self.gl.frame_texture(frame) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("{}: {e}", tr("scene layer"));
-                return;
+                return None;
             }
         };
         // a texture neither ready nor being drawn (one of the three always is)
         let (idx, wait, old, seg) = {
             let mut s = lock(&self.shared);
-            let Some(idx) = (0..3).find(|i| Some(*i) != s.front && Some(*i) != s.reading) else { return };
+            let idx = (0..3).find(|i| Some(*i) != s.front && Some(*i) != s.reading)?;
             let wait = s.released[idx].take();
             let old = s.bufs[idx].filter(|b| b.width != w || b.height != h);
             if s.bufs[idx].is_none() || old.is_some() {
@@ -617,7 +617,7 @@ impl VideoSink for LayerSink {
         .unwrap_or_else(|| Buf { tex: self.gl.create_texture(w, h), width: w, height: h });
         if let Err(e) = self.gl.blit(src, w, h, None, buf.tex, w, h) {
             eprintln!("{}: {e}", tr("scene layer"));
-            return;
+            return None;
         }
         let fence = self.gl.fence();
         let stale = {
@@ -632,6 +632,7 @@ impl VideoSink for LayerSink {
             self.gl.drop_fence(f);
         }
         self.sample(seg.as_deref(), buf);
+        None
     }
 
     /// The capture is over (its node went away, the link could not be made, a callback panicked): the recording goes
@@ -2201,11 +2202,12 @@ mod tests {
     impl VideoSink for ReadBack {
         fn format(&mut self, _f: &StreamFormat) {}
 
-        fn frame(&mut self, frame: &VideoFrame, _received_ns: u64) {
+        fn frame(&mut self, frame: &VideoFrame, _received_ns: u64) -> Option<u64> {
             if let VideoFrame::Texture(t) = frame {
                 self.gl.read_bgra(t.id, t.width, t.height, &mut self.buf);
                 lock(&self.out).clone_from(&self.buf);
             }
+            None
         }
     }
 
@@ -2346,7 +2348,9 @@ mod tests {
 
     impl VideoSink for ReadBackAll {
         fn format(&mut self, _f: &StreamFormat) {}
-        fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) {}
+        fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) -> Option<u64> {
+            None
+        }
     }
 
     impl SceneSink for ReadBackAll {
@@ -2824,7 +2828,9 @@ mod tests {
 
     impl VideoSink for Stalls {
         fn format(&mut self, _f: &StreamFormat) {}
-        fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) {}
+        fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) -> Option<u64> {
+            None
+        }
     }
 
     impl SceneSink for Stalls {

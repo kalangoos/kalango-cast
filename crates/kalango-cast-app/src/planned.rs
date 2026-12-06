@@ -105,17 +105,29 @@ pub(crate) fn off_switches(items: &[(&str, &str)], why: &str) -> gtk::Box {
 
 /// The local models (`$XDG_DATA_HOME/kalango/modelos/LFM3-*.gguf`): (file name, bytes). Off the GTK thread.
 pub fn local_models() -> Vec<(String, u64)> {
-    let dir: PathBuf = glib::user_data_dir().join("kalango").join("modelos");
-    let mut out: Vec<(String, u64)> = std::fs::read_dir(dir)
+    models_in(&model_dirs())
+}
+
+/// Where kalango-agente finds the models, in its order: `KALANGO_MODELOS`, the person's folder, the system's.
+fn model_dirs() -> Vec<PathBuf> {
+    std::env::var_os("KALANGO_MODELOS")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            let meta = std::fs::symlink_metadata(e.path()).ok()?;
-            (name.starts_with("LFM3-") && name.ends_with(".gguf") && meta.is_file()).then_some((name, meta.len()))
-        })
-        .collect();
+        .chain([glib::user_data_dir().join("kalango").join("modelos"), PathBuf::from("/usr/share/kalango/modelos")])
+        .collect()
+}
+
+/// The LFM3 models in `dirs` (each name once: the first folder that has it).
+fn models_in(dirs: &[PathBuf]) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for e in dirs.iter().flat_map(std::fs::read_dir).flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Ok(meta) = std::fs::metadata(e.path()) else { continue };
+        if name.starts_with("LFM3-") && name.ends_with(".gguf") && meta.is_file() && !out.iter().any(|(n, _)| *n == name) {
+            out.push((name, meta.len()));
+        }
+    }
     out.sort();
     out
 }
@@ -149,11 +161,18 @@ pub(crate) fn models_panel() -> gtk::Box {
     glib::spawn_future_local(async move {
         let Ok(models) = rx.recv().await else { return };
         if models.is_empty() {
-            // one line (a wrapping label here measured several lines tall in the narrow column)
-            let none = label(tr("No LFM3 model installed yet."), &["t11", "muted"]);
+            // the captions may still work: kalango-agente may find its models where this list cannot look (one line: a
+            // wrapping label here measured several lines tall in the narrow column)
+            let text = if crate::captions::transcriber().is_some() {
+                tr("No LFM3 model found in the models folders; the local model (kalango-agente) uses the ones it finds.")
+            } else {
+                tr("No LFM3 model installed yet.")
+            };
+            let none = label(text, &["t11", "muted"]);
             none.set_ellipsize(gtk::pango::EllipsizeMode::End);
             none.set_max_width_chars(1);
             none.set_hexpand(true);
+            none.set_tooltip_text(Some(text));
             list.append(&none);
         }
         for (name, bytes) in models {

@@ -40,7 +40,7 @@ impl cast_capture::audio::AudioSink for MeterSink {
     fn samples(&mut self, index: usize, pcm: &[f32], frames: usize, _first_ns: i64) {
         let Some(i) = (index < 2).then_some(index) else { return };
         // interleaved left, right (cast_capture::audio::CHANNELS)
-        for lr in pcm.chunks_exact(cast_capture::audio::CHANNELS) {
+        for lr in pcm.as_chunks::<{ cast_capture::audio::CHANNELS }>().0 {
             self.peak[i][0] = self.peak[i][0].max(lr[0].abs());
             self.peak[i][1] = self.peak[i][1].max(lr[1].abs());
         }

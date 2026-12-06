@@ -9,6 +9,7 @@ members = [
     "crates/cast-testkit",
     "crates/cast-segment",
     "crates/kalango-cast-app",
+    "crates/cast-vad",
 ]
 
 [workspace.package]
@@ -39,11 +40,12 @@ cast-capture = { path = "crates/cast-capture" }
 cast-encode = { path = "crates/cast-encode" }
 cast-mux = { path = "crates/cast-mux" }
 cast-engine = { path = "crates/cast-engine" }
+cast-vad = { path = "crates/cast-vad" }
+# the captions' speech detection (Silero VAD) and the background blur's person segmentation (cast-segment): pure-Rust
+# ONNX inference on the CPU (MIT OR Apache-2.0); the `transformers` default feature (LLM ops) is not needed
+tract-onnx = { version = "0.23.11", default-features = false }
 cast-testkit = { path = "crates/cast-testkit" }
 cast-segment = { path = "crates/cast-segment" }
-# the background blur's person segmentation: pure-Rust ONNX inference on the CPU (MIT OR Apache-2.0); the
-# `transformers` default feature (LLM ops) is not needed
-tract-onnx = { version = "0.23.11", default-features = false }
 # tract's kernels (its thread pool executor; cast-segment's `threads` feature turns on `multithread-mm` with rayon,
 # MIT OR Apache-2.0)
 tract-linalg = "0.23.11"

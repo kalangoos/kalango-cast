@@ -7,7 +7,6 @@ use std::ffi::{c_int, c_void, CStr};
 use std::os::fd::AsRawFd;
 
 use cast_core::{tr, EncoderKind, VideoCodec};
-use libloading::Library;
 
 use crate::Capability;
 
@@ -42,8 +41,8 @@ pub fn probe() -> Capability {
         device: String::new(),
         reason: Some(reason),
     };
-    // SAFETY: libva's libraries support being loaded at run time (it is how GStreamer and browsers use them).
-    let (va, drm) = match unsafe { (Library::new("libva.so.2"), Library::new("libva-drm.so.2")) } {
+    // (loaded once and kept: crate::driver_library)
+    let (va, drm) = match (crate::driver_library("libva.so.2"), crate::driver_library("libva-drm.so.2")) {
         (Ok(a), Ok(b)) => (a, b),
         _ => return unavailable(tr("libva is not installed").into()),
     };

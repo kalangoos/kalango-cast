@@ -38,11 +38,17 @@ impl TrackInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Inspection {
     pub brand: String,
+    /// Who wrote it (`udta/©too`): [`crate::TOOL`] for Kalango Cast's recordings.
+    pub tool: String,
     pub tracks: Vec<TrackInfo>,
     pub fragments: u32,
     /// Bytes after the last complete fragment (a torn fragment, an unpublished `free` index, or `mfra`).
     pub tail_bytes: u64,
+    /// The file has more boxes than [`MAX_BOXES`]: it was not read to its end (no recording of ours is like that).
+    pub too_many_boxes: bool,
     pub has_mfra: bool,
+    /// Track runs in the fragments that name no track of the file (none in a file of ours).
+    pub unknown_runs: u32,
     /// Movie duration from `mvhd` in ms (0 until the recording is finished).
     pub movie_duration_ms: u64,
     /// The video fragments' (decode time, moof offset), as the `mfra` seek index lists them.
@@ -53,15 +59,23 @@ pub struct Inspection {
 }
 
 impl Inspection {
-    /// Written by Kalango Cast: its video track's handler is named so by the writer.
+    /// Written by Kalango Cast: it says so (`udta/©too`), or, in the recordings written before that mark, its video
+    /// track's handler is named so by the writer.
     pub fn is_ours(&self) -> bool {
-        self.tracks.iter().any(|t| t.handler == "vide" && t.name == "Kalango Cast")
+        self.tool == crate::TOOL || self.tracks.iter().any(|t| t.handler == "vide" && t.name == "Kalango Cast")
     }
 
     /// A Kalango Cast recording that did not finish (the process, the session or the computer stopped mid way): no seek
-    /// index at the end. Everything before [`Inspection::tail_bytes`] is playable.
+    /// index at the end; a sound-only one (an ISO track, which has no seek index even finished) with something recorded
+    /// and its durations never written. Everything before [`Inspection::tail_bytes`] is playable.
     pub fn is_unfinished(&self) -> bool {
-        self.is_ours() && !self.has_mfra
+        if !self.is_ours() {
+            return false;
+        }
+        match self.video() {
+            Some(_) => !self.has_mfra,
+            None => self.movie_duration_ms == 0 && self.fragments > 0,
+        }
     }
 
     /// The longest track, in seconds.
@@ -120,13 +134,52 @@ pub fn inspect_open(file: &std::fs::File, ours_only: bool) -> io::Result<Inspect
     Ok(walk(&mut FileSource { file: file.try_clone()?, len }, ours_only))
 }
 
+/// [`inspect_open`] (`ours_only`) of the file as it would read with the `free` boxes at `published` renamed `moof`:
+/// what publishing them would make, known before a byte is written.
+pub fn inspect_open_published(file: &std::fs::File, published: &[u64]) -> io::Result<Inspection> {
+    let len = file.metadata()?.len();
+    let mut s = Published { inner: FileSource { file: file.try_clone()?, len }, at: published };
+    Ok(walk(&mut s, true))
+}
+
+/// A source whose boxes at `at` read as `moof`.
+struct Published<'a> {
+    inner: FileSource,
+    at: &'a [u64],
+}
+
+impl Source for Published<'_> {
+    fn len(&self) -> u64 {
+        self.inner.len
+    }
+
+    fn read_at(&mut self, at: u64, n: usize) -> Option<Vec<u8>> {
+        let mut b = self.inner.read_at(at, n)?;
+        let end = at + n as u64;
+        for box_at in self.at {
+            for (k, byte) in b"moof".iter().enumerate() {
+                let pos = box_at + 4 + k as u64;
+                if (at..end).contains(&pos) {
+                    b[(pos - at) as usize] = *byte;
+                }
+            }
+        }
+        Some(b)
+    }
+}
+
 /// Parses a whole file held in memory.
 pub fn inspect(data: &[u8]) -> Inspection {
     walk(&mut SliceSource(data), false)
 }
 
-/// An index box larger than this is not one of ours (and is not read into memory).
+/// An index box larger than this is not read into memory; for a recording of ours (`ours_only`: the writer's are a few
+/// kB), one larger than [`MAX_OURS_INDEX_BOX`] is not one of its.
 const MAX_INDEX_BOX: u64 = 64 << 20;
+const MAX_OURS_INDEX_BOX: u64 = 1 << 20;
+/// At most this many top-level boxes are read (a 48-hour recording has under 200 000): a file of millions of tiny boxes
+/// is not walked for minutes.
+pub const MAX_BOXES: u64 = 1_000_000;
 
 /// Where the bytes come from: a file read by position or a slice.
 trait Source {
@@ -191,13 +244,20 @@ fn walk(s: &mut dyn Source, ours_only: bool) -> Inspection {
     let mut i = 0u64;
     let mut last_good = 0u64;
     let mut prev = [0u8; 4];
+    let max_box = if ours_only { MAX_OURS_INDEX_BOX } else { MAX_INDEX_BOX };
+    let mut boxes = 0u64;
     while i + 8 <= len {
+        boxes += 1;
+        if boxes > MAX_BOXES {
+            out.too_many_boxes = true;
+            break;
+        }
         let Some((kind, header, size)) = header_at(s, i) else { break };
         if size < header || i.saturating_add(size) > len {
             break;
         }
         let body_len = size - header;
-        let body = |s: &mut dyn Source| if body_len <= MAX_INDEX_BOX { s.read_at(i + header, body_len as usize) } else { None };
+        let body = |s: &mut dyn Source| if body_len <= max_box { s.read_at(i + header, body_len as usize) } else { None };
         match &kind {
             b"ftyp" => {
                 if let Some(b) = s.read_at(i + header, body_len.min(4) as usize) {
@@ -256,6 +316,9 @@ fn read_moov(moov: &[u8], at: u64, out: &mut Inspection) {
             out.mvhd_duration_at = Some(offset(mvhd, 24));
         }
     }
+    if let Some(too) = child(moov, b"udta").and_then(|u| child(u, b"\xa9too")) {
+        out.tool = String::from_utf8_lossy(too.get(4..).unwrap_or(b"")).into_owned();
+    }
     if let Some(mehd) = child(moov, b"mvex").and_then(|m| child(m, b"mehd")) {
         if mehd.first() == Some(&1) && mehd.len() >= 12 {
             out.mehd_duration_at = Some(offset(mehd, 4));
@@ -267,11 +330,11 @@ fn read_moov(moov: &[u8], at: u64, out: &mut Inspection) {
         }
         let mut t = TrackInfo::default();
         if let Some(tkhd) = child(trak, b"tkhd") {
-            t.id = if tkhd[0] == 1 { be32(tkhd, 20) } else { be32(tkhd, 12) }.unwrap_or(0);
+            t.id = if tkhd.first() == Some(&1) { be32(tkhd, 20) } else { be32(tkhd, 12) }.unwrap_or(0);
         }
         if let Some(mdia) = child(trak, b"mdia") {
             if let Some(mdhd) = child(mdia, b"mdhd") {
-                t.timescale = if mdhd[0] == 1 { be32(mdhd, 20) } else { be32(mdhd, 12) }.unwrap_or(0);
+                t.timescale = if mdhd.first() == Some(&1) { be32(mdhd, 20) } else { be32(mdhd, 12) }.unwrap_or(0);
             }
             if let Some(hdlr) = child(mdia, b"hdlr") {
                 t.handler = String::from_utf8_lossy(hdlr.get(8..12).unwrap_or(b"")).into_owned();
@@ -294,8 +357,11 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
             continue;
         }
         let Some(id) = child(traf, b"tfhd").and_then(|b| be32(b, 4)) else { continue };
-        let base = child(traf, b"tfdt").and_then(|b| if b[0] == 1 { be64(b, 4) } else { be32(b, 4).map(u64::from) });
-        let Some(t) = out.tracks.iter_mut().find(|t| t.id == id) else { continue };
+        let base = child(traf, b"tfdt").and_then(|b| if b.first() == Some(&1) { be64(b, 4) } else { be32(b, 4).map(u64::from) });
+        let Some(t) = out.tracks.iter_mut().find(|t| t.id == id) else {
+            out.unknown_runs += 1;
+            continue;
+        };
         let mut time = base.unwrap_or(t.end_ticks);
         let first_time = time;
         let mut first_sync = true;
@@ -308,7 +374,6 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
                 continue;
             }
             let flags = be32(trun, 0).unwrap_or(0) & 0xff_ffff;
-            let count = be32(trun, 4).unwrap_or(0);
             let mut at = 8;
             if flags & 0x1 != 0 {
                 at += 4;
@@ -318,6 +383,14 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
                 first_flags = be32(trun, at);
                 at += 4;
             }
+            // the samples the box really holds: a count is never more than its own bytes allow (a forged count of 4
+            // billion is no loop of 4 billion), and a run without per-sample fields holds none we can count
+            let per_sample = [0x100, 0x200, 0x400, 0x800].iter().filter(|f| flags & **f != 0).count() * 4;
+            let room = trun.len().saturating_sub(at);
+            let count = match per_sample {
+                0 => 0,
+                n => (be32(trun, 4).unwrap_or(0) as usize).min(room / n),
+            };
             for _ in 0..count {
                 let mut duration = 0;
                 let mut sflags = 0;
@@ -326,7 +399,7 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
                     at += 4;
                 }
                 if flags & 0x200 != 0 {
-                    t.bytes += be32(trun, at).unwrap_or(0) as u64;
+                    t.bytes = t.bytes.saturating_add(be32(trun, at).unwrap_or(0) as u64);
                     at += 4;
                 }
                 if flags & 0x400 != 0 {
@@ -336,7 +409,7 @@ fn read_moof(moof: &[u8], out: &mut Inspection) -> Vec<(u32, u64, bool)> {
                 if flags & 0x800 != 0 {
                     at += 4;
                 }
-                time += duration as u64;
+                time = time.saturating_add(duration as u64);
                 t.samples += 1;
                 let sample_flags = if first { first_flags.unwrap_or(sflags) } else { sflags };
                 if first {

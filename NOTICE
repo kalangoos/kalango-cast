@@ -29,3 +29,8 @@ This product includes or is based on the following third-party work:
   layout, fp16 weights widened to fp32, bilinear resizes written as matrix products, MediaPipe's custom transposed
   convolution as a standard one); the weights are not retrained. Details and checksums in
   docs/MODELO-SEGMENTACAO.md.
+- crates/cast-vad/model/silero_vad_op18_ifless.onnx (embedded in the binary): Silero VAD 6.2.1, the voice activity
+  detector of the silero-vad package (https://github.com/snakers4/silero-vad; the file as published in the package's
+  wheel silero_vad-6.2.1-py3-none-any.whl on PyPI, at silero_vad/data/silero_vad_op18_ifless.onnx), unmodified.
+  Copyright (c) 2020-present Silero Team. MIT licence; the licence text is in crates/cast-vad/model/LICENSE-MIT.txt.
+  Details and checksums in docs/MODELO-VAD.md.

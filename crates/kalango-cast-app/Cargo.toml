@@ -5,7 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-rust-version.workspace = true
+# the captions' speech detection (cast-vad: tract 0.23) needs Rust 1.91
+rust-version = "1.91"
 publish.workspace = true
 
 [[bin]]
@@ -20,6 +21,8 @@ cast-capture.workspace = true
 # only the capability probe for the first use's test of the machine (opens the encoders' libraries, no file, no network)
 cast-encode.workspace = true
 cast-mux.workspace = true
+# the captions' speech detection (Silero VAD, embedded; inference on the CPU)
+cast-vad.workspace = true
 gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
 libc.workspace = true
 serde.workspace = true

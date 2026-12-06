@@ -1,0 +1,21 @@
+[package]
+name = "cast-vad"
+description = "Kalango Cast: detecção de fala (Silero VAD, modelo embutido, inferência na CPU)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# tract 0.23 needs Rust 1.91 (the rest of the workspace still builds with 1.85)
+rust-version = "1.91"
+publish.workspace = true
+# the model's bytes are in the package (include_bytes!)
+include = ["src/**", "model/silero_vad_op18_ifless.onnx", "model/LICENSE-MIT.txt", "Cargo.toml"]
+
+[dependencies]
+tract-onnx.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true

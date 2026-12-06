@@ -587,10 +587,14 @@ mod tests {
             let mut c2 = vec![0u8; 1536];
             c.read_exact(&mut c2).unwrap();
             let _ = c.write_all(&evil);
-            std::thread::sleep(Duration::from_millis(300));
+            // open until the client hangs up (it refuses what it read): never closed under it while it still reads,
+            // however slow a loaded machine makes it
+            let _ = c.set_read_timeout(Some(Duration::from_secs(60)));
+            let _ = c.read_to_end(&mut Vec::new());
         });
         let t = parse_url(&format!("rtmp://127.0.0.1:{port}/live")).unwrap();
-        let e = Publisher::connect(&t, "k", Duration::from_secs(2)).err().expect("refused").to_string();
+        // (the refusal comes from what the server sent, not from a time: the wait is only a bound)
+        let e = Publisher::connect(&t, "k", Duration::from_secs(60)).err().expect("refused").to_string();
         server.join().unwrap();
         e
     }
@@ -607,9 +611,11 @@ mod tests {
         let mut evil = header(300);
         evil.extend_from_slice(&[0u8; 128]);
         evil.extend(header(10));
-        assert!(against(evil).contains(cast_core::tr("the server began a message inside another")));
+        let e = against(evil);
+        assert!(e.contains(cast_core::tr("the server began a message inside another")), "{e}");
         // a message bigger than any answer
-        assert!(against(header(0x00ff_ffff)).contains(cast_core::tr("a message from the server is too big")));
+        let e = against(header(0x00ff_ffff));
+        assert!(e.contains(cast_core::tr("a message from the server is too big")), "{e}");
         // more chunk streams than allowed, each holding a part (ids from 64 up take the two-byte form)
         let mut evil = Vec::new();
         for id in 0..(MAX_STREAMS as u32 + 5) {
@@ -619,7 +625,8 @@ mod tests {
             evil.extend(h);
             evil.extend_from_slice(&[0u8; 128]);
         }
-        assert!(against(evil).contains(cast_core::tr("the server opened too many chunk streams")));
+        let e = against(evil);
+        assert!(e.contains(cast_core::tr("the server opened too many chunk streams")), "{e}");
         // within the streams allowed, more unfinished data than one message's worth
         let mut evil = Vec::new();
         for id in 0..40u32 {
@@ -635,7 +642,8 @@ mod tests {
                 evil.extend_from_slice(&[0u8; 128]);
             }
         }
-        assert!(against(evil).contains(cast_core::tr("the server sent too much unfinished data")));
+        let e = against(evil);
+        assert!(e.contains(cast_core::tr("the server sent too much unfinished data")), "{e}");
     }
 
     #[test]

@@ -2,6 +2,10 @@
 //! asks the local model (`kalango-agente diretor`, LFM3 on this computer) whether a new subject started; each one
 //! becomes a chapter proposal at the moment it started. It marks chapters alone only in "Acts within limits" with
 //! "Mark chapters" allowed, and what it did can be undone. A short summary of what happened is kept too.
+//!
+//! It is off (Manual) until the person picks another level, and it never runs a kalango-agente that has not shown it
+//! has the `diretor` command: one without it takes an unknown word as a request to the system's general agent (with
+//! its tools), so the command is looked for in the program's file, never by running it ([`answers_director`]).
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -40,6 +44,33 @@ pub fn next_judgement(lines: &[(f64, String)], judged: &mut f64, last_chapter: f
             return Some((before, now, at));
         }
     }
+}
+
+/// The moment of a chapter the model gave (`at`), as one of the lines it was asked about (`times`, their at_s): the
+/// nearest of them when `at` falls among them (from the first to a piece after the last), None otherwise. A number
+/// from the model is never trusted as a time by itself: 1e12 used to become the cooldown's start and silence the
+/// Director for the rest of the recording, and a mark far from anything said is no chapter.
+pub fn chapter_at(at: f64, times: &[f64]) -> Option<f64> {
+    let (first, last) = (times.iter().copied().fold(f64::INFINITY, f64::min), times.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    if !at.is_finite() || times.is_empty() || at < first || at > last + PIECE_S {
+        return None;
+    }
+    times.iter().copied().min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()))
+}
+
+/// The chapter in the model's answer (`novo`, `at_s`, `titulo`) to the lines at `times`: its moment ([`chapter_at`])
+/// and title; None when it says no new subject, or gives a moment outside those lines, or no title.
+pub fn chapter_of(answer: &Value, times: &[f64]) -> Option<(f64, String)> {
+    let (Some(true), Some(at), Some(title)) = (answer["novo"].as_bool(), answer["at_s"].as_f64(), answer["titulo"].as_str()) else { return None };
+    Some((chapter_at(at, times)?, title.to_string()))
+}
+
+/// The length of one caption line's piece of speech, in seconds (the captions' pieces).
+const PIECE_S: f64 = 4.0;
+
+/// The level the Director starts at: Manual (off), until the person picks another.
+pub fn starting_level() -> Autonomy {
+    Autonomy::Manual
 }
 
 /// Whether the engine took the marker back (the Director's undo says "undone" only then).
@@ -86,8 +117,230 @@ fn clock(s: f64) -> String {
 
 /// Runs `kalango-agente diretor` with `input`, at most 2 minutes (off the GTK thread).
 fn ask(bin: &Path, input: &Value) -> Result<Value, String> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).ok_or("XDG_RUNTIME_DIR")?.join("kalango-cast");
-    ask_in(&dir, bin, input)
+    let dir =
+        crate::client::runtime_dir().ok_or_else(|| tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set").to_string())?.join("kalango-cast");
+    ask_at(&dir, bin, input)
+}
+
+/// [`ask`] with the question's private file in `dir`: only the very file found to have the command is run (the one
+/// at `bin` now, looked at again if it is another or changed); one whose answer is not the command's is never run
+/// again this session.
+fn ask_at(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
+    // one question at a time in the whole program (two pages, a page and a test): never two model servers at once
+    static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(program) = director_program(bin) else { return Err(no_director().to_string()) };
+    let r = ask_in(dir, bin, &program, input);
+    // (only an answer that is not the command's says it has none: a failure this time does not)
+    if r.as_ref().is_err_and(|e| e == no_director()) {
+        forget_director(bin);
+    }
+    r
+}
+
+/// The command that runs `program` (an open file) shown as `bin`, with `args`. A program (ELF) runs by `fexecve` on its
+/// close-on-exec descriptor: nothing it starts (the model's server) gets a copy of it. A script cannot (its
+/// interpreter opens it by name, `/proc/self/fd/N`): its descriptor stays open for it, and so for what it starts.
+fn program_command(program: &std::fs::File, bin: &Path, args: &[&str]) -> Command {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::FileExt as _;
+    use std::os::unix::process::CommandExt as _;
+    let fd = program.as_raw_fd();
+    let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
+    cmd.arg0(bin).args(args);
+    // (first: the steps below run after it, and the script's descriptor is kept)
+    crate::captions::closing_inherited(&mut cmd);
+    let mut head = [0u8; 4];
+    let elf = program.read_at(&mut head, 0).is_ok_and(|n| n == 4) && head == *b"\x7fELF";
+    if elf {
+        // everything fexecve needs, made before the fork (nothing is allocated between fork and exec)
+        let argv: Vec<std::ffi::CString> = std::iter::once(bin.as_os_str().as_bytes())
+            .chain(args.iter().map(|a| a.as_bytes()))
+            .filter_map(|a| std::ffi::CString::new(a).ok())
+            .collect();
+        let ptrs = std::sync::Arc::new(argv);
+        // SAFETY: between fork and exec only fexecve runs (async-signal-safe); the strings and the pointer array live
+        // in the closure (moved into the child with it); `environ` is the child's own environment, already set
+        unsafe {
+            cmd.pre_exec(move || {
+                extern "C" {
+                    static environ: *const *const libc::c_char;
+                }
+                let mut av: [*const libc::c_char; 8] = [std::ptr::null(); 8];
+                for (slot, a) in av.iter_mut().zip(ptrs.iter().take(7)) {
+                    *slot = a.as_ptr();
+                }
+                libc::fexecve(fd, av.as_ptr(), environ);
+                Err(std::io::Error::last_os_error())
+            });
+        }
+    } else {
+        // SAFETY: between fork and exec only fcntl runs (async-signal-safe): the script's interpreter needs the
+        // descriptor by name, so it stays open
+        unsafe {
+            cmd.pre_exec(move || if libc::fcntl(fd, libc::F_SETFD, 0) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
+        }
+    }
+    cmd
+}
+
+/// What the page says when the Director's local model failed this time (it was killed, crashed, answered nothing):
+/// it is tried again with the next lines.
+pub fn director_failed() -> &'static str {
+    tr("The Director's local model failed this time; it is asked again with the next lines.")
+}
+
+/// What shows that a kalango-agente has the `diretor` command, in its own file: the mark KalangoOS is asked to put in
+/// the program, or the question its Director asks the model (KalangoOS's Kalango Cast integration, `cast-integracao`
+/// c4268ab, has no mark). A wrapper script can carry the mark in a comment.
+const DIRECTOR_MARKS: [&[u8]; 2] = [b"kalango-agente:comando:diretor", b"Does B start a NEW main subject"];
+/// The biggest program taken (a kalango-agente is tens of MB): it is copied, 1 MB at a time, into memory.
+const PROBE_MAX: u64 = 256 << 20;
+
+/// A program's file as it was looked at: device, inode, size, change and modification times. Another file at the path,
+/// or this one changed, is looked at again.
+type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn stamp(m: &std::fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+}
+
+/// A program looked at: a sealed copy in memory of the bytes that were checked (what runs is this copy, whatever happens
+/// to the file afterwards), the file's stamp then, and whether it has the command.
+struct Looked {
+    path: PathBuf,
+    file: std::sync::Arc<std::fs::File>,
+    stamp: Stamp,
+    yes: bool,
+}
+
+/// Reads the program at `bin` (at most [`PROBE_MAX`]: a bigger one is not taken) into a sealed in-memory copy, 1 MB at a
+/// time, looking for the marks in what is copied (never running it): what will run is that copy, exactly the bytes
+/// looked at.
+fn look(bin: &Path) -> Option<Looked> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // never blocks on opening (a FIFO with nobody writing, a device), and only a regular file is read
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(bin).ok()?;
+    let meta = file.metadata().ok()?;
+    let stamp = stamp(&meta);
+    if !meta.is_file() || stamp.2 > PROBE_MAX {
+        return None;
+    }
+    let longest = DIRECTOR_MARKS.iter().map(|m| m.len()).max().unwrap_or(0);
+    let mut copy = memfd()?;
+    let (mut chunk, mut carry, mut total, mut yes) = (vec![0u8; 1 << 20], Vec::<u8>::new(), 0u64, false);
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        total += n as u64;
+        if total > PROBE_MAX {
+            return None;
+        }
+        copy.write_all(&chunk[..n]).ok()?;
+        // a mark across two chunks: the end of the one before, then this one
+        carry.extend_from_slice(&chunk[..n]);
+        yes = yes || DIRECTOR_MARKS.iter().any(|m| contains(&carry, m));
+        let keep = carry.len().saturating_sub(longest);
+        carry.drain(..keep);
+    }
+    let file = if yes { seal(copy).ok()? } else { file };
+    Some(Looked { path: bin.to_path_buf(), file: std::sync::Arc::new(file), stamp, yes })
+}
+
+/// An anonymous in-memory file that can be sealed (close-on-exec).
+fn memfd() -> Option<std::fs::File> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    // SAFETY: memfd_create with a static NUL-terminated name.
+    let fd = unsafe { libc::memfd_create(c"kalango-agente".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    // SAFETY: fd is a fresh valid descriptor that nothing else owns.
+    (fd >= 0).then(|| std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Seals `f` against any change (write, shrink, grow, new seals): run through it, it is exactly these bytes.
+fn seal(f: std::fs::File) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: fcntl on our own valid descriptor with an integer argument.
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(f)
+}
+
+/// `bytes` in a sealed in-memory file.
+#[cfg(test)]
+fn sealed_copy(bytes: &[u8]) -> std::io::Result<std::fs::File> {
+    let mut f = memfd().ok_or_else(std::io::Error::last_os_error)?;
+    f.write_all(bytes)?;
+    seal(f)
+}
+
+/// Whether the kalango-agente at `bin` has the `diretor` command, from its file alone: it is never run to find out (an
+/// unknown command would be a request to the general agent). Not shown (no mark, not readable): it has not.
+#[cfg(test)]
+pub fn answers_director(bin: &Path) -> bool {
+    look(bin).is_some_and(|l| l.yes)
+}
+
+/// Whether `needle` is in `hay`.
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else { return true };
+    let mut at = 0;
+    while let Some(i) = hay[at..].iter().position(|&b| b == first) {
+        let start = at + i;
+        if hay.get(start + 1..start + needle.len()).is_some_and(|h| h == rest) {
+            return true;
+        }
+        at = start + 1;
+    }
+    false
+}
+
+/// What was found about each program this session.
+static FOUND: std::sync::Mutex<Vec<Looked>> = std::sync::Mutex::new(Vec::new());
+
+/// The program at `bin` to run for the Director: the file looked at, when the path still names it and it did not
+/// change (otherwise it is looked at again, once), and it has the command. None: it has not (or cannot be read).
+fn director_program(bin: &Path) -> Option<std::sync::Arc<std::fs::File>> {
+    let found = || FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::fs::metadata(bin).ok().map(|m| stamp(&m));
+    if let Some(l) = found().iter().find(|l| l.path == bin).filter(|l| now == Some(l.stamp)) {
+        return l.yes.then(|| l.file.clone());
+    }
+    // looked at (read, copied) without the lock held: nothing waits on a slow disk
+    let l = look(bin);
+    let mut found = found();
+    found.retain(|l| l.path != bin);
+    let l = l?;
+    let program = l.yes.then(|| l.file.clone());
+    found.push(l);
+    program
+}
+
+/// [`director_program`] found: whether the program at `bin` has the command (looked at once per file and change).
+fn director_support(bin: &Path) -> bool {
+    director_program(bin).is_some()
+}
+
+/// What is known about `bin` this session (None: not looked at yet).
+#[cfg(test)]
+fn director_known(bin: &Path) -> Option<bool> {
+    FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|l| l.path == bin).map(|l| l.yes)
+}
+
+/// The program turned out not to answer the Director after all (its answer was not the command's): never run again
+/// this session, unless its file changes.
+fn forget_director(bin: &Path) {
+    for l in FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut().filter(|l| l.path == bin) {
+        l.yes = false;
+    }
 }
 
 /// What the page says when the system's kalango-agente does not answer the Director: the `diretor` command comes with
@@ -96,8 +349,9 @@ pub fn no_director() -> &'static str {
     tr("This kalango-agente does not answer the Director: it needs the `diretor` command, which comes with KalangoOS's Kalango Cast integration.")
 }
 
-/// [`ask`] with the question's private file in `dir`.
-fn ask_in(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
+/// Runs `program` (an open file: the very one looked at; shown to it as `bin`) as `diretor` with `input`, the question's
+/// private file in `dir`.
+fn ask_in(dir: &Path, bin: &Path, program: &std::fs::File, input: &Value) -> Result<Value, String> {
     // the question goes in a private file (the answer is read as it comes: a model that writes on and on never holds it)
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -118,11 +372,25 @@ fn ask_in(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
     }
     let stdin = std::fs::File::open(&file).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&file);
-    let (_, stdout, _) = crate::captions::run_within(Command::new(bin).arg("diretor").stdin(Stdio::from(stdin?)), Duration::from_secs(120))
-        .map_err(|_| tr("The local model took too long").to_string())?;
-    // the real command always answers one JSON object (even when the model is missing); anything else (nothing, a
-    // failure, text) is a kalango-agente without it
-    serde_json::from_slice::<Value>(&stdout).ok().filter(Value::is_object).ok_or_else(|| no_director().to_string())
+    // run through its descriptor: replaced or changed after it was looked at, the path would name another program
+    let mut cmd = program_command(program, bin, &["diretor"]);
+    cmd.stdin(Stdio::from(stdin?));
+    let (t0, within) = (Instant::now(), Duration::from_secs(120));
+    let (ok, stdout, _) = crate::captions::run_within(&mut cmd, within).map_err(|e| {
+        if t0.elapsed() >= within {
+            tr("The local model took too long").to_string()
+        } else {
+            // it could not even start (a busy or not executable file, a folder mounted noexec…): the real cause
+            trf("The local model could not be started: {why}", &[("why", e)])
+        }
+    })?;
+    // the real command always answers one JSON object (even when the model is missing); one that ended well with
+    // something else (text, a list) is a kalango-agente without it; one that failed (killed, crashed) failed this time
+    match serde_json::from_slice::<Value>(&stdout).ok().filter(Value::is_object) {
+        Some(v) => Ok(v),
+        None if ok => Err(no_director().to_string()),
+        None => Err(director_failed().to_string()),
+    }
 }
 
 fn call_engine(method: &'static str, params: Value) -> Result<Value, String> {
@@ -221,6 +489,99 @@ impl State {
     }
 }
 
+/// What the page says while the Director is off.
+fn off_note() -> &'static str {
+    tr("The Director is off: turn Manual mode off to turn it on, with the choice beside it (Only watches, Proposes or Acts within limits).")
+}
+
+/// The person picked `level`: Manual turns the Director off; any other turns it on only when the system's
+/// kalango-agente has shown it answers the Director (looked for once, off the GTK thread); otherwise it stays off and
+/// the page says why.
+/// While it looks (`pending`), what is said is kept; then `after(true)` (it is on: the judging starts) or
+/// `after(false)` (it stays off: what was kept is dropped).
+fn turn_to(level: Autonomy, select: &Rc<dyn Fn(Autonomy)>, note: &gtk::Label, turning: &Rc<Turning>, after: &After) {
+    let me = turning.pick();
+    if level == Autonomy::Manual {
+        select(Autonomy::Manual);
+        note.set_label(off_note());
+        return;
+    }
+    let Some(bin) = crate::captions::transcriber() else {
+        select(Autonomy::Manual);
+        note.set_label(tr("The local model (kalango-agente) is not installed here: the Director needs it."));
+        return;
+    };
+    let decided = {
+        let (select, note, turning, after) = (select.clone(), note.clone(), turning.clone(), after.clone());
+        move |yes: bool| {
+            if !turning.decides(me) {
+                // the person picked another level meanwhile (Manual, another one): theirs stands
+                return;
+            }
+            if yes {
+                select(level);
+                note.set_label("");
+            } else {
+                select(Autonomy::Manual);
+                note.set_label(no_director());
+            }
+            let f = after.borrow().clone();
+            if let Some(f) = f {
+                f(yes);
+            }
+        }
+    };
+    // looked at off the GTK thread every time a level is picked (a program that was found without the command and was
+    // updated since is seen: its file changed); what is said while it looks is kept (the person turned it on)
+    turning.looking(me);
+    note.set_label(tr("Looking at the local model (kalango-agente)…"));
+    off_thread(move || director_support(&bin), decided);
+}
+
+/// The level being turned to: whether its check runs (what is said meanwhile is kept), and which pick is the latest
+/// (only its check decides).
+#[derive(Default)]
+struct Turning {
+    pending: Cell<bool>,
+    latest: Cell<u64>,
+}
+
+impl Turning {
+    /// A level is picked: its number. It is the latest pick: a check still running for an earlier one decides nothing,
+    /// and what is said is no more kept for it.
+    fn pick(&self) -> u64 {
+        let me = self.latest.get().wrapping_add(1);
+        self.latest.set(me);
+        self.pending.set(false);
+        me
+    }
+
+    /// The check for pick `me` starts: what is said meanwhile is kept (the person turned it on).
+    fn looking(&self, me: u64) {
+        if self.latest.get() == me {
+            self.pending.set(true);
+        }
+    }
+
+    /// The check for pick `me` answered: whether its answer decides (it is still the latest pick).
+    fn decides(&self, me: u64) -> bool {
+        let latest = self.latest.get() == me;
+        if latest {
+            self.pending.set(false);
+        }
+        latest
+    }
+
+    /// Whether a line heard now is kept: the page is still shown (`alive`), and the Director is on (`level`) or being
+    /// turned on.
+    fn keeps_lines(&self, alive: bool, level: Autonomy) -> bool {
+        alive && (level != Autonomy::Manual || self.pending.get())
+    }
+}
+
+/// What happens once the Director was found on or off.
+type After = Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>;
+
 /// Empties a list of rows (shows its "none" line again).
 fn clear(list: &gtk::Box, none: &impl IsA<gtk::Widget>) {
     while let Some(c) = list.first_child() {
@@ -243,14 +604,16 @@ fn for_recording(mut params: Value, recording: &Option<(PathBuf, Option<u64>)>) 
 }
 
 pub fn page() -> gtk::Box {
-    let autonomy = Rc::new(Cell::new(Autonomy::Proposes));
-    // the header as drawn: "Modo manual" with its switch, then how far the Director goes (three choices)
+    // the level in use: set only by `select` below, which also shows it (one source: what is shown is what is used)
+    let autonomy = Rc::new(Cell::new(Autonomy::Manual));
+    // the header as drawn: "Modo manual" with its switch, then how far the Director goes (three choices). Picking a
+    // choice turns it on at that level; the last choice is what turning Manual mode off asks for
     let chosen = Rc::new(Cell::new(Autonomy::Proposes));
     let manual_box = hbox(8);
     manual_box.add_css_class("dir-manual");
     let manual_l = label(tr("Manual mode"), &["t12", "medium", "text2"]);
     manual_box.append(&manual_l);
-    let manual = gtk::Switch::builder().valign(gtk::Align::Center).css_classes(["toggle30"]).build();
+    let manual = gtk::Switch::builder().valign(gtk::Align::Center).css_classes(["toggle30"]).name("dir-manual").build();
     manual.set_tooltip_text(Some(tr("Manual: the Director only listens, and proposes nothing")));
     manual_box.append(&manual);
     let seg = hbox(2);
@@ -259,37 +622,30 @@ pub fn page() -> gtk::Box {
     let mut opts: Vec<gtk::Button> = Vec::new();
     for (a, t) in [(Autonomy::Watches, tr("Only watches")), (Autonomy::Proposes, tr("Proposes")), (Autonomy::Acts, tr("Acts within limits"))] {
         let b = gtk::Button::builder().label(t).css_classes(["approve-opt"]).build();
-        if a == Autonomy::Proposes {
-            b.add_css_class("on");
-        }
         b.set_widget_name(&format!("{}", a as u8));
         seg.append(&b);
         opts.push(b);
     }
-    for b in &opts {
-        let (all, autonomy, chosen, manual) = (opts.clone(), autonomy.clone(), chosen.clone(), manual.clone());
-        b.connect_clicked(move |me| {
+    // set while the page itself moves the switch (its handler then decides nothing)
+    let syncing = Rc::new(Cell::new(false));
+    // the level shown and used: Manual turns the switch on (no choice lit); any other turns it off and lights that choice
+    let select: Rc<dyn Fn(Autonomy)> = {
+        let (all, autonomy, chosen, manual, syncing) = (opts.clone(), autonomy.clone(), chosen.clone(), manual.clone(), syncing.clone());
+        Rc::new(move |level: Autonomy| {
+            if level != Autonomy::Manual {
+                chosen.set(level);
+            }
             for x in &all {
-                x.remove_css_class("on");
+                x.set_css_classes(if x.widget_name() == format!("{}", level as u8) { &["approve-opt", "on"][..] } else { &["approve-opt"][..] });
             }
-            me.add_css_class("on");
-            chosen.set(match me.widget_name().as_str() {
-                "1" => Autonomy::Watches,
-                "3" => Autonomy::Acts,
-                _ => Autonomy::Proposes,
-            });
-            if !manual.is_active() {
-                autonomy.set(chosen.get());
-            }
-        });
-    }
-    {
-        let (autonomy, chosen, seg) = (autonomy.clone(), chosen.clone(), seg.clone());
-        manual.connect_active_notify(move |m| {
-            autonomy.set(if m.is_active() { Autonomy::Manual } else { chosen.get() });
-            seg.set_sensitive(!m.is_active());
-        });
-    }
+            syncing.set(true);
+            manual.set_active(level == Autonomy::Manual);
+            syncing.set(false);
+            autonomy.set(level);
+        })
+    };
+    // off until the person turns it on
+    select(starting_level());
     let mode = hbox(8);
     mode.append(&manual_box);
     mode.append(&seg);
@@ -308,9 +664,8 @@ pub fn page() -> gtk::Box {
     let left = vbox(0);
     left.set_size_request(560, -1);
     left.set_hexpand(false);
-    // a message from the model (it is not installed, it did not answer): shown only when there is one
-    let note = wrap("", &["t11", "muted"]);
-    note.set_visible(false);
+    // what the Director says of itself (off, looking at the model, the model not there): shown only when there is one
+    let note = wrap(off_note(), &["t11", "muted"]);
     note.connect_label_notify(|l| l.set_visible(!l.label().is_empty()));
     let section = |text: &str, top: i32| {
         let c = caps(text);
@@ -319,6 +674,30 @@ pub fn page() -> gtk::Box {
         c
     };
     left.append(&note);
+    // turning it on (Manual mode off, or another choice) asks the local model first: on only if it answers
+    let (turning, after): (Rc<Turning>, After) = (Rc::default(), Rc::new(RefCell::new(None)));
+    for b in &opts {
+        let (select, note, turning, after) = (select.clone(), note.clone(), turning.clone(), after.clone());
+        b.connect_clicked(move |me| {
+            let level = match me.widget_name().as_str() {
+                "1" => Autonomy::Watches,
+                "3" => Autonomy::Acts,
+                _ => Autonomy::Proposes,
+            };
+            turn_to(level, &select, &note, &turning, &after);
+        });
+    }
+    {
+        let (select, note, turning, after, chosen, syncing) =
+            (select.clone(), note.clone(), turning.clone(), after.clone(), chosen.clone(), syncing.clone());
+        manual.connect_active_notify(move |m| {
+            if syncing.get() {
+                return;
+            }
+            let level = if m.is_active() { Autonomy::Manual } else { chosen.get() };
+            turn_to(level, &select, &note, &turning, &after);
+        });
+    }
     left.append(&section(tr("Proposals now"), 3));
     let prop_area = vbox(0);
     prop_area.set_margin_top(8);
@@ -506,6 +885,8 @@ pub fn page() -> gtk::Box {
     // now and then in between)
     type Pump = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
     let pump: Pump = Rc::new(RefCell::new(None));
+    // the page, while it is held somewhere: once gone, its listener, its pump and its timers stop
+    let alive = root.downgrade();
     let again = {
         let pump = pump.clone();
         move || {
@@ -517,11 +898,11 @@ pub fn page() -> gtk::Box {
     };
     {
         let (state, autonomy, allow_marks, note, summary) = (state.clone(), autonomy.clone(), allow_marks.clone(), note.clone(), summary.clone());
-        let (proposal_row, done_row, add_history) = (proposal_row.clone(), done_row.clone(), add_history.clone());
-        let again = Rc::new(again);
+        let (proposal_row, done_row, add_history, select) = (proposal_row.clone(), done_row.clone(), add_history.clone(), select.clone());
+        let (again, alive) = (Rc::new(again), alive.clone());
         let f: Rc<dyn Fn()> = Rc::new(move || {
             let level = autonomy.get();
-            if level == Autonomy::Manual {
+            if level == Autonomy::Manual || alive.upgrade().is_none() {
                 return;
             }
             let Some(bin) = crate::captions::transcriber() else {
@@ -540,7 +921,7 @@ pub fn page() -> gtk::Box {
                 let input = json!({"falas": st.lines.iter().map(|(at, t)| json!({"at_s": at, "texto": t})).collect::<Vec<_>>()});
                 let session = st.session;
                 drop(st);
-                let (state, summary, again, note) = (state.clone(), summary.clone(), again.clone(), note.clone());
+                let (state, summary, again, note, select) = (state.clone(), summary.clone(), again.clone(), note.clone(), select.clone());
                 off_thread(
                     move || ask(&bin, &input),
                     move |r| {
@@ -550,7 +931,10 @@ pub fn page() -> gtk::Box {
                             return;
                         }
                         if r.as_ref().is_err_and(|e| e == no_director()) {
+                            // it is not (or no more) the command: off
+                            select(Autonomy::Manual);
                             note.set_label(no_director());
+                            return;
                         }
                         if let Some(s) = r.ok().and_then(|v| v["resumo"].as_str().map(str::to_string)).filter(|s| !s.is_empty()) {
                             summary.set_label(&s);
@@ -565,11 +949,12 @@ pub fn page() -> gtk::Box {
             }
             let s2 = &mut *st;
             let Some((before, now, _at)) = next_judgement(&s2.lines, &mut s2.judged, s2.last_chapter) else { return };
+            let times: Vec<f64> = now.iter().filter_map(|v| v["at_s"].as_f64()).collect();
             st.busy = true;
             let (session, recording) = (st.session, st.target());
             drop(st);
             let (state, allow_marks, note, autonomy, again) = (state.clone(), allow_marks.clone(), note.clone(), autonomy.clone(), again.clone());
-            let (proposal_row, done_row, add_history) = (proposal_row.clone(), done_row.clone(), add_history.clone());
+            let (proposal_row, done_row, add_history, select) = (proposal_row.clone(), done_row.clone(), add_history.clone(), select.clone());
             off_thread(
                 move || ask(&bin, &json!({"antes": before, "agora": now})),
                 move |r| {
@@ -581,6 +966,8 @@ pub fn page() -> gtk::Box {
                     let v = match r {
                         Ok(v) => v,
                         Err(e) if e == no_director() => {
+                            // it is not (or no more) the command: off
+                            select(Autonomy::Manual);
                             note.set_label(&e);
                             return;
                         }
@@ -590,8 +977,7 @@ pub fn page() -> gtk::Box {
                         }
                     };
                     note.set_label("");
-                    let (Some(true), Some(at), Some(title)) = (v["novo"].as_bool(), v["at_s"].as_f64(), v["titulo"].as_str().map(str::to_string))
-                    else {
+                    let Some((at, title)) = chapter_of(&v, &times) else {
                         again();
                         return;
                     };
@@ -619,11 +1005,28 @@ pub fn page() -> gtk::Box {
         });
         *pump.borrow_mut() = Some(f);
     }
+    {
+        let (state, pump) = (state.clone(), pump.clone());
+        *after.borrow_mut() = Some(Rc::new(move |on: bool| {
+            if on {
+                let p = pump.borrow().clone();
+                if let Some(p) = p {
+                    p();
+                }
+            } else {
+                state.borrow_mut().lines.clear();
+            }
+        }));
+    }
     // what the captions hear during a recording
     {
         let (state, pump, proposals, no_proposal) = (state.clone(), pump.clone(), proposals.clone(), no_proposal.clone());
-        let (done, no_done) = (done.clone(), no_done.clone());
+        let (done, no_done, autonomy, turning, alive) = (done.clone(), no_done.clone(), autonomy.clone(), turning.clone(), alive.clone());
         crate::captions::on_line(move |id, recording, at, text| {
+            // off (and not being turned on), or the page is gone: what is said is not even kept
+            if !turning.keeps_lines(alive.upgrade().is_some(), autonomy.get()) {
+                return;
+            }
             {
                 let mut st = state.borrow_mut();
                 // a new recording starts a new session (the line says which one it was heard in); a late line of one
@@ -648,11 +1051,15 @@ pub fn page() -> gtk::Box {
     // the captions' state, as it changes
     {
         let (state, proposals, no_proposal) = (state.clone(), proposals.clone(), no_proposal.clone());
-        let (done, no_done) = (done.clone(), no_done.clone());
-        let reading = Rc::new(Cell::new(false));
+        let (done, no_done, autonomy) = (done.clone(), no_done.clone(), autonomy.clone());
+        let (reading, alive) = (Rc::new(Cell::new(false)), alive.clone());
         glib::timeout_add_seconds_local(2, move || {
-            // only while the captions listen or proposals wait (otherwise there is nothing to keep up to date)
-            if !crate::captions::listening() && proposals.first_child().is_none() {
+            if alive.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            // only while it is on and the captions listen or proposals wait (otherwise there is nothing to keep up to
+            // date)
+            if autonomy.get() == Autonomy::Manual || (!crate::captions::listening() && proposals.first_child().is_none()) {
                 return glib::ControlFlow::Continue;
             }
             if reading.replace(true) {
@@ -681,8 +1088,11 @@ pub fn page() -> gtk::Box {
         });
     }
     {
-        let cap_state = cap_state.clone();
+        let (cap_state, alive) = (cap_state.clone(), alive.clone());
         glib::timeout_add_seconds_local(1, move || {
+            if alive.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
             let on = crate::captions::listening();
             cap_state.set_label(if on {
                 tr("Captions are on: the Director hears what is said (on this computer).")
@@ -708,28 +1118,574 @@ mod tests {
     /// command is read.
     #[test]
     fn a_kalango_agente_without_the_director_is_said_plainly() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kalango-cast-director-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stand_in = |name: &str, body: &str| {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\ncat > /dev/null\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            cast_core::fork::write_program(&p, format!("#!/bin/sh\ncat > /dev/null\n{body}\n")).unwrap();
             p
         };
         let q = json!({"antes": [], "agora": [{"at_s": 1.0, "texto": "oi"}]});
         let questions = dir.join("perguntas");
-        for bin in
-            [PathBuf::from("/bin/true"), PathBuf::from("/bin/false"), stand_in("texto", "echo Olá, sou um agente"), stand_in("lista", "echo '[1]'")]
-        {
-            assert_eq!(ask_in(&questions, &bin, &q), Err(no_director().to_string()), "{}", bin.display());
+        for bin in [PathBuf::from("/bin/true"), stand_in("texto", "echo Olá, sou um agente"), stand_in("lista", "echo '[1]'")] {
+            assert_eq!(ask_in(&questions, &bin, &std::fs::File::open(&bin).unwrap(), &q), Err(no_director().to_string()), "{}", bin.display());
+        }
+        // one that failed (an error, killed) failed this time: it is not "no command"
+        for bin in [PathBuf::from("/bin/false"), stand_in("morto", "kill -9 $$")] {
+            assert_eq!(ask_in(&questions, &bin, &std::fs::File::open(&bin).unwrap(), &q), Err(director_failed().to_string()), "{}", bin.display());
         }
         let real = stand_in("diretor", "echo '{\"novo\": false}'");
-        assert_eq!(ask_in(&questions, &real, &q), Ok(json!({"novo": false})));
+        assert_eq!(ask_in(&questions, &real, &std::fs::File::open(&real).unwrap(), &q), Ok(json!({"novo": false})));
         assert_eq!(std::fs::read_dir(&questions).unwrap().count(), 0, "no question left behind");
         assert!(!no_director().contains("EOF"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in kalango-agente like KalangoOS's published one: every call is logged, and a word it does not know is a
+    /// request to the general agent (it says so). `marked`: its file carries the mark of the `diretor` command.
+    fn logging_agente(dir: &Path, name: &str, marked: bool) -> (PathBuf, PathBuf) {
+        let (bin, log) = (dir.join(name), dir.join(format!("{name}.log")));
+        let mark = if marked { "# kalango-agente:comando:diretor\n" } else { "" };
+        let answer = if marked { r#"[ "$1" = diretor ] && { cat > /dev/null; echo '{"gerado": true, "novo": false}'; exit 0; }"# } else { "" };
+        cast_core::fork::write_program(
+            &bin,
+            format!("#!/bin/sh\n{mark}echo \"$*\" >> '{}'\n{answer}\necho 'general agent: request \"'\"$*\"'\"'\n", log.display()),
+        )
+        .unwrap();
+        (bin, log)
+    }
+
+    /// Whether a kalango-agente has the `diretor` command is read from its file, never found by running it (one without
+    /// the command would take the word as a request to the system's general agent, with its tools).
+    #[test]
+    fn a_kalango_agente_is_never_run_to_find_the_director() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plain, plain_log) = logging_agente(&dir, "publicado", false);
+        let (marked, marked_log) = logging_agente(&dir, "integracao", true);
+        assert!(!answers_director(&plain), "no mark: it has not");
+        assert!(answers_director(&marked), "the mark");
+        assert!(!answers_director(Path::new("/bin/true")), "a program without it");
+        assert!(!answers_director(&dir.join("nada")), "none there");
+        assert!(!plain_log.exists() && !marked_log.exists(), "neither was run");
+        // the question the integration's Director asks the model, in its program, is a mark too
+        let integration = dir.join("integracao-c4268ab");
+        std::fs::write(&integration, b"\x7fELF...Someone is recording a video. Does B start a NEW main subject, different from A's?...").unwrap();
+        assert!(answers_director(&integration));
+        assert!(contains(b"abcabd", b"abd") && !contains(b"abcab", b"abd") && contains(b"x", b""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real programs: KalangoOS's published kalango-agente (0.1.2: no `diretor`) is not taken as having it; the
+    /// one of the Kalango Cast integration (cast-integracao c4268ab) is.
+    #[test]
+    #[ignore = "needs both programs: KALANGO_AGENTE_PUBLICADO and KALANGO_AGENTE_INTEGRACAO"]
+    fn the_real_kalango_agentes_are_told_apart() {
+        let path = |v: &str| PathBuf::from(std::env::var_os(v).expect(v));
+        let t0 = Instant::now();
+        assert!(!answers_director(&path("KALANGO_AGENTE_PUBLICADO")));
+        assert!(answers_director(&path("KALANGO_AGENTE_INTEGRACAO")));
+        eprintln!("both read in {:?}", t0.elapsed());
+    }
+
+    /// The program changes on disk mid-session (an update, a downgrade): the file at the path is looked at again before
+    /// it runs, and one without the command never runs — replaced atomically or rewritten in place. One whose answer is
+    /// not the command's is not run again. A mark far into a big program is found.
+    #[test]
+    fn a_program_changed_on_disk_is_looked_at_again_before_it_runs() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let questions = dir.join("perguntas");
+        let q = json!({"antes": [{"at_s": 0.0, "texto": "a"}], "agora": [{"at_s": 4.0, "texto": "b"}]});
+        let calls = |log: &Path| std::fs::read_to_string(log).unwrap_or_default().lines().count();
+        // replaced atomically by one without the command (rename over the path)
+        let (bin, bin_log) = logging_agente(&dir, "agente", true);
+        assert!(director_support(&bin));
+        assert_eq!(ask_at(&questions, &bin, &q), Ok(json!({"gerado": true, "novo": false})));
+        assert_eq!(calls(&bin_log), 1);
+        let (old, old_log) = logging_agente(&dir, "publicado", false);
+        std::fs::rename(&old, &bin).unwrap();
+        assert_eq!(ask_at(&questions, &bin, &q), Err(no_director().to_string()));
+        assert_eq!((calls(&bin_log), calls(&old_log)), (1, 0), "the one without the command never ran");
+        assert_eq!(director_known(&bin), Some(false));
+        // rewritten in place (the same inode) without the mark
+        let (inplace, inplace_log) = logging_agente(&dir, "no-lugar", true);
+        assert!(director_support(&inplace));
+        let body = std::fs::read_to_string(&inplace).unwrap().replace("# kalango-agente:comando:diretor\n", "");
+        std::fs::write(&inplace, body).unwrap();
+        assert_eq!(ask_at(&questions, &inplace, &q), Err(no_director().to_string()));
+        assert_eq!(calls(&inplace_log), 0, "changed in place: looked at again, not run");
+        // a program with the mark whose answer is not the command's: run once, never again
+        let (liar, liar_log) = logging_agente(&dir, "mentiroso", true);
+        std::fs::write(&liar, format!("#!/bin/sh\n# kalango-agente:comando:diretor\necho \"$*\" >> '{}'\necho texto\n", liar_log.display())).unwrap();
+        assert_eq!(ask_at(&questions, &liar, &q), Err(no_director().to_string()));
+        assert_eq!(ask_at(&questions, &liar, &q), Err(no_director().to_string()));
+        assert_eq!(calls(&liar_log), 1, "not run again");
+        // what runs is the very file looked at, by its descriptor: replaced right after the look, the old one runs
+        let (looked, looked_log) = logging_agente(&dir, "olhado", true);
+        let opened = std::fs::File::open(&looked).unwrap();
+        let (other, other_log) = logging_agente(&dir, "outro", false);
+        std::fs::rename(&other, &looked).unwrap();
+        assert_eq!(ask_in(&questions, &looked, &opened, &q), Ok(json!({"gerado": true, "novo": false})));
+        assert_eq!((calls(&looked_log), calls(&other_log)), (1, 0), "the file looked at ran, not the one now at the path");
+        // an exec that fails says why, never that the model took too long
+        let not_a_program = dir.join("nao-programa");
+        std::fs::write(&not_a_program, b"\x00\x01 nada").unwrap();
+        let e = ask_in(&questions, &not_a_program, &std::fs::File::open(&not_a_program).unwrap(), &q).unwrap_err();
+        assert!(e.starts_with(tr("The local model could not be started: {why}").split('{').next().unwrap()), "{e}");
+        // the mark 1 MB into the program
+        let big = dir.join("grande");
+        let mut data = vec![b'x'; 1 << 20];
+        data.extend_from_slice(b"kalango-agente:comando:diretor");
+        std::fs::write(&big, data).unwrap();
+        assert!(answers_director(&big));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bytes that run are the bytes that were checked: a program rewritten in place after it was looked at (to a
+    /// version without the command, the same size) runs as it was looked at from the copy already made, and the next
+    /// question looks again (its file changed) and runs nothing. (A read during a rewrite can see half of each version;
+    /// what matters is that what runs is the copy that was checked, never the file on disk.)
+    #[test]
+    fn the_bytes_that_run_are_the_bytes_that_were_checked() {
+        use std::os::unix::fs::FileExt as _;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, log) = (dir.join("agente"), dir.join("log"));
+        let version = |mark: &str, who: &str| {
+            format!("#!/bin/sh\nW={who} # {mark}\necho $W >> '{}'\ncat > /dev/null\necho '{{\"novo\": false}}'\n", log.display()).into_bytes()
+        };
+        let (marked, unmarked) = (version("kalango-agente:comando:diretor", "A"), version("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "B"));
+        assert_eq!(marked.len(), unmarked.len());
+        cast_core::fork::write_program(&bin, &marked).unwrap();
+        let questions = dir.join("perguntas");
+        let q = json!({"antes": [{"at_s": 0.0, "texto": "a"}], "agora": [{"at_s": 4.0, "texto": "b"}]});
+        let checked = director_program(&bin).expect("it has the command");
+        // rewritten in place, after the look
+        std::fs::OpenOptions::new().write(true).open(&bin).unwrap().write_all_at(&unmarked, 0).unwrap();
+        assert_eq!(ask_in(&questions, &bin, &checked, &q), Ok(json!({"novo": false})));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "A\n", "the copy that was checked ran");
+        assert_eq!(ask_at(&questions, &bin, &q), Err(no_director().to_string()), "the file changed: looked at again");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "A\n", "the unmarked version never ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failure of a program with the command (it crashed, it was killed) is a failure this time: it is asked again
+    /// with the next lines, and the page does not say it has no command.
+    #[test]
+    fn a_failure_this_time_is_not_a_missing_command() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, log) = (dir.join("agente"), dir.join("log"));
+        let count = dir.join("n");
+        // the first call is killed; the next ones answer as the command does
+        cast_core::fork::write_program(&bin,
+            format!(
+                "#!/bin/sh\n# kalango-agente:comando:diretor\necho x >> '{}'\ncat > /dev/null\nif [ ! -e '{}' ]; then touch '{}'; kill -9 $$; fi\necho '{{\"novo\": false}}'\n",
+                log.display(),
+                count.display(),
+                count.display()
+            ),
+        ).unwrap();
+        let questions = dir.join("perguntas");
+        let q = json!({"antes": [{"at_s": 0.0, "texto": "a"}], "agora": [{"at_s": 4.0, "texto": "b"}]});
+        assert_eq!(ask_at(&questions, &bin, &q), Err(director_failed().to_string()));
+        assert_eq!(director_known(&bin), Some(true), "still known to have the command");
+        assert_eq!(ask_at(&questions, &bin, &q), Ok(json!({"novo": false})), "asked again");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The copy that runs is sealed: it cannot be written, shrunk or grown, nor its seals changed. The very file
+    /// `director_program` gives (the one `ask_at` runs) is the one checked.
+    #[test]
+    fn the_copy_that_runs_is_sealed() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::FileExt as _;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-seal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("kalango-agente");
+        cast_core::fork::write_program(&bin, "#!/bin/sh\n# kalango-agente:comando:diretor\necho oi\n").unwrap();
+        let f = director_program(&bin).expect("it has the command");
+        let _ = std::fs::remove_dir_all(&dir);
+        // SAFETY: fcntl F_GET_SEALS on our own valid descriptor
+        let seals = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GET_SEALS) };
+        let all = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        assert_eq!(seals & all, all, "{seals:#x}");
+        assert!(f.write_at(b"X", 0).is_err(), "no write");
+        assert!(f.set_len(3).is_err() && f.set_len(100).is_err(), "no shrink, no grow");
+        let mut buf = [0u8; 9];
+        f.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"#!/bin/sh");
+    }
+
+    /// Asked from several threads at once (two pages, a page and a test), the Director's command runs one at a time:
+    /// never two model servers.
+    #[test]
+    fn the_director_is_asked_one_question_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, log) = (dir.join("kalango-agente"), dir.join("log"));
+        let busy = dir.join("busy");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n# kalango-agente:comando:diretor\ncat > /dev/null\nmkdir '{b}' 2>/dev/null || echo overlap >> '{l}'\necho in >> '{l}'\nsleep 0.2\nrmdir '{b}' 2>/dev/null\necho '{{\"novo\": false}}'\n",
+                b = busy.display(),
+                l = log.display()
+            ),
+        ).unwrap();
+        let questions = dir.join("q");
+        std::fs::create_dir_all(&questions).unwrap();
+        let askers: Vec<_> = (0..4)
+            .map(|_| {
+                let (q, bin) = (questions.clone(), bin.clone());
+                std::thread::spawn(move || ask_at(&q, &bin, &json!({"antes": [], "agora": []})))
+            })
+            .collect();
+        for a in askers {
+            assert_eq!(a.join().unwrap(), Ok(json!({"novo": false})));
+        }
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(log.lines().filter(|l| *l == "in").count(), 4, "{log}");
+        assert!(!log.contains("overlap"), "two at once: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A FIFO or a device at the program's path is never read (nor waited on): the answer is "no", at once.
+    #[test]
+    fn a_fifo_or_a_device_is_not_a_program() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("kalango-agente");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo with a NUL-terminated path we own
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // nobody writing: opening it never waits (looked at on another thread, given 5 s)
+        let look_at = |p: PathBuf| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(director_support(&p)));
+            rx.recv_timeout(Duration::from_secs(5)).expect("never waits on a FIFO")
+        };
+        assert!(!look_at(fifo.clone()));
+        // someone writing a script with the mark into it: still not a program (only a regular file is read)
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let Ok(mut w) = std::fs::OpenOptions::new().write(true).open(&fifo) else { return };
+                let _ = w.write_all(b"#!/bin/sh\n# kalango-agente:comando:diretor\necho oi\n");
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!look_at(fifo.clone()));
+        // (the writer, if nothing opened the FIFO to read, is let go)
+        let _ = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        writer.join().unwrap();
+        // a device: never read
+        let t0 = Instant::now();
+        assert!(!look_at(PathBuf::from("/dev/zero")));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program (ELF) runs without its copy's descriptor: what it starts (the model's server) never holds it. The mark
+    /// is found across the 1 MB pieces the copy is read in.
+    #[test]
+    fn what_the_program_starts_never_holds_its_copy() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-fd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // /bin/sh (an ELF program), copied and sealed like a kalango-agente, lists its descriptors and its child's
+        let sh = sealed_copy(&std::fs::read("/bin/sh").unwrap()).unwrap();
+        let out = dir.join("fds");
+        let script = format!("ls -l /proc/$$/fd > '{0}'; sh -c 'ls -l /proc/$$/fd' >> '{0}'", out.display());
+        let status = cast_core::fork::status(&mut program_command(&sh, Path::new("/bin/sh"), &["-c", &script])).unwrap();
+        assert!(status.success());
+        let fds = std::fs::read_to_string(&out).unwrap();
+        assert!(!fds.contains("memfd"), "{fds}");
+        // nor anything else this process holds without close-on-exec (the GTK renderer's /dev/udmabuf…): a program
+        // starts with 0, 1 and 2; a script with its own copy too (its interpreter reads it by name). Each descriptor is
+        // told by what it points to, never by its number (with others open in this process, the planted one can get
+        // the number the shell uses for the script)
+        {
+            use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+            let marker = dir.join("descritor-plantado");
+            std::fs::write(&marker, b"").unwrap();
+            let opened = std::fs::File::open(&marker).unwrap();
+            // SAFETY: dup of our own valid descriptor (without close-on-exec, as a library's might be)
+            let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(opened.as_raw_fd())) };
+            let marker = marker.display().to_string();
+            // (descriptor, what it points to), from `ls -l /proc/<shell>/fd`
+            let listed = |mut cmd: Command| -> Vec<(String, String)> {
+                let out = cast_core::fork::output(&mut cmd).unwrap();
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| l.split_once(" -> ").map(|(a, b)| (a.split_whitespace().last().unwrap_or("").to_string(), b.to_string())))
+                    .collect()
+            };
+            let fds = listed(program_command(&sh, Path::new("/bin/sh"), &["-c", "ls -l /proc/$$/fd"]));
+            assert_eq!(fds.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["0", "1", "2"], "{fds:?}");
+            let script = sealed_copy(b"#!/bin/sh\nls -l /proc/$$/fd\n").unwrap();
+            let fds = listed(program_command(&script, Path::new("kalango-agente"), &[]));
+            assert!(fds.iter().all(|(_, to)| *to != marker), "the planted descriptor reached the script: {fds:?}");
+            let own = fds.iter().filter(|(n, _)| !["0", "1", "2"].contains(&n.as_str()));
+            assert!(own.clone().all(|(_, to)| to.starts_with("/memfd:kalango-agente")), "only the script's own copy: {fds:?}");
+            assert!(own.count() >= 1, "the script's copy is there: {fds:?}");
+            drop((leaky, opened));
+        }
+        // the mark across the boundary between two pieces
+        let edge = dir.join("borda");
+        let mut data = vec![b'x'; (1 << 20) - 10];
+        data.extend_from_slice(b"kalango-agente:comando:diretor");
+        std::fs::write(&edge, data).unwrap();
+        assert!(answers_director(&edge));
+        // a program over the cap is not taken
+        let huge = dir.join("enorme");
+        std::fs::File::create(&huge).unwrap().set_len(PROBE_MAX + 1).unwrap();
+        assert!(!answers_director(&huge));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What was found is kept for the session: a program without the command is not looked at again while its file
+    /// is the same, and one that answered something else than the command is not asked again.
+    #[test]
+    fn what_was_found_about_the_director_is_kept() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-director-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plain, _) = logging_agente(&dir, "publicado", false);
+        assert_eq!(director_known(&plain), None);
+        assert!(!director_support(&plain));
+        assert_eq!(director_known(&plain), Some(false));
+        assert!(!director_support(&plain), "kept while the file is the same");
+        let (marked, _) = logging_agente(&dir, "integracao", true);
+        assert!(director_support(&marked));
+        forget_director(&marked);
+        assert_eq!(director_known(&marked), Some(false), "it answered something else: never asked again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The page with a kalango-agente like KalangoOS's published one (no `diretor`; an unknown word goes to the general
+    /// agent): built at start it is off and keeps nothing; captions come during a recording; the person turns it on
+    /// ("Proposes"): it stays off and says why; more captions come. That kalango-agente is never called. With one that
+    /// has the command, turning it on asks it.
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the page is built)"]
+    fn the_director_never_calls_a_kalango_agente_without_it() {
+        on_gtk(move || {
+            let dir = std::env::temp_dir().join(format!("kalango-cast-director-page-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let ctx = glib::MainContext::default();
+            let spin = |secs: f64| {
+                let t0 = Instant::now();
+                while t0.elapsed().as_secs_f64() < secs {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let say = |from: usize, n: usize| {
+                for i in from..from + n {
+                    crate::captions::tell("1-1", Path::new("/v/aula.mp4"), i as f64 * 4.0, &format!("frase número {i} sobre a horta"));
+                }
+            };
+            let page_text = |page: &gtk::Box| {
+                let mut all = Vec::new();
+                texts(page.upcast_ref(), &mut all);
+                all.join(" | ")
+            };
+            let (plain, log) = logging_agente(&dir, "publicado", false);
+            let before = std::env::var_os("KALANGO_AGENTE");
+            // SAFETY: the page tests run one at a time on the GTK thread (on_gtk), and set the variable before reading it
+            unsafe { std::env::set_var("KALANGO_AGENTE", &plain) };
+            let page = super::page();
+            assert!(page_text(&page).contains(off_note()), "off at start");
+            say(0, 12);
+            spin(3.0);
+            assert!(!log.exists(), "off: never called");
+            press(&page, tr("Proposes"));
+            spin(2.0);
+            assert!(page_text(&page).contains(no_director()), "it says why: {}", page_text(&page));
+            say(12, 12);
+            spin(3.0);
+            press(&page, tr("Acts within limits"));
+            say(24, 12);
+            spin(3.0);
+            assert!(!log.exists(), "turned on twice: still never called ({:?})", std::fs::read_to_string(&log));
+            // the page goes (nothing of it keeps listening or asking)
+            drop(page);
+            // one with the command: the page still starts off (Manual picked, nothing asked while captions come); turning
+            // it on asks it
+            let (marked, marked_log) = logging_agente(&dir, "integracao", true);
+            // SAFETY: as above
+            unsafe { std::env::set_var("KALANGO_AGENTE", &marked) };
+            let page = super::page();
+            assert_eq!(picked(&page), vec![tr("Manual").to_string()], "Manual is the level picked at start");
+            assert!(page_text(&page).contains(off_note()), "off at start");
+            say(28, 12);
+            spin(3.0);
+            assert!(!marked_log.exists(), "off at start, with a kalango-agente that has the command too: never asked");
+            press(&page, tr("Proposes"));
+            spin(2.0);
+            say(40, 12);
+            spin(5.0);
+            let calls = std::fs::read_to_string(&marked_log).unwrap_or_default();
+            assert!(calls.lines().any(|l| l == "diretor"), "asked: {calls:?}");
+            assert!(calls.lines().all(|l| l == "diretor"), "only the command: {calls:?}");
+            press(&page, tr("Manual"));
+            drop(page);
+            spin(1.0);
+            // SAFETY: as above (the real-model test after this one reads the person's own)
+            unsafe {
+                match &before {
+                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
+                    None => std::env::remove_var("KALANGO_AGENTE"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Only the latest pick decides: "Proposes" then "Manual" before the look ends stays off (the model is never asked);
+    /// a kalango-agente found without the command and updated in place is seen when a level is picked again.
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the page is built)"]
+    fn a_late_look_never_turns_the_director_on_against_the_person() {
+        on_gtk(move || {
+            let dir = std::env::temp_dir().join(format!("kalango-cast-director-latest-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let ctx = glib::MainContext::default();
+            let spin = |secs: f64| {
+                let t0 = Instant::now();
+                while t0.elapsed().as_secs_f64() < secs {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let say = |from: usize, n: usize| {
+                for i in from..from + n {
+                    crate::captions::tell("2-2", Path::new("/v/aula.mp4"), i as f64 * 4.0, &format!("frase {i} sobre a horta"));
+                }
+            };
+            let page_text = |page: &gtk::Box| {
+                let mut all = Vec::new();
+                texts(page.upcast_ref(), &mut all);
+                all.join(" | ")
+            };
+            let before = std::env::var_os("KALANGO_AGENTE");
+            let (marked, log) = logging_agente(&dir, "integracao", true);
+            // SAFETY: the page tests run one at a time on the GTK thread (on_gtk), and set the variable before reading it
+            unsafe { std::env::set_var("KALANGO_AGENTE", &marked) };
+            let page = super::page();
+            // both clicks before the look's answer can come (it comes through this thread's main loop)
+            press(&page, tr("Proposes"));
+            press(&page, tr("Manual"));
+            spin(2.0);
+            say(0, 12);
+            spin(4.0);
+            assert!(page_text(&page).contains(off_note()), "off, as picked: {}", page_text(&page));
+            assert!(!log.exists(), "never asked: {:?}", std::fs::read_to_string(&log));
+            drop(page);
+            // found without the command, then updated in place: picking a level again sees the new one
+            let (plain, _) = logging_agente(&dir, "atualiza", false);
+            // SAFETY: as above
+            unsafe { std::env::set_var("KALANGO_AGENTE", &plain) };
+            let page = super::page();
+            press(&page, tr("Proposes"));
+            spin(2.0);
+            assert!(page_text(&page).contains(no_director()), "{}", page_text(&page));
+            let (newer, newer_log) = logging_agente(&dir, "novo", true);
+            std::fs::rename(&newer, &plain).unwrap();
+            press(&page, tr("Proposes"));
+            spin(2.0);
+            assert!(!page_text(&page).contains(no_director()), "the update is seen: {}", page_text(&page));
+            say(100, 12);
+            spin(5.0);
+            let calls = std::fs::read_to_string(&newer_log).unwrap_or_default();
+            assert!(calls.lines().any(|l| l == "diretor"), "the new one is asked: {calls:?}");
+            // a page that is gone (left on, never set to Manual) asks nothing more
+            drop(page);
+            spin(1.0);
+            let asked = std::fs::read_to_string(&newer_log).unwrap_or_default().lines().count();
+            say(200, 24);
+            spin(4.0);
+            let after = std::fs::read_to_string(&newer_log).unwrap_or_default().lines().count();
+            assert_eq!(after, asked, "a page that is gone asked again");
+            // SAFETY: as above
+            unsafe {
+                match &before {
+                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
+                    None => std::env::remove_var("KALANGO_AGENTE"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Only the latest pick decides (no display needed): "Proposes" then "Manual" before the look answers stays off and
+    /// keeps nothing; a page that is gone keeps nothing.
+    #[test]
+    fn only_the_latest_pick_decides() {
+        let t = Turning::default();
+        let proposes = t.pick();
+        t.looking(proposes);
+        assert!(t.keeps_lines(true, Autonomy::Manual), "being turned on: what is said is kept");
+        let manual = t.pick();
+        assert!(!t.keeps_lines(true, Autonomy::Manual), "Manual picked: nothing is kept any more");
+        assert!(!t.decides(proposes), "the late look of Proposes decides nothing");
+        assert!(!t.keeps_lines(true, Autonomy::Manual));
+        let _ = manual;
+        // a new pick that is the latest decides, and then nothing is pending
+        let acts = t.pick();
+        t.looking(acts);
+        assert!(t.decides(acts));
+        assert!(!t.keeps_lines(true, Autonomy::Manual), "decided off: nothing kept");
+        assert!(t.keeps_lines(true, Autonomy::Acts));
+        assert!(!t.keeps_lines(false, Autonomy::Acts), "the page is gone");
+        // a look that starts after a newer pick does not make it pending
+        let old = t.pick();
+        let _new = t.pick();
+        t.looking(old);
+        assert!(!t.keeps_lines(true, Autonomy::Manual));
+    }
+
+    /// A chapter's moment from the model is one of the lines it was asked about: snapped to the nearest, and nothing
+    /// when it is outside them (1e12, a negative, NaN, a minute later).
+    #[test]
+    fn the_models_moment_is_bounded_by_the_lines_it_was_asked_about() {
+        let times = [60.0, 64.0, 68.0];
+        assert_eq!(chapter_at(64.0, &times), Some(64.0));
+        assert_eq!(chapter_at(65.1, &times), Some(64.0), "the nearest line");
+        assert_eq!(chapter_at(71.0, &times), Some(68.0), "within the last line's piece");
+        for bad in [1e12, -5.0, f64::NAN, f64::INFINITY, 59.0, 73.0, 120.0] {
+            assert_eq!(chapter_at(bad, &times), None, "{bad}");
+        }
+        assert_eq!(chapter_at(60.0, &[]), None);
+        // the answer as the page reads it
+        assert_eq!(chapter_of(&json!({"novo": true, "at_s": 64.2, "titulo": "Pão"}), &times), Some((64.0, "Pão".to_string())));
+        assert_eq!(chapter_of(&json!({"novo": true, "at_s": 1e12, "titulo": "Pão"}), &times), None, "the silencing moment");
+        assert_eq!(chapter_of(&json!({"novo": false, "at_s": 64.0, "titulo": "Pão"}), &times), None);
+        // and the cooldown never starts from a moment outside the recording
+        let lines = lines(&(0..30).map(|i| i as f64 * 4.0).collect::<Vec<_>>());
+        let mut judged = -1.0;
+        assert!(next_judgement(&lines, &mut judged, chapter_at(1e12, &times).unwrap_or(f64::NEG_INFINITY)).is_some());
+    }
+
+    /// Off by default: the Director starts at Manual until the person picks another level.
+    #[test]
+    fn the_director_starts_off() {
+        assert_eq!(starting_level(), Autonomy::Manual);
     }
 
     #[test]
@@ -748,6 +1704,71 @@ mod tests {
         assert!(next_window(&l, 108.0).is_none(), "the last lines wait for two after them");
     }
 
+    // the GTK thread the page tests share (GTK refuses a second thread)
+    use crate::gtk_thread::on_gtk;
+
+    /// Clicks the page's button `label`.
+    fn press(page: &gtk::Box, label: &str) {
+        // "Manual" is the header's switch
+        if label == tr("Manual") {
+            manual_switch(page).set_active(true);
+            return;
+        }
+        fn find(w: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+            if let Some(b) = w.downcast_ref::<gtk::Button>().filter(|b| b.label().as_deref() == Some(label)) {
+                return Some(b.clone());
+            }
+            let mut c = w.first_child();
+            while let Some(x) = c {
+                if let Some(b) = find(&x, label) {
+                    return Some(b);
+                }
+                c = x.next_sibling();
+            }
+            None
+        }
+        find(page.upcast_ref(), label).expect(label).emit_clicked();
+    }
+
+    /// The labels of the level buttons shown as picked (the "on" class).
+    /// The header's "Manual mode" switch.
+    fn manual_switch(page: &gtk::Box) -> gtk::Switch {
+        fn find(w: &gtk::Widget) -> Option<gtk::Switch> {
+            if let Some(s) = w.downcast_ref::<gtk::Switch>().filter(|s| s.widget_name() == "dir-manual") {
+                return Some(s.clone());
+            }
+            let mut c = w.first_child();
+            while let Some(x) = c {
+                if let Some(s) = find(&x) {
+                    return Some(s);
+                }
+                c = x.next_sibling();
+            }
+            None
+        }
+        find(page.upcast_ref()).expect("the Manual mode switch")
+    }
+
+    /// The level shown: the choice lit, or "Manual" while the Manual mode switch is on.
+    fn picked(page: &gtk::Box) -> Vec<String> {
+        fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
+            if let Some(b) = w.downcast_ref::<gtk::Button>().filter(|b| b.has_css_class("approve-opt") && b.has_css_class("on")) {
+                out.push(b.label().unwrap_or_default().to_string());
+            }
+            let mut c = w.first_child();
+            while let Some(x) = c {
+                walk(&x, out);
+                c = x.next_sibling();
+            }
+        }
+        let mut out = Vec::new();
+        if manual_switch(page).is_active() {
+            out.push(tr("Manual").to_string());
+        }
+        walk(page.upcast_ref(), &mut out);
+        out
+    }
+
     fn texts(w: &gtk::Widget, out: &mut Vec<String>) {
         if let Some(l) = w.downcast_ref::<gtk::Label>() {
             out.push(l.text().to_string());
@@ -764,48 +1785,51 @@ mod tests {
     #[test]
     #[ignore = "needs a display and the real local model: DISPLAY, KALANGO_AGENTE and KALANGO_LLAMA_SERVER"]
     fn the_page_proposes_a_chapter_where_the_subject_changes() {
-        gtk::init().expect("a display");
-        let page = page();
-        let falas = [
-            "Oi pessoal, bem-vindos a mais um vídeo",
-            "hoje eu vou mostrar como montar uma horta",
-            "pequena na varanda de casa",
-            "primeiro escolha vasos com furos no fundo",
-            "para a água escorrer bem",
-            "a terra precisa ser leve",
-            "misture com um pouco de areia",
-            "manjericão e cebolinha são os mais fáceis",
-            "regue de manhã cedo, nunca no sol forte",
-            "agora mudando de assunto, vamos falar",
-            "da receita de pão caseiro",
-            "você vai precisar de farinha, fermento, água e sal",
-            "misture tudo e sove a massa por dez minutos",
-            "deixe a massa descansar por uma hora",
-        ];
-        for (i, f) in falas.iter().enumerate() {
-            crate::captions::tell("1-1", Path::new("/v/aula.mp4"), i as f64 * 4.0, f);
-        }
-        let prefix = tr("New subject at {time}: {title}").split("{time}").next().unwrap().to_string();
-        let ctx = glib::MainContext::default();
-        let t0 = Instant::now();
-        let mut found: Vec<String> = Vec::new();
-        while t0.elapsed() < Duration::from_secs(120) {
-            ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(5));
+        on_gtk(move || {
+            let page = super::page();
+            // (off until turned on)
+            press(&page, tr("Proposes"));
+            let falas = [
+                "Oi pessoal, bem-vindos a mais um vídeo",
+                "hoje eu vou mostrar como montar uma horta",
+                "pequena na varanda de casa",
+                "primeiro escolha vasos com furos no fundo",
+                "para a água escorrer bem",
+                "a terra precisa ser leve",
+                "misture com um pouco de areia",
+                "manjericão e cebolinha são os mais fáceis",
+                "regue de manhã cedo, nunca no sol forte",
+                "agora mudando de assunto, vamos falar",
+                "da receita de pão caseiro",
+                "você vai precisar de farinha, fermento, água e sal",
+                "misture tudo e sove a massa por dez minutos",
+                "deixe a massa descansar por uma hora",
+            ];
+            for (i, f) in falas.iter().enumerate() {
+                crate::captions::tell("1-1", Path::new("/v/aula.mp4"), i as f64 * 4.0, f);
+            }
+            let prefix = tr("New subject at {time}: {title}").split("{time}").next().unwrap().to_string();
+            let ctx = glib::MainContext::default();
+            let t0 = Instant::now();
+            let mut found: Vec<String> = Vec::new();
+            while t0.elapsed() < Duration::from_secs(120) {
+                ctx.iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+                let mut all = Vec::new();
+                texts(page.upcast_ref(), &mut all);
+                found = all.into_iter().filter(|t| t.starts_with(&prefix)).collect();
+                if !found.is_empty() && t0.elapsed() > Duration::from_secs(20) {
+                    break;
+                }
+            }
+            eprintln!("proposals: {found:?}");
             let mut all = Vec::new();
             texts(page.upcast_ref(), &mut all);
-            found = all.into_iter().filter(|t| t.starts_with(&prefix)).collect();
-            if !found.is_empty() && t0.elapsed() > Duration::from_secs(20) {
-                break;
-            }
-        }
-        eprintln!("proposals: {found:?}");
-        let mut all = Vec::new();
-        texts(page.upcast_ref(), &mut all);
-        eprintln!("page: {:?}", all.iter().filter(|t| t.contains("modelo") || t.contains("model") || t.contains(':')).collect::<Vec<_>>());
-        assert_eq!(found.len(), 1, "one chapter: {found:?}");
-        assert!(found[0].contains("0:36"), "where the bread starts: {found:?}");
-        assert!(found[0].to_lowercase().contains("pão") || found[0].to_lowercase().contains("receita"), "{found:?}");
+            eprintln!("page: {:?}", all.iter().filter(|t| t.contains("modelo") || t.contains("model") || t.contains(':')).collect::<Vec<_>>());
+            assert_eq!(found.len(), 1, "one chapter: {found:?}");
+            assert!(found[0].contains("0:36"), "where the bread starts: {found:?}");
+            assert!(found[0].to_lowercase().contains("pão") || found[0].to_lowercase().contains("receita"), "{found:?}");
+        });
     }
 
     /// A new recording while the model is still thinking about the old one: the session changes at once, the old

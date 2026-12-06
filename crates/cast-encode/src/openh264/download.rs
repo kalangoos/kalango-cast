@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn the_checked_bytes_are_the_bytes_that_get_loaded() {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-openh264-fd-{}", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-openh264-fd");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("lib.so");
         std::fs::write(&p, b"library bytes").unwrap();
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_library_that_does_not_match_the_pin_is_not_used() {
-        let dir = std::env::temp_dir().join(format!("kalango-cast-openh264-pin-{}", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-openh264-pin");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(RELEASE.file_name), b"not the library").unwrap();
         assert!(verified_library(&dir).is_none());
@@ -237,7 +237,7 @@ mod tests {
     #[ignore = "needs the network: set KALANGO_CAST_OPENH264_NET=1 and pass --ignored"]
     fn downloads_and_verifies_ciscos_binary() {
         assert!(std::env::var_os("KALANGO_CAST_OPENH264_NET").is_some(), "set KALANGO_CAST_OPENH264_NET=1");
-        let dir = std::env::temp_dir().join(format!("kalango-cast-openh264-net-{}", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-openh264-net");
         let _ = std::fs::remove_dir_all(&dir);
         let p = fetch(&dir).unwrap();
         assert_eq!(verified_library(&dir), Some(p));

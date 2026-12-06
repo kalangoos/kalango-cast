@@ -233,7 +233,7 @@ pub struct Ask {
 }
 
 fn engine(method: &str, params: Value) -> Result<Value, String> {
-    let socket = crate::client::default_socket().ok_or_else(|| "no service socket".to_string())?;
+    let socket = crate::client::default_socket().ok_or_else(|| cast_core::tr("not connected to the service").to_string())?;
     crate::client::call(&socket, method, params, Duration::from_secs(5)).map_err(|e| e.message())
 }
 
@@ -288,14 +288,35 @@ fn answer(action: Action, ask: &async_channel::Sender<Ask>) -> Answer {
 pub struct Server {
     stop: Arc<AtomicBool>,
     accept: Option<std::thread::JoinHandle<()>>,
+    port: u16,
+    /// The address it listens on (127.0.0.1, or 0.0.0.0 with the local network allowed).
+    #[cfg(test)]
+    ip: IpAddr,
 }
 
+/// The ports our own servers stopped listening on lately, and when: only a start on that port, just after, waits for it
+/// ([`start`]).
+static LAST_CLOSED: std::sync::Mutex<Vec<(u16, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
 impl Server {
+    /// The port it listens on (the one the system gave, when started on port 0).
+    #[cfg(test)]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Stops listening; the port is free when this returns (a restart on the same port binds again at once).
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.accept.take() {
             let _ = t.join();
+            // a program another thread was starting at that moment had a copy of the listening socket from its fork
+            // until its exec: once no start is in flight, none holds it (the port is really free)
+            drop(cast_core::fork::no_start_in_flight());
+            let mut closed = LAST_CLOSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // (the recent ones only: a few seconds' worth matters)
+            closed.retain(|(p, at)| *p != self.port && at.elapsed() < Duration::from_secs(2));
+            closed.push((self.port, std::time::Instant::now()));
         }
     }
 }
@@ -400,7 +421,28 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
         return Err(std::io::Error::other("no password (the system gave no randomness)"));
     }
     let bind = if s.lan { "0.0.0.0" } else { "127.0.0.1" };
-    let listener = TcpListener::bind((bind, s.port))?;
+    // a copy of the socket a library's own fork in this process took (the GPU driver starting, outside
+    // cast_core::fork) lives until that child's exec: the port our own server freed a moment ago may be busy for a
+    // moment, so up to 1 s — only then. A port another program holds (OBS on 4455) is said at once: this runs on the
+    // GTK thread (the Control page applies the settings)
+    let just_ours = LAST_CLOSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(port, at)| *port == s.port && s.port != 0 && at.elapsed() < Duration::from_secs(2));
+    let mut tries = 0;
+    let listener = loop {
+        match TcpListener::bind((bind, s.port)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && just_ours && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => break r?,
+        }
+    };
+    let port = listener.local_addr()?.port();
+    #[cfg(test)]
+    let ip = listener.local_addr()?.ip();
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let (stop2, password, lan) = (stop.clone(), s.password.clone(), s.lan);
@@ -425,7 +467,13 @@ pub fn start(s: &Settings, ask: async_channel::Sender<Ask>) -> std::io::Result<S
             }
         }
     })?;
-    Ok(Server { stop, accept: Some(accept) })
+    Ok(Server {
+        stop,
+        accept: Some(accept),
+        port,
+        #[cfg(test)]
+        ip,
+    })
 }
 
 fn random_text() -> Option<String> {
@@ -555,13 +603,11 @@ mod tests {
     /// request is answered (GetVersion needs neither the studio nor the engine).
     #[test]
     fn a_client_authenticates_and_is_answered() {
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        // the port the system gives (never one freed and bound again: another socket may take it meanwhile)
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
         let server = start(&settings, tx).unwrap();
+        let port = server.port();
         let connect = || loop {
             if let Ok(c) = tungstenite::connect(format!("ws://127.0.0.1:{port}")) {
                 break c.0;
@@ -608,22 +654,162 @@ mod tests {
     /// Stopping frees the port at once: turning the server off and on (a new password, the local network) binds again.
     #[test]
     fn a_restart_on_the_same_port_works() {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
+        // a fixed port below the system's range for ports it hands out (bind to port 0, a connection's own end): no
+        // other socket of this process or another is given it between a stop and the start again, as one from that
+        // range can be; the first free one of a few
+        let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+        let low: u16 = range.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(32768);
+        // (from a place of its own in 8000 ports: another run of these tests at the same time, in another process,
+        // does not pick the same one)
+        let span = 8000u32;
+        let first_try = (std::process::id().wrapping_mul(2_654_435_761) ^ std::time::UNIX_EPOCH.elapsed().unwrap_or_default().subsec_nanos()) % span;
+        let base = u32::from(low.saturating_sub(9000));
+        let (settings, first) = (0..200)
+            .map(|i| (base + (first_try + i * 37) % span) as u16)
+            .find_map(|port| {
+                let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+                start(&settings, tx.clone()).ok().map(|s| (settings, s))
+            })
+            .expect("a free port");
+        drop(first);
         for _ in 0..3 {
-            let server = start(&settings, tx.clone()).expect("the port is free again");
+            let server = start(&settings, tx.clone()).unwrap_or_else(|e| panic!("the port is free again: {e}; {}", holders(settings.port)));
             drop(server);
         }
+    }
+
+    /// Only this machine unless the local network is allowed: the listening address is 127.0.0.1, and 0.0.0.0 only with
+    /// `lan`.
+    #[test]
+    fn it_listens_on_this_machine_unless_the_local_network_is_allowed() {
+        let (tx, _rx) = async_channel::unbounded();
+        let here = start(&Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false }, tx.clone()).unwrap();
+        assert_eq!(here.ip, IpAddr::from([127, 0, 0, 1]));
+        let lan = start(&Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: true }, tx).unwrap();
+        assert_eq!(lan.ip, IpAddr::from([0, 0, 0, 0]));
+    }
+
+    /// The wait for a port just freed is only for the port our own server stopped on: another port, busy, is refused at
+    /// once even right after a stop elsewhere.
+    #[test]
+    fn the_wait_is_only_for_our_own_port() {
+        let (tx, _rx) = async_channel::unbounded();
+        let (_other, busy) = held_by_another_program();
+        // our server stopped a moment ago, on another port
+        LAST_CLOSED.lock().unwrap().push((busy.wrapping_add(1).max(1024), std::time::Instant::now()));
+        let t0 = std::time::Instant::now();
+        let e = start(&Settings { enabled: true, port: busy, password: "a-password-long-enough".into(), lan: false }, tx).err().expect("busy");
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(t0.elapsed() < Duration::from_millis(200), "{:?}", t0.elapsed());
+    }
+
+    /// Stopping waits while a program is being started elsewhere in this process (its fork holds a copy of the
+    /// listening socket until its exec): when stop returns, no child has the port.
+    #[test]
+    fn stopping_waits_for_a_program_being_started() {
+        let (tx, _rx) = async_channel::unbounded();
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
+        let mut server = start(&settings, tx).unwrap();
+        // a start in flight (as cast_core::fork::spawn holds it)
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let starting = std::thread::spawn(move || {
+            let _in_flight = cast_core::fork::spawning();
+            go.send(()).unwrap();
+            let _ = held.recv();
+        });
+        gone.recv().unwrap();
+        let (done, stopped) = std::sync::mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            server.stop();
+            done.send(()).unwrap();
+        });
+        assert!(stopped.recv_timeout(Duration::from_millis(300)).is_err(), "stop returned while a start was in flight");
+        hold.send(()).unwrap();
+        stopped.recv_timeout(Duration::from_secs(5)).expect("stopped once the start was done");
+        starting.join().unwrap();
+        stopper.join().unwrap();
+    }
+
+    /// A port another program holds (OBS on 4455) is refused at once: the start runs on the GTK thread (the Control page
+    /// applies the settings), and only the port our own server just freed is waited for.
+    #[test]
+    fn a_port_someone_else_holds_is_refused_at_once() {
+        let (tx, _rx) = async_channel::unbounded();
+        let (_other, busy) = held_by_another_program();
+        let settings = Settings { enabled: true, port: busy, password: "a-password-long-enough".into(), lan: false };
+        let t0 = std::time::Instant::now();
+        let e = start(&settings, tx).err().expect("busy");
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(t0.elapsed() < Duration::from_millis(200), "{:?}", t0.elapsed());
+    }
+
+    /// A port held as another program would hold it, and never one our servers of the other tests here freed lately:
+    /// the system may give that one out again, and then the wait for our own port rightly applies (seen once in 180
+    /// runs of the tests under load).
+    fn held_by_another_program() -> (TcpListener, u16) {
+        let recent = |p: u16| {
+            LAST_CLOSED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(q, at)| *q == p && at.elapsed() < Duration::from_secs(3))
+        };
+        (0..100)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .map(|l| {
+                let p = l.local_addr().unwrap().port();
+                (l, p)
+            })
+            .find(|(_, p)| !recent(*p))
+            .expect("a port no server here freed")
+    }
+
+    /// Who listens on `port` now (from /proc: the processes of this user with that socket), to say why a bind failed.
+    fn holders(port: u16) -> String {
+        let hex = format!(":{port:04X} ");
+        let inodes: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
+            .iter()
+            .filter_map(|f| std::fs::read_to_string(f).ok())
+            .flat_map(|t| {
+                t.lines()
+                    .filter(|l| l.split_whitespace().nth(1).is_some_and(|a| format!("{a} ").ends_with(&hex)))
+                    .filter_map(|l| {
+                        let f: Vec<&str> = l.split_whitespace().collect();
+                        // the inode, and the state (0A: listening, 06: time-wait, 01: connected)
+                        Some(format!("{} state {}", f.get(9)?, f.get(3)?))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut who = Vec::new();
+        for pid in
+            std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
+        {
+            let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+            for fd in fds.flatten() {
+                let link = std::fs::read_link(fd.path()).map(|l| l.display().to_string()).unwrap_or_default();
+                if inodes.iter().any(|i| i.split(' ').next().is_some_and(|i| link == format!("socket:[{i}]"))) {
+                    let cmd = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default().replace('\0', " ");
+                    who.push(format!(
+                        "{pid} ({}{})",
+                        if pid == std::process::id() { "this test, " } else { "" },
+                        cmd.chars().take(120).collect::<String>()
+                    ));
+                }
+            }
+        }
+        format!("sockets {inodes:?}, held by {who:?}")
     }
 
     /// At most MAX_CLIENTS at once: one more is closed at once (a page or a device cannot pile up threads).
     #[test]
     fn clients_are_limited() {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
-        let _server = start(&settings, tx).unwrap();
+        let server = start(&settings, tx).unwrap();
+        let port = server.port();
         let connect = || tungstenite::connect(format!("ws://127.0.0.1:{port}")).map(|c| c.0);
         let mut held = Vec::new();
         let t0 = std::time::Instant::now();
@@ -642,10 +828,10 @@ mod tests {
     #[test]
     fn slow_clients_do_not_keep_a_place() {
         use std::io::{Read as _, Write as _};
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let settings = Settings { enabled: true, port, password: "a-password-long-enough".into(), lan: false };
+        let settings = Settings { enabled: true, port: 0, password: "a-password-long-enough".into(), lan: false };
         let (tx, _rx) = async_channel::unbounded();
-        let _server = start(&settings, tx).unwrap();
+        let server = start(&settings, tx).unwrap();
+        let port = server.port();
         let t0 = std::time::Instant::now();
         let mut ws = loop {
             if let Ok(c) = tungstenite::connect(format!("ws://127.0.0.1:{port}")) {

@@ -88,7 +88,9 @@ struct Probe {
 impl VideoSink for Probe {
     fn format(&mut self, _f: &StreamFormat) {}
 
-    fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) {}
+    fn frame(&mut self, _frame: &VideoFrame, _received_ns: u64) -> Option<u64> {
+        None
+    }
 }
 
 impl SceneSink for Probe {

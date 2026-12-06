@@ -16,7 +16,7 @@ use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
 /// The default device's description (`wpctl`), off the GTK thread.
 fn device_name(target: &str) -> Option<String> {
-    let out = Command::new("wpctl").args(["inspect", target]).output().ok()?;
+    let out = cast_core::fork::output(Command::new("wpctl").args(["inspect", target])).ok()?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     text.lines().find_map(|l| l.split_once("node.description = ").map(|(_, v)| v.trim().trim_matches('"').to_string()))
 }
@@ -139,7 +139,9 @@ fn fader() -> gtk::Overlay {
 }
 
 /// The page. `desktop` and `mic` are the Studio's sound switches (what the recording takes).
-pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gtk::Box {
+/// `now`: the line that says what the recording in progress captures (filled by the window from its status; hidden when
+/// nothing records), above the routes, which are the next recording's choices.
+pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: gtk::Label) -> gtk::Box {
     let root = vbox(0);
     root.add_css_class("after-page");
     let head = hbox(8);
@@ -172,7 +174,8 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
     open.connect_clicked(|_| {
         // the app runs on its own; this thread waits for it (no zombie)
         std::thread::spawn(|| {
-            if let Ok(mut c) = Command::new("kalango-audio").spawn() {
+            let spawned = cast_core::fork::spawn(&mut Command::new("kalango-audio"));
+            if let Ok(mut c) = spawned {
                 let _ = c.wait();
             }
         });
@@ -221,6 +224,10 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton) -> gt
     rs.set_valign(gtk::Align::End);
     rh.append(&rs);
     routes.append(&rh);
+    now.set_xalign(0.0);
+    now.set_wrap(true);
+    now.set_visible(false);
+    routes.append(&now);
     let grid = gtk::Grid::builder().row_spacing(10).build();
     grid.set_margin_top(16);
     let names = vbox(0);

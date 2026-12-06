@@ -24,10 +24,211 @@ pub const CHANNELS: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioTarget {
-    /// What a sink plays (None: the default output).
+    /// What a sink plays (None: the default output; Some: that sink, by its `object.serial` or node name, never another).
     Desktop { sink: Option<String> },
-    /// A source (None: the default input).
+    /// A source (None: the default input; Some: that source, by its `object.serial` or node name, never another).
     Mic { source: Option<String> },
+}
+
+/// A sound device PipeWire offers to record from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    /// Its node name (what a request names).
+    pub name: String,
+    /// What it calls itself (`node.description`).
+    pub description: String,
+    /// Its `object.serial`: this very node (a node made later with the same name has another).
+    pub serial: String,
+    /// A sink (what it plays is the computer's sound) or a source (a microphone).
+    pub sink: bool,
+    /// Not a sound card's (see [`device_backed`]): a mix, a loopback, a null sink, any program's node, whatever its
+    /// `media.class` says: anything may be sent to it, a microphone too.
+    pub virtual_device: bool,
+}
+
+/// Whether a node of `media.class` `class` is a sink (`Some(true)`: what it plays is the computer's sound), a source
+/// (`Some(false)`: a microphone), or neither. A duplex node (a headset or an interface that also captures) is neither:
+/// named as the computer's sound it would record a microphone, and the person would read "computer sound".
+pub fn device_kind(class: &str) -> Option<bool> {
+    match class {
+        "Audio/Sink" | "Audio/Sink/Virtual" => Some(true),
+        "Audio/Source" | "Audio/Source/Virtual" => Some(false),
+        _ => None,
+    }
+}
+
+/// A sound node, as the PipeWire server says (its creator cannot set `client.id`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NodeFacts {
+    /// The device it says is behind it (checked against the registry's devices and who made them).
+    pub device_id: Option<u32>,
+    /// The client that made it (set by the server).
+    pub client_id: Option<u32>,
+}
+
+/// A device of the registry: who made it, and whether it is a sound card's (an `Audio/Device` of ALSA or Bluetooth).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceFacts {
+    pub id: u32,
+    pub client_id: Option<u32>,
+    pub sound: bool,
+}
+
+/// A client of the registry, as the server says (no program sets these): its process and whether it is sandboxed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientFacts {
+    pub id: u32,
+    pub pid: Option<u32>,
+    pub unrestricted: bool,
+}
+
+/// The session managers' binaries, where the system installs them (the only places trusted: a copy elsewhere, of any
+/// name, is a program's).
+const SESSION_MANAGERS: [&str; 4] = ["/usr/bin/wireplumber", "/usr/bin/pipewire-media-session", "/bin/wireplumber", "/bin/pipewire-media-session"];
+
+/// Whether `exe` (what `/proc/<pid>/exe` says, maybe with " (deleted)" after an upgrade replaced the file) is a session
+/// manager's binary at its system path, the file there owned by root and writable by nobody else (`owner`, `mode`: of
+/// the file now at that path).
+pub fn manager_binary(exe: &str, owner: u32, mode: u32) -> bool {
+    let path = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+    SESSION_MANAGERS.contains(&path) && owner == 0 && mode & 0o022 == 0
+}
+
+/// Whether a process is the session manager as installed by the system, run by this user: its executable (`exe`, the
+/// file there `owner` and `mode`) passes [`manager_binary`] and the process (`proc_uid`) is this user's (`me`): one of
+/// another user's would be no manager of this one's sound.
+pub fn manager_process(exe: &str, owner: u32, mode: u32, proc_uid: u32, me: u32) -> bool {
+    manager_binary(exe, owner, mode) && proc_uid == me
+}
+
+/// [`manager_process`] for process `pid`, as the kernel says.
+fn system_manager(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else { return false };
+    let exe = exe.to_string_lossy().into_owned();
+    let path = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    let (Ok(file), Ok(proc_dir)) = (std::fs::metadata(path), std::fs::metadata(format!("/proc/{pid}"))) else { return false };
+    // SAFETY: getuid has no preconditions
+    let me = unsafe { libc::getuid() };
+    manager_process(&exe, file.uid(), file.mode(), proc_dir.uid(), me)
+}
+
+/// The clients trusted as the session manager: those of the one process that is the system's session manager
+/// (`is_manager` of its pid; WirePlumber may have several clients). None at all (every sound node is then warned about)
+/// when no process is, when more than one process claims to be, or when an unsandboxed client of another process made a
+/// sound device (something else is making cards: nothing is told apart).
+pub fn session_manager(clients: &[ClientFacts], devices: &[DeviceFacts], is_manager: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut pids: Vec<u32> = clients.iter().filter(|c| c.unrestricted).filter_map(|c| c.pid).filter(|p| is_manager(*p)).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    let [pid] = pids.as_slice() else { return Vec::new() };
+    let trusted: Vec<u32> = clients.iter().filter(|c| c.unrestricted && c.pid == Some(*pid)).map(|c| c.id).collect();
+    let others_made_cards = devices.iter().any(|d| d.sound && d.client_id.is_some_and(|c| !trusted.contains(&c)));
+    if others_made_cards {
+        return Vec::new();
+    }
+    trusted
+}
+
+/// Whether a sound node is a sound card's, decided only on what its creator cannot forge (all set by the PipeWire
+/// server): the node and the sound device it names were made by the same client, and that client is the session manager
+/// (`trusted`). Everything else (a null sink, a loopback, a mix, any program's node, whatever its `media.class` says) is
+/// not: what it plays may carry a microphone.
+pub fn device_backed(node: NodeFacts, devices: &[DeviceFacts], trusted: &[u32]) -> bool {
+    match (node.device_id, node.client_id) {
+        (Some(d), Some(c)) if trusted.contains(&c) => devices.iter().any(|v| v.id == d && v.sound && v.client_id == Some(c)),
+        _ => false,
+    }
+}
+
+/// The sound devices PipeWire offers now: its sinks and sources (see [`device_kind`]; duplex nodes are left out). Asked
+/// on a thread of its own, within 5 s.
+pub fn audio_devices() -> Result<Vec<AudioDevice>, CaptureError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("cast-audio-list".into())
+        .spawn(move || {
+            let r = std::panic::catch_unwind(list_devices).unwrap_or_else(|p| Err(CaptureError(crate::guard::panic_text(&*p))));
+            let _ = tx.send(r);
+        })
+        .map_err(|e| CaptureError(e.to_string()))?;
+    rx.recv_timeout(START_WAIT)
+        .unwrap_or_else(|_| Err(CaptureError(cast_core::trf("PipeWire did not answer in {s} s", &[("s", START_WAIT.as_secs().to_string())]))))
+}
+
+fn list_devices() -> Result<Vec<AudioDevice>, CaptureError> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_rc(None)?;
+    let registry = core.get_registry_rc()?;
+    let found: Rc<RefCell<Vec<(AudioDevice, NodeFacts)>>> = Rc::new(RefCell::new(Vec::new()));
+    let devices: Rc<RefCell<Vec<DeviceFacts>>> = Rc::new(RefCell::new(Vec::new()));
+    let clients: Rc<RefCell<Vec<ClientFacts>>> = Rc::new(RefCell::new(Vec::new()));
+    let done = Rc::new(std::cell::Cell::new(false));
+    let pending = core.sync(0)?;
+    let _core_listener = {
+        let (ml, done) = (mainloop.clone(), done.clone());
+        core.add_listener_local()
+            .done(move |id, seq| {
+                if id == pw::core::PW_ID_CORE && seq == pending {
+                    done.set(true);
+                    ml.quit();
+                }
+            })
+            .register()
+    };
+    let _registry_listener = {
+        let (found, devices, clients) = (found.clone(), devices.clone(), clients.clone());
+        registry
+            .add_listener_local()
+            .global(move |g| {
+                let Some(props) = g.props else { return };
+                let id_of = |k: &str| props.get(k).and_then(|v| v.parse::<u32>().ok());
+                match g.type_ {
+                    pw::types::ObjectType::Device => {
+                        let sound = props.get("media.class") == Some("Audio/Device") && matches!(props.get("device.api"), Some("alsa" | "bluez5"));
+                        devices.borrow_mut().push(DeviceFacts { id: g.id, client_id: id_of("client.id"), sound });
+                        return;
+                    }
+                    pw::types::ObjectType::Client => {
+                        clients.borrow_mut().push(ClientFacts {
+                            id: g.id,
+                            pid: id_of("pipewire.sec.pid"),
+                            unrestricted: props.get("pipewire.access") == Some("unrestricted"),
+                        });
+                        return;
+                    }
+                    pw::types::ObjectType::Node => {}
+                    _ => return,
+                }
+                let class = props.get("media.class").unwrap_or_default();
+                let Some(sink) = device_kind(class) else { return };
+                let (Some(name), Some(serial)) = (props.get("node.name"), props.get("object.serial")) else { return };
+                found.borrow_mut().push((
+                    AudioDevice {
+                        name: name.to_string(),
+                        description: props.get("node.description").unwrap_or(name).to_string(),
+                        serial: serial.to_string(),
+                        sink,
+                        virtual_device: true,
+                    },
+                    NodeFacts { device_id: id_of("device.id"), client_id: id_of("client.id") },
+                ));
+            })
+            .register()
+    };
+    while !done.get() {
+        mainloop.run();
+    }
+    let (devices, clients) = (devices.borrow().clone(), clients.borrow().clone());
+    let trusted = session_manager(&clients, &devices, system_manager);
+    let list = found
+        .borrow()
+        .iter()
+        .map(|(d, facts)| AudioDevice { virtual_device: d.virtual_device && !device_backed(*facts, &devices, &trusted), ..d.clone() })
+        .collect();
+    Ok(list)
 }
 
 /// Receives the sound of every stream, on the audio thread.
@@ -140,6 +341,15 @@ fn format_pod() -> Vec<u8> {
     PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(obj)).map(|(c, _)| c.into_inner()).unwrap_or_default()
 }
 
+/// The stream properties that name its device: that device and no other. When it is gone (or never was), the stream
+/// stays unlinked, never moved to the default device (which would record a microphone the person did not allow).
+fn target_props(target: Option<&str>) -> Vec<(&'static str, String)> {
+    match target {
+        None => Vec::new(),
+        Some(t) => vec![("target.object", t.to_string()), ("node.dont-reconnect", "true".into()), ("node.dont-fallback", "true".into())],
+    }
+}
+
 fn run(
     targets: Vec<AudioTarget>,
     sink: Box<dyn AudioSink>,
@@ -174,12 +384,8 @@ fn run(
         if capture_sink {
             props.insert("stream.capture.sink", "true");
         }
-        if let Some(t) = target_name {
-            props.insert("target.object", t);
-            // a device named that is not there (or goes away) is never replaced by the default one: the session
-            // manager would otherwise link the stream to the default input, the person's real microphone
-            props.insert("node.dont-reconnect", "true");
-            props.insert("node.dont-fallback", "true");
+        for (k, v) in target_props(target_name.as_deref()) {
+            props.insert(k, v);
         }
         let stream = pw::stream::StreamBox::new(&core, name, props)?;
         let listener = stream
@@ -295,8 +501,113 @@ unsafe fn deliver(data: &mut StreamData, buf: *mut pw::sys::pw_buffer, t: &pw::s
 mod tests {
     use super::*;
 
+    /// A sound node is a sound card's only on server-set facts: made, with the ALSA device it names, by the session
+    /// manager. A null sink a program made with `media.class` "Audio/Sink" (round 20) is not; nor is a node that names a
+    /// real card but was made by another client, nor anything when the session manager cannot be told.
+    #[test]
+    fn only_the_session_managers_card_nodes_are_not_virtual() {
+        let is_manager = |pid: u32| pid == 100;
+        let clients = [
+            ClientFacts { id: 30, pid: Some(100), unrestricted: true },
+            ClientFacts { id: 33, pid: Some(100), unrestricted: true },
+            ClientFacts { id: 31, pid: Some(200), unrestricted: true },
+        ];
+        let devices = [DeviceFacts { id: 40, client_id: Some(30), sound: true }, DeviceFacts { id: 41, client_id: Some(31), sound: false }];
+        let wp = session_manager(&clients, &devices, is_manager);
+        assert_eq!(wp, vec![30, 33], "the manager's clients (WirePlumber has several)");
+        let card = NodeFacts { device_id: Some(40), client_id: Some(30) };
+        assert!(device_backed(card, &devices, &wp), "the card's output");
+        for (fake, what) in [
+            (NodeFacts { device_id: None, client_id: Some(31) }, "a program's null sink"),
+            (NodeFacts { device_id: Some(40), client_id: Some(31) }, "a program's node naming the real card"),
+            (NodeFacts { device_id: Some(41), client_id: Some(31) }, "a program's own device"),
+            (NodeFacts { device_id: None, client_id: Some(30) }, "the session manager's null sink (a loopback)"),
+            (NodeFacts { device_id: Some(40), client_id: Some(33) }, "another client's node naming the card"),
+            (NodeFacts { device_id: Some(40), client_id: None }, "no client said"),
+        ] {
+            assert!(!device_backed(fake, &devices, &wp), "{what}");
+        }
+        // sandboxed: not the manager
+        let sandboxed = [ClientFacts { id: 30, pid: Some(100), unrestricted: false }];
+        assert!(session_manager(&sandboxed, &devices, is_manager).is_empty());
+        assert!(!device_backed(card, &devices, &[]), "nothing trusted: everything warned about");
+        // two processes claim to be the manager: trust none
+        let two = [ClientFacts { id: 30, pid: Some(100), unrestricted: true }, ClientFacts { id: 32, pid: Some(101), unrestricted: true }];
+        assert!(session_manager(&two, &devices, |p| p == 100 || p == 101).is_empty());
+        // another unsandboxed client made a sound card: trust none
+        let cards_elsewhere = [DeviceFacts { id: 40, client_id: Some(30), sound: true }, DeviceFacts { id: 42, client_id: Some(31), sound: true }];
+        assert!(session_manager(&clients, &cards_elsewhere, is_manager).is_empty());
+    }
+
+    /// The session manager's binary only at its system path, root's and writable by nobody else (" (deleted)" after an
+    /// upgrade is still it); a copy named `wireplumber` anywhere else is not. And a real process running such a copy (a
+    /// copy of `sleep` named wireplumber in a temporary folder) is not taken for the session manager.
+    #[test]
+    fn a_copy_named_wireplumber_is_not_the_session_manager() {
+        assert!(manager_binary("/usr/bin/wireplumber", 0, 0o100755));
+        assert!(manager_binary("/usr/bin/wireplumber (deleted)", 0, 0o100755));
+        assert!(manager_binary("/usr/bin/pipewire-media-session", 0, 0o100755));
+        assert!(!manager_binary("/home/me/bin/wireplumber", 0, 0o100755), "elsewhere");
+        assert!(!manager_binary("/tmp/x/wireplumber", 1000, 0o100755));
+        assert!(!manager_binary("/usr/bin/wireplumber", 1000, 0o100755), "not root's");
+        assert!(!manager_binary("/usr/bin/wireplumber", 0, 0o100775), "group-writable");
+        assert!(!manager_binary("/usr/bin/wireplumber", 0, 0o100757), "writable by others");
+        assert!(manager_process("/usr/bin/wireplumber", 0, 0o100755, 1000, 1000));
+        assert!(!manager_process("/usr/bin/wireplumber", 0, 0o100755, 1001, 1000), "another user's session manager");
+        assert!(!manager_process("/tmp/wireplumber", 1000, 0o100755, 1000, 1000));
+        let dir = cast_core::testing::path("cast-capture-fake-wp");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("wireplumber");
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| std::path::Path::new(p).exists()).expect("sleep");
+        std::fs::copy(sleep, &fake).unwrap();
+        // (a copy just written may be "busy" for a moment if another test thread forks: try again)
+        let mut child = None;
+        for _ in 0..100 {
+            match std::process::Command::new(&fake).arg("30").spawn() {
+                Ok(c) => {
+                    child = Some(c);
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let mut child = child.expect("the copy runs");
+        assert!(!system_manager(child.id()), "a copy named wireplumber");
+        let clients = [ClientFacts { id: 30, pid: Some(child.id()), unrestricted: true }];
+        assert!(session_manager(&clients, &[], system_manager).is_empty());
+        let _ = (child.kill(), child.wait());
+        assert!(!system_manager(std::process::id()), "this test is not it either");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A PipeWire that never answers: the start is an error after the wait, never a freeze (the window that started it
     /// stays alive).
+    /// A duplex node is neither the computer's sound nor a microphone: it is never offered (its capture side would be
+    /// recorded under "computer sound").
+    #[test]
+    fn a_duplex_node_is_neither_a_sink_nor_a_source() {
+        assert_eq!(device_kind("Audio/Sink"), Some(true));
+        assert_eq!(device_kind("Audio/Sink/Virtual"), Some(true));
+        assert_eq!(device_kind("Audio/Source"), Some(false));
+        assert_eq!(device_kind("Audio/Source/Virtual"), Some(false));
+        assert_eq!(device_kind("Audio/Duplex"), None);
+        assert_eq!(device_kind("Video/Source"), None);
+        assert_eq!(device_kind(""), None);
+    }
+
+    /// A named device is that device only: the session manager is told not to move the stream to another one (the
+    /// default) when it is missing; the defaults name none.
+    #[test]
+    fn a_named_device_never_falls_back_to_another() {
+        assert!(target_props(None).is_empty());
+        let p = target_props(Some("42"));
+        assert!(p.contains(&("target.object", "42".to_string())));
+        assert!(p.contains(&("node.dont-reconnect", "true".to_string())));
+        assert!(p.contains(&("node.dont-fallback", "true".to_string())));
+    }
+
     #[test]
     fn a_start_waits_for_pipewire_five_seconds() {
         assert_eq!(START_WAIT, std::time::Duration::from_secs(5), "long enough for a busy PipeWire, short enough for a window");

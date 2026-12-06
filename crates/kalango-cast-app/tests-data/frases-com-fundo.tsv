@@ -1,0 +1,2586 @@
+# Stock phrases alone, with a sound, with a real word or said over and over, and everyday sentences, as the real
+# model wrote them and the gate heard them (round 22, r22/: pt/en/es, two voices; clean, quiet -24 to -40 dBFS, far
+# microphones (a direct-to-reverberant ratio of +3 to -10 dB, a room of 0.3 to 0.9 s, -24 to -40 dBFS, room noise),
+# the 21st critic's far room (0.8 s, -32), soft, a room, noise, music; and through a wall at the same levels; and the
+# 22nd critic's corpus, q22: eight far rooms, seven walls, far, dark and quiet speech, cheap microphones, hiss, phone,
+# quiet, soft, noise, music, every speed, and its far "Thanks, Mom." under a level change and high shelves). Columns:
+# language, said|made, set and background, the answer, speech_ms, sure_ms, voice_ms, boosted, the consonants' band's
+# rise above the floor (dB) and the speech's tilt (dB) (captions::band_rises). said: the base rule (51c749d) captioned
+# it with this answer, and it stays a caption; made: through a wall, made up, the base rule captioned it, and it is not
+# a caption now. Made by table23.py (round 23: the tilt weighed by the detector's sureness).
+pt	said	h22-pt clean	Obrigado.	896	832	896	1	45.7107	-12.40011
+pt	said	h22-pt clean	Obrigada, obrigadas.	1568	1504	1600	0	42.576595	-12.351007
+pt	said	h22-pt clean	Ah, obrigados.	1088	1056	1120	1	44.90046	-13.416228
+pt	said	h22-pt clean	Obrigado a todos.	1344	1248	1344	1	43.074203	-10.230068
+pt	said	h22-pt clean	Obrigado, mães.	1184	1120	1184	0	45.30041	-12.321089
+pt	said	h22-pt clean	Valeu, pessoal!	1088	1056	1088	1	49.905407	-11.713551
+pt	said	h22-pt clean	Tchau, tchau, gente!	1216	1184	1216	1	48.20385	-13.863857
+pt	said	h22-pt clean	Obrigado.	800	768	832	0	46.105328	-10.420786
+pt	said	h22-pt clean	Obrigada, obrigadas.	1472	1408	1472	0	45.31629	-9.586016
+pt	said	h22-pt clean	Ah, obrigado.	1088	1056	1120	1	38.220375	-11.0102825
+pt	said	h22-pt clean	Obrigado a todos.	1248	1184	1280	1	38.88743	-6.879845
+pt	said	h22-pt clean	Obrigado, mãe.	1024	992	1088	0	45.038967	-8.212543
+pt	said	h22-pt clean	Valeu, pessoal!	1056	1024	1088	1	42.234848	-9.919126
+pt	said	h22-pt clean	Tchau, tchau, gente!	1216	1184	1216	1	44.92569	-9.816817
+pt	said	h22-pt far-d-10r900p24	Obrigado.	896	800	928	1	24.0211	-12.259417
+pt	said	h22-pt far-d-10r900p24	Obrigado, irmãos.	1248	736	1280	1	7.6399174	-12.001
+pt	said	h22-pt far-d-10r900p24	Obrigado a todos.	1120	0	1312	1	17.376762	-6.8671246
+pt	said	h22-pt far-d-10r900p30	Obrigada, obrigada.	1568	1312	1600	1	7.4671583	-11.9131
+pt	said	h22-pt far-d-10r900p30	Obrigada, mãe.	1152	544	1184	1	7.478318	-7.374176
+pt	said	h22-pt far-d-10r900p40	Obrigado a todos.	1280	1120	1344	1	7.5627346	-10.836858
+pt	said	h22-pt far-d-10r900p40	Ah, obrigado.	832	736	1088	1	5.1453533	-12.192026
+pt	said	h22-pt far-d-10r900p40	Tchau, tchau, gente!	1280	0	1312	1	6.8058634	-8.498638
+pt	said	h22-pt far-d-4r600p24	Obrigada, obrigadas.	1536	1312	1536	1	19.947687	-10.70435
+pt	said	h22-pt far-d-4r600p24	Valeu, pessoal!	1120	992	1184	1	11.460152	-9.590704
+pt	said	h22-pt far-d-4r600p30	Obrigado a todos.	1376	1120	1376	1	7.6618533	-10.670778
+pt	said	h22-pt far-d-4r600p30	Ah, obrigado.	864	672	1024	1	7.6306505	-10.091233
+pt	said	h22-pt far-d-4r600p30	Tchau, tchau, gente!	1280	1184	1280	1	9.054868	-8.715199
+pt	said	h22-pt far-d-4r600p36	Obrigado.	896	672	896	1	5.1677856	-13.676558
+pt	said	h22-pt far-d-4r600p36	Obrigado, mãe.	1216	1120	1216	1	6.3296423	-12.3934355
+pt	said	h22-pt far-d-4r600p36	Obrigado a todos.	1152	928	1344	1	1.5861397	-7.0175385
+pt	said	h22-pt far-d-4r600p40	Obrigada, mãe.	992	448	1184	1	4.056901	-5.558301
+pt	said	h22-pt far-d-6r300p24	Obrigado a todos.	1376	1312	1376	1	11.3937645	-11.60285
+pt	said	h22-pt far-d-6r300p24	Ah, obrigado.	1056	864	1088	1	11.227215	-12.092013
+pt	said	h22-pt far-d-6r300p24	Tchau, tchau, gente!	1248	1216	1248	1	11.69739	-9.263304
+pt	said	h22-pt far-d-6r300p30	Obrigado.	960	832	960	1	10.905502	-11.992443
+pt	said	h22-pt far-d-6r300p30	Obrigado, mãe.	1216	1024	1248	1	9.101425	-13.1405735
+pt	said	h22-pt far-d-6r300p30	Obrigado a todos!	1280	992	1312	1	2.8581405	-6.313443
+pt	said	h22-pt far-d-6r300p36	Obrigada, obrigadas.	1632	1376	1632	1	8.374022	-11.748304
+pt	said	h22-pt far-d-6r300p36	Muito obrigada.	896	736	896	1	4.2029257	-10.021382
+pt	said	h22-pt far-d-6r300p36	Obrigado, mãe.	1184	1024	1216	1	4.93867	-6.2829833
+pt	said	h22-pt far-d-6r300p40	Tchau, tchau, gente!	1248	1120	1248	1	2.5231638	-10.587
+pt	said	h22-pt far-d-6r300p40	Obrigada, obrigadas.	1600	1344	1600	1	2.6747618	-7.754102
+pt	said	h22-pt far-d-8r700p24	Muito obrigado.	896	704	896	1	14.036329	-10.594234
+pt	said	h22-pt far-d-8r700p24	Obrigado, mãe.	1120	480	1184	1	17.32121	-7.4578276
+pt	said	h22-pt far-d-8r700p30	Valeu, pessoal!	1120	992	1184	1	15.97768	-9.129443
+pt	said	h22-pt far-d-8r700p36	Obrigado a todos.	1376	928	1376	1	1.7371292	-10.741296
+pt	said	h22-pt far-d-8r700p40	Obrigado, mãe.	1184	512	1248	1	2.8900743	-10.858111
+pt	said	h22-pt far-d0r500p24	Obrigado a todos.	1376	1312	1376	1	17.142178	-9.56996
+pt	said	h22-pt far-d0r500p24	Ah, obrigado.	1056	1024	1088	1	16.521257	-10.15026
+pt	said	h22-pt far-d0r500p24	Tchau, tchau, gente!	1280	1216	1280	1	16.269917	-10.013986
+pt	said	h22-pt far-d0r500p30	Obrigado.	960	864	960	1	13.070236	-13.423987
+pt	said	h22-pt far-d0r500p30	Obrigado, Lanche.	1216	1120	1216	1	3.7323327	-12.172438
+pt	said	h22-pt far-d0r500p30	Obrigado a todos!	1248	992	1280	1	4.778319	-7.041648
+pt	said	h22-pt far-d0r500p36	Muito obrigada.	896	832	896	1	9.05918	-11.122599
+pt	said	h22-pt far-d0r500p36	Obrigado, mães.	1056	544	1088	1	1.7848759	-6.5615215
+pt	said	h22-pt far-d0r500p40	Valeu, pessoal!	1088	896	1088	1	2.2249079	-9.425336
+pt	said	h22-pt far-d3r400p24	Obrigado.	960	864	960	1	6.3491673	-13.251457
+pt	said	h22-pt far-d3r400p24	Obrigado, mãe.	1216	1152	1216	1	11.664676	-11.580453
+pt	said	h22-pt far-d3r400p24	Obrigado a todos.	1312	1088	1312	1	3.4219346	-6.723328
+pt	said	h22-pt far-d3r400p30	Obrigada, obrigada.	1600	1408	1632	1	8.199045	-13.063909
+pt	said	h22-pt far-d3r400p30	Valeu, pessoal!	1120	1088	1152	1	13.668895	-11.356754
+pt	said	h22-pt far-d3r400p30	Muito obrigada.	896	800	896	1	3.251771	-11.023297
+pt	said	h22-pt far-d3r400p30	Obrigado, mães.	1184	1056	1184	1	5.3934536	-7.9577856
+pt	said	h22-pt far-d3r400p36	Tchau, tchau, gente!	1280	1152	1280	1	1.6003523	-11.475557
+pt	said	h22-pt far-d3r400p36	Obrigada, obrigadas.	1280	1184	1408	1	4.4158974	-7.8532114
+pt	said	h22-pt far-d3r400p36	Valeu, pessoal!	1088	1056	1088	1	5.40116	-10.400228
+pt	said	h22-pt far-d3r400p40	Obrigado a todos.	1312	800	1376	1	0.520566	-8.7081995
+pt	said	h22-pt far-d3r400p40	Ah, obrigado.	1056	832	1120	1	2.9326725	-10.850649
+pt	said	h22-pt far-d3r400p40	Tchau, tchau, gente.	1216	512	1248	1	0.67174435	-8.000586
+pt	said	h22-pt far8-n58	Obrigado a todos.	1408	1184	1408	1	5.7275934	-11.290322
+pt	said	h22-pt far8-n58	Obrigado, Lance.	1216	928	1216	1	5.9926414	-11.935425
+pt	said	h22-pt far8-n58	Ah, obrigado.	960	480	992	1	10.424118	-8.495446
+pt	said	h22-pt far8-n58	Obrigado a todos.	1280	544	1280	1	4.5860004	-7.804655
+pt	said	h22-pt far8-n58	Obrigado, mães.	1152	672	1184	1	6.0091968	-7.572062
+pt	said	h22-pt far8-n58	Valeu, pessoal!	1088	832	1120	1	9.006032	-10.251768
+pt	said	h22-pt far8-n58	Tchau, tchau, gente!	1280	1024	1280	1	8.212834	-9.645834
+pt	said	h22-pt far8-n63	Obrigada, obrigada.	1568	1344	1632	1	12.597277	-12.82195
+pt	said	h22-pt far8-n63	Obrigado a todos.	1376	1248	1408	1	10.222414	-11.910724
+pt	said	h22-pt far8-n63	Valeu, pessoal!	1152	1024	1184	1	15.158621	-11.031646
+pt	said	h22-pt far8-n63	Ah, obrigado.	832	576	1024	1	12.414532	-11.84696
+pt	said	h22-pt far8-n63	Obrigado a todos.	1120	576	1344	1	5.506495	-7.801018
+pt	said	h22-pt far8-n63	Valeu, pessoal!	1120	864	1184	1	12.750509	-6.3837905
+pt	said	h22-pt far8-n63	Tchau, tchau, gente!	1280	864	1312	1	10.256383	-9.835514
+pt	said	h22-pt far8-n68	Obrigado.	896	800	928	1	20.102364	-12.824012
+pt	said	h22-pt far8-n68	Obrigado a todos.	1344	992	1376	1	16.850641	-10.621677
+pt	said	h22-pt far8-n68	Valeu, pessoal!	1088	992	1088	1	17.883635	-11.281614
+pt	said	h22-pt far8-n68	Muito obrigada.	928	800	960	1	20.879322	-9.558056
+pt	said	h22-pt far8-n68	Obrigada, obrigadas.	1472	1184	1472	1	19.003807	-9.998354
+pt	said	h22-pt far8-n68	Ah, obrigado.	1088	960	1088	1	20.105549	-9.1244755
+pt	said	h22-pt far8-n68	Obrigado a todos.	1152	672	1312	1	12.151382	-8.313439
+pt	said	h22-pt far8-n68	Obrigado, mães.	1024	512	1184	1	19.26529	-6.0134
+pt	said	h22-pt far8-n68	Valeu, pessoal!	1184	1024	1184	1	16.786907	-9.811402
+pt	said	h22-pt lvl24	Obrigado.	896	832	896	1	32.727444	-12.4007845
+pt	said	h22-pt lvl24	Obrigada, obrigada.	1568	1504	1632	1	29.481796	-12.107754
+pt	said	h22-pt lvl24	Aos obrigados.	1088	1056	1120	1	31.856138	-13.432989
+pt	said	h22-pt lvl24	Obrigado a todos.	1344	1280	1344	1	30.065077	-10.229303
+pt	said	h22-pt lvl24	Obrigado, mães.	1216	1152	1216	1	32.12777	-12.319528
+pt	said	h22-pt lvl24	Valeu, pessoal!	1088	1088	1088	1	36.868103	-11.713322
+pt	said	h22-pt lvl24	Tchau, tchau, gente!	1216	1184	1216	1	34.995842	-13.865604
+pt	said	h22-pt lvl24	Obrigado.	832	768	832	1	32.950886	-10.420991
+pt	said	h22-pt lvl24	Obrigada, obrigadas.	1504	1440	1504	1	32.287273	-9.203902
+pt	said	h22-pt lvl24	Ah, obrigado.	1088	992	1088	1	24.928822	-11.140412
+pt	said	h22-pt lvl24	Obrigado a todos.	1248	1216	1280	1	25.742546	-6.67527
+pt	said	h22-pt lvl24	Obrigado, mãe.	1120	1056	1152	1	29.475187	-8.211599
+pt	said	h22-pt lvl24	Valeu, pessoal!	1056	1024	1088	1	29.116213	-9.916388
+pt	said	h22-pt lvl30	Obrigado.	896	832	928	1	26.628965	-12.4017
+pt	said	h22-pt lvl30	Obrigada, obrigada.	1600	1504	1632	1	23.636694	-12.198542
+pt	said	h22-pt lvl30	Ah, obrigados.	1088	1024	1088	1	25.806707	-13.433701
+pt	said	h22-pt lvl30	Obrigado a todos.	1344	1280	1344	1	23.708961	-10.227346
+pt	said	h22-pt lvl30	Obrigado, mães.	1216	1152	1216	1	26.447842	-12.316999
+pt	said	h22-pt lvl30	Valeu, pessoal!	1088	1088	1088	1	30.76145	-11.711217
+pt	said	h22-pt lvl30	Tchau, tchau, gente!	1248	1184	1248	1	29.10133	-13.860777
+pt	said	h22-pt lvl30	Obrigado.	832	768	832	1	26.878012	-10.417819
+pt	said	h22-pt lvl30	Obrigada, obrigadas.	1472	1440	1504	1	26.054047	-9.019398
+pt	said	h22-pt lvl30	Ah, obrigado.	1088	960	1088	1	19.068447	-11.144659
+pt	said	h22-pt lvl30	Obrigado a todos.	1248	1184	1280	1	19.75849	-6.607621
+pt	said	h22-pt lvl30	Obrigado, mãe.	1120	1056	1152	1	23.587418	-8.210006
+pt	said	h22-pt lvl30	Valeu, pessoal!	1056	1024	1088	1	23.08576	-9.918788
+pt	said	h22-pt lvl36	Obrigado.	896	832	896	1	20.690544	-12.383594
+pt	said	h22-pt lvl36	Obrigada, obrigada.	1600	1504	1632	1	17.847675	-12.363207
+pt	said	h22-pt lvl36	Ah, obrigados.	1088	1024	1088	1	20.045464	-13.4300375
+pt	said	h22-pt lvl36	Obrigado a todos.	1344	1248	1344	1	17.967241	-10.228318
+pt	said	h22-pt lvl36	Obrigado, mães.	1216	1152	1216	1	20.502748	-12.31594
+pt	said	h22-pt lvl36	Valeu, pessoal!	1088	1088	1088	1	24.611132	-11.71644
+pt	said	h22-pt lvl36	Tchau, tchau, gente!	1248	1184	1248	1	23.011776	-13.846069
+pt	said	h22-pt lvl36	Obrigado.	832	768	832	1	20.865644	-10.422011
+pt	said	h22-pt lvl36	Obrigada, obrigadas.	1504	1440	1536	1	20.093552	-9.12859
+pt	said	h22-pt lvl36	Ah, obrigado.	1088	960	1088	1	13.504682	-11.141233
+pt	said	h22-pt lvl36	Obrigado a todos.	1280	1184	1280	1	16.68509	-6.9817305
+pt	said	h22-pt lvl36	Obrigado, mãe.	1152	1056	1152	1	17.76191	-8.212929
+pt	said	h22-pt lvl36	Valeu, pessoal!	1056	1024	1088	1	17.24975	-9.912696
+pt	said	h22-pt lvl40	Obrigado.	928	832	928	1	16.886877	-12.380884
+pt	said	h22-pt lvl40	Obrigada, obrigada.	1600	1504	1632	1	13.592125	-12.314836
+pt	said	h22-pt lvl40	Obrigado.	1088	1024	1088	1	16.163364	-13.41951
+pt	said	h22-pt lvl40	Obrigado a todos.	1344	1280	1344	1	14.256123	-10.233954
+pt	said	h22-pt lvl40	Obrigado, mães.	1216	1152	1216	1	16.298252	-12.307314
+pt	said	h22-pt lvl40	Valeu, pessoal!	1088	1088	1088	1	20.776346	-11.718007
+pt	said	h22-pt lvl40	Tchau, tchau, gente!	1248	1184	1248	1	18.601309	-13.849759
+pt	said	h22-pt lvl40	Obrigado.	832	768	832	1	16.858736	-10.424647
+pt	said	h22-pt lvl40	Obrigada, obrigadas.	1504	1440	1504	1	16.289438	-9.087313
+pt	said	h22-pt lvl40	Ah, obrigado.	1088	960	1088	1	9.322418	-11.116947
+pt	said	h22-pt lvl40	Obrigado a todos.	1280	1184	1280	1	12.816378	-7.0549417
+pt	said	h22-pt lvl40	Obrigado, mãe.	1120	1056	1152	1	13.968286	-8.210345
+pt	said	h22-pt lvl40	Valeu, pessoal!	1056	1024	1088	1	13.28661	-9.920828
+pt	said	h22-pt music20	Obrigado.	928	832	928	0	13.390951	-12.452064
+pt	said	h22-pt music20	Obrigada, obrigada.	1568	1472	1600	0	6.7141647	-12.4894085
+pt	said	h22-pt music20	Ah, obrigados.	1024	1024	1056	0	32.432014	-13.499321
+pt	said	h22-pt music20	Obrigado a todos!	1344	1312	1344	0	9.6750555	-10.258417
+pt	said	h22-pt music20	Obrigado, mães.	1152	1056	1152	0	67.10011	-12.378254
+pt	said	h22-pt music20	Valeu, pessoal!	1152	1120	1184	0	98.40107	-11.723114
+pt	said	h22-pt music20	Tchau, tchau, gente!	1248	1184	1280	0	14.185064	-13.825586
+pt	said	h22-pt music20	Obrigada, obrigadas.	1376	1344	1408	0	84.97631	-9.637811
+pt	said	h22-pt music20	Ah, obrigado.	1152	1024	1184	0	90.88014	-10.97929
+pt	said	h22-pt music20	Obrigado a todos!	1248	1184	1312	0	21.158747	-6.861206
+pt	said	h22-pt music20	Obrigado, mãe.	1088	1056	1152	0	9.015833	-8.230066
+pt	said	h22-pt music20	Valeu, pessoal!	1120	1056	1120	0	28.824656	-9.968824
+pt	said	h22-pt music20	Tchau, tchau, gente!	1248	1184	1280	0	17.407425	-9.860853
+pt	said	h22-pt noisy	Obrigado.	960	864	960	0	1.3819482	-11.5792265
+pt	said	h22-pt noisy	Obrigada, obrigada.	1600	1440	1600	0	1.0037749	-11.7627945
+pt	said	h22-pt noisy	Ah, obrigado.	1152	1024	1184	0	1.6533628	-12.117277
+pt	said	h22-pt noisy	Obrigado a todos.	1408	1312	1440	0	1.3514335	-9.672039
+pt	said	h22-pt noisy	Obrigado, mãe.	1280	1120	1280	0	1.3496406	-11.508871
+pt	said	h22-pt noisy	Valeu, pessoal!	1120	1024	1152	0	1.5703266	-11.117485
+pt	said	h22-pt noisy	Tchau, tchau, gente!	1216	1152	1248	0	2.0580828	-12.708148
+pt	said	h22-pt noisy	Obrigado.	896	800	896	0	1.4157245	-9.927198
+pt	said	h22-pt noisy	Obrigada, obrigadas.	1600	1472	1664	0	1.7453628	-9.125119
+pt	said	h22-pt noisy	Ah, obrigado.	1088	992	1120	0	0.871279	-10.16176
+pt	said	h22-pt noisy	Obrigado a todos.	1312	1120	1344	0	0.926538	-7.122923
+pt	said	h22-pt noisy	Obrigado, mãe.	1152	1056	1152	0	0.83700943	-8.073425
+pt	said	h22-pt noisy	Valeu, pessoal.	1088	1024	1088	0	1.3421159	-9.453355
+pt	said	h22-pt noisy	Tchau, tchau, gente!	1216	1184	1216	0	1.5982776	-9.479498
+pt	said	h22-pt room	Obrigado.	928	800	928	1	21.627497	-12.5152645
+pt	said	h22-pt room	Obrigada, obrigadas.	1472	1280	1568	1	21.575573	-11.217398
+pt	said	h22-pt room	Obrigado a todos.	1376	1152	1376	1	20.863182	-10.947353
+pt	said	h22-pt room	Obrigado, mãe.	1184	992	1216	0	18.398996	-14.8506975
+pt	said	h22-pt room	Valeu, pessoal!	1120	992	1184	1	22.482382	-11.537577
+pt	said	h22-pt room	Obrigado.	896	736	896	1	25.912807	-9.791783
+pt	said	h22-pt room	Obrigada, obrigadas.	1536	1312	1536	0	22.383406	-9.7942295
+pt	said	h22-pt room	Ah, obrigado.	832	608	1056	0	23.705582	-14.793258
+pt	said	h22-pt room	Obrigado a todos!	1152	928	1312	1	15.18789	-5.248227
+pt	said	h22-pt room	Obrigado, mãe.	1184	896	1184	0	19.070494	-9.455911
+pt	said	h22-pt room	Valeu, pessoal!	1120	992	1152	1	21.483685	-10.332103
+pt	said	h22-pt room	Tchau, tchau, gente!	1280	1216	1312	1	20.558716	-10.608723
+pt	said	h22-pt soft	Obrigado.	928	800	928	1	16.146942	-14.336724
+pt	said	h22-pt soft	Obrigada, obrigada.	1600	1504	1632	1	16.032833	-14.447182
+pt	said	h22-pt soft	Ah, obrigado.	1056	1024	1120	1	16.235077	-15.56767
+pt	said	h22-pt soft	Obrigado a todos.	1344	1248	1344	1	15.444676	-12.055874
+pt	said	h22-pt soft	Obrigado, mãe.	1216	1152	1216	1	18.98705	-14.195271
+pt	said	h22-pt soft	Valeu pessoal!	1088	1088	1120	1	23.308058	-14.270191
+pt	said	h22-pt soft	Tchau, tchau, gente!	1248	1184	1248	1	21.491581	-15.916044
+pt	said	h22-pt soft	Obrigado.	832	768	832	1	20.06835	-12.081056
+pt	said	h22-pt soft	Obrigada, obrigadas.	1472	1408	1504	1	17.64754	-10.177198
+pt	said	h22-pt soft	Ah, obrigado.	1024	992	1056	1	13.575808	-12.634364
+pt	said	h22-pt soft	Obrigado a todos.	1216	1184	1280	1	13.218828	-8.259623
+pt	said	h22-pt soft	Obrigado, mãe.	1088	1024	1120	1	15.556612	-8.850225
+pt	said	h22-pt soft	Valeu, pessoal!	1056	1056	1088	1	14.729927	-11.637615
+en	said	h22-en clean	Thank you.	768	704	768	1	49.151672	-14.3349495
+en	said	h22-en clean	Thanks, thanks.	1088	992	1088	1	47.18018	-15.199091
+en	said	h22-en clean	Oh, thanks.	1056	960	1056	0	52.055553	-16.63712
+en	said	h22-en clean	Wells, thank you.	1120	1120	1120	1	45.563694	-16.065403
+en	said	h22-en clean	Thank you, everybody.	1568	1504	1632	1	49.957333	-14.764812
+en	said	h22-en clean	Bye bye, darling.	1376	1280	1440	1	52.676674	-16.282145
+en	said	h22-en clean	Thank you, thank you sir.	1568	1504	1568	1	45.580956	-15.143093
+en	said	h22-en clean	Thank you.	576	576	576	1	49.379303	-10.5500965
+en	said	h22-en clean	Thanks, thanks.	896	864	896	0	46.62095	-12.866066
+en	said	h22-en clean	Oh, thanks.	864	800	864	1	43.980106	-12.737137
+en	said	h22-en clean	Well, thank you.	864	800	896	1	48.04892	-11.96599
+en	said	h22-en clean	Thank you, everybody.	1248	1184	1248	1	51.722744	-12.400873
+en	said	h22-en clean	Bye bye, darling.	1056	928	1088	1	50.713264	-13.696045
+en	said	h22-en clean	Thank you, thank you, sir.	1312	1216	1312	0	48.02124	-12.195162
+en	said	h22-en far-d-10r900p24	Thank you.	768	576	768	1	24.315027	-14.332633
+en	said	h22-en far-d-10r900p24	Thank you, everybody.	1568	1376	1600	1	12.360243	-15.420691
+en	said	h22-en far-d-10r900p24	Well, thank you.	928	768	992	1	23.861284	-9.948886
+en	said	h22-en far-d-10r900p30	Thanks and thanks.	992	864	1088	1	8.362349	-13.07323
+en	said	h22-en far-d-10r900p30	Bye bye, darling.	1216	0	1408	1	13.736952	-17.600649
+en	said	h22-en far-d-10r900p30	Thank you.	704	544	736	1	17.201057	-10.473267
+en	said	h22-en far-d-10r900p30	Thank you, everybody.	1184	0	1184	1	9.314233	-11.976339
+en	said	h22-en far-d-10r900p36	Thank you. Thank you, sir.	1664	1312	1664	1	9.148974	-16.08992
+en	said	h22-en far-d-10r900p36	Bye bye darling.	736	0	960	1	9.738523	-13.254167
+en	said	h22-en far-d-10r900p40	Well, thank you.	832	0	1120	1	6.827525	-13.104712
+en	said	h22-en far-d-10r900p40	Thank you. Thank you, sir.	1376	704	1376	1	7.824175	-12.741879
+en	said	h22-en far-d-4r600p24	Oh, thanks.	1024	576	1024	1	11.047509	-17.191471
+en	said	h22-en far-d-4r600p24	Thank you, thank you, sir.	1600	1248	1632	1	17.273338	-14.5687275
+en	said	h22-en far-d-4r600p24	Bye bye, darling.	928	672	928	1	14.121063	-14.213539
+en	said	h22-en far-d-4r600p30	Well, thank you.	1184	1056	1184	1	10.458488	-14.890383
+en	said	h22-en far-d-4r600p30	Oh, thanks.	896	448	896	1	6.0495768	-10.894869
+en	said	h22-en far-d-4r600p30	Thank you, thank you, sir.	1344	992	1344	1	11.056501	-13.196133
+en	said	h22-en far-d-4r600p36	Thank you.	736	704	768	1	7.814764	-14.452542
+en	said	h22-en far-d-4r600p36	Thank you, everybody.	1696	1568	1696	1	8.802099	-16.408607
+en	said	h22-en far-d-4r600p36	Well, thank you.	928	672	960	1	6.1158204	-13.628731
+en	said	h22-en far-d-4r600p40	Bye bye, darling.	1312	0	1376	1	1.7187738	-12.951741
+en	said	h22-en far-d-4r600p40	Thank you, everybody.	1184	864	1216	1	7.321256	-12.410203
+en	said	h22-en far-d-6r300p24	Well, thank you.	1152	864	1152	1	16.625816	-13.377365
+en	said	h22-en far-d-6r300p24	Oh, thanks.	896	640	928	1	8.62213	-11.512027
+en	said	h22-en far-d-6r300p24	Thank you, thank you, sir.	1152	960	1344	1	16.74324	-11.610213
+en	said	h22-en far-d-6r300p30	Thank you.	768	608	832	1	13.6197195	-12.360245
+en	said	h22-en far-d-6r300p30	Thank you everybody.	1664	1568	1664	1	13.73856	-15.257987
+en	said	h22-en far-d-6r300p30	Well, thank you.	960	832	960	1	8.575826	-9.956349
+en	said	h22-en far-d-6r300p36	Thanks and thanks.	1056	928	1088	1	6.104857	-13.862704
+en	said	h22-en far-d-6r300p36	Bye bye, darling.	1248	512	1440	1	1.6857214	-15.292697
+en	said	h22-en far-d-6r300p36	Thank you.	640	544	672	1	5.3520746	-11.076995
+en	said	h22-en far-d-6r300p36	Thank you, everybody.	1248	1120	1248	1	11.489656	-10.613291
+en	said	h22-en far-d-6r300p40	Oh, thanks.	960	352	992	1	2.1217031	-11.27386
+en	said	h22-en far-d-6r300p40	Thank you. Thank you, sir.	1600	1376	1600	1	2.575819	-12.7737465
+en	said	h22-en far-d-6r300p40	Thanks, thanks.	928	800	928	1	7.5098963	-12.8725195
+en	said	h22-en far-d-6r300p40	Bye bye, darling.	768	384	896	1	2.6337276	-11.972984
+en	said	h22-en far-d-8r700p24	Thanks and thanks.	1056	736	1088	1	19.80864	-13.25342
+en	said	h22-en far-d-8r700p24	Bye bye, darling.	1408	704	1408	1	23.697811	-15.507082
+en	said	h22-en far-d-8r700p24	Thank you.	704	608	704	1	11.837819	-11.046218
+en	said	h22-en far-d-8r700p24	Thank you, everybody.	1184	896	1216	1	19.234457	-12.765989
+en	said	h22-en far-d-8r700p30	Oh, thanks.	992	480	1024	1	15.053913	-16.212791
+en	said	h22-en far-d-8r700p30	Thank you. Thank you, sir.	1632	1472	1632	1	4.963038	-15.778854
+en	said	h22-en far-d-8r700p30	Bye bye, darling.	864	320	1024	1	16.9147	-14.884285
+en	said	h22-en far-d-8r700p36	Well, thank you.	1152	928	1184	1	1.4366398	-15.174804
+en	said	h22-en far-d-8r700p36	Thank you. Thank you, sir.	640	0	1312	1	1.5751209	-11.183321
+en	said	h22-en far-d-8r700p40	Thank you, everybody.	1632	1248	1664	1	2.94979	-15.482692
+en	said	h22-en far-d0r500p24	Well, thank you.	1152	1088	1152	1	20.37959	-15.465719
+en	said	h22-en far-d0r500p24	Thank you, thank you, sir.	1344	1152	1344	1	20.588373	-12.151822
+en	said	h22-en far-d0r500p30	Thank you.	800	704	832	1	16.256924	-13.418724
+en	said	h22-en far-d0r500p30	Thank you, everybody.	1632	1568	1632	1	6.6308403	-14.460253
+en	said	h22-en far-d0r500p30	Well, thank you.	960	896	960	1	13.966776	-10.996826
+en	said	h22-en far-d0r500p36	Thanks, thanks.	1024	864	1056	1	1.8189383	-13.58944
+en	said	h22-en far-d0r500p36	Bye bye, darling.	1408	1152	1440	1	7.30776	-15.031578
+en	said	h22-en far-d0r500p36	Thank you.	640	544	672	1	8.889417	-10.805756
+en	said	h22-en far-d0r500p36	Thank you, everybody.	1184	768	1184	1	3.000578	-10.940127
+en	said	h22-en far-d0r500p40	Oh, thanks.	992	448	992	1	4.1710334	-14.919895
+en	said	h22-en far-d0r500p40	Thank you. Thank you, sir.	1632	1536	1632	1	3.9246788	-12.965176
+en	said	h22-en far-d0r500p40	Bye bye, darling.	928	672	928	1	4.043278	-11.170057
+en	said	h22-en far-d3r400p24	Thank you.	800	704	800	1	7.7649918	-14.468932
+en	said	h22-en far-d3r400p24	Thank you, everybody.	1664	1600	1664	1	14.089503	-15.849989
+en	said	h22-en far-d3r400p24	Well, thank you.	928	832	928	1	9.331704	-12.332626
+en	said	h22-en far-d3r400p30	Thanks and thanks.	1088	960	1088	1	8.748165	-14.478917
+en	said	h22-en far-d3r400p30	Bye bye, darling.	1440	1280	1440	1	14.729454	-15.788745
+en	said	h22-en far-d3r400p30	Thank you.	640	480	640	1	5.406902	-10.063595
+en	said	h22-en far-d3r400p30	Thank you, everybody.	1280	992	1280	1	9.839863	-12.450283
+en	said	h22-en far-d3r400p36	Oh, thanks.	1024	832	1024	1	8.823897	-15.867428
+en	said	h22-en far-d3r400p36	Thank you. Thank you, sir.	1664	1216	1664	1	1.1950817	-13.226205
+en	said	h22-en far-d3r400p36	Thanks, thanks.	896	736	896	1	7.2601466	-10.781397
+en	said	h22-en far-d3r400p36	Bye bye, darling.	1056	896	1056	1	9.58454	-12.610513
+en	said	h22-en far-d3r400p40	Well, thank you.	1120	736	1120	1	0.776186	-11.797873
+en	said	h22-en far-d3r400p40	Oh, thanks.	896	576	928	1	3.1079488	-11.024578
+en	said	h22-en far-d3r400p40	Thank you, thank you, sir.	1152	0	1408	1	0.956542	-9.166569
+en	said	h22-en far8-n58	Thank you.	768	608	800	1	9.045599	-15.57625
+en	said	h22-en far8-n58	Oh, thanks.	1024	384	1024	1	8.335596	-16.51866
+en	said	h22-en far8-n58	Well, thank you.	1152	576	1184	1	5.4557514	-14.145203
+en	said	h22-en far8-n58	Thank you, everybody.	1600	1472	1632	1	8.741952	-15.51437
+en	said	h22-en far8-n58	Bye bye, darling.	1280	512	1440	1	7.5953665	-17.186668
+en	said	h22-en far8-n58	Thank you. Thank you, sir.	1600	1440	1632	1	6.827574	-13.731289
+en	said	h22-en far8-n58	Thank you.	736	512	736	1	8.563829	-10.243487
+en	said	h22-en far8-n58	Thanks, thanks.	896	768	928	1	7.35551	-12.615398
+en	said	h22-en far8-n58	Well, thank you.	864	320	864	1	7.011242	-11.888506
+en	said	h22-en far8-n58	Thank you, everybody.	576	0	1184	1	10.043954	-12.251883
+en	said	h22-en far8-n58	Bye bye, darling.	960	416	992	1	9.505253	-13.536954
+en	said	h22-en far8-n58	Thank you, thank you, sir.	1344	320	1376	1	8.609337	-11.30891
+en	said	h22-en far8-n63	Oh, thanks.	992	736	1024	1	14.298543	-14.865534
+en	said	h22-en far8-n63	Well, thank you.	1216	1088	1248	1	9.984278	-16.047419
+en	said	h22-en far8-n63	Thank you, everybody.	1568	768	1600	1	12.249386	-14.339666
+en	said	h22-en far8-n63	Bye bye, darling.	1248	416	1408	1	15.464966	-14.791523
+en	said	h22-en far8-n63	Thank you, thank you, sir.	1664	1280	1664	1	10.125366	-16.071873
+en	said	h22-en far8-n63	Thank you.	672	512	704	1	12.96859	-11.350678
+en	said	h22-en far8-n63	Thank you, everybody.	1152	1056	1216	1	13.370664	-13.547745
+en	said	h22-en far8-n63	Thank you, thank you, sir.	1280	384	1376	1	13.017052	-13.49806
+en	said	h22-en far8-n68	Thanks and thanks.	1056	928	1088	1	16.734074	-16.530499
+en	said	h22-en far8-n68	Oh thanks.	992	448	1024	1	17.55493	-18.030884
+en	said	h22-en far8-n68	Well, thank you.	1184	736	1216	1	14.569323	-15.923578
+en	said	h22-en far8-n68	Thank you, everybody.	1664	1536	1664	1	15.583954	-17.118164
+en	said	h22-en far8-n68	Bye bye, darling.	1376	448	1408	1	18.947208	-16.94414
+en	said	h22-en far8-n68	Thank you, thank you, sir.	1664	1248	1664	1	17.584919	-13.179556
+en	said	h22-en far8-n68	Thanks, thanks.	928	704	928	1	18.822235	-12.498667
+en	said	h22-en far8-n68	Well, thank you.	960	800	960	1	19.824602	-10.451111
+en	said	h22-en far8-n68	Thank you, everybody.	1248	768	1312	1	19.06863	-12.541995
+en	said	h22-en far8-n68	Bye bye, darling.	960	0	1024	1	20.236917	-13.528508
+en	said	h22-en far8-n68	Thank you, thank you, sir.	1344	1216	1376	1	17.543606	-12.651592
+en	said	h22-en lvl24	Thank you.	768	704	768	1	36.02098	-14.335775
+en	said	h22-en lvl24	Thanks, thanks.	1088	992	1088	1	34.197517	-15.193296
+en	said	h22-en lvl24	Oh, thanks.	1056	736	1056	1	39.08857	-16.601755
+en	said	h22-en lvl24	Wells, thank you.	1120	1120	1120	1	32.241764	-16.064629
+en	said	h22-en lvl24	Thank you, everybody.	1568	1504	1632	1	36.974842	-14.766714
+en	said	h22-en lvl24	Bye bye, darling.	1376	1280	1440	1	39.833546	-16.280834
+en	said	h22-en lvl24	Thank you, thank you sir.	1568	1504	1568	1	32.187973	-15.140494
+en	said	h22-en lvl24	Thank you.	576	576	576	1	36.317055	-10.551562
+en	said	h22-en lvl24	Thanks, thanks.	896	832	896	1	33.34423	-12.865768
+en	said	h22-en lvl24	Oh, thanks.	864	640	864	1	30.917534	-12.830348
+en	said	h22-en lvl24	Well, thank you.	864	800	896	1	35.062622	-11.954239
+en	said	h22-en lvl24	Thank you, everybody.	1248	1184	1248	1	38.55648	-12.400141
+en	said	h22-en lvl24	Bye bye, darling.	960	928	1088	1	37.44853	-13.870191
+en	said	h22-en lvl24	Thank you, thank you, sir.	1312	1216	1312	1	34.858444	-12.19478
+en	said	h22-en lvl30	Thank you.	768	704	768	1	29.98326	-14.337715
+en	said	h22-en lvl30	Thanks, thanks.	1056	992	1088	1	28.113209	-15.192711
+en	said	h22-en lvl30	Oh, thanks.	1056	736	1056	1	33.21422	-16.57833
+en	said	h22-en lvl30	Wells, thank you.	1120	1120	1120	1	26.56837	-16.06743
+en	said	h22-en lvl30	Thank you, everybody.	1568	1504	1632	1	30.866789	-14.759507
+en	said	h22-en lvl30	Bye bye, darling.	1376	1280	1440	1	33.914467	-16.280859
+en	said	h22-en lvl30	Thank you, thank you sir.	1568	1472	1568	1	26.334497	-15.145643
+en	said	h22-en lvl30	Thank you.	576	576	576	1	30.360767	-10.546606
+en	said	h22-en lvl30	Thanks, thanks.	896	832	896	1	27.473942	-12.864119
+en	said	h22-en lvl30	Oh, thanks.	832	640	864	1	24.949436	-12.929951
+en	said	h22-en lvl30	Well, thank you.	864	800	896	1	28.826225	-11.949662
+en	said	h22-en lvl30	Thank you, everybody.	1248	1184	1248	1	32.402927	-12.400302
+en	said	h22-en lvl30	Bye bye, darling.	960	928	1088	1	31.432175	-13.868324
+en	said	h22-en lvl30	Thank you, thank you, sir.	1312	1216	1312	1	28.91646	-12.193249
+en	said	h22-en lvl36	Thank you.	768	704	768	1	24.07535	-14.335196
+en	said	h22-en lvl36	Thanks, thanks.	1088	960	1088	1	22.038534	-15.176534
+en	said	h22-en lvl36	Oh, thanks.	1024	736	1056	1	26.950678	-16.558352
+en	said	h22-en lvl36	Wells, thank you.	1120	1120	1120	1	20.705067	-16.065245
+en	said	h22-en lvl36	Thank you, everybody.	1568	1536	1632	1	25.102045	-14.758072
+en	said	h22-en lvl36	Bye bye, darling.	1376	1280	1440	1	27.502945	-16.281628
+en	said	h22-en lvl36	Thank you, thank you sir.	1568	1472	1568	1	20.469393	-15.139887
+en	said	h22-en lvl36	Thank you.	576	576	576	1	24.568531	-10.539591
+en	said	h22-en lvl36	Thanks, thanks.	896	832	896	1	21.635698	-12.86508
+en	said	h22-en lvl36	Oh, thanks.	832	640	864	1	19.012268	-12.970869
+en	said	h22-en lvl36	Well, thank you.	864	800	896	1	22.83235	-11.959677
+en	said	h22-en lvl36	Thank you, everybody.	1248	1184	1248	1	26.75881	-12.394909
+en	said	h22-en lvl36	Bye bye, darling.	960	896	1056	1	25.323107	-13.835172
+en	said	h22-en lvl36	Thank you, thank you, sir.	1312	1216	1312	1	22.900547	-12.194524
+en	said	h22-en lvl40	Thank you.	768	736	768	1	20.017996	-14.311813
+en	said	h22-en lvl40	Thanks, thanks.	1088	992	1088	1	18.107906	-15.208118
+en	said	h22-en lvl40	Oh, thanks.	1024	736	1056	1	22.857466	-16.55957
+en	said	h22-en lvl40	Wells, thank you.	1120	1120	1120	1	16.699966	-16.043865
+en	said	h22-en lvl40	Thank you, everybody.	1568	1536	1664	1	21.13634	-14.770378
+en	said	h22-en lvl40	Bye bye, darling.	1440	1280	1440	1	23.80158	-16.278002
+en	said	h22-en lvl40	Thank you, thank you sir.	1536	1440	1600	1	16.617073	-15.131179
+en	said	h22-en lvl40	Thank you.	576	576	608	1	20.397186	-10.54942
+en	said	h22-en lvl40	Thanks, thanks.	896	832	896	1	17.355427	-12.870953
+en	said	h22-en lvl40	Oh, thanks.	832	608	864	1	15.04223	-12.99
+en	said	h22-en lvl40	Well, thank you.	864	800	896	1	18.716404	-11.952572
+en	said	h22-en lvl40	Thank you, everybody.	1248	1184	1248	1	22.367842	-12.398896
+en	said	h22-en lvl40	Bye bye, darling.	960	896	1056	1	21.591137	-13.7734995
+en	said	h22-en lvl40	Thank you, thank you, sir.	1312	1216	1312	1	18.80316	-12.189106
+en	made	h22-en muffled-p24	Thank you, everybody.	1632	480	1632	1	0.13666534	-38.777225
+en	made	h22-en muffled-p24	Thank you. Thank you, sir.	1600	992	1600	1	-0.13692856	-36.88392
+en	made	h22-en muffled-p24	Thank you everybody.	544	0	1184	1	0.3203144	-41.373554
+en	made	h22-en muffled-p30	Thank you everybody.	1600	0	1632	1	0.0029850006	-36.765625
+en	made	h22-en muffled-p36	Thank you, everybody.	960	0	1280	1	0.092134476	-29.702986
+en	made	h22-en muffledhiss	Thank you everybody.	1600	416	1632	1	0.10770416	-35.04591
+en	made	h22-en muffledhiss	Thank you. Thank you, sir.	1600	480	1632	1	-0.18962955	-33.217014
+en	made	h22-en muffledhiss	Thank you everybody.	1280	352	1280	1	-0.047959328	-33.56547
+en	made	h22-en muffledloud	Thank you everybody.	1600	448	1632	1	-0.25294685	-37.17739
+en	made	h22-en muffledloud	Thank you, everybody.	1184	288	1248	1	0.10186291	-35.61555
+en	said	h22-en music20	Thank you.	768	736	800	0	13.476097	-14.2291975
+en	said	h22-en music20	Thanks, thanks.	1088	992	1120	0	10.916144	-15.242483
+en	said	h22-en music20	Oh, thanks.	1024	704	1024	0	35.449852	-16.664408
+en	said	h22-en music20	Well, thank you.	1152	1120	1760	0	12.107699	-15.978466
+en	said	h22-en music20	Thank you, everybody.	1664	1568	2368	0	39.52575	-14.867078
+en	said	h22-en music20	Bye bye, darling.	1408	1312	1472	0	103.17108	-16.297394
+en	said	h22-en music20	Thank you, thank you, sir.	1632	1504	1632	0	15.156739	-15.107156
+en	said	h22-en music20	Thank you.	576	576	704	0	11.91668	-10.547125
+en	said	h22-en music20	Thanks, thanks.	928	864	928	0	87.13595	-12.924485
+en	said	h22-en music20	Oh, thanks.	800	768	800	0	97.600914	-12.734374
+en	said	h22-en music20	Well, thank you.	896	832	928	0	12.6223135	-12.004399
+en	said	h22-en music20	Thank you, everybody.	1248	1216	1344	0	11.933525	-12.375937
+en	said	h22-en music20	Bye bye, darling.	1056	896	1056	0	39.071632	-13.72481
+en	said	h22-en music20	Thank you, thank you, sir.	1312	1248	1312	0	16.51177	-12.268961
+en	said	h22-en noisy	Thank you.	768	704	768	0	2.0709767	-13.261661
+en	said	h22-en noisy	Thanks and thanks.	1088	928	1120	0	1.6192029	-13.541494
+en	said	h22-en noisy	Oh, thanks.	1024	512	1024	0	2.7665086	-14.82272
+en	said	h22-en noisy	Wells, thank you.	1120	1056	1184	0	1.561105	-14.405765
+en	said	h22-en noisy	Thank you, everybody.	1664	1536	1664	0	2.3168175	-13.291676
+en	said	h22-en noisy	Bye bye, darling.	1408	1216	1408	0	2.3401546	-14.392014
+en	said	h22-en noisy	Thank you, thank you, sir.	1568	1472	1600	0	1.3540572	-13.682083
+en	said	h22-en noisy	Thank you.	640	544	640	0	2.154568	-9.968613
+en	said	h22-en noisy	Thanks, thanks.	928	832	928	0	1.3301932	-11.877475
+en	said	h22-en noisy	Oh, thanks.	864	640	896	0	0.84186864	-11.907206
+en	said	h22-en noisy	Wells, thank you.	960	864	960	0	1.3605832	-11.154474
+en	said	h22-en noisy	Thank you, everybody.	1280	1152	1312	0	2.4351954	-11.586405
+en	said	h22-en noisy	Bye bye, darling.	1088	832	1088	0	3.9247897	-12.42868
+en	said	h22-en noisy	Thank you, thank you, sir.	1344	1216	1344	0	1.3442591	-11.278389
+en	said	h22-en room	Thanks and thanks.	1120	960	1120	1	21.133713	-14.028286
+en	said	h22-en room	Oh, thanks.	1056	800	1056	1	20.334148	-15.830835
+en	said	h22-en room	Well, thank you.	1120	768	1152	0	20.592615	-14.320541
+en	said	h22-en room	Thank you, everybody.	1600	1504	1664	0	20.18473	-17.547047
+en	said	h22-en room	Bye bye, darling.	1408	1056	1440	0	20.974224	-15.124632
+en	said	h22-en room	Thank you, thank you, sir.	1632	1472	1632	1	19.647272	-14.63852
+en	said	h22-en room	Thank you.	672	448	672	1	22.716331	-10.350589
+en	said	h22-en room	Well, thank you.	960	832	960	1	22.414385	-10.024657
+en	said	h22-en room	Thank you, everybody.	1184	800	1184	1	23.21203	-12.661926
+en	said	h22-en room	Bye bye, darling.	992	704	992	1	23.345064	-12.475047
+en	said	h22-en room	Thank you, thank you, sir.	1312	1216	1344	1	22.839428	-13.999795
+en	said	h22-en soft	Thank you.	768	704	768	1	21.545002	-15.875301
+en	said	h22-en soft	Thanks, thanks.	1088	992	1088	1	19.157473	-17.46855
+en	said	h22-en soft	Oh, thanks.	1056	704	1056	1	24.581957	-18.519638
+en	said	h22-en soft	Well, thank you.	1120	1088	1152	1	20.200336	-17.860796
+en	said	h22-en soft	Thank you everybody.	1568	1504	1632	1	22.16869	-16.582281
+en	said	h22-en soft	Bye bye, darling.	1408	1248	1440	1	25.347057	-18.790436
+en	said	h22-en soft	Thank you, thank you sir.	1536	1376	1568	1	18.954233	-17.053062
+en	said	h22-en soft	Thank you.	576	576	576	1	24.07693	-13.25469
+en	said	h22-en soft	Thanks, thanks.	896	768	896	1	21.220428	-15.367968
+en	said	h22-en soft	Oh, thanks.	672	608	864	1	23.32492	-14.221934
+en	said	h22-en soft	Well, thank you.	864	800	896	1	20.473927	-13.676058
+en	said	h22-en soft	Thank you, everybody.	1248	1088	1248	1	24.265068	-14.591959
+en	said	h22-en soft	Bye bye, darling.	1024	896	1056	1	28.468887	-15.370268
+en	said	h22-en soft	Thank you, thank you, sir.	1312	1216	1312	1	18.097591	-14.891628
+es	said	h22-es clean	Gracias.	736	672	736	1	48.54531	-12.711451
+es	said	h22-es clean	Gracias, gracias.	1216	1152	1216	1	47.142574	-13.236799
+es	said	h22-es clean	Ay, gracias.	992	928	992	1	49.04918	-13.581711
+es	said	h22-es clean	Adiós a todos.	1184	1120	1184	1	45.349335	-11.285408
+es	said	h22-es clean	Gracias, señora.	1184	1120	1184	1	44.949352	-10.836154
+es	said	h22-es clean	Muchas gracias, amigos.	1664	1600	1696	1	41.7023	-11.242932
+es	said	h22-es clean	Adiós, adiós, chicos.	1440	1408	1440	1	46.94701	-14.85738
+es	said	h22-es clean	Gracias.	704	672	704	1	52.04717	-7.633458
+es	said	h22-es clean	Gracias, gracias.	1248	1216	1248	1	44.19803	-8.606602
+es	said	h22-es clean	Ay, gracias.	928	896	928	1	50.57238	-8.880862
+es	said	h22-es clean	Adiós a todos.	1056	992	1056	1	38.574062	-8.746937
+es	said	h22-es clean	Gracias, señora.	1152	1120	1152	1	43.399086	-5.49862
+es	said	h22-es clean	Muchas gracias, amigos.	1600	1536	1600	1	36.288723	-8.246096
+es	said	h22-es clean	Adiós, adiós, chicos.	1344	1280	1344	1	38.580467	-10.126385
+es	said	h22-es far-d-10r900p24	Ay, gracias.	1088	864	1088	1	17.866154	-12.498419
+es	said	h22-es far-d-10r900p24	Adiós, adiós, chicos.	1504	1280	1536	1	22.353355	-15.077592
+es	said	h22-es far-d-10r900p24	Gracias, gracias.	1312	1184	1312	1	14.429566	-10.346346
+es	said	h22-es far-d-10r900p24	Muchas gracias, amigos.	1632	1312	1632	1	21.440454	-7.0570946
+es	said	h22-es far-d-10r900p30	Adiós a todos.	1248	1152	1248	1	16.561705	-12.511659
+es	said	h22-es far-d-10r900p30	Ay, gracias.	992	576	1024	1	15.924614	-8.203384
+es	said	h22-es far-d-10r900p30	Adiós, adiós, chicos.	1408	1120	1408	1	19.030142	-11.361763
+es	said	h22-es far-d-10r900p36	Gracias.	864	704	864	1	10.799112	-12.4394455
+es	said	h22-es far-d-10r900p36	Gracias, señora.	1120	416	1152	1	3.4599705	-9.9063015
+es	said	h22-es far-d-10r900p36	Adiós a todos.	960	0	1120	1	10.583813	-9.920501
+es	said	h22-es far-d-10r900p40	Muchas gracias, amigos.	1664	512	1664	1	4.376442	-11.145583
+es	said	h22-es far-d-4r600p24	Gracias.	864	736	864	1	16.446808	-12.084212
+es	said	h22-es far-d-4r600p24	Gracias, señora.	1248	1184	1248	1	19.66673	-11.560411
+es	said	h22-es far-d-4r600p24	Adiós a todos.	1120	864	1120	1	17.018698	-9.051713
+es	said	h22-es far-d-4r600p30	Gracias, gracias.	1280	1216	1280	1	14.93863	-12.968462
+es	said	h22-es far-d-4r600p30	Muchas gracias, amigos.	1696	1632	1728	1	6.356913	-10.177914
+es	said	h22-es far-d-4r600p30	Gracias.	768	640	800	1	14.349537	-7.244385
+es	said	h22-es far-d-4r600p30	Gracias, señora.	1248	1152	1248	1	14.073684	-7.1637707
+es	said	h22-es far-d-4r600p36	Ay, gracias.	1056	800	1056	1	2.5714774	-12.491159
+es	said	h22-es far-d-4r600p36	Adiós, adiós, chicos.	1472	1248	1472	1	5.836128	-13.048848
+es	said	h22-es far-d-4r600p36	Gracias, gracias.	1312	1216	1344	1	10.792821	-7.7628903
+es	said	h22-es far-d-4r600p36	Muchas gracias, amigos.	1312	0	1536	1	3.9821682	-8.276636
+es	said	h22-es far-d-4r600p40	Adiós a todos.	1216	800	1216	1	3.4800482	-10.99748
+es	said	h22-es far-d-4r600p40	Ay, gracias.	864	736	896	1	2.926394	-8.226458
+es	said	h22-es far-d-4r600p40	Adiós, adiós, chicos.	960	352	1376	1	2.3201418	-10.211689
+es	said	h22-es far-d-6r300p24	Gracias, gracias.	1248	1152	1248	1	18.64841	-12.470869
+es	said	h22-es far-d-6r300p24	Muchas gracias, amigos.	1696	1632	1728	1	8.188741	-10.710287
+es	said	h22-es far-d-6r300p24	Gracias.	768	704	768	1	12.8410015	-6.6215253
+es	said	h22-es far-d-6r300p24	Gracias, señora.	1216	1152	1216	1	17.350542	-4.39331
+es	said	h22-es far-d-6r300p30	Ay, gracias.	1024	864	1056	1	4.6501894	-12.78737
+es	said	h22-es far-d-6r300p30	Adiós, adiós, chicos.	1504	1408	1536	1	10.001174	-14.600291
+es	said	h22-es far-d-6r300p30	Gracias, gracias.	1312	1216	1312	1	14.460313	-9.819763
+es	said	h22-es far-d-6r300p30	Muchas gracias, amigos.	1632	1504	1632	1	6.1155987	-8.876027
+es	said	h22-es far-d-6r300p36	Adiós a todos.	1216	1056	1248	1	5.3161535	-12.672318
+es	said	h22-es far-d-6r300p36	Ay, gracias.	832	672	896	1	3.4880757	-7.420693
+es	said	h22-es far-d-6r300p36	Adiós, adiós, chicos.	1376	1152	1376	1	5.116694	-9.422065
+es	said	h22-es far-d-6r300p40	Gracias, señora.	1248	1120	1248	1	3.3522897	-10.406671
+es	said	h22-es far-d-6r300p40	Adiós a todos.	1088	704	1088	1	1.450202	-8.279543
+es	said	h22-es far-d-8r700p24	Adiós a todos.	1216	1152	1248	1	10.873449	-12.077903
+es	said	h22-es far-d-8r700p24	Ay, gracias.	992	448	992	1	26.128788	-8.335564
+es	said	h22-es far-d-8r700p30	Gracias, señora.	1280	1120	1280	1	11.979421	-10.576313
+es	said	h22-es far-d-8r700p30	Adiós a todos.	1024	800	1088	1	7.49777	-10.464645
+es	said	h22-es far-d-8r700p36	Gracias, gracias.	1312	1184	1312	1	7.7719016	-11.224832
+es	said	h22-es far-d-8r700p36	Muchas gracias, amigos.	1696	1632	1728	1	8.838582	-11.119465
+es	said	h22-es far-d-8r700p36	Gracias, señora.	1216	544	1248	1	5.9190097	-4.5174036
+es	said	h22-es far-d-8r700p40	Ay, gracias.	960	352	1056	1	5.011222	-12.066823
+es	said	h22-es far-d-8r700p40	Adiós, adiós, chicos.	736	0	1216	1	1.9880743	-10.9383545
+es	said	h22-es far-d-8r700p40	Muchas gracias, amigos.	1536	928	1568	1	9.869478	-7.804603
+es	said	h22-es far-d0r500p24	Gracias, gracias.	1280	1184	1280	1	8.019848	-13.278225
+es	said	h22-es far-d0r500p24	Muchas gracias, amigos.	1728	1632	1728	1	13.508067	-11.572388
+es	said	h22-es far-d0r500p24	Gracias.	800	704	800	1	22.775738	-6.8357944
+es	said	h22-es far-d0r500p24	Gracias, señora.	1216	1120	1216	1	7.860222	-5.6591506
+es	said	h22-es far-d0r500p30	Ay, gracias.	1056	896	1088	1	10.7616	-13.8883
+es	said	h22-es far-d0r500p30	Adiós, adiós, chicos.	1504	1312	1536	1	13.301752	-14.547347
+es	said	h22-es far-d0r500p30	Gracias, gracias.	1312	1152	1312	1	5.1832933	-8.348454
+es	said	h22-es far-d0r500p30	Muchas gracias, amigos.	1600	1504	1632	1	9.651175	-7.699192
+es	said	h22-es far-d0r500p36	Adiós a todos.	1216	1152	1248	1	7.6542864	-11.798343
+es	said	h22-es far-d0r500p36	Ay, gracias.	960	832	960	1	7.3117237	-8.276411
+es	said	h22-es far-d0r500p36	Adiós, adiós, chicos.	1376	1152	1376	1	10.252901	-11.001923
+es	said	h22-es far-d0r500p40	Gracias.	768	704	768	1	5.689637	-12.751093
+es	said	h22-es far-d0r500p40	Gracias, señora.	1056	416	1120	1	0.013297081	-8.799831
+es	said	h22-es far-d0r500p40	Adiós a todos.	928	864	960	1	3.869629	-11.539057
+es	said	h22-es far-d3r400p24	Ay, gracias.	1056	992	1056	1	17.176723	-13.196097
+es	said	h22-es far-d3r400p24	Adiós, adiós, chicos.	1504	1440	1504	1	8.686458	-14.866171
+es	said	h22-es far-d3r400p24	Gracias, gracias.	1280	1248	1312	1	15.120756	-8.927755
+es	said	h22-es far-d3r400p24	Muchas gracias, amigos.	1600	1536	1600	1	17.57928	-8.943192
+es	said	h22-es far-d3r400p30	Adiós a todos.	1184	1120	1216	1	2.8238149	-11.449215
+es	said	h22-es far-d3r400p30	Ay, gracias.	960	832	960	1	16.498415	-8.673552
+es	said	h22-es far-d3r400p30	Adiós, adiós, chicos.	1344	1120	1344	1	3.4743567	-10.319967
+es	said	h22-es far-d3r400p36	Gracias.	704	544	768	1	1.5551815	-10.430802
+es	said	h22-es far-d3r400p36	Gracias, señora.	1216	1120	1216	1	2.9823198	-10.673075
+es	said	h22-es far-d3r400p36	Adiós a todos.	928	608	1120	1	0.60230064	-8.469177
+es	said	h22-es far-d3r400p40	Gracias, gracias.	1248	1024	1280	1	1.0777826	-11.123353
+es	said	h22-es far-d3r400p40	Muchas gracias, amigos.	1696	1600	1728	1	2.0257578	-10.633365
+es	said	h22-es far-d3r400p40	Gracias.	672	512	736	1	1.2507391	-6.978703
+es	said	h22-es far-d3r400p40	Gracias, señora.	1248	1056	1248	1	1.5725756	-5.5763197
+es	said	h22-es far8-n58	Gracias.	832	704	864	1	6.8865156	-13.69891
+es	said	h22-es far8-n58	¡Ay, gracias!	1120	864	1120	1	9.9149685	-13.565254
+es	said	h22-es far8-n58	Adiós a todos.	1184	896	1248	1	8.910268	-13.255567
+es	said	h22-es far8-n58	Gracias, señora.	1248	1152	1280	1	8.107433	-12.315474
+es	said	h22-es far8-n58	Muchas gracias amigos.	1696	1248	1696	1	7.132207	-9.20677
+es	said	h22-es far8-n58	Adiós, adiós, chicos.	1504	1248	1536	1	8.639714	-13.998157
+es	said	h22-es far8-n58	Gracias.	704	576	768	1	10.453032	-9.391061
+es	said	h22-es far8-n58	Gracias, gracias.	1280	1152	1344	1	9.342028	-9.437617
+es	said	h22-es far8-n58	Adiós a todos.	1088	800	1120	1	9.712829	-9.294573
+es	said	h22-es far8-n58	Gracias, señora.	1280	1152	1280	1	6.509017	-5.645708
+es	said	h22-es far8-n58	Muchas gracias, amigos.	1632	1344	1664	1	7.4935236	-7.595907
+es	said	h22-es far8-n58	Adiós, adiós, chicos.	1408	736	1408	1	8.53745	-10.59725
+es	said	h22-es far8-n63	Gracias.	832	704	832	1	10.704294	-13.439985
+es	said	h22-es far8-n63	Gracias, gracias.	1312	1184	1312	1	11.808283	-12.063293
+es	said	h22-es far8-n63	Ay, gracias.	1088	672	1088	1	11.597083	-12.432564
+es	said	h22-es far8-n63	Adiós a todos.	1280	1056	1312	1	10.905214	-11.849133
+es	said	h22-es far8-n63	Gracias, señora.	1248	1120	1248	1	12.785423	-12.538156
+es	said	h22-es far8-n63	Muchas gracias amigos.	1728	1600	1728	1	11.943093	-11.175227
+es	said	h22-es far8-n63	Adiós, adiós, chicos.	1536	1440	1536	1	11.825508	-14.300243
+es	said	h22-es far8-n63	Gracias.	768	640	800	1	17.132397	-9.389499
+es	said	h22-es far8-n63	Gracias, gracias.	1344	1152	1344	1	15.893917	-8.015199
+es	said	h22-es far8-n63	Ay, gracias.	1024	256	1024	1	16.249443	-7.9027705
+es	said	h22-es far8-n63	Adiós a todos.	1120	1024	1152	1	15.260225	-8.7213745
+es	said	h22-es far8-n63	Gracias, señora.	1280	1184	1312	1	12.029069	-5.726142
+es	said	h22-es far8-n63	Muchas gracias, amigos.	1696	1536	1696	1	16.149954	-8.859139
+es	said	h22-es far8-n63	Adiós, adiós, chicos.	1280	672	1440	1	12.908796	-10.155701
+es	said	h22-es far8-n68	Gracias.	832	736	864	1	16.243456	-13.003192
+es	said	h22-es far8-n68	Gracias, gracias.	1280	1184	1312	1	15.040181	-11.910896
+es	said	h22-es far8-n68	Ay, gracias.	1120	928	1120	1	14.435504	-13.273554
+es	said	h22-es far8-n68	Adiós a todos.	1248	1152	1280	1	16.182938	-12.908802
+es	said	h22-es far8-n68	Gracias, señora.	1312	1184	1312	1	16.88856	-11.0654335
+es	said	h22-es far8-n68	Muchas gracias, amigos.	1728	1472	1728	1	14.684406	-10.948458
+es	said	h22-es far8-n68	Adiós, adiós, chicos.	1504	1280	1536	1	17.339281	-13.445366
+es	said	h22-es far8-n68	Gracias.	800	672	800	1	19.697727	-9.685046
+es	said	h22-es far8-n68	Gracias, gracias.	1312	1184	1344	1	17.012453	-9.75469
+es	said	h22-es far8-n68	Ay, gracias.	992	768	992	1	19.230637	-9.363418
+es	said	h22-es far8-n68	Adiós a todos.	1152	1024	1152	1	20.202938	-8.583449
+es	said	h22-es far8-n68	Gracias, señora.	1280	1120	1280	1	17.447136	-6.385057
+es	said	h22-es far8-n68	Muchas gracias, amigos.	1664	1504	1664	1	20.367208	-9.214119
+es	said	h22-es far8-n68	Adiós, adiós, chicos.	1184	800	1472	1	19.125664	-6.7902126
+es	said	h22-es lvl24	Gracias.	704	704	736	1	36.94895	-12.7047
+es	said	h22-es lvl24	Gracias, gracias.	1216	1152	1216	1	34.16707	-13.237564
+es	said	h22-es lvl24	Ay, gracias.	992	960	1024	1	35.962727	-13.581284
+es	said	h22-es lvl24	Adiós a todos.	1184	1120	1184	1	32.099415	-11.28292
+es	said	h22-es lvl24	Gracias, señora.	1184	1120	1184	1	32.07822	-10.834215
+es	said	h22-es lvl24	Muchas gracias, amigos.	1664	1632	1696	1	28.65794	-11.236275
+es	said	h22-es lvl24	Adiós, adiós, chicos.	1440	1408	1440	1	33.755394	-14.857445
+es	said	h22-es lvl24	Gracias.	704	672	704	1	39.018353	-7.624753
+es	said	h22-es lvl24	Gracias, gracias.	1248	1216	1248	1	30.836056	-8.607238
+es	said	h22-es lvl24	Ay, gracias.	928	896	928	1	37.5715	-8.882921
+es	said	h22-es lvl24	Adiós a todos.	1056	992	1056	1	25.259747	-8.790127
+es	said	h22-es lvl24	Gracias, señora.	1152	1120	1184	1	30.34361	-5.4981422
+es	said	h22-es lvl24	Muchas gracias, amigos.	1568	1504	1600	1	23.198792	-8.173886
+es	said	h22-es lvl24	Adiós, adiós, chicos.	1344	1280	1344	1	25.651455	-10.127298
+es	said	h22-es lvl30	Gracias.	704	704	768	1	30.945635	-12.701941
+es	said	h22-es lvl30	Gracias, gracias.	1216	1152	1216	1	27.905075	-13.236909
+es	said	h22-es lvl30	Ay, gracias.	992	960	1024	1	29.998308	-13.587172
+es	said	h22-es lvl30	Adiós a todos.	1184	1120	1184	1	26.307722	-11.280637
+es	said	h22-es lvl30	Gracias, señora.	1184	1152	1184	1	26.157501	-10.841795
+es	said	h22-es lvl30	Muchas gracias, amigos.	1696	1632	1696	1	22.880917	-11.172048
+es	said	h22-es lvl30	Adiós, adiós, chicos.	1440	1408	1472	1	27.627527	-14.850882
+es	said	h22-es lvl30	Gracias.	704	672	704	1	33.19622	-7.6269855
+es	said	h22-es lvl30	Gracias, gracias.	1280	1216	1280	1	25.0178	-8.60617
+es	said	h22-es lvl30	Ay, gracias.	960	896	960	1	31.440071	-8.884214
+es	said	h22-es lvl30	Adiós a todos.	1056	992	1056	1	19.18317	-8.770319
+es	said	h22-es lvl30	Gracias, señora.	1152	1120	1184	1	24.25695	-5.504339
+es	said	h22-es lvl30	Muchas gracias, amigos.	1600	1504	1632	1	17.254074	-8.155697
+es	said	h22-es lvl30	Adiós, adiós, chicos.	1344	1280	1376	1	19.852318	-10.120248
+es	said	h22-es lvl36	Gracias.	704	704	768	1	24.948456	-12.704825
+es	said	h22-es lvl36	Gracias, gracias.	1216	1152	1216	1	22.101799	-13.23864
+es	said	h22-es lvl36	Ay, gracias.	1024	960	1024	1	24.004446	-13.579084
+es	said	h22-es lvl36	Adiós a todos.	1152	1120	1184	1	20.068024	-11.276759
+es	said	h22-es lvl36	Gracias, señora.	1184	1152	1184	1	19.844263	-10.825106
+es	said	h22-es lvl36	Muchas gracias, amigos.	1696	1632	1696	1	17.051205	-11.198418
+es	said	h22-es lvl36	Adiós, adiós, chicos.	1472	1408	1472	1	21.611904	-14.855376
+es	said	h22-es lvl36	Gracias.	704	672	704	1	27.150272	-7.631654
+es	said	h22-es lvl36	Gracias, gracias.	1280	1216	1280	1	18.835245	-8.600616
+es	said	h22-es lvl36	Ay, gracias.	960	896	960	1	25.541693	-8.8768015
+es	said	h22-es lvl36	Adiós a todos.	1056	992	1056	1	13.681956	-8.760752
+es	said	h22-es lvl36	Gracias, señora.	1184	1120	1184	1	18.503887	-5.497494
+es	said	h22-es lvl36	Muchas gracias, amigos.	1568	1504	1632	1	11.782816	-8.197393
+es	said	h22-es lvl36	Adiós, adiós, chicos.	1344	1280	1376	1	13.559864	-10.125668
+es	said	h22-es lvl40	Gracias.	736	672	736	1	20.68063	-12.698629
+es	said	h22-es lvl40	Gracias, gracias.	1216	1152	1216	1	18.309374	-13.230132
+es	said	h22-es lvl40	Ay, gracias.	1024	960	1024	1	20.050795	-13.572575
+es	said	h22-es lvl40	Adiós a todos.	1184	1120	1184	1	15.572612	-11.262178
+es	said	h22-es lvl40	Gracias, señora.	1184	1152	1184	1	16.165525	-10.8462715
+es	said	h22-es lvl40	Muchas gracias, amigos.	1664	1632	1696	1	12.634241	-11.2155485
+es	said	h22-es lvl40	Adiós, adiós, chicos.	1440	1408	1472	1	17.795652	-14.843903
+es	said	h22-es lvl40	Gracias.	704	672	736	1	23.129143	-7.624371
+es	said	h22-es lvl40	Gracias, gracias.	1280	1216	1280	1	15.100827	-8.599645
+es	said	h22-es lvl40	Ay, gracias.	960	896	960	1	21.519737	-8.885654
+es	said	h22-es lvl40	Adiós a todos.	1056	992	1056	1	8.823782	-8.739578
+es	said	h22-es lvl40	Gracias, señora.	1184	1120	1184	1	13.637498	-5.4859185
+es	said	h22-es lvl40	Muchas gracias, amigos.	1600	1504	1632	1	7.9099493	-8.194254
+es	said	h22-es lvl40	Adiós, adiós, chicos.	1376	1312	1376	1	9.529013	-10.113016
+es	made	h22-es muffled-p24	Gracias, señora.	928	256	1280	1	-0.2421093	-40.928375
+es	made	h22-es muffledhiss	Gracias, señora.	1248	480	1280	1	0.21958351	-32.85195
+es	made	h22-es muffledloud	Gracias, Señor.	1216	480	1248	1	-0.16070843	-34.609142
+es	said	h22-es music20	Gracias.	736	672	736	0	13.528414	-12.73685
+es	said	h22-es music20	Gracias, gracias.	1216	1152	1248	0	10.628595	-13.24511
+es	said	h22-es music20	Ay, gracias.	992	928	992	0	35.170437	-13.680298
+es	said	h22-es music20	Adiós a todos.	1216	1120	1248	0	12.467114	-11.2371645
+es	said	h22-es music20	Gracias, señora.	1248	1152	1248	0	48.781807	-10.921076
+es	said	h22-es music20	Muchas gracias, amigos.	1664	1600	1664	0	99.137085	-11.251816
+es	said	h22-es music20	Adiós, adiós, chicos.	1440	1376	1440	0	13.266739	-14.810639
+es	said	h22-es music20	Ay, gracias.	928	928	960	0	104.54891	-8.88739
+es	said	h22-es music20	Adiós a todos.	1024	992	1056	1	12.343679	-10.756551
+es	said	h22-es music20	Gracias, señora.	1184	1120	1216	0	10.503307	-5.6141715
+es	said	h22-es music20	Muchas gracias, amigos.	1568	1536	1568	0	25.639153	-8.311169
+es	said	h22-es music20	Adiós, adiós, chicos.	1312	1280	1312	0	12.393532	-10.131197
+es	said	h22-es noisy	Gracias.	768	672	800	0	2.4121647	-11.635409
+es	said	h22-es noisy	Gracias, gracias.	1312	1184	1312	0	1.5140944	-12.166655
+es	said	h22-es noisy	Ay, gracias.	1056	928	1088	0	2.598791	-12.439376
+es	said	h22-es noisy	Adiós a todos.	1248	1120	1248	0	2.0028296	-10.595627
+es	said	h22-es noisy	Gracias, señora.	1248	1152	1248	0	1.477313	-10.2944355
+es	said	h22-es noisy	Muchas gracias, amigos.	1728	1600	1792	0	1.1353512	-10.644885
+es	said	h22-es noisy	Adiós, adiós, chicos.	1536	1376	1536	0	1.9877077	-13.365336
+es	said	h22-es noisy	Gracias.	800	672	800	0	2.6078005	-7.3148203
+es	said	h22-es noisy	Gracias, gracias.	1344	1216	1344	0	1.4435029	-8.176939
+es	said	h22-es noisy	Ay, gracias.	992	896	1056	0	3.4537873	-8.584183
+es	said	h22-es noisy	Adiós a todos.	1056	960	1120	0	0.93908787	-8.246694
+es	said	h22-es noisy	Gracias, señora.	1216	1152	1216	0	1.4865694	-5.334859
+es	said	h22-es noisy	Muchas gracias, amigos.	1664	1568	1664	0	0.86964226	-7.936844
+es	said	h22-es noisy	Adiós, adiós, chicos.	1376	1280	1408	0	1.5276704	-9.604085
+es	said	h22-es room	Gracias.	832	736	864	1	19.882034	-12.200363
+es	said	h22-es room	Gracias, gracias.	1312	1216	1312	1	18.449821	-12.973804
+es	said	h22-es room	Ay, gracias.	1056	832	1088	1	21.381405	-13.117757
+es	said	h22-es room	Adiós a todos.	1248	1024	1248	1	20.361296	-12.039185
+es	said	h22-es room	Gracias, señora.	1248	1152	1280	1	21.595692	-7.6485686
+es	said	h22-es room	Muchas gracias, amigos.	1728	1664	1760	1	20.457504	-11.67769
+es	said	h22-es room	Adiós, adiós, chicos.	1504	1344	1504	1	21.228943	-14.154539
+es	said	h22-es room	Gracias.	800	672	800	1	24.421062	-9.566681
+es	said	h22-es room	Gracias, gracias.	1312	1184	1312	1	22.56808	-8.9131775
+es	said	h22-es room	Ay, gracias.	992	896	992	1	25.222366	-7.5615063
+es	said	h22-es room	Adiós a todos.	1024	800	1152	1	22.229103	-8.181689
+es	said	h22-es room	Gracias, señora.	1248	1152	1248	1	23.59574	-5.426015
+es	said	h22-es room	Muchas gracias, amigos.	1664	1408	1664	1	23.721226	-8.175859
+es	said	h22-es room	Adiós, adiós, chicos.	1408	1216	1408	1	24.009436	-10.5088215
+es	said	h22-es soft	Gracias.	736	704	768	1	21.632786	-15.106688
+es	said	h22-es soft	Gracias, gracias.	1216	1152	1216	1	19.720314	-15.323807
+es	said	h22-es soft	Ay, gracias.	1024	960	1024	1	22.200039	-15.707502
+es	said	h22-es soft	Adiós a todos.	1152	1152	1152	1	15.914888	-12.570536
+es	said	h22-es soft	Gracias, señora.	1184	1152	1184	1	17.382982	-12.561047
+es	said	h22-es soft	Muchas gracias, amigos.	1664	1536	1696	1	13.388651	-13.215181
+es	said	h22-es soft	Adiós, adiós, chicos.	1440	1408	1472	1	19.437813	-17.245564
+es	said	h22-es soft	Gracias.	736	672	736	1	25.953962	-8.684992
+es	said	h22-es soft	Gracias, gracias.	1280	1216	1280	1	18.474363	-9.810924
+es	said	h22-es soft	Ay, gracias.	928	896	960	1	24.998566	-10.151352
+es	said	h22-es soft	Adiós a todos.	1024	992	1056	1	11.424301	-10.097855
+es	said	h22-es soft	Gracias, señora.	1184	1120	1184	1	16.214064	-6.532171
+es	said	h22-es soft	Muchas gracias, amigos.	1568	1440	1600	1	10.975678	-9.545312
+es	said	h22-es soft	Adiós, adiós, chicos.	1312	1280	1312	1	13.611106	-11.443581
+pt	said	q22-pt cheap22	Obrigadas.	928	864	960	1	31.65987	-13.196781
+pt	said	q22-pt cheap22	Muito obrigado.	1184	1152	1216	1	25.288895	-12.788061
+pt	said	q22-pt cheap22	Valeu, valeu!	928	896	928	1	33.93428	-13.014974
+pt	said	q22-pt cheap22	Tchau.	416	416	416	1	21.531902	-11.514166
+pt	said	q22-pt cheap22	Obrigada.	928	832	928	1	33.17404	-14.803829
+pt	said	q22-pt cheap22	Muito obrigado.	1184	1088	1184	1	33.170017	-13.719442
+pt	said	q22-pt cheap22	Valeu, valeu!	1056	992	1056	1	34.048668	-13.353391
+pt	said	q22-pt cheap22	Tchau.	480	448	480	1	17.30884	-11.564932
+pt	said	q22-pt cheap22	Obrigado, pessoal.	1408	1312	1408	1	29.118774	-10.436134
+pt	said	q22-pt cheap22	Valeu, irmão!	928	864	928	1	31.700367	-12.01733
+pt	said	q22-pt cheap22	Tchau, Joana.	864	864	928	1	27.912886	-13.712211
+pt	said	q22-pt cheap22	Obrigado, obrigado, doutora.	1824	1760	1856	1	26.066294	-10.496387
+pt	said	q22-pt cheap22	Uns obrigadas.	1216	992	1216	1	28.848825	-12.551909
+pt	said	q22-pt cheap22	Muito obrigado, Senhor.	1568	1472	1568	1	25.773117	-12.159651
+pt	said	q22-pt cheap22	Tchau, tchau, filho.	1120	1088	1120	1	24.57659	-12.993842
+pt	said	q22-pt cheap22	As valeu, valeu.	1024	960	1024	1	32.865036	-12.7870655
+pt	said	q22-pt cheap22	Obrigada, professora.	1472	1376	1472	1	27.466024	-11.732831
+pt	said	q22-pt cheap22	Valeu, galeras!	1088	1056	1152	1	33.89657	-14.306641
+pt	said	q22-pt cheap22	Obrigado, pessoal.	1440	1408	1440	1	31.484043	-11.370829
+pt	said	q22-pt cheap22	Valeu, irmão.	1056	1024	1088	1	31.024641	-13.371737
+pt	said	q22-pt cheap22	Tchau, Joana.	960	960	1024	1	35.426228	-12.830942
+pt	said	q22-pt cheap22	Obrigado, obrigado, doutora.	1888	1824	1888	1	29.326786	-11.702923
+pt	said	q22-pt cheap22	Um, obrigada.	1184	960	1184	1	34.17874	-12.962763
+pt	said	q22-pt cheap22	Muito obrigado, senhor.	1536	1440	1568	1	28.72295	-12.871191
+pt	said	q22-pt cheap22	As valeu, valeu.	1088	1024	1120	1	31.647738	-14.426416
+pt	said	q22-pt cheap22	Obrigada, professora.	1536	1440	1536	1	29.764532	-12.773462
+pt	said	q22-pt cheap22	Valeu, galeras!	1056	960	1088	1	36.192627	-15.09816
+pt	said	q22-pt cheap38	Obrigadas.	928	864	992	1	17.963512	-13.194618
+pt	said	q22-pt cheap38	Muito obrigado.	1216	1152	1216	1	12.15373	-12.758852
+pt	said	q22-pt cheap38	Valeu, valeu!	928	896	928	1	20.823856	-12.998084
+pt	said	q22-pt cheap38	Tchau.	416	416	448	1	8.443308	-11.518893
+pt	said	q22-pt cheap38	Obrigada.	928	800	928	1	19.088902	-14.758446
+pt	said	q22-pt cheap38	Muito obrigado.	1184	1088	1184	1	19.026644	-13.733698
+pt	said	q22-pt cheap38	Valeu, valeu!	1056	992	1088	1	16.11277	-13.365129
+pt	said	q22-pt cheap38	Tchau.	512	448	512	1	4.7959423	-11.552253
+pt	said	q22-pt cheap38	Obrigado, pessoal.	1408	1344	1408	1	15.122001	-10.372454
+pt	said	q22-pt cheap38	Valeu, irmão.	928	864	960	1	17.723629	-12.021534
+pt	said	q22-pt cheap38	Tchau, Joana.	864	864	960	1	14.417687	-13.6815815
+pt	said	q22-pt cheap38	Obrigado, obrigado, doutora.	1824	1728	1824	1	12.819085	-10.557686
+pt	said	q22-pt cheap38	Uns obrigadas.	1216	992	1216	1	14.637977	-12.596999
+pt	said	q22-pt cheap38	Muito obrigado, Senhor.	1536	1440	1568	1	13.947081	-12.169529
+pt	said	q22-pt cheap38	As valeu, valeu.	1024	960	1024	1	18.913435	-12.803343
+pt	said	q22-pt cheap38	Obrigada, professora.	1472	1408	1472	1	13.774097	-11.731426
+pt	said	q22-pt cheap38	Valeu, galeras!	1120	1056	1120	1	19.14298	-14.308639
+pt	said	q22-pt cheap38	Obrigado, pessoal.	1440	1376	1440	1	17.137703	-11.367315
+pt	said	q22-pt cheap38	Valeu, irmão.	1088	1024	1088	1	17.129498	-13.386121
+pt	said	q22-pt cheap38	Obrigado, obrigado, doutora.	1856	1760	1856	1	15.64837	-11.777066
+pt	said	q22-pt cheap38	Muito obrigado, senhor.	1568	1472	1568	1	14.567311	-12.903015
+pt	said	q22-pt cheap38	As valeu, valeu.	1120	1024	1120	1	17.94478	-13.376946
+pt	said	q22-pt cheap38	Obrigada, professora.	1536	1472	1536	1	15.817522	-12.862778
+pt	said	q22-pt cheap38	Valeu, galeras!	1024	928	1056	1	22.906555	-15.084225
+pt	said	q22-pt clean	Muito obrigadas.	1536	1504	1568	0	51.584625	-13.871019
+pt	said	q22-pt clean	Obrigadas.	1120	1088	1120	0	50.5099	-13.1324215
+pt	said	q22-pt clean	Obrigadas.	960	864	960	0	52.71844	-12.919139
+pt	said	q22-pt clean	Obrigadas.	704	640	704	1	49.396774	-12.182221
+pt	said	q22-pt clean	Obrigada.	544	448	608	1	52.831093	-10.760493
+pt	said	q22-pt clean	Muito obrigados.	2048	2016	2080	0	49.479828	-12.435359
+pt	said	q22-pt clean	Muito obrigados.	1568	1504	1600	1	48.20367	-12.094388
+pt	said	q22-pt clean	Muito obrigados.	1184	1152	1184	1	46.41424	-12.5637865
+pt	said	q22-pt clean	Muito obrigado.	896	864	896	1	49.612965	-12.045778
+pt	said	q22-pt clean	Muito obrigado.	704	672	736	1	48.496983	-11.428942
+pt	said	q22-pt clean	Que valeu, valeu!	1696	1632	1760	0	55.953304	-13.095255
+pt	said	q22-pt clean	Valeu, valeu!	1248	1152	1280	1	55.800396	-12.303161
+pt	said	q22-pt clean	Valeu, valeu!	928	896	928	1	54.731853	-12.7622795
+pt	said	q22-pt clean	Valeu, valeu!	704	640	704	1	53.96818	-12.056832
+pt	said	q22-pt clean	Valeu, valeu!	640	576	672	1	53.726265	-13.576412
+pt	said	q22-pt clean	Tchau.	576	448	576	1	53.729458	-10.653228
+pt	said	q22-pt clean	Tchau!	416	384	416	0	42.777596	-11.436417
+pt	said	q22-pt clean	Tchau.	352	352	384	1	44.708115	-13.245268
+pt	said	q22-pt clean	Tchau!	288	256	288	1	47.377014	-12.938759
+pt	said	q22-pt clean	Estou obrigada.	1728	1664	1728	0	51.121147	-14.113586
+pt	said	q22-pt clean	Isso, obrigada.	1248	1216	1248	0	50.232903	-14.83418
+pt	said	q22-pt clean	Obrigada.	928	896	928	0	53.52436	-14.662763
+pt	said	q22-pt clean	Obrigada.	736	672	736	0	54.03138	-13.104285
+pt	said	q22-pt clean	Obrigada.	544	480	544	0	53.967476	-12.781143
+pt	said	q22-pt clean	Muito obrigado.	2176	2112	2176	0	47.089924	-13.117656
+pt	said	q22-pt clean	Muito obrigado.	1536	1472	1536	0	48.801437	-13.047562
+pt	said	q22-pt clean	Muito obrigado.	1184	1088	1184	0	50.21138	-13.590887
+pt	said	q22-pt clean	Muito obrigado.	896	864	896	0	53.261147	-13.395542
+pt	said	q22-pt clean	Muito obrigado.	736	704	736	0	50.464317	-12.310729
+pt	said	q22-pt clean	Valeu, valeu!	1856	1792	1888	0	50.492752	-13.820449
+pt	said	q22-pt clean	Valeu, valeu!	1408	1312	1408	0	55.16962	-13.741547
+pt	said	q22-pt clean	Valeu, valeu!	1024	992	1056	0	55.257286	-13.203731
+pt	said	q22-pt clean	Valeus, valeu!	832	768	832	0	57.260483	-13.591819
+pt	said	q22-pt clean	Valeu, valeu!	640	576	640	0	57.93933	-12.990385
+pt	said	q22-pt clean	E tchau!	704	672	704	0	54.06345	-11.312645
+pt	said	q22-pt clean	Tchau!	480	448	480	0	37.784718	-11.557651
+pt	said	q22-pt clean	Tchau!	448	416	480	0	37.58893	-10.753083
+pt	said	q22-pt clean	Tchau!	416	384	416	1	35.43744	-9.636612
+pt	said	q22-pt clean	Obrigado, pessoal.	1760	1728	1824	0	48.31411	-10.627153
+pt	said	q22-pt clean	Obrigado, pessoal.	1408	1312	1408	0	49.881878	-10.222349
+pt	said	q22-pt clean	Obrigado, pessoal.	960	896	960	1	51.696968	-9.366416
+pt	said	q22-pt clean	Valeu, remove.	1344	1312	1376	1	52.56591	-11.671976
+pt	said	q22-pt clean	Valeu, irmão!	928	896	960	0	52.57301	-11.712204
+pt	said	q22-pt clean	Valeu, irmão!	736	736	736	0	52.221836	-10.954906
+pt	said	q22-pt clean	Tchau, Joana.	864	864	864	0	48.94035	-13.766901
+pt	said	q22-pt clean	Tchau, Joana.	704	704	736	1	47.920456	-14.279097
+pt	said	q22-pt clean	Obrigado, obrigados, doutoras.	2496	2432	2496	1	47.280113	-11.242527
+pt	said	q22-pt clean	Obrigado, obrigados, doutora.	1824	1760	1856	1	46.3974	-10.383545
+pt	said	q22-pt clean	Obrigado, obrigado, doutora.	1504	1440	1504	1	49.57506	-10.431402
+pt	said	q22-pt clean	Uns obrigadas.	1216	1120	1216	0	49.28738	-12.348597
+pt	said	q22-pt clean	Obrigada.	832	736	864	0	49.81815	-10.749891
+pt	said	q22-pt clean	Muito obrigado, Senhor.	1984	1920	2016	1	46.00881	-12.281381
+pt	said	q22-pt clean	Muito obrigado, Senhor.	1600	1504	1600	1	46.150684	-11.907961
+pt	said	q22-pt clean	Muito obrigado, Senhor.	1152	1120	1152	1	50.4312	-11.076083
+pt	said	q22-pt clean	As valeu, valeu!	1408	1280	1408	1	50.855755	-11.750973
+pt	said	q22-pt clean	As valeu, valeu.	1024	960	1024	1	53.65373	-12.607363
+pt	said	q22-pt clean	Valeu, valeu!	736	704	800	1	53.109776	-13.064524
+pt	said	q22-pt clean	Obrigada, professora.	1888	1760	1920	0	50.532967	-11.655773
+pt	said	q22-pt clean	Obrigada, professora.	1472	1376	1472	1	48.10872	-11.347668
+pt	said	q22-pt clean	Obrigada, professora.	1120	1056	1184	1	48.20479	-10.318441
+pt	said	q22-pt clean	Valeu, galeras!	1440	1312	1440	0	55.37918	-13.895973
+pt	said	q22-pt clean	Valeu, galeras!	1120	1056	1120	0	54.30038	-14.057985
+pt	said	q22-pt clean	Valeu, galera!	896	800	896	0	50.428493	-13.191405
+pt	said	q22-pt clean	Obrigado, pessoal.	1824	1696	1856	0	48.535515	-12.0438595
+pt	said	q22-pt clean	Obrigado, pessoal.	1440	1408	1440	0	52.455563	-11.215961
+pt	said	q22-pt clean	Obrigado, pessoal.	1120	1088	1120	0	50.971954	-12.050318
+pt	said	q22-pt clean	Valeu, irmão!	1088	1024	1088	0	51.99014	-13.201676
+pt	said	q22-pt clean	Tchau, Joana.	960	960	992	0	55.864826	-12.767723
+pt	said	q22-pt clean	Obrigado, obrigado, doutora.	2528	2496	2528	0	49.41179	-12.134806
+pt	said	q22-pt clean	Obrigado, obrigado, doutora.	1888	1824	1888	0	49.88119	-11.671362
+pt	said	q22-pt clean	Obrigado, obrigado, doutora.	1568	1504	1600	0	49.280937	-11.616842
+pt	said	q22-pt clean	Muito obrigada.	1536	1504	1536	0	50.10172	-14.06623
+pt	said	q22-pt clean	Um, obrigada.	1184	960	1184	0	53.553215	-13.850315
+pt	said	q22-pt clean	Muito obrigada.	864	768	864	0	54.285126	-14.083332
+pt	said	q22-pt clean	Muito obrigado, senhor.	1984	1888	2016	0	49.45819	-12.940863
+pt	said	q22-pt clean	Muito obrigado, Senhor.	1568	1504	1568	0	49.102436	-12.749134
+pt	said	q22-pt clean	Muito obrigado, Senhor.	1248	1216	1248	0	51.003098	-12.874926
+pt	said	q22-pt clean	Tchau, tchau, filho!	1184	1120	1184	0	48.558605	-11.485705
+pt	said	q22-pt clean	As valeu, valeu!	1472	1344	1504	0	51.409145	-12.347624
+pt	said	q22-pt clean	As valeus valeu.	1120	992	1120	0	52.714954	-13.152439
+pt	said	q22-pt clean	A valeu, valeu!	864	864	864	1	50.58598	-14.0206375
+pt	said	q22-pt clean	Obrigada, professora.	1952	1920	1984	0	51.585636	-13.102418
+pt	said	q22-pt clean	Obrigada, professora.	1536	1472	1568	0	50.836433	-12.712227
+pt	said	q22-pt clean	Obrigada, professora.	1248	1184	1248	0	50.549683	-12.560478
+pt	said	q22-pt clean	Valeu, galera!	1472	1408	1504	0	58.71941	-15.056009
+pt	said	q22-pt clean	Valeu, galeras!	1088	1024	1088	0	56.771664	-14.951483
+pt	said	q22-pt clean	Valeu, galera!	864	832	864	0	56.675156	-15.785849
+pt	said	q22-pt f1	Obrigadas.	960	896	992	1	14.682466	-13.640207
+pt	said	q22-pt f1	Muito obrigado.	1216	1120	1216	1	7.649127	-12.667905
+pt	said	q22-pt f1	Valeus, valeu!	960	896	992	1	17.734035	-12.098209
+pt	said	q22-pt f1	Tchau.	480	448	480	1	9.569198	-10.452923
+pt	said	q22-pt f1	Obrigada.	928	800	960	1	12.79626	-14.942771
+pt	said	q22-pt f1	Muito obrigado.	1184	1088	1184	1	10.647926	-13.433076
+pt	said	q22-pt f1	Valeu, valeu!	1120	960	1120	1	15.701716	-14.263749
+pt	said	q22-pt f1	Tchau!	512	480	512	1	4.611458	-12.010387
+pt	said	q22-pt f1	Obrigado, pessoal.	1440	1344	1440	1	10.071605	-9.147149
+pt	said	q22-pt f1	Valeu, irmão!	928	864	928	1	13.42217	-12.057817
+pt	said	q22-pt f1	Tchau, Joana.	896	832	896	1	8.821658	-13.961015
+pt	said	q22-pt f1	Obrigado, obrigado, doutora.	1856	1664	1856	1	10.205033	-10.468882
+pt	said	q22-pt f1	Um, obrigadas.	1216	1120	1248	1	9.470265	-12.330744
+pt	said	q22-pt f1	Muito obrigado, Senhor.	1536	1440	1568	1	10.239267	-11.325431
+pt	said	q22-pt f1	As valeus valeu.	1088	960	1088	1	15.024506	-11.685586
+pt	said	q22-pt f1	Obrigada, professora.	1440	1344	1472	1	10.265078	-12.735892
+pt	said	q22-pt f1	Valeu, galeras!	1152	1088	1152	1	14.680321	-13.433026
+pt	said	q22-pt f1	Obrigado, pessoal.	1472	1344	1472	1	10.444135	-10.799756
+pt	said	q22-pt f1	Valeu, irmão!	1120	1024	1120	1	12.962648	-11.457695
+pt	said	q22-pt f1	Tchau, Joana.	992	928	992	1	16.95446	-12.63467
+pt	said	q22-pt f1	Obrigado, obrigado, doutora.	1888	1792	1888	1	11.209879	-12.915691
+pt	said	q22-pt f1	Muito obrigada.	1184	1088	1184	1	12.727331	-14.538031
+pt	said	q22-pt f1	Muito obrigado, Senhor.	1568	1472	1568	1	10.662345	-11.3494625
+pt	said	q22-pt f1	Tchau, tchau, filho!	1216	1184	1216	1	12.265338	-11.618401
+pt	said	q22-pt f1	As valeu, valeu.	1056	928	1184	1	12.796176	-15.86718
+pt	said	q22-pt f1	Obrigada, professora.	1568	1408	1568	1	10.703604	-15.0383005
+pt	said	q22-pt f1	Valeu, galeras!	1056	928	1056	1	16.362123	-13.729272
+pt	said	q22-pt f2	Obrigadas.	928	704	928	1	15.167215	-11.635638
+pt	said	q22-pt f2	Muito obrigado.	1216	1088	1216	1	11.091638	-12.106508
+pt	said	q22-pt f2	Valeus, valeu!	960	896	992	1	15.751802	-12.708831
+pt	said	q22-pt f2	Tchau.	480	448	480	1	8.946647	-11.651173
+pt	said	q22-pt f2	Obrigada.	960	768	960	1	14.751583	-15.771045
+pt	said	q22-pt f2	Muito obrigado.	1216	1120	1216	1	8.807181	-13.58562
+pt	said	q22-pt f2	Valeu, valeu!	1120	928	1120	1	15.854027	-11.995982
+pt	said	q22-pt f2	Tchau.	544	320	544	1	10.216118	-11.32236
+pt	said	q22-pt f2	Obrigado, pessoal.	1408	1280	1440	1	12.339957	-11.419125
+pt	said	q22-pt f2	Valeu, irmão!	960	736	960	1	14.07001	-11.878542
+pt	said	q22-pt f2	Tchau, Joana!	864	832	928	1	12.369537	-12.906852
+pt	said	q22-pt f2	Obrigado, obrigado, doutora.	1824	1632	1856	1	10.475022	-10.423471
+pt	said	q22-pt f2	Muito obrigado.	1216	1120	1216	1	11.148591	-13.032532
+pt	said	q22-pt f2	Muito obrigado, Senhor.	1568	1440	1568	1	11.584486	-12.023884
+pt	said	q22-pt f2	As valeu, valeu.	1056	832	1088	1	15.452192	-12.538968
+pt	said	q22-pt f2	Obrigada, professora.	1440	1280	1440	1	12.552366	-11.187506
+pt	said	q22-pt f2	Valeu, galeras!	1120	992	1152	1	12.696156	-13.697947
+pt	said	q22-pt f2	Obrigado, pessoal.	1472	1376	1536	1	12.007288	-10.62593
+pt	said	q22-pt f2	Valeu, irmão!	1152	960	1152	1	13.53927	-13.438083
+pt	said	q22-pt f2	Tchau, Joana!	960	896	960	1	13.896534	-13.533768
+pt	said	q22-pt f2	Obrigado, obrigado, doutora.	1888	1760	1888	1	10.487916	-12.720218
+pt	said	q22-pt f2	Muito obrigado, Senhor.	1536	1312	1600	1	10.036517	-12.595029
+pt	said	q22-pt f2	Tchau, tchau, filho!	1216	1152	1216	1	12.454867	-13.664069
+pt	said	q22-pt f2	As valeu, valeu.	1024	864	1120	1	14.030304	-16.717216
+pt	said	q22-pt f2	Obrigada, professora.	1600	1472	1600	1	11.423691	-12.075953
+pt	said	q22-pt f2	Valeu, galeras!	1024	928	1056	1	16.641897	-15.3403
+pt	said	q22-pt f3	Muito obrigado.	1184	1056	1184	1	6.988674	-13.645613
+pt	said	q22-pt f3	Valeus, valeu!	960	768	960	1	8.711078	-14.022874
+pt	said	q22-pt f3	Tchau.	544	416	544	1	4.995372	-12.203692
+pt	said	q22-pt f3	Valeu, valeu!	1088	928	1120	1	9.527804	-16.611345
+pt	said	q22-pt f3	Obrigado, pessoal.	1408	1280	1440	1	7.414481	-11.592822
+pt	said	q22-pt f3	Valeu, irmão.	960	736	992	1	7.5959706	-13.919752
+pt	said	q22-pt f3	Tchau, Juana!	896	736	896	1	7.4009724	-13.774258
+pt	said	q22-pt f3	Obrigado, obrigado, doutora.	1856	1440	1856	1	6.2699966	-12.772688
+pt	said	q22-pt f3	Muito obrigado.	1216	1088	1216	1	5.552448	-13.94013
+pt	said	q22-pt f3	Muito obrigado, Senhor.	1536	1056	1568	1	6.642459	-13.229187
+pt	said	q22-pt f3	As valeu, valeu.	864	608	1088	1	8.434932	-13.901921
+pt	said	q22-pt f3	Obrigada, professora.	1504	1280	1504	1	7.156385	-12.3318
+pt	said	q22-pt f3	Valeu, galeras!	1120	1024	1120	1	8.037871	-15.363637
+pt	said	q22-pt f3	Obrigado, pessoal.	1440	992	1472	1	8.5547695	-11.434719
+pt	said	q22-pt f3	Valeu, irmão.	1120	960	1184	1	4.4737515	-18.420258
+pt	said	q22-pt f3	Tchau, Joana.	928	672	928	1	8.131857	-14.757935
+pt	said	q22-pt f3	Obrigado, obrigado, doutora.	1888	1152	1920	1	8.54738	-13.111424
+pt	said	q22-pt f3	Muito obrigada.	1216	1120	1216	1	5.161555	-14.574981
+pt	said	q22-pt f3	Muito obrigado, Senhor.	1248	704	1536	1	3.0058417	-12.695283
+pt	said	q22-pt f3	Tchau, tchau, filho.	1280	1216	1280	1	6.1903205	-11.957344
+pt	said	q22-pt f3	As valeu, valeu.	960	736	992	1	6.225124	-17.253813
+pt	said	q22-pt f3	Obrigada, professora.	1632	1216	1632	1	3.678762	-13.792463
+pt	said	q22-pt f3	Valeu, galeras!	1024	896	1056	1	8.350775	-17.472263
+pt	said	q22-pt f4	Obrigado, pessoal.	1376	1024	1408	1	6.116562	-13.383355
+pt	said	q22-pt f4	Valeu, irmão.	608	448	928	1	4.697971	-15.236945
+pt	said	q22-pt f4	Tchau, Juena!	864	672	864	1	4.910575	-14.132079
+pt	said	q22-pt f4	Obrigado, obrigado, doutora.	1824	1504	1824	1	4.377796	-12.962832
+pt	said	q22-pt f4	Muito obrigado.	1216	1088	1216	1	7.4500566	-12.936737
+pt	said	q22-pt f4	Obrigada, professora.	1472	1344	1472	1	5.672184	-13.305859
+pt	said	q22-pt f4	Valeu, galeras!	896	512	1120	1	6.9779205	-15.586802
+pt	said	q22-pt f4	Obrigado, pessoal.	1472	1056	1472	1	5.174157	-12.908887
+pt	said	q22-pt f4	Valeu, irmão.	1088	928	1088	1	5.942956	-14.484192
+pt	said	q22-pt f4	Tchau, Joana.	960	640	960	1	8.672981	-12.181357
+pt	said	q22-pt f4	Obrigado, obrigado, doutora.	1888	1632	1888	1	3.9564896	-13.113083
+pt	said	q22-pt f4	Muito obrigada, Senhor.	1248	416	1536	1	3.1886978	-12.063422
+pt	said	q22-pt f4	As valeu, valeu.	832	672	864	1	5.436063	-18.388474
+pt	said	q22-pt f4	Obrigada, professora.	1376	1152	1568	1	4.091115	-14.38903
+pt	said	q22-pt f5	Tchau.	512	352	512	1	9.219037	-11.290714
+pt	said	q22-pt f5	Obrigado, pessoal.	1408	832	1408	1	9.637784	-10.294964
+pt	said	q22-pt f5	Obrigado, obrigado, doutor.	1856	1216	1856	1	6.24683	-10.231396
+pt	said	q22-pt f5	Muito obrigado, Senhor.	1280	384	1568	1	8.758233	-11.52882
+pt	said	q22-pt f5	Valeu, galeras!	1120	512	1120	1	8.978509	-12.759419
+pt	said	q22-pt f5	Obrigada, pessoal.	1472	928	1504	1	7.642276	-11.741421
+pt	said	q22-pt f5	Obrigada, obrigada, doutora.	1856	864	1888	1	7.643711	-10.954235
+pt	said	q22-pt f5	Muito obrigada, Senhor.	1280	288	1440	1	4.9625735	-11.884302
+pt	said	q22-pt f6	Obrigado, pessoal.	1408	960	1408	1	4.046688	-12.756241
+pt	said	q22-pt f6	Tchau, Juana.	832	736	832	1	2.824679	-16.781158
+pt	said	q22-pt f6	Obrigado, obrigado, doutor.	1504	0	1824	1	2.019703	-11.955034
+pt	said	q22-pt f6	Muito obrigado, Senhor.	1536	416	1568	1	2.32226	-13.774021
+pt	said	q22-pt f6	Obrigada, professora.	1216	480	1504	1	2.4408245	-14.154884
+pt	said	q22-pt f6	Obrigada, pessoal.	1184	384	1504	1	2.3627548	-13.928356
+pt	said	q22-pt f6	Valeu, Dilmao.	928	576	1088	1	4.4930496	-14.638114
+pt	said	q22-pt f6	Obrigado, obrigado, doutora.	1888	1504	1888	1	4.0927196	-15.151421
+pt	said	q22-pt f6	Muito obrigada, Senhor.	1536	0	1568	1	1.6382875	-13.359786
+pt	said	q22-pt f6	Tchau, tchau, filho.	1312	832	1312	1	3.8888931	-13.481001
+pt	said	q22-pt f6	Obrigada, professora.	1536	608	1568	1	2.1676884	-15.464281
+pt	said	q22-pt f7	Tchau.	480	352	480	1	0.29002476	-9.729063
+pt	said	q22-pt f7	Obrigado, pessoal.	1408	992	1408	1	1.0246406	-8.847115
+pt	said	q22-pt f7	Obrigado, obrigado, doutor.	1824	1056	1824	1	0.5573473	-8.054152
+pt	said	q22-pt f7	Muito obrigado.	1120	960	1152	1	0.781178	-9.077462
+pt	said	q22-pt f7	Muito obrigado, Senhor.	1248	0	1568	1	0.81242085	-8.553789
+pt	said	q22-pt f7	Obrigada, professora.	1440	1024	1472	1	0.78238153	-9.064584
+pt	said	q22-pt f7	Obrigada, pessoal.	1536	704	1536	1	0.7563305	-8.997212
+pt	said	q22-pt f7	Valeu, irmão.	1056	864	1088	1	1.5182414	-10.594997
+pt	said	q22-pt f7	Obrigado, obrigado, doutora.	1920	1504	1920	1	0.80821466	-10.771632
+pt	said	q22-pt f7	Muito obrigada, Senhor.	960	0	1568	1	0.11397457	-8.4893
+pt	said	q22-pt f7	As valeu, valeu.	800	256	1152	1	1.0245795	-11.606393
+pt	said	q22-pt f7	Obrigada, professora.	1280	768	1632	1	0.65315104	-8.363621
+pt	said	q22-pt f7	Valeu, galeras!	992	768	992	1	1.4190865	-12.51068
+pt	said	q22-pt f8	Obrigado, pessoal.	1408	1088	1440	1	4.84251	-12.064859
+pt	said	q22-pt f8	Obrigado, obrigado, doutor.	1824	576	1856	1	3.5501027	-11.635703
+pt	said	q22-pt f8	Muito obrigado, senhor.	1280	352	1536	1	5.031583	-11.282176
+pt	said	q22-pt f8	Tchau, tchau, filho.	1088	864	1088	1	4.77526	-13.296831
+pt	said	q22-pt f8	Obrigada, professora.	1472	1056	1504	1	4.461705	-13.36606
+pt	said	q22-pt f8	Obrigada, pessoal.	1472	1056	1504	1	3.9382133	-13.253181
+pt	said	q22-pt f8	Valeu, irmão.	992	320	1120	1	3.6369104	-15.137154
+pt	said	q22-pt f8	Obrigado, obrigado, doutora.	1472	640	1856	1	4.0269623	-13.261576
+pt	said	q22-pt f8	Muito obrigado, Senhor.	1536	1408	1536	1	2.6740332	-14.794695
+pt	said	q22-pt f8	Tchau, tchau, filho.	1280	1152	1312	1	4.9104166	-11.474434
+pt	said	q22-pt f8	As valeu, valeu.	512	0	1120	1	4.9816303	-15.839252
+pt	said	q22-pt hiss12	Obrigado, pessoal.	1440	1376	1472	0	1.7713652	-9.874624
+pt	said	q22-pt hiss12	Valeu, irmão.	928	864	992	0	3.4647212	-11.183686
+pt	said	q22-pt hiss12	Tchau, Joana.	864	800	896	1	1.3624573	-12.919985
+pt	said	q22-pt hiss12	Obrigado, obrigado, doutora.	1824	1696	1824	1	2.6080918	-10.021757
+pt	said	q22-pt hiss12	Uns obrigadas.	1216	1056	1248	1	2.3294687	-11.705779
+pt	said	q22-pt hiss12	Muito obrigado, Senhor.	1536	1440	1536	1	1.867104	-11.405163
+pt	said	q22-pt hiss12	Tchau, tchau, filho.	1152	1120	1152	1	1.0668154	-12.229918
+pt	said	q22-pt hiss12	As valeus valeu.	1056	960	1056	1	3.7156868	-11.499159
+pt	said	q22-pt hiss12	Obrigada, professora.	1472	1408	1472	1	2.1193423	-10.861392
+pt	said	q22-pt hiss12	Valeu, galeras!	1120	1024	1120	0	3.3526292	-13.263955
+pt	said	q22-pt hiss12	Obrigado, pessoal.	1472	1408	1472	0	2.2088614	-10.747328
+pt	said	q22-pt hiss12	Valeu, irmão.	1120	1024	1120	0	1.6087699	-12.596048
+pt	said	q22-pt hiss12	Obrigado, obrigado, doutora.	1888	1760	1888	0	2.11343	-11.174912
+pt	said	q22-pt hiss12	Um, obrigada.	1216	1088	1216	0	1.6529202	-13.095379
+pt	said	q22-pt hiss12	Muito obrigado, senhor.	1600	1472	1600	0	1.4912615	-12.157171
+pt	said	q22-pt hiss12	As valeu, valeu.	1152	1024	1184	0	2.948474	-12.392322
+pt	said	q22-pt hiss12	Obrigada, professora.	1568	1472	1568	0	1.5779095	-12.164054
+pt	said	q22-pt hiss12	Valeu, galeras!	1024	928	1056	0	4.793539	-13.974744
+pt	said	q22-pt hiss20q	Obrigado, pessoal.	1408	1344	1408	1	6.8257875	-10.176493
+pt	said	q22-pt hiss20q	Valeu, irmão!	960	896	960	1	7.982717	-11.64151
+pt	said	q22-pt hiss20q	Tchau, Joana.	864	864	896	1	6.537556	-13.607202
+pt	said	q22-pt hiss20q	Obrigado, obrigado, doutora.	1824	1728	1856	1	5.590921	-10.358679
+pt	said	q22-pt hiss20q	Uns obrigadas.	1280	992	1280	1	6.5583515	-12.243972
+pt	said	q22-pt hiss20q	Muito obrigado, Senhor.	1536	1440	1536	1	6.5551124	-11.8514805
+pt	said	q22-pt hiss20q	Tchau, tchau, filho.	1120	1120	1120	1	4.6060038	-12.739651
+pt	said	q22-pt hiss20q	As valeus valeu.	992	960	1056	1	9.91373	-12.368408
+pt	said	q22-pt hiss20q	Obrigada, professora.	1472	1408	1472	1	6.3238053	-11.258016
+pt	said	q22-pt hiss20q	Valeu, galeras!	1152	1056	1184	1	8.5812845	-13.927007
+pt	said	q22-pt hiss20q	Obrigado, pessoal.	1440	1408	1472	1	7.4275537	-11.133636
+pt	said	q22-pt hiss20q	Valeu, irmão.	1088	1024	1120	1	6.951329	-13.135896
+pt	said	q22-pt hiss20q	Tchau, Joana.	992	960	992	1	9.096651	-12.664157
+pt	said	q22-pt hiss20q	Obrigado, obrigado, doutora.	1856	1792	1856	1	6.4634314	-11.608274
+pt	said	q22-pt hiss20q	Um, obrigada.	1184	896	1184	1	6.3235607	-13.618889
+pt	said	q22-pt hiss20q	Muito obrigado, senhor.	1600	1472	1600	1	5.01194	-12.681398
+pt	said	q22-pt hiss20q	As valeus valeu.	1120	1024	1120	1	7.902173	-12.882282
+pt	said	q22-pt hiss20q	Obrigada, professora.	1568	1472	1568	1	6.3732443	-12.61629
+pt	said	q22-pt hiss20q	Valeu, galeras!	1024	960	1088	1	11.456166	-14.762415
+pt	made	q22-pt m2	Muito obrigado, senhor.	1536	416	1600	1	0.1032238	-28.271538
+pt	made	q22-pt m2	Muito obrigada, senhor.	544	0	1600	1	0.24928093	-29.818964
+pt	said	q22-pt mus14	Obrigado, pessoal.	1408	1312	1408	0	5.9910417	-10.495566
+pt	said	q22-pt mus14	Valeu, irmão!	960	928	1344	0	10.421061	-12.015802
+pt	said	q22-pt mus14	Tchau, Joana.	992	832	2432	0	9.976355	-12.613655
+pt	said	q22-pt mus14	Obrigado, obrigados, doutora.	1856	1824	1856	0	4.3657885	-10.429905
+pt	said	q22-pt mus14	Um, obrigadas.	1184	1088	2304	0	47.785656	-12.453923
+pt	said	q22-pt mus14	Muito obrigado, Senhor.	1600	1504	1600	0	7.511283	-11.948043
+pt	said	q22-pt mus14	As valeus valeu.	1024	960	2432	0	13.438702	-12.826191
+pt	said	q22-pt mus14	Obrigada, professora.	1472	1408	1472	0	18.000587	-11.418242
+pt	said	q22-pt mus14	Valeu, galeras!	1120	1056	1152	0	6.4808207	-14.169678
+pt	said	q22-pt mus14	Obrigado, pessoal.	1408	1408	2688	0	52.109077	-11.210632
+pt	said	q22-pt mus14	Tchau, Joana.	1056	896	1056	0	7.527481	-12.484922
+pt	said	q22-pt mus14	Obrigado, obrigado, doutora.	1888	1856	2912	0	78.07522	-11.642114
+pt	said	q22-pt mus14	Um, obrigada.	1184	1056	1216	0	6.862829	-13.868937
+pt	said	q22-pt mus14	Muito obrigado, Senhor.	1568	1472	1568	0	5.056908	-12.825536
+pt	said	q22-pt mus14	Tchau, tchau, filho!	1216	1184	2144	0	84.90087	-11.737093
+pt	said	q22-pt mus14	As valeus valeu.	1120	1024	1152	0	9.524026	-12.772957
+pt	said	q22-pt mus14	Obrigada, professora.	1536	1472	1536	0	5.3375134	-12.759674
+pt	said	q22-pt mus14	Valeu, galeras!	1088	1024	2432	0	20.420053	-14.895086
+pt	said	q22-pt mus26	Obrigadas.	928	832	960	0	40.686306	-12.9475975
+pt	said	q22-pt mus26	Muito obrigados.	1216	1152	1216	1	104.55531	-12.567119
+pt	said	q22-pt mus26	Valeus, valeu!	960	896	992	0	24.203117	-12.766275
+pt	said	q22-pt mus26	Tchau!	416	416	512	0	30.616222	-11.481605
+pt	said	q22-pt mus26	Obrigada.	928	896	928	0	105.197296	-14.666966
+pt	said	q22-pt mus26	Muito obrigado!	1184	1088	1184	0	17.088192	-13.6093025
+pt	said	q22-pt mus26	Valeu, valeu!	1056	992	1088	0	37.844273	-13.208368
+pt	said	q22-pt mus26	Tchau!	448	416	480	0	91.19434	-11.583438
+pt	said	q22-pt mus26	Obrigado, pessoal.	1408	1344	1408	0	37.54679	-10.265657
+pt	said	q22-pt mus26	Valeu, irmão!	928	864	960	0	106.43503	-11.714712
+pt	said	q22-pt mus26	Tchau, Joana.	928	832	928	0	24.053827	-13.342524
+pt	said	q22-pt mus26	Obrigado, obrigados, doutora.	1824	1760	1856	0	36.35426	-10.419827
+pt	said	q22-pt mus26	Uns obrigadas.	1216	1120	1216	0	104.519806	-12.354384
+pt	said	q22-pt mus26	Muito obrigado, Senhor.	1600	1504	1600	0	18.450876	-11.950531
+pt	said	q22-pt mus26	As valeu, valeu.	1024	960	1024	0	108.04474	-12.611464
+pt	said	q22-pt mus26	Obrigada, professora.	1440	1408	1472	0	20.75886	-11.350544
+pt	said	q22-pt mus26	Valeu, galeras!	1088	1056	1152	0	40.183098	-14.113883
+pt	said	q22-pt mus26	Obrigado, pessoal.	1440	1408	1472	0	105.56478	-11.216804
+pt	said	q22-pt mus26	Valeu, irmão!	1088	1056	1088	0	22.45077	-13.216509
+pt	said	q22-pt mus26	Tchau, Joana!	960	960	1056	0	41.101513	-12.780986
+pt	said	q22-pt mus26	Obrigado, obrigado, doutora.	1888	1824	1888	0	103.154785	-11.67252
+pt	said	q22-pt mus26	Um, obrigada.	1184	1056	1184	0	20.985323	-13.87081
+pt	said	q22-pt mus26	Muito obrigado, Senhor.	1568	1440	1568	0	35.6951	-12.7761345
+pt	said	q22-pt mus26	Tchau, tchau, filho!	1184	1120	1184	0	101.53702	-11.488207
+pt	said	q22-pt mus26	As valeus valeu.	1120	1024	1152	0	26.671299	-12.982229
+pt	said	q22-pt mus26	Obrigada, professora.	1536	1472	1536	0	38.299145	-12.71567
+pt	said	q22-pt mus26	Valeu, galeras!	1120	1024	1120	0	109.14284	-14.958805
+pt	said	q22-pt noisy	Obrigado, pessoal.	1440	1344	1440	0	1.2774336	-9.767443
+pt	said	q22-pt noisy	Valeu, irmão.	960	864	960	0	1.3622432	-10.8887205
+pt	said	q22-pt noisy	Tchau, Joana.	864	768	896	0	1.5664814	-12.455143
+pt	said	q22-pt noisy	Obrigado, obrigado, doutora.	1824	1696	1824	0	1.4716308	-9.87442
+pt	said	q22-pt noisy	Muito obrigado, Senhor.	1600	1472	1600	0	1.3333614	-11.113661
+pt	said	q22-pt noisy	As valeus valeu.	1056	928	1056	0	2.1002128	-11.579175
+pt	said	q22-pt noisy	Obrigada, professora.	1472	1376	1504	0	1.4809246	-10.626814
+pt	said	q22-pt noisy	Valeu, galeras!	1152	992	1152	0	2.6582334	-13.059488
+pt	said	q22-pt noisy	Obrigado, pessoal.	1536	1408	1536	0	1.5135591	-10.499832
+pt	said	q22-pt noisy	Valeu, irmão.	1056	992	1056	0	1.0255309	-12.175075
+pt	said	q22-pt noisy	Tchau, Joenan.	992	896	992	0	1.7017263	-11.826421
+pt	said	q22-pt noisy	Obrigado, obrigado, doutora.	1920	1824	1920	0	1.4753264	-11.051666
+pt	said	q22-pt noisy	Um, obrigada.	1248	1120	1248	0	1.0353303	-12.717304
+pt	said	q22-pt noisy	Muito obrigado, senhor.	1536	1408	1568	0	1.2068357	-11.876502
+pt	said	q22-pt noisy	As valeu, valeu.	1056	992	1152	0	1.4061135	-13.007477
+pt	said	q22-pt noisy	Obrigada, professora.	1600	1504	1600	0	1.3448869	-11.634266
+pt	said	q22-pt noisy	Valeu, galeras!	1024	928	1056	0	3.6836605	-13.527708
+pt	said	q22-pt phone	Obrigadas.	928	864	928	1	45.567745	-11.607292
+pt	said	q22-pt phone	Muito obrigado.	1216	1120	1216	1	37.675415	-11.018361
+pt	said	q22-pt phone	Valeus, valeu!	928	896	928	1	44.48717	-11.619844
+pt	said	q22-pt phone	Tchau.	416	384	416	1	32.430286	-9.762605
+pt	said	q22-pt phone	Obrigada.	928	832	928	1	43.22968	-13.238793
+pt	said	q22-pt phone	Muito obrigado.	1184	1088	1184	1	38.324265	-11.696703
+pt	said	q22-pt phone	Valeu, valeu!	1056	992	1056	1	42.597393	-11.891476
+pt	said	q22-pt phone	Tchau.	448	384	448	1	29.657995	-9.982552
+pt	said	q22-pt phone	Obrigado, pessoal.	1440	1344	1440	1	38.24744	-8.742826
+pt	said	q22-pt phone	Valeu, irmão!	928	864	928	1	41.12035	-10.515282
+pt	said	q22-pt phone	Tchau, Joana.	864	832	864	1	39.493187	-12.087624
+pt	said	q22-pt phone	Obrigado, obrigado, doutora.	1824	1760	1856	1	37.219578	-8.650708
+pt	said	q22-pt phone	Uns obrigadas.	1216	960	1216	1	39.01167	-10.625453
+pt	said	q22-pt phone	Muito obrigado, Senhor.	1568	1440	1568	1	37.984974	-10.596223
+pt	said	q22-pt phone	Tchau, tchau, filho.	1120	1056	1120	1	36.308422	-11.721712
+pt	said	q22-pt phone	As valeu, valeu.	1024	928	1024	1	43.0097	-11.194609
+pt	said	q22-pt phone	Obrigada, professora.	1472	1376	1472	1	36.96294	-10.308918
+pt	said	q22-pt phone	Valeu, galeras!	1120	1056	1152	1	43.16145	-12.8632345
+pt	said	q22-pt phone	Obrigado, pessoal.	1440	1408	1440	1	39.870567	-9.705137
+pt	said	q22-pt phone	Valeu, irmão.	1056	1024	1088	1	39.71953	-11.544054
+pt	said	q22-pt phone	Obrigado, obrigado, doutora.	1888	1824	1888	1	36.971737	-10.076055
+pt	said	q22-pt phone	Muito obrigado, senhor.	1536	1440	1568	1	38.607883	-10.886486
+pt	said	q22-pt phone	Tchau, tchau, filho!	1184	1120	1216	1	37.852673	-9.752924
+pt	said	q22-pt phone	As valeu, valeu.	1120	1024	1120	1	40.547867	-11.369307
+pt	said	q22-pt phone	Obrigada, professora.	1536	1472	1568	1	38.779247	-11.447358
+pt	said	q22-pt phone	Valeu, galeras!	992	928	1088	1	45.82913	-13.255849
+pt	said	q22-pt phoneq	Obrigadas.	896	832	928	1	19.0085	-11.578508
+pt	said	q22-pt phoneq	Muito obrigado.	1184	1088	1184	1	12.888787	-10.984755
+pt	said	q22-pt phoneq	Valeus, valeu!	928	896	928	1	18.361576	-11.623657
+pt	said	q22-pt phoneq	Tchau.	448	416	448	1	6.615815	-9.7331295
+pt	said	q22-pt phoneq	Obrigada.	928	832	928	1	16.795547	-13.207212
+pt	said	q22-pt phoneq	Muito obrigado.	1184	1088	1184	1	12.313463	-11.680752
+pt	said	q22-pt phoneq	Valeu, valeu!	1024	992	1088	1	16.3866	-11.883893
+pt	said	q22-pt phoneq	Tchau.	448	416	480	1	5.122405	-9.95421
+pt	said	q22-pt phoneq	Obrigado, pessoal.	1408	1376	1440	1	12.256655	-8.756411
+pt	said	q22-pt phoneq	Valeu, irmão.	928	864	928	1	14.888409	-10.540308
+pt	said	q22-pt phoneq	Tchau, Joana.	864	800	864	1	13.486376	-12.078138
+pt	said	q22-pt phoneq	Obrigado, obrigado, doutora.	1824	1728	1856	1	10.78657	-8.991996
+pt	said	q22-pt phoneq	Uns obrigadas.	1184	960	1184	1	13.073902	-10.767054
+pt	said	q22-pt phoneq	Muito obrigado, Senhor.	1536	1440	1536	1	11.803147	-10.582653
+pt	said	q22-pt phoneq	Tchau, tchau, filho.	1120	1024	1120	1	10.231411	-11.718249
+pt	said	q22-pt phoneq	As valeu, valeu.	992	928	992	1	16.57555	-11.188929
+pt	said	q22-pt phoneq	Obrigada, professora.	1472	1376	1472	1	11.211499	-10.291283
+pt	said	q22-pt phoneq	Valeu, galeras!	1056	992	1088	1	16.681515	-12.865052
+pt	said	q22-pt phoneq	Obrigado, pessoal.	1440	1376	1440	1	13.722658	-9.720493
+pt	said	q22-pt phoneq	Valeu, irmão.	1120	1024	1120	1	13.310307	-11.526116
+pt	said	q22-pt phoneq	Obrigado, obrigado, doutora.	1856	1792	1856	1	11.473942	-10.073284
+pt	said	q22-pt phoneq	Muito obrigado, senhor.	1568	1440	1568	1	12.2017975	-10.8757515
+pt	said	q22-pt phoneq	Ad valeu, valeu.	1120	1024	1120	1	14.346709	-11.347025
+pt	said	q22-pt phoneq	Obrigada, professora.	1536	1440	1536	1	12.847053	-11.436601
+pt	said	q22-pt phoneq	Valeu, galeras!	992	928	992	1	19.379759	-13.233921
+pt	said	q22-pt q26	Obrigadas.	928	864	960	1	33.655807	-12.9156065
+pt	said	q22-pt q26	Muito obrigados.	1216	1152	1216	1	27.499369	-12.567683
+pt	said	q22-pt q26	Valeu, valeu!	928	896	928	1	35.88235	-12.760809
+pt	said	q22-pt q26	Tchau.	416	416	416	1	23.575756	-11.434616
+pt	said	q22-pt q26	Obrigada.	928	896	928	1	34.514214	-14.663053
+pt	said	q22-pt q26	Muito obrigado.	1184	1088	1184	1	31.440857	-13.580083
+pt	said	q22-pt q26	Valeu, valeu!	1056	992	1056	1	36.42935	-13.19779
+pt	said	q22-pt q26	Tchau.	448	416	448	1	19.140875	-11.685619
+pt	said	q22-pt q26	Obrigado, pessoal.	1408	1280	1408	1	31.307184	-10.124415
+pt	said	q22-pt q26	Valeu, irmão!	928	896	960	1	35.085754	-11.709988
+pt	said	q22-pt q26	Tchau, Joana.	864	864	864	1	30.028702	-13.766985
+pt	said	q22-pt q26	Obrigado, obrigado, doutora.	1856	1760	1856	1	27.69094	-10.396194
+pt	said	q22-pt q26	Uns obrigadas.	1216	1120	1216	1	30.379282	-12.223834
+pt	said	q22-pt q26	Muito obrigado, Senhor.	1568	1504	1600	1	27.070236	-11.902512
+pt	said	q22-pt q26	As valeu, valeu.	1024	960	1024	1	34.678154	-12.610059
+pt	said	q22-pt q26	Obrigada, professora.	1472	1376	1472	1	28.943275	-11.334783
+pt	said	q22-pt q26	Valeu, galeras!	1120	1056	1120	1	35.21601	-14.055042
+pt	said	q22-pt q26	Obrigado, pessoal.	1440	1408	1440	1	33.281708	-11.180965
+pt	said	q22-pt q26	Valeu, irmão!	1088	1024	1088	1	32.911022	-13.194594
+pt	said	q22-pt q26	Tchau, Joana.	960	960	960	1	37.038376	-12.767354
+pt	said	q22-pt q26	Obrigado, obrigado, doutora.	1888	1824	1888	1	30.950834	-11.603274
+pt	said	q22-pt q26	Um, obrigada.	1184	928	1184	1	34.599	-13.333752
+pt	said	q22-pt q26	Muito obrigado, Senhor.	1536	1504	1568	1	30.039818	-12.740543
+pt	said	q22-pt q26	Tchau, tchau, filho!	1184	1120	1184	1	29.500223	-11.483383
+pt	said	q22-pt q26	As valeus valeu.	1088	992	1120	1	33.71061	-13.973711
+pt	said	q22-pt q26	Obrigada, professora.	1536	1472	1536	1	31.884422	-12.646019
+pt	said	q22-pt q26	Valeu, galeras!	1056	992	1088	1	37.54349	-14.943891
+pt	said	q22-pt q34	Obrigadas.	928	864	960	1	25.846676	-12.915108
+pt	said	q22-pt q34	Muito obrigados.	1216	1152	1216	1	19.524803	-12.564987
+pt	said	q22-pt q34	Valeu, valeu!	928	896	960	1	28.411037	-12.756834
+pt	said	q22-pt q34	Tchau.	416	416	416	1	16.35796	-11.421513
+pt	said	q22-pt q34	Obrigada.	928	864	928	1	26.553114	-14.656701
+pt	said	q22-pt q34	Muito obrigado.	1184	1088	1184	1	27.333366	-13.571089
+pt	said	q22-pt q34	Valeu, valeu!	1056	992	1056	1	28.381704	-13.199287
+pt	said	q22-pt q34	Tchau.	448	448	480	1	11.631693	-11.65762
+pt	said	q22-pt q34	Obrigado, pessoal.	1376	1312	1408	1	21.528625	-10.106104
+pt	said	q22-pt q34	Valeu, irmão!	960	896	960	1	25.681355	-11.712593
+pt	said	q22-pt q34	Tchau, Joana.	864	864	864	1	21.93719	-13.774242
+pt	said	q22-pt q34	Obrigado, obrigado, doutora.	1824	1728	1824	1	19.819159	-10.352944
+pt	said	q22-pt q34	Uns obrigadas.	1216	1088	1216	1	22.3327	-12.347805
+pt	said	q22-pt q34	Muito obrigado, Senhor.	1568	1472	1568	1	19.14577	-11.924516
+pt	said	q22-pt q34	As valeu, valeu.	992	960	992	1	26.559185	-12.600851
+pt	said	q22-pt q34	Obrigada, professora.	1472	1408	1472	1	21.224106	-11.328969
+pt	said	q22-pt q34	Valeu, galeras!	1120	1088	1120	1	27.06816	-14.053754
+pt	said	q22-pt q34	Obrigado, pessoal.	1440	1408	1440	1	25.59341	-11.08307
+pt	said	q22-pt q34	Valeu, irmão!	1088	1024	1088	1	25.05361	-13.195656
+pt	said	q22-pt q34	Tchau, Joana.	960	960	960	1	29.03239	-12.769818
+pt	said	q22-pt q34	Obrigado, obrigado, doutora.	1888	1824	1888	1	22.988995	-11.507506
+pt	said	q22-pt q34	Um, obrigada.	1184	928	1184	1	27.95356	-12.928466
+pt	said	q22-pt q34	Muito obrigado, Senhor.	1536	1504	1568	1	22.349663	-12.737032
+pt	said	q22-pt q34	As valeus valeu.	1088	992	1120	1	25.492857	-14.474502
+pt	said	q22-pt q34	Obrigada, professora.	1504	1472	1536	1	23.825203	-12.53451
+pt	said	q22-pt q34	Valeu, galeras!	1056	992	1088	1	29.756987	-14.941907
+pt	said	q22-pt q42	Obrigadas.	928	864	960	1	17.78727	-12.865363
+pt	said	q22-pt q42	Muito obrigado.	1216	1120	1248	1	11.923592	-12.555233
+pt	said	q22-pt q42	Valeus, valeu!	896	896	960	1	20.40133	-12.740808
+pt	said	q22-pt q42	Tchau.	448	416	448	1	8.543417	-11.425395
+pt	said	q22-pt q42	Obrigada.	928	832	928	1	18.698269	-14.635924
+pt	said	q22-pt q42	Muito obrigado.	1184	1088	1184	1	19.193302	-13.5871525
+pt	said	q22-pt q42	Valeu, valeu!	1056	992	1088	1	20.333868	-13.206553
+pt	said	q22-pt q42	Tchau.	448	448	512	1	4.1547537	-11.589313
+pt	said	q22-pt q42	Obrigado, pessoal.	1408	1344	1408	1	15.559374	-10.125307
+pt	said	q22-pt q42	Valeu, irmão.	960	896	960	1	17.844074	-11.701603
+pt	said	q22-pt q42	Tchau, Joana.	864	832	864	1	13.909081	-13.742151
+pt	said	q22-pt q42	Obrigado, obrigado, doutora.	1824	1728	1824	1	12.243188	-10.387573
+pt	said	q22-pt q42	Uns obrigadas.	1216	1056	1216	1	14.477349	-12.356573
+pt	said	q22-pt q42	Muito obrigado, Senhor.	1536	1440	1536	1	13.641523	-11.909224
+pt	said	q22-pt q42	Tchau, tchau, filho.	1120	1120	1120	1	10.317377	-12.798797
+pt	said	q22-pt q42	As valeu, valeu.	992	928	992	1	18.716564	-12.591681
+pt	said	q22-pt q42	Obrigada, professora.	1472	1408	1472	1	13.333192	-11.30542
+pt	said	q22-pt q42	Valeu, galeras!	1120	1088	1120	1	19.27523	-14.051641
+pt	said	q22-pt q42	Obrigado, pessoal.	1440	1376	1440	1	17.50964	-11.091342
+pt	said	q22-pt q42	Valeu, irmão.	1088	1024	1088	1	16.756977	-13.192728
+pt	said	q22-pt q42	Tchau, Joana.	960	960	960	1	20.971329	-12.764234
+pt	said	q22-pt q42	Obrigado, obrigado, doutora.	1888	1824	1888	1	15.608072	-11.571634
+pt	said	q22-pt q42	Um, obrigada.	1184	928	1184	1	18.787167	-13.841593
+pt	said	q22-pt q42	Muito obrigado, senhor.	1568	1472	1568	1	14.310823	-12.738678
+pt	said	q22-pt q42	As valeus valeu.	1120	992	1120	1	17.610834	-13.743205
+pt	said	q22-pt q42	Obrigada, professora.	1536	1440	1536	1	16.006514	-12.611341
+pt	said	q22-pt q42	Valeu, galeras!	1088	992	1088	1	21.625633	-14.947228
+pt	said	q22-pt soft	Obrigado, pessoal.	1408	1312	1408	1	17.630898	-12.491373
+pt	said	q22-pt soft	Valeu, irmão.	928	896	960	1	19.84156	-14.636654
+pt	said	q22-pt soft	Tchau, Joana.	864	864	928	1	16.67563	-16.089022
+pt	said	q22-pt soft	Obrigado, obrigado, doutora.	1824	1728	1824	1	15.911826	-12.488823
+pt	said	q22-pt soft	Uns obrigadas.	1216	992	1216	1	18.718674	-14.617283
+pt	said	q22-pt soft	Muito obrigado, Senhor.	1568	1440	1568	1	16.928417	-14.230107
+pt	said	q22-pt soft	Tchau, tchau, filho.	1120	1088	1120	1	15.17926	-14.898941
+pt	said	q22-pt soft	As valeu, valeu.	1024	960	1024	1	23.009682	-14.933294
+pt	said	q22-pt soft	Obrigada, professora.	1472	1408	1472	1	18.42321	-14.119591
+pt	said	q22-pt soft	Valeu, galeras!	1088	1024	1120	1	23.050062	-16.690567
+pt	said	q22-pt soft	Obrigado, pessoal.	1440	1408	1440	1	20.657421	-13.354809
+pt	said	q22-pt soft	Valeu, irmão.	1088	1024	1088	1	19.381872	-15.07502
+pt	said	q22-pt soft	Tchau, Joana.	992	960	992	1	26.252808	-14.166651
+pt	said	q22-pt soft	Obrigado, obrigado, doutora.	1856	1792	1856	1	20.045849	-13.469471
+pt	said	q22-pt soft	Muito obrigado, senhor.	1536	1472	1568	1	20.10823	-14.528078
+pt	said	q22-pt soft	As valeu, valeu.	1120	1024	1120	1	21.920671	-14.687729
+pt	said	q22-pt soft	Obrigada, professora.	1536	1440	1536	1	20.45654	-14.595695
+pt	said	q22-pt soft	Valeu, galeras!	1024	960	1056	1	26.419651	-16.913654
+en	said	q22-en cheap22	Thanks.	544	448	544	1	21.43435	-18.787086
+en	said	q22-en cheap22	Thank you so much.	960	864	960	1	29.48155	-17.707525
+en	said	q22-en cheap22	Bye.	448	416	448	1	30.00633	-22.637966
+en	said	q22-en cheap22	Thanks, thanks.	960	832	960	1	22.310366	-19.977001
+en	said	q22-en cheap22	Thanks.	576	544	576	1	29.023306	-15.506838
+en	said	q22-en cheap22	Thank you so much.	1120	1056	1120	1	28.019703	-13.22381
+en	said	q22-en cheap22	Bye.	544	448	544	1	33.92776	-17.36245
+en	said	q22-en cheap22	Thanks, thanks.	896	832	896	1	31.515528	-14.637586
+en	said	q22-en cheap22	Thanks guys.	928	736	960	1	24.395117	-21.423054
+en	said	q22-en cheap22	Thank you, ma'am.	864	800	864	1	28.009716	-19.545666
+en	said	q22-en cheap22	Bye, Tom.	736	384	864	1	21.242607	-22.04969
+en	said	q22-en cheap22	Thank you, thank you everyone.	1472	1376	1696	1	24.516167	-18.281351
+en	said	q22-en cheap22	Oh, thank you.	896	768	928	1	24.91927	-22.151716
+en	said	q22-en cheap22	Thanks a lot, man.	1056	960	1056	1	28.728653	-19.934105
+en	said	q22-en cheap22	Bye bye, sweetie.	1056	896	1056	1	23.79141	-20.405132
+en	said	q22-en cheap22	Okay, thanks.	960	832	1120	1	22.186562	-19.09616
+en	said	q22-en cheap22	Thanks, Mom.	928	736	928	1	20.597301	-18.027283
+en	said	q22-en cheap22	Bye everyone.	864	544	960	1	23.988062	-21.674335
+en	said	q22-en cheap22	Thanks guys.	1056	992	1056	1	29.850952	-16.09531
+en	said	q22-en cheap22	Thank you, ma'am.	928	864	960	1	28.855108	-13.148085
+en	said	q22-en cheap22	Bye, Tom.	800	704	832	1	34.491085	-14.622823
+en	said	q22-en cheap22	Thank you, thank you everyone.	1632	1600	1632	1	27.393219	-12.669407
+en	said	q22-en cheap22	Oh, thank you.	896	768	896	1	30.465925	-16.206667
+en	said	q22-en cheap22	Thanks a lot, man.	1152	1088	1152	1	31.594406	-15.677042
+en	said	q22-en cheap22	Bye bye, sweetie.	1056	1024	1088	1	32.51142	-13.458266
+en	said	q22-en cheap22	Okay, thanks.	992	896	992	1	34.15922	-15.284716
+en	said	q22-en cheap22	Thanks mom.	864	800	864	1	26.436222	-12.82597
+en	said	q22-en cheap22	Bye everyone.	992	896	992	1	30.10322	-14.768014
+en	said	q22-en cheap38	Thanks.	544	416	544	1	12.319971	-18.758394
+en	said	q22-en cheap38	Thank you so much.	960	896	960	1	15.666114	-17.675503
+en	said	q22-en cheap38	Bye.	480	448	512	1	16.414463	-22.502337
+en	said	q22-en cheap38	Thanks, thanks.	864	800	960	1	8.334839	-19.936651
+en	said	q22-en cheap38	Thanks.	576	544	576	1	15.043821	-15.5252075
+en	said	q22-en cheap38	Thank you so much.	1088	1056	1088	1	14.45927	-13.214935
+en	said	q22-en cheap38	Bye.	544	448	544	1	19.731619	-17.31243
+en	said	q22-en cheap38	Thanks, thanks.	864	864	864	1	17.766865	-14.612776
+en	said	q22-en cheap38	Thanks guys.	928	768	960	1	13.289814	-21.408522
+en	said	q22-en cheap38	Thank you, ma'am.	832	768	832	1	13.853179	-19.523746
+en	said	q22-en cheap38	Bye, Tom.	704	384	864	1	7.764471	-22.560282
+en	said	q22-en cheap38	Thank you, thank you everyone.	1504	1344	1664	1	10.84736	-18.26413
+en	said	q22-en cheap38	Oh, thank you.	896	768	928	1	8.922333	-21.797514
+en	said	q22-en cheap38	Thanks a lot, man.	1056	960	1056	1	14.754936	-19.9122
+en	said	q22-en cheap38	Bye bye, sweetie.	1056	896	1056	1	9.396214	-20.353334
+en	said	q22-en cheap38	Okay, thanks.	928	768	1152	1	8.225509	-19.171465
+en	said	q22-en cheap38	Thanks, Mom.	896	736	896	1	11.929568	-18.013973
+en	said	q22-en cheap38	Bye, everyone.	896	512	992	1	10.359609	-21.582413
+en	said	q22-en cheap38	Thanks guys.	1024	992	1024	1	15.813525	-16.08868
+en	said	q22-en cheap38	Thank you, ma'am.	896	864	896	1	15.595057	-13.116832
+en	said	q22-en cheap38	Bye, Tom.	800	704	832	1	20.659712	-14.62592
+en	said	q22-en cheap38	Thank you, thank you everyone.	1632	1600	1664	1	13.511221	-12.646881
+en	said	q22-en cheap38	Oh, thank you.	896	768	928	1	16.38137	-16.17532
+en	said	q22-en cheap38	Thanks a lot, man.	1152	1088	1152	1	17.910011	-15.661968
+en	said	q22-en cheap38	Bye bye, sweetie.	1024	1024	1088	1	18.723713	-13.4408245
+en	said	q22-en cheap38	Okay, thanks.	992	928	992	1	20.010971	-15.249423
+en	said	q22-en cheap38	Thanks mom.	864	800	864	1	14.937068	-12.824384
+en	said	q22-en cheap38	Bye everyone.	960	896	992	1	16.189419	-14.723634
+en	said	q22-en clean	Uh, thanks.	704	608	1024	0	48.6315	-19.17958
+en	said	q22-en clean	Thanks.	704	640	736	0	43.441742	-19.612158
+en	said	q22-en clean	Thanks.	544	448	544	0	41.63448	-18.555204
+en	said	q22-en clean	Thanks.	448	384	448	0	45.37275	-19.645452
+en	said	q22-en clean	Thank you so much.	1184	1120	1184	0	46.19198	-17.329353
+en	said	q22-en clean	Thank you so much.	928	928	960	0	49.427094	-17.22505
+en	said	q22-en clean	Thank you so much.	736	672	736	0	50.87591	-17.894766
+en	said	q22-en clean	Thank you so much.	640	576	640	0	55.65007	-18.539291
+en	said	q22-en clean	Bye.	448	256	448	0	50.496246	-22.3121
+en	said	q22-en clean	Uh, thanks, thanks.	1440	1280	1696	0	42.640896	-19.004078
+en	said	q22-en clean	Thanks, thanks.	1216	1152	1376	0	42.40547	-18.628601
+en	said	q22-en clean	Thanks, thanks.	992	864	992	0	39.986427	-19.729218
+en	said	q22-en clean	Thanks, thanks.	800	704	800	0	40.292576	-19.094923
+en	said	q22-en clean	Thanks, thanks.	544	448	576	0	42.051414	-20.335066
+en	said	q22-en clean	Thanks.	1312	1216	1312	0	52.33529	-13.840795
+en	said	q22-en clean	Thanks.	800	736	800	0	47.52005	-14.684129
+en	said	q22-en clean	Thanks.	576	544	576	1	49.998447	-15.003271
+en	said	q22-en clean	Thanks.	480	448	512	1	52.36081	-14.408758
+en	said	q22-en clean	Thanks.	448	416	448	1	54.95462	-11.74423
+en	said	q22-en clean	Thank you so much.	1472	1376	1472	0	47.639843	-13.081642
+en	said	q22-en clean	Thank you so much.	1120	1088	1120	0	48.18647	-12.77144
+en	said	q22-en clean	Thank you so much.	992	960	992	0	48.844456	-12.963662
+en	said	q22-en clean	Thank you so much.	704	640	704	0	51.129856	-12.199797
+en	said	q22-en clean	Bye.	736	608	768	0	51.369083	-19.409237
+en	said	q22-en clean	Bye.	544	448	576	1	54.289204	-16.988916
+en	said	q22-en clean	Bye.	384	384	416	1	53.314583	-16.832443
+en	said	q22-en clean	Bye.	384	352	384	1	55.89708	-16.625711
+en	said	q22-en clean	Uh, thanks, thanks.	1824	1632	1856	1	46.72449	-13.718044
+en	said	q22-en clean	Thanks, thanks.	1216	1152	1248	0	51.45727	-13.707814
+en	said	q22-en clean	Thanks, thanks.	896	864	896	1	52.582424	-14.201898
+en	said	q22-en clean	Thanks, thanks.	800	736	800	0	51.817207	-13.722705
+en	said	q22-en clean	Thanks, thanks.	640	576	640	1	52.891735	-12.640866
+en	said	q22-en clean	Thanks, guys.	1248	1056	1280	0	47.27426	-19.017342
+en	said	q22-en clean	Thanks guys.	928	800	960	0	44.396187	-21.21716
+en	said	q22-en clean	Thanks guys.	704	640	800	0	45.290855	-21.221926
+en	said	q22-en clean	Thank you, ma'am.	1120	1024	1120	0	44.823414	-19.29205
+en	said	q22-en clean	Thank you, ma'am.	864	800	864	0	48.239105	-19.28023
+en	said	q22-en clean	Thank you, ma'am.	640	576	672	0	45.52205	-20.778774
+en	said	q22-en clean	Bye, Tom.	1024	768	1152	0	42.254913	-19.340912
+en	said	q22-en clean	Bye, Tom.	704	448	864	0	41.629967	-23.887192
+en	said	q22-en clean	Bye, Tom.	544	480	640	0	44.181393	-22.727226
+en	said	q22-en clean	Thank you. Thank you, everyone.	1824	1728	2080	0	46.837868	-17.656094
+en	said	q22-en clean	Thank you, thank you everyone.	1504	1408	1696	0	46.578148	-17.964802
+en	said	q22-en clean	Thank you, thank you everyone.	1152	1024	1248	0	45.690964	-18.43362
+en	said	q22-en clean	Oh, thank you.	736	544	1184	1	39.377403	-20.340357
+en	said	q22-en clean	Oh, thank you.	928	768	960	0	44.84819	-21.642395
+en	said	q22-en clean	Oh, thank you.	704	608	704	0	47.55371	-19.105669
+en	said	q22-en clean	Thanks a lot, man.	1312	1248	1408	0	45.946262	-19.203201
+en	said	q22-en clean	Thanks a lot, man.	1056	960	1056	0	48.20141	-19.752123
+en	said	q22-en clean	Thanks a lot, man.	864	736	864	0	50.378143	-21.425283
+en	said	q22-en clean	Bye bye, sweetie.	1344	1152	1344	0	42.075367	-19.415573
+en	said	q22-en clean	Bye bye, sweetie.	1056	896	1056	0	44.27385	-20.213818
+en	said	q22-en clean	Bye bye, sweetie.	832	704	832	0	48.89178	-19.364614
+en	said	q22-en clean	Okay, thanks.	1248	1056	1504	0	45.457764	-19.49582
+en	said	q22-en clean	Okay, thanks.	960	864	1152	0	41.951668	-19.16629
+en	said	q22-en clean	Okay, thanks.	896	736	896	0	45.290234	-17.892435
+en	said	q22-en clean	Thanks, Mom.	1184	1056	1216	0	43.710735	-17.148829
+en	said	q22-en clean	Thanks, Mom.	928	800	928	0	42.256287	-17.838343
+en	said	q22-en clean	Thanks, Mom.	704	640	704	0	43.22113	-18.132488
+en	said	q22-en clean	Bye, everyone.	1120	928	1248	0	44.049164	-18.799568
+en	said	q22-en clean	Bye everyone.	896	544	992	0	44.49463	-21.462067
+en	said	q22-en clean	Bye everyone.	832	672	832	0	46.219322	-19.715015
+en	said	q22-en clean	Thanks guys.	1280	1248	1280	0	51.644314	-14.267358
+en	said	q22-en clean	Thanks guys.	1024	992	1056	0	50.298496	-15.665405
+en	said	q22-en clean	Thanks guys.	832	768	832	1	54.967392	-15.449458
+en	said	q22-en clean	Thank you, ma'am.	1120	1056	1248	0	48.448555	-13.023035
+en	said	q22-en clean	Thank you, ma'am.	960	864	960	0	48.928543	-12.874676
+en	said	q22-en clean	Thank you, ma'am.	736	704	736	0	54.937355	-12.272404
+en	said	q22-en clean	Bye, Tom.	1120	928	1152	1	48.94068	-13.862014
+en	said	q22-en clean	Bye, Tom.	800	704	832	0	55.302288	-14.236938
+en	said	q22-en clean	Thank you, thank you, everyone.	2016	1920	2048	1	44.377266	-13.215515
+en	said	q22-en clean	Thank you, thank you everyone.	1632	1600	1632	1	47.56751	-12.341597
+en	said	q22-en clean	Thank you, thank you everyone.	1376	1344	1376	1	51.24276	-12.434406
+en	said	q22-en clean	Oh, thank you.	1280	1184	1312	0	47.3161	-15.896292
+en	said	q22-en clean	Oh, thank you.	896	736	896	0	51.030678	-15.910696
+en	said	q22-en clean	Oh, thank you.	736	704	736	0	50.637394	-15.261465
+en	said	q22-en clean	Thanks a lot, man.	1440	1408	1440	1	51.793987	-15.00786
+en	said	q22-en clean	Thanks a lot, man.	1152	1088	1152	0	52.35635	-15.237942
+en	said	q22-en clean	Thanks a lot, man.	960	864	960	0	52.502846	-15.205321
+en	said	q22-en clean	Bye bye, sweetie.	1376	1280	1440	0	51.408154	-13.324256
+en	said	q22-en clean	Bye bye, sweetie.	1088	1024	1088	1	52.476284	-12.637667
+en	said	q22-en clean	Bye bye, sweetie.	864	800	864	1	50.70099	-12.264237
+en	said	q22-en clean	Okay, thanks.	1312	1248	1312	0	51.342175	-14.376732
+en	said	q22-en clean	Okay, thanks.	992	960	992	0	54.806736	-14.621115
+en	said	q22-en clean	Okay, thanks.	800	736	800	0	54.229225	-14.222612
+en	said	q22-en clean	Thanks, Mom.	1120	1024	1216	1	48.485783	-13.29873
+en	said	q22-en clean	Thanks, Mom.	896	800	896	0	49.76107	-12.148651
+en	said	q22-en clean	Thanks, Mom.	736	672	736	0	50.573765	-13.1868515
+en	said	q22-en clean	Bye everyone.	1152	1056	1216	1	50.12877	-14.553181
+en	said	q22-en clean	Bye everyone.	992	896	992	1	50.364014	-14.4638
+en	said	q22-en f1	Thanks.	576	448	576	1	8.315617	-17.695787
+en	said	q22-en f1	Thank you so much.	960	864	960	1	9.558633	-18.084637
+en	said	q22-en f1	Bye.	544	448	576	1	9.476381	-21.319454
+en	said	q22-en f1	Thanks, thanks.	992	832	1024	1	8.827803	-18.257826
+en	said	q22-en f1	Thanks.	576	544	576	1	9.408206	-16.014732
+en	said	q22-en f1	Thank you so much.	1120	1024	1120	1	5.4166574	-13.263768
+en	said	q22-en f1	Bye.	512	416	512	1	11.544514	-17.178982
+en	said	q22-en f1	Thanks, thanks.	896	832	896	1	13.557797	-13.680266
+en	said	q22-en f1	Thanks guys.	928	832	1024	1	6.3748016	-22.415306
+en	said	q22-en f1	Thank you, ma'am.	864	672	864	1	10.937006	-17.8497
+en	said	q22-en f1	Bye, Tom.	736	416	896	1	4.1447935	-21.028538
+en	said	q22-en f1	Thank you, thank you, everyone.	1568	1344	1696	1	8.398789	-17.066748
+en	said	q22-en f1	Oh, thank you.	864	768	960	1	5.3047495	-20.3213
+en	said	q22-en f1	Thanks a lot, man.	1056	960	1088	1	8.841509	-18.744747
+en	said	q22-en f1	Bye bye, sweetie.	1056	896	1056	1	4.167746	-19.856525
+en	said	q22-en f1	Okay, thanks.	960	832	1216	1	4.0903625	-18.42224
+en	said	q22-en f1	Thanks, Mom.	896	768	896	1	7.1429963	-18.53001
+en	said	q22-en f1	Bye everyone.	992	512	992	1	7.104586	-22.114355
+en	said	q22-en f1	Thanks guys.	1024	736	1024	1	12.04834	-14.003605
+en	said	q22-en f1	Thank you, ma'am.	928	864	960	1	10.428377	-12.507563
+en	said	q22-en f1	Bye, Tom.	736	672	736	1	14.144316	-14.641671
+en	said	q22-en f1	Thank you, thank you everyone.	1632	1568	1632	1	9.91786	-11.918314
+en	said	q22-en f1	Oh, thank you.	896	704	928	1	12.005024	-14.523962
+en	said	q22-en f1	Thanks a lot, man.	1120	1056	1120	1	13.381573	-15.634285
+en	said	q22-en f1	Bye bye, sweetie.	1024	928	1056	1	12.73815	-12.850961
+en	said	q22-en f1	Okay, thanks.	1024	768	1024	1	16.215635	-13.192732
+en	said	q22-en f1	Thanks, Mom.	832	736	864	1	10.701086	-11.69231
+en	said	q22-en f2	Thanks.	576	448	608	1	10.28734	-18.123339
+en	said	q22-en f2	Thank you so much.	960	768	992	1	10.350878	-16.718822
+en	said	q22-en f2	Bye.	544	416	576	1	7.789296	-20.37362
+en	said	q22-en f2	Thanks, thanks.	960	736	992	1	5.404235	-17.977673
+en	said	q22-en f2	Thanks.	576	512	608	1	12.587621	-14.580328
+en	said	q22-en f2	Thank you so much.	1152	1024	1152	1	10.790118	-11.317587
+en	said	q22-en f2	Thanks, thanks.	864	800	864	1	9.711979	-14.921339
+en	said	q22-en f2	Thank you, ma'am.	864	576	864	1	8.045137	-18.880932
+en	said	q22-en f2	Bye, Tom.	512	320	864	1	4.515549	-21.28602
+en	said	q22-en f2	Thank you, thank you, everyone.	1536	1312	1632	1	9.047235	-19.21394
+en	said	q22-en f2	Oh, thank you.	896	608	928	1	7.9171753	-17.269884
+en	said	q22-en f2	Thanks a lot, man.	992	832	1024	1	7.763791	-21.114576
+en	said	q22-en f2	Bye bye, sweetie.	1088	928	1088	1	4.7165875	-20.710907
+en	said	q22-en f2	Okay, thanks.	1056	768	1184	1	5.842164	-19.345991
+en	said	q22-en f2	Thanks, Mom.	928	704	928	1	4.079535	-18.692387
+en	said	q22-en f2	Bye, everyone.	960	320	992	1	9.546156	-21.116934
+en	said	q22-en f2	Thanks guys.	1024	768	1024	1	9.8616	-14.85253
+en	said	q22-en f2	Thank you, ma'am.	928	864	960	1	11.31688	-12.011008
+en	said	q22-en f2	Bye, Tom.	768	672	800	1	16.042688	-14.177455
+en	said	q22-en f2	Thank you, thank you, everyone.	1632	1536	1632	1	10.321766	-13.79333
+en	said	q22-en f2	Oh, thank you.	896	704	928	1	11.698936	-15.053572
+en	said	q22-en f2	Thanks a lot, man.	1120	1056	1120	1	11.393707	-15.16542
+en	said	q22-en f2	Bye bye, sweetie.	1088	928	1088	1	12.51059	-12.3302
+en	said	q22-en f2	Okay, thanks.	896	800	1024	1	12.881673	-13.722761
+en	said	q22-en f2	Thanks, Mom.	832	736	832	1	12.662999	-12.878866
+en	said	q22-en f3	Bye.	512	384	512	1	4.610865	-21.263767
+en	said	q22-en f3	Thanks.	544	448	576	1	8.617559	-15.685564
+en	said	q22-en f3	Thanks, thanks.	864	768	896	1	11.752465	-14.385117
+en	said	q22-en f3	Thank you, ma'am.	832	512	832	1	4.1247	-20.180094
+en	said	q22-en f3	Bye, Tom.	896	384	928	1	1.4198608	-21.055182
+en	said	q22-en f3	Thank you. Thank you, everyone.	1536	1056	1600	1	3.9129858	-18.826597
+en	said	q22-en f3	Oh, thank you.	928	704	928	1	2.683689	-22.939686
+en	said	q22-en f3	Thanks a lot, man.	1024	832	1024	1	3.772552	-18.259823
+en	said	q22-en f3	Thanks, Mom.	640	416	864	1	1.8020811	-18.893158
+en	said	q22-en f3	Thanks, God.	1024	768	1024	1	7.3909445	-15.679356
+en	said	q22-en f3	Thank you, Ma'am.	928	864	928	1	5.0834355	-15.254392
+en	said	q22-en f3	Bye, Tom.	768	416	800	1	8.093087	-14.128492
+en	said	q22-en f3	Thank you, thank you, everyone.	1664	1504	1664	1	5.3873014	-13.792418
+en	said	q22-en f3	Oh, thank you.	864	544	864	1	6.1054745	-15.634098
+en	said	q22-en f3	Thanks a lot, man.	1184	1056	1184	1	6.0595946	-16.774675
+en	said	q22-en f3	Bye bye, sweetie.	1088	544	1088	1	5.264644	-14.516892
+en	said	q22-en f3	Okay, thanks.	1024	704	1024	1	6.1335506	-15.942673
+en	said	q22-en f3	Thanks, Mom.	832	736	864	1	4.270584	-14.642357
+en	said	q22-en f4	Thank you, man.	736	480	800	1	4.192749	-18.957308
+en	said	q22-en f4	Thank you. Thank you, everyone.	1536	1024	1568	1	4.154438	-18.844254
+en	said	q22-en f4	Oh, thank you.	736	0	896	1	1.5999823	-17.116669
+en	said	q22-en f4	Thanks a lot, man.	1056	800	1088	1	2.557868	-21.102045
+en	said	q22-en f4	Bye bye sweetie.	1088	480	1088	1	2.0506506	-20.354485
+en	said	q22-en f4	Thanks, Mom.	640	384	864	1	0.7071934	-21.100094
+en	said	q22-en f4	Bye everyone.	960	320	960	1	2.2891684	-21.210032
+en	said	q22-en f4	Thanks God.	992	768	1024	1	4.473341	-16.59765
+en	said	q22-en f4	Thank you, man.	864	0	896	1	5.9583874	-14.582276
+en	said	q22-en f4	Thank you, thank you, everyone.	1600	1056	1632	1	3.4496403	-13.634861
+en	said	q22-en f4	Oh, thank you.	544	320	704	1	6.100046	-15.442192
+en	said	q22-en f4	Thanks a lot, man.	1152	1024	1152	1	5.19088	-17.119095
+en	said	q22-en f4	Bye bye Sweden.	928	0	1024	1	5.050665	-13.967569
+en	said	q22-en f4	Thanks, Mom.	864	672	864	1	4.142068	-14.122688
+en	said	q22-en f5	Thank you so much.	1120	960	1120	1	6.9796534	-12.411614
+en	said	q22-en f5	Bye, Tom.	896	256	896	1	1.6184435	-17.926603
+en	said	q22-en f5	Thank you. Thank you, everyone.	1504	0	1600	1	4.8996067	-16.485556
+en	said	q22-en f5	Oh, thank you.	896	0	928	1	2.4386215	-17.979733
+en	said	q22-en f5	Thanks a lot, man.	544	0	928	1	3.5332832	-19.065868
+en	said	q22-en f5	Thanks God.	992	352	992	1	6.358408	-13.368662
+en	said	q22-en f5	Thank you, man.	896	512	928	1	9.226109	-12.135345
+en	said	q22-en f5	Thank you, thank you, everyone.	1664	1024	1664	1	5.9073787	-12.330273
+en	said	q22-en f5	All thank you.	576	0	704	1	6.9473624	-14.079362
+en	said	q22-en f5	Thanks a lot, man.	1152	960	1152	1	6.4576015	-14.294071
+en	said	q22-en f5	Bye bye sweetie.	544	0	1056	1	6.3894973	-8.560505
+en	said	q22-en f5	Okay, thanks.	1056	768	1056	1	7.3783	-14.199995
+en	said	q22-en f5	Thanks, Mom.	864	736	896	1	6.7222114	-12.263532
+en	said	q22-en f6	Thanks.	544	320	544	1	3.2737155	-14.9892
+en	said	q22-en f6	Thanks, thanks.	864	544	864	1	4.460611	-16.013786
+en	said	q22-en f6	Thank you. Thank you, everyone.	1440	0	1600	1	1.2470102	-19.905884
+en	said	q22-en f6	always thank you.	768	0	864	1	1.6950293	-21.581022
+en	said	q22-en f6	Thanks a lot, man.	992	0	1024	1	1.3114605	-20.192518
+en	said	q22-en f6	Thanks, Mom.	704	320	800	1	0.73855114	-18.762896
+en	said	q22-en f6	Thanks God.	960	576	992	1	3.116641	-17.540682
+en	said	q22-en f6	Thank you, man.	928	288	928	1	2.4359903	-13.899669
+en	said	q22-en f6	Thank you, thank you, everyone.	1632	896	1664	1	3.6458354	-14.817366
+en	said	q22-en f6	Always thank you.	576	352	768	1	3.8867922	-15.08916
+en	said	q22-en f6	Thanks a lot, man.	1152	992	1152	1	2.8634324	-15.548152
+en	said	q22-en f6	Bye bye sweetie.	1056	448	1088	1	3.4620357	-13.759774
+en	said	q22-en f6	Thanks, Mom.	896	608	896	1	2.9761677	-15.334669
+en	said	q22-en f7	Thanks.	448	288	480	1	0.87933207	-11.124439
+en	said	q22-en f7	Thanks, thanks.	736	544	768	1	1.2231159	-11.350099
+en	said	q22-en f7	thank you thank you everyone.	1408	0	1632	1	0.5827427	-11.837187
+en	said	q22-en f7	Oh, thank you.	800	0	800	1	0.57921314	-13.83627
+en	said	q22-en f7	Thanks a lot, man.	1056	640	1088	1	0.34410858	-11.378174
+en	said	q22-en f7	Thanks, mom.	864	384	896	1	0.46931267	-11.795205
+en	said	q22-en f7	Thanks God.	832	352	864	1	0.74972963	-11.624169
+en	said	q22-en f7	Thank you, man.	480	0	832	1	0.72670555	-8.508165
+en	said	q22-en f7	Thank you, thank you, everyone.	1664	1440	1664	1	0.82676697	-9.01846
+en	said	q22-en f7	Oh, thank you.	768	0	800	1	0.60075855	-12.120518
+en	said	q22-en f7	Thanks a lot, man.	1152	896	1184	1	0.6881428	-10.77039
+en	said	q22-en f7	Bye bye Sweden.	1088	736	1088	1	0.9713278	-10.889802
+en	said	q22-en f7	Thanks, Mom.	832	672	864	1	0.6337857	-10.1338005
+en	said	q22-en f8	Thanks.	512	352	544	1	2.9733057	-17.315687
+en	said	q22-en f8	Thanks, thanks.	896	608	896	1	5.076151	-14.217213
+en	said	q22-en f8	Thanks, guys.	896	256	960	1	1.6030359	-20.169962
+en	said	q22-en f8	Thank you, thank you everyone.	1664	0	1664	1	1.6804247	-16.906912
+en	said	q22-en f8	Oh, thank you.	864	0	928	1	1.7830086	-19.289795
+en	said	q22-en f8	Thanks a lot, Nick.	896	0	1024	1	1.2322235	-19.107779
+en	said	q22-en f8	Bye bye sweet.	992	256	1120	1	1.4098425	-19.291925
+en	said	q22-en f8	Thanks, Mom.	736	544	896	1	0.56123257	-17.056978
+en	said	q22-en f8	Thanks God.	992	544	1024	1	3.8188381	-15.279657
+en	said	q22-en f8	Thank you, man.	928	384	960	1	4.2656837	-13.806343
+en	said	q22-en f8	Thank you, thank you, everyone.	1600	0	1632	1	4.7050695	-14.1056
+en	said	q22-en f8	All thank you.	768	320	768	1	3.5950193	-15.8135395
+en	said	q22-en f8	Thanks a lot, man.	1120	768	1152	1	4.3112044	-16.566456
+en	said	q22-en f8	Bye bye sweetie.	352	0	832	1	9.812149	-11.367205
+en	said	q22-en hiss12	Thanks guys.	1024	320	1056	0	1.3194304	-17.891846
+en	said	q22-en hiss12	Thank you, ma'am.	864	736	864	0	1.4423318	-17.298904
+en	said	q22-en hiss12	Bye, Tom.	768	384	896	1	0.5642128	-17.33661
+en	said	q22-en hiss12	Thank you, thank you everyone.	1568	1344	1696	0	1.1464562	-16.215424
+en	said	q22-en hiss12	Oh, thank you.	992	768	992	0	0.43875313	-17.955381
+en	said	q22-en hiss12	Thanks a lot, ma'am.	1056	928	1088	0	0.68393946	-17.396646
+en	said	q22-en hiss12	Bye bye, sweetie.	1088	896	1088	1	0.9234891	-17.330029
+en	said	q22-en hiss12	Okay, thanks.	1056	864	1184	1	1.0190053	-16.52756
+en	said	q22-en hiss12	Thanks, Mom.	928	640	928	0	0.7699733	-16.00971
+en	said	q22-en hiss12	Bye everyone.	992	800	992	0	1.2516718	-17.917953
+en	said	q22-en hiss12	Thanks guys.	960	800	992	1	3.328896	-14.705795
+en	said	q22-en hiss12	Thank you, ma'am.	928	864	928	1	2.8739252	-12.477151
+en	said	q22-en hiss12	Bye, Tom.	800	704	832	1	5.226996	-13.318547
+en	said	q22-en hiss12	Thank you, thank you everyone.	1664	1600	1664	1	2.7406564	-11.677774
+en	said	q22-en hiss12	Oh, thank you.	896	768	928	1	2.1360822	-14.645344
+en	said	q22-en hiss12	Thanks a lot, man.	1120	1056	1152	1	3.6426234	-14.169498
+en	said	q22-en hiss12	Bye bye, sweetie.	1088	992	1088	1	5.1023636	-11.913452
+en	said	q22-en hiss12	Okay, thanks.	992	864	992	1	4.7455025	-13.679996
+en	said	q22-en hiss12	Thanks mom.	864	768	864	1	1.6303711	-11.671101
+en	said	q22-en hiss12	Bye everyone.	992	896	1024	1	2.6653094	-13.303879
+en	said	q22-en hiss20q	Thanks guys.	1056	768	1120	1	2.7189837	-20.4245
+en	said	q22-en hiss20q	Thank you, ma'am.	832	704	864	1	4.6939187	-18.846375
+en	said	q22-en hiss20q	Bye, Tom.	768	384	896	1	2.6271057	-21.149979
+en	said	q22-en hiss20q	Thank you, thank you everyone.	1536	1344	1696	1	3.0258465	-17.644478
+en	said	q22-en hiss20q	Oh, thank you.	832	736	992	1	2.7974753	-19.534641
+en	said	q22-en hiss20q	Thanks a lot, man.	1088	960	1088	1	3.6633263	-19.215448
+en	said	q22-en hiss20q	Bye bye, sweetie.	1088	928	1088	1	3.823752	-19.62842
+en	said	q22-en hiss20q	Okay, thanks.	1024	864	1216	1	2.285378	-18.696339
+en	said	q22-en hiss20q	Thanks, Mom.	832	672	896	1	1.0006657	-21.19314
+en	said	q22-en hiss20q	Bye everyone.	896	512	960	1	3.3843412	-20.615932
+en	said	q22-en hiss20q	Thanks guys.	1024	992	1024	1	8.463299	-15.483788
+en	said	q22-en hiss20q	Thank you, ma'am.	960	864	960	1	9.0985565	-12.798724
+en	said	q22-en hiss20q	Bye, Tom.	832	736	864	1	11.888851	-14.0956745
+en	said	q22-en hiss20q	Thank you, thank you everyone.	1664	1600	1664	1	7.424161	-12.210856
+en	said	q22-en hiss20q	Oh, thank you.	896	768	928	1	7.6389847	-15.715194
+en	said	q22-en hiss20q	Thanks a lot, man.	1152	1088	1184	1	9.212905	-14.97617
+en	said	q22-en hiss20q	Bye bye, sweetie.	1088	1024	1088	1	11.356778	-12.558281
+en	said	q22-en hiss20q	Okay, thanks.	992	928	1024	1	10.449165	-14.484243
+en	said	q22-en hiss20q	Thanks mom.	896	832	928	1	5.644539	-12.062894
+en	said	q22-en hiss20q	Bye everyone.	992	896	1024	1	8.620784	-14.258714
+en	made	q22-en m1	Thank you, Anna.	608	0	1152	1	-0.33877754	-41.413284
+en	made	q22-en m1	Thank you, thank you everyone.	1632	992	1632	1	-0.120853424	-38.075443
+en	made	q22-en m2	Thank you everyone.	960	0	992	1	0.084391594	-31.875816
+en	made	q22-en m5	Thank you, Mom.	480	0	800	1	0.35256386	-30.453117
+en	made	q22-en m5	Oh, thank you.	800	0	928	1	0.3269863	-30.86972
+en	made	q22-en m5	Oh, thank you.	864	320	896	1	0.3971777	-28.475452
+en	made	q22-en m7	Thank you, man.	960	320	960	1	-0.53746223	-36.796444
+en	said	q22-en mus14	Thanks guys.	928	736	960	0	3.334905	-18.883713
+en	said	q22-en mus14	Thank you, ma'am.	896	800	896	0	1.8243978	-18.573359
+en	said	q22-en mus14	Bye, Tom.	1120	672	2400	0	61.65439	-21.243622
+en	said	q22-en mus14	Thank you, thank you everyone.	1600	1440	1728	0	8.762073	-17.43151
+en	said	q22-en mus14	Oh, thank you.	896	672	896	0	1.9884442	-19.734726
+en	said	q22-en mus14	Thanks a lot, man.	1120	960	2080	0	12.159415	-18.837358
+en	said	q22-en mus14	Bye bye, sweetie.	1056	800	1056	0	14.440621	-19.237505
+en	said	q22-en mus14	Okay, thanks.	1056	896	1184	0	2.0093126	-18.890951
+en	said	q22-en mus14	Thanks, Mom.	896	768	1344	0	48.237885	-17.895458
+en	said	q22-en mus14	Bye everyone.	960	544	992	0	6.107403	-20.648907
+en	said	q22-en mus14	Thanks guys.	1024	768	1056	0	5.1449833	-15.463287
+en	said	q22-en mus14	Thank you, ma'am.	960	832	992	0	83.83807	-13.01346
+en	said	q22-en mus14	Bye, Tom.	832	736	832	0	12.789078	-14.423337
+en	said	q22-en mus14	Thank you, thank you everyone.	1664	1600	1664	0	5.2682858	-12.314354
+en	said	q22-en mus14	Oh, thank you.	928	800	2016	0	19.151525	-16.295614
+en	said	q22-en mus14	Thanks a lot, man.	1184	1056	1184	0	13.523495	-14.752923
+en	said	q22-en mus14	Bye bye, sweetie.	1056	992	1088	0	8.13131	-12.523013
+en	said	q22-en mus14	Okay, thanks.	992	896	1728	0	88.81727	-14.791979
+en	said	q22-en mus14	Thanks, Mom.	928	800	960	0	11.525622	-12.15938
+en	said	q22-en mus14	Bye everyone.	928	864	928	0	5.966087	-14.2705345
+en	said	q22-en mus26	Thanks.	544	448	544	0	10.629364	-18.497337
+en	said	q22-en mus26	Thank you so much.	928	896	992	0	34.711586	-17.211294
+en	said	q22-en mus26	Bye.	448	448	480	0	106.949394	-22.309816
+en	said	q22-en mus26	Thanks, thanks.	960	864	992	0	10.043088	-19.703087
+en	said	q22-en mus26	Thanks.	576	544	576	0	39.360107	-15.022345
+en	said	q22-en mus26	Thank you so much.	1120	1088	1120	0	104.37491	-12.773039
+en	said	q22-en mus26	Thanks, thanks.	864	864	864	0	42.794884	-14.206086
+en	said	q22-en mus26	Thanks guys.	960	832	960	0	15.783413	-21.11901
+en	said	q22-en mus26	Thank you, ma'am.	928	800	928	0	34.631218	-19.278475
+en	said	q22-en mus26	Bye, Tom.	800	480	928	0	97.93493	-21.70028
+en	said	q22-en mus26	Thank you, thank you everyone.	1696	1440	1824	0	12.715111	-17.941706
+en	said	q22-en mus26	Oh, thank you.	896	768	928	0	30.713358	-21.23581
+en	said	q22-en mus26	Thanks a lot, man.	1056	960	1056	0	100.01522	-19.752352
+en	said	q22-en mus26	Bye bye, sweetie.	1056	896	1056	0	13.351079	-20.226727
+en	said	q22-en mus26	Okay, thanks.	992	864	1152	0	30.610798	-19.250221
+en	said	q22-en mus26	Thanks, Mom.	928	768	928	0	94.4156	-17.851337
+en	said	q22-en mus26	Bye, everyone.	896	832	992	0	16.313686	-21.474989
+en	said	q22-en mus26	Thanks guys.	1056	992	1088	0	39.65855	-15.693979
+en	said	q22-en mus26	Thank you, ma'am.	928	864	960	0	107.23507	-12.891961
+en	said	q22-en mus26	Bye, Tom.	768	672	832	0	21.786045	-14.226426
+en	said	q22-en mus26	Thank you, thank you everyone.	1632	1600	1632	0	38.94803	-12.3539915
+en	said	q22-en mus26	Oh, thank you.	896	768	896	0	106.4919	-15.901533
+en	said	q22-en mus26	Thanks a lot, man.	1120	1056	1216	0	26.106792	-15.235406
+en	said	q22-en mus26	Bye bye, sweetie.	1024	992	1056	0	44.00703	-12.664364
+en	said	q22-en mus26	Okay, thanks.	992	960	992	0	109.4851	-14.624386
+en	said	q22-en mus26	Thanks, Mom.	928	800	960	0	23.317612	-12.137188
+en	said	q22-en mus26	Bye everyone.	960	896	960	0	40.276314	-14.497261
+en	said	q22-en noisy	Thanks guys.	960	480	992	0	0.71062005	-16.414598
+en	said	q22-en noisy	Thank you, man.	864	672	864	0	1.1465681	-16.488745
+en	said	q22-en noisy	Thank you, thank you everyone.	1568	1280	1696	0	0.7529869	-15.506821
+en	said	q22-en noisy	Oh, thank you.	992	736	992	0	0.34935993	-16.670162
+en	said	q22-en noisy	Thanks a lot, Mayor.	992	896	1024	0	0.9253384	-16.307318
+en	said	q22-en noisy	Bye bye, sweetie.	1056	800	1088	0	0.925817	-16.489277
+en	said	q22-en noisy	Okay, thanks.	1088	864	1216	0	0.89407396	-15.466417
+en	said	q22-en noisy	Thanks, Mom.	928	672	928	0	0.48379222	-15.455552
+en	said	q22-en noisy	Bye, everyone.	960	448	992	0	1.1755288	-16.471474
+en	said	q22-en noisy	Thanks gods.	992	768	992	0	2.5208535	-14.335335
+en	said	q22-en noisy	Thank you, ma'am.	896	832	896	0	2.3833745	-11.915393
+en	said	q22-en noisy	Bye, Tom.	736	672	736	0	4.3684072	-12.694348
+en	said	q22-en noisy	Thank you, thank you everyone.	1664	1568	1664	0	1.9458928	-11.299686
+en	said	q22-en noisy	Oh, thank you.	864	704	896	0	3.2135487	-14.026851
+en	said	q22-en noisy	Thanks a lot, May.	1120	1024	1120	0	2.716451	-13.529013
+en	said	q22-en noisy	Bye bye, sweetie.	1056	960	1056	0	3.7974653	-11.57674
+en	said	q22-en noisy	Okay, thanks.	992	672	992	0	3.1946096	-13.291627
+en	said	q22-en noisy	Thanks, Mom.	864	736	864	0	1.0711927	-11.3678055
+en	said	q22-en noisy	Bye everyone.	992	896	1056	0	1.6236281	-12.893258
+en	said	q22-en phone	Thanks.	512	320	512	1	40.27356	-15.383701
+en	said	q22-en phone	Thank you so much.	928	736	928	1	36.519756	-15.33319
+en	said	q22-en phone	Thanks.	576	512	576	1	40.49212	-14.598532
+en	said	q22-en phone	Thank you so much.	1120	928	1120	1	37.546432	-12.064309
+en	said	q22-en phone	Bye.	480	416	512	1	47.23043	-16.250952
+en	said	q22-en phone	Thanks, thanks.	896	832	896	1	43.805473	-13.227846
+en	said	q22-en phone	Thanks guys.	896	480	928	1	33.352726	-18.952362
+en	said	q22-en phone	Thank you, ma'am.	864	800	864	1	35.714363	-16.609524
+en	said	q22-en phone	Bye, Tom.	704	384	864	1	29.738615	-20.4674
+en	said	q22-en phone	Thank you, thank you everyone.	1536	1344	1696	1	34.52568	-15.13452
+en	said	q22-en phone	Oh, thank you.	512	480	928	1	35.75437	-16.889893
+en	said	q22-en phone	Thanks a lot, man.	1056	960	1056	1	37.41928	-16.647648
+en	said	q22-en phone	Bye bye, sweetie.	1056	864	1056	1	33.048393	-17.43753
+en	said	q22-en phone	Okay, thanks.	896	704	1088	1	35.878174	-16.753637
+en	said	q22-en phone	Thanks, Mom.	928	768	928	1	31.842487	-14.803634
+en	said	q22-en phone	Bye everyone.	896	544	992	1	33.57687	-18.2881
+en	said	q22-en phone	Thanks guys.	1024	960	1056	1	40.135105	-14.865998
+en	said	q22-en phone	Thank you, ma'am.	928	864	960	1	40.308777	-11.748135
+en	said	q22-en phone	Bye, Tom.	832	704	864	1	45.137962	-12.880422
+en	said	q22-en phone	Thank you, thank you everyone.	1632	1600	1632	1	37.13946	-10.694059
+en	said	q22-en phone	Oh, thank you.	896	704	896	1	42.390774	-14.954654
+en	said	q22-en phone	Thanks a lot, man.	1152	1024	1152	1	41.683147	-14.636915
+en	said	q22-en phone	Bye bye, sweetie.	992	992	1088	1	43.451515	-12.190023
+en	said	q22-en phone	Okay, thanks.	992	832	992	1	46.05829	-14.02378
+en	said	q22-en phone	Thanks mom.	864	800	864	1	38.87956	-11.872669
+en	said	q22-en phone	Bye everyone.	960	896	992	1	40.755886	-13.264605
+en	said	q22-en phoneq	Thanks.	416	256	416	1	14.468419	-15.36425
+en	said	q22-en phoneq	Thank you so much.	928	736	928	1	10.400026	-15.302305
+en	said	q22-en phoneq	Bye.	480	416	544	1	14.958536	-20.112206
+en	said	q22-en phoneq	Thanks.	544	512	544	1	14.352931	-14.571342
+en	said	q22-en phoneq	Thank you so much.	1088	992	1088	1	11.451347	-11.951508
+en	said	q22-en phoneq	Bye.	480	448	512	1	21.102629	-16.324001
+en	said	q22-en phoneq	Thanks, thanks.	864	768	864	1	19.124508	-13.086205
+en	said	q22-en phoneq	Thank you, ma'am.	864	672	864	1	10.075312	-16.537174
+en	said	q22-en phoneq	Bye, Tom.	704	352	864	1	4.5455894	-19.725529
+en	said	q22-en phoneq	Thank you, thank you, everyone.	1536	1344	1696	1	8.862534	-15.072477
+en	said	q22-en phoneq	Oh, thank you.	512	480	928	1	9.357397	-16.752174
+en	said	q22-en phoneq	Thanks a lot, man.	1056	896	1056	1	12.212549	-16.520185
+en	said	q22-en phoneq	Bye bye, sweetie.	1024	864	1056	1	8.145587	-17.303305
+en	said	q22-en phoneq	Okay, thanks.	896	672	1056	1	9.950387	-16.594814
+en	said	q22-en phoneq	Thanks, Mom.	896	480	928	1	5.8392277	-14.782509
+en	said	q22-en phoneq	Bye, everyone.	960	544	992	1	7.8411026	-18.239254
+en	said	q22-en phoneq	Thanks guys.	800	736	992	1	16.209293	-14.864943
+en	said	q22-en phoneq	Thank you, ma'am.	896	832	896	1	14.036324	-11.700384
+en	said	q22-en phoneq	Bye, Tom.	768	704	768	1	18.907064	-12.869345
+en	said	q22-en phoneq	Thank you, thank you everyone.	1632	1568	1632	1	11.585196	-10.640514
+en	said	q22-en phoneq	Oh, thank you.	864	544	864	1	15.95302	-14.935787
+en	said	q22-en phoneq	Thanks a lot, man.	1120	1024	1120	1	15.424725	-14.6013565
+en	said	q22-en phoneq	Bye bye, sweetie.	992	928	992	1	17.392189	-11.639746
+en	said	q22-en phoneq	Okay, thanks.	992	800	992	1	19.59196	-13.981152
+en	said	q22-en phoneq	Thanks, Mom.	800	736	800	1	12.489915	-11.843671
+en	said	q22-en phoneq	Bye everyone.	928	896	960	1	15.00736	-13.20466
+en	said	q22-en q26	Thanks.	544	480	544	1	22.580523	-18.556875
+en	said	q22-en q26	Thank you so much.	960	896	960	1	30.613113	-17.223602
+en	said	q22-en q26	Thanks, thanks.	960	832	992	1	23.725216	-19.727692
+en	said	q22-en q26	Thanks.	576	544	576	1	31.0566	-15.0022745
+en	said	q22-en q26	Thank you so much.	1120	1056	1120	1	29.33731	-12.7744255
+en	said	q22-en q26	Bye.	512	448	544	1	35.33289	-16.989273
+en	said	q22-en q26	Thanks, thanks.	896	864	896	1	33.726433	-14.197965
+en	said	q22-en q26	Thanks guys.	928	832	960	1	25.586472	-21.331581
+en	said	q22-en q26	Thank you, ma'am.	832	800	864	1	29.396984	-19.278479
+en	said	q22-en q26	Bye, Tom.	704	384	864	1	22.878315	-23.499308
+en	said	q22-en q26	Thank you, thank you everyone.	1472	1376	1696	1	27.544197	-17.962791
+en	said	q22-en q26	Oh, thank you.	896	768	960	1	24.041004	-22.093155
+en	said	q22-en q26	Thanks a lot, man.	1056	960	1056	1	29.111507	-19.754398
+en	said	q22-en q26	Bye bye, sweetie.	1056	896	1056	1	25.132866	-20.214863
+en	said	q22-en q26	Okay, thanks.	960	864	1152	1	23.117455	-18.96909
+en	said	q22-en q26	Thanks, Mom.	928	768	928	1	23.108608	-17.851084
+en	said	q22-en q26	Bye everyone.	896	544	992	1	25.456175	-21.297356
+en	said	q22-en q26	Thanks guys.	1024	1024	1024	1	31.24523	-15.664484
+en	said	q22-en q26	Thank you, ma'am.	896	864	960	1	29.982998	-12.913654
+en	said	q22-en q26	Bye, Tom.	768	704	832	1	36.278267	-14.238719
+en	said	q22-en q26	Thank you, thank you everyone.	1632	1600	1632	1	28.604134	-12.342588
+en	said	q22-en q26	Oh, thank you.	896	736	896	1	31.836098	-15.8536625
+en	said	q22-en q26	Thanks a lot, man.	1152	1088	1152	1	33.574593	-15.238074
+en	said	q22-en q26	Bye bye, sweetie.	1024	1024	1088	1	34.360355	-12.630433
+en	said	q22-en q26	Okay, thanks.	992	896	992	1	35.78545	-14.619221
+en	said	q22-en q26	Thanks, Mom.	896	800	896	1	30.793316	-12.148785
+en	said	q22-en q26	Bye everyone.	960	896	992	1	31.23878	-14.467247
+en	said	q22-en q34	Thanks.	544	480	544	1	14.68551	-18.555796
+en	said	q22-en q34	Thank you so much.	960	864	960	1	22.508453	-17.222107
+en	said	q22-en q34	Bye.	448	416	480	1	23.71948	-22.296188
+en	said	q22-en q34	Thanks, thanks.	960	832	992	1	16.094988	-19.720388
+en	said	q22-en q34	Thanks.	576	544	576	1	23.080336	-15.002579
+en	said	q22-en q34	Thank you so much.	1120	1056	1120	1	21.747559	-12.7690935
+en	said	q22-en q34	Bye.	544	448	544	1	27.236485	-16.977772
+en	said	q22-en q34	Thanks, thanks.	896	864	896	1	25.957787	-14.190594
+en	said	q22-en q34	Thanks guys.	928	832	928	1	17.995314	-21.339737
+en	said	q22-en q34	Thank you, ma'am.	832	800	832	1	21.49887	-19.279503
+en	said	q22-en q34	Bye, Tom.	704	384	864	1	15.143728	-23.949373
+en	said	q22-en q34	Thank you, thank you everyone.	1472	1376	1696	1	19.610321	-17.958958
+en	said	q22-en q34	Oh, thank you.	896	768	928	1	17.938816	-21.622496
+en	said	q22-en q34	Thanks a lot, man.	1056	960	1056	1	21.164679	-19.750313
+en	said	q22-en q34	Bye bye, sweetie.	1056	896	1056	1	17.333298	-20.203556
+en	said	q22-en q34	Okay, thanks.	992	864	1152	1	15.079803	-18.777658
+en	said	q22-en q34	Thanks, Mom.	928	768	928	1	15.353301	-17.86338
+en	said	q22-en q34	Bye everyone.	864	544	960	1	18.025642	-21.307896
+en	said	q22-en q34	Thanks guys.	1024	1024	1024	1	23.210041	-15.637542
+en	said	q22-en q34	Thank you, ma'am.	896	864	928	1	22.071827	-12.903567
+en	said	q22-en q34	Bye, Tom.	800	704	832	1	28.309992	-14.238947
+en	said	q22-en q34	Thank you, thank you everyone.	1632	1600	1632	1	20.9479	-12.339006
+en	said	q22-en q34	Oh, thank you.	896	736	896	1	23.956882	-15.914327
+en	said	q22-en q34	Thanks a lot, man.	1120	1088	1152	1	25.437576	-15.231966
+en	said	q22-en q34	Bye bye, sweetie.	1024	1024	1088	1	26.214357	-12.626929
+en	said	q22-en q34	Okay, thanks.	992	896	992	1	28.02799	-14.621971
+en	said	q22-en q34	Thanks, Mom.	896	800	896	1	22.582312	-12.163357
+en	said	q22-en q34	Bye everyone.	960	896	960	1	23.481699	-14.462548
+en	said	q22-en q42	Thanks.	544	448	544	1	7.4241047	-18.572815
+en	said	q22-en q42	Thank you so much.	960	864	960	1	14.639837	-17.196815
+en	said	q22-en q42	Bye.	448	416	480	1	15.769196	-22.289719
+en	said	q22-en q42	Thanks, thanks.	960	832	992	1	8.241805	-19.683735
+en	said	q22-en q42	Thanks.	576	544	576	1	15.4292755	-14.966942
+en	said	q22-en q42	Thank you so much.	1120	1056	1120	1	14.180441	-12.771652
+en	said	q22-en q42	Bye.	480	416	512	1	19.47887	-16.947155
+en	said	q22-en q42	Thanks, thanks.	864	864	864	1	17.506718	-14.214247
+en	said	q22-en q42	Thanks guys.	960	768	992	1	9.535932	-21.179295
+en	said	q22-en q42	Thank you, ma'am.	832	800	832	1	13.408243	-19.251863
+en	said	q22-en q42	Bye, Tom.	704	384	864	1	7.4833755	-22.577328
+en	said	q22-en q42	Thank you, thank you everyone.	1504	1376	1664	1	11.772659	-17.930288
+en	said	q22-en q42	Oh, thank you.	800	768	928	1	10.599576	-21.451548
+en	said	q22-en q42	Thanks a lot, man.	1056	928	1056	1	13.203976	-19.713255
+en	said	q22-en q42	Bye bye, sweetie.	1056	896	1056	1	9.537786	-20.058365
+en	said	q22-en q42	Okay, thanks.	992	864	1152	1	8.022003	-18.661974
+en	said	q22-en q42	Thanks, Mom.	864	768	928	1	7.530636	-17.88124
+en	said	q22-en q42	Bye everyone.	896	512	960	1	10.327782	-21.087212
+en	said	q22-en q42	Thanks guys.	1024	1024	1056	1	15.1693325	-15.641147
+en	said	q22-en q42	Thank you, ma'am.	896	864	928	1	14.377312	-12.886439
+en	said	q22-en q42	Bye, Tom.	768	704	768	1	20.38688	-14.223795
+en	said	q22-en q42	Thank you, thank you everyone.	1632	1600	1632	1	13.2780485	-12.304752
+en	said	q22-en q42	Oh, thank you.	896	768	928	1	15.706129	-15.862537
+en	said	q22-en q42	Thanks a lot, man.	1120	1056	1120	1	17.338432	-15.208925
+en	said	q22-en q42	Bye bye, sweetie.	1024	960	1056	1	18.52005	-12.627451
+en	said	q22-en q42	Okay, thanks.	992	896	992	1	19.75732	-14.621756
+en	said	q22-en q42	Thanks, Mom.	864	800	896	1	14.979897	-12.150483
+en	said	q22-en q42	Bye everyone.	960	896	960	1	15.588239	-14.433273
+en	said	q22-en soft	Thanks guys.	928	736	960	1	13.427999	-23.728172
+en	said	q22-en soft	Thank you, ma'am.	832	736	832	1	17.0741	-21.975786
+en	said	q22-en soft	Bye, Tom.	704	384	864	1	10.491391	-25.450079
+en	said	q22-en soft	Thank you, thank you everyone.	1504	1344	1696	1	14.6397295	-20.628586
+en	said	q22-en soft	Oh, thank you.	896	768	960	1	14.374233	-24.737246
+en	said	q22-en soft	Thanks a lot, man.	1056	960	1056	1	18.223925	-21.88778
+en	said	q22-en soft	Bye bye, sweetie.	1056	992	1056	1	12.892817	-21.902134
+en	said	q22-en soft	Okay, thanks.	960	800	1152	1	10.343601	-21.076454
+en	said	q22-en soft	Thanks, Mom.	928	704	928	1	11.83868	-21.387224
+en	said	q22-en soft	Bye, everyone.	864	512	960	1	12.400925	-23.571842
+en	said	q22-en soft	Thanks guys.	1024	1024	1024	1	20.017704	-18.548176
+en	said	q22-en soft	Thank you, ma'am.	896	864	896	1	19.378407	-15.185632
+en	said	q22-en soft	Bye, Tom.	800	704	832	1	24.12445	-17.183662
+en	said	q22-en soft	Thank you, thank you everyone.	1632	1600	1632	1	16.646059	-14.970861
+en	said	q22-en soft	Oh, thank you.	896	768	896	1	18.969418	-18.54286
+en	said	q22-en soft	Thanks a lot, man.	1152	1088	1152	1	20.02596	-18.02083
+en	said	q22-en soft	Bye bye, sweetie.	1024	1024	1056	1	22.162447	-16.819504
+en	said	q22-en soft	Okay, thanks.	992	960	992	1	21.23478	-17.804474
+en	said	q22-en soft	Thanks mom.	864	768	864	1	17.161247	-15.351987
+en	said	q22-en soft	Bye everyone.	992	896	992	1	20.91383	-16.973988
+es	said	q22-es cheap22	Muchas gracias.	1184	1024	1216	1	24.836536	-11.091076
+es	said	q22-es cheap22	Adiós, adiós.	1216	1088	1216	1	23.851734	-13.548281
+es	said	q22-es cheap22	Gracias.	768	704	800	1	26.163269	-11.490351
+es	said	q22-es cheap22	Gracias, gracias, gracias.	1920	1888	1920	1	22.256596	-12.547016
+es	said	q22-es cheap22	Muchas gracias.	1248	1152	1248	1	28.725899	-16.00621
+es	said	q22-es cheap22	Adiós, adiós.	1184	1152	1184	1	28.95624	-19.062231
+es	said	q22-es cheap22	Gracias.	704	704	736	1	34.105503	-16.944336
+es	said	q22-es cheap22	Gracias, gracias, gracias.	1760	1728	1824	1	31.29397	-17.223547
+es	said	q22-es cheap22	Gracias, hermano.	1216	1184	1248	1	23.4847	-10.107073
+es	said	q22-es cheap22	Adiós, María.	1088	1056	1088	1	27.927986	-13.234312
+es	said	q22-es cheap22	Gracias, gracias, profesor.	1888	1824	1888	1	19.271267	-11.420989
+es	said	q22-es cheap22	Oh, gracias.	864	768	992	1	25.554096	-9.752651
+es	said	q22-es cheap22	Muchas gracias, Señor.	1600	1440	1664	1	21.22512	-10.587387
+es	said	q22-es cheap22	Adiós, adiós, cariño.	1568	1536	1568	1	26.289497	-13.590245
+es	said	q22-es cheap22	Bueno, gracias.	1120	960	1152	1	21.270298	-11.7327795
+es	said	q22-es cheap22	Gracias a ustedes.	1472	1408	1472	1	23.236004	-10.891571
+es	said	q22-es cheap22	Gracias, doctor.	1248	1184	1280	1	21.098782	-10.891389
+es	said	q22-es cheap22	Adiós, chicos.	1152	992	1152	1	24.41215	-12.902197
+es	said	q22-es cheap22	Gracias, hermano.	1248	1152	1248	1	30.936523	-14.67628
+es	said	q22-es cheap22	Adiós, María.	1088	1024	1088	1	32.692528	-18.645384
+es	said	q22-es cheap22	Gracias, gracias, profesor.	1792	1792	1856	1	29.223097	-15.841737
+es	said	q22-es cheap22	Oh, gracias.	928	768	928	1	30.113766	-16.73928
+es	said	q22-es cheap22	Muchas gracias, Señor.	1664	1568	1664	1	27.816723	-15.926123
+es	said	q22-es cheap22	Adiós, adiós, cariño.	1568	1504	1568	1	31.011198	-18.133562
+es	said	q22-es cheap22	Bueno, gracias.	1088	1056	1152	1	31.836765	-17.378792
+es	said	q22-es cheap22	Gracias a ustedes.	1408	1344	1440	1	30.675245	-16.477638
+es	said	q22-es cheap22	Gracias, doctor.	1216	1184	1248	1	29.71615	-15.295981
+es	said	q22-es cheap22	Adiós, chicos.	1184	1120	1184	1	26.214872	-17.52226
+es	said	q22-es cheap38	Muchas gracias.	1152	1056	1184	1	13.373177	-11.079463
+es	said	q22-es cheap38	Adiós, adiós.	1088	992	1088	1	11.540879	-13.527433
+es	said	q22-es cheap38	Gracias.	800	672	800	1	11.671925	-11.483437
+es	said	q22-es cheap38	Gracias, gracias, gracias.	1888	1760	1888	1	9.057244	-12.529058
+es	said	q22-es cheap38	Muchas gracias.	1248	1152	1248	1	14.733755	-15.983078
+es	said	q22-es cheap38	Adiós, adiós.	1184	1120	1184	1	15.015791	-19.04565
+es	said	q22-es cheap38	Gracias.	768	704	768	1	17.356434	-16.923988
+es	said	q22-es cheap38	Gracias, gracias, gracias.	1792	1728	1792	1	17.232323	-17.211779
+es	said	q22-es cheap38	Gracias, hermano.	1216	1184	1248	1	9.910038	-10.084459
+es	said	q22-es cheap38	Adiós, María.	1088	1024	1088	1	14.224813	-13.204914
+es	said	q22-es cheap38	Gracias, gracias, profesor.	1888	1824	1888	1	6.669813	-11.393114
+es	said	q22-es cheap38	Oh, gracias.	928	704	928	1	12.438795	-10.354003
+es	said	q22-es cheap38	Muchas gracias, Señor.	1600	1504	1664	1	7.176545	-10.599538
+es	said	q22-es cheap38	Adiós, adiós, cariño.	1568	1536	1568	1	12.571272	-13.572872
+es	said	q22-es cheap38	Bueno, gracias.	1024	928	1056	1	11.185747	-11.713867
+es	said	q22-es cheap38	Gracias a ustedes.	1440	1312	1440	1	10.9146385	-10.855103
+es	said	q22-es cheap38	Gracias, doctor.	1248	1216	1248	1	7.959792	-10.888378
+es	said	q22-es cheap38	Adiós, chicos.	1056	960	1056	1	13.486076	-12.968322
+es	said	q22-es cheap38	Gracias, hermano.	1248	1152	1248	1	18.268826	-14.653044
+es	said	q22-es cheap38	Adiós, María.	1088	1024	1088	1	18.631426	-18.660383
+es	said	q22-es cheap38	Gracias, gracias, profesor.	1824	1792	1856	1	14.953845	-15.823332
+es	said	q22-es cheap38	Oh, gracias.	928	768	928	1	16.043407	-16.724854
+es	said	q22-es cheap38	Muchas gracias, Señor.	1664	1568	1664	1	14.022487	-15.917383
+es	said	q22-es cheap38	Adiós, adiós, cariño.	1568	1504	1568	1	17.125383	-18.087711
+es	said	q22-es cheap38	Bueno, gracias.	1120	1056	1152	1	17.80828	-17.354149
+es	said	q22-es cheap38	Gracias a ustedes.	1408	1312	1440	1	16.789072	-16.478083
+es	said	q22-es cheap38	Gracias, doctor.	1216	1184	1216	1	15.3560095	-15.271019
+es	said	q22-es cheap38	Adiós, chicos.	1184	1120	1184	1	12.107135	-17.4861
+es	said	q22-es clean	Muchas gracias.	1664	1568	1664	1	41.0551	-11.676771
+es	said	q22-es clean	Muchas gracias.	1248	1120	1248	1	45.294243	-10.964856
+es	said	q22-es clean	Muchas gracias.	1024	960	1024	1	42.518	-11.036804
+es	said	q22-es clean	Muchas gracias.	800	736	800	1	40.999794	-11.354961
+es	said	q22-es clean	Adiós, adiós.	1568	1440	1600	0	44.132084	-13.356325
+es	said	q22-es clean	Adiós, adiós.	1216	1184	1216	0	44.659702	-13.4781275
+es	said	q22-es clean	Adiós, adiós.	992	928	992	0	46.156483	-13.700678
+es	said	q22-es clean	Gracias.	960	928	992	1	46.36215	-11.754684
+es	said	q22-es clean	Gracias.	768	736	800	1	46.306175	-11.431524
+es	said	q22-es clean	Gracias.	576	512	576	1	46.98322	-11.725065
+es	said	q22-es clean	Gracias.	544	480	576	1	42.863106	-12.323722
+es	said	q22-es clean	Gracias, gracias, gracias.	2880	2752	2912	1	43.312172	-12.873056
+es	said	q22-es clean	Gracias, gracias, gracias.	2368	2304	2400	1	43.17925	-12.617664
+es	said	q22-es clean	Gracias, gracias, gracias.	1920	1888	1920	1	42.659515	-12.486698
+es	said	q22-es clean	Gracias, gracias, gracias.	1504	1440	1504	1	43.768692	-12.328038
+es	said	q22-es clean	Gracias, gracias, gracias.	1184	1152	1216	1	43.226173	-11.921665
+es	said	q22-es clean	Muchas gracias.	2176	1792	2176	0	49.43252	-16.967915
+es	said	q22-es clean	Muchas gracias.	1536	1504	1568	0	50.45917	-17.53181
+es	said	q22-es clean	Muchas gracias.	1248	1152	1248	0	49.136673	-15.778578
+es	said	q22-es clean	Muchas gracias.	960	928	960	0	50.292694	-14.281163
+es	said	q22-es clean	Muchas gracias.	768	704	800	0	52.364235	-15.48706
+es	said	q22-es clean	Adiós, adiós.	1504	1472	1536	0	52.004017	-18.667042
+es	said	q22-es clean	Adiós, adiós.	1216	1152	1216	0	49.505302	-18.774778
+es	said	q22-es clean	Adiós, adiós.	960	896	960	0	50.93185	-18.665548
+es	said	q22-es clean	Adiós, adiós.	736	672	768	0	50.71441	-19.232548
+es	said	q22-es clean	Gracias.	1248	1184	1280	0	49.276276	-18.77462
+es	said	q22-es clean	Gracias.	960	896	960	0	49.766125	-17.759138
+es	said	q22-es clean	Gracias.	736	704	736	0	53.0099	-16.833622
+es	said	q22-es clean	Gracias.	608	576	640	0	55.286377	-16.079082
+es	said	q22-es clean	Gracias.	448	416	448	0	53.774506	-15.422684
+es	said	q22-es clean	Gracias, gracias, gracias.	3040	2976	3040	0	49.121544	-17.63443
+es	said	q22-es clean	Gracias, gracias, gracias.	2272	2208	2272	0	50.23726	-16.742258
+es	said	q22-es clean	Gracias, gracias, gracias.	1792	1728	1792	0	51.965782	-16.986004
+es	said	q22-es clean	Gracias, gracias, gracias.	1440	1376	1472	0	51.33385	-17.809586
+es	said	q22-es clean	Gracias, gracias, gracias.	1120	1088	1120	0	51.37368	-16.800406
+es	said	q22-es clean	Gracias, hermano.	1664	1568	1664	1	43.396553	-11.403105
+es	said	q22-es clean	Gracias, hermano.	1248	1184	1248	1	42.69877	-10.06577
+es	said	q22-es clean	Gracias, hermano.	960	928	992	1	42.856533	-10.827188
+es	said	q22-es clean	Adiós, María.	1376	1280	1408	1	47.062008	-14.660007
+es	said	q22-es clean	Adiós, María.	1088	1056	1088	1	48.83002	-13.177352
+es	said	q22-es clean	Gracias, gracias, profesor.	2368	2304	2368	1	39.88654	-10.896057
+es	said	q22-es clean	Gracias, gracias, profesor.	1888	1856	1920	0	40.407715	-11.361006
+es	said	q22-es clean	Gracias, gracias, profesor.	1504	1440	1504	1	42.15069	-11.593899
+es	said	q22-es clean	Oh, gracias.	1248	1216	1280	1	43.280632	-10.292014
+es	said	q22-es clean	O gracias.	992	800	992	1	45.98677	-10.372809
+es	said	q22-es clean	Oh, gracias.	800	704	800	1	42.144657	-9.894461
+es	said	q22-es clean	Muchas gracias, Señor.	2144	2048	2144	1	40.74565	-11.660057
+es	said	q22-es clean	Muchas gracias, Señor.	1664	1568	1664	1	40.772903	-10.410276
+es	said	q22-es clean	Muchas gracias, señor.	1216	1152	1216	1	43.640747	-10.123213
+es	said	q22-es clean	Adiós, adiós, cariño.	2080	2048	2080	0	43.09249	-13.741005
+es	said	q22-es clean	Adiós, adiós, cariño.	1568	1536	1568	0	47.50706	-13.522944
+es	said	q22-es clean	Adiós, adiós, cariño.	1312	1280	1312	0	46.75759	-13.911643
+es	said	q22-es clean	Bueno, gracias.	1568	1472	1568	1	44.517925	-11.562291
+es	said	q22-es clean	Bueno, gracias.	1184	1088	1184	1	41.637016	-11.663971
+es	said	q22-es clean	Bueno, gracias.	928	864	928	1	45.308975	-12.19364
+es	said	q22-es clean	Gracias a ustedes.	1888	1824	1888	0	42.012833	-10.779086
+es	said	q22-es clean	Gracias a ustedes.	1440	1440	1472	0	43.958733	-10.841801
+es	said	q22-es clean	Gracias a ustedes.	1152	1088	1152	1	42.311817	-10.236954
+es	said	q22-es clean	Gracias, doctor.	1568	1504	1600	1	43.048214	-10.655462
+es	said	q22-es clean	Gracias, doctor.	1248	1216	1280	0	42.278885	-10.838142
+es	said	q22-es clean	Gracias, doctor.	992	928	992	1	41.956306	-10.377163
+es	said	q22-es clean	Adiós, chicos.	1536	1472	1568	0	43.56693	-12.84623
+es	said	q22-es clean	Adiós, chicos.	1184	1088	1184	0	41.33647	-12.770766
+es	said	q22-es clean	Adiós, chicos.	896	864	896	0	45.171124	-13.034181
+es	said	q22-es clean	Gracias, hermano.	1600	1504	1600	0	51.00421	-14.860252
+es	said	q22-es clean	Gracias, hermano.	1248	1152	1248	0	52.42727	-14.535896
+es	said	q22-es clean	Gracias, hermano.	992	928	992	0	52.10408	-16.08772
+es	said	q22-es clean	Adiós, María.	1344	1280	1376	0	53.37374	-18.223356
+es	said	q22-es clean	Adiós, María.	1088	1024	1088	0	53.210712	-18.220108
+es	said	q22-es clean	Adiós, María.	864	800	864	0	52.38038	-18.651232
+es	said	q22-es clean	Gracias, gracias, profesor.	2336	2272	2336	0	48.631638	-14.847382
+es	said	q22-es clean	Gracias, gracias, profesor.	1856	1792	1856	0	49.758873	-15.5932045
+es	said	q22-es clean	Gracias, gracias, profesor.	1440	1344	1472	0	49.004177	-15.231501
+es	said	q22-es clean	Gracias.	1216	1152	1216	0	50.97061	-17.627523
+es	said	q22-es clean	Oh, gracias.	928	864	928	0	51.46674	-16.645521
+es	said	q22-es clean	O gracias.	736	704	736	0	49.55016	-15.938328
+es	said	q22-es clean	Muchas gracias, Señor.	2112	2048	2112	0	48.89386	-15.913811
+es	said	q22-es clean	Muchas gracias, Señor.	1664	1600	1664	0	49.02318	-15.675001
+es	said	q22-es clean	Muchas gracias, Señor.	1344	1248	1344	0	48.02807	-14.195461
+es	said	q22-es clean	Adiós, adiós, cariño.	2048	1984	2048	0	49.807076	-17.587563
+es	said	q22-es clean	Adiós, adiós, cariño.	1536	1504	1536	0	51.706406	-17.70105
+es	said	q22-es clean	Bueno, gracias.	1408	1344	1440	0	51.73981	-17.100008
+es	said	q22-es clean	Bueno, gracias.	1152	1056	1152	0	52.321228	-17.274498
+es	said	q22-es clean	Bueno, gracias.	896	864	896	0	52.69583	-16.531355
+es	said	q22-es clean	Gracias a ustedes.	1856	1792	1856	0	48.403637	-15.609126
+es	said	q22-es clean	Gracias a ustedes.	1440	1344	1472	0	51.707844	-16.32755
+es	said	q22-es clean	Gracias a ustedes.	1120	1056	1120	0	50.88372	-17.108467
+es	said	q22-es clean	Gracias, doctor.	1568	1504	1600	0	50.960632	-15.576118
+es	said	q22-es clean	Gracias, doctor.	1216	1184	1216	0	50.521328	-15.11598
+es	said	q22-es clean	Gracias, doctor.	960	896	960	0	51.24445	-15.152809
+es	said	q22-es clean	Adiós, chicos.	1472	1408	1504	0	48.64034	-17.694344
+es	said	q22-es clean	Adiós, chicos.	1184	1120	1184	0	47.527603	-17.273499
+es	said	q22-es clean	Adiós, chicos.	928	832	928	0	45.594696	-17.05045
+es	said	q22-es f1	Muchas gracias.	1248	1120	1248	1	8.724713	-11.37273
+es	said	q22-es f1	Adiós, adiós.	1152	1024	1184	1	7.75233	-12.756025
+es	said	q22-es f1	Gracias.	800	704	832	1	7.0017314	-11.361374
+es	said	q22-es f1	Gracias, gracias, gracias.	1952	1888	1952	1	5.2553053	-12.532145
+es	said	q22-es f1	Muchas gracias.	1248	1152	1248	1	7.1423044	-15.901084
+es	said	q22-es f1	Adiós, adiós.	1216	1024	1216	1	9.87371	-19.27833
+es	said	q22-es f1	Gracias.	736	672	768	1	12.154878	-16.961687
+es	said	q22-es f1	Gracias, gracias, gracias.	1792	1728	1824	1	9.703479	-18.315159
+es	said	q22-es f1	Gracias, hermano.	1248	1216	1280	1	7.2506013	-10.114522
+es	said	q22-es f1	Adiós, María.	1120	1024	1120	1	8.711749	-12.473726
+es	said	q22-es f1	Gracias, gracias, profesor.	1920	1856	1920	1	5.140602	-10.856843
+es	said	q22-es f1	Oh, gracias.	992	736	1024	1	8.372284	-9.724242
+es	said	q22-es f1	Muchas gracias, Señor.	1696	1568	1696	1	4.96055	-8.9927635
+es	said	q22-es f1	Adiós, adiós, cariño.	1600	1504	1600	1	6.882882	-13.223275
+es	said	q22-es f1	Bueno, gracias.	1152	1024	1184	1	7.979716	-11.3418665
+es	said	q22-es f1	Gracias a ustedes.	1472	1408	1504	1	6.8289604	-10.81818
+es	said	q22-es f1	Gracias, doctor.	1280	1216	1280	1	4.420958	-12.068515
+es	said	q22-es f1	Adiós, chicos.	1152	1024	1152	1	10.268059	-12.087318
+es	said	q22-es f1	Gracias, hermano.	1280	1184	1280	1	13.050558	-13.866553
+es	said	q22-es f1	Adiós, María.	1088	1024	1120	1	9.276508	-18.725403
+es	said	q22-es f1	Gracias, gracias, profesor.	1856	1792	1856	1	11.501847	-15.06298
+es	said	q22-es f1	O gracias.	928	832	928	1	9.477896	-15.904784
+es	said	q22-es f1	Muchas gracias, Señor.	1632	1568	1664	1	8.758118	-16.150925
+es	said	q22-es f1	Adiós, adiós, cariño.	1568	1504	1568	1	9.245115	-17.475693
+es	said	q22-es f1	Bueno, gracias.	1152	1024	1184	1	8.036613	-19.116476
+es	said	q22-es f1	Gracias a ustedes.	1440	1344	1440	1	9.285963	-16.033543
+es	said	q22-es f1	Gracias, doctor.	1248	1184	1280	1	10.917572	-15.319686
+es	said	q22-es f1	Adiós, chicos.	1184	1088	1184	1	6.1306844	-17.038786
+es	said	q22-es f2	Muchas gracias.	1248	1184	1280	1	10.610091	-9.04534
+es	said	q22-es f2	Adiós, adiós.	1152	1024	1184	1	8.191063	-13.98027
+es	said	q22-es f2	Gracias.	832	672	832	1	9.815624	-10.514861
+es	said	q22-es f2	Gracias, gracias, gracias.	1920	1856	1952	1	6.644046	-13.172593
+es	said	q22-es f2	Muchas gracias.	1216	1152	1248	1	8.759293	-16.431778
+es	said	q22-es f2	Adiós, adiós.	1216	992	1248	1	9.809172	-19.69772
+es	said	q22-es f2	Gracias.	800	736	832	1	12.930686	-16.47778
+es	said	q22-es f2	Gracias, gracias, gracias.	1760	1664	1792	1	10.454066	-16.763966
+es	said	q22-es f2	Gracias, hermano.	1280	1184	1280	1	9.15419	-11.053469
+es	said	q22-es f2	Adiós, María.	1152	960	1152	1	12.407286	-10.279447
+es	said	q22-es f2	Gracias, gracias, profesor.	1920	1856	1920	1	6.9351006	-10.761109
+es	said	q22-es f2	Oh, gracias.	992	704	1024	1	9.32358	-9.443483
+es	said	q22-es f2	Muchas gracias, Señor.	1696	1568	1728	1	7.529015	-10.324905
+es	said	q22-es f2	Adiós, adiós, cariño.	1600	1408	1600	1	7.7106476	-14.186744
+es	said	q22-es f2	Bueno, gracias.	1152	1056	1184	1	9.476824	-11.68847
+es	said	q22-es f2	Gracias a ustedes.	1472	1344	1504	1	5.9427996	-10.522103
+es	said	q22-es f2	Gracias, doctor.	1248	1184	1280	1	5.702157	-10.383239
+es	said	q22-es f2	Adiós, chicos.	992	896	1152	1	9.557316	-15.353942
+es	said	q22-es f2	Gracias, hermano.	1280	1184	1280	1	12.35575	-15.4106655
+es	said	q22-es f2	Adiós, María.	1120	992	1120	1	12.249463	-17.904099
+es	said	q22-es f2	Gracias, gracias, profesor.	1824	1760	1856	1	13.342964	-14.51009
+es	said	q22-es f2	Oh, gracias.	896	832	928	1	11.646429	-16.073236
+es	said	q22-es f2	Muchas gracias, Señor.	1632	1568	1696	1	8.796399	-15.426491
+es	said	q22-es f2	Adiós, adiós, cariño.	1536	1312	1536	1	7.6648	-18.183727
+es	said	q22-es f2	Bueno, gracias.	1184	1088	1184	1	8.848504	-18.202785
+es	said	q22-es f2	Gracias a ustedes.	1440	1312	1440	1	9.508858	-15.789295
+es	said	q22-es f2	Gracias, doctor.	1216	1120	1280	1	11.955812	-15.344691
+es	said	q22-es f2	Adiós, chicos.	1120	1024	1152	1	9.26054	-18.676922
+es	said	q22-es f3	Muchas gracias.	1216	1120	1216	1	5.2423716	-10.455097
+es	said	q22-es f3	Gracias.	736	544	736	1	4.2415695	-12.212343
+es	said	q22-es f3	Gracias, gracias, gracias.	1856	1696	1888	1	2.0519485	-13.487394
+es	said	q22-es f3	Muchas gracias.	1280	1152	1280	1	4.882035	-16.280724
+es	said	q22-es f3	Adiós, adiós.	992	864	1152	1	3.5622091	-20.734638
+es	said	q22-es f3	Gracias.	736	672	800	1	5.616343	-17.631037
+es	said	q22-es f3	Gracias, gracias, gracias.	1760	1696	1760	1	5.200979	-16.679577
+es	said	q22-es f3	Gracias, hermano.	1248	1152	1280	1	4.112476	-11.078341
+es	said	q22-es f3	Adiós, María.	1120	1024	1184	1	3.2738037	-16.332867
+es	said	q22-es f3	Gracias, gracias, profesor.	1920	1792	1920	1	3.1908817	-11.42465
+es	said	q22-es f3	Muchas gracias, Señor.	1728	1312	1728	1	2.4626007	-11.620021
+es	said	q22-es f3	Adiós, adiós, cariño.	1664	1504	1664	1	4.197146	-14.723494
+es	said	q22-es f3	Bueno, gracias.	1152	736	1152	1	5.3594637	-14.301896
+es	said	q22-es f3	Gracias a ustedes.	1408	1280	1440	1	2.5664368	-11.3833275
+es	said	q22-es f3	Gracias, doctor.	1248	1120	1280	1	3.3519583	-10.218915
+es	said	q22-es f3	Adiós, chicos.	1120	864	1152	1	5.6376133	-11.250784
+es	said	q22-es f3	Gracias, hermano.	1280	1152	1280	1	4.4094486	-16.171612
+es	said	q22-es f3	Adiós, María.	1088	992	1152	1	6.6365557	-18.589165
+es	said	q22-es f3	Gracias, gracias, profesor.	1824	1696	1856	1	5.3984385	-15.983662
+es	said	q22-es f3	Pues gracias.	896	832	928	1	4.064369	-18.94469
+es	said	q22-es f3	Muchas gracias, Señor.	1664	1408	1664	1	3.251852	-16.065937
+es	said	q22-es f3	Bueno, gracias.	1088	992	1120	1	6.075596	-18.108511
+es	said	q22-es f3	Gracias a ustedes.	1376	1216	1408	1	4.5965276	-17.616232
+es	said	q22-es f3	Gracias, doctor.	1280	1088	1280	1	3.979415	-16.69091
+es	said	q22-es f3	Adiós, chicos.	1120	864	1152	1	5.257518	-17.41138
+es	said	q22-es f4	Muchas gracias.	1280	1152	1280	1	5.6525173	-12.172056
+es	said	q22-es f4	Adiós, adiós.	1088	896	1184	1	3.3492575	-16.865292
+es	said	q22-es f4	Gracias.	736	576	736	1	4.954349	-13.41559
+es	said	q22-es f4	Gracias.	768	608	800	1	2.9300861	-18.78054
+es	said	q22-es f4	Gracias, gracias, gracias.	1792	1632	1792	1	3.5052843	-17.884453
+es	said	q22-es f4	Gracias, hermano.	1248	1120	1248	1	4.167123	-10.311554
+es	said	q22-es f4	Adiós, María.	1152	864	1216	1	6.2021885	-13.779375
+es	said	q22-es f4	Gracias, gracias, profesor.	1920	1024	1920	1	3.1618862	-12.067813
+es	said	q22-es f4	Muchas gracias, Señor.	1664	1568	1728	1	3.822217	-12.773595
+es	said	q22-es f4	Adiós, adiós, cariño.	1440	800	1472	1	4.4009953	-16.010752
+es	said	q22-es f4	Gracias a ustedes.	1376	0	1408	1	2.3304567	-11.996642
+es	said	q22-es f4	Adiós, chicos.	1120	800	1120	1	5.105691	-15.510666
+es	said	q22-es f4	Gracias, hermano.	1216	1024	1216	1	5.075779	-15.957846
+es	said	q22-es f4	Adiós, María.	896	448	1088	1	3.9516726	-18.914633
+es	said	q22-es f4	Gracias, gracias, profesor.	1792	1696	1824	1	3.884633	-16.425083
+es	said	q22-es f4	Muchas gracias, Señor.	1632	1344	1664	1	2.7233162	-16.900705
+es	said	q22-es f4	Adiós, adiós, cariño.	1504	992	1536	1	4.135895	-18.063982
+es	said	q22-es f4	Bueno, gracias.	960	384	1152	1	3.2185955	-18.135609
+es	said	q22-es f4	Gracias a ustedes.	1376	1184	1376	1	3.4294834	-17.053303
+es	said	q22-es f4	Gracias, doctor.	1184	1056	1248	1	3.018281	-16.200998
+es	said	q22-es f4	Adiós, chicos.	1088	608	1152	1	4.9742804	-17.167385
+es	said	q22-es f5	Adiós, adiós.	1120	832	1152	1	4.1826234	-17.230482
+es	said	q22-es f5	Gracias.	768	672	832	1	6.187558	-15.263054
+es	said	q22-es f5	Gracias, hermanos.	1216	1088	1280	1	6.693173	-8.775312
+es	said	q22-es f5	Adiós, María.	1152	864	1184	1	5.1252327	-12.624285
+es	said	q22-es f5	Gracias, gracias, profesor.	1920	1792	1920	1	4.10711	-11.550851
+es	said	q22-es f5	Muchas gracias, Señor.	1664	896	1696	1	4.062168	-10.335406
+es	said	q22-es f5	Adiós, adiós, cariño.	1440	0	1632	1	4.99162	-12.741643
+es	said	q22-es f5	Gracias a ustedes.	1408	768	1408	1	3.262535	-8.642716
+es	said	q22-es f5	Gracias, doctor.	1280	1056	1280	1	2.8748178	-9.513326
+es	said	q22-es f5	Adiós, chicos.	1120	448	1120	1	7.1985803	-12.873312
+es	said	q22-es f5	Gracias, hermano.	1216	1056	1248	1	8.19861	-13.884098
+es	said	q22-es f5	Adiós, María.	1088	832	1088	1	5.3199806	-17.843466
+es	said	q22-es f5	Gracias, gracias profesor.	1824	1664	1824	1	5.8064957	-15.278164
+es	said	q22-es f5	Muchas gracias, Señor.	1568	1248	1568	1	5.0450506	-13.627016
+es	said	q22-es f5	Gracias a ustedes.	1344	1120	1344	1	5.00822	-15.814481
+es	said	q22-es f5	Gracias, doctor.	1280	1184	1280	1	5.2290425	-14.065754
+es	said	q22-es f6	Gracias.	736	544	768	1	2.0052528	-13.291357
+es	said	q22-es f6	Gracias.	768	576	800	1	2.8642364	-17.236694
+es	said	q22-es f6	Gracias, gracias, gracias.	1760	1568	1760	1	2.632678	-17.707521
+es	said	q22-es f6	Gracias, hermano.	1248	800	1248	1	3.577888	-12.519281
+es	said	q22-es f6	Adiós, María.	1120	800	1152	1	2.175891	-15.145592
+es	said	q22-es f6	Gracias, gracias profesor.	1888	1312	1952	1	1.5901585	-12.062998
+es	said	q22-es f6	Muchas gracias, Señor.	1376	256	1760	1	1.8443041	-12.485188
+es	said	q22-es f6	Adiós, adiós cariño.	1568	1280	1600	1	2.7771893	-14.635708
+es	said	q22-es f6	Gracias a ustedes.	1440	672	1440	1	1.755497	-11.626562
+es	said	q22-es f6	Gracias, doctor.	1280	800	1312	1	1.4182167	-11.431927
+es	said	q22-es f6	Gracias, hermano.	1248	1120	1248	1	1.9325094	-15.531046
+es	said	q22-es f6	Gracias, gracias, profesor.	1824	1696	1856	1	3.8081737	-17.1723
+es	said	q22-es f6	Pues gracias.	896	544	928	1	1.4544668	-18.268017
+es	said	q22-es f6	Muchas gracias, Señor.	1600	1312	1664	1	2.6357565	-15.8703785
+es	said	q22-es f6	Adiós, adiós, cariño.	1312	672	1472	1	1.6410551	-17.556715
+es	said	q22-es f6	Gracias a ustedes.	1312	896	1312	1	2.999959	-16.797352
+es	said	q22-es f6	Gracias, doctor.	1248	1152	1344	1	1.7370958	-16.189173
+es	said	q22-es f7	Muchas gracias.	1216	1056	1216	1	0.6271844	-10.041494
+es	said	q22-es f7	Gracias, gracias, gracias.	1856	1664	1888	1	0.5706544	-8.395175
+es	said	q22-es f7	Adiós, adiós.	1088	768	1088	1	0.5877385	-12.178477
+es	said	q22-es f7	Gracias.	704	576	704	1	0.80178547	-11.443167
+es	said	q22-es f7	Gracias, gracias, gracias.	1664	1472	1664	1	0.5296259	-11.15892
+es	said	q22-es f7	Gracias, hermano.	1216	960	1216	1	0.27323103	-7.560015
+es	said	q22-es f7	Adiós, María.	1184	832	1216	1	0.90005875	-10.45127
+es	said	q22-es f7	Gracias, gracias, profesor.	1952	1760	1952	1	0.33197308	-7.8544083
+es	said	q22-es f7	O gracias.	928	576	960	1	0.886518	-7.845323
+es	said	q22-es f7	Muchas gracias, Señor.	1728	1344	1760	1	0.16038895	-8.671534
+es	said	q22-es f7	Adiós, adiós, niño.	1632	1280	1664	1	0.40800333	-10.605677
+es	said	q22-es f7	Gracias a ustedes.	1440	1248	1472	1	0.54356337	-6.1522417
+es	said	q22-es f7	Gracias, doctor.	1280	928	1280	1	0.32793474	-7.6468205
+es	said	q22-es f7	Gracias, hermano.	1248	1056	1280	1	0.609468	-10.877763
+es	said	q22-es f7	Adiós, María.	1088	608	1120	1	0.2750926	-11.958785
+es	said	q22-es f7	Gracias, gracias, profesor.	1824	1536	1824	1	0.57193804	-9.617132
+es	said	q22-es f7	Muchas gracias, Señor.	1632	1312	1664	1	0.61659336	-10.726282
+es	said	q22-es f7	Adiós, adiós, cariño.	1600	1056	1600	1	0.6689496	-9.979252
+es	said	q22-es f7	Bueno, gracias.	1024	448	1024	1	0.35387135	-10.218639
+es	said	q22-es f7	Gracias a ustedes.	1248	1152	1312	1	0.48312378	-11.071944
+es	said	q22-es f7	Gracias, doctor.	1216	960	1248	1	0.8140564	-9.955384
+es	said	q22-es f8	Gracias.	768	576	768	1	4.2277036	-13.898964
+es	said	q22-es f8	Gracias, gracias, gracias.	1856	1728	1856	1	2.6445856	-14.039753
+es	said	q22-es f8	Gracias, gracias, gracias.	1760	1568	1760	1	3.746646	-16.144472
+es	said	q22-es f8	Gracias, gracias, profesor.	1888	0	1952	1	1.9654131	-10.582943
+es	said	q22-es f8	Muchas gracias, Señor.	1536	768	1728	1	2.8481278	-11.966916
+es	said	q22-es f8	Adiós, adiós, cariño.	1536	704	1600	1	2.3597765	-15.271284
+es	said	q22-es f8	Gracias a ustedes.	1408	0	1440	1	3.1727324	-12.225112
+es	said	q22-es f8	Adiós, chicos.	1088	416	1152	1	4.5857677	-13.894362
+es	said	q22-es f8	Gracias, hermano.	1248	1088	1248	1	3.2221441	-15.823856
+es	said	q22-es f8	Adiós, María.	1120	832	1152	1	2.9726644	-18.139112
+es	said	q22-es f8	Gracias, gracias, profesor.	1824	1696	1856	1	2.8606348	-15.690868
+es	said	q22-es f8	Muchas gracias, Señor.	1664	1344	1696	1	2.7338362	-15.039679
+es	said	q22-es f8	Gracias a ustedes.	1312	352	1376	1	3.582398	-17.466333
+es	said	q22-es f8	Gracias, doctor.	1280	1152	1280	1	1.6541519	-16.069107
+es	said	q22-es hiss12	Gracias, hermano.	1248	1184	1248	1	1.0704908	-9.714945
+es	said	q22-es hiss12	Adiós, María.	1120	1024	1120	1	1.2825651	-12.41126
+es	said	q22-es hiss12	Gracias, gracias, profesor.	1920	1856	1952	1	0.97745323	-10.762205
+es	said	q22-es hiss12	Oh, gracias.	960	672	992	1	2.0000644	-10.162068
+es	said	q22-es hiss12	Muchas gracias, Señor.	1696	1504	1696	1	0.9517784	-10.031704
+es	said	q22-es hiss12	Adiós, adiós, cariño.	1600	1536	1600	1	1.5206909	-12.724094
+es	said	q22-es hiss12	Bueno, gracias.	1152	992	1152	1	0.908658	-11.188406
+es	said	q22-es hiss12	Gracias a ustedes.	1376	1280	1376	1	1.8760939	-10.315353
+es	said	q22-es hiss12	Gracias, doctor.	1280	1184	1280	1	1.0861444	-10.357788
+es	said	q22-es hiss12	Adiós, chicos.	1088	928	1088	1	1.7230496	-12.228016
+es	said	q22-es hiss12	Gracias, hermano.	1248	1152	1248	0	2.7786212	-13.62352
+es	said	q22-es hiss12	Gracias, gracias, profesor.	1856	1760	1856	0	1.8673611	-14.489335
+es	said	q22-es hiss12	Oh, gracias.	928	800	928	0	2.3060908	-15.238224
+es	said	q22-es hiss12	Muchas gracias, Señor.	1696	1568	1696	0	1.6246285	-14.5138855
+es	said	q22-es hiss12	Adiós, adiós, cariño.	1568	1536	1568	0	2.7915282	-15.987879
+es	said	q22-es hiss12	Bueno, gracias.	1120	992	1120	0	2.3235707	-15.671482
+es	said	q22-es hiss12	Gracias a ustedes.	1408	1248	1408	0	1.6954536	-15.054127
+es	said	q22-es hiss12	Gracias, doctor.	1248	1152	1248	0	1.5851612	-14.026748
+es	said	q22-es hiss12	Adiós, chicos.	1184	1088	1184	0	1.4499216	-15.700039
+es	said	q22-es hiss20q	Gracias, hermano.	1248	1184	1248	1	3.9574718	-10.011096
+es	said	q22-es hiss20q	Adiós, María.	1120	1024	1120	1	7.5056486	-13.077798
+es	said	q22-es hiss20q	Gracias, gracias, profesor.	1952	1888	1952	1	2.9492054	-11.255917
+es	said	q22-es hiss20q	Oh, gracias.	992	768	1024	1	5.005582	-9.914113
+es	said	q22-es hiss20q	Muchas gracias, Señor.	1696	1504	1696	1	3.5327868	-10.39755
+es	said	q22-es hiss20q	Adiós, adiós, cariño.	1600	1536	1600	1	4.801936	-13.399818
+es	said	q22-es hiss20q	Bueno, gracias.	1152	1024	1184	1	3.674695	-11.58021
+es	said	q22-es hiss20q	Gracias a ustedes.	1472	1312	1472	1	4.858081	-10.743331
+es	said	q22-es hiss20q	Gracias, doctor.	1280	1248	1280	1	3.4706497	-10.7651415
+es	said	q22-es hiss20q	Adiós, chicos.	1120	992	1152	1	6.0677843	-12.618743
+es	said	q22-es hiss20q	Gracias, hermano.	1248	1152	1248	1	8.313914	-14.37937
+es	said	q22-es hiss20q	Adiós, María.	1088	1024	1120	1	7.9789953	-17.898693
+es	said	q22-es hiss20q	Gracias, gracias, profesor.	1856	1792	1856	1	5.9043407	-15.404615
+es	said	q22-es hiss20q	Oh, gracias.	928	864	928	1	6.3042717	-16.37951
+es	said	q22-es hiss20q	Muchas gracias, Señor.	1664	1600	1696	1	5.10741	-15.52232
+es	said	q22-es hiss20q	Adiós, adiós, cariño.	1568	1536	1600	1	7.437544	-17.406982
+es	said	q22-es hiss20q	Bueno, gracias.	1152	1056	1152	1	6.870675	-17.014963
+es	said	q22-es hiss20q	Gracias a ustedes.	1440	1312	1440	1	6.1744957	-16.089931
+es	said	q22-es hiss20q	Gracias, doctor.	1248	1152	1280	1	5.6062255	-14.951863
+es	said	q22-es hiss20q	Adiós, chicos.	1184	1120	1184	1	3.8856335	-16.980173
+es	made	q22-es m3	Adiós, María.	1056	544	1088	1	0.18513775	-31.490335
+es	made	q22-es m7	Adiós, María.	1152	736	1184	1	0.06449509	-38.958286
+es	made	q22-es m7	Gracias, doctor.	1280	576	1280	1	-0.02617836	-37.81824
+es	said	q22-es mus14	Gracias, hermano.	1248	1184	1888	0	19.304026	-10.372717
+es	said	q22-es mus14	Adiós, María.	1120	1056	1120	0	4.8433495	-13.208108
+es	said	q22-es mus14	Gracias, gracias, profesor.	1888	1856	1920	0	2.7632437	-11.417237
+es	said	q22-es mus14	Oh, gracias.	992	864	992	0	13.328335	-10.622491
+es	said	q22-es mus14	Muchas gracias, Señor.	1696	1600	2432	0	3.6136103	-10.559882
+es	said	q22-es mus14	Adiós, adiós, cariño.	1600	1536	1600	0	3.3597612	-13.39938
+es	said	q22-es mus14	Bueno, gracias.	1120	1088	2304	0	84.568634	-11.553664
+es	said	q22-es mus14	Gracias a ustedes.	1440	1440	1504	0	8.1442795	-11.070605
+es	said	q22-es mus14	Gracias, doctor.	1248	1216	1248	0	2.2568736	-10.947073
+es	said	q22-es mus14	Adiós, chicos.	1152	1088	1760	0	77.35753	-13.310728
+es	said	q22-es mus14	Gracias, hermano.	1248	1184	1248	0	11.001525	-14.39227
+es	said	q22-es mus14	Adiós, María.	1120	1056	1120	0	4.6316895	-17.517694
+es	said	q22-es mus14	Gracias, gracias, profesor.	1856	1792	1856	0	55.44333	-15.48918
+es	said	q22-es mus14	Oh, gracias.	928	864	928	0	6.4430537	-16.594011
+es	said	q22-es mus14	Muchas gracias, Señor.	1664	1600	1664	0	3.037707	-15.29482
+es	said	q22-es mus14	Adiós, adiós, cariño.	1568	1504	1664	0	81.2029	-17.882456
+es	said	q22-es mus14	Bueno, gracias.	1152	1056	1152	0	4.506272	-17.197361
+es	said	q22-es mus14	Gracias a ustedes.	1408	1344	1408	0	6.6480165	-16.134798
+es	said	q22-es mus14	Gracias, doctor.	1280	1216	1440	0	70.27095	-15.4053545
+es	said	q22-es mus14	Adiós, chicos.	1184	1120	1184	0	4.7135415	-17.05505
+es	said	q22-es mus26	Muchas gracias.	1216	1184	1216	0	101.11924	-10.9648695
+es	said	q22-es mus26	Adiós, adiós.	1216	1152	1216	0	19.659197	-13.493862
+es	said	q22-es mus26	Gracias.	800	704	800	0	35.638927	-11.465655
+es	said	q22-es mus26	Gracias, gracias, gracias.	1920	1920	1920	0	100.40305	-12.488073
+es	said	q22-es mus26	Muchas gracias.	1280	1184	1280	0	23.44954	-15.794784
+es	said	q22-es mus26	Adiós, adiós.	1216	1152	1216	0	36.56023	-18.779587
+es	said	q22-es mus26	Gracias.	736	704	736	0	106.273575	-16.824314
+es	said	q22-es mus26	Gracias, gracias, gracias.	1824	1728	1824	0	25.429796	-16.982847
+es	said	q22-es mus26	Gracias, hermano.	1248	1184	1248	0	100.40457	-10.063799
+es	said	q22-es mus26	Adiós, María.	1088	1056	1088	0	18.641808	-13.190575
+es	said	q22-es mus26	Gracias, gracias, profesor.	1888	1856	1888	0	31.397635	-11.3890915
+es	said	q22-es mus26	Oh, gracias.	992	800	992	0	102.9074	-10.414824
+es	said	q22-es mus26	Muchas gracias, Señor.	1664	1600	1664	0	11.418729	-10.468806
+es	said	q22-es mus26	Adiós, adiós, cariño.	1568	1536	1568	0	35.46	-13.531963
+es	said	q22-es mus26	Bueno, gracias.	1152	1120	1184	1	99.009094	-11.663351
+es	said	q22-es mus26	Gracias a ustedes.	1440	1440	1472	0	18.288557	-10.858774
+es	said	q22-es mus26	Gracias, doctor.	1280	1248	1280	0	33.029	-10.826067
+es	said	q22-es mus26	Adiós, chicos.	1184	1120	1184	0	99.75019	-12.773825
+es	said	q22-es mus26	Gracias, hermano.	1248	1152	1248	0	20.421518	-14.5422125
+es	said	q22-es mus26	Adiós, María.	1088	1024	1088	0	39.88186	-18.23186
+es	said	q22-es mus26	Gracias, gracias, profesor.	1856	1792	1856	0	103.3092	-15.58914
+es	said	q22-es mus26	Oh, gracias.	928	864	928	0	21.89214	-16.652567
+es	said	q22-es mus26	Muchas gracias, Señor.	1664	1600	1664	0	35.929897	-15.681396
+es	said	q22-es mus26	Adiós, adiós, cariño.	1568	1504	1568	0	104.910034	-17.703497
+es	said	q22-es mus26	Bueno, gracias.	1152	1056	1152	0	19.941324	-17.242928
+es	said	q22-es mus26	Gracias a ustedes.	1408	1312	1408	0	37.98184	-16.34785
+es	said	q22-es mus26	Gracias, doctor.	1216	1216	1248	0	103.39893	-15.1203575
+es	said	q22-es mus26	Adiós, chicos.	1152	1088	1184	0	17.70352	-17.28621
+es	said	q22-es noisy	Gracias, hermano.	1312	1248	1312	0	1.3296919	-9.518284
+es	said	q22-es noisy	Adiós, María.	1120	1056	1120	0	1.502413	-12.232117
+es	said	q22-es noisy	Gracias, gracias, profesor.	1920	1824	1920	0	0.9482193	-10.603266
+es	said	q22-es noisy	Oh, gracias.	928	672	960	0	1.4629819	-9.80228
+es	said	q22-es noisy	Muchas gracias, Señor.	1696	1504	1696	0	0.8080573	-9.981346
+es	said	q22-es noisy	Adiós, adiós, cariño.	1632	1504	1632	0	1.221378	-12.241619
+es	said	q22-es noisy	Bueno, gracias.	1056	992	1088	0	1.4738994	-11.080452
+es	said	q22-es noisy	Gracias a ustedes.	1408	1312	1408	0	1.1932282	-10.2559805
+es	said	q22-es noisy	Gracias, doctor.	1280	1120	1280	0	1.0337133	-10.0567665
+es	said	q22-es noisy	Adiós, chicos.	1056	960	1088	0	1.3525071	-11.748121
+es	said	q22-es noisy	Gracias, hermano.	1216	1152	1248	0	1.4004252	-13.396183
+es	said	q22-es noisy	Adiós, María.	1056	1024	1152	0	1.5545154	-15.340422
+es	said	q22-es noisy	Gracias, gracias, profesor.	1856	1760	1888	0	1.2914586	-13.753815
+es	said	q22-es noisy	Oh, gracias.	928	800	928	0	1.6069871	-14.402039
+es	said	q22-es noisy	Muchas gracias, Señor.	1632	1568	1696	0	1.2375355	-13.966145
+es	said	q22-es noisy	Adiós, adiós, cariño.	1568	1504	1600	0	1.2845278	-15.199651
+es	said	q22-es noisy	Bueno, gracias.	1120	928	1120	0	1.5403321	-15.088958
+es	said	q22-es noisy	Gracias a ustedes.	1376	1216	1376	0	1.5671352	-14.443256
+es	said	q22-es noisy	Gracias, doctor.	1216	1120	1280	0	1.2927153	-13.713007
+es	said	q22-es noisy	Adiós, chicos.	1056	928	1088	0	1.4525883	-15.217102
+es	said	q22-es phone	Muchas gracias.	1120	992	1120	1	37.212936	-9.700922
+es	said	q22-es phone	Adiós, adiós.	1056	992	1056	1	34.584007	-12.203011
+es	said	q22-es phone	Gracias.	736	608	800	1	36.156433	-10.364904
+es	said	q22-es phone	Gracias, gracias, gracias.	1792	1728	1824	1	36.83476	-11.107862
+es	said	q22-es phone	Muchas gracias.	1248	1152	1248	1	38.571404	-14.056717
+es	said	q22-es phone	Adiós, adiós.	1184	1056	1184	1	40.881626	-17.29957
+es	said	q22-es phone	Gracias.	736	672	768	1	38.988773	-15.18952
+es	said	q22-es phone	Gracias, gracias, gracias.	1792	1728	1824	1	40.377647	-15.427247
+es	said	q22-es phone	Gracias, hermano.	1248	1152	1248	1	33.255783	-8.659706
+es	said	q22-es phone	Adiós, María.	1088	1024	1088	1	36.741695	-11.704752
+es	said	q22-es phone	Gracias, gracias, profesor.	1888	1824	1888	1	29.971464	-10.195984
+es	said	q22-es phone	Oh, gracias.	896	640	928	1	37.71057	-8.43228
+es	said	q22-es phone	Muchas gracias, Señor.	1632	1440	1696	1	30.765968	-9.045361
+es	said	q22-es phone	Adiós, adiós, cariño.	1568	1536	1568	1	36.192535	-12.547035
+es	said	q22-es phone	Bueno, gracias.	1024	864	1024	1	35.533897	-10.10002
+es	said	q22-es phone	Gracias a ustedes.	1408	1280	1472	1	33.72493	-9.452044
+es	said	q22-es phone	Gracias, doctor.	1248	1184	1248	1	30.441624	-9.6215725
+es	said	q22-es phone	Adiós, chicos.	1024	928	1056	1	37.74531	-11.811963
+es	said	q22-es phone	Gracias, hermano.	1248	1152	1248	1	40.816364	-12.630196
+es	said	q22-es phone	Adiós, María.	1088	1024	1088	1	44.71057	-16.603426
+es	said	q22-es phone	Gracias, gracias, profesor.	1856	1792	1856	1	36.84508	-14.1263
+es	said	q22-es phone	Oh, gracias.	928	736	928	1	38.72136	-14.915639
+es	said	q22-es phone	Muchas gracias, Señor.	1632	1568	1664	1	37.085243	-14.11765
+es	said	q22-es phone	Adiós, adiós, cariño.	1568	1504	1568	1	43.839695	-16.582487
+es	said	q22-es phone	Bueno, gracias.	1120	992	1152	1	41.005817	-15.432503
+es	said	q22-es phone	Gracias a ustedes.	1408	1312	1440	1	39.58977	-14.559183
+es	said	q22-es phone	Gracias, doctor.	1248	1152	1248	1	38.27254	-13.501713
+es	said	q22-es phone	Adiós, chicos.	1184	1088	1184	1	38.24324	-15.625479
+es	said	q22-es phoneq	Muchas gracias.	1152	1088	1184	1	11.528341	-9.6663885
+es	said	q22-es phoneq	Adiós, adiós.	1056	992	1056	1	8.320417	-12.187004
+es	said	q22-es phoneq	Gracias.	704	608	736	1	10.881741	-10.357674
+es	said	q22-es phoneq	Gracias, gracias, gracias.	1792	1728	1792	1	10.929895	-11.066919
+es	said	q22-es phoneq	Muchas gracias.	1184	1056	1216	1	12.7126045	-14.016502
+es	said	q22-es phoneq	Adiós, adiós.	1120	1024	1120	1	15.357244	-17.247862
+es	said	q22-es phoneq	Gracias.	704	608	736	1	18.048	-15.140297
+es	said	q22-es phoneq	Gracias, gracias, gracias.	1696	1600	1760	1	14.396581	-15.523859
+es	said	q22-es phoneq	Gracias, hermano.	1248	1152	1248	1	6.5828953	-8.665055
+es	said	q22-es phoneq	Adiós, María.	1120	1024	1120	1	10.359171	-11.671618
+es	said	q22-es phoneq	Gracias, gracias, profesor.	1888	1792	1888	1	4.4171085	-10.183548
+es	said	q22-es phoneq	Oh, gracias.	704	608	896	1	10.71792	-6.974901
+es	said	q22-es phoneq	Muchas gracias, señor.	1600	1440	1664	1	5.6762943	-9.022654
+es	said	q22-es phoneq	Adiós, adiós, cariño.	1600	1472	1600	1	10.108643	-12.260353
+es	said	q22-es phoneq	Bueno, gracias.	1024	864	1056	1	9.621763	-10.079236
+es	said	q22-es phoneq	Gracias a ustedes.	1344	1248	1376	1	8.098341	-9.435175
+es	said	q22-es phoneq	Gracias, doctor.	1248	1216	1248	1	6.8502417	-9.585663
+es	said	q22-es phoneq	Adiós, chicos.	1024	928	1024	1	11.672089	-11.9341135
+es	said	q22-es phoneq	Gracias, hermano.	1216	1152	1248	1	15.515149	-12.597671
+es	said	q22-es phoneq	Adiós, María.	1056	992	1088	1	17.96725	-16.671982
+es	said	q22-es phoneq	Gracias, gracias, profesor.	1824	1760	1856	1	11.344852	-14.069487
+es	said	q22-es phoneq	Oh, gracias.	864	704	864	1	12.465643	-14.852211
+es	said	q22-es phoneq	Muchas gracias, Señor.	1632	1504	1664	1	10.472563	-14.09802
+es	said	q22-es phoneq	Adiós, adiós, cariño.	1568	1504	1568	1	17.620665	-16.551477
+es	said	q22-es phoneq	Bueno, gracias.	1056	864	1088	1	15.165037	-15.402075
+es	said	q22-es phoneq	Gracias a ustedes.	1344	1184	1344	1	13.601434	-14.5323
+es	said	q22-es phoneq	Gracias, doctor.	1216	1152	1248	1	12.127464	-13.467205
+es	said	q22-es phoneq	Adiós, chicos.	1088	928	1152	1	12.496349	-15.589052
+es	said	q22-es q26	Muchas gracias.	1248	1120	1248	1	25.999825	-10.96644
+es	said	q22-es q26	Adiós, adiós.	1216	1120	1216	1	25.783318	-13.479094
+es	said	q22-es q26	Gracias.	768	736	800	1	27.331665	-11.4306345
+es	said	q22-es q26	Gracias, gracias, gracias.	1920	1856	1920	1	23.623001	-12.489022
+es	said	q22-es q26	Muchas gracias.	1248	1152	1248	1	30.0278	-15.782812
+es	said	q22-es q26	Adiós, adiós.	1216	1152	1216	1	30.664415	-18.77473
+es	said	q22-es q26	Gracias.	704	704	736	1	35.492374	-16.813036
+es	said	q22-es q26	Gracias, gracias, gracias.	1760	1728	1792	1	33.238903	-17.039974
+es	said	q22-es q26	Gracias, hermano.	1248	1184	1248	1	24.50767	-10.063789
+es	said	q22-es q26	Adiós, María.	1088	1056	1088	1	29.69492	-13.176369
+es	said	q22-es q26	Gracias, gracias, profesor.	1888	1856	1920	1	21.342354	-11.363491
+es	said	q22-es q26	Oh, gracias.	992	832	992	1	27.060642	-9.996788
+es	said	q22-es q26	Muchas gracias, Señor.	1664	1568	1664	1	21.939346	-10.437379
+es	said	q22-es q26	Adiós, adiós, cariño.	1568	1536	1568	1	28.539904	-13.524289
+es	said	q22-es q26	Bueno, gracias.	1152	1088	1184	1	22.822136	-11.662113
+es	said	q22-es q26	Gracias a ustedes.	1440	1440	1504	1	24.693184	-10.839876
+es	said	q22-es q26	Gracias, doctor.	1248	1184	1280	1	23.376846	-10.839676
+es	said	q22-es q26	Adiós, chicos.	1184	1088	1184	1	22.327744	-12.768967
+es	said	q22-es q26	Gracias, hermano.	1248	1152	1248	1	33.42359	-14.535631
+es	said	q22-es q26	Adiós, María.	1088	1024	1088	1	34.193497	-18.26346
+es	said	q22-es q26	Gracias, gracias, profesor.	1824	1792	1856	1	31.599207	-15.585997
+es	said	q22-es q26	Oh, gracias.	928	800	928	1	32.393036	-16.639528
+es	said	q22-es q26	Muchas gracias, Señor.	1664	1568	1664	1	30.321468	-15.665752
+es	said	q22-es q26	Adiós, adiós, cariño.	1536	1504	1536	1	32.892845	-17.699047
+es	said	q22-es q26	Bueno, gracias.	1152	1056	1152	1	33.29566	-17.267527
+es	said	q22-es q26	Gracias a ustedes.	1408	1344	1440	1	32.366936	-16.32732
+es	said	q22-es q26	Gracias, doctor.	1216	1152	1216	1	31.78772	-15.11485
+es	said	q22-es q26	Adiós, chicos.	1184	1120	1184	1	28.003002	-17.271692
+es	said	q22-es q34	Muchas gracias.	1216	1120	1248	1	18.258224	-10.960399
+es	said	q22-es q34	Adiós, adiós.	1216	1120	1216	1	17.566832	-13.459954
+es	said	q22-es q34	Gracias.	768	736	800	1	19.564034	-11.432494
+es	said	q22-es q34	Gracias, gracias, gracias.	1920	1888	1920	1	15.802524	-12.489848
+es	said	q22-es q34	Muchas gracias.	1248	1152	1248	1	22.001362	-15.782377
+es	said	q22-es q34	Adiós, adiós.	1216	1152	1216	1	22.615017	-18.777136
+es	said	q22-es q34	Gracias.	736	704	768	1	27.786028	-16.809631
+es	said	q22-es q34	Gracias, gracias, gracias.	1728	1728	1792	1	24.960205	-17.06578
+es	said	q22-es q34	Gracias, hermano.	1248	1184	1248	1	16.999453	-10.064901
+es	said	q22-es q34	Adiós, María.	1088	1056	1088	1	21.802765	-13.180664
+es	said	q22-es q34	Gracias, gracias, profesor.	1888	1824	1888	1	13.2006035	-11.364048
+es	said	q22-es q34	Oh, gracias.	992	800	992	1	18.978159	-9.850387
+es	said	q22-es q34	Muchas gracias, Señor.	1664	1600	1664	1	13.359532	-10.44017
+es	said	q22-es q34	Adiós, adiós, cariño.	1568	1536	1568	1	20.097467	-13.517188
+es	said	q22-es q34	Bueno, gracias.	1152	1056	1184	1	14.76311	-11.655857
+es	said	q22-es q34	Gracias a ustedes.	1472	1440	1504	1	17.132717	-10.831451
+es	said	q22-es q34	Gracias, doctor.	1248	1216	1280	1	15.261524	-10.833564
+es	said	q22-es q34	Adiós, chicos.	1184	1088	1184	1	14.833832	-12.7663765
+es	said	q22-es q34	Gracias, hermano.	1248	1152	1248	1	25.538586	-14.536173
+es	said	q22-es q34	Adiós, María.	1088	1024	1088	1	25.946526	-18.277475
+es	said	q22-es q34	Gracias, gracias, profesor.	1792	1792	1824	1	23.36658	-15.592652
+es	said	q22-es q34	Oh, gracias.	896	768	928	1	24.514622	-16.629768
+es	said	q22-es q34	Muchas gracias, Señor.	1664	1568	1664	1	22.05097	-15.663591
+es	said	q22-es q34	Adiós, adiós, cariño.	1536	1504	1536	1	24.889114	-17.704378
+es	said	q22-es q34	Bueno, gracias.	1120	1056	1152	1	25.342642	-17.2565
+es	said	q22-es q34	Gracias a ustedes.	1408	1344	1440	1	24.642565	-16.316639
+es	said	q22-es q34	Gracias, doctor.	1216	1152	1216	1	23.814074	-15.118152
+es	said	q22-es q34	Adiós, chicos.	1184	1120	1184	1	19.816978	-17.256855
+es	said	q22-es q42	Muchas gracias.	1216	1184	1248	1	10.74434	-10.9500065
+es	said	q22-es q42	Adiós, adiós.	1216	1120	1216	1	10.62923	-13.457125
+es	said	q22-es q42	Gracias.	800	704	832	1	11.628239	-11.424461
+es	said	q22-es q42	Gracias, gracias, gracias.	1920	1888	1920	1	8.715675	-12.460308
+es	said	q22-es q42	Muchas gracias.	1248	1152	1248	1	14.177526	-15.773931
+es	said	q22-es q42	Adiós, adiós.	1184	1152	1216	1	14.575252	-18.724148
+es	said	q22-es q42	Gracias.	704	704	768	1	19.658773	-16.78019
+es	said	q22-es q42	Gracias, gracias, gracias.	1824	1728	1824	1	16.94931	-16.982742
+es	said	q22-es q42	Gracias, hermano.	1248	1184	1248	1	9.697884	-10.056506
+es	said	q22-es q42	Adiós, María.	1088	1024	1088	1	14.010786	-13.179634
+es	said	q22-es q42	Gracias, gracias, profesor.	1888	1856	1888	1	6.264741	-11.366792
+es	said	q22-es q42	Oh, gracias.	864	800	992	1	11.358482	-9.488093
+es	said	q22-es q42	Muchas gracias, Señor.	1664	1600	1664	1	7.037179	-10.446128
+es	said	q22-es q42	Adiós, adiós, cariño.	1568	1536	1568	1	12.815416	-13.513783
+es	said	q22-es q42	Bueno, gracias.	1152	992	1152	1	6.5334253	-11.661179
+es	said	q22-es q42	Gracias a ustedes.	1472	1440	1504	1	9.376594	-10.828917
+es	said	q22-es q42	Gracias, doctor.	1248	1216	1248	1	7.536542	-10.819917
+es	said	q22-es q42	Adiós, chicos.	1184	1056	1184	1	10.519757	-13.012974
+es	said	q22-es q42	Gracias, hermano.	1248	1152	1248	1	17.453327	-14.513296
+es	said	q22-es q42	Adiós, María.	1088	1024	1088	1	18.346743	-18.22282
+es	said	q22-es q42	Gracias, gracias, profesor.	1824	1792	1856	1	14.93466	-15.580906
+es	said	q22-es q42	Oh, gracias.	928	800	928	1	16.358887	-16.612741
+es	said	q22-es q42	Muchas gracias, Señor.	1664	1568	1664	1	14.316204	-15.635286
+es	said	q22-es q42	Adiós, adiós, cariño.	1536	1504	1568	1	16.733725	-17.665497
+es	said	q22-es q42	Bueno, gracias.	1152	1056	1152	1	17.233238	-17.265955
+es	said	q22-es q42	Gracias a ustedes.	1440	1312	1440	1	17.05353	-16.321777
+es	said	q22-es q42	Gracias, doctor.	1216	1184	1248	1	16.330515	-15.100206
+es	said	q22-es q42	Adiós, chicos.	1184	1120	1184	1	12.861324	-17.216766
+es	said	q22-es soft	Gracias, hermano.	1248	1184	1248	1	14.705151	-11.150558
+es	said	q22-es soft	Adiós, María.	1088	1024	1088	1	16.270807	-14.322377
+es	said	q22-es soft	Gracias, gracias, profesor.	1888	1824	1888	1	10.762068	-12.587536
+es	said	q22-es soft	Oh, gracias.	800	640	960	1	16.373995	-10.150243
+es	said	q22-es soft	Muchas gracias, Señor.	1600	1504	1664	1	11.673899	-11.776321
+es	said	q22-es soft	Adiós, adiós, cariño.	1568	1536	1568	1	17.319685	-14.720379
+es	said	q22-es soft	Bueno, gracias.	1088	928	1120	1	14.706761	-12.986617
+es	said	q22-es soft	Gracias a ustedes.	1440	1312	1440	1	14.851334	-11.955421
+es	said	q22-es soft	Gracias, doctor.	1248	1184	1248	1	10.977348	-12.076494
+es	said	q22-es soft	Adiós, chicos.	1088	960	1088	1	14.931215	-14.532221
+es	said	q22-es soft	Gracias, hermano.	1248	1152	1248	1	21.254147	-16.258703
+es	said	q22-es soft	Adiós, María.	1088	1024	1088	1	22.898262	-20.842905
+es	said	q22-es soft	Gracias, gracias, profesor.	1792	1760	1856	1	20.405437	-17.825766
+es	said	q22-es soft	Oh, gracias.	896	768	928	1	19.219456	-18.552616
+es	said	q22-es soft	Muchas gracias, Señor.	1664	1568	1664	1	16.66257	-17.977898
+es	said	q22-es soft	Adiós, adiós, cariño.	1536	1504	1568	1	21.256973	-20.23685
+es	said	q22-es soft	Bueno, gracias.	1088	1056	1120	1	21.343887	-19.277803
+es	said	q22-es soft	Gracias a ustedes.	1440	1312	1440	1	20.435957	-18.317406
+es	said	q22-es soft	Gracias, doctor.	1216	1152	1216	1	19.264011	-17.031229
+es	said	q22-es soft	Adiós, chicos.	1184	1120	1184	1	14.717344	-19.804913
+pt	said	q22-xpt x1	Obrigado, pessoal.	992	320	1344	1	0.57621	-9.018841
+pt	said	q22-xpt x1	Obrigado, obrigado, senhor.	832	0	1792	1	0.4862938	-10.244068
+pt	said	q22-xpt x1	Obrigada, obrigada, professor.	1792	0	1792	1	0.5872021	-11.354769
+pt	said	q22-xpt x1	Muito obrigada, Senhor.	704	0	1440	1	0.9153261	-10.796548
+pt	said	q22-xpt x2	Obrigado, pessoal.	1344	512	1344	1	4.5103655	-11.985921
+pt	said	q22-xpt x2	Obrigado, obrigado, doutor.	768	0	1408	1	1.6261377	-14.394981
+pt	said	q22-xpt x2	Muito obrigado, Senhor.	1152	0	1504	1	2.5789557	-12.771831
+pt	said	q22-xpt x2	Tchau, tchau, filho.	1088	640	1120	1	1.762908	-14.396936
+pt	said	q22-xpt x2	Obrigada, professora.	1120	256	1152	1	1.1571026	-12.834528
+pt	said	q22-xpt x2	Obrigada, pessoal.	1376	320	1440	1	1.8282394	-13.185473
+pt	said	q22-xpt x2	Obrigada, obrigada, doutora.	1888	0	1888	1	2.1290073	-13.042117
+pt	said	q22-xpt x2	Muito obrigada, Senhor.	832	0	1472	1	1.9105492	-12.87071
+pt	said	q22-xpt x2	Tchau, tchau, beijo.	1056	288	1088	1	2.369748	-11.919582
+pt	said	q22-xpt x3	Obrigado, pessoal.	1024	480	1344	1	1.0362101	-10.16839
+pt	said	q22-xpt x3	Tchau, Juana!	768	416	768	1	0.68555546	-13.368913
+pt	said	q22-xpt x3	Obrigado, obrigado, doutor.	1824	800	1856	1	1.022172	-11.323557
+pt	said	q22-xpt x3	Muito obrigado, Senhor.	928	0	1536	1	3.267579	-10.421094
+pt	said	q22-xpt x3	Tchau, tchau, filho.	1120	928	1120	1	0.8765631	-12.017237
+pt	said	q22-xpt x3	Obrigada, professor.	1184	512	1824	1	1.0692081	-11.828579
+pt	said	q22-xpt x3	Obrigada, pessoal.	1472	608	1504	1	0.9511528	-13.323057
+pt	said	q22-xpt x3	Tchau, Joana.	896	512	896	1	1.6684265	-11.9785
+pt	said	q22-xpt x3	Obrigado, obrigado, doutora.	1792	256	1856	1	1.1486483	-12.254032
+pt	said	q22-xpt x3	Muito obrigada, Senhor.	1280	800	1504	1	0.7429819	-12.462889
+pt	said	q22-xpt x3	Tchau, tchau, viu.	992	0	1056	1	0.43392658	-11.044455
+pt	said	q22-xpt x3	Obrigada, professora.	1248	704	1600	1	0.64400864	-11.799378
+pt	said	q22-xpt x5	Obrigado, pessoal.	1376	512	1376	1	0.5514426	-6.664972
+pt	said	q22-xpt x5	Valeu, Zigmo.	896	608	928	1	0.2700553	-7.030801
+pt	said	q22-xpt x5	Obrigado, obrigado, doutor.	1824	1408	1824	1	0.5089283	-6.0954466
+pt	said	q22-xpt x5	Muito obrigado, Senhor.	1536	384	1568	1	0.40255404	-5.8330793
+pt	said	q22-xpt x5	Tchau, tchau, filho.	1120	704	1120	1	0.07843542	-6.6660075
+pt	said	q22-xpt x5	Obrigada, professora.	1472	1120	1504	1	0.8728671	-6.5374174
+pt	said	q22-xpt x5	Obrigado, pessoal.	1472	864	1504	1	0.6862631	-8.517285
+pt	said	q22-xpt x5	Obrigada, obrigada, doutora.	1824	864	1856	1	0.3736291	-5.9297934
+pt	said	q22-xpt x5	Muito obrigada, Senhor.	1248	288	1536	1	0.14855194	-5.6799126
+pt	said	q22-xpt x5	Obrigada, professora.	1312	992	1632	1	0.32222462	-6.9442577
+pt	said	q22-xpt x5	Valeu, galera!	960	768	992	1	0.35287142	-9.262762
+pt	said	q22-xpt x6	Obrigado, pessoal.	1440	1056	1440	1	1.6656446	-10.70665
+pt	said	q22-xpt x6	Valeu, irmão.	960	832	992	1	2.8504333	-12.105075
+pt	said	q22-xpt x6	Tchau, Juve!	800	640	832	1	1.371109	-14.063329
+pt	said	q22-xpt x6	Obrigado, obrigado, doutora.	1824	1472	1856	1	2.0344071	-11.084418
+pt	said	q22-xpt x6	Muito obrigado, Senhor.	1312	416	1600	1	1.4679289	-10.176206
+pt	said	q22-xpt x6	Obrigada, professora.	1504	320	1504	1	1.227284	-11.13994
+pt	said	q22-xpt x6	Valeu, galera!	992	736	1024	1	1.7024784	-14.842819
+pt	said	q22-xpt x6	Obrigada, pessoal.	1504	704	1504	1	1.9814901	-12.514477
+pt	said	q22-xpt x6	Valeus, irmão!	1088	832	1152	1	3.1414657	-14.240085
+pt	said	q22-xpt x6	Obrigado, obrigado, doutora.	1888	1120	1920	1	1.348774	-13.269609
+pt	said	q22-xpt x6	Muito obrigado, Senhor.	1536	928	1600	1	1.5528436	-11.463522
+pt	said	q22-xpt x6	As valeu, valeu.	960	512	992	1	1.7148862	-16.123337
+pt	said	q22-xpt x6	Obrigada, professora.	1600	1184	1600	1	1.2578464	-12.395619
+pt	said	q22-xpt x7	Obrigado, pessoal.	1440	1280	1440	1	0.3501587	-9.578214
+pt	said	q22-xpt x7	Valeu, germano.	896	768	928	1	1.0867014	-10.925735
+pt	said	q22-xpt x7	Tchau, Joana.	800	608	800	1	0.883502	-11.53307
+pt	said	q22-xpt x7	Obrigado, obrigado, doutor.	1824	1632	1824	1	0.85169697	-9.37896
+pt	said	q22-xpt x7	Muito obrigado, Senhor.	1536	1216	1568	1	0.4002409	-9.569147
+pt	said	q22-xpt x7	Tchau, tchau, filhos.	1088	992	1088	1	-0.007367134	-11.226461
+pt	said	q22-xpt x7	Obrigada, professora.	1472	1216	1504	1	0.5826378	-9.692482
+pt	said	q22-xpt x7	Valeu, galeras!	1024	832	1056	1	0.95859146	-12.65334
+pt	said	q22-xpt x7	Obrigado, pessoal.	1504	1344	1504	1	0.5680809	-10.368666
+pt	said	q22-xpt x7	Valeu, irmãos.	960	768	1056	1	0.09636307	-12.928326
+pt	said	q22-xpt x7	Obrigado, obrigado, doutora.	1856	1728	1888	1	1.1920443	-11.099006
+pt	said	q22-xpt x7	Muito obrigado, Senhor.	1536	1216	1568	1	0.45978546	-11.647834
+pt	said	q22-xpt x7	A valeu, valeu!	928	768	1056	1	0.7968178	-14.1886215
+pt	said	q22-xpt x7	Obrigada, professora.	1600	1376	1600	1	0.87330914	-11.617212
+pt	said	q22-xpt x7	Valeu, galera!	960	832	992	1	1.7254801	-13.216172
+pt	said	q22-xpt x8	Obrigado, pessoal.	1376	960	1376	1	11.122481	-10.472312
+pt	said	q22-xpt x8	Obrigado, obrigado, doutora.	1792	1312	1824	1	11.067025	-8.388027
+pt	said	q22-xpt x8	Muito obrigado.	1184	960	1184	1	10.963905	-10.749113
+pt	said	q22-xpt x8	Muito obrigado, Senhor.	1312	416	1600	1	9.647808	-11.181076
+pt	said	q22-xpt x8	Obrigada, professora.	1472	1248	1504	1	8.786797	-10.834055
+pt	said	q22-xpt x8	Obrigado, pessoal.	1280	1088	1408	1	14.1290245	-10.125359
+pt	said	q22-xpt x8	Valeu, irmãos.	1088	992	1152	1	15.19161	-12.523363
+pt	said	q22-xpt x8	Obrigado, obrigado, doutora.	1888	1792	1920	1	11.904367	-11.251308
+pt	said	q22-xpt x8	Muito obrigado, Senhor.	1536	1408	1600	1	11.234831	-12.400985
+pt	said	q22-xpt x8	Ah, valeu, valeu!	928	576	1152	1	12.042492	-13.932443
+pt	said	q22-xpt x8	Obrigada, professora.	1504	1216	1600	1	12.808733	-12.365435
+pt	said	q22-xpt x8	Valeu, galera!	1024	864	1024	1	16.871853	-13.140652
+en	said	q22-xen x1	Thank you, man.	384	0	800	1	0.90117645	-11.036251
+en	said	q22-xen x2	Thank you, thank you everyone.	864	0	1632	1	0.5380783	-15.941839
+en	said	q22-xen x2	Thanks God.	832	384	928	1	1.9735804	-16.413616
+en	said	q22-xen x2	Thank you, man.	704	0	896	1	3.7088647	-13.957353
+en	said	q22-xen x2	Bye, Tom.	768	416	800	1	2.723405	-16.914543
+en	said	q22-xen x2	All thank you.	640	0	704	1	2.1462574	-14.637017
+en	said	q22-xen x2	Thanks a lot, man.	928	704	1120	1	1.572257	-15.587354
+en	said	q22-xen x2	Thanks, Mom.	832	512	896	1	1.4582081	-14.572201
+en	said	q22-xen x3	Oh, thank you.	864	256	928	1	0.8194361	-14.683926
+en	said	q22-xen x3	Thanks a lot, Nick.	992	384	1024	1	0.70639515	-14.511553
+en	said	q22-xen x3	Thanks God.	960	576	992	1	1.621953	-13.157831
+en	said	q22-xen x3	Thank you now.	576	0	864	1	1.5682898	-11.5080185
+en	said	q22-xen x3	Thank you, thank you, everyone.	1632	1024	1664	1	1.0879307	-12.344813
+en	said	q22-xen x3	Thanks a lot, man.	1056	704	1120	1	1.0558071	-12.255488
+en	said	q22-xen x3	Bye bye sweetie.	896	256	1056	1	1.5460806	-11.8877125
+en	said	q22-xen x5	Thanks, guys.	864	320	896	1	0.12044716	-9.952704
+en	said	q22-xen x5	Oh, thank you.	896	320	896	1	0.10589218	-8.996576
+en	said	q22-xen x5	Thanks a lot, Amy.	1024	768	1056	1	-0.013744354	-10.182976
+en	said	q22-xen x5	Thanks God.	832	352	832	1	0.1849575	-8.222519
+en	said	q22-xen x5	Thank you, ma'am.	896	0	928	1	0.32471848	-5.880538
+en	said	q22-xen x5	Thank you, thank you, everyone.	1344	0	1632	1	0.18133497	-4.4226933
+en	said	q22-xen x5	Thanks a lot, man.	1152	800	1152	1	0.2062869	-7.2464995
+en	said	q22-xen x5	Okay, thanks.	896	512	928	1	0.2705469	-7.372571
+en	said	q22-xen x6	Bye, Tom.	928	640	960	1	0.9431777	-16.01689
+en	said	q22-xen x6	thank you thank you everyone	1632	1184	1696	1	0.89977026	-15.10582
+en	said	q22-xen x6	Oh, thank you.	832	320	864	1	0.5280905	-16.057045
+en	said	q22-xen x6	Thanks a lot, man.	1024	608	1056	1	0.968297	-17.44192
+en	said	q22-xen x6	Thanks God.	928	608	960	1	2.0961413	-15.48782
+en	said	q22-xen x6	Thank you, man.	928	320	960	1	3.1990929	-11.569337
+en	said	q22-xen x6	Bye, Tom.	800	288	832	1	2.283485	-13.722561
+en	said	q22-xen x6	Thank you, thank you, everyone.	1664	1472	1664	1	1.4590802	-11.54191
+en	said	q22-xen x6	Oh, thank you.	832	448	832	1	1.2598934	-14.26791
+en	said	q22-xen x6	Thanks a lot, man.	1184	1056	1184	1	1.8375044	-14.345022
+en	said	q22-xen x6	Bye bye sweetie.	1056	480	1088	1	2.3702126	-14.177575
+en	said	q22-xen x6	Thanks, Mom.	864	640	896	1	1.6096935	-13.343632
+en	said	q22-xen x7	Thank you, man.	832	608	832	1	0.29802608	-15.234354
+en	said	q22-xen x7	Thank you, thank you everyone.	1536	1120	1664	1	0.2599945	-13.910471
+en	said	q22-xen x7	Oh, thank you.	896	416	896	1	0.514184	-16.13572
+en	said	q22-xen x7	Thanks a lot, man.	1024	864	1024	1	0.7247019	-15.406623
+en	said	q22-xen x7	Thanks, Mom.	832	352	832	1	0.443655	-14.922666
+en	said	q22-xen x7	Thanks God.	832	352	832	1	0.4518938	-12.000784
+en	said	q22-xen x7	Thank you, ma'am.	864	0	864	1	0.70661545	-9.897778
+en	said	q22-xen x7	Bye, Tom.	736	320	768	1	1.497982	-11.413875
+en	said	q22-xen x7	Thank you, thank you everyone.	1760	832	1824	1	0.28759956	-8.683182
+en	said	q22-xen x7	Oh, thank you.	672	288	704	1	0.81712055	-11.667021
+en	said	q22-xen x7	Thanks a lot, May.	1120	768	1152	1	0.6842661	-11.493787
+en	said	q22-xen x7	Bye bye, sweetie.	992	704	1056	1	0.45172977	-8.879676
+en	said	q22-xen x7	Okay, thanks.	928	672	928	1	1.6879272	-11.968744
+en	said	q22-xen x7	Thanks, Mom.	800	288	800	1	0.9198866	-10.642028
+en	said	q22-xen x8	Thank you, ma'am.	544	0	864	1	5.0411053	-16.411173
+en	said	q22-xen x8	Thank you, thank you everyone.	1568	832	1600	1	8.879197	-14.615741
+en	said	q22-xen x8	Oh, thank you.	960	0	992	1	4.5007253	-18.064297
+en	said	q22-xen x8	Thank you a lot, ma'am.	672	0	992	1	7.697585	-18.036451
+en	said	q22-xen x8	Thanks God.	832	672	960	1	12.071571	-15.974435
+en	said	q22-xen x8	Thank you, ma'am.	896	288	928	1	9.953328	-12.0688715
+en	said	q22-xen x8	Thank you, thank you, everyone.	1632	1216	1664	1	7.4619102	-11.895528
+en	said	q22-xen x8	Oh, thank you.	416	0	704	1	11.238993	-10.371137
+en	said	q22-xen x8	Bye bye, sweetie.	928	0	1024	1	11.088701	-12.953722
+en	said	q22-xen x8	Thanks, Mom.	832	736	864	1	7.7038517	-13.672156
+es	said	q22-xes x1	Gracias, gracias, profesor.	1696	0	1728	1	0.42558575	-10.346533
+es	said	q22-xes x1	Muchas gracias, Señor.	1344	0	1600	1	0.22323132	-10.772795
+es	said	q22-xes x1	Gracias a ustedes.	1184	0	1248	1	0.7276325	-11.953293
+es	said	q22-xes x2	Gracias, gracias, profesor.	1856	1312	1856	1	1.085844	-12.657333
+es	said	q22-xes x2	Muchas gracias, señor.	1664	1408	1664	1	2.0804195	-12.731331
+es	said	q22-xes x2	Adiós, adiós, termino.	864	0	1376	1	1.359725	-15.312642
+es	said	q22-xes x2	Gracias, doctor.	1184	800	1248	1	0.8879194	-11.5714655
+es	said	q22-xes x2	Gracias, hermano.	1184	1056	1184	1	1.5850801	-14.719112
+es	said	q22-xes x2	Gracias, gracias, profesor.	1792	928	1792	1	1.3996458	-16.080042
+es	said	q22-xes x2	Muchas gracias, señor.	1408	0	1504	1	1.3944492	-14.694734
+es	said	q22-xes x2	Adiós, adiós, querido.	1056	0	1376	1	1.26338	-17.250385
+es	said	q22-xes x2	Gracias a ustedes.	1248	0	1280	1	1.9933033	-15.933341
+es	said	q22-xes x3	Gracias, hermano.	1216	800	1216	1	1.2691946	-9.011471
+es	said	q22-xes x3	Gracias, gracias, profesora.	1664	0	1888	1	0.39964962	-8.711288
+es	said	q22-xes x3	Muchas gracias, señores.	1440	0	1664	1	0.6788149	-8.630613
+es	said	q22-xes x3	Adiós, adiós, cariño.	1408	928	1568	1	0.71370125	-12.634638
+es	said	q22-xes x3	Bueno, gracias.	1088	544	1120	1	1.0913858	-12.001739
+es	said	q22-xes x3	Gracias, doctor.	1280	1088	1280	1	0.69278526	-9.405459
+es	said	q22-xes x3	Adiós, chicos.	992	352	1056	1	0.86754036	-11.52434
+es	said	q22-xes x3	Gracias, hermano.	1216	1024	1216	1	1.0006514	-13.473653
+es	said	q22-xes x3	Adiós, María.	928	480	928	1	0.4519825	-15.113495
+es	said	q22-xes x3	Gracias, gracias, profesora.	1792	1376	1792	1	0.88145065	-13.044407
+es	said	q22-xes x3	Muchas gracias, Señor.	1568	1312	1600	1	0.63343143	-12.7818775
+es	said	q22-xes x3	Gracias a ustedes.	1312	960	1312	1	1.0687761	-13.892684
+es	said	q22-xes x3	Gracias, doctor.	1120	832	1216	1	0.6192789	-13.68761
+es	said	q22-xes x5	Adiós, María.	1088	768	1152	1	0.38797903	-7.420309
+es	said	q22-xes x5	gracias gracias profesor.	1952	1696	1984	1	-0.16492033	-4.427938
+es	said	q22-xes x5	Oh, gracias.	960	320	992	1	0.36610603	-4.62613
+es	said	q22-xes x5	Muchas gracias, Señor.	1696	960	1696	1	0.29553795	-6.741311
+es	said	q22-xes x5	Adiós, adiós, cariño.	1600	832	1632	1	0.14925718	-6.679205
+es	said	q22-xes x5	Bueno, gracias.	1056	768	1088	1	0.19387627	-5.1935935
+es	said	q22-xes x5	Gracias a ustedes.	1408	1152	1408	1	0.33684778	-4.1121926
+es	said	q22-xes x5	Gracias, doctor.	1248	960	1248	1	0.49138737	-4.834731
+es	said	q22-xes x5	Adiós, chicos.	1088	416	1088	1	0.4769163	-4.318726
+es	said	q22-xes x5	Gracias, hermanos.	1216	1088	1248	1	0.11210251	-7.7361164
+es	said	q22-xes x5	Adiós, María.	960	576	1088	1	0.29850388	-8.781431
+es	said	q22-xes x5	Gracias, gracias, profesor.	1792	1632	1824	1	-0.10346222	-6.219
+es	said	q22-xes x5	Pues gracias.	832	512	832	1	0.11824465	-9.726566
+es	said	q22-xes x5	Muchas gracias, Señor.	1664	1280	1664	1	0.37800694	-7.519684
+es	said	q22-xes x5	Bueno, gracias.	1024	416	1024	1	0.19797277	-10.241383
+es	said	q22-xes x5	Gracias a ustedes.	1248	1056	1280	1	0.45224285	-8.136486
+es	said	q22-xes x5	Gracias, doctor.	1216	1120	1216	1	0.19041681	-8.233095
+es	said	q22-xes x6	Gracias, hermano.	1248	1152	1280	1	1.2364426	-10.254784
+es	said	q22-xes x6	Adiós, María.	1184	1056	1216	1	1.9626269	-12.743993
+es	said	q22-xes x6	Gracias, gracias, profesor.	1984	1824	1984	1	0.78925943	-11.459576
+es	said	q22-xes x6	Oh, gracias.	960	416	960	1	1.3099704	-10.972122
+es	said	q22-xes x6	Muchas gracias, Señor.	1728	1312	1728	1	1.0870094	-10.554012
+es	said	q22-xes x6	Adiós, adiós, cariño.	1632	1280	1632	1	1.20227	-12.7749
+es	said	q22-xes x6	Bueno, gracias.	1088	1024	1120	1	2.3085165	-11.477955
+es	said	q22-xes x6	Gracias a ustedes.	1440	1280	1440	1	0.7212219	-10.429593
+es	said	q22-xes x6	Gracias, doctor.	1280	928	1280	1	1.1643033	-7.477124
+es	said	q22-xes x6	Gracias, hermano.	1280	1152	1312	1	2.2547927	-13.963804
+es	said	q22-xes x6	Adiós, María.	1120	896	1184	1	1.7174177	-16.0128
+es	said	q22-xes x6	Gracias, gracias, profesora.	1856	1696	1888	1	2.0101843	-15.215567
+es	said	q22-xes x6	Pues gracias.	896	800	896	1	1.678443	-14.549047
+es	said	q22-xes x6	Muchas gracias, Señor.	1696	1312	1728	1	1.3171849	-14.0667515
+es	said	q22-xes x6	Adiós, adiós, cariño.	1600	896	1600	1	1.0218773	-14.193136
+es	said	q22-xes x6	Bueno, gracias.	1056	480	1088	1	0.7689009	-14.652257
+es	said	q22-xes x6	Gracias a ustedes.	1280	1184	1376	1	1.4825878	-16.277084
+es	said	q22-xes x6	Gracias, doctor.	1280	1120	1312	1	1.4116244	-13.537077
+es	said	q22-xes x7	Gracias, hermana.	1248	1088	1248	1	0.52664185	-7.795796
+es	said	q22-xes x7	Adiós, María.	1088	864	1152	1	0.25166607	-10.3731165
+es	said	q22-xes x7	Gracias, gracias, profesor.	1952	1696	1984	1	0.36963844	-8.564731
+es	said	q22-xes x7	Oh, gracias.	800	576	928	1	0.26362324	-6.804338
+es	said	q22-xes x7	Muchas gracias, señor.	1664	1152	1664	1	0.5669575	-8.276881
+es	said	q22-xes x7	Adiós, adiós, cariño.	1536	1280	1568	1	0.29095554	-11.182386
+es	said	q22-xes x7	Bueno, gracias.	1120	832	1152	1	0.051517487	-8.892584
+es	said	q22-xes x7	Gracias a ustedes.	1408	1120	1408	1	0.36973095	-8.011054
+es	said	q22-xes x7	Gracias, doctor.	1248	992	1248	1	0.12224865	-8.406602
+es	said	q22-xes x7	Adiós, chicos.	1024	832	1056	1	0.45049572	-11.130801
+es	said	q22-xes x7	Gracias, hermano.	1216	1056	1248	1	0.57694626	-11.983025
+es	said	q22-xes x7	Adiós, María.	1088	896	1152	1	0.2927637	-13.319565
+es	said	q22-xes x7	Gracias, gracias, profesor.	1824	1728	1888	1	0.7699175	-12.692939
+es	said	q22-xes x7	Oh, gracias.	864	608	864	1	0.86440945	-13.585884
+es	said	q22-xes x7	Muchas gracias, Señor.	1568	1344	1600	1	0.81816673	-12.442341
+es	said	q22-xes x7	Adiós, adiós, cariño.	1504	1312	1504	1	0.71500397	-13.431436
+es	said	q22-xes x7	Bueno, gracias.	1024	736	1024	1	0.95478153	-14.100044
+es	said	q22-xes x7	Gracias a ustedes.	1280	1120	1280	1	0.44782543	-13.325714
+es	said	q22-xes x7	Gracias, doctor.	1216	1088	1216	1	0.51279163	-12.454838
+es	said	q22-xes x7	Adiós, chicos.	992	768	1024	1	0.686594	-12.713857
+es	said	q22-xes x8	Gracias, hermano.	1184	320	1216	1	8.433411	-8.1960125
+es	said	q22-xes x8	Adiós, María.	1120	832	1152	1	8.836927	-13.606125
+es	said	q22-xes x8	Gracias, gracias, profesor.	1920	1792	1920	1	4.2935	-9.492088
+es	said	q22-xes x8	Muchas gracias, Señor.	1696	1184	1728	1	5.0780125	-9.043155
+es	said	q22-xes x8	Adiós, adiós, cariño.	1632	1216	1632	1	5.877806	-14.978918
+es	said	q22-xes x8	Bueno, gracias.	992	448	1056	1	12.368565	-9.896395
+es	said	q22-xes x8	Gracias a ustedes.	1376	1216	1376	1	5.8605585	-9.501758
+es	said	q22-xes x8	Gracias, doctor.	1216	704	1248	1	4.104173	-9.981085
+es	said	q22-xes x8	Adiós, chicos.	1088	384	1088	1	8.953846	-11.6546955
+es	said	q22-xes x8	Gracias, hermano.	1248	960	1248	1	9.9851675	-13.718033
+es	said	q22-xes x8	Adiós, María.	1152	512	1152	1	11.298166	-15.893289
+es	said	q22-xes x8	Gracias, gracias, profesor.	1824	1664	1824	1	10.769976	-15.748852
+es	said	q22-xes x8	Oh, gracias.	832	512	864	1	8.361826	-16.06871
+es	said	q22-xes x8	Muchas gracias, Señor.	1632	1408	1632	1	8.603712	-15.6425295
+es	said	q22-xes x8	Bueno, gracias.	992	768	1024	1	9.418798	-17.326538
+es	said	q22-xes x8	Gracias a ustedes.	1248	832	1344	1	10.079772	-15.46619
+es	said	q22-xes x8	Gracias, doctor.	1184	640	1184	1	7.273681	-14.38036
+es	said	q22-xes x8	Adiós, chicos.	1056	960	1120	1	8.605352	-15.814808
+en	said	q22-eq eqdn05	Thanks, Mom.	640	384	864	1	0.7071924	-21.10009
+en	said	q22-eq eqhsm15	Thanks, Mom.	640	384	864	1	0.71269226	-21.677563
+en	said	q22-eq eqhsp15	Thanks, Mom.	640	384	864	1	0.6463537	-20.538214
+en	said	q22-eq eqhsp1	Thanks, Mom.	640	384	864	1	0.70349884	-20.725483
+en	said	q22-eq eqhsp2	Thanks, Mom.	640	384	864	1	0.6494961	-20.342722
+en	said	q22-eq eqlvl0	Thanks, Mom.	640	384	864	1	0.7071934	-21.100094
+en	said	q22-eq equp05	Thanks, Mom.	640	384	864	1	0.7071934	-21.100094

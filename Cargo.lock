@@ -436,6 +436,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cast-vad"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "tract-onnx",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1393,6 +1401,7 @@ dependencies = [
  "cast-encode",
  "cast-engine",
  "cast-mux",
+ "cast-vad",
  "gtk4",
  "libc",
  "serde",

@@ -116,6 +116,19 @@ faixa do vídeo depois do começo de cada fala:
 - a primeira fala da gravação: 4,1–4,2 s (o primeiro pedaço inteiro de 4 s);
 - a frase inteira de cada pedaço chega 0,11–0,24 s depois do fim do pedaço;
 - modelo frio (o primeiro texto no editor depois de ligar as legendas): 6,6–6,8 s.
+### Alocações por quadro: o que é zero e o que não é
+
+Contado por um alocador de teste (`counting`, só nos testes), não estimado:
+
+- **Transmissão**: o caminho de cada quadro (hub, AAC, FLV, pedaços RTMP) não aloca em regime: os corpos vêm de um
+  pool e voltam a ele (`the_hub_allocates_nothing_per_frame` e `a_message_is_chunked_into_a_reused_buffer` em `cast-engine`).
+- **Legendas, na captura**: a linha da captura do microfone não aloca por pedaço de 4 s; cada pedaço (1,5 MB) volta
+  do trabalhador e é enchido de novo (`a_piece_is_filled_again_never_allocated`).
+- **Legendas, no trabalhador: aloca, sim.** A frase do commit f771d72 ("as legendas não alocam … nem por pedaço") foi
+  além do que o teste mostra: ele cobre só a captura. Por pedaço, o trabalhador ainda aloca: o detector de fala (o
+  tract cria os tensores de saída de cada passo de 32 ms, 125 por pedaço; os buffers do próprio portão são reusados),
+  o WAV do pedaço e o processo do modelo de voz (`kalango-agente`). É uma vez a cada 4 s, fora da captura e fora da
+  transmissão; o custo medido do detector está em `docs/MODELO-VAD.md`.
 
 ## 2. Como medir
 

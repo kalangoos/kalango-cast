@@ -67,70 +67,912 @@ pub fn wav_16k_mono(pcm: &[f32]) -> Vec<u8> {
     data
 }
 
-/// Whether a piece sounds like someone speaking ([`crate::voice`]): only then it goes to the voice model, which would
-/// otherwise write words out of silence, a notification, a melody or a drum ("Obrigado.", "Okay, okay.") and spend the
-/// GPU for nothing.
-pub fn is_speech_like(pcm: &[f32]) -> bool {
-    crate::voice::is_speech(pcm)
+/// Speech, as the detector's own defaults find it (the silero-vad package's `get_speech_timestamps`): a stretch of at
+/// least 250 ms that starts at probability 0.5 (and ends under 0.35). A piece with less goes nowhere.
+const SPEECH_THRESHOLD: f32 = 0.5;
+const SPEECH_MIN_MS: u32 = 250;
+/// Speech the detector is sure of: a stretch of 250 ms at probability 0.95 or more. The answers the voice model makes
+/// up out of a sound are short ("Obrigado.", "Thank you.", "Hmm."): a short answer is kept only when the detector was
+/// sure.
+const SURE_THRESHOLD: f32 = 0.95;
+const SURE_MIN_MS: u32 = 250;
+/// A voice the detector hears at all: probability 0.3 or more (speech in a big room, or far, stays around 0.3 to 0.5;
+/// a beep rarely gets there). An answer has at most 1 word plus [`WORDS_PER_S`] a second of it: the model writes a
+/// whole sentence out of a notification ("So, what do you think?" out of half a second of a game's jingle).
+const VOICE_THRESHOLD: f32 = 0.3;
+/// A piece brought up by more than this before the detector counts as quiet ("boosted"): a few dB is a normal
+/// microphone a little low, not speech from far away (measured: round 16; with 0, a -21 dBFS story was "boosted").
+/// Speech at -18 dBFS is brought up by 7 to 10 dB and needs two answers; with the language pinned (round 17) Spanish
+/// there loses nothing, and 6, 9 or 12 dB here add invented captions (r12: 4 → 6).
+const BOOSTED_DB: f32 = 3.0;
+/// Speech through a wall or a door ([`Hearing::muffled`]): its consonants' band (1.5 to 4 kHz) clearly does not rise
+/// above the piece's floor — less than this ([`band_rises`]; through a wall it rose 0.7 dB at most, a thin door 3.5)…
+const MUFFLED_RISE_DB: f32 = 2.0;
+/// …and the speech's consonants are clearly this much or more below its low band (100 Hz to 1 kHz). Between real speech
+/// and this nothing is muffled: the rule is the base's, a made-up phrase through a wall lost rather than a real caption
+/// (round 23). Measured (round 23: the far-microphone/wall harness of round 22, r22/, and the 22nd critic's corpus made
+/// again, r23/crit/ — eight far rooms, far, dark and quiet speech, seven walls —, 2 418 pieces of real speech and 947
+/// through a wall, each at its level and under high shelves at 2 kHz of +-1.5 and +-3 dB and tilts of +-3 dB): real
+/// speech whose consonants did not rise was at most 21.9 dB below at its level and 24.1 dB under any of those
+/// equalisers (a far room of -10 dB facing away, at -42 dBFS); of the pieces through a wall, 596 of 947 are muffled
+/// by both (the rest: a thin door, walls letting more through, or -36 to -40 dBFS where the room's noise fills the band).
+const MUFFLED_TILT_DB: f32 = -28.0;
+/// The voice a phrase takes, measured over every speed from 0.6x to 1.6x (Kokoro, pt/en/es, every stock phrase alone and
+/// said two or three times, the builder's voices and the 18th critic's: 1 331 said clearly, round 19), with margins. At
+/// least [`VOICE_MIN_MS`] and this much a syllable: the line under every phrase measured is 208 + 80 a syllable (the
+/// fastest: a one-syllable word in 0.29 s, "Obrigado." alone in 0.58 s, "Obrigado, obrigado, obrigado." at 1.6x, 12
+/// syllables, in 1.25 s), less a fifth. (A power plug's sound the model heard as "Obrigado." took 0.48 s: as fast as
+/// speech, it is a caption; a documented limit. A chime's 0.4 s is not.)…
+const SYLLABLE_MIN_MS: u32 = 65;
+const VOICE_MIN_MS: u32 = 165;
+/// …and at most [`PHRASE_PAUSE_MS`] (the pauses around it and its last word drawn out), this much a syllable and
+/// [`WORD_GAP_MS`] between two words: the line over every phrase measured at 0.6x is 1 100 + 290 a syllable + 350 between
+/// words ("Thanks, thanks." in 2.02 s, "Gracias, gracias, gracias." in 3.04 s, "Muchísimas gracias." in 2.5 s), plus
+/// about 15%. Both lines, drawn from the builder's recordings alone, hold the critic's too.
+const SYLLABLE_MAX_MS: u32 = 330;
+const WORD_GAP_MS: u32 = 400;
+const PHRASE_PAUSE_MS: u32 = 1250;
+/// Of a phrase said clearly the detector is sure of all of its voice but this much (its ramp at the start and the end:
+/// most of a one-syllable word)…
+const SURE_RAMP_MS: u32 = 250;
+/// …and this much more for each pause between the repetitions of a phrase said over and over (the detector dips there:
+/// "Thank you, thank you." said clearly, 1.22 s with 288 ms unsure; "Bye bye." at 1.5x, 320 of 672; the most a pause
+/// took, measured over every speed, was 70 ms past the ramp)…
+const PAUSE_RAMP_MS: u32 = 100;
+/// …or, for a stock phrase with one more word ([`stock_with_a_word`]: "Ah, thank you.", "Gracias a todos.", "Thank you,
+/// sir."), this share of the speech the detector found: that word is often a sound said softly, or a name, the detector
+/// is less sure of. Measured (round 21) over the speech of the 596 such answers said in every corpus, the most unsure
+/// one the detector was sure of at all was 31% ("São obrigadas."); the muffled "Thank you, sir." it made up was 37.5%.
+const WITH_A_WORD_UNSURE_SHARE: u32 = 35;
+/// …or this share of it, in percent, when that is more (the pauses between the repetitions of a long phrase: "Thanks, thanks, thanks." slowly, 15% unsure).
+const UNSURE_SHARE: u32 = 18;
+/// An answer of this many words or fewer that cannot fill the speech heard ([`Hearing::outlasts`]) is not what was said
+/// ("Okay." out of 3.3 s of muffled speech in another language).
+const FEW_WORDS: usize = 1;
+
+/// Speech the detector is sure of for this long (and not brought up by the gain) is clearly speech: three quarters of
+/// the piece (with 1 s, a TV through a wall, loud, passed on one answer).
+const SAFE_SURE_MS: u32 = 3000;
+/// The second answer, for a piece that is not clearly speech, is on the piece from this much later.
+const SECOND_CUT_MS: u64 = 250;
+/// The two answers agree when [`agreement`] is this or more.
+const AGREE: f32 = 0.75;
+
+/// How much two answers of the same sound say the same, 0 to 1: the shorter one's letters and digits (lower case,
+/// nothing else) found inside the longer one's, 1 minus the edit distance over the shorter's length (the longer's start
+/// and end are free: the later cut loses the first words, or the model leaves a start out of one answer). 0 when the
+/// shorter is under half the longer. (The words' F1 was weaker: two inventions share "the", "is", "de", "que".)
+fn agreement(a: &str, b: &str) -> f32 {
+    let (a, b) = (letters(a), letters(b));
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if short.is_empty() || short.len() * 2 < long.len() {
+        return 0.0;
+    }
+    found_in(&short, &long)
 }
 
-/// Words the voice model makes up out of noise or music, never kept as a caption: the closing words of videos it learnt
-/// from, or one sound repeated ("O, o, o, o.").
-pub fn looks_made_up(text: &str) -> bool {
-    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-    let joined = words.join(" ");
-    const MADE_UP: [&str; 8] = [
-        "obrigado",
-        "obrigada",
-        "thank you",
-        "thanks for watching",
-        "tchau",
-        "legendas pela comunidade amara org",
-        "gracias",
-        "subtitles by the amara org community",
-    ];
-    if MADE_UP.contains(&joined.as_str()) {
-        return true;
+/// A first answer is part of a fuller second one: the model left out a start the later cut still has ("You can build
+/// complex multi-step" / "Zoom and human in the loop interrupts. You can build complex multi-stack"). The first, of
+/// [`PART_MIN_LETTERS`] or more, found inside the longer second at [`PART_OF`] or more.
+fn part_of(first: &str, later: &str) -> bool {
+    let (first, later) = (letters(first), letters(later));
+    first.len() >= PART_MIN_LETTERS && first.len() < later.len() && found_in(&first, &later) >= PART_OF
+}
+
+/// A first answer found inside a longer second at this or more is part of it ([`part_of`]).
+const PART_OF: f32 = 0.9;
+/// …when it has at least this many letters ("Thank you." is not found to be part of anything).
+const PART_MIN_LETTERS: usize = 12;
+
+/// The letters and digits of `t`, lower case.
+fn letters(t: &str) -> Vec<char> {
+    t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// How well `short` is found inside `long`, 0 to 1: 1 minus the edit distance over `short`'s length, `long`'s start and
+/// end free.
+fn found_in(short: &[char], long: &[char]) -> f32 {
+    if short.is_empty() {
+        return 0.0;
     }
-    // the name of a sound instead of words said (the model describing music, a song, applause…)
-    const SOUND_NAMES: [&str; 10] = ["música", "musica", "music", "singing", "sighs", "applause", "aplausos", "laughter", "risos", "instrumental"];
-    if SOUND_NAMES.contains(&joined.as_str()) {
-        return true;
+    let mut row: Vec<usize> = (0..=short.len()).collect();
+    let mut best = short.len();
+    for x in long {
+        let mut diag = row[0];
+        row[0] = 0;
+        for (j, y) in short.iter().enumerate() {
+            let here = (row[j + 1] + 1).min(row[j] + 1).min(diag + usize::from(x != y));
+            diag = row[j + 1];
+            row[j + 1] = here;
+        }
+        best = best.min(row[short.len()]);
     }
-    // more words than anyone says in one piece
-    if words.len() > 12 * PIECE_S {
-        return true;
-    }
-    // hesitation sounds only ("So uhm, uh, uh…"), or one short syllable over and over ("Hehehehe")
-    const FILLER: [&str; 24] = [
-        "uh", "uhm", "um", "umm", "hm", "hmm", "ah", "eh", "ehh", "hã", "ã", "é", "he", "ha", "la", "so", "beep", "bip", "ding", "dong", "plim",
-        "tum", "pá", "tic",
-    ];
-    let fillers = words.iter().filter(|w| FILLER.contains(&w.as_str())).count();
-    if !words.is_empty() && fillers * 10 >= words.len() * 6 {
-        return true;
-    }
-    let repeated = |w: &str| {
-        let c: Vec<char> = w.chars().collect();
-        c.len() >= 6 && (1..=3).any(|n| c.len() % n == 0 && c.chunks(n).all(|k| k == &c[..n]))
+    1.0 - best as f32 / short.len() as f32
+}
+
+/// One answer of the voice model: its text (None: no speech), the time it took, and how sure it was of it when it says
+/// ([`confidence_of`]).
+type Answer = (Option<String>, Duration, Option<Sure>);
+
+/// How sure the model was of an answer (the kalango-agente's `--json transcrever`, protocol 2).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sure {
+    /// The mean probability of its tokens, 0 to 1 (`confianca`; or e to `logprob_medio`).
+    pub mean: f32,
+    /// The least probable token's probability (`prob_minima`), when said.
+    pub least: Option<f32>,
+    /// It hit its cap of tokens for the sound's length (`cortada`): it ran on, never a caption.
+    pub cut: bool,
+}
+
+/// Below this mean, an answer is no caption (nor a second answer that agrees). Measured with the kalango-agente that says
+/// it, on all the critics' corpora (docs/MODELO-VAD.md, round 15): real speech in its own language 1745 -> 1740 captions
+/// (the five lost mostly wrong: "A coisa não change as vezes"), invented 41 -> 27; 0.93, its own suggestion, kept only
+/// 95 of 208 real unclear pieces in r14.
+const MIN_CONFIDENCE: f32 = 0.60;
+
+/// How sure the model was of its answer, when its `--json` answer says it: `confianca` (0 to 1) or `logprob_medio`
+/// (0 or less: e to it), with `prob_minima` and `cortada`. None when it does not say (an older kalango-agente, or no
+/// token written): the answer is judged as before.
+pub fn confidence_of(answer: &str) -> Option<Sure> {
+    let v: Value = serde_json::from_str(answer.lines().last()?).ok()?;
+    let p = |x: f64| (x.is_finite() && (0.0..=1.0).contains(&x)).then_some(x as f32);
+    let mean = match (v.get("confianca").and_then(Value::as_f64), v.get("logprob_medio").and_then(Value::as_f64)) {
+        (Some(c), _) => p(c)?,
+        (None, Some(lp)) if lp <= 0.0 => p(lp.exp())?,
+        _ => return None,
     };
-    if words.iter().any(|w| repeated(w)) {
-        return true;
-    }
-    // a code made of letters and digits ("RKA4JL"): what a model writes out of a sound, not something said
-    if words.iter().any(|w| w.chars().count() >= 5 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().filter(|c| c.is_alphabetic()).count() >= 3) {
-        return true;
-    }
-    words.len() >= 3 && words.iter().all(|w| *w == words[0])
+    let least = v.get("prob_minima").and_then(Value::as_f64).and_then(p);
+    Some(Sure { mean, least, cut: v.get("cortada").and_then(Value::as_bool).unwrap_or(false) })
 }
 
-/// The text of the transcriber's `--json` answer, cleaned for showing (None when there is no speech).
+/// The mark a kalango-agente that says how sure it was carries in its file.
+const CONFIDENCE_MARK: &[u8] = b"kalango-agente:transcrever:confianca";
+/// The mark of one that answers `capacidades` (its protocols, without doing anything).
+const CAPABILITIES_MARK: &[u8] = b"kalango-agente:comando:capacidades";
+
+/// What a kalango-agente says about its transcription: whether it says how sure it was (its `confianca`,
+/// `prob_minima`, `cortada` mean what [`confidence_of`] reads), and the languages it asks the voice model for.
+#[derive(Clone, Debug, PartialEq)]
+struct AgentCaptions {
+    says_how_sure: bool,
+    languages: Vec<String>,
+}
+
+/// While Spanish is off on the page, it looks again this often (s; 1 in the tests, which wait for it).
+#[cfg(not(test))]
+const SPANISH_LOOK_EVERY_S: u32 = 20;
+#[cfg(test)]
+const SPANISH_LOOK_EVERY_S: u32 = 1;
+
+/// The languages every kalango-agente transcribes in, asked by the locale: Portuguese (its catalog) and English (the
+/// rest). Another one (Spanish) only when its `capacidades` lists it in `transcrever_idiomas` (before, an "es_ES"
+/// locale asked the model for English).
+const ALWAYS_TRANSCRIBED: [&str; 2] = ["pt", "en"];
+
+/// How long `capacidades` may take before it counts as not answering.
+const CAPABILITIES_WITHIN: Duration = Duration::from_secs(10);
+/// After `capacidades` failed, it is asked again this much later, then twice as long each time…
+const CAPABILITIES_RETRY_FIRST: Duration = Duration::from_secs(15);
+/// …up to this.
+const CAPABILITIES_RETRY_MOST: Duration = Duration::from_secs(600);
+
+/// What is known of one kalango-agente file: what it says, and — when `capacidades` failed — when to ask again and
+/// how long the wait after that one is.
+#[derive(Clone)]
+struct Known {
+    file: FileKey,
+    captions: AgentCaptions,
+    retry: Option<(Instant, Duration)>,
+    /// What `capacidades` last answered at this path, this file or one before it: kept while a changed file's has not
+    /// answered yet (a timeout is not "no Spanish").
+    answered: Option<AgentCaptions>,
+}
+
+/// What the kalango-agente at `bin` says ([`AgentCaptions`]): its file's marks, and `capacidades` when it has that
+/// command's mark (never asked of one without it: an unknown word would go to the general agent). Kept per file and
+/// change when it answered; when it failed (an error, [`CAPABILITIES_WITHIN`] without an answer, an answer that is not
+/// JSON: a machine busy at start) what the marks say is used and it is asked again after [`CAPABILITIES_RETRY_FIRST`],
+/// twice as long each time up to [`CAPABILITIES_RETRY_MOST`] — never "no Spanish and no confidence" for the whole
+/// session because of one slow start.
+fn agent_captions(bin: &Path) -> AgentCaptions {
+    agent_captions_at(bin, Instant::now())
+}
+
+/// What is known of each kalango-agente file (one entry per path: a test's kalango-agente never pushes out another's).
+static KNOWN: std::sync::Mutex<Vec<Known>> = std::sync::Mutex::new(Vec::new());
+/// The files whose `capacidades` is being asked on a thread of its own ([`agent_captions_now`]).
+static ASKING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// What every kalango-agente transcribes in, and no confidence: what is assumed of one nothing is known of.
+fn basic_captions() -> AgentCaptions {
+    AgentCaptions { says_how_sure: false, languages: ALWAYS_TRANSCRIBED.iter().map(|l| l.to_string()).collect() }
+}
+
+/// A file as the cache knows it: its path, when it changed, its length and its inode (another file renamed over it, even
+/// with the same time and length, is another one).
+type FileKey = (PathBuf, std::time::SystemTime, u64, u64);
+fn file_key(bin: &Path) -> Option<FileKey> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(bin).ok()?;
+    Some((bin.to_path_buf(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), meta.ino()))
+}
+
+/// Which of `want` the file at `bin` holds (read in pieces of 1 MiB; nothing when it is not a plain file).
+fn file_marks(bin: &Path, want: &[&[u8]]) -> Vec<bool> {
+    use std::io::Read as _;
+    let mut found = vec![false; want.len()];
+    if !std::fs::metadata(bin).is_ok_and(|m| m.is_file()) {
+        return found;
+    }
+    let longest = want.iter().map(|m| m.len()).max().unwrap_or(0);
+    let Ok(mut f) = std::fs::File::open(bin) else { return found };
+    let (mut chunk, mut carry) = (vec![0u8; 1 << 20], Vec::new());
+    while let Ok(n) = f.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        carry.extend_from_slice(&chunk[..n]);
+        for (i, m) in want.iter().enumerate() {
+            found[i] = found[i] || carry.windows(m.len()).any(|w| w == *m);
+        }
+        let keep = carry.len().saturating_sub(longest);
+        carry.drain(..keep);
+    }
+    found
+}
+
+/// [`agent_captions`] without ever waiting for `capacidades`: what is known of the file, or what its marks say, while
+/// `capacidades` — never asked yet, or due again after a failure — is asked on a thread of its own (once at a time per
+/// file). The caption worker reads this: a kalango-agente that hangs on `capacidades` ([`CAPABILITIES_WITHIN`]) never
+/// delays a caption.
+fn agent_captions_now(bin: &Path) -> AgentCaptions {
+    let Some(key) = file_key(bin) else { return basic_captions() };
+    let (known, last) = {
+        let all = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at_path = all.iter().find(|k| k.file.0 == key.0);
+        (at_path.filter(|k| k.file == key).cloned(), at_path.and_then(|k| k.answered.clone()))
+    };
+    if let Some(k) = &known {
+        if k.retry.is_none_or(|(at, _)| Instant::now() < at) {
+            return k.captions.clone();
+        }
+    }
+    let mut asking = ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !asking.contains(&key.0) {
+        asking.push(key.0.clone());
+        let bin = bin.to_path_buf();
+        std::thread::spawn(move || {
+            agent_captions_at(&bin, Instant::now());
+            ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|p| *p != bin);
+        });
+    }
+    drop(asking);
+    known.map(|k| k.captions).or(last).unwrap_or_else(|| AgentCaptions { says_how_sure: file_marks(bin, &[CONFIDENCE_MARK])[0], ..basic_captions() })
+}
+
+/// [`agent_captions`] at the moment `now`.
+fn agent_captions_at(bin: &Path, now: Instant) -> AgentCaptions {
+    let basic = basic_captions;
+    let Some(key) = file_key(bin) else { return basic() };
+    let (before, last) = {
+        let all = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at_path = all.iter().find(|k| k.file.0 == key.0);
+        (at_path.filter(|k| k.file == key).cloned(), at_path.and_then(|k| k.answered.clone()))
+    };
+    if let Some(k) = &before {
+        if k.retry.is_none_or(|(at, _)| now < at) {
+            return k.captions.clone();
+        }
+    }
+    let found = file_marks(bin, &[CONFIDENCE_MARK, CAPABILITIES_MARK]);
+    let capabilities = found[1]
+        .then(|| {
+            // (never more: a model starting meanwhile — "· " on its error output — is no reason to wait 150 s for a list)
+            run_watched(
+                closing_inherited(std::process::Command::new(bin).args(["--json", "capacidades"]).stdin(std::process::Stdio::null())),
+                CAPABILITIES_WITHIN,
+                CAPABILITIES_WITHIN,
+            )
+            .ok()
+            .filter(|(ok, _, _)| *ok)
+            .and_then(|(_, out, _)| serde_json::from_slice::<Value>(&out).ok())
+        })
+        .flatten();
+    // asked and not answered: ask again later, twice as long after each failure
+    let retry = (found[1] && capabilities.is_none()).then(|| {
+        let wait = before.as_ref().and_then(|k| k.retry).map_or(CAPABILITIES_RETRY_FIRST, |(_, w)| (w * 2).min(CAPABILITIES_RETRY_MOST));
+        (now + wait, wait)
+    });
+    let mut known = basic();
+    known.says_how_sure = found[0] || capabilities.as_ref().and_then(|v| v["protocolos"]["transcrever"].as_u64()).is_some_and(|n| n >= 2);
+    for l in capabilities.as_ref().and_then(|v| v["transcrever_idiomas"].as_array()).into_iter().flatten().filter_map(Value::as_str) {
+        if !known.languages.iter().any(|k| k == l) {
+            known.languages.push(l.to_string());
+        }
+    }
+    // not answered (yet): what this path last answered, when it did, until this file answers
+    let answered = if capabilities.is_some() { Some(known.clone()) } else { last };
+    if retry.is_some() {
+        if let Some(a) = &answered {
+            known = a.clone();
+        }
+    }
+    let mut all = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.retain(|k| k.file.0 != key.0);
+    all.push(Known { file: key, captions: known.clone(), retry, answered });
+    known
+}
+
+/// Whether the kalango-agente at `bin` says how sure it was ([`agent_captions`]; the worker reads
+/// [`agent_captions_now`], which never waits).
+#[cfg(test)]
+fn says_how_sure(bin: &Path) -> bool {
+    agent_captions(bin).says_how_sure
+}
+
+/// Whether the kalango-agente at `bin` asks the voice model for `language` (pt, en; es only when it says so).
+pub fn transcribes_in(bin: &Path, language: &str) -> bool {
+    agent_captions(bin).languages.iter().any(|l| l == language)
+}
+
+/// A piece's caption (None: none), the time the model took, and its second answer when one was asked for.
+type Captioned = (Option<String>, Duration, Option<Option<String>>);
+
+/// The caption of a piece in which the gate `heard` speech, in `language` (the one asked for): the model's answer
+/// (`transcribe`), unless it looks made up; and, when the piece is not clearly speech ([`Hearing::is_clearly_speech`]),
+/// only if a second answer, on the piece from [`SECOND_CUT_MS`] later (a quarter of a shorter piece), agrees with it
+/// ([`AGREE`]): what the model makes up out of sound nobody can make out (a TV through a wall, a door) changes from one
+/// try to the next; what was said does not. A first answer that is part of a fuller second one also stands
+/// ([`part_of`]). An answer in another language than `language`, when another one is in it, is a translation, not a
+/// hearing: it counts as none, and earns one more try on a later cut. An answer of [`RESCUE_WORDS`] or more the model
+/// was [`RESCUE_CONFIDENCE`] sure of stands when every other one says next to nothing (nothing, a tag, one or two words
+/// that are no stock phrase, a translation, a made-up form; a stock phrase in any form says something). Returns the
+/// caption, the time taken and the second answer when one was asked for.
+fn caption_of(
+    piece: &[f32],
+    heard: Hearing,
+    language: &str,
+    mut transcribe: impl FnMut(&[f32]) -> Result<Answer, String>,
+) -> Result<Captioned, String> {
+    let (text, mut took, sure) = transcribe(piece)?;
+    // a model that says how sure it was: an answer that ran on (its cap of tokens), or one it was not sure of, is never
+    // a caption
+    let unsure = |c: Option<Sure>| c.is_some_and(|c| c.cut || c.mean < MIN_CONFIDENCE);
+    let usable = |t: Option<String>, c: Option<Sure>| t.filter(|t| !looks_made_up(t, heard) && !unsure(c));
+    // what each answer said (for the rescue: judged on its words, whatever the model's confidence)
+    let mut said = vec![text.clone()];
+    let text = usable(text, sure);
+    let skip = (SECOND_CUT_MS as usize * RATE / 1000).min(piece.len() / CHANNELS / 4) * CHANNELS;
+    if text.is_none() || heard.is_clearly_speech() || skip == 0 {
+        return Ok((text, took, None));
+    }
+    let mut answers = vec![(text, sure)];
+    let (again, more, sure_again) = transcribe(&piece[skip..])?;
+    took += more;
+    let second = again.clone();
+    said.push(again.clone());
+    answers.push((usable(again, sure_again), sure_again));
+    // a translation: an answer leaning to another language when another one leans to the language asked for (the
+    // model heard that language and wrote it in another), told by the answers' scores ([`leaning`]) — never given up on
+    // because one of them is not clear by itself; answers all in another language are what was spoken (the person speaks
+    // another language than the one picked: the page says so) and are compared as they are
+    let heard_in = |answers: &[(Option<String>, Option<Sure>)]| answers.iter().any(|(t, _)| t.as_deref().is_some_and(|t| leaning(t, language) > 0.0));
+    // (one or two words say next to nothing of their language: "a vos." is no translation of "Ya voy.")
+    let in_another = |t: &str| words_of(t).len() >= 3 && leaning(t, language) < 0.0;
+    let mixed = |answers: &[(Option<String>, Option<Sure>)]| heard_in(answers) && answers.iter().any(|(t, _)| t.as_deref().is_some_and(in_another));
+    // a translation among the two: one more try, on a later cut
+    if mixed(&answers) && piece.len() > 2 * skip {
+        let (third, more, sure_third) = transcribe(&piece[2 * skip..])?;
+        took += more;
+        said.push(third.clone());
+        answers.push((usable(third, sure_third), sure_third));
+    }
+    let translating = heard_in(&answers);
+    let translated = |t: &str| translating && in_another(t);
+    // the answers in the language asked for, in order
+    let ours: Vec<(usize, &str, Option<Sure>)> =
+        answers.iter().enumerate().filter_map(|(i, (t, c))| t.as_deref().filter(|t| !translated(t)).map(|t| (i, t, *c))).collect();
+    let agreed = ours
+        .iter()
+        .enumerate()
+        .find_map(|(k, (_, a, _))| ours[k + 1..].iter().any(|(_, b, _)| agreement(a, b) >= AGREE || part_of(a, b)).then_some(a.to_string()));
+    // one that says next to nothing does not overrule one of several words the model was sure of ("Era uma vez num
+    // tempo em que as máquinas…" / nothing; "El partido se suspendió…" / "The match was suspended…"). Next to
+    // nothing is judged on the words the model gave, whatever its confidence: none, a translation, or one or two other
+    // words or a form nobody says ([`looks_made_up`]: hesitations, a word over and over). A stock phrase in any form —
+    // alone, over and over or with one more word ("Obrigado.", "Obrigado, mãe.", "Oh, thanks.", "Bye, bye.") — says
+    // something: what was said, often (round 24: a "Thank you." beside a made-up first answer through a door, where
+    // "Thank you." was said), as do several other words: no caption stands. A tag is no phrase anybody says
+    // ([`NOT_SAID`]: "[Música]", a subtitles credit): it says nothing
+    let says_little = |t: &Option<String>| {
+        t.as_deref().is_none_or(|t| {
+            // a tag or a credit says nothing, however surely it was heard (round 24: heard surely, a credit of five
+            // words fell into "several words")
+            if NOT_SAID.contains(&stock_form(t).as_str()) {
+                return true;
+            }
+            // a stock phrase in any language says something, before it could be taken for a translation ("Thank you
+            // so much." beside a Portuguese first answer, round 24)
+            let stock = stock_phrase(t) || stock_with_a_word(t);
+            !stock && (translated(t) || words_of(t).len() <= 2 || looks_made_up(t, heard))
+        })
+    };
+    let rescued = || {
+        ours.iter()
+            .find(|(i, t, c)| {
+                words_of(t).len() >= RESCUE_WORDS
+                    && c.is_some_and(|c| c.mean >= RESCUE_CONFIDENCE)
+                    && said.iter().enumerate().all(|(j, o)| j == *i || says_little(o))
+            })
+            .map(|(_, t, _)| t.to_string())
+    };
+    Ok((agreed.or_else(rescued), took, Some(second)))
+}
+
+/// A first answer of this many words or more…
+const RESCUE_WORDS: usize = 4;
+/// …that the model was this sure of stands when the second answer says next to nothing (measured: docs/MODELO-VAD.md,
+/// round 16).
+const RESCUE_CONFIDENCE: f32 = 0.85;
+
+/// The words of `t`, lower case: letters and digits, and an apostrophe inside a word ("I'm", "don't" are one word).
+fn words_of(t: &str) -> Vec<String> {
+    t.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .map(|w| w.trim_matches(|c| c == '\'' || c == '’'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The syllables of `t`: in each word, each run of vowels (a "y" after the first letter is one), at least one a word
+/// ("Obrigado" 4, "gracias" 2, "thank you" 2, "bye" 1, "muito" 2).
+fn syllables(t: &str) -> u32 {
+    words_of(t)
+        .iter()
+        .map(|w| {
+            let vowel = |(i, c): (usize, char)| "aeiouáéíóúâêôãõàü".contains(c) || (c == 'y' && i > 0);
+            let flags: Vec<bool> = w.chars().enumerate().map(vowel).collect();
+            let runs = flags.iter().enumerate().filter(|(i, v)| **v && (*i == 0 || !flags[i - 1])).count() as u32;
+            runs.max(1)
+        })
+        .sum()
+}
+
+/// Whether `t` is, alone, one of the answers the model writes out of sounds ([`OUT_OF_SOUNDS`]), in any of its forms
+/// ([`stock_form`]): "Obrigados.", "Muito obrigada!", "THANK YOU", "Thank you very much.", "Tchau, tchau.".
+fn stock_phrase(t: &str) -> bool {
+    OUT_OF_SOUNDS.contains(&stock_form(t).as_str())
+}
+
+/// One form for the ways a stock phrase is written: its words in lower case, the plural and the feminine folded
+/// ([`FOLDED`]), the words that only make it stronger left out ([`STRONGER`]: all of them when that is all there is),
+/// and a phrase said over and over once ("Thank you, thank you.", "Gracias, gracias, gracias.", "Muito obrigado, muito
+/// obrigado.").
+fn stock_form(t: &str) -> String {
+    stock_parts(t).0
+}
+
+/// [`stock_form`], and how many times the phrase is said ("Muito obrigado, muito obrigado." 2, "Bye, bye, bye." 3).
+fn stock_parts(t: &str) -> (String, u32) {
+    let words: Vec<String> = words_of(t).into_iter().map(|w| FOLDED.iter().find(|(f, _)| *f == w).map_or(w, |(_, to)| (*to).to_string())).collect();
+    let plain: Vec<&String> = words.iter().filter(|w| !STRONGER.contains(&w.as_str())).collect();
+    let plain = if plain.is_empty() { words.iter().collect() } else { plain };
+    // the shortest run of words the whole is that run over and over
+    let unit = (1..=plain.len()).find(|n| plain.len() % n == 0 && plain.chunks(*n).all(|c| c == &plain[..*n])).unwrap_or(plain.len());
+    (plain[..unit].iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" "), (plain.len() / unit.max(1)) as u32)
+}
+
+/// A stock phrase, said any number of times, with one more word anywhere in it — a sound or a real word: "Ah,
+/// obrigado.", "Ah, obrigado, obrigado.", "Gracias a todos.", "Thanks, thanks, thanks, sir.": what is left without that
+/// word is a stock phrase ([`looks_made_up`] judges it as the phrase only when it was heard through a wall).
+fn stock_with_a_word(t: &str) -> bool {
+    let words = words_of(t);
+    words.len() >= 2
+        && (0..words.len()).any(|i| {
+            let rest: Vec<&str> = words.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, w)| w.as_str()).collect();
+            stock_phrase(&rest.join(" "))
+        })
+}
+
+/// The forms of a word folded into one ([`stock_form`]).
+const FOLDED: &[(&str, &str)] = &[
+    ("obrigada", "obrigado"),
+    ("obrigados", "obrigado"),
+    ("obrigadas", "obrigado"),
+    ("obrigadão", "obrigado"),
+    ("obrigadíssimo", "obrigado"),
+    ("obrigadíssima", "obrigado"),
+    ("valeus", "valeu"),
+];
+/// Words that only make a stock phrase stronger ("Muito obrigado.", "Thank you so much.", "Thanks a lot.", "Muchas
+/// gracias.").
+const STRONGER: [&str; 9] = ["muito", "muitíssimo", "very", "much", "so", "a", "lot", "muchas", "muchísimas"];
+
+/// Fast speech (4 to 6 words a second).
+const WORDS_PER_S: u32 = 6;
+/// The stock forms ([`OUT_OF_SOUNDS`]) nobody says: tags and credits the model writes over sound ("[Música]",
+/// "Legendas pela comunidade Amara.org").
+const NOT_SAID: [&str; 4] = ["música", "music", "legendas pela comunidade amara org", "subtitles by the amara org community"];
+
+/// What the voice model writes out of a sound it took for speech (a charger's chime: "Obrigado."; music: "Thank you.",
+/// "Legendas pela comunidade Amara.org"; muffled, scrambled or vocoded speech, speech through a wall: "Obrigado." two
+/// and three times, 0.83 to 0.97 sure), in its one form ([`stock_form`]): such an answer alone is a caption only when
+/// said clearly ([`Hearing::says_clearly`]); said in a sentence it is a caption as any other.
+const OUT_OF_SOUNDS: [&str; 16] = [
+    "obrigado",
+    "thank you",
+    "thanks",
+    "thanks for watching",
+    "thank you for watching",
+    "tchau",
+    "bye",
+    "gracias",
+    "adiós",
+    "adios",
+    "valeu",
+    "you",
+    "música",
+    "music",
+    "legendas pela comunidade amara org",
+    "subtitles by the amara org community",
+];
+/// Hesitation sounds, and the small words said with them ("So uhm, uh,": what the model writes for speech in another
+/// language than the one chosen): an answer of these alone is not a caption.
+const HESITATIONS: [&str; 24] = [
+    "uh", "uhh", "uhm", "um", "umm", "hm", "hmm", "hmmm", "mm", "mmm", "mhm", "ah", "ahh", "eh", "ehh", "er", "erm", "hã", "ã", "ahn", "hum", "éh",
+    "uhn", "ehm",
+];
+const WITH_HESITATIONS: [&str; 10] = ["so", "well", "and", "oh", "e", "então", "é", "tipo", "ok", "okay"];
+/// Below this (the loudest 32 ms of the piece), nothing is heard and the detector is not even run (a muted
+/// microphone, silence): quiet speech is far louder (-55 dBFS is kept).
+const SILENCE_DBFS: f32 = -70.0;
+
+/// What the speech detector ([`cast_vad`], a trained model: Silero VAD) heard in a piece.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hearing {
+    /// Milliseconds of speech ([`SPEECH_THRESHOLD`]).
+    pub speech_ms: u32,
+    /// Milliseconds of speech the detector is sure of ([`SURE_THRESHOLD`]).
+    pub sure_ms: u32,
+    /// Milliseconds of a voice at all: from the first 32 ms step at [`VOICE_THRESHOLD`] or over to the last (in a big
+    /// room, or quiet, the steps in between dip under it while the person goes on speaking).
+    pub voice_ms: u32,
+    /// The piece was quiet and brought up for the detector ([`level_gain_db`]): what it heard may be speech nobody can
+    /// make out (a TV in another room, someone behind a door), and the voice model writes text nobody said out of it.
+    pub boosted: bool,
+    /// What was heard is speech through a wall or a door: the consonants' band gone ([`MUFFLED_RISE_DB`],
+    /// [`MUFFLED_TILT_DB`]). A far microphone keeps it under the room's echo, however quiet.
+    pub muffled: bool,
+}
+
+impl Hearing {
+    /// Someone spoke (a stretch of [`SPEECH_MIN_MS`] or more: shorter ones are not counted): the piece goes to the
+    /// voice model.
+    pub fn is_speech(&self) -> bool {
+        self.speech_ms > 0
+    }
+
+    /// The detector is sure someone spoke (a stretch of [`SURE_MIN_MS`] or more): the piece is never skipped.
+    pub fn is_sure(&self) -> bool {
+        self.sure_ms > 0
+    }
+
+    /// Clearly speech: loud enough not to need the gain, and [`SAFE_SURE_MS`] or more of speech the detector is sure
+    /// of. Its caption is taken from one answer; any other piece's needs a second one that agrees ([`caption_of`]).
+    pub fn is_clearly_speech(&self) -> bool {
+        !self.boosted && self.sure_ms >= SAFE_SURE_MS
+    }
+
+    /// The voice heard fits the words of `text`: no shorter than they take said fast ([`VOICE_MIN_MS`] and
+    /// [`SYLLABLE_MIN_MS`] a syllable), and not longer than they take said slowly ([`Hearing::outlasts`]).
+    pub fn fits(&self, text: &str) -> bool {
+        self.voice_ms >= VOICE_MIN_MS + SYLLABLE_MIN_MS * syllables(text) && !self.outlasts(text)
+    }
+
+    /// The voice heard is longer than the words of `text` take, slowly said: [`PHRASE_PAUSE_MS`], its syllables at
+    /// [`SYLLABLE_MAX_MS`] and [`WORD_GAP_MS`] between two words.
+    pub fn outlasts(&self, text: &str) -> bool {
+        let gaps = (words_of(text).len() as u32).saturating_sub(1);
+        self.voice_ms > PHRASE_PAUSE_MS + SYLLABLE_MAX_MS * syllables(text) + WORD_GAP_MS * gaps
+    }
+
+    /// The words of `text` said clearly ("Obrigado.", "Thank you, thank you.", "Gracias, gracias, gracias." alone): a
+    /// voice that fits them ([`Hearing::fits`]), and the detector sure of all of it but its ramp ([`SURE_RAMP_MS`], and
+    /// [`PAUSE_RAMP_MS`] for each pause between repetitions) or [`UNSURE_SHARE`] of it. What the model makes a stock phrase out of is a voice the detector is not sure of
+    /// (through a wall, muffled, vocoded), one too long for it (a crowd, music, a sentence it did not make out), or one
+    /// too short (a chime).
+    pub fn says_clearly(&self, text: &str) -> bool {
+        let pauses = stock_parts(text).1.saturating_sub(1);
+        let share = if stock_phrase(text) { UNSURE_SHARE } else { WITH_A_WORD_UNSURE_SHARE };
+        let unsure = (SURE_RAMP_MS + PAUSE_RAMP_MS * pauses).max(self.voice_ms * share / 100);
+        self.voice_ms <= self.sure_ms + unsure && self.fits(text)
+    }
+}
+
+/// The gate before the voice model: the speech detector and its buffers (one per worker; the model loads in tens of
+/// milliseconds). Only speech goes to the voice model, which would otherwise write words out of silence, a
+/// notification, a melody or a drum ("Obrigado.", "Okay, okay.") and spend the GPU for nothing.
+pub struct Gate {
+    vad: cast_vad::Vad,
+    /// The piece at 16 kHz mono, and the detector's probabilities (reused from piece to piece).
+    mono: Vec<f32>,
+    probabilities: Vec<f32>,
+    /// The pieces the detector ran on (a silent one is not).
+    runs: u64,
+    /// The gain the last piece was brought up by before the detector, in dB (for measuring: the corpus test prints it).
+    #[cfg(test)]
+    last_gain_db: f32,
+    /// How far the last piece's two bands rose above its floor ([`band_rises`]; for measuring).
+    #[cfg(test)]
+    last_bands: (f32, f32, f32),
+}
+
+impl Gate {
+    pub fn new() -> Result<Gate, String> {
+        let frames = PIECE_S * cast_vad::RATE;
+        Ok(Gate {
+            vad: cast_vad::Vad::new()?,
+            mono: Vec::with_capacity(frames),
+            probabilities: Vec::with_capacity(frames / cast_vad::FRAME),
+            runs: 0,
+            #[cfg(test)]
+            last_gain_db: 0.0,
+            #[cfg(test)]
+            last_bands: (0.0, 0.0, 0.0),
+        })
+    }
+
+    /// What the detector hears in a piece (48 kHz stereo, as captured), averaged down to 16 kHz mono as the voice
+    /// model gets it ([`wav_16k_mono`]). A detector that fails (it should not: it ran once when loaded) hears nothing.
+    pub fn hear(&mut self, piece: &[f32]) -> Hearing {
+        self.mono.clear();
+        let down = piece
+            .as_chunks::<{ 3 * CHANNELS }>()
+            .0
+            .iter()
+            .map(|f| f.as_chunks::<CHANNELS>().0.iter().map(|c| (c[0] + c[1]) * 0.5).sum::<f32>() / 3.0);
+        self.mono.extend(down);
+        let power = |f: &[f32]| f.iter().map(|x| x * x).sum::<f32>() / f.len() as f32;
+        let loudest = self.mono.as_chunks::<{ cast_vad::FRAME }>().0.iter().map(|f| power(f)).fold(0.0f32, f32::max);
+        if 10.0 * loudest.max(1e-20).log10() < SILENCE_DBFS {
+            return Hearing::default();
+        }
+        self.runs += 1;
+        // quiet speech (far from the microphone, a low gain) is brought up for the detector, which hears levels: the
+        // loudest 32 ms to -20 dBFS, at most +30 dB, and never so much that the quietest tenth (the room's noise)
+        // passes -50 dBFS
+        let gain_db = level_gain_db(&self.mono);
+        #[cfg(test)]
+        {
+            self.last_gain_db = gain_db;
+        }
+        if gain_db > 0.0 {
+            let k = 10f32.powf(gain_db / 20.0);
+            self.mono.iter_mut().for_each(|x| *x = (*x * k).clamp(-1.0, 1.0));
+        }
+        if self.vad.probabilities(&self.mono, &mut self.probabilities).is_err() {
+            return Hearing::default();
+        }
+        #[cfg(test)]
+        {
+            self.last_bands = band_rises(&self.mono, &self.probabilities);
+        }
+        let (_, high, tilt) = band_rises(&self.mono, &self.probabilities);
+        Hearing { boosted: gain_db > BOOSTED_DB, muffled: muffled(high, tilt), ..Hearing::of(&self.probabilities) }
+    }
+}
+
+/// How far a piece's voice rises above the piece's own floor (dB), in its low band (100 Hz to 1 kHz: the vowels) and in
+/// its consonants' band (1.5 to 4 kHz): the medians over the 32 ms steps the detector heard speech in
+/// ([`SPEECH_THRESHOLD`]) against those of the steps it heard none in (under 0.2; when there are fewer than three, the
+/// quietest tenth). Speech through a wall or a door loses the consonants' band — it barely rises — while a far
+/// microphone keeps it under the room's echo. And the speech's tilt: the consonants' band's power against the low
+/// band's, summed over every step, each weighed by how sure the detector was that it is speech (none under 0.35, fully
+/// from 0.65; an equaliser moves it by at most its own gain, and its way).
+fn band_rises(mono: &[f32], probabilities: &[f32]) -> (f32, f32, f32) {
+    const N: usize = cast_vad::FRAME;
+    let hz = cast_vad::RATE as f32 / N as f32;
+    let bins = |lo: f32, hi: f32| (lo / hz).ceil() as usize..=(hi / hz).floor() as usize;
+    let (low, high) = (bins(100.0, 1000.0), bins(1500.0, 4000.0));
+    let window: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos()).collect();
+    let mut steps: Vec<(f32, f32, f32)> = Vec::new();
+    for (frame, p) in mono.as_chunks::<N>().0.iter().zip(probabilities) {
+        let mut re: Vec<f32> = frame.iter().zip(&window).map(|(x, w)| x * w).collect();
+        let mut im = vec![0.0f32; N];
+        fft(&mut re, &mut im);
+        let power = |r: &std::ops::RangeInclusive<usize>| r.clone().map(|k| re[k] * re[k] + im[k] * im[k]).sum::<f32>();
+        let db = |e: f32| 10.0 * e.max(1e-20).log10();
+        steps.push((*p, db(power(&low)), db(power(&high))));
+    }
+    let speech: Vec<&(f32, f32, f32)> = steps.iter().filter(|s| s.0 >= SPEECH_THRESHOLD).collect();
+    let mut floor: Vec<&(f32, f32, f32)> = steps.iter().filter(|s| s.0 < 0.2).collect();
+    if floor.len() < 3 {
+        let mut by_level: Vec<&(f32, f32, f32)> = steps.iter().collect();
+        by_level.sort_by(|a, b| a.1.max(a.2).total_cmp(&b.1.max(b.2)));
+        floor = by_level.into_iter().take((steps.len() / 10).max(1)).collect();
+    }
+    if speech.is_empty() || floor.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    // the rise from medians: a few loud steps do not lift it, and an equaliser moves a band's speech and floor alike
+    let median = |mut v: Vec<f32>| -> f32 {
+        v.sort_by(f32::total_cmp);
+        v[v.len() / 2]
+    };
+    let rise = |band: fn(&(f32, f32, f32)) -> f32| median(speech.iter().map(|s| band(s)).collect()) - median(floor.iter().map(|s| band(s)).collect());
+    // the tilt from the bands' powers summed over the steps, each weighed by how sure the detector was that it is
+    // speech (not at all under 0.35, fully from 0.65): a step it is unsure of counts a little and never jumps in or
+    // out, so an equaliser moves the tilt its way and by no more than its gain (round 23; the median of each speech
+    // step's own tilt went 2 dB down for a 1.5 dB high shelf up, round 22, and the plain mean over the speech steps up
+    // to 2.6 dB the wrong way)
+    let sure = |p: f32| ((p - 0.35) / 0.3).clamp(0.0, 1.0);
+    let power = |band: fn(&(f32, f32, f32)) -> f32| steps.iter().map(|s| sure(s.0) * 10f32.powf(band(s) / 10.0)).sum::<f32>();
+    let tilt = 10.0 * (power(|s| s.2).max(1e-20) / power(|s| s.1).max(1e-20)).log10();
+    (rise(|s| s.1), rise(|s| s.2), tilt)
+}
+
+/// Whether a piece whose consonants' band rose `high` dB above its floor, and was `tilt` dB against the low band in its
+/// speech, is speech through a wall ([`MUFFLED_RISE_DB`], [`MUFFLED_TILT_DB`]).
+fn muffled(high: f32, tilt: f32) -> bool {
+    high < MUFFLED_RISE_DB && tilt <= MUFFLED_TILT_DB
+}
+
+/// An in-place radix-2 FFT (the length a power of two).
+fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    let mut twiddles: Vec<(f32, f32)> = Vec::with_capacity(n / 2);
+    while len <= n {
+        let angle = -std::f64::consts::TAU / len as f64;
+        twiddles.clear();
+        twiddles.extend((0..len / 2).map(|k| ((angle * k as f64).cos() as f32, (angle * k as f64).sin() as f32)));
+        for start in (0..n).step_by(len) {
+            for (k, &(wr, wi)) in twiddles.iter().enumerate() {
+                let (a, b) = (start + k, start + k + len / 2);
+                let (xr, xi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
+                re[b] = re[a] - xr;
+                im[b] = im[a] - xi;
+                re[a] += xr;
+                im[a] += xi;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// The gain (dB) that brings a quiet piece (16 kHz mono) up for the detector: its loudest 32 ms to -20 dBFS, at most
+/// +30 dB, and never past -50 dBFS for its quietest tenth (the room's noise is not made loud). 0 for loud pieces.
+fn level_gain_db(mono: &[f32]) -> f32 {
+    let mut db: Vec<f32> = mono
+        .as_chunks::<{ cast_vad::FRAME }>()
+        .0
+        .iter()
+        .map(|f| 10.0 * (f.iter().map(|x| x * x).sum::<f32>() / f.len() as f32).max(1e-20).log10())
+        .collect();
+    if db.is_empty() {
+        return 0.0;
+    }
+    db.sort_by(f32::total_cmp);
+    let (floor, loudest) = (db[db.len() / 10], db[db.len() - 1]);
+    (-20.0 - loudest).clamp(0.0, 30.0).min((-50.0 - floor).max(0.0))
+}
+
+/// Steps from the first at [`VOICE_THRESHOLD`] or over to the last (0: none).
+fn voice_span(probabilities: &[f32]) -> u32 {
+    let first = probabilities.iter().position(|p| *p >= VOICE_THRESHOLD);
+    let last = probabilities.iter().rposition(|p| *p >= VOICE_THRESHOLD);
+    first.zip(last).map_or(0, |(a, b)| (b - a + 1) as u32)
+}
+
+impl Hearing {
+    /// What the detector's probabilities (one per 32 ms) say.
+    fn of(probabilities: &[f32]) -> Hearing {
+        Hearing {
+            speech_ms: cast_vad::speech_ms(probabilities, SPEECH_THRESHOLD, SPEECH_MIN_MS),
+            sure_ms: cast_vad::speech_ms(probabilities, SURE_THRESHOLD, SURE_MIN_MS),
+            voice_ms: voice_span(probabilities) * cast_vad::FRAME_MS,
+            boosted: false,
+            muffled: false,
+        }
+    }
+}
+
+/// A code the model writes out of a sound ("RKA4JL"): 4 or more letters and digits, the letters capitals.
+fn code_like(w: &str) -> bool {
+    w.chars().count() >= 4
+        && w.chars().any(|c| c.is_ascii_digit())
+        && w.chars().filter(|c| c.is_uppercase()).count() >= 2
+        && !w.chars().any(char::is_lowercase)
+}
+
+/// Whether `words` say a phrase over and over ("It is the truth. It is the truth. It is the truth."): two or more words
+/// that come three times, or the same phrase of three or more words twice and making most of the answer.
+fn repeats_a_phrase(words: &[String]) -> bool {
+    let times = |n: usize, at: usize| (0..=words.len() - n).filter(|&i| words[i..i + n] == words[at..at + n]).count();
+    for n in 2..=words.len() / 2 {
+        for at in 0..=words.len() - n {
+            let k = times(n, at);
+            if k >= 3 || (n >= 3 && k >= 2 && n * k * 10 >= words.len() * 6) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the voice model's text cannot be what was said in a piece the detector `heard`: judged on its form and on
+/// how sure the detector was. Made up: nothing but codes and symbols ("RKA4JL –"); a short answer (one or two words)
+/// where the detector was not sure anyone spoke; one word over and over ("O, o, o, o.", "Uh, uh, uh, uh, ah"); a
+/// description in brackets ("[Música]"); hesitations alone ("So uhm, uh,"); what the model writes out of sounds
+/// ([`OUT_OF_SOUNDS`], in any form) unless said clearly ([`Hearing::says_clearly`]); more words than the
+/// voice it heard could hold ([`WORDS_PER_S`]). "Obrigado.", "Thank you." or "python3" said clearly are captions.
+pub fn looks_made_up(text: &str, heard: Hearing) -> bool {
+    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !code_like(w)).map(str::to_lowercase).collect();
+    if words.is_empty() || (words.len() <= 2 && !heard.is_sure()) {
+        return true;
+    }
+    // a description in brackets ("[Música]", "(aplausos)"), never words said
+    let t = text.trim().trim_end_matches(|c: char| c.is_ascii_punctuation() && c != ']' && c != ')');
+    if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('(') && t.ends_with(')')) {
+        return true;
+    }
+    // a stock phrase (said once or over and over) is judged by how clearly it was said, never by its repetitions
+    if stock_phrase(text) {
+        return !heard.says_clearly(text);
+    }
+    // one with one more word, a sound or a real word ("Ah, obrigado, obrigado.", "Gracias a todos.", "Thank you,
+    // sir."), said any number of times: through a wall (the consonants gone) it is judged as the phrase is, over the
+    // speech the detector found (music around it stretches the voice's span, never the speech); anywhere else — a room,
+    // a far microphone, music, noise, quiet — it is a sentence, never dropped for its repetitions: their echo and pauses
+    // make the detector unsure of real speech ("Bye, Mom." in a room was 37.5% unsure, as the muffled "Thank you, sir."
+    // the model made up; "Obrigado a todos." from a far microphone, 62%)
+    let with_a_word = stock_with_a_word(text);
+    if with_a_word && heard.muffled {
+        return !Hearing { voice_ms: heard.speech_ms, ..heard }.says_clearly(text);
+    }
+    // a word that cannot fill the speech heard ("Okay." out of 3 s of a muffled sentence in another language): the
+    // speech the detector heard, not the voice's span (a word said between other sounds is still that word)
+    let speech = Hearing { voice_ms: heard.speech_ms, ..heard };
+    if words.len() <= FEW_WORDS && speech.outlasts(text) {
+        return true;
+    }
+    // a phrase over and over, one word, or one word making up most of four or more
+    let most = |w: &String| words.iter().filter(|o| *o == w).count();
+    if !with_a_word && repeats_a_phrase(&words)
+        || (words.len() >= 3 && most(&words[0]) == words.len())
+        || (!with_a_word && words.len() >= 4 && words.iter().any(|w| most(w) * 10 >= words.len() * 6))
+    {
+        return true;
+    }
+    let is = |list: &[&str], w: &String| list.contains(&w.as_str());
+    if words.iter().all(|w| is(&HESITATIONS, w) || is(&WITH_HESITATIONS, w)) && words.iter().any(|w| is(&HESITATIONS, w)) {
+        return true;
+    }
+    words.len() as u64 * 1000 > 1000 + u64::from(heard.voice_ms) * u64::from(WORDS_PER_S)
+}
+
+/// The text of the transcriber's `--json` answer, cleaned for showing (None when there is no speech). Whether it is a
+/// caption is [`looks_made_up`]'s to say.
 pub fn text_of(answer: &str) -> Option<String> {
     let v: Value = serde_json::from_str(answer.lines().last()?).ok()?;
     let t = v.get("texto")?.as_str()?.trim();
     // the model writes an ellipsis or nothing when nobody spoke
     let meaningful = t.chars().filter(|c| c.is_alphanumeric()).count() >= 2;
-    (meaningful && !looks_made_up(t)).then(|| cast_core::text::escape_unsafe(&t.chars().take(400).collect::<String>()))
+    meaningful.then(|| cast_core::text::escape_unsafe(&t.chars().take(400).collect::<String>()))
 }
 
 /// "00:01:02.500" (WebVTT).
@@ -251,21 +1093,33 @@ pub fn locale_for(language: &str) -> &'static str {
 
 /// Transcribes one piece (blocking: for a worker thread). The piece goes to a private file in the runtime folder and is
 /// deleted right after. Returns the text (None: no speech) and how long it took.
-pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).ok_or("XDG_RUNTIME_DIR")?.join("kalango-cast");
-    transcribe_in(&dir, bin, pcm, language)
+pub fn transcribe(bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, String> {
+    let dir =
+        crate::client::runtime_dir().ok_or_else(|| tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set").to_string())?.join("kalango-cast");
+    transcribe_declared(&dir, bin, pcm, language)
+}
+
+/// [`transcribe_in`], with how sure the model was taken only from a kalango-agente that says it has those fields
+/// ([`says_how_sure`]).
+fn transcribe_declared(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, String> {
+    let (text, took, sure) = transcribe_in(dir, bin, pcm, language)?;
+    // (never waiting for `capacidades`: it is asked on a thread of its own when it must be)
+    Ok((text, took, sure.filter(|_| agent_captions_now(bin).says_how_sure)))
 }
 
 /// [`transcribe`] with the piece's private file in `dir`.
-fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<(Option<String>, Duration), String> {
+fn transcribe_in(dir: &Path, bin: &Path, pcm: &[f32], language: &str) -> Result<Answer, String> {
     // one pace for the app: there is one model, whoever asks it
     static PACE: std::sync::Mutex<Pace> = std::sync::Mutex::new(Pace::new());
     transcribe_with(dir, bin, pcm, language, &PACE)
 }
 
 /// [`transcribe_in`] with the model's pace in `pace`.
-fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &std::sync::Mutex<Pace>) -> Result<(Option<String>, Duration), String> {
+fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &std::sync::Mutex<Pace>) -> Result<Answer, String> {
     use std::os::unix::fs::DirBuilderExt;
+    if pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).holding() {
+        return Err(tr("The voice model is still starting: the next pieces wait for it").to_string());
+    }
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
     // one file per piece (a worker that ended late never removes the next one's)
     static PIECE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -284,12 +1138,15 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
     }
     let t0 = Instant::now();
     let within = pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).within();
+    // (its own start, not the file's: a model that could not even start is not slow)
     let out = run_within(
-        std::process::Command::new(bin)
+        closing_inherited(&mut std::process::Command::new(bin))
             .args(["--json", "transcrever"])
             .arg(&file)
-            .env("LANG", locale_for(language))
+            .env("LANGUAGE", locale_for(language))
             .env("LC_ALL", locale_for(language))
+            .env("LC_MESSAGES", locale_for(language))
+            .env("LANG", locale_for(language))
             .stdin(std::process::Stdio::null()),
         within,
     );
@@ -297,15 +1154,60 @@ fn transcribe_with(dir: &Path, bin: &Path, pcm: &[f32], language: &str, pace: &s
         Ok((true, _, _)) => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answered(t0.elapsed()),
         // it failed (its server crashed, or could not start): it may be starting again, so the next piece waits as a
         // cold one does (a model cut for running on is still loaded: that stays warm)
-        Ok((false, _, _)) => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed(),
+        Ok((false, _, err)) => {
+            let mut pace = pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pace.failed();
+            // it gave up while starting the model: that server may still be loading; starting another now would load a
+            // second one (and leave the first behind, unreaped), so the next pieces wait
+            if says_starting(err) {
+                pace.hold(COLD_HOLD);
+            }
+        }
+        // cut at its deadline: the computer may have got busy (a game started), so the next piece may take longer
+        Err(_) if t0.elapsed() >= within => pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cut(),
         Err(_) => {}
     }
     let _ = std::fs::remove_file(&file);
     let (ok, stdout, stderr) = out?;
     if !ok {
-        return Err(String::from_utf8_lossy(&stderr).lines().last().unwrap_or_default().chars().take(200).collect());
+        return Err(failure_of(&stderr));
     }
-    Ok((text_of(&String::from_utf8_lossy(&stdout)), t0.elapsed()))
+    let answer = String::from_utf8_lossy(&stdout);
+    Ok((text_of(&answer), t0.elapsed(), confidence_of(&answer)))
+}
+
+/// What a failed kalango-agente said: its last line on the error output that says something (at most 200 characters);
+/// when it said nothing (a voice server that was still cold and gave up), that it failed without a word.
+fn failure_of(stderr: &[u8]) -> String {
+    let err = String::from_utf8_lossy(stderr);
+    match err.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+        Some(l) => l.chars().take(200).collect(),
+        None => tr("The voice model (kalango-agente) failed without saying why: the next pieces try again").to_string(),
+    }
+}
+
+/// Makes `cmd`'s program start with only its standard input, output and error: every other descriptor this process
+/// holds without close-on-exec (the GTK renderer's `/dev/udmabuf`, a `memfd:lp_dma_buf`) is closed at its exec. The
+/// kalango-agente starts the model's server, which runs on and would keep them all. Steps added after this one (a
+/// script's descriptor kept open) still run after it.
+pub(crate) fn closing_inherited(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: between fork and exec only close_range, getrlimit and fcntl run (async-signal-safe, no allocation)
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) == 0 {
+                return Ok(());
+            }
+            // (a kernel before 5.11): each descriptor up to the limit
+            let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let top = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 { lim.rlim_cur.min(65_536) as i32 } else { 1024 };
+            for fd in 3..top {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+    cmd
 }
 
 /// The longest the voice model may take for one piece, however slow it has been: a piece it cannot do in that time is
@@ -319,19 +1221,33 @@ const RUNAWAY_WITHIN: Duration = Duration::from_millis(PIECE_S as u64 * 1500);
 
 /// How long the voice model has been taking, and so how long the next piece may take. An answer that runs on (the
 /// model repeating one sound until it fills its context, over a minute) is cut at three times the slowest of the last
-/// answers, at least [`RUNAWAY_WITHIN`]: on a GPU (answers under 2 s) that is 6 s, and no piece after it is dropped; a
-/// slower computer gets the room its answers need.
+/// [`PACE_WINDOW`] answers, at least [`RUNAWAY_WITHIN`]: on a GPU (answers under 2 s) that is 6 s, and no piece after it
+/// is dropped; a slower computer gets the room its answers need. A computer that gets slower (a game starts, and every
+/// answer now takes 7 s) has its answers cut at first: each cut in a row doubles the next deadline, up to
+/// [`TRANSCRIBE_WITHIN`], and the first answer that comes sets the pace again (its time counts from then on, until
+/// [`PACE_WINDOW`] faster ones follow it).
 #[derive(Debug)]
 struct Pace {
     /// It answered once: it is loaded.
     warm: bool,
     /// The last answers' times (not the first one's, which may include loading the model).
     recent: std::collections::VecDeque<Duration>,
+    /// Answers cut at their deadline since the last answer.
+    cuts: u32,
+    /// No piece goes to the model before this (a start that failed may still be loading).
+    hold_until: Option<Instant>,
 }
+
+/// How long after a start of the model that failed no other is tried (kalango-agente gives up on a start after about
+/// 2 minutes; a slow disk or GPU can take longer, and its server goes on loading).
+const COLD_HOLD: Duration = Duration::from_secs(180);
+
+/// How many of the last answers set the pace.
+const PACE_WINDOW: usize = 8;
 
 impl Pace {
     const fn new() -> Self {
-        Pace { warm: false, recent: std::collections::VecDeque::new() }
+        Pace { warm: false, recent: std::collections::VecDeque::new(), cuts: 0, hold_until: None }
     }
 
     /// How long the next piece may take.
@@ -340,7 +1256,7 @@ impl Pace {
             return COLD_WITHIN;
         }
         let slowest = self.recent.iter().max().copied().unwrap_or_default();
-        (slowest * 3).clamp(RUNAWAY_WITHIN, TRANSCRIBE_WITHIN)
+        ((slowest * 3).max(RUNAWAY_WITHIN) * (1u32 << self.cuts.min(3))).min(TRANSCRIBE_WITHIN)
     }
 
     /// The model failed: back to cold (it may be loading again).
@@ -348,17 +1264,34 @@ impl Pace {
         self.warm = false;
         self.recent.clear();
         EARLY_EVERY.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.cuts = 0;
+    }
+
+    /// No piece goes to the model for `d`.
+    fn hold(&mut self, d: Duration) {
+        self.hold_until = Some(Instant::now() + d);
+    }
+
+    /// Whether pieces wait now.
+    fn holding(&self) -> bool {
+        self.hold_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// An answer was cut at its deadline.
+    fn cut(&mut self) {
+        self.cuts = self.cuts.saturating_add(1);
     }
 
     /// The model answered a piece in `took`.
     fn answered(&mut self, took: Duration) {
         if self.warm {
             self.recent.push_back(took);
-            if self.recent.len() > 8 {
+            if self.recent.len() > PACE_WINDOW {
                 self.recent.pop_front();
             }
         }
         self.warm = true;
+        self.cuts = 0;
         EARLY_EVERY.store(self.early_every(), std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -415,44 +1348,53 @@ fn says_starting(err: &[u8]) -> bool {
 /// started another).
 fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
     use std::process::Stdio;
-    use std::sync::atomic::{AtomicBool, Ordering};
     // (the input is the caller's to set: none for the voice model, the question for the Director)
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    let read = |r: Option<Box<dyn std::io::Read + Send>>, status: Option<std::sync::Arc<AtomicBool>>| {
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            if let Some(r) = r {
-                let mut r = r.take(64 << 10);
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match r.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            out.extend_from_slice(&chunk[..n]);
-                            if let Some(s) = status.as_ref().filter(|_| says_starting(&out)) {
-                                s.store(true, Ordering::Release);
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
+    let mut child = cast_core::fork::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|e| e.to_string())?;
+    // the pipes are read without blocking, here: a program that ends leaving a child that holds them open (a model it
+    // started, a `sleep` under a shell) never keeps this waiting
+    let mut pipes: Vec<Box<dyn std::io::Read>> = Vec::new();
+    for fd in [child.stdout.as_ref().map(|o| o.as_raw_fd()), child.stderr.as_ref().map(|e| e.as_raw_fd())].into_iter().flatten() {
+        // SAFETY: `fd` is a pipe this process opened for the child and still owns (closed only when the pipe is
+        // dropped, below); F_GETFL/F_SETFL only change how reading it waits
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
+    }
+    pipes.extend(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read>));
+    let has_err = child.stderr.is_some();
+    pipes.extend(child.stderr.take().map(|e| Box::new(e) as Box<dyn std::io::Read>));
+    let mut bufs = vec![Vec::new(); pipes.len()];
+    let mut open = vec![true; pipes.len()];
+    // what is there to read now, at most 64 KiB of each (the rest is read and dropped: a full pipe never blocks it)
+    let pump = |pipes: &mut [Box<dyn std::io::Read>], bufs: &mut [Vec<u8>], open: &mut [bool]| {
+        let mut chunk = [0u8; 4096];
+        for ((p, buf), open) in pipes.iter_mut().zip(bufs.iter_mut()).zip(open.iter_mut()).filter(|(_, o)| **o) {
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) => {
+                        *open = false;
+                        break;
+                    }
+                    Ok(n) => buf.extend_from_slice(&chunk[..n.min((64 << 10) - buf.len().min(64 << 10))]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        *open = false;
+                        break;
                     }
                 }
-                // the rest is read and dropped, so the program never blocks on a full pipe
-                let _ = std::io::copy(&mut r.into_inner(), &mut std::io::sink());
             }
-            out
-        })
+        }
     };
-    let loading = std::sync::Arc::new(AtomicBool::new(false));
-    let out = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), None);
-    let err = read(child.stderr.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), Some(loading.clone()));
     let t0 = Instant::now();
-    let limit = || if loading.load(Ordering::Acquire) { within.max(starting) } else { within };
+    let mut loading = false;
     let status = loop {
+        pump(&mut pipes, &mut bufs, &mut open);
+        loading = loading || (has_err && says_starting(bufs.last().map_or(&[][..], Vec::as_slice)));
+        let limit = if loading { within.max(starting) } else { within };
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) if t0.elapsed() < limit() => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if t0.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -460,17 +1402,32 @@ fn run_watched(cmd: &mut std::process::Command, within: Duration, starting: Dura
             }
         }
     };
-    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    // ended: what is left in the pipes, until they close or PIPES_GRACE has passed; then they are closed
+    let end = Instant::now() + PIPES_GRACE;
+    while open.iter().any(|o| *o) && Instant::now() < end {
+        pump(&mut pipes, &mut bufs, &mut open);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(pipes);
+    let err = if has_err { bufs.pop().unwrap_or_default() } else { Vec::new() };
+    let out = bufs.pop().unwrap_or_default();
     match status {
         Some(s) => Ok((s.success(), out, err)),
-        None => Err(trf("The voice model took longer than {s} s for one piece", &[("s", limit().as_secs().to_string())])),
+        None => {
+            let limit = if loading { within.max(starting) } else { within };
+            Err(trf("The voice model took longer than {s} s for one piece", &[("s", limit.as_secs().to_string())]))
+        }
     }
 }
 
+/// After a program ends, how long what is still in its pipes is read: a child it left holding them open is not waited
+/// for.
+const PIPES_GRACE: Duration = Duration::from_millis(250);
+
 /// The worker's rest: pieces the model wasted one after another (an answer cut for running on, nothing usable, a
-/// failure) mean a sound the gate let through that is not speech (a game's engine, a siren): the GPU is not kept busy
-/// on it. After two in a row the next piece is skipped, after three the next two, then four (16 s) at most; a caption
-/// ends the rest.
+/// failure) mean a sound the gate let through that may not be speech (a game's engine, a siren): the GPU is not kept
+/// busy on it. After two in a row the next piece the detector is not sure of is skipped, after three the next two,
+/// then four (16 s) at most; a caption ends the rest. A piece the detector is sure is speech is never skipped.
 #[derive(Debug, Default)]
 struct Rest {
     wasted: u32,
@@ -483,8 +1440,11 @@ impl Rest {
         self.skip > 0
     }
 
-    /// Whether this piece is skipped.
-    fn skips(&mut self) -> bool {
+    /// Whether this piece (in which the gate heard `heard`) is skipped.
+    fn skips(&mut self, heard: Hearing) -> bool {
+        if heard.is_sure() {
+            return false;
+        }
         let skip = self.skip > 0;
         self.skip = self.skip.saturating_sub(1);
         skip
@@ -498,7 +1458,8 @@ impl Rest {
         }
         self.wasted += 1;
         if self.wasted >= 2 {
-            self.skip = (1u32 << (self.wasted - 2).min(2)).min(4);
+            // 1, 2, then 4 pieces
+            self.skip = 1 << (self.wasted - 2).min(2);
         }
     }
 }
@@ -564,6 +1525,16 @@ impl PieceSink {
     }
 }
 
+/// The captions going off (the capture ends): the piece being filled is handed over too, so what was said up to then
+/// (the end of a recording) is not lost; less than half a second is not worth it.
+impl Drop for PieceSink {
+    fn drop(&mut self) {
+        if self.buf.len() >= RATE * CHANNELS / 2 {
+            let _ = self.tx.try_send(Window::Piece(std::mem::take(&mut self.buf), self.start_ns));
+        }
+    }
+}
+
 impl cast_capture::audio::AudioSink for PieceSink {
     fn samples(&mut self, _index: usize, pcm: &[f32], _frames: usize, first_ns: i64) {
         let want = RATE * CHANNELS * PIECE_S;
@@ -609,52 +1580,117 @@ impl cast_capture::audio::AudioSink for PieceSink {
     }
 }
 
-/// The engine's recording now, when it is capturing: (its file, its media seconds). None with no recording, or a paused
-/// one: what is said in a pause is not the recording's and is never kept.
+/// The engine's recording now (or the last one, stopped): what it is recording or recorded last, without a pause.
 pub fn recording_now() -> Option<Look> {
     let socket = crate::client::default_socket()?;
     let v = crate::client::call(&socket, "record.status", json!({}), Duration::from_secs(2)).ok()?;
     recording_of(&v, cast_core::clock::monotonic_ns())
 }
 
-/// A look at the engine's recording, taken at `at_ns` (CLOCK_MONOTONIC).
+/// A look at the engine's recording, taken at `at_ns` (CLOCK_MONOTONIC): a stretch of it without a pause.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub path: PathBuf,
-    /// Its media seconds then.
-    pub media_s: f64,
-    /// Since when it has recorded without a pause (its start or its last resume).
-    pub running_since_ns: u64,
     /// The engine's start of this recording (one per recording: who its captions belong to).
     pub origin_ns: u64,
+    /// The stretch: since (its start or a resume) …
+    pub since_ns: u64,
+    /// … until (a pause or the stop; None: it goes on, the look is at `at_ns`) …
+    pub until_ns: Option<u64>,
+    /// … and its media seconds at `until_ns` (or at `at_ns`).
+    pub media_s: f64,
     pub at_ns: u64,
 }
 
-/// [`recording_now`] from a `record.status` answer: None when nothing records, it is paused, or the answer does not
-/// say since when it runs (then nothing heard can be placed in it).
+/// [`recording_now`] from a `record.status` answer: the stretch it records (or, paused, the one before the pause),
+/// or the last recording's last stretch after a stop. None when the answer does not say (then nothing heard can be
+/// placed in it).
 pub fn recording_of(v: &Value, at_ns: u64) -> Option<Look> {
-    if v["recording"] != json!(true) || v["paused"] == json!(true) {
-        return None;
+    let num = |v: &Value| v.as_u64().filter(|n| *n > 0);
+    let media = |v: &Value| v.as_f64().filter(|d| d.is_finite() && *d >= 0.0);
+    let path = |v: &Value| v.as_str().filter(|p| !p.is_empty()).map(PathBuf::from);
+    if v["recording"] == json!(true) {
+        let paused = v["paused"] == json!(true);
+        return Some(Look {
+            path: path(&v["path"])?,
+            origin_ns: num(&v["origin_ns"])?,
+            since_ns: if paused { num(&v["stretch_since_ns"])? } else { num(&v["running_since_ns"])? },
+            until_ns: if paused { Some(num(&v["paused_since_ns"])?) } else { None },
+            media_s: media(&v["duration_s"])?,
+            at_ns,
+        });
     }
+    let last = &v["last"];
     Some(Look {
-        path: PathBuf::from(v["path"].as_str().filter(|p| !p.is_empty())?),
-        media_s: v["duration_s"].as_f64().filter(|d| d.is_finite() && *d >= 0.0)?,
-        running_since_ns: v["running_since_ns"].as_u64().filter(|n| *n > 0)?,
-        origin_ns: v["origin_ns"].as_u64().filter(|n| *n > 0)?,
+        path: path(&last["path"])?,
+        origin_ns: num(&last["origin_ns"])?,
+        since_ns: num(&last["since_ns"])?,
+        until_ns: Some(num(&last["until_ns"])?),
+        media_s: media(&last["media_s"])?,
         at_ns,
     })
 }
 
-/// Where in the recording a piece that began at `start_ns` goes: only when the recording ran without a pause through
-/// all of it (started or resumed before its first sample, with a margin, and still running at the look). The
-/// microphone's 4 s know nothing of pauses: what was said in a pause, or before the recording, is never kept.
-pub fn place(look: &Look, start_ns: Option<u64>) -> Option<f64> {
-    const MARGIN_NS: u64 = 250_000_000;
+/// The part of a piece that goes in a recording: skip this much of it, keep this much, at these media seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Keep {
+    pub skip_ns: u64,
+    pub keep_ns: u64,
+    pub at_s: f64,
+}
+
+/// Less of a piece than this inside the recording is not kept.
+const MIN_KEEP_NS: u64 = 500_000_000;
+
+/// The part of a piece that began at `start_ns` and lasts `len_ns` inside the stretch `look` is about: what was said
+/// before the recording, in a pause or after the stop is never kept, and what was said inside it always is (the piece
+/// that straddles the start, a resume, a pause or the stop gives its part).
+pub fn place(look: &Look, start_ns: Option<u64>, len_ns: u64) -> Option<Keep> {
     let start = start_ns?;
-    if look.running_since_ns.saturating_add(MARGIN_NS) > start || start > look.at_ns {
+    let end = look.until_ns.unwrap_or(look.at_ns);
+    let (from, to) = (start.max(look.since_ns), start.saturating_add(len_ns).min(end));
+    if start > look.at_ns || to < from.saturating_add(MIN_KEEP_NS) {
         return None;
     }
-    Some((look.media_s - (look.at_ns - start) as f64 / 1e9).max(0.0))
+    Some(Keep { skip_ns: from - start, keep_ns: to - from, at_s: (look.media_s - (end - from) as f64 / 1e9).max(0.0) })
+}
+
+/// Where a piece (the part of it kept) goes: the recording (who it is and its file), and the media seconds it starts
+/// at and lasts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    pub id: String,
+    pub path: PathBuf,
+    pub at_s: f64,
+    pub len_s: f64,
+}
+
+/// The samples of `piece` (48 kHz stereo) that `keep` keeps, in whole groups of 3 frames (what goes down to 16 kHz).
+fn kept_samples(piece: &[f32], keep: &Keep) -> std::ops::Range<usize> {
+    let frames = |ns: u64| (ns as u128 * RATE as u128 / 1_000_000_000) as usize;
+    let skip = frames(keep.skip_ns).div_ceil(3) * 3 * CHANNELS;
+    let len = frames(keep.keep_ns) / 3 * 3 * CHANNELS;
+    skip.min(piece.len())..(skip + len).min(piece.len())
+}
+
+/// How long `samples` (48 kHz stereo) last.
+fn length_ns(samples: usize) -> u64 {
+    (samples / CHANNELS) as u64 * 1_000_000_000 / RATE as u64
+}
+
+/// What of a piece (its first sample captured at `start_ns`) goes to the gate and the model, and where it is kept: the
+/// part inside the recording `look` shows, or all of it when it is in none (shown on the page, never kept).
+fn to_hear(piece: &[f32], start_ns: Option<u64>, look: Option<Look>) -> (&[f32], Option<Kept>) {
+    let Some((look, keep)) = look.and_then(|l| place(&l, start_ns, length_ns(piece.len())).map(|k| (l, k))) else { return (piece, None) };
+    let part = &piece[kept_samples(piece, &keep)];
+    let kept = Kept { id: identity(&look.path, look.origin_ns), path: look.path, at_s: keep.at_s, len_s: length_ns(part.len()) as f64 / 1e9 };
+    (part, Some(kept))
+}
+
+/// Whether a piece in which the gate heard `hearing` goes to the model: speech, and not skipped by the rest (silence
+/// never counts against the rest).
+fn goes_to_model(hearing: Hearing, rest: &mut Rest) -> bool {
+    hearing.is_speech() && !rest.skips(hearing)
 }
 
 /// How far behind the speech the text shown comes at most, seconds, when the model takes `took`: the time between two
@@ -731,37 +1767,49 @@ fn add_cue(recording: &Path, id: &str, cue: Cue) -> std::io::Result<()> {
     write_vtt(recording, id, cues)
 }
 
-/// One piece of the microphone (its first sample captured at `start_ns`): transcribed only when it sounds like speech;
-/// its caption goes to the `.vtt` (when asked) and to the page, at its moment in the recording. `recording` looks at the
-/// recording now (None: none, or paused); the piece is kept in it only when it ran without a pause through all of the
-/// piece ([`place`]). `transcribe` is the model.
+/// One piece of the microphone (or the part of it inside a recording, [`to_hear`]), in which the gate `heard` what it
+/// did: transcribed only when that is speech; its caption (an answer that is not [`looks_made_up`]) goes to the page
+/// and, when `kept` says where, to the `.vtt` (when asked) at its moment in the recording. `transcribe` is the model.
 fn process_piece(
     piece: &[f32],
-    start_ns: Option<u64>,
-    recording: impl FnOnce() -> Option<Look>,
-    transcribe: impl FnOnce(&[f32]) -> Result<(Option<String>, Duration), String>,
+    heard: Hearing,
+    kept: Option<Kept>,
+    language: &str,
+    mut transcribe: impl FnMut(&[f32]) -> Result<Answer, String>,
     write_vtt_on: bool,
 ) -> Option<Heard> {
-    if !is_speech_like(piece) {
+    if !heard.is_speech() {
         return None;
     }
-    let kept = recording().and_then(|look| place(&look, start_ns).map(|at| (identity(&look.path, look.origin_ns), look.path, at)));
-    Some(match transcribe(piece) {
-        Ok((text, took)) => {
+    let mut first: Option<Option<String>> = None;
+    let r = caption_of(piece, heard, language, |p| {
+        let r = transcribe(p);
+        if first.is_none() {
+            first = Some(r.as_ref().ok().and_then(|(t, _, _)| t.clone()));
+        }
+        r
+    });
+    Some(match r {
+        Ok((text, took, _)) => {
+            // the language its first answer is in (when clear): another than the one picked means the model
+            // transcribed what was spoken instead of writing in the language picked
+            let answered_in = first.flatten().as_deref().and_then(answer_language);
             let mut unsaved = None;
-            if let (Some(t), Some((id, path, at)), true) = (&text, &kept, write_vtt_on) {
+            if let (Some(t), Some(k), true) = (&text, &kept, write_vtt_on) {
                 // the person is told when the captions are not being kept (another program's .vtt there, a folder that
                 // cannot be written): never a recording that ends without the captions they counted on
-                if let Err(e) = add_cue(path, id, Cue { start: *at, end: at + PIECE_S as f64, text: t.clone() }) {
+                if let Err(e) = add_cue(&k.path, &k.id, Cue { start: k.at_s, end: k.at_s + k.len_s, text: t.clone() }) {
                     unsaved = Some(trf(
                         "The captions are not being saved in {file}: {why}",
-                        &[("file", vtt_path(path).display().to_string()), ("why", e.to_string())],
+                        &[("file", vtt_path(&k.path).display().to_string()), ("why", e.to_string())],
                     ));
                 }
             }
-            Heard { early: false, kept, text, took, error: None, unsaved }
+            Heard { early: false, kept, text, took, error: None, unsaved, answered_in, switching: false }
         }
-        Err(e) => Heard { early: false, kept: None, text: None, took: Duration::ZERO, error: Some(e), unsaved: None },
+        Err(e) => {
+            Heard { early: false, kept: None, text: None, took: Duration::ZERO, error: Some(e), unsaved: None, answered_in: None, switching: false }
+        }
     })
 }
 
@@ -769,13 +1817,651 @@ fn process_piece(
 struct Heard {
     /// An early look's ([`Window::Early`]): its text only goes on screen (and into the video), never written down.
     early: bool,
-    /// The recording it was said in (its identity and file) and where (seconds), when it is kept there.
-    kept: Option<(String, PathBuf, f64)>,
+    /// Where in a recording it was said, when it is kept there.
+    kept: Option<Kept>,
     text: Option<String>,
     took: Duration,
     error: Option<String>,
     /// Why its caption could not be written to the recording's `.vtt`.
     unsaved: Option<String>,
+    /// The language its first answer is in, when clear ([`language_of`]).
+    answered_in: Option<&'static str>,
+    /// The answers keep coming in another language than the one picked ([`Switching`]): it is likely not the one
+    /// spoken.
+    switching: bool,
+}
+
+/// The languages the captions tell apart, in the order of [`language_scores`].
+const LANGUAGES: [&str; 3] = ["pt", "en", "es"];
+
+/// The frequent words of each of [`LANGUAGES`] (articles, prepositions, pronouns, the commonest verbs, adverbs and
+/// numbers): a word two or three languages have is in each of their lists and counts for all of them ("a", "no", "me",
+/// Spanish and Portuguese "dos", "como", "para", "todos", "da"; English and Portuguese "as"; English and Spanish
+/// "son": the Brazilian and American word lists and the common Spanish words held against each list, round 20). A
+/// word a language has but seldom says stays out of its list: Spanish "e" (only before "i": "padres e hijos") and
+/// "mas" for "but" (written, not said) are Portuguese words here.
+const MARKERS: [&[&str]; 3] = [
+    &[
+        "o",
+        "a",
+        "os",
+        "as",
+        "um",
+        "uma",
+        "uns",
+        "umas",
+        "de",
+        "do",
+        "da",
+        "dos",
+        "das",
+        "no",
+        "na",
+        "nos",
+        "nas",
+        "em",
+        "num",
+        "numa",
+        "ao",
+        "aos",
+        "à",
+        "às",
+        "pelo",
+        "pela",
+        "pelos",
+        "pelas",
+        "por",
+        "para",
+        "pra",
+        "com",
+        "sem",
+        "que",
+        "se",
+        "não",
+        "e",
+        "é",
+        "são",
+        "está",
+        "estão",
+        "estava",
+        "estou",
+        "foi",
+        "era",
+        "eu",
+        "você",
+        "vocês",
+        "ele",
+        "ela",
+        "eles",
+        "elas",
+        "nós",
+        "me",
+        "te",
+        "lhe",
+        "meu",
+        "minha",
+        "meus",
+        "minhas",
+        "teu",
+        "tua",
+        "seu",
+        "sua",
+        "dele",
+        "dela",
+        "isso",
+        "isto",
+        "esse",
+        "essa",
+        "este",
+        "esta",
+        "aquele",
+        "aquela",
+        "mas",
+        "ou",
+        "também",
+        "muito",
+        "muita",
+        "muitos",
+        "mais",
+        "menos",
+        "já",
+        "ainda",
+        "quando",
+        "onde",
+        "como",
+        "porque",
+        "então",
+        "tem",
+        "têm",
+        "vai",
+        "vou",
+        "vamos",
+        "agora",
+        "aqui",
+        "lá",
+        "aí",
+        "ali",
+        "bem",
+        "só",
+        "até",
+        "sobre",
+        "depois",
+        "antes",
+        "nada",
+        "tudo",
+        "gente",
+        "obrigado",
+        "obrigada",
+        "hoje",
+        "amanhã",
+        "ontem",
+        "dia",
+        "dias",
+        "ano",
+        "anos",
+        "acho",
+        "sei",
+        "ter",
+        "fazer",
+        "ser",
+        "pode",
+        "posso",
+        "quer",
+        "quero",
+        "sempre",
+        "nunca",
+        "comigo",
+        "contigo",
+        "outra",
+        "outro",
+        "vez",
+        "vezes",
+        "dois",
+        "duas",
+        "três",
+        "quanto",
+        "qual",
+        "quem",
+        "tá",
+        "né",
+        "sim",
+        "favor",
+        "faz",
+        "fica",
+        "preciso",
+        "novo",
+        "nova",
+        "fora",
+        "perto",
+        "dez",
+        "sete",
+        "nove",
+        "oito",
+        "demais",
+        "água",
+        "janela",
+        "porta",
+        "noite",
+        "tempo",
+        "coisa",
+        "festa",
+        "trabalho",
+        "dinheiro",
+        "chuva",
+        "bateria",
+        "telefone",
+        "filho",
+        "filha",
+        "irmão",
+        "preço",
+        "caneta",
+        "café",
+        "leite",
+        "cedo",
+        "tarde",
+        "fim",
+        "nome",
+        "hora",
+        "rua",
+        "cidade",
+        "algo",
+        "cerca",
+        "demasiado",
+        "más",
+        "solo",
+        "todo",
+        "todos",
+        "tu",
+        "time",
+        "filme",
+    ],
+    &[
+        "the",
+        "a",
+        "an",
+        "of",
+        "to",
+        "in",
+        "on",
+        "at",
+        "by",
+        "for",
+        "with",
+        "from",
+        "and",
+        "or",
+        "but",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "it",
+        "its",
+        "this",
+        "that",
+        "these",
+        "those",
+        "i",
+        "you",
+        "he",
+        "she",
+        "we",
+        "they",
+        "my",
+        "your",
+        "his",
+        "her",
+        "our",
+        "their",
+        "me",
+        "him",
+        "us",
+        "them",
+        "not",
+        "no",
+        "do",
+        "does",
+        "did",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "can",
+        "could",
+        "should",
+        "what",
+        "which",
+        "who",
+        "when",
+        "where",
+        "how",
+        "why",
+        "there",
+        "here",
+        "so",
+        "if",
+        "then",
+        "than",
+        "just",
+        "very",
+        "all",
+        "some",
+        "any",
+        "about",
+        "into",
+        "out",
+        "up",
+        "going",
+        "get",
+        "got",
+        "because",
+        "thank",
+        "thanks",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "day",
+        "year",
+        "think",
+        "know",
+        "want",
+        "after",
+        "before",
+        "every",
+        "until",
+        "need",
+        "more",
+        "time",
+        "let",
+        "go",
+        "see",
+        "right",
+        "back",
+        "again",
+        "too",
+        "now",
+        "home",
+        "good",
+        "please",
+        "yes",
+        "one",
+        "two",
+        "three",
+        "ten",
+        "seven",
+        "nine",
+        "eight",
+        "twice",
+        "new",
+        "as",
+        "favor",
+        "era",
+        "café",
+        "solo",
+        "fin",
+        "son",
+        "sin",
+        "con",
+    ],
+    &[
+        "el",
+        "la",
+        "los",
+        "las",
+        "lo",
+        "un",
+        "una",
+        "unos",
+        "unas",
+        "a",
+        "de",
+        "del",
+        "al",
+        "en",
+        "por",
+        "para",
+        "con",
+        "sin",
+        "que",
+        "se",
+        "no",
+        "y",
+        "o",
+        "es",
+        "son",
+        "está",
+        "están",
+        "estaba",
+        "estoy",
+        "fue",
+        "era",
+        "yo",
+        "tú",
+        "usted",
+        "ustedes",
+        "él",
+        "ella",
+        "ellos",
+        "ellas",
+        "nosotros",
+        "me",
+        "te",
+        "le",
+        "les",
+        "nos",
+        "mi",
+        "mis",
+        "tu",
+        "tus",
+        "su",
+        "sus",
+        "nuestro",
+        "nuestra",
+        "esto",
+        "eso",
+        "este",
+        "esta",
+        "ese",
+        "esa",
+        "aquel",
+        "pero",
+        "también",
+        "muy",
+        "mucho",
+        "mucha",
+        "muchos",
+        "más",
+        "menos",
+        "ya",
+        "todavía",
+        "cuando",
+        "cuándo",
+        "donde",
+        "dónde",
+        "como",
+        "cómo",
+        "qué",
+        "porque",
+        "entonces",
+        "tiene",
+        "tienen",
+        "hay",
+        "va",
+        "voy",
+        "vamos",
+        "ahora",
+        "aquí",
+        "ahí",
+        "allí",
+        "bien",
+        "solo",
+        "hasta",
+        "sobre",
+        "después",
+        "antes",
+        "nada",
+        "todo",
+        "todos",
+        "gracias",
+        "hoy",
+        "mañana",
+        "ayer",
+        "día",
+        "días",
+        "año",
+        "años",
+        "creo",
+        "sé",
+        "tener",
+        "hacer",
+        "ser",
+        "puede",
+        "puedo",
+        "quiere",
+        "quiero",
+        "siempre",
+        "nunca",
+        "conmigo",
+        "contigo",
+        "otra",
+        "otro",
+        "vez",
+        "veces",
+        "dos",
+        "tres",
+        "cuánto",
+        "cuál",
+        "quién",
+        "sí",
+        "favor",
+        "hace",
+        "necesito",
+        "nuevo",
+        "nueva",
+        "fuera",
+        "cerca",
+        "diez",
+        "siete",
+        "nueve",
+        "ocho",
+        "algo",
+        "demasiado",
+        "agua",
+        "ventana",
+        "puerta",
+        "noche",
+        "tiempo",
+        "cosa",
+        "fiesta",
+        "trabajo",
+        "dinero",
+        "lluvia",
+        "batería",
+        "teléfono",
+        "hijo",
+        "hija",
+        "hermano",
+        "precio",
+        "bolígrafo",
+        "café",
+        "leche",
+        "temprano",
+        "tarde",
+        "fin",
+        "nombre",
+        "hora",
+        "calle",
+        "ciudad",
+        "da",
+        "os",
+        "preciso",
+        "película",
+    ],
+];
+
+/// The spellings and endings only one of [`LANGUAGES`] has, each a word's: (what it is, the language, whether a word
+/// has it). Each fires on at most a tiny share of the other languages' common words (tests-data/palavras-comuns-pt-en-es
+/// .tsv, a test): "ie" and "ue" were Spanish here once and are not — "cliente", "ambiente", "friend", "true", "blue".
+type Spelling = (&'static str, usize, fn(&str) -> bool);
+const SPELLINGS: [Spelling; 16] = [
+    ("ç ã õ ê ô à", 0, |w| w.contains(['ç', 'ã', 'õ', 'ê', 'ô', 'à'])),
+    ("nh", 0, |w| w.contains("nh")),
+    ("lh", 0, |w| w.contains("lh")),
+    // a gerund: "dormindo", "fazendo" (Spanish "-iendo", "-yendo": "comiendo", "leyendo")
+    ("-endo, -indo", 0, |w| (w.ends_with("endo") || w.ends_with("indo")) && !w.ends_with("iendo") && !w.ends_with("yendo")),
+    // a past: "ficou", "comeu", "comprei", "pediu", "foram", "esperaram" (Spanish: "-ó", "-aron", "-ieron")
+    ("-ou, -eu, -ei, -iu, -aram, -eram, -iram", 0, |w| {
+        ["ou", "eu", "ei", "iu", "aram", "eram", "iram"].iter().any(|e| w.ends_with(e)) && !matches!(w, "you" | "thou")
+    }),
+    ("-dade", 0, |w| w.ends_with("dade")),
+    // "também", "ninguém", "alguém", "porém", "parabéns"
+    ("-ém, -éns", 0, |w| w.ends_with("ém") || w.ends_with("éns")),
+    ("-ável, -ível, -óvel", 0, |w| ["ável", "ível", "óvel", "áveis", "íveis", "óveis"].iter().any(|e| w.ends_with(e))),
+    ("an apostrophe", 1, |w| w.contains(['\'', '’'])),
+    ("th", 1, |w| w.contains("th")),
+    ("w", 1, |w| w.contains('w')),
+    // "very", "happy" (not "muy", "hay", "hoy": a vowel before the "y")
+    ("a consonant and y at the end", 1, |w| {
+        let c: Vec<char> = w.chars().collect();
+        c.len() >= 3 && c[c.len() - 1] == 'y' && !"aeiou".contains(c[c.len() - 2])
+    }),
+    ("ñ", 2, |w| w.contains('ñ')),
+    ("-ión", 2, |w| w.ends_with("ión") || w.ends_with("iones")),
+    ("ll at the start", 2, |w| w.starts_with("ll")),
+    // "-dad"; "-ía" after a consonant: "día", "había", "tenían", "policía" (Portuguese "saía" has a vowel before it)
+    ("-dad, -ía after a consonant", 2, |w| {
+        let stem = w.trim_end_matches(['s', 'n']);
+        let c: Vec<char> = stem.chars().collect();
+        w.ends_with("dad") || (c.len() >= 3 && stem.ends_with("ía") && !"aeiouáéíóú".contains(c[c.len() - 3]))
+    }),
+];
+
+/// How much `text` looks like each of [`LANGUAGES`]: a point for each of its words in that language's [`MARKERS`], one
+/// for each word with a spelling or an ending only that language has ([`SPELLINGS`]), and one for Spanish for "¿" or
+/// "¡" in the text.
+fn language_scores(text: &str) -> [f32; 3] {
+    let mut score = [0.0f32; 3];
+    for word in words_of(text) {
+        for (l, markers) in MARKERS.iter().enumerate() {
+            if markers.contains(&word.as_str()) {
+                score[l] += 1.0;
+            }
+        }
+        for (_, l, has) in SPELLINGS {
+            if has(&word) {
+                score[l] += 1.0;
+            }
+        }
+    }
+    if text.contains(['¿', '¡']) {
+        score[2] += 1.0;
+    }
+    score
+}
+
+/// How far `text` leans to `language` against the likeliest other one ([`language_scores`]): above 0 it is that
+/// language, below 0 another, 0 when the words say nothing either way ("Okay.") or as much for both.
+fn leaning(text: &str, language: &str) -> f32 {
+    let score = language_scores(text);
+    let Some(me) = LANGUAGES.iter().position(|l| *l == language) else { return 0.0 };
+    let other = (0..LANGUAGES.len()).filter(|i| *i != me).map(|i| score[i]).fold(0.0f32, f32::max);
+    score[me] - other
+}
+
+/// The language a text is in (pt, en, es; None: not clear): the likeliest by [`language_scores`], when it has two
+/// points or more and at least one more than the next one ("Mi hermana estudia medicina en una universidad" is
+/// Spanish, "My sister studies medicine at a university" English; "Okay." is not clear, nor a stock phrase alone,
+/// "Thank you.", which the model writes out of sounds in any language).
+fn language_of(text: &str) -> Option<&'static str> {
+    // what the model writes out of sounds, in whatever language, says nothing about the one spoken
+    if stock_phrase(text) {
+        return None;
+    }
+    let score = language_scores(text);
+    let mut order: Vec<usize> = (0..LANGUAGES.len()).collect();
+    order.sort_by(|a, b| score[*b].total_cmp(&score[*a]));
+    (score[order[0]] >= 2.0 && score[order[0]] - score[order[1]] >= 1.0).then_some(LANGUAGES[order[0]])
+}
+
+/// The language a first answer is in, for the page's warning ([`Switching`]): only an answer of [`WARNING_WORDS`] or more
+/// ([`language_of`]) — a shorter one is too often a mishearing of a short phrase ("It's out, show." for "Tchau, tchau.",
+/// "Ditch out, show!"), and says too little of its language.
+fn answer_language(t: &str) -> Option<&'static str> {
+    (words_of(t).len() >= WARNING_WORDS).then(|| language_of(t)).flatten()
+}
+/// Measured (round 22, every recorded corpus): counting every clear first answer, the warning came on in 4 of 12 090
+/// pieces with the language spoken picked (the 21st critic's "It's out, show." / "Ditch out, show!" for "Tchau,
+/// tchau." four in a row); counting those of four words or more, in none — and with another language picked it still
+/// comes on in 1 198 of 1 937 (1 255 before).
+const WARNING_WORDS: usize = 4;
+
+/// Whether the answers keep coming in another language than the one picked: 4 of the last 8 answers whose language
+/// is clear. Measured on every recorded corpus (round 20): with the language spoken picked, never (7 127 pieces; 3 of
+/// 6 came on twice, where the model wrote English for Spanish asked in Spanish); with another one picked, on in 889 of
+/// 1 337 pieces (the model writes what was spoken instead of translating).
+#[derive(Default)]
+struct Switching {
+    recent: std::collections::VecDeque<bool>,
+}
+
+impl Switching {
+    const WINDOW: usize = 8;
+    const ENOUGH: usize = 4;
+
+    /// A piece's [`Heard::answered_in`] with `picked` the language picked; whether the answers keep coming in
+    /// another one.
+    fn see(&mut self, answered_in: Option<&str>, picked: &str) -> bool {
+        if let Some(f) = answered_in.map(|a| a != picked) {
+            self.recent.push_back(f);
+            if self.recent.len() > Self::WINDOW {
+                self.recent.pop_front();
+            }
+        }
+        self.recent.iter().filter(|f| **f).count() >= Self::ENOUGH
+    }
 }
 
 /// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on), shows and writes.
@@ -985,7 +2671,13 @@ pub fn page() -> gtk::Box {
         l.set_margin_top(top);
         l
     };
-    right.append(&side_title(tr("Languages"), 0));
+    right.append(&side_title(tr("Spoken language"), 0));
+    let spoken = crate::ui::widgets::wrapping(
+        tr("The language people speak: the captions are written in it. Another one makes the model translate, and many captions are dropped."),
+        &["t11", "muted"],
+    );
+    spoken.set_margin_top(4);
+    right.append(&spoken);
     let seg = hbox(2);
     seg.add_css_class("approve-seg");
     seg.add_css_class("seg30");
@@ -1023,6 +2715,48 @@ pub fn page() -> gtk::Box {
         });
     }
     right.append(&seg);
+    // Spanish only with a kalango-agente that asks the voice model for it (an older one asked for English): until it
+    // says so the button is off, and when it does not the page says why
+    if let Some(es) = lang_btns.iter().find(|b| b.widget_name() == "es") {
+        let why = tr("This kalango-agente does not transcribe in Spanish: update it.");
+        es.set_sensitive(false);
+        es.set_tooltip_text(Some(why));
+        let es_note = crate::ui::widgets::wrapping(why, &["t11", "muted"]);
+        es_note.set_visible(false);
+        right.append(&es_note);
+        let (es, note) = (es.downgrade(), es_note.downgrade());
+        let (picked, buttons) = (Rc::downgrade(&language), lang_btns.iter().map(|b| b.downgrade()).collect::<Vec<_>>());
+        glib::spawn_future_local(async move {
+            // looked at again every 20 s, on or off: a kalango-agente installed, updated or swapped meanwhile (asked again
+            // only when its file changed: [`agent_captions`] keeps what a file said), or one whose `capacidades` did not
+            // answer at first (asked again when its wait is over)
+            loop {
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(transcriber().is_some_and(|bin| transcribes_in(&bin, "es")));
+                });
+                let yes = rx.recv().await == Ok(true);
+                let (Some(es), Some(note)) = (es.upgrade(), note.upgrade()) else { return };
+                es.set_sensitive(yes);
+                es.set_tooltip_text((!yes).then_some(tr("This kalango-agente does not transcribe in Spanish: update it.")));
+                note.set_visible(!yes);
+                // Spanish picked and gone: back to Portuguese (never captions asked in a language it does not write)
+                if let Some(picked) = picked.upgrade().filter(|p| !yes && *p.borrow() == "es") {
+                    *picked.borrow_mut() = String::from("pt");
+                    let now = picked.borrow().clone();
+                    for b in buttons.iter().filter_map(|b| b.upgrade()) {
+                        if b.widget_name() == now.as_str() {
+                            b.add_css_class("on");
+                        } else {
+                            b.remove_css_class("on");
+                        }
+                    }
+                }
+                drop((es, note));
+                glib::timeout_future_seconds(SPANISH_LOOK_EVERY_S).await;
+            }
+        });
+    }
     let not_yet = tr("Not in the engine yet.");
     let tr_l = label(tr("Translate also into"), &["t11", "muted"]);
     line_height(&tr_l, 13);
@@ -1127,6 +2861,15 @@ pub fn page() -> gtk::Box {
                 sw.set_active(false);
                 return;
             };
+            // the speech detector, before the microphone (it loads in tens of milliseconds)
+            let mut gate = match Gate::new() {
+                Ok(g) => g,
+                Err(e) => {
+                    note.set_label(&trf("The speech detection could not start: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
+                    sw.set_active(false);
+                    return;
+                }
+            };
             let (piece_tx, piece_rx) = async_channel::bounded::<Window>(WINDOWS_WAITING);
             // the windows come back to the capture to be filled again (a few circulate)
             let (back_tx, back) = std::sync::mpsc::sync_channel::<Vec<f32>>(WINDOWS_WAITING + 2);
@@ -1144,7 +2887,7 @@ pub fn page() -> gtk::Box {
             let (heard_tx, heard_rx) = async_channel::unbounded::<Heard>();
             let (lang, write_vtt_on) = (language.borrow().clone(), vtt_check.is_active());
             std::thread::spawn(move || {
-                let mut rest = Rest::default();
+                let (mut rest, mut switching) = (Rest::default(), Switching::default());
                 while let Ok(mut window) = piece_rx.recv_blocking() {
                     // an early look with something behind it (a piece, or a newer look) gives way: a piece never waits
                     // for a look, and the newest look wins
@@ -1157,13 +2900,26 @@ pub fn page() -> gtk::Box {
                     let (piece, start_ns) = match window {
                         Window::Piece(p, s) => (p, s),
                         // an early look: what was just said goes on screen sooner (never while resting, nor when the
-                        // model is not quick any more)
+                        // model is not quick any more); only speech the gate hears, and only what would stand as a
+                        // piece's caption (the same rules: never a made-up or unsure answer)
                         Window::Early(look) => {
-                            if !rest.resting() && early_every() > 0 && is_speech_like(&look) {
-                                if let Ok((Some(text), took)) = transcribe(&bin, &look, &lang) {
-                                    let h = Heard { early: true, kept: None, text: Some(text), took, error: None, unsaved: None };
-                                    if heard_tx.send_blocking(h).is_err() {
-                                        return;
+                            if !rest.resting() && early_every() > 0 {
+                                let hearing = gate.hear(&look);
+                                if hearing.is_speech() {
+                                    if let Ok((Some(text), took, _)) = caption_of(&look, hearing, &lang, |p| transcribe(&bin, p, &lang)) {
+                                        let h = Heard {
+                                            early: true,
+                                            kept: None,
+                                            text: Some(text),
+                                            took,
+                                            error: None,
+                                            unsaved: None,
+                                            answered_in: None,
+                                            switching: false,
+                                        };
+                                        if heard_tx.send_blocking(h).is_err() {
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -1171,13 +2927,17 @@ pub fn page() -> gtk::Box {
                             continue;
                         }
                     };
-                    if rest.skips() {
+                    // the part inside the recording (all of it when there is none), and only what is heard in it
+                    let (part, kept) = to_hear(&piece, start_ns, recording_now());
+                    let hearing = gate.hear(part);
+                    if !goes_to_model(hearing, &mut rest) {
                         let _ = back_tx.try_send(piece);
                         continue;
                     }
-                    let heard = process_piece(&piece, start_ns, recording_now, |p| transcribe(&bin, p, &lang), write_vtt_on);
+                    let heard = process_piece(part, hearing, kept, &lang, |p| transcribe(&bin, p, &lang), write_vtt_on);
                     let _ = back_tx.try_send(piece);
-                    let Some(heard) = heard else { continue };
+                    let Some(mut heard) = heard else { continue };
+                    heard.switching = switching.see(heard.answered_in, &lang);
                     rest.heard(&heard);
                     if heard_tx.send_blocking(heard).is_err() {
                         return;
@@ -1198,6 +2958,9 @@ pub fn page() -> gtk::Box {
                     }
                     match &h.unsaved {
                         Some(why) => note.set_label(&cast_core::text::escape_unsafe(why)),
+                        None if h.switching => note.set_label(tr(
+                            "The voice model keeps switching between languages: check that the spoken language below is the one people speak (in another one, many captions are dropped).",
+                        )),
                         None => note.set_label(tr(
                             "Listening: each 4 s of speech becomes a caption (on screen and in the video sooner, as the model keeps up).",
                         )),
@@ -1219,8 +2982,8 @@ pub fn page() -> gtk::Box {
                         }
                         continue;
                     }
-                    if let (Some(t), Some((id, path, at))) = (&h.text, &h.kept) {
-                        tell(id, path, *at, t);
+                    if let (Some(t), Some(k)) = (&h.text, &h.kept) {
+                        tell(&k.id, &k.path, k.at_s, t);
                     }
                     if let Some(t) = h.text {
                         // burned into the video where a scene has a captions layer
@@ -1263,73 +3026,1375 @@ mod tests {
             .collect()
     }
 
-    /// Something like speech ([`crate::voice::tests::voice`]): 4 s of syllables, each a consonant and a vowel whose
-    /// pitch moves as intonation does, with a voice's harmonics.
-    fn syllables() -> Vec<f32> {
-        crate::voice::tests::voice(0.0, 16, 0.3)
+    /// What the detector hears in a piece.
+    fn hears(pcm: &[f32]) -> Hearing {
+        Gate::new().unwrap().hear(pcm)
     }
 
+    /// A piece the detector was sure of, and one it was not sure of.
+    const SURE: Hearing = Hearing { speech_ms: 2000, sure_ms: 2000, voice_ms: 2200, boosted: false, muffled: false };
+    /// One word said, and the detector sure of it ("olá": 0.6 s).
+    const SAID_WORD: Hearing = Hearing { speech_ms: 640, sure_ms: 576, voice_ms: 704, boosted: false, muffled: false };
+    const UNSURE: Hearing = Hearing { speech_ms: 400, sure_ms: 0, voice_ms: 1200, boosted: false, muffled: false };
+
+    /// Real speech: 3,1 s of someone reading (Common Voice, CC0; crates/cast-vad/testdata), as the capture gives it
+    /// (48 kHz stereo), in a 4 s piece.
+    fn speech() -> Vec<f32> {
+        let raw = include_bytes!("../../cast-vad/testdata/fala-cc0.s16le");
+        let mut pcm: Vec<f32> = raw.as_chunks::<2>().0.iter().flat_map(|b| [f32::from(i16::from_le_bytes(*b)) / 32768.0; 3 * CHANNELS]).collect();
+        pcm.resize(RATE * CHANNELS * PIECE_S, 0.0);
+        pcm
+    }
+
+    /// The CC0 speech at 16 kHz mono, as a far microphone would hear it (a room impulse at `drr` dB direct-to-reverberant,
+    /// RT60 `rt60` s), low-passed at `wall_hz` (6th order) when given — a wall.
+    fn heard_in_a_room(drr: f32, rt60: f32, wall_hz: Option<f32>) -> Vec<f32> {
+        let raw = include_bytes!("../../cast-vad/testdata/fala-cc0.s16le");
+        let n = cast_vad::RATE * PIECE_S;
+        let mut x: Vec<f32> = raw.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect();
+        x.resize(n, 0.0);
+        let mut seed = 0x2468_ace1_u32;
+        let mut white = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        if let Some(fc) = wall_hz {
+            // three Butterworth sections: a 6th-order low-pass
+            let w = std::f32::consts::TAU * fc / cast_vad::RATE as f32;
+            let (cw, alpha) = (w.cos(), w.sin() / std::f32::consts::SQRT_2);
+            let (b0, b1, a0, a1, a2) = ((1.0 - cw) / 2.0, 1.0 - cw, 1.0 + alpha, -2.0 * cw, 1.0 - alpha);
+            for _ in 0..3 {
+                let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+                for v in x.iter_mut() {
+                    let y = (b0 * *v + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2) / a0;
+                    (x2, x1, y2, y1) = (x1, *v, y1, y);
+                    *v = y;
+                }
+            }
+        }
+        // the room: a direct path and a decaying noise tail (convolved by FFT)
+        let taps = (rt60 * cast_vad::RATE as f32) as usize;
+        let mut ir: Vec<f32> = (0..taps).map(|i| white() * (-6.9 * i as f32 / taps as f32).exp()).collect();
+        let energy: f32 = ir.iter().map(|v| v * v).sum();
+        let k = (10f32.powf(-drr / 10.0) / energy).sqrt();
+        ir.iter_mut().for_each(|v| *v *= k);
+        ir[0] = 1.0;
+        let size = (n + taps).next_power_of_two();
+        let (mut xr, mut xi, mut hr, mut hi) = (x.clone(), vec![0.0; size], ir, vec![0.0; size]);
+        xr.resize(size, 0.0);
+        hr.resize(size, 0.0);
+        fft(&mut xr, &mut xi);
+        fft(&mut hr, &mut hi);
+        let (mut yr, mut yi): (Vec<f32>, Vec<f32>) = (0..size).map(|i| (xr[i] * hr[i] - xi[i] * hi[i], xr[i] * hi[i] + xi[i] * hr[i])).unzip();
+        // (the inverse by the forward transform of the conjugate)
+        yi.iter_mut().for_each(|v| *v = -*v);
+        fft(&mut yr, &mut yi);
+        yr[..n].iter().map(|v| v / size as f32).collect()
+    }
+
+    /// `x` (16 kHz mono) with its peak at `peak` dBFS and pink room noise at `noise` dBFS, at 48 kHz stereo for the gate.
+    fn at_level(x: &[f32], peak: f32, noise: f32) -> Vec<f32> {
+        let n = x.len();
+        let mut seed = 0x1357_9bdf_u32;
+        let mut white = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        let mut y = x.to_vec();
+        let top = y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        y.iter_mut().for_each(|v| *v *= 10f32.powf(peak / 20.0) / top);
+        // pink room noise (Paul Kellet's filter) at `noise` dBFS
+        let (mut b0, mut b1, mut b2) = (0.0f32, 0.0f32, 0.0f32);
+        let mut pink: Vec<f32> = (0..n)
+            .map(|_| {
+                let w = white();
+                b0 = 0.99765 * b0 + w * 0.0990460;
+                b1 = 0.96300 * b1 + w * 0.2965164;
+                b2 = 0.57000 * b2 + w * 1.0526913;
+                b0 + b1 + b2 + w * 0.1848
+            })
+            .collect();
+        let rms = (pink.iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt();
+        pink.iter_mut().for_each(|v| *v *= 10f32.powf(noise / 20.0) / rms);
+        y.iter().zip(&pink).flat_map(|(a, b)| [a + b; 3 * CHANNELS]).collect()
+    }
+
+    /// Through a wall is told from far by what a wall takes away — the consonants' band — never by how quiet it is: the
+    /// same speech far (a direct-to-reverberant ratio of +3 to -10 dB, a room of 0.3 to 0.9 s) and through a wall
+    /// (low-passed at 300 to 650 Hz), at the same levels (-24 to -36 dBFS) and room noise: far is never muffled, the wall
+    /// always is; 0.5 dB more or less never changes either (the 10 dB of gain the rule of round 21 hung on flipped on
+    /// that), and no equaliser — a high shelf at 2 kHz of +-1.5 or +-3 dB, a broad tilt (a shelf at 500 Hz) of +-3 dB —
+    /// makes far muffled (a 1.5 dB shelf did in round 22); one may make a wall not muffled (near the threshold: an
+    /// invention lost, as in the base, never a real caption). The class under it: the tilt follows every equaliser its
+    /// way, and by no more than its gain.
     #[test]
-    fn only_speech_like_pieces_go_to_the_model() {
-        assert!(!is_speech_like(&tone(220.0, 0.3)), "a steady tone (it became \"Obrigado.\")");
-        assert!(!is_speech_like(&vec![0.0; RATE * CHANNELS * PIECE_S]));
-        assert!(!is_speech_like(&tone(50.0, 0.003)), "a hum");
-        assert!(is_speech_like(&syllables()));
+    fn a_wall_is_told_from_a_far_microphone_by_its_consonants() {
+        let mut gate = Gate::new().unwrap();
+        let mut verdict = |pcm: &[f32], what: &str, far: bool| {
+            let h = gate.hear(pcm);
+            assert!(h.is_speech(), "{what}");
+            let tilt = gate.last_bands.2;
+            let scaled = |db: f32| pcm.iter().map(|v| v * 10f32.powf(db / 20.0)).collect::<Vec<f32>>();
+            for db in [0.5, -0.5] {
+                assert_eq!(gate.hear(&scaled(db)).muffled, h.muffled, "{what}: {db} dB flipped it ({h:?})");
+            }
+            let mut last = f32::NEG_INFINITY;
+            for db in [-3.0, -1.5, 0.0, 1.5, 3.0] {
+                let e = gate.hear(&shelved(pcm, 2000.0, db));
+                let moved = gate.last_bands.2 - tilt;
+                assert!(!(far && e.muffled), "{what}: a high shelf of {db} dB made it muffled ({h:?}, tilt {tilt:.2} moved {moved:.2})");
+                assert!(gate.last_bands.2 >= last, "{what}: the tilt went the other way at {db} dB ({last:.2} → {:.2})", gate.last_bands.2);
+                assert!(moved.abs() <= db.abs(), "{what}: a shelf of {db} dB moved the tilt {moved:.2} dB");
+                last = gate.last_bands.2;
+            }
+            for db in [3.0, -3.0] {
+                let e = gate.hear(&shelved(pcm, 500.0, db));
+                let moved = gate.last_bands.2 - tilt;
+                assert!(!(far && e.muffled), "{what}: a tilt of {db} dB made it muffled ({h:?}, tilt {tilt:.2} moved {moved:.2})");
+                assert!(moved * db > 0.0 && moved.abs() <= db.abs(), "{what}: a tilt of {db} dB moved the tilt {moved:.2} dB");
+            }
+            h.muffled
+        };
+        // (the room noise alternating between -64 and -68 dBFS)
+        let noise = |i: usize| if i.is_multiple_of(2) { -64.0 } else { -68.0 };
+        for (i, (drr, rt60)) in [(3.0, 0.4), (0.0, 0.5), (-4.0, 0.6), (-8.0, 0.7), (-10.0, 0.9), (-6.0, 0.3)].into_iter().enumerate() {
+            let far = heard_in_a_room(drr, rt60, None);
+            for (j, peak) in [-24.0, -30.0, -36.0].into_iter().enumerate() {
+                let noise = noise(i + j);
+                let what = format!("far ({drr} dB, {rt60} s, {peak} dBFS, noise {noise})");
+                assert!(!verdict(&at_level(&far, peak, noise), &what, true), "{what}: not a wall");
+            }
+        }
+        for (i, wall) in [300.0, 450.0, 650.0].into_iter().enumerate() {
+            let through = heard_in_a_room(0.0, 0.6, Some(wall));
+            for (j, peak) in [-24.0, -30.0].into_iter().enumerate() {
+                let noise = noise(i + j);
+                let what = format!("through a wall ({wall} Hz, {peak} dBFS, noise {noise})");
+                assert!(verdict(&at_level(&through, peak, noise), &what, false), "{what}");
+            }
+        }
+        // the edge of "does not rise": a voice low-passed at 1.2 kHz, its consonants 50 dB below its vowels, as a wall's;
+        // over a floor at -84 dBFS they still rise 4.8 dB above it — heard, not through a wall; over -72, 0.8 dB — a wall
+        let deep = heard_in_a_room(9.0, 0.3, Some(1200.0));
+        for (floor, wall) in [(-84.0, false), (-72.0, true)] {
+            let h = gate.hear(&at_level(&deep, -24.0, floor));
+            let (high, tilt) = (gate.last_bands.1, gate.last_bands.2);
+            assert!(tilt <= MUFFLED_TILT_DB && h.muffled == wall, "low-passed over {floor} dBFS: {high} {tilt} {h:?}");
+        }
+    }
+
+    /// Real speech whose consonants barely rise above the floor — the 22nd critic's far rooms, its far, dark and quiet
+    /// speech, hiss, and its far "Thanks, Mom." under a level change and shelves; the far microphones, hiss and noise of
+    /// the round-22 harness — at its level and under high shelves of +-1.5 and +-3 dB at 2 kHz and tilts of +-3 dB, as
+    /// the gate measured it (tests-data/fala-longe-com-equalizador.tsv, the measures nearest the threshold, round 23):
+    /// never muffled; and where its consonants do not rise, at least 3 dB from the tilt's threshold — the margin, where
+    /// the rule is the base's (in round 22 the threshold sat 0.1 dB from such a piece, and a 1.5 dB shelf crossed it).
+    #[test]
+    fn far_speech_under_an_equaliser_is_never_muffled_and_keeps_a_margin() {
+        let mut n = 0;
+        for line in include_str!("../tests-data/fala-longe-com-equalizador.tsv").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let (rise, tilt): (f32, f32) = (f[2].parse().unwrap(), f[3].parse().unwrap());
+            assert!(!muffled(rise, tilt), "muffled: {line}");
+            if rise < MUFFLED_RISE_DB {
+                assert!(tilt >= MUFFLED_TILT_DB + 3.0, "less than 3 dB from the threshold: {line}");
+            }
+            n += 1;
+        }
+        assert!(n >= 1000, "{n}");
+    }
+
+    /// The tilt never jumps when the detector's sureness of a step moves a little — a step at 0.49 or at 0.51 is the same
+    /// step, and an equaliser moves the detector that much: each step counts as much as the detector is sure, never
+    /// all or nothing at 0.5 (round 23: the plain mean over the speech steps went up to 2.6 dB the wrong way under a
+    /// shelf, the median of each step's tilt 2 dB). Dark steps (300 Hz) it is sure of, bright ones (3 kHz) it is not.
+    #[test]
+    fn the_tilt_never_jumps_with_the_detectors_sureness() {
+        const N: usize = cast_vad::FRAME;
+        let tone = |hz: f32, k: usize| (0..N).map(move |i| (std::f32::consts::TAU * hz * (k * N + i) as f32 / cast_vad::RATE as f32).sin() * 0.3);
+        let mono: Vec<f32> = (0..60).flat_map(|k| tone(if k % 3 == 2 { 3000.0 } else { 300.0 }, k)).collect();
+        let tilt = |unsure: f32| {
+            let p: Vec<f32> = (0..60).map(|k| if k % 3 == 2 { unsure } else { 0.9 }).collect();
+            band_rises(&mono, &p).2
+        };
+        for (a, b) in [(0.49, 0.51), (0.64, 0.66)] {
+            let (low, high) = (tilt(a), tilt(b));
+            assert!((high - low).abs() < 1.0 && high >= low, "sureness {a} → {b}: the tilt {low:.2} → {high:.2}");
+        }
+    }
+
+    /// The tilt counts no step the detector heard no speech in — under 0.35, where its own speech ends: room noise there
+    /// (a fan, a hum, hiss) would make real speech look darker or brighter than it is — and counts every step it is
+    /// sure of (from 0.65) the same: only the steps in between are weighed (round 24: weighed by the sureness itself,
+    /// the dark noise of a far room at 0.2 counted a fifth). Bright steps (3 kHz), dark ones (300 Hz).
+    #[test]
+    fn the_tilt_counts_only_the_steps_heard_as_speech() {
+        const N: usize = cast_vad::FRAME;
+        let tone = |hz: f32, k: usize| (0..N).map(move |i| (std::f32::consts::TAU * hz * (k * N + i) as f32 / cast_vad::RATE as f32).sin() * 0.3);
+        let mono: Vec<f32> = (0..60).flat_map(|k| tone(if k % 3 == 2 { 3000.0 } else { 300.0 }, k)).collect();
+        let tilt = |bright: f32, dark: f32| {
+            let p: Vec<f32> = (0..60).map(|k| if k % 3 == 2 { bright } else { dark }).collect();
+            band_rises(&mono, &p).2
+        };
+        // the dark steps not speech: as if they were not there, at any sureness under 0.35
+        let none = tilt(0.9, 0.0);
+        for dark in [0.1, 0.2, 0.34] {
+            assert_eq!(tilt(0.9, dark), none, "dark steps at {dark}");
+        }
+        // every step sure: the same, at 0.65 or 1
+        let both = tilt(0.95, 0.95);
+        for (bright, dark) in [(0.7, 0.95), (0.95, 0.66), (0.66, 1.0)] {
+            assert_eq!(tilt(bright, dark), both, "bright at {bright}, dark at {dark}");
+        }
+    }
+
+    /// `pcm` (48 kHz stereo) through a one-pole high shelf at `hz`: `db` above it, 0 below.
+    fn shelved(pcm: &[f32], hz: f32, db: f32) -> Vec<f32> {
+        let a = (-std::f32::consts::TAU * hz / 48000.0).exp();
+        let g = 10f32.powf(db / 20.0) - 1.0;
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        pcm.chunks(2)
+            .flat_map(|f| {
+                l = (1.0 - a) * f[0] + a * l;
+                r = (1.0 - a) * f[1] + a * r;
+                [f[0] + g * (f[0] - l), f[1] + g * (f[1] - r)]
+            })
+            .collect()
+    }
+
+    /// `pcm` with `other` added `db` below it (by their loudness).
+    fn under(pcm: &[f32], other: &[f32], db: f32) -> Vec<f32> {
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let k = rms(pcm) / 10f32.powf(db / 20.0) / rms(other);
+        pcm.iter().zip(other).map(|(a, b)| a + b * k).collect()
+    }
+
+    /// Noise of 4 s (stereo): white, or pink (Paul Kellet's filter).
+    fn noise(seed: u64, pink: bool) -> Vec<f32> {
+        let mut seed = seed;
+        let (mut b0, mut b1, mut b2) = (0f32, 0f32, 0f32);
+        (0..RATE * PIECE_S)
+            .flat_map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let w = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
+                b0 = 0.99765 * b0 + w * 0.0990460;
+                b1 = 0.96300 * b1 + w * 0.2965164;
+                b2 = 0.57000 * b2 + w * 1.0526913;
+                let v = if pink { (b0 + b1 + b2 + w * 0.1848) * 0.2 } else { w * 0.3 };
+                [v, v]
+            })
+            .collect()
+    }
+
+    /// A chord whose loudness swells and fades (`swell` Hz; a tremolo when fast), its pitch held on its notes.
+    fn chord(swell: f32, amp: f32) -> Vec<f32> {
+        let tau = std::f32::consts::TAU;
+        (0..RATE * PIECE_S)
+            .flat_map(|i| {
+                let t = i as f32 / RATE as f32;
+                let env = (0.5 + 0.5 * (t * swell * tau).sin()).powi(2);
+                let v = ((t * 262.0 * tau).sin() + (t * 330.0 * tau).sin() + (t * 392.0 * tau).sin()) * amp * env;
+                [v, v]
+            })
+            .collect()
+    }
+
+    /// Only speech goes to the model: silence, a tone, a hum never do; real speech does, and the detector is sure.
+    #[test]
+    fn only_speech_goes_to_the_model() {
+        assert_eq!(hears(&vec![0.0; RATE * CHANNELS * PIECE_S]), Hearing::default());
+        assert!(!hears(&tone(220.0, 0.3)).is_speech(), "a steady tone (it became \"Obrigado.\")");
+        assert!(!hears(&tone(50.0, 0.003)).is_speech(), "a hum");
+        let h = hears(&speech());
+        assert!(h.is_speech() && h.is_sure(), "real speech: {h:?}");
+        assert!(h.speech_ms >= 2000 && h.voice_ms >= h.speech_ms, "about 2,2 s of it: {h:?}");
         let asked = std::cell::Cell::new(0);
         let r = process_piece(
             &tone(220.0, 0.3),
-            Some(S),
-            || None,
+            hears(&tone(220.0, 0.3)),
+            None,
+            "pt",
             |_| {
                 asked.set(asked.get() + 1);
-                Ok((Some("x".into()), Duration::ZERO))
+                Ok((Some("x".into()), Duration::ZERO, None))
             },
             false,
         );
         assert!(r.is_none() && asked.get() == 0, "never asked");
+        // the gate's own buffers: one gate hears piece after piece, each afresh
+        let mut gate = Gate::new().unwrap();
+        assert_eq!(gate.hear(&speech()), h);
+        assert!(!gate.hear(&tone(220.0, 0.3)).is_speech());
+        assert_eq!(gate.hear(&speech()), h);
     }
 
-    /// Music and steady sounds never go to the model; what the model makes up out of noise is never a caption.
+    /// Speech, certainty and voice from the detector's probabilities: speech from 0,5 for 250 ms (the silero-vad
+    /// package's defaults), certainty from 0,95 for 250 ms, voice every step from 0,3.
     #[test]
-    fn music_and_made_up_words_are_not_captions() {
-        // a chord whose loudness swells and fades slowly (its pitch held on its notes)
-        let chord: Vec<f32> = (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                let env = 0.6 + 0.4 * (t * 0.7 * std::f32::consts::TAU).sin();
-                let v = ((t * 262.0 * std::f32::consts::TAU).sin()
-                    + (t * 330.0 * std::f32::consts::TAU).sin()
-                    + (t * 392.0 * std::f32::consts::TAU).sin())
-                    * 0.1
-                    * env;
-                [v, v]
-            })
-            .collect();
-        assert!(!is_speech_like(&chord), "music");
-        assert!(is_speech_like(&syllables()));
-        for t in ["Obrigado.", "O, o, o, o.", "Thank you.", "Thanks for watching!"] {
-            assert!(text_of(&json!({"texto": t}).to_string()).is_none(), "{t}");
+    fn the_detectors_probabilities_make_the_hearing() {
+        let steps = |p: f32, n: usize| vec![p; n];
+        let h = Hearing::of(&steps(0.6, 10));
+        assert_eq!(h, Hearing { speech_ms: 320, sure_ms: 0, voice_ms: 320, boosted: false, muffled: false });
+        assert!(h.is_speech() && !h.is_sure());
+        assert!(!Hearing::of(&steps(0.6, 7)).is_speech(), "224 ms: too short");
+        assert_eq!(
+            Hearing::of(&steps(0.45, 20)),
+            Hearing { speech_ms: 0, sure_ms: 0, voice_ms: 640, boosted: false, muffled: false },
+            "under 0,5: a voice, not speech"
+        );
+        assert_eq!(Hearing::of(&steps(0.96, 8)), Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256, boosted: false, muffled: false });
+        assert!(Hearing::of(&steps(0.96, 8)).is_sure());
+        assert_eq!(Hearing::of(&steps(0.94, 20)).sure_ms, 0, "under 0,95: not sure");
+        assert_eq!(Hearing::of(&steps(0.29, 20)).voice_ms, 0);
+        assert_eq!(Hearing::of(&steps(0.3, 20)).voice_ms, 640);
+        // a voice that dips in a big room: from its first step to its last
+        let mut dips = steps(0.1, 30);
+        dips[3] = 0.9;
+        dips[14] = 0.35;
+        assert_eq!(Hearing::of(&dips).voice_ms, 12 * 32);
+    }
+
+    /// A silent piece (a muted microphone) is not even given to the detector; one channel of speech is speech.
+    #[test]
+    fn silence_skips_the_detector_and_one_channel_is_heard() {
+        let mut gate = Gate::new().unwrap();
+        assert_eq!(gate.hear(&vec![0.0; RATE * CHANNELS * PIECE_S]), Hearing::default());
+        let faint: Vec<f32> = speech().iter().map(|x| x * 1e-4).collect();
+        assert_eq!(gate.hear(&faint), Hearing::default(), "-80 dB: silence");
+        assert_eq!(gate.runs, 0, "the detector never ran");
+        assert!(gate.hear(&speech()).is_speech());
+        assert_eq!(gate.runs, 1);
+        // a microphone on the right channel only: the left one is silent
+        let right: Vec<f32> = speech().as_chunks::<2>().0.iter().flat_map(|c| [0.0, c[1]]).collect();
+        let h = gate.hear(&right);
+        assert!(h.is_speech() && h.is_sure(), "{h:?}");
+    }
+
+    /// Answers in another language than the one picked are seen; four of the last eight whose language is clear make
+    /// the warning.
+    #[test]
+    fn answers_that_keep_switching_languages_are_told() {
+        assert_eq!(language_of("Para morrer assim, é uma vergonha, você não acha?"), Some("pt"));
+        assert_eq!(language_of("To die this way, such a shame, and it is not fair."), Some("en"));
+        assert_eq!(language_of("Okay."), None);
+        assert_eq!(language_of("Thank you."), None, "a stock phrase alone is not clear");
+        let mut s = Switching::default();
+        assert!(!s.see(Some("en"), "pt") && !s.see(None, "pt") && !s.see(Some("pt"), "pt") && !s.see(Some("en"), "pt"));
+        assert!(!s.see(Some("en"), "pt"), "3 of the last 4: not yet");
+        assert!(s.see(Some("en"), "pt"), "4 of the last 8");
+        for _ in 0..3 {
+            assert!(s.see(Some("pt"), "pt"), "still 4 of the last 8");
         }
-        assert_eq!(text_of(&json!({"texto": "Obrigado a todos que vieram hoje"}).to_string()).as_deref(), Some("Obrigado a todos que vieram hoje"));
+        assert!(!s.see(Some("pt"), "pt"), "the old ones went out of the window");
+        // the piece's first answer, through process_piece
+        let mut answers = ["Para morrer assim, é uma vergonha, você não acha?", "To die this way, such a shame, and it is not fair."].into_iter();
+        let unclear = Hearing { boosted: true, ..SURE };
+        let h = process_piece(&speech(), unclear, None, "pt", |_| Ok((answers.next().map(str::to_string), Duration::ZERO, None)), false).unwrap();
+        assert_eq!((h.text, h.answered_in), (None, Some("pt")));
+        // a short answer says too little of its language for the warning: "It's out, show." for "Tchau, tchau." four
+        // times in a row never makes it
+        assert_eq!(language_of("It's out, show, show."), Some("en"));
+        assert_eq!(answer_language("It's out, show."), None);
+        let mut s = Switching::default();
+        for _ in 0..8 {
+            let mut answers = ["It's out, show.", "Tchau, tchau."].into_iter();
+            let h = process_piece(&speech(), unclear, None, "pt", |_| Ok((answers.next().map(str::to_string), Duration::ZERO, None)), false).unwrap();
+            assert!(!s.see(h.answered_in, "pt"), "short mishearings never make the warning");
+        }
+        assert_eq!(answer_language("To die this way."), Some("en"), "four words or more count");
     }
 
-    /// Music whose loudness goes up and down as fast as syllables (a tremolo, two notes beating) is not speech: its pitch
-    /// sits on its notes. Speech with a dropout (a moment of silence) is still speech.
+    /// A model that says how sure it was: an answer it was not sure of (under MIN_CONFIDENCE), or one that ran on, is no
+    /// caption; one that does not say is judged as before.
     #[test]
-    fn a_tremolo_or_a_beat_is_not_speech() {
-        let tau = std::f32::consts::TAU;
-        let chord = |am: f32| -> Vec<f32> {
-            (0..RATE * PIECE_S)
-                .flat_map(|i| {
-                    let t = i as f32 / RATE as f32;
-                    let env = (0.5 + 0.5 * (t * am * tau).sin()).powi(2);
-                    let v = ((t * 262.0 * tau).sin() + (t * 330.0 * tau).sin() + (t * 392.0 * tau).sin()) * 0.1 * env;
-                    [v, v]
-                })
+    fn an_answer_the_model_is_not_sure_of_is_no_caption_of_an_unclear_piece() {
+        assert_eq!(confidence_of(r#"{"texto":"oi","confianca":0.82}"#), Some(Sure { mean: 0.82, least: None, cut: false }));
+        assert_eq!(
+            confidence_of(r#"{"tipo":"transcricao","texto":"oi","confianca":0.9,"logprob_medio":-0.1,"prob_minima":0.4,"tokens":3,"cortada":true}"#),
+            Some(Sure { mean: 0.9, least: Some(0.4), cut: true })
+        );
+        assert!((confidence_of(r#"{"texto":"oi","logprob_medio":-1.5}"#).unwrap().mean - (-1.5f32).exp()).abs() < 1e-6);
+        assert_eq!(confidence_of(r#"{"texto":"oi"}"#), None, "an older kalango-agente");
+        assert_eq!(confidence_of(r#"{"texto":"oi","confianca":"alta"}"#), None);
+        assert_eq!(confidence_of(r#"{"texto":"oi","confianca":3}"#), None, "not a probability");
+        assert_eq!(confidence_of(r#"{"texto":"oi","logprob_medio":0.5}"#), None);
+        let unclear = Hearing { boosted: true, ..SURE };
+        let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false, muffled: false };
+        let sure = |mean: f32| Some(Sure { mean, ..Sure::default() });
+        let says = |c: Option<Sure>, h: Hearing| {
+            caption_of(&speech(), h, "pt", |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c))).unwrap().0
+        };
+        assert_eq!(says(sure(0.2), unclear), None, "unsure, of an unclear piece");
+        assert_eq!(says(sure(0.55), clear), None, "unsure, of a clear one too");
+        assert!(says(sure(0.99), unclear).is_some() && says(sure(0.65), clear).is_some() && says(None, unclear).is_some());
+        let ran_on = Some(Sure { mean: 0.99, least: None, cut: true });
+        assert_eq!((says(ran_on, clear), says(ran_on, unclear)), (None, None), "it ran on: never a caption");
+        // unsure the second time: no agreement
+        let mut c = [sure(0.99), sure(0.1)].into_iter();
+        let r =
+            caption_of(&speech(), unclear, "pt", |_| Ok((Some("O nosso foco é a justiça e a paz".to_string()), Duration::ZERO, c.next().flatten())))
+                .unwrap();
+        assert_eq!(r.0, None);
+    }
+
+    /// The fields are taken from a kalango-agente that says it has them: its file's mark, or its `capacidades` (asked only
+    /// of one with the mark for that command; never of one without: the word would go to the general agent).
+    #[test]
+    fn only_a_kalango_agente_that_says_so_is_read_for_its_confidence() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-sure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let agent = |name: &str, body: &str| {
+            let p = dir.join(name);
+            cast_core::fork::write_program(&p, format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", log.display())).unwrap();
+            p
+        };
+        let marked = agent("marcado", "# kalango-agente:transcrever:confianca");
+        let asks = agent("pergunta", "# kalango-agente:comando:capacidades\necho '{\"tipo\":\"capacidades\",\"protocolos\":{\"transcrever\":2}}'");
+        let spanish = agent(
+            "espanhol",
+            "# kalango-agente:comando:capacidades\necho '{\"tipo\":\"capacidades\",\"protocolos\":{\"transcrever\":3},\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]}'",
+        );
+        let old = agent("antigo", "# kalango-agente:comando:capacidades\necho '{\"tipo\":\"capacidades\",\"protocolos\":{\"transcrever\":1}}'");
+        let plain = agent("publicado", "echo 'general agent'");
+        assert!(says_how_sure(&marked), "the mark");
+        assert!(transcribes_in(&marked, "pt") && transcribes_in(&marked, "en") && !transcribes_in(&marked, "es"), "no list: pt and en");
+        assert!(says_how_sure(&asks), "its capabilities");
+        assert!(!transcribes_in(&asks, "es"), "an agent that does not list Spanish asks for English in es_ES");
+        assert!(transcribes_in(&spanish, "es") && transcribes_in(&spanish, "pt") && says_how_sure(&spanish), "it lists Spanish");
+        assert!(!says_how_sure(&old), "protocol 1");
+        assert!(!says_how_sure(&plain), "no mark");
+        let asked = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(asked.lines().collect::<Vec<_>>(), ["--json capacidades"; 3], "only the three with the command were asked, once each");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A different first answer stands only when the other one says next to nothing: every form of a second answer
+    /// beside "Eu digo a todos." (4 words, 0.906), through a wall. Says nothing — the first stands: none, a hesitation,
+    /// a translation, one or two other words. Says something — no caption: a stock phrase in any form, alone too
+    /// ("Obrigado.", "Muito obrigado!", "Thank you.", "Obrigado, mãe.", "Valeu, irmão.", "Thanks, Mom.", "Gracias,
+    /// hermano.", "Obrigada a todos.", "Ah, obrigado."; round 24: alone it beat a made-up first answer three times in
+    /// the recorded corpora, and an invention of the model's in a later cut once), several other words. ("A lot of
+    /// thanks." / "Oh, thanks." is a caption — as in the base — by agreement, not by this: "ohthanks" is found in
+    /// "alotofthanks" at 87%.)
+    #[test]
+    fn a_second_answer_that_says_something_never_rescues_another() {
+        let wall = Hearing { speech_ms: 1312, sure_ms: 384, voice_ms: 1344, boosted: true, muffled: true };
+        let answers = |a: &'static str, b: &'static str| {
+            let mut it = [(a, 0.906), (b, 0.9)].into_iter();
+            move |_: &[f32]| {
+                let (t, m) = it.next().unwrap_or(("", 0.4));
+                Ok((Some(t.to_string()).filter(|t| !t.is_empty()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+            }
+        };
+        let first = "Eu digo a todos.";
+        for little in ["", "Hmm.", "Uh, um.", "Agora.", "Meus amigos.", "I tell everyone here."] {
+            let r = caption_of(&speech(), wall, "pt", answers(first, little)).unwrap();
+            assert_eq!(r.0.as_deref(), Some(first), "says nothing: {little:?}");
+        }
+        for something in [
+            "Obrigado.",
+            "Muito obrigado!",
+            "Obrigadão.",
+            "Thank you.",
+            // an English stock phrase beside a Portuguese first answer says something too: never a translation
+            "Thank you so much.",
+            "Thank you very much!",
+            "Thanks for watching!",
+            "Thank you for watching.",
+            "Oh, thank you.",
+            "Thank you, everyone.",
+            "Thank you. Thank you.",
+            "Obrigado, obrigado.",
+            "Obrigado, mãe.",
+            "Valeu, irmão.",
+            "Thanks, Mom.",
+            "Gracias, hermano.",
+            "Obrigada a todos.",
+            "Ah, obrigado.",
+            "Tchau, tchau, gente.",
+            "O cachorro está dormindo.",
+        ] {
+            let r = caption_of(&speech(), wall, "pt", answers(first, something)).unwrap();
+            assert_eq!(r.0, None, "says something: {something:?}");
+        }
+        // the same beside a Spanish first answer
+        for something in ["Gracias.", "Muchísimas gracias.", "Thank you so much.", "Thanks for watching!", "Oh, thank you.", "Thank you. Thank you."]
+        {
+            let r = caption_of(&speech(), wall, "es", answers("Yo les digo a todos.", something)).unwrap();
+            assert_eq!(r.0, None, "says something beside Spanish: {something:?}");
+        }
+        let r = caption_of(&speech(), wall, "es", answers("Yo les digo a todos.", "I tell everyone here.")).unwrap();
+        assert_eq!(r.0.as_deref(), Some("Yo les digo a todos."), "a translation says nothing");
+        // a tag or a credit says nothing, through a wall or heard surely (brought up from quiet, so asked twice)
+        let surely = Hearing { speech_ms: 2400, sure_ms: 2300, voice_ms: 2400, boosted: true, muffled: false };
+        for heard in [wall, surely] {
+            for tag in ["[Música]", "Música.", "Legendas pela comunidade Amara.org", "Legendas pela comunidade Amara.org."] {
+                let r = caption_of(&speech(), heard, "pt", answers(first, tag)).unwrap();
+                assert_eq!(r.0.as_deref(), Some(first), "a tag says nothing: {tag:?} ({heard:?})");
+            }
+        }
+    }
+
+    /// An answer that leans to no language ("Barcelona, Madrid, Lisboa.") is not heard in the language asked: with a
+    /// translation beside it, nothing is mixed and no third try is asked.
+    #[test]
+    fn a_neutral_answer_is_not_heard_in_the_language_asked() {
+        let unclear = Hearing { boosted: true, ..SURE };
+        let neutral = "Barcelona, Madrid, Lisboa.";
+        assert_eq!(leaning(neutral, "es"), 0.0);
+        let calls = std::cell::Cell::new(0);
+        let mut answers = [neutral, "The match was suspended because of the rain."].into_iter();
+        caption_of(&speech(), unclear, "es", |_| {
+            calls.set(calls.get() + 1);
+            Ok((answers.next().map(str::to_string), Duration::ZERO, Some(Sure { mean: 0.9, least: None, cut: false })))
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2, "no third try");
+    }
+
+    /// `capacidades` is asked within [`CAPABILITIES_WITHIN`], and never more: one that writes "· " on its error output
+    /// (a model starting) is still given up on at 10 s, not the 150 s a piece of speech gets while the model loads.
+    #[test]
+    fn capabilities_never_get_the_time_of_a_model_starting() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-caps-cold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agente");
+        cast_core::fork::write_program(&bin, "#!/bin/sh\n# kalango-agente:comando:capacidades\necho '· starting the voice model…' >&2\nsleep 30\n")
+            .unwrap();
+        let t0 = Instant::now();
+        let caps = agent_captions_at(&bin, t0);
+        let took = t0.elapsed();
+        assert!(took >= CAPABILITIES_WITHIN && took < CAPABILITIES_WITHIN + Duration::from_secs(3), "{took:?}");
+        assert!(!caps.languages.iter().any(|l| l == "es"), "not answered: what the marks say");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The limit is the limit, however the program ends: one that answers and exits leaving a child holding its output
+    /// (a model it started) is read and done within a moment of its end (it was 30 s); one killed at the limit too; and
+    /// one that writes on and on is read no further than 64 KiB.
+    #[test]
+    fn a_program_is_never_waited_for_past_its_end() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-pipes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let leaves = dir.join("deixa");
+        cast_core::fork::write_program(&leaves, "#!/bin/sh\necho '{\"ok\":true}'\necho '· done' >&2\nsleep 30 &\nexit 0\n").unwrap();
+        let t0 = Instant::now();
+        let (ok, out, err) = run_within(std::process::Command::new(&leaves).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "answered and gone: {:?}", t0.elapsed());
+        assert!(ok && String::from_utf8_lossy(&out).contains("\"ok\":true") && String::from_utf8_lossy(&err).contains("done"));
+        let hangs = dir.join("trava");
+        cast_core::fork::write_program(&hangs, "#!/bin/sh\nsleep 30\n").unwrap();
+        let t0 = Instant::now();
+        assert!(run_within(std::process::Command::new(&hangs).stdin(std::process::Stdio::null()), Duration::from_secs(1)).is_err());
+        assert!(t0.elapsed() < Duration::from_secs(2), "killed at its limit: {:?}", t0.elapsed());
+        // what is still written in the pipes just after the end, within the grace, is read
+        let late = dir.join("tarde");
+        cast_core::fork::write_program(&late, "#!/bin/sh\necho first\n(sleep 0.05; echo late) &\nexit 0\n").unwrap();
+        let (_, out, _) = run_within(std::process::Command::new(&late).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("late"), "{}", String::from_utf8_lossy(&out));
+        // the grace counts from the end, not the start: a program that runs 0.4 s, whose child writes 50 ms after it
+        // ended, is read to that line too
+        let later = dir.join("mais-tarde");
+        cast_core::fork::write_program(&later, "#!/bin/sh\necho first\n(sleep 0.45; echo late) &\nsleep 0.4\nexit 0\n").unwrap();
+        let (_, out, _) = run_within(std::process::Command::new(&later).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("late"), "after a 0.4 s run: {}", String::from_utf8_lossy(&out));
+        let floods = dir.join("enche");
+        cast_core::fork::write_program(&floods, "#!/bin/sh\nhead -c 2000000 /dev/zero\n").unwrap();
+        let (_, out, _) = run_within(std::process::Command::new(&floods).stdin(std::process::Stdio::null()), Duration::from_secs(10)).unwrap();
+        assert_eq!(out.len(), 64 << 10, "read no further than 64 KiB, and never blocked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kalango-agente file that changed, whose `capacidades` does not answer in time, keeps what that path last
+    /// answered (Spanish, here) — a timeout is not "no Spanish" — and is asked again later; when it answers, its
+    /// answer counts (no Spanish).
+    #[test]
+    fn a_timeout_keeps_what_the_agent_last_answered() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-caps-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agente");
+        let answers = |languages: &str| {
+            format!(
+                "#!/bin/sh\n# kalango-agente:comando:capacidades\necho '{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}},\"transcrever_idiomas\":[{languages}]}}'\n"
+            )
+        };
+        cast_core::fork::write_program(&bin, answers("\"pt\",\"en\",\"es\"")).unwrap();
+        let t0 = Instant::now();
+        assert!(agent_captions_at(&bin, t0).languages.iter().any(|l| l == "es"));
+        // swapped for one whose `capacidades` hangs past CAPABILITIES_WITHIN (a new file: another inode)
+        let hangs = dir.join("trava");
+        cast_core::fork::write_program(&hangs, "#!/bin/sh\n# kalango-agente:comando:capacidades\nsleep 15\n").unwrap();
+        std::fs::rename(&hangs, &bin).unwrap();
+        // the worker's read at once, before anything about the new file is known (its ask has only just begun on a
+        // thread of its own): what the path last answered — Spanish — not what the file's marks say
+        let at_once = Instant::now();
+        assert!(agent_captions_now(&bin).languages.iter().any(|l| l == "es"), "the worker's read right after the swap");
+        assert!(at_once.elapsed() < Duration::from_millis(500), "and at once");
+        let asked = Instant::now();
+        let now = agent_captions_at(&bin, t0);
+        let took = asked.elapsed();
+        assert!(took >= CAPABILITIES_WITHIN, "it was asked, and timed out");
+        assert!(
+            took < CAPABILITIES_WITHIN + Duration::from_secs(2),
+            "and the limit is the limit: {took:?} (the shell's `sleep` holds the pipes 15 s)"
+        );
+        assert!(now.languages.iter().any(|l| l == "es"), "the timeout keeps what was last answered");
+        assert!(agent_captions_now(&bin).languages.iter().any(|l| l == "es"), "the worker's read too");
+        // replaced by one that answers without Spanish: once asked (a new file), its answer counts
+        let without = dir.join("sem");
+        cast_core::fork::write_program(&without, answers("\"pt\",\"en\"")).unwrap();
+        std::fs::rename(&without, &bin).unwrap();
+        assert!(!agent_captions_at(&bin, t0).languages.iter().any(|l| l == "es"), "a real answer: no Spanish");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The caption worker never waits for `capacidades`: with a kalango-agente that hangs on it, what the file's marks
+    /// say comes at once, `capacidades` is asked once on a thread of its own (a second look meanwhile does not ask
+    /// again), and an answer it gives later is used.
+    #[test]
+    fn the_worker_never_waits_for_capabilities() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-caps-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, asked) = (dir.join("agente"), dir.join("asked"));
+        // the first `capacidades` hangs 3 s and then answers (Spanish); the confidence mark is in the file
+        let body = format!(
+            "#!/bin/sh\n# kalango-agente:comando:capacidades\n# kalango-agente:transcrever:confianca\necho x >> '{a}'\nsleep 3\n\
+             echo '{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}},\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]}}'\n",
+            a = asked.display()
+        );
+        cast_core::fork::write_program(&bin, body).unwrap();
+        // (on a thread of the test's own: a call that waited, or locked up, fails here instead of hanging the tests)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let b = bin.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((agent_captions_now(&b), agent_captions_now(&b)));
+        });
+        let (first, second) = rx.recv_timeout(Duration::from_millis(1500)).expect("at once, never waiting for `capacidades`");
+        assert!(first.says_how_sure && second.says_how_sure, "the mark in the file");
+        assert!(!first.languages.iter().any(|l| l == "es"), "Spanish not yet known");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !agent_captions_now(&bin).languages.iter().any(|l| l == "es") {
+            assert!(Instant::now() < end, "the answer is used when it comes");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().count(), 1, "asked once, on a thread of its own");
+        // and through the worker's own path: a piece is transcribed at once while a new kalango-agente's `capacidades`
+        // hangs
+        let slow = dir.join("lento");
+        cast_core::fork::write_program(
+            &slow,
+            "#!/bin/sh\n# kalango-agente:comando:capacidades\n# kalango-agente:transcrever:confianca\n\
+             [ \"$2\" = capacidades ] && { sleep 5; exit 1; }\ncat > /dev/null\necho '{\"texto\":\"olá\",\"confianca\":0.9}'\n",
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (pieces, s2) = (dir.join("pieces"), slow.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(transcribe_declared(&pieces, &s2, &speech(), "pt"));
+        });
+        let (text, _, sure) = rx.recv_timeout(Duration::from_secs(3)).expect("the piece at once").unwrap();
+        assert_eq!((text.as_deref(), sure.map(|s| s.mean)), (Some("olá"), Some(0.9)), "its confidence by the mark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 20th critic's: Spanish picked stays picked across several looks while the kalango-agente has it; the
+    /// kalango-agente removed, the page goes back to Portuguese; a Spanish one back at the same path turns the button on
+    /// again, and the choice stays Portuguese until picked again.
+    #[test]
+    #[ignore = "needs a display"]
+    fn spanish_stays_picked_while_the_agent_has_it_and_falls_back_when_it_goes() {
+        use gtk::prelude::*;
+        crate::gtk_thread::on_gtk(|| {
+            let dir = std::env::temp_dir().join(format!("kalango-cast-spanish-stays-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let agent = |name: &str, languages: &str| {
+                let p = dir.join(name);
+                let caps = format!("{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}}{languages}}}");
+                cast_core::fork::write_program(&p, format!("#!/bin/sh\n# kalango-agente:comando:capacidades\necho '{caps}'\n")).unwrap();
+                p
+            };
+            let ctx = gtk::glib::MainContext::default();
+            let spin = |secs: f64| {
+                let t0 = Instant::now();
+                while t0.elapsed().as_secs_f64() < secs {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            fn find(w: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+                if w.widget_name() == name {
+                    return Some(w.clone());
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if let Some(f) = find(&x, name) {
+                        return Some(f);
+                    }
+                    c = x.next_sibling();
+                }
+                None
+            }
+            let before = std::env::var_os("KALANGO_AGENTE");
+            let bin = agent("com", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]");
+            // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
+            unsafe { std::env::set_var("KALANGO_AGENTE", &bin) };
+            let page = super::page();
+            spin(1.5);
+            let es = find(page.upcast_ref(), "es").expect("the Español button");
+            let pt = find(page.upcast_ref(), "pt").expect("the Português button");
+            assert!(es.is_sensitive(), "on");
+            es.downcast_ref::<gtk::Button>().unwrap().emit_clicked();
+            spin(4.5);
+            assert!(es.has_css_class("on") && !pt.has_css_class("on"), "Spanish stays picked across four looks while the agent has it");
+            assert!(es.is_sensitive());
+            // swapped for one whose `capacidades` hangs past its 10 s: a timeout is not "no Spanish" — still on, still
+            // picked (what the path last answered is kept)
+            let hangs = dir.join("trava");
+            cast_core::fork::write_program(&hangs, "#!/bin/sh\n# kalango-agente:comando:capacidades\nsleep 15\n").unwrap();
+            std::fs::rename(&hangs, &bin).unwrap();
+            spin(13.0);
+            assert!(es.is_sensitive() && es.has_css_class("on") && !pt.has_css_class("on"), "a timeout keeps Spanish on and picked");
+            // the kalango-agente removed: back to Portuguese
+            std::fs::remove_file(&bin).unwrap();
+            spin(2.5);
+            assert!(!es.is_sensitive(), "gone: off");
+            assert!(pt.has_css_class("on") && !es.has_css_class("on"), "gone: back to Portuguese");
+            // a Spanish one back at the same path: on again, the choice stays Portuguese
+            agent("com", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]");
+            spin(2.5);
+            assert!(es.is_sensitive(), "back: on again");
+            assert!(pt.has_css_class("on"), "the choice stays Portuguese until picked again");
+            drop(page);
+            // SAFETY: as above
+            unsafe {
+                match &before {
+                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
+                    None => std::env::remove_var("KALANGO_AGENTE"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// The page's "Español": off, with the reason shown, for a kalango-agente that does not say it transcribes in
+    /// Spanish; on for one that says so (the page looks at the one the app would use).
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the page is built)"]
+    fn the_spanish_choice_follows_the_kalango_agente() {
+        use gtk::prelude::*;
+        crate::gtk_thread::on_gtk(|| {
+            let dir = std::env::temp_dir().join(format!("kalango-cast-spanish-page-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let agent = |name: &str, languages: &str| {
+                let p = dir.join(name);
+                let caps = format!("{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}}{languages}}}");
+                cast_core::fork::write_program(&p, format!("#!/bin/sh\n# kalango-agente:comando:capacidades\necho '{caps}'\n")).unwrap();
+                p
+            };
+            let ctx = gtk::glib::MainContext::default();
+            let spin = |secs: f64| {
+                let t0 = Instant::now();
+                while t0.elapsed().as_secs_f64() < secs {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            fn find(w: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+                if w.widget_name() == name {
+                    return Some(w.clone());
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if let Some(f) = find(&x, name) {
+                        return Some(f);
+                    }
+                    c = x.next_sibling();
+                }
+                None
+            }
+            fn shown(w: &gtk::Widget, text: &str) -> bool {
+                if w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == text && l.is_visible()) {
+                    return true;
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if shown(&x, text) {
+                        return true;
+                    }
+                    c = x.next_sibling();
+                }
+                false
+            }
+            let before = std::env::var_os("KALANGO_AGENTE");
+            let why = tr("This kalango-agente does not transcribe in Spanish: update it.");
+            // `capacidades` that hangs: off at once and while it hangs (never clickable before it answered)
+            let hangs = dir.join("trava");
+            cast_core::fork::write_program(&hangs, "#!/bin/sh\n# kalango-agente:comando:capacidades\nsleep 30\n").unwrap();
+            // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
+            unsafe { std::env::set_var("KALANGO_AGENTE", &hangs) };
+            let page = super::page();
+            let es = find(page.upcast_ref(), "es").expect("the Español button");
+            assert!(!es.is_sensitive(), "off at once");
+            spin(2.0);
+            assert!(!es.is_sensitive(), "off while `capacidades` hangs");
+            drop(page);
+            // one without Spanish, updated in place to one with it: the page looks again and turns it on
+            let updated = agent("atualizado", ",\"transcrever_idiomas\":[\"pt\",\"en\"]");
+            // SAFETY: as above
+            unsafe { std::env::set_var("KALANGO_AGENTE", &updated) };
+            let page = super::page();
+            spin(1.5);
+            let es = find(page.upcast_ref(), "es").expect("the Español button");
+            assert!(!es.is_sensitive(), "off: it does not say Spanish");
+            std::thread::sleep(Duration::from_millis(1100));
+            agent("atualizado", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]");
+            spin(4.0);
+            assert!(es.is_sensitive(), "looked at again: on");
+            // Spanish picked, then the file swapped for one without Spanish — renamed over it with the same length and
+            // time, so only its inode tells it is another: the page looks again, turns it off and goes back to Portuguese
+            es.downcast_ref::<gtk::Button>().unwrap().emit_clicked();
+            assert!(es.has_css_class("on"));
+            let other = agent("trocado", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"xx\"]");
+            let meta = std::fs::metadata(&updated).unwrap();
+            assert_eq!(std::fs::metadata(&other).unwrap().len(), meta.len(), "the same length");
+            std::fs::File::options().write(true).open(&other).unwrap().set_modified(meta.modified().unwrap()).unwrap();
+            std::fs::rename(&other, &updated).unwrap();
+            spin(4.0);
+            assert!(!es.is_sensitive(), "swapped for one without Spanish: off");
+            assert!(!es.has_css_class("on"), "not picked");
+            let pt = find(page.upcast_ref(), "pt").expect("the Português button");
+            assert!(pt.has_css_class("on"), "back to Portuguese");
+            drop(page);
+            for (name, languages, on) in [
+                ("sem-espanhol", ",\"transcrever_idiomas\":[\"pt\",\"en\"]", false),
+                ("com-espanhol", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]", true),
+            ] {
+                let bin = agent(name, languages);
+                // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
+                unsafe { std::env::set_var("KALANGO_AGENTE", &bin) };
+                let page = super::page();
+                spin(2.0);
+                let es = find(page.upcast_ref(), "es").expect("the Español button");
+                assert_eq!(es.is_sensitive(), on, "{name}");
+                assert_eq!(shown(page.upcast_ref(), why), !on, "{name}: the reason is shown when it is off");
+                drop(page);
+                spin(0.2);
+            }
+            // SAFETY: as above
+            unsafe {
+                match &before {
+                    Some(v) => std::env::set_var("KALANGO_AGENTE", v),
+                    None => std::env::remove_var("KALANGO_AGENTE"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// `capacidades` that does not answer (here: it fails the first time) is asked again after its wait, twice as long
+    /// after each failure; an answer is kept for the file (asked once). Spanish and the confidence come as soon as it
+    /// answers, not when the file changes.
+    #[test]
+    fn capabilities_that_failed_are_asked_again_later() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-caps-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, count) = (dir.join("agente"), dir.join("asked"));
+        // fails while fewer than two lines were written before this one: the first two calls fail, then it answers
+        let body = format!(
+            "#!/bin/sh\n# kalango-agente:comando:capacidades\necho x >> '{c}'\n[ $(wc -l < '{c}') -le 2 ] && exit 1\n\
+             echo '{{\"tipo\":\"capacidades\",\"protocolos\":{{\"transcrever\":3}},\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]}}'\n",
+            c = count.display()
+        );
+        cast_core::fork::write_program(&bin, body).unwrap();
+        let asked = || std::fs::read_to_string(&count).map_or(0, |t| t.lines().count());
+        let t0 = Instant::now();
+        let es = |at: Instant| agent_captions_at(&bin, at).languages.iter().any(|l| l == "es");
+        assert!(!es(t0), "the first answer failed: what the marks say");
+        assert!(!es(t0 + Duration::from_secs(5)) && asked() == 1, "not asked again before its wait");
+        assert!(!es(t0 + CAPABILITIES_RETRY_FIRST) && asked() == 2, "asked again after 15 s: it failed again");
+        assert!(!es(t0 + CAPABILITIES_RETRY_FIRST * 2) && asked() == 2, "the next wait is twice as long");
+        assert!(es(t0 + CAPABILITIES_RETRY_FIRST * 3) && asked() == 3, "asked again: it answers, and Spanish is there");
+        assert!(agent_captions_at(&bin, t0 + CAPABILITIES_RETRY_FIRST * 3).says_how_sure);
+        assert!(es(t0 + Duration::from_secs(86_400)) && asked() == 3, "an answer is kept: never asked again");
+        // one that never answers: 15 s, then twice as long each time, and never more than 10 min between two asks
+        let never = dir.join("nunca");
+        cast_core::fork::write_program(
+            &never,
+            format!("#!/bin/sh\n# kalango-agente:comando:capacidades\necho x >> '{}'\nexit 1\n", dir.join("never").display()),
+        )
+        .unwrap();
+        let tries = || std::fs::read_to_string(dir.join("never")).map_or(0, |t| t.lines().count());
+        let (mut at, mut wait) = (t0, CAPABILITIES_RETRY_FIRST);
+        agent_captions_at(&never, at);
+        for n in 2..=10 {
+            agent_captions_at(&never, at + wait - Duration::from_secs(1));
+            assert_eq!(tries(), n - 1, "not before its wait ({wait:?})");
+            at += wait;
+            agent_captions_at(&never, at);
+            assert_eq!(tries(), n, "asked when its wait is over ({wait:?})");
+            wait = (wait * 2).min(CAPABILITIES_RETRY_MOST);
+        }
+        assert_eq!(wait, CAPABILITIES_RETRY_MOST, "the wait has reached its ceiling: 10 min");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Through the path the worker uses: an answer's confidence fields count only when the kalango-agente says it has
+    /// them; the same answer from one that does not say so is judged as before (no confidence).
+    #[test]
+    fn confidence_counts_only_from_a_kalango_agente_that_declares_it() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-declared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let answer = r#"{"tipo":"transcricao","texto":"O nosso foco é a justiça e a paz","confianca":0.31,"prob_minima":0.02,"cortada":false}"#;
+        let agent = |name: &str, mark: &str| {
+            let p = dir.join(name);
+            cast_core::fork::write_program(&p, format!("#!/bin/sh\n{mark}\ncat > /dev/null\necho '{answer}'\n")).unwrap();
+            p
+        };
+        let silent = agent("sem-marca", "");
+        let declared = agent("declara", "# kalango-agente:transcrever:confianca");
+        let pieces = dir.join("pieces");
+        let (text, _, sure) = transcribe_declared(&pieces, &silent, &speech(), "pt").unwrap();
+        assert_eq!((text.as_deref(), sure), (Some("O nosso foco é a justiça e a paz"), None), "not declared: ignored");
+        let (_, _, sure) = transcribe_declared(&pieces, &declared, &speech(), "pt").unwrap();
+        assert_eq!(sure, Some(Sure { mean: 0.31, least: Some(0.02), cut: false }), "declared: used");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every spelling or ending that counts for one language ([`SPELLINGS`]) is rare in the other two: over the 3 000
+    /// most common words of each (tests-data/palavras-comuns-pt-en-es.tsv), it fires on at most 0.5% of another one's,
+    /// counted plainly and weighted by how common each word is (its rank's inverse), and more often on its own
+    /// language's than on any other's. "ie" fired on 2.9% of the English words (friend, believe, cities) and 0.8% of the
+    /// Portuguese (cliente, ambiente); "ue" on 0.6% of English by weight (true, blue, value).
+    #[test]
+    fn every_spelling_is_rare_in_the_other_languages() {
+        let mut words: [Vec<&str>; 3] = Default::default();
+        for line in include_str!("../tests-data/palavras-comuns-pt-en-es.tsv").lines().filter(|l| !l.starts_with('#')) {
+            let (l, w) = line.split_once('\t').unwrap();
+            words[LANGUAGES.iter().position(|x| *x == l).unwrap()].push(w);
+        }
+        assert!(words.iter().all(|w| w.len() >= 3000), "{:?}", words.iter().map(Vec::len).collect::<Vec<_>>());
+        let mut wrong = Vec::new();
+        for (name, lang, has) in SPELLINGS {
+            let share = |l: usize| {
+                let ws = &words[l];
+                let plain = ws.iter().filter(|w| has(w)).count() as f64 / ws.len() as f64 * 100.0;
+                let all: f64 = (1..=ws.len()).map(|r| 1.0 / r as f64).sum();
+                let weighted = ws.iter().enumerate().filter(|(_, w)| has(w)).map(|(r, _)| 1.0 / (r + 1) as f64).sum::<f64>() / all * 100.0;
+                (plain, weighted)
+            };
+            let own = share(lang);
+            for other in (0..3).filter(|o| *o != lang) {
+                let (plain, weighted) = share(other);
+                if plain > 0.5 || weighted > 0.5 || plain >= own.0 {
+                    let some: Vec<&&str> = words[other].iter().filter(|w| has(w)).take(6).collect();
+                    wrong.push(format!("{name} ({}): {:.2}% / {:.2}% of {} {some:?}", LANGUAGES[lang], plain, weighted, LANGUAGES[other]));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Each piece of the language score on its own: a word two or three languages have counts for every one of them
+    /// ("dos" once counted only for Portuguese: "El teléfono sonó dos veces." was neutral), and each spelling or ending
+    /// of one language counts for that one (none of these words is in the lists: only the spelling tells).
+    #[test]
+    fn each_shared_word_and_each_spelling_counts_for_its_languages() {
+        let of = |t: &str| {
+            let s = language_scores(t);
+            LANGUAGES.iter().zip(s).filter(|(_, v)| *v > 0.0).map(|(l, _)| *l).collect::<Vec<_>>()
+        };
+        for (t, langs) in [
+            ("a", &["pt", "en", "es"][..]),
+            ("no", &["pt", "en", "es"]),
+            ("me", &["pt", "en", "es"]),
+            ("dos", &["pt", "es"]),
+            ("como", &["pt", "es"]),
+            ("para", &["pt", "es"]),
+            ("o", &["pt", "es"]),
+            ("todos", &["pt", "es"]),
+            ("da", &["pt", "es"]),
+            ("mas", &["pt"]),
+            ("e", &["pt"]),
+            ("as", &["pt", "en"]),
+            ("son", &["en", "es"]),
+            // Portuguese: the past, nh and lh, the gerund, ç ã õ ê ô à
+            ("comprei", &["pt"]),
+            ("chegou", &["pt"]),
+            ("comeu", &["pt"]),
+            ("vinho", &["pt"]),
+            ("olho", &["pt"]),
+            ("dormindo", &["pt"]),
+            ("coração", &["pt"]),
+            ("felicidade", &["pt"]),
+            ("possível", &["pt"]),
+            ("ninguém", &["pt"]),
+            // Spanish: -dad, -ía after a consonant, ñ, -ión, ll at the start, ¿ ¡ — not "ie"/"ue", which Portuguese
+            // and English have too
+            ("felicidad", &["es"]),
+            ("tenían", &["es"]),
+            ("saía", &[]),
+            ("caía", &[]),
+            ("leyendo", &[]),
+            ("cliente", &[]),
+            ("friend", &[]),
+            ("true", &[]),
+            ("niño", &["es"]),
+            ("canción", &["es"]),
+            ("llave", &["es"]),
+            ("¿ok?", &["es"]),
+            ("¡ok!", &["es"]),
+            // English: a consonant and y at the end, th, w, an apostrophe
+            ("happy", &["en"]),
+            ("bath", &["en"]),
+            ("window", &["en"]),
+            ("don't", &["en"]),
+            // nothing
+            ("ok", &[]),
+            ("you", &["en"]),
+        ] {
+            assert_eq!(of(t), langs, "{t}");
+        }
+    }
+
+    /// The same sentence in Portuguese, English and Spanish (tests-data/frases-pt-en-es.tsv: everyday sentences, and
+    /// answers the voice model gave asked for Spanish, often the second in English): each is told to be in its own
+    /// language, and each leans to its own against the others. "Mi hermana estudia medicina en una universidad de
+    /// Barcelona." / "My sister studies medicine at a university in Barcelona." used to be "not clear" both (two of
+    /// eighteen words needed), and the translation went unseen.
+    #[test]
+    fn a_language_is_told_by_its_small_words_and_spellings() {
+        // ours (everyday sentences, and pairs the model gave), the 18th critic's 56 short ones and the 19th critic's 50
+        // (many with "ie" and "ue" in Portuguese and English): each leans to its own language against both others, and
+        // is never told to be in another (a short one may be "not clear")
+        let data = [
+            include_str!("../tests-data/frases-pt-en-es.tsv"),
+            include_str!("../tests-data/frases-curtas-pt-en-es.tsv"),
+            include_str!("../tests-data/frases-ie-ue-pt-en-es.tsv"),
+        ]
+        .concat();
+        let (mut told, mut clear, mut wrong) = (0, 0, Vec::new());
+        for line in data.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let three: Vec<&str> = line.split('\t').collect();
+            assert_eq!(three.len(), 3, "{line}");
+            for (l, text) in LANGUAGES.iter().zip(&three).filter(|(_, t)| **t != "-") {
+                let said = language_of(text);
+                if said.is_some_and(|s| s != *l) || LANGUAGES.iter().filter(|o| *o != l).any(|o| leaning(text, l) <= 0.0 || leaning(text, o) >= 0.0) {
+                    wrong.push(format!("{l} {text} {:?} told {said:?}", language_scores(text)));
+                }
+                clear += usize::from(said.is_some());
+                told += 1;
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {told}:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(told >= 550 && clear * 10 >= told * 8, "{told} sentences, {clear} clear");
+        // and the 19th critic's sentences in one language, Portuguese and English full of "cliente", "ambiente",
+        // "friend", "true", "blue" (once 8 of 20 Portuguese ones were told Spanish): never told another language, never
+        // behind another ("Fique quieto, por favor." has no word only Portuguese has but "fique": even), and most lean
+        // to their own
+        let (mut n, mut even) = (0, Vec::new());
+        for line in include_str!("../tests-data/frases-ie-ue-pt-en.tsv").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let (l, text) = line.split_once('\t').unwrap();
+            assert!(language_of(text).is_none_or(|s| s == l), "{text}: told {:?}", language_of(text));
+            assert!(leaning(text, l) >= 0.0, "{text}: {:?}", language_scores(text));
+            n += 1;
+            if leaning(text, l) == 0.0 {
+                even.push(text);
+            }
+        }
+        assert!(n >= 56 && even.len() * 10 <= n, "{} of {n} even: {even:?}", even.len());
+        // a contraction is one word: "I'm coming." is two words, never a translation
+        assert_eq!(words_of("I'm coming."), ["i'm", "coming"]);
+        assert_eq!(words_of("Don't, they're 'here'."), ["don't", "they're", "here"]);
+        // what is not clear stays so: a single word, a stock phrase, a name
+        for t in ["Okay.", "Barcelona.", "Sim.", "Gracias.", "Show!", "Hmm."] {
+            assert_eq!(language_of(t), None, "{t}");
+        }
+        // and a translation is seen by the answers' leanings even where one alone is not clear
+        let unclear = Hearing { boosted: true, ..SURE };
+        let es = "Mi hermana estudia medicina en una universidad de Barcelona.";
+        let en = "My sister studies medicine at a university in Barcelona.";
+        let mut answers = [(es, 0.97), (en, 0.95), (es, 0.96)].into_iter();
+        let r = caption_of(&speech(), unclear, "es", |_| {
+            let (t, m) = answers.next().unwrap();
+            Ok((Some(t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+        })
+        .unwrap();
+        assert_eq!(r.0.as_deref(), Some(es), "the English one is a translation: the third try decides");
+        // one or two words are no translation: "Ya voy." / "a vos." agree as they did
+        let mut answers = [("Ya voy.", 0.93), ("a vos.", 0.81)].into_iter();
+        let r = caption_of(&speech(), unclear, "es", |_| {
+            let (t, m) = answers.next().unwrap_or(("", 0.4));
+            Ok(((!t.is_empty()).then(|| t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+        })
+        .unwrap();
+        assert_eq!(r.0.as_deref(), Some("Ya voy."));
+    }
+
+    /// The language asked for reaches the kalango-agente in every variable a locale is read from, LANGUAGE first (it
+    /// wins over LC_ALL in gettext's order, and a session's "LANGUAGE=pt_BR:en" used to); none is left from the
+    /// session's.
+    #[test]
+    fn the_language_asked_for_is_pinned_in_every_locale_variable() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-pinned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agente");
+        let body =
+            "cat > /dev/null\nprintf '{\"tipo\":\"transcricao\",\"texto\":\"%s %s %s %s\"}\\n' \"$LANGUAGE\" \"$LC_ALL\" \"$LC_MESSAGES\" \"$LANG\"";
+        cast_core::fork::write_program(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        for (language, locale) in [("es", "es_ES.UTF-8"), ("en", "en_US.UTF-8"), ("pt", "pt_BR.UTF-8")] {
+            let (text, _, _) = transcribe_in(&dir.join("pieces"), &bin, &speech(), language).unwrap();
+            assert_eq!(text.as_deref(), Some([locale; 4].join(" ").as_str()), "{language}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An answer in another language than the one asked for is a translation, not a second hearing: it never vetoes
+    /// the right one (LFM3-Audio, asked for Spanish, often gives the second cut in English: "El partido se suspendió por
+    /// la lluvia." / "The match was suspended because of the rain."). One more try on a later cut decides; when that
+    /// is a translation too, a confident answer in the language asked for stands.
+    #[test]
+    fn a_translated_answer_is_no_answer() {
+        let unclear = Hearing { boosted: true, ..SURE };
+        let piece = speech();
+        let es = "El partido se suspendió por la lluvia en el segundo tiempo.";
+        let en = "The match was suspended because of the rain in the second half.";
+        let cuts = std::cell::RefCell::new(Vec::new());
+        let run = |answers: Vec<(&'static str, f32)>| {
+            let calls = std::cell::Cell::new(0);
+            let mut it = answers.into_iter();
+            cuts.borrow_mut().clear();
+            let r = caption_of(&piece, unclear, "es", |p| {
+                calls.set(calls.get() + 1);
+                cuts.borrow_mut().push(piece.len() - p.len());
+                let (t, m) = it.next().unwrap_or(("", 0.9));
+                Ok(((!t.is_empty()).then(|| t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+            })
+            .unwrap()
+            .0;
+            (r, calls.get())
+        };
+        // the second in English, the third in Spanish and agreeing: the Spanish one
+        assert_eq!(run(vec![(es, 0.7), (en, 0.9), (es, 0.9)]), (Some(es.to_string()), 3));
+        // each try on its own cut: the whole piece, from 250 ms, from 500 ms
+        let ms = |n: usize| n / CHANNELS * 1000 / RATE;
+        assert_eq!(cuts.borrow().iter().map(|n| ms(*n)).collect::<Vec<_>>(), [0, 250, 500], "the third try on a later cut");
+        // second and third in English: the first, confident and long enough, stands
+        assert_eq!(run(vec![(es, 0.9), (en, 0.9), (en, 0.9)]), (Some(es.to_string()), 3));
+        // …but not one the model was not sure enough of
+        assert_eq!(run(vec![(es, 0.7), (en, 0.9), (en, 0.9)]).0, None);
+        // nor when the third says something else in Spanish: every other answer counts, not only the second
+        let other = "Los niños hicieron un castillo de arena enorme en la playa.";
+        assert_eq!(run(vec![(es, 0.9), (en, 0.9), (other, 0.9)]), (None, 3), "the third vetoes");
+        // the first a translation, the second and third agreeing in Spanish: the Spanish caption
+        assert_eq!(run(vec![(en, 0.9), (es, 0.9), (es, 0.9)]).0, Some(es.to_string()));
+        // two answers in Spanish that agree: no third try
+        assert_eq!(run(vec![(es, 0.9), (es, 0.9)]), (Some(es.to_string()), 2));
+        // two different things in Spanish: no caption (no third try: neither is a translation)
+        assert_eq!(run(vec![(es, 0.9), (other, 0.9)]), (None, 2));
+        // all in English with Spanish picked: what was spoken (no translation), compared as it is
+        assert_eq!(run(vec![(en, 0.9), (en, 0.9)]), (Some(en.to_string()), 2));
+        let en2 = "The children made a huge sandcastle on the beach.";
+        assert_eq!(run(vec![(en, 0.9), (en2, 0.9)]), (None, 2));
+    }
+
+    /// Every piece that is not clearly speech gets the second answer, a short one too (the edges of a recording, a
+    /// pause, the captions turned off): its later cut is a quarter of it in.
+    #[test]
+    fn a_short_unclear_piece_gets_its_second_answer_too() {
+        let unclear = Hearing { boosted: true, ..SURE };
+        let short = &speech()[..(RATE * CHANNELS * 6 / 10)];
+        let lens = std::cell::RefCell::new(Vec::new());
+        let mut answers = ["O nosso foco é a justiça e a paz", "Hoje vamos falar de outra coisa completamente"].into_iter();
+        let r = caption_of(short, unclear, "pt", |p| {
+            lens.borrow_mut().push(p.len());
+            Ok((answers.next().map(str::to_string), Duration::ZERO, None))
+        })
+        .unwrap();
+        assert_eq!(r.0, None, "they do not agree");
+        assert_eq!(lens.into_inner(), [short.len(), short.len() - short.len() / CHANNELS / 4 * CHANNELS]);
+    }
+
+    /// A failure is never an empty message: the last line that says something, or that it said nothing.
+    #[test]
+    fn a_failure_always_says_something() {
+        assert_eq!(failure_of(b"loading\nerro: o servidor caiu\n\n  \n"), "erro: o servidor caiu");
+        let silent = failure_of(b"");
+        assert!(!silent.is_empty() && silent == failure_of(b"\n \n"), "{silent}");
+    }
+
+    /// What the kalango-agente is started with: its standard descriptors only, whatever this process holds open without
+    /// close-on-exec.
+    #[test]
+    fn the_voice_model_inherits_no_descriptor() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        let marker = std::env::temp_dir().join(format!("kalango-cast-plantado-{}", std::process::id()));
+        std::fs::write(&marker, b"").unwrap();
+        let opened = std::fs::File::open(&marker).unwrap();
+        // SAFETY: dup of our own valid descriptor (without close-on-exec, as a library's might be)
+        let leaky = unsafe { OwnedFd::from_raw_fd(libc::dup(opened.as_raw_fd())) };
+        // (descriptor, what it points to): told by what it points to, never by its number
+        let list = |cmd: &mut std::process::Command| -> Vec<(String, String)> {
+            let out = cast_core::fork::output(cmd.args(["-c", "ls -l /proc/$$/fd"])).unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.split_once(" -> ").map(|(a, b)| (a.split_whitespace().last().unwrap_or("").to_string(), b.to_string())))
                 .collect()
         };
+        let to_marker = |fds: &[(String, String)]| fds.iter().any(|(_, to)| *to == marker.display().to_string());
+        let plain = list(&mut std::process::Command::new("/bin/sh"));
+        assert!(to_marker(&plain), "(without it, the child has it: {plain:?})");
+        let fds = list(closing_inherited(&mut std::process::Command::new("/bin/sh")));
+        assert!(!to_marker(&fds), "{fds:?}");
+        assert_eq!(fds.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["0", "1", "2"], "{fds:?}");
+        drop((leaky, opened));
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// A piece that is not clearly speech gets a second answer, 250 ms later, and its caption only if the two agree; a
+    /// clearly-spoken one is asked once.
+    #[test]
+    fn unclear_pieces_need_two_answers_that_agree() {
+        assert!(agreement("A memória de uma placa antiga", "memória de uma placa antiga guarda") > 0.8);
+        assert!(agreement("Okay, now click that background.", "This is a first of its kind.") < 0.5);
+        assert_eq!(agreement("", "algo"), 0.0);
+        // (the later cut lost the first words; or the model left a start out of the first answer)
+        assert!(agreement("Are you from Morocco too? No, I'm not. I'm from Costa Rica.", "No, I'm not. I'm from Costa Rica.") > 0.95);
+        assert_eq!(agreement("Okay.", "Okay, now click that background. Welcome, boys."), 0.0, "under half: not the same");
+        // the threshold, on answers the model gave (rounds 12 and 13): two tries at real speech agree; two inventions
+        // out of muffled speech or a TV through a wall, that share a start or a few words, do not
+        for (a, b) in [
+            ("Esse é o meu filho amado.", "Este é o meu filho amado."),
+            ("Ao amanhecer, no primeiro dia da semana, as mulheres", "Para amanhecer no primeiro dia da semana, as mulheres"),
+            ("Congratulations! You have received soul shots.", "Congratulations, you have received soul shots."),
+        ] {
+            assert!(agreement(a, b) >= AGREE, "{a} / {b}: {}", agreement(a, b));
+        }
+        for (a, b) in [
+            ("E vamos, então, aprova o pedido em favor dos senhores.", "E como eu aprovo, pido um favor do Senhor."),
+            ("Oh, I'm feeling, I can't even hear at the moment.", "Oh, I'm feeling, I can't even feel what's going on."),
+            ("De todos os homens, é possível, no favor de Deus.", "De todos os meus propósitos, em favor de Deus."),
+            ("Este é o meu filho.", "Este é o next video."),
+            ("This is the difference between the two.", "This is the position of the student."),
+        ] {
+            assert!(agreement(a, b) < AGREE, "{a} / {b}: {}", agreement(a, b));
+            assert!(!part_of(a, b) && !part_of(b, a));
+        }
+        // a partial first answer, a fuller second: it stands; a short stock answer inside a long one does not
+        assert!(part_of("You can build complex multi-step", "Zoom and human in the loop interrupts. You can build complex multi-stack"));
+        assert!(part_of("Daniel San. Google to", "Separately on craigsdotio. Daniel San. Google the"));
+        assert!(!part_of("Thank you.", "Thank you for watching, see you in the next video."));
+        assert!(!part_of("Zoom and human in the loop interrupts. You can build complex multi-stack", "You can build complex multi-step"));
+        let clear = Hearing { speech_ms: 4000, sure_ms: 3500, voice_ms: 4000, boosted: false, muffled: false };
+        let unclear = Hearing { boosted: true, ..clear };
+        assert!(clear.is_clearly_speech() && !unclear.is_clearly_speech() && !SURE.is_clearly_speech() && !UNSURE.is_clearly_speech());
+        let piece = speech();
+        let ask = |answers: Vec<&'static str>| {
+            let calls = std::cell::RefCell::new(Vec::new());
+            // (asked in the language of the answers: English ones in English)
+            let lang = if answers.iter().any(|a| language_of(a) == Some("en")) { "en" } else { "pt" };
+            let mut next = answers.into_iter();
+            let r = caption_of(&piece, unclear, lang, |p| {
+                calls.borrow_mut().push(p.len());
+                Ok((next.next().map(str::to_string), Duration::from_millis(10), None))
+            })
+            .unwrap();
+            (r, calls.into_inner())
+        };
+        let ((text, took, second), calls) = ask(vec!["O nosso foco é a justiça e a paz", "nosso foco é a justiça e a paz"]);
+        assert_eq!(text.as_deref(), Some("O nosso foco é a justiça e a paz"), "they agree");
+        assert_eq!((took, second.flatten().is_some()), (Duration::from_millis(20), true));
+        assert_eq!(calls, [piece.len(), piece.len() - RATE * CHANNELS / 4], "the second from 250 ms later");
+        let ((text, _, _), _) = ask(vec!["Okay, now click that background. Welcome, boys.", "Eu tenho a certeza de que vai dar certo"]);
+        assert_eq!(text, None, "they do not agree: made up");
+        let ((text, _, _), _) =
+            ask(vec!["You can build complex multi-step", "Zoom and human in the loop interrupts. You can build complex multi-stack"]);
+        assert_eq!(text.as_deref(), Some("You can build complex multi-step"), "part of the fuller second");
+        // a second answer that says next to nothing does not overrule a long first one the model was sure of
+        let rescue_of = |first: &'static str, sure_first: f32, second: &'static str, sure_second: f32| {
+            let mut answers = [(sure_first, first), (sure_second, second)].into_iter();
+            caption_of(&piece, unclear, "pt", |_| {
+                let (m, t) = answers.next().unwrap();
+                Ok(((!t.is_empty()).then(|| t.to_string()), Duration::ZERO, Some(Sure { mean: m, least: None, cut: false })))
+            })
+            .unwrap()
+            .0
+        };
+        let rescue = |first: f32, second: &'static str| rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", first, second, 0.9);
+        assert!(rescue(0.9, "Obrigado.").is_none(), "a stock phrase second says something (round 24)");
+        assert!(rescue(0.9, "Nossa!").is_some(), "one word second");
+        // next to nothing, whatever form it takes: nothing at all, a made-up form, a phrase the model was not sure of
+        assert!(rescue(0.9, "").is_some(), "nothing the second time says as little as \"Nossa!\"");
+        assert!(rescue(0.9, "[Música]").is_some() && rescue(0.9, "O, o, o, o.").is_some(), "a made-up form");
+        assert!(rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", 0.9, "Nossa!", 0.3).is_some(), "an unsure \"Nossa!\"");
+        assert!(rescue(0.7, "Nossa!").is_none(), "a first the model was not sure enough of");
+        assert!(rescue(0.9, "Hoje vamos falar de outra coisa completamente").is_none(), "a real disagreement");
+        assert!(
+            rescue_of("Era uma vez num tempo em que as máquinas ainda restringiam", 0.9, "Hoje vamos falar de outra coisa completamente", 0.2)
+                .is_none(),
+            "several other words, even ones the model was not sure of"
+        );
+        // only an answer of RESCUE_WORDS words or more is rescued: a short one is what the model makes up out of sounds
+        assert!(rescue_of("Era uma vez", 0.99, "Nossa!", 0.9).is_none() && rescue_of("Era uma vez", 0.99, "", 0.9).is_none(), "three words");
+        assert!(rescue_of("Era uma vez assim", 0.99, "Nossa!", 0.9).is_some(), "four words");
+        let ((text, _, _), _) = ask(vec!["O nosso foco é a justiça e a paz", ""]);
+        assert_eq!(text, None, "nothing the second time");
+        // clearly speech: one answer
+        let calls = std::cell::Cell::new(0);
+        let (text, _, second) = caption_of(&piece, clear, "pt", |_| {
+            calls.set(calls.get() + 1);
+            Ok((Some("Obrigado a todos".to_string()), Duration::ZERO, None))
+        })
+        .unwrap();
+        assert_eq!((text.as_deref(), second, calls.get()), (Some("Obrigado a todos"), None, 1));
+        // a made-up first answer is not asked again
+        let calls = std::cell::Cell::new(0);
+        let (text, _, _) = caption_of(&piece, unclear, "pt", |_| {
+            calls.set(calls.get() + 1);
+            Ok((Some("RKA4JL –".to_string()), Duration::ZERO, None))
+        })
+        .unwrap();
+        assert_eq!((text, calls.get()), (None, 1));
+    }
+
+    /// The gain before the detector: a quiet piece is brought to -20 dBFS (at most +30 dB), never past -50 dBFS for
+    /// its quietest tenth; a loud one is left as it is; quiet noise made louder is still not speech.
+    #[test]
+    fn quiet_pieces_are_brought_up_for_the_detector() {
+        let frames = |db: &[f32]| -> Vec<f32> { db.iter().flat_map(|d| vec![10f32.powf(d / 20.0); cast_vad::FRAME]).collect() };
+        assert_eq!(level_gain_db(&frames(&[-20.0; 10])), 0.0, "loud already");
+        assert!((level_gain_db(&frames(&[-90.0, -90.0, -90.0, -90.0, -90.0, -90.0, -90.0, -90.0, -90.0, -45.0])) - 25.0).abs() < 0.01);
+        assert!((level_gain_db(&frames(&[-90.0; 9].iter().copied().chain([-60.0]).collect::<Vec<_>>())) - 30.0).abs() < 0.01, "at most +30 dB");
+        assert!((level_gain_db(&frames(&[-62.0; 10].iter().copied().chain([-45.0]).collect::<Vec<_>>())) - 12.0).abs() < 0.01, "the noise floor");
+        assert_eq!(level_gain_db(&[]), 0.0);
+        let mut gate = Gate::new().unwrap();
+        let quiet_noise: Vec<f32> = noise(3, true).iter().map(|x| x * 0.003).collect();
+        assert!(!gate.hear(&quiet_noise).is_speech(), "quiet pink noise, brought up: still not speech");
+    }
+
+    /// Music, noise, a tremolo, two notes beating, long sounds or a tone and a hiss in turn are not speech.
+    #[test]
+    fn music_and_noise_are_not_speech() {
+        let tau = std::f32::consts::TAU;
+        assert!(!hears(&chord(0.7, 0.1)).is_speech(), "a swelling chord");
         for hz in [4.0, 6.0, 8.0] {
-            assert!(!is_speech_like(&chord(hz)), "a tremolo at {hz} Hz");
+            assert!(!hears(&chord(hz, 0.1)).is_speech(), "a tremolo at {hz} Hz");
         }
         let beat: Vec<f32> = (0..RATE * PIECE_S)
             .flat_map(|i| {
@@ -1338,81 +4403,64 @@ mod tests {
                 [v, v]
             })
             .collect();
-        assert!(!is_speech_like(&beat), "two notes beating at 5 Hz");
-        // syllables 6 dB over noise, with 100 ms of dropout in the middle
-        let mut speech = syllables();
-        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
-        let mut seed = 5u64;
-        let k = rms(&speech) / 10f32.powf(6.0 / 20.0) * 3f32.sqrt();
-        for x in speech.iter_mut() {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            *x += ((seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0) * k;
+        assert!(!hears(&beat).is_speech(), "two notes beating at 5 Hz");
+        assert!(!hears(&noise(7, false)).is_speech(), "white noise");
+        assert!(!hears(&noise(9, true)).is_speech(), "pink noise");
+        // long sounds with pauses, and a tone and a hiss in turn a quarter of a second each
+        for (period, part) in [(1.3f32, 1.1f32), (0.5, 0.44)] {
+            let mut seed = 21u64;
+            let sounds: Vec<f32> = (0..RATE * PIECE_S)
+                .flat_map(|i| {
+                    let t = i as f32 / RATE as f32;
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
+                    let v = if t % period > part {
+                        0.0
+                    } else if (t / (period / 2.0)) as u32 % 2 == 1 {
+                        hiss * 0.2
+                    } else {
+                        (t * 300.0 * tau).sin() * 0.2
+                    };
+                    [v, v]
+                })
+                .collect();
+            assert!(!hears(&sounds).is_speech(), "sounds of {period} s");
         }
-        let mid = speech.len() / 2;
-        speech[mid..mid + RATE / 10 * CHANNELS].iter_mut().for_each(|x| *x = 0.0);
-        assert!(is_speech_like(&speech), "speech 6 dB over noise with a dropout");
     }
 
-    /// One short sentence and then silence, or a narration with pauses, is speech (the measures are taken over the
-    /// frames that sound); a few long sounds with a pause between them are not; a tone and a hiss in turn, to a
-    /// voice's rhythm, are not either.
+    /// Speech stays speech over noise (white 10 or 6 dB below, pink 10 dB below), over a chord 6 dB below, with a
+    /// dropout, cut short, quiet (-55 dBFS) or whispered-loud: the voice model gets it.
     #[test]
-    fn a_short_sentence_or_a_narration_with_pauses_is_speech() {
-        let full = syllables();
-        let quarter = RATE / 4 * CHANNELS;
-        // three syllables, then silence
-        let mut short = vec![0.0f32; full.len()];
-        short[..3 * quarter].copy_from_slice(&full[..3 * quarter]);
-        assert!(is_speech_like(&short), "one short sentence");
-        // two sentences of a second with 1.5 s between
-        let mut narration = vec![0.0f32; full.len()];
-        narration[..4 * quarter].copy_from_slice(&full[..4 * quarter]);
-        narration[10 * quarter..14 * quarter].copy_from_slice(&full[..4 * quarter]);
-        assert!(is_speech_like(&narration), "a narration with pauses");
-        // three long sounds (a tone, a hiss, a tone) with pauses: one pure, steady pitch
-        let tau = std::f32::consts::TAU;
-        let mut seed = 21u64;
-        let long: Vec<f32> = (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
-                let at = t % 1.3;
-                let v = if at > 1.1 {
-                    0.0
-                } else if (t / 1.3) as u32 % 2 == 1 {
-                    hiss * 0.2
-                } else {
-                    (t * 300.0 * tau).sin() * 0.2
-                };
-                [v, v]
-            })
-            .collect();
-        assert!(!is_speech_like(&long), "a few long sounds");
-        // a tone and a hiss in turn, a quarter of a second each, with short dips between them
-        let dips: Vec<f32> = (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let hiss = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
-                let at = t % 0.5;
-                let v = if at > 0.44 {
-                    0.0
-                } else if (t / 0.25) as u32 % 2 == 1 {
-                    hiss * 0.2
-                } else {
-                    (t * 300.0 * tau).sin() * 0.2
-                };
-                [v, v]
-            })
-            .collect();
-        assert!(!is_speech_like(&dips), "almost no gaps");
+    fn speech_over_noise_or_music_is_speech() {
+        let sp = speech();
+        let says = |pcm: &[f32], what: &str| assert!(hears(pcm).is_speech(), "{what}: {:?}", hears(pcm));
+        says(&under(&sp, &noise(7, false), 10.0), "10 dB over white noise");
+        says(&under(&sp, &noise(7, false), 6.0), "6 dB over white noise");
+        says(&under(&sp, &noise(9, true), 10.0), "10 dB over pink noise");
+        says(&under(&sp, &chord(0.7, 1.0), 6.0), "6 dB over a chord");
+        let mut dropout = sp.clone();
+        let mid = dropout.len() / 4;
+        dropout[mid..mid + RATE / 10 * CHANNELS].iter_mut().for_each(|x| *x = 0.0);
+        says(&dropout, "with 100 ms of dropout");
+        let mut short = vec![0.0f32; sp.len()];
+        short[..RATE * CHANNELS * 3 / 2].copy_from_slice(&sp[..RATE * CHANNELS * 3 / 2]);
+        says(&short, "only its first second and a half");
+        let peak = sp.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let quiet: Vec<f32> = sp.iter().map(|x| x / peak * 10f32.powf(-55.0 / 20.0) * 4.0).collect();
+        says(&quiet, "quiet");
+        // quieter still: its loudest at -50 to -66 dBFS (far from the microphone), brought up for the detector
+        for db in [-50.0f32, -55.0, -62.0, -66.0] {
+            let rms = sp
+                .as_chunks::<{ 3 * CHANNELS * cast_vad::FRAME }>()
+                .0
+                .iter()
+                .map(|f| (f.iter().map(|x| x * x).sum::<f32>() / f.len() as f32).sqrt())
+                .fold(0.0f32, f32::max);
+            let low: Vec<f32> = sp.iter().map(|x| x / rms * 10f32.powf(db / 20.0)).collect();
+            says(&low, &format!("loudest at {db} dBFS"));
+        }
     }
 
     /// The .vtt of a recording never replaces one Kalango Cast did not write (the person's, another program's).
@@ -1437,17 +4485,15 @@ mod tests {
     /// Each piece goes to the model in a file of its own, removed after it.
     #[test]
     fn each_piece_has_a_file_of_its_own() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kalango-cast-pieces-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("log");
         let bin = dir.join("fake-model");
-        std::fs::write(&bin, format!("#!/bin/sh\necho \"$3\" >> {}\n", log.display())).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cast_core::fork::write_program(&bin, format!("#!/bin/sh\necho \"$3\" >> {}\n", log.display())).unwrap();
         let pieces = dir.join("pieces");
-        transcribe_in(&pieces, &bin, &syllables(), "pt").unwrap();
-        transcribe_in(&pieces, &bin, &syllables(), "pt").unwrap();
+        transcribe_in(&pieces, &bin, &speech(), "pt").unwrap();
+        transcribe_in(&pieces, &bin, &speech(), "pt").unwrap();
         let names: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
         assert_eq!(names.len(), 2);
         assert_ne!(names[0], names[1], "a file of its own each");
@@ -1455,25 +4501,349 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What the model makes up out of music: hesitation sounds only, a syllable over and over, or more words than fit
-    /// in one piece. Real short answers stay.
+    /// A piece brought up by a few dB is a microphone a little low, not quiet speech: "boosted" (two answers needed) only
+    /// past BOOSTED_DB.
     #[test]
-    fn hesitations_and_repeats_are_made_up() {
-        for t in ["Música", "[Música]", "(music)", "Singing", "Aplausos."] {
-            assert!(looks_made_up(t), "the name of a sound, not words said: {t}");
+    fn a_little_gain_is_not_quiet_speech() {
+        let mut gate = Gate::new().unwrap();
+        let at = |down_db: f32| speech().iter().map(|x| x * 10f32.powf(-down_db / 20.0)).collect::<Vec<f32>>();
+        // the level where the gain starts (the loudest 32 ms at -20 dBFS): 2 dB under it, and 12 dB
+        let start = (0..120).map(|i| i as f32 * 0.5).find(|d| {
+            gate.hear(&at(*d));
+            gate.last_gain_db > 0.0
+        });
+        let start = start.expect("the gain starts somewhere") - 0.5;
+        let h = gate.hear(&at(start + 2.0));
+        assert!(gate.last_gain_db > 0.0 && gate.last_gain_db <= BOOSTED_DB && !h.boosted, "{} dB: {h:?}", gate.last_gain_db);
+        let h = gate.hear(&at(start + 12.0));
+        assert!(gate.last_gain_db > BOOSTED_DB && h.boosted, "{} dB: {h:?}", gate.last_gain_db);
+    }
+
+    /// What the model makes up is judged by its form and by how sure the detector was, never by the words: a short
+    /// answer stays only where the detector was sure; one word over and over, a description in brackets or more words
+    /// than fit in a piece never do.
+    #[test]
+    fn made_up_answers_are_judged_by_form_and_by_the_detector() {
+        for t in ["python3", "Olá", "Não.", "E aí?"] {
+            assert!(!looks_made_up(t, SAID_WORD), "said, and the detector was sure: {t}");
+            assert!(looks_made_up(t, UNSURE), "a short answer where it was not sure: {t}");
         }
-        assert!(!looks_made_up("A música de hoje é minha"));
-        for t in ["So uhm, uh, uh…", "Hehehehehehe", "hahaha hahaha", "la la la la"] {
-            assert!(looks_made_up(t), "{t}");
+        // one word cannot fill seconds of speech: "Okay." out of 3.3 s of muffled speech in another language
+        let much = Hearing { speech_ms: 3328, sure_ms: 3168, voice_ms: 3360, boosted: true, muffled: false };
+        for t in ["Okay.", "Okay!", "Sim.", "Nossa!"] {
+            assert!(looks_made_up(t, much), "{t}");
         }
-        let many = ["um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez"].repeat(6).join(" ");
-        assert!(looks_made_up(&many), "too many words for 4 s (different ones)");
-        for t in ["RKA4JL –", "Beep beep.", "Ding dong."] {
-            assert!(looks_made_up(t), "{t}");
+        assert!(!looks_made_up("E aí, tudo bem com você hoje?", much), "a sentence fills it");
+        // the speech the detector heard counts, not the voice's span: "Próximo." said between other sounds (0.5 s of
+        // speech in 2.7 s of voice) is that word
+        assert!(!looks_made_up("Próximo.", Hearing { speech_ms: 512, sure_ms: 448, voice_ms: 2688, boosted: false, muffled: false }));
+        // the answers the model writes out of sounds: alone, only when said clearly — a voice that fits its syllables,
+        // the detector sure of all of it but its ramp ("Obrigado." at -6 or -18 dBFS: 0.77 to 0.83 s of voice, 92%
+        // sure). Not out of a voice it was not sure of (muffled speech, through a wall: "Obrigado." two and three times),
+        // nor out of a long one (a crowd: a lone "Obrigada." out of 3.9 s; 3 s of sure speech is a sentence, not "Thank
+        // you.": said slowly, at 0.6x, "Thanks, thanks." took 2 s), nor out of one too short for it (14 syllables in
+        // 0.8 s)
+        let said = Hearing { speech_ms: 832, sure_ms: 768, voice_ms: 832, boosted: false, muffled: false };
+        let crowd = Hearing { speech_ms: 3904, sure_ms: 3392, voice_ms: 3904, boosted: false, muffled: false };
+        let muffled = Hearing { speech_ms: 1700, sure_ms: 990, voice_ms: 1700, boosted: true, muffled: false };
+        for t in ["Obrigado.", "Thank you."] {
+            assert!(!looks_made_up(t, said), "clearly said: {t}");
+            assert!(!looks_made_up(t, Hearing { boosted: true, ..said }), "said clearly at -18 dBFS (brought up): the second answer judges it: {t}");
+            let sentence = Hearing { speech_ms: 3000, sure_ms: 2900, voice_ms: 3100, boosted: false, muffled: false };
+            assert!(looks_made_up(t, sentence) && looks_made_up(t, UNSURE) && looks_made_up(t, crowd) && looks_made_up(t, muffled), "{t}");
         }
-        assert!(!looks_made_up("Às 10h eu gravo o episódio 3"), "numbers people say");
-        for t in ["E aí, tudo bem?", "Hoje eu vou mostrar a horta", "Uh, acho que sim", "Olá"] {
-            assert!(!looks_made_up(t), "{t}");
+        let amara = "Legendas pela comunidade Amara.org";
+        assert!(looks_made_up(amara, said) && looks_made_up(amara, UNSURE) && looks_made_up(amara, muffled), "{amara}");
+        assert!(
+            !looks_made_up(amara, Hearing { speech_ms: 2600, sure_ms: 2500, voice_ms: 2700, boosted: false, muffled: false }),
+            "said clearly: 2.7 s for 14 syllables"
+        );
+        assert!(!looks_made_up("Obrigado a todos por virem", SURE), "in a sentence, as any other");
+        for t in ["E aí, tudo bem?", "Hoje eu vou mostrar a horta", "Uh, acho que sim", "Às 10h eu gravo o episódio 3", "A música de hoje é minha"]
+        {
+            assert!(!looks_made_up(t, SURE) && !looks_made_up(t, UNSURE), "{t}");
+        }
+        for t in ["O, o, o, o.", "Uh, uh, uh, uh, uh, uh, uh.", "Uau, uau, uau, uau, uuuh.", "E aí, olha, olha, olha, olha, olha, olha, olha."] {
+            assert!(looks_made_up(t, SURE), "one word over and over: {t}");
+        }
+        assert!(!looks_made_up("não, não, eu disse que sim", SURE), "a word said twice");
+        for t in ["[Música]", "(aplausos)", "[Music playing.]", "(risos)."] {
+            assert!(looks_made_up(t, SURE), "a description, not words said: {t}");
+        }
+        assert!(!looks_made_up("(Risos) mas eu falei sério", SURE));
+        // the words must fit the voice heard: 1 and 6 a second of it
+        let words = |n: usize| (0..n).map(|i| format!("palavra{i}")).collect::<Vec<_>>().join(" ");
+        let all = Hearing { speech_ms: 4000, sure_ms: 4000, voice_ms: 4000, boosted: false, muffled: false };
+        assert!(!looks_made_up(&words(25), all) && looks_made_up(&words(26), all), "25 words in 4 s of voice at most");
+        assert!(!looks_made_up(&words(8), UNSURE) && looks_made_up(&words(9), UNSURE), "8 in 1,2 s");
+        let jingle = Hearing { speech_ms: 512, sure_ms: 0, voice_ms: 512, boosted: false, muffled: false };
+        assert!(looks_made_up("So, what do you think?", jingle), "a sentence out of half a second of a game's jingle");
+        // codes and symbols are no words: nothing else, made up; in a sentence, the sentence stays
+        assert!(looks_made_up("RKA4JL –", SURE) && looks_made_up("–", SURE));
+        assert!(!looks_made_up("o arquivo RKA4JL está pronto", SURE) && !looks_made_up("MP3 e H264", SURE), "{}", "short codes");
+        // what the model writes out of a sound: a charger's chime gave 0,8 s sure of 1,06 s (76%)
+        let chime = Hearing { speech_ms: 1056, sure_ms: 800, voice_ms: 1056, boosted: false, muffled: false };
+        for t in ["Obrigado.", "Thank you."] {
+            assert!(looks_made_up(t, chime), "{t}");
+            assert!(looks_made_up(t, all), "a lone stock phrase out of 4 s of voice: {t}");
+        }
+        assert!(!looks_made_up("Obrigado a todos", chime), "in a sentence");
+        // hesitations alone are not a caption; with words they are
+        for t in ["So uhm, uh,", "Uh.", "Hmm.", "um, uh, uh,", "É... hã"] {
+            assert!(looks_made_up(t, SURE), "{t}");
+        }
+        assert!(!looks_made_up("So, uh, vamos lá", SURE) && !looks_made_up("Então tá", SURE) && !looks_made_up("Ok.", SAID_WORD));
+        // a phrase said over and over
+        for t in ["It is the truth. It is the truth. It is the truth.", "eu acho que sim eu acho que sim", "de novo e de novo e de novo"] {
+            assert!(looks_made_up(t, SURE), "{t}");
+        }
+        for t in ["não é isso, não é aquilo, é outra coisa", "a casa da avó e a casa do avô ficam perto", "um, dois, três, um, dois"] {
+            assert!(!looks_made_up(t, SURE), "{t}");
+        }
+        // the model's answer for the piece goes through it: a short one from a piece the detector was not sure of is
+        // shown nowhere
+        let h = process_piece(&speech(), UNSURE, None, "pt", |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
+        assert_eq!(h.text, None);
+        let h = process_piece(&speech(), said, None, "pt", |_| Ok((Some("Obrigado.".into()), Duration::ZERO, None)), false).unwrap();
+        assert_eq!(h.text.as_deref(), Some("Obrigado."));
+    }
+
+    /// Every stock phrase (pt, en, es) alone, twice and three times, at every speed from 0.6x to 1.6x, as the real model
+    /// wrote it and the detector heard it (tests-data/frases-de-sons.tsv, measured: tts18, tts19 and the 18th critic's):
+    /// said clearly it is a caption — also with a word by it ("Thanks, thanks, thanks, sir.") —; muffled
+    /// where the detector was not sure of it, it is not. And the same phrase from a crowd (3.9 s of voice) or a chime
+    /// (0.4 s) is not.
+    #[test]
+    fn every_stock_phrase_said_clearly_is_a_caption_and_one_heard_unsurely_is_not() {
+        let data = include_str!("../tests-data/frases-de-sons.tsv");
+        let (mut said, mut made, mut wrong) = (0, 0, Vec::new());
+        for line in data.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let n = |i: usize| f[i].parse::<u32>().unwrap();
+            let heard = Hearing { speech_ms: n(4), sure_ms: n(5), voice_ms: n(6), boosted: f[7] == "1", muffled: false };
+            assert!(stock_phrase(f[3]) || (f[2].ends_with("+1") && stock_with_a_word(f[3])), "a stock phrase: {}", f[3]);
+            let expected = f[1] == "made";
+            if looks_made_up(f[3], heard) != expected {
+                wrong.push(line.to_string());
+            }
+            if expected {
+                made += 1;
+            } else {
+                said += 1;
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), said + made, wrong.join("\n"));
+        assert!(said >= 900 && made >= 120, "{said} said, {made} made");
+        // a crowd's 3.9 s of voice holds no lone "Obrigada." (it does hold "Muito obrigado, muito obrigado.": 12
+        // syllables, said slowly in 2.4 s); a chime's 0.4 s holds no stock phrase at all
+        let crowd = Hearing { speech_ms: 3904, sure_ms: 3392, voice_ms: 3904, boosted: false, muffled: false };
+        let chime = Hearing { speech_ms: 400, sure_ms: 380, voice_ms: 400, boosted: false, muffled: false };
+        for t in ["Obrigada.", "Gracias.", "Thank you.", "Bye."] {
+            assert!(looks_made_up(t, crowd), "{t}");
+        }
+        for t in ["Obrigado.", "Muito obrigado, muito obrigado.", "Gracias, gracias, gracias.", "Thank you, thank you."] {
+            assert!(looks_made_up(t, chime), "{t}");
+        }
+        // the 18th critic's: slow Spanish (0.7x: "Gracias, gracias." in 1.79 s, "Gracias." in 1.15 s), fast Portuguese
+        // (1.35x: 12 syllables in 1.47 s; 1.5x: "Muito obrigado!" in 0.7 s), and a word by a phrase said
+        // over and over — captions; the same out of a voice the detector was not sure of — not
+        let heard = |voice: u32, sure: u32| Hearing { speech_ms: voice, sure_ms: sure, voice_ms: voice, boosted: false, muffled: false };
+        for (t, h) in [
+            ("Gracias, gracias.", heard(1792, 1696)),
+            ("Gracias.", heard(1152, 1088)),
+            ("Muito obrigado, muito obrigado!", heard(1472, 1408)),
+            ("Muito obrigado!", heard(704, 640)),
+            ("Thanks, thanks, thanks, sir.", heard(1824, 1696)),
+            ("Uh, thanks, thanks, thanks.", heard(1600, 1504)),
+            ("Buh, bye, bye, bye.", heard(1376, 1312)),
+            ("Thanks, thanks, and thanks.", heard(992, 928)),
+        ] {
+            assert!(!looks_made_up(t, h), "said: {t} {h:?}");
+            // heard unsurely: not, for a phrase alone anywhere and one with a word heard through a wall
+            assert!(looks_made_up(t, Hearing { sure_ms: h.voice_ms / 2, muffled: true, ..h }), "unsure: {t}");
+        }
+        // a phrase said over and over: the detector dips at each pause ("Thank you, thank you." said clearly at -6 and
+        // -18 dBFS, 21 to 24% unsure — round 17 gave it, round 18 did not; "Bye bye." at 1.5x in a room; "Bye, bye, bye."
+        // in a room with noise); a lone word is allowed no pause
+        for (t, voice, sure) in
+            [("Thank you, thank you.", 1216, 928), ("Thank you, thank you.", 1152, 896), ("Bye bye.", 672, 352), ("Bye, bye, bye.", 992, 640)]
+        {
+            assert!(!looks_made_up(t, heard(voice, sure)), "said: {t}");
+        }
+        assert!(looks_made_up("Thank you.", heard(1216, 928)), "one phrase, no pause: 288 ms unsure is too much");
+        // and a word over and over that is not a stock phrase still is not a caption
+        for t in ["O, o, o, o.", "Uh, uh, uh, uh, ah", "Sir, sir, sir, thanks."] {
+            assert!(looks_made_up(t, heard(1600, 1504)), "{t}");
+        }
+    }
+
+    /// A stock phrase with one more word, a sound or a real word ("Ah, obrigado.", "Gracias a todos.", "Thank you, sir."),
+    /// is judged alike however many times the phrase is said: heard through a wall (the consonants gone) as
+    /// the phrase is — over the speech the detector found, up to [`WITH_A_WORD_UNSURE_SHARE`] of it unsure — and at a
+    /// normal level as a sentence, never dropped for its repetitions (in a room, over music, the detector is unsure of
+    /// real speech).
+    #[test]
+    fn a_stock_phrase_with_a_word_is_judged_as_the_phrase_said_any_number_of_times() {
+        for (phrase, added) in [("obrigado", "ah"), ("thanks", "oh"), ("thank you", "all"), ("gracias", "todos"), ("bye", "sir")] {
+            for times in 1..=3 {
+                let said = vec![phrase; times].join(", ");
+                for t in [format!("{added}, {said}."), format!("{said}, {added}.")] {
+                    assert!(stock_with_a_word(&t), "{t}");
+                    let syl = syllables(&t);
+                    let words = words_of(&t).len() as u32;
+                    // in the middle of its time bounds, 20% unsure: a caption, through a wall or not
+                    let speech = VOICE_MIN_MS + 160 * syl + 250 * (words - 1);
+                    let clear = Hearing { speech_ms: speech, sure_ms: speech - speech / 5, voice_ms: speech, boosted: false, muffled: false };
+                    assert!(!looks_made_up(&t, clear), "said clearly (20% unsure): {t} {clear:?}");
+                    assert!(!looks_made_up(&t, Hearing { muffled: true, ..clear }), "said clearly, through a wall: {t}");
+                    // half of it unsure: through a wall, not a caption; anywhere else (a room, a far microphone), a sentence
+                    let unsure = Hearing { sure_ms: speech / 2, ..clear };
+                    assert!(looks_made_up(&t, Hearing { muffled: true, ..unsure }), "unsure, through a wall: {t}");
+                    assert!(!looks_made_up(&t, unsure), "unsure, in a room: {t}");
+                    // music around it stretches the voice's span, never the speech: a caption either way
+                    let music = Hearing { voice_ms: speech * 2 + 800, ..clear };
+                    assert!(!looks_made_up(&t, music) && !looks_made_up(&t, Hearing { muffled: true, ..music }), "over music: {t}");
+                    // through a wall, a voice too short for its syllables (a chime) is not
+                    let chime = Hearing { speech_ms: 256, sure_ms: 256, voice_ms: 256, boosted: true, muffled: true };
+                    assert!(looks_made_up(&t, chime), "a chime: {t}");
+                }
+            }
+        }
+        // the phrase alone keeps its own share, over its voice: 25% unsure is too much for "Obrigado, obrigado." alone
+        let voice = VOICE_MIN_MS + 160 * 8 + 250;
+        assert!(looks_made_up(
+            "Obrigado, obrigado.",
+            Hearing { speech_ms: voice, sure_ms: voice - voice / 4, voice_ms: voice, boosted: false, muffled: false }
+        ));
+        // the answers the real model gave: the 20th critic's short phrases over music and in a room (captions), and the
+        // muffled ones it made up through a wall (not) — "Thank you, sir." 37.5% unsure, over the share; and the share's
+        // edge from below (33%)
+        let h = |speech: u32, sure: u32, voice: u32, wall: bool| Hearing {
+            speech_ms: speech,
+            sure_ms: sure,
+            voice_ms: voice,
+            boosted: true,
+            muffled: wall,
+        };
+        for (t, heard) in [
+            ("Gracias a todos.", h(1600, 1504, 3040, false)),
+            ("Love you.", h(736, 704, 2816, false)),
+            ("Thank you all.", h(1216, 1184, 1856, false)),
+            ("Obrigada, Júlia.", h(1600, 1536, 2880, false)),
+            ("Tchau, gente!", h(960, 864, 2592, false)),
+            ("Adiós, chicos.", h(1472, 1376, 2144, false)),
+            ("Bye, Mom.", h(768, 480, 832, false)),
+            ("Thank you all.", h(768, 448, 768, false)),
+            ("Oh, thanks, thanks.", h(896, 384, 1216, false)),
+            ("Oh, bye, bye.", h(992, 774, 992, true)),
+            ("Gracias, gracias, amigos.", h(1500, 1005, 1500, true)),
+        ] {
+            assert!(!looks_made_up(t, heard), "said: {t} {heard:?}");
+        }
+        for (t, heard) in [
+            ("Thank you, sir.", h(1024, 640, 1024, true)),
+            ("Thank you, David.", h(928, 0, 928, true)),
+            ("Thank you, baby.", h(672, 0, 832, true)),
+            ("Muito obrigado e muito obrigado.", h(1632, 736, 1664, true)),
+        ] {
+            assert!(looks_made_up(t, heard), "made up through a wall: {t} {heard:?}");
+        }
+    }
+
+    /// Every stock phrase, alone, with one more word or said over and over, as the real model wrote it over a background
+    /// — clean, quiet, far microphones (a direct-to-reverberant ratio of +3 to -10 dB, a room of 0.3 to 0.9 s, -24 to -40
+    /// dBFS), soft, a room, noise, music; and the 22nd critic's eight far rooms, far, dark and quiet speech, cheap
+    /// microphones, phone, hiss, and its far "Thanks, Mom." under a level change and high shelves of -1.5 to +2 dB — that
+    /// the base rule (51c749d) captioned with that answer stays a caption; the ones the model made up through a wall,
+    /// which the base rule captioned and the gate sees clearly muffled, are not (tests-data/frases-com-fundo.tsv, rounds
+    /// 22 and 23). ("Obrigado a todos." from a far microphone, 62% unsure, was lost in round 21; "Thanks, Mom." under a
+    /// 1.5 dB shelf in round 22; "Thank you, everybody." through a wall, made up, is not a caption.)
+    #[test]
+    fn stock_phrases_over_any_background_keep_their_captions_and_muffled_ones_do_not() {
+        let (mut said, mut made, mut wrong) = (0, 0, Vec::new());
+        for line in include_str!("../tests-data/frases-com-fundo.tsv").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let n = |i: usize| f[i].parse::<u32>().unwrap();
+            let (high, tilt): (f32, f32) = (f[8].parse().unwrap(), f[9].parse().unwrap());
+            let heard = Hearing { speech_ms: n(4), sure_ms: n(5), voice_ms: n(6), boosted: f[7] == "1", muffled: muffled(high, tilt) };
+            let expected = f[1] == "made";
+            if looks_made_up(f[3], heard) != expected {
+                wrong.push(line.to_string());
+            }
+            if expected {
+                made += 1;
+            } else {
+                said += 1;
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), said + made, wrong.join("\n"));
+        assert!(said >= 2500 && made >= 25, "{said} said, {made} made");
+    }
+
+    /// The time bounds have room beyond what was measured (their margins): every phrase said in the table, said an eighth
+    /// slower than the slowest of it was (0.6x) or 15% faster than the fastest (1.6x), still fits its words.
+    #[test]
+    fn the_time_bounds_hold_speech_slower_and_faster_than_measured() {
+        let data = include_str!("../tests-data/frases-de-sons.tsv");
+        let mut n = 0;
+        for line in data.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f[1] != "said" {
+                continue;
+            }
+            let at = |pct: u32| {
+                let ms = |i: usize| f[i].parse::<u32>().unwrap() * pct / 100;
+                Hearing { speech_ms: ms(4), sure_ms: ms(5), voice_ms: ms(6), boosted: f[7] == "1", muffled: false }
+            };
+            assert!(at(112).fits(f[3]), "an eighth slower: {line}");
+            assert!(at(85).fits(f[3]), "15% faster: {line}");
+            n += 1;
+        }
+        assert!(n >= 900, "{n}");
+    }
+
+    /// The caption shown and kept is exactly what the model wrote: no word is changed or hidden, profanity and slurs
+    /// included (the person's decision: no censorship; a mishearing can write an offensive word — a known limit).
+    #[test]
+    fn the_caption_is_the_models_text() {
+        let unclear = Hearing { boosted: true, ..SURE };
+        let said = "Nigga there, you fucking retard.";
+        let h = process_piece(&speech(), unclear, None, "en", |_| Ok((Some(said.into()), Duration::ZERO, None)), false).unwrap();
+        assert_eq!(h.text.as_deref(), Some(said));
+    }
+
+    /// A stock phrase is one in any of the ways it is written: plural, feminine, case, punctuation, a stronger word, a
+    /// word said twice ("Obrigados." used to pass where "Obrigado." did not). Only alone: in a sentence it is words.
+    #[test]
+    fn a_stock_phrase_is_known_in_any_of_its_forms() {
+        for t in [
+            "Obrigado.",
+            "Obrigada!",
+            "Obrigados.",
+            "obrigadas",
+            "Muito obrigado.",
+            "Obrigadão.",
+            "MUITO OBRIGADA!!",
+            "Thank you.",
+            "THANK YOU",
+            "Thank you very much.",
+            "Thank you so much!",
+            "Thanks.",
+            "Thanks a lot.",
+            "Tchau, tchau.",
+            "Bye.",
+            "Gracias.",
+            "Muchas gracias.",
+            "Adiós.",
+            "Valeu!",
+            "Música.",
+            "Legendas pela comunidade Amara.org",
+        ] {
+            assert!(stock_phrase(t), "{t}");
+            assert!(looks_made_up(t, UNSURE), "{t}");
+        }
+        for t in ["Obrigado pela atenção.", "Muito.", "Thank you for coming tonight.", "Gracias por venir.", "So uhm", "Muito bom."] {
+            assert!(!stock_phrase(t), "{t}");
         }
     }
 
@@ -1586,17 +4956,42 @@ mod tests {
         assert!(!says_starting(b"error: x") && !says_starting("a · b".as_bytes()));
     }
 
+    /// Only speech goes to the model, and silence never counts against the rest: after a long rest, the silent pieces
+    /// in between leave it as it was (the next unsure piece is still skipped).
+    #[test]
+    fn silence_never_counts_against_the_rest() {
+        let heard =
+            Heard { early: false, kept: None, text: None, took: Duration::ZERO, error: None, unsaved: None, answered_in: None, switching: false };
+        let mut rest = Rest::default();
+        for _ in 0..6 {
+            rest.heard(&heard);
+        }
+        for _ in 0..20 {
+            assert!(!goes_to_model(Hearing::default(), &mut rest), "silence never goes");
+        }
+        assert!(!goes_to_model(UNSURE, &mut rest), "the rest is still there");
+        assert!(goes_to_model(SURE, &mut rest), "sure speech always goes");
+    }
+
     /// Pieces the model wastes one after another make the worker rest (1, 2, then 4 pieces skipped at most); a caption
     /// ends the rest.
     #[test]
     fn wasted_pieces_make_the_worker_rest() {
-        let heard =
-            |text: Option<&str>| Heard { early: false, kept: None, text: text.map(str::to_string), took: Duration::ZERO, error: None, unsaved: None };
+        let heard = |text: Option<&str>| Heard {
+            early: false,
+            kept: None,
+            text: text.map(str::to_string),
+            took: Duration::ZERO,
+            error: None,
+            unsaved: None,
+            answered_in: None,
+            switching: false,
+        };
         let run = |answers: &[Option<&str>]| -> String {
             let mut rest = Rest::default();
             let mut seen = String::new();
             for a in answers {
-                if rest.skips() {
+                if rest.skips(UNSURE) {
                     seen.push('-');
                     continue;
                 }
@@ -1605,10 +5000,120 @@ mod tests {
             }
             seen
         };
-        let junk: Vec<Option<&str>> = vec![None; 16];
-        assert_eq!(run(&junk), "xx-x--x----x----", "a game's engine: the model sees 1 piece in 5 at most");
+        let junk: Vec<Option<&str>> = vec![None; 26];
+        assert_eq!(run(&junk), "xx-x--x----x----x----x----", "a game's engine: the model sees 1 piece in 5, never fewer");
         assert_eq!(run(&[None, None, Some("olá"), Some("tudo bem"), None, None, None]), "xx-Cxx-", "a caption ends the rest");
         assert_eq!(run(&[None, Some("olá"), None, Some("sim")]), "xCxC", "speech with a pause: never skipped");
+        // a piece the detector is sure of is never skipped, however long the rest, and does not shorten it
+        let mut rest = Rest::default();
+        for _ in 0..6 {
+            rest.heard(&heard(None));
+        }
+        assert!((0..10).all(|_| !rest.skips(SURE)), "sure speech always goes to the model");
+        assert_eq!((0..5).map(|_| rest.skips(UNSURE)).collect::<Vec<_>>(), [true, true, true, true, false], "the rest is still there");
+    }
+
+    /// The deadline is three times the slowest of the last 8 answers (6 s at least, 20 s at most); a slow answer stops
+    /// counting once 8 faster ones followed it.
+    #[test]
+    fn the_pace_is_the_slowest_of_the_last_eight_answers() {
+        let mut pace = Pace::new();
+        assert_eq!(pace.within(), COLD_WITHIN);
+        pace.answered(Duration::from_secs(40));
+        assert_eq!(pace.within(), RUNAWAY_WITHIN, "the first answer (loading the model) does not count");
+        pace.answered(Duration::from_secs(4));
+        assert_eq!(pace.within(), Duration::from_secs(12));
+        // (8 written out: the test pins the window, it does not follow it)
+        for n in 1..=8 {
+            pace.answered(Duration::from_millis(300));
+            let want = if n < 8 { Duration::from_secs(12) } else { RUNAWAY_WITHIN };
+            assert_eq!(pace.within(), want, "after {n} faster answers");
+        }
+        pace.answered(Duration::from_secs(9));
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "27 s: at most 20");
+    }
+
+    /// A computer that gets slower: an answer cut at its deadline doubles the next one (6, 12, 20 s at most); the first
+    /// answer that comes sets the pace again, and a faster computer brings it back down.
+    #[test]
+    fn the_pace_grows_when_answers_are_cut_and_comes_back() {
+        let mut pace = Pace::new();
+        pace.answered(Duration::from_secs(30));
+        for _ in 0..3 {
+            pace.answered(Duration::from_millis(500));
+        }
+        assert_eq!(pace.within(), RUNAWAY_WITHIN);
+        pace.cut();
+        assert_eq!(pace.within(), RUNAWAY_WITHIN * 2);
+        pace.cut();
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "24 s: at most 20");
+        for _ in 0..10 {
+            pace.cut();
+        }
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "never more");
+        pace.answered(Duration::from_secs(7));
+        assert_eq!(pace.within(), TRANSCRIBE_WITHIN, "7 s answers: 20 s");
+        for _ in 0..8 {
+            pace.answered(Duration::from_millis(500));
+        }
+        assert_eq!(pace.within(), RUNAWAY_WITHIN, "fast again");
+        pace.failed();
+        pace.cut();
+        assert_eq!(pace.within(), COLD_WITHIN);
+    }
+
+    /// The model given up on at its deadline makes the next deadline longer; one that could not start does not.
+    #[test]
+    fn a_cut_answer_lengthens_the_next_deadline() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-pace-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slow = dir.join("slow-model");
+        cast_core::fork::write_program(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let pieces = dir.join("pieces");
+        let pace = std::sync::Mutex::new(Pace { warm: true, recent: [Duration::from_millis(300)].into(), cuts: 0, hold_until: None });
+        assert!(transcribe_with(&pieces, Path::new("/nonexistent/model"), &speech(), "pt", &pace).is_err());
+        assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "could not start: not slow");
+        let t0 = Instant::now();
+        assert!(transcribe_with(&pieces, &slow, &speech(), "pt", &pace).is_err());
+        assert!(t0.elapsed() < RUNAWAY_WITHIN + Duration::from_secs(2), "cut at 6 s: {:?}", t0.elapsed());
+        assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN * 2, "the next piece may take 12 s");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// kalango-agente gave up while starting the model (its server may still be loading): no other start is tried for
+    /// a while, so a second server is never started next to the first; a failure that did not start one holds nothing.
+    #[test]
+    fn a_failed_start_of_the_model_is_waited_for() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-cold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let gave_up = dir.join("desistiu");
+        cast_core::fork::write_program(
+            &gave_up,
+            format!("#!/bin/sh\necho x >> '{}'\necho '· iniciando o modelo de voz' >&2\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        let pieces = dir.join("pieces");
+        let pace = std::sync::Mutex::new(Pace::new());
+        let runs = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+        assert!(transcribe_with(&pieces, &gave_up, &speech(), "pt", &pace).is_err());
+        assert_eq!(runs(), 1);
+        for _ in 0..5 {
+            let e = transcribe_with(&pieces, &gave_up, &speech(), "pt", &pace).unwrap_err();
+            assert!(e.contains(tr("The voice model is still starting: the next pieces wait for it")), "{e}");
+        }
+        assert_eq!(runs(), 1, "no second start while the first may load");
+        assert!(pace.lock().unwrap().hold_until.unwrap() > Instant::now() + COLD_HOLD - Duration::from_secs(5));
+        pace.lock().unwrap().hold_until = Some(Instant::now());
+        assert!(transcribe_with(&pieces, &gave_up, &speech(), "pt", &pace).is_err());
+        assert_eq!(runs(), 2, "tried again after the wait");
+        // a plain failure (no start under way) holds nothing
+        let p2 = std::sync::Mutex::new(Pace::new());
+        assert!(transcribe_with(&pieces, Path::new("/bin/false"), &speech(), "pt", &p2).is_err());
+        assert!(!p2.lock().unwrap().holding());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The pace learns from the model's answers, and only from them: a failure says nothing of it.
@@ -1616,12 +5121,12 @@ mod tests {
     fn the_pace_learns_from_answers_only() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-pace-{}", std::process::id()));
         let pace = std::sync::Mutex::new(Pace::new());
-        assert!(transcribe_with(&dir, Path::new("/bin/false"), &syllables(), "pt", &pace).is_err());
+        assert!(transcribe_with(&dir, Path::new("/bin/false"), &speech(), "pt", &pace).is_err());
         assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "failed: it may still be loading");
-        transcribe_with(&dir, Path::new("/bin/true"), &syllables(), "pt", &pace).unwrap();
+        transcribe_with(&dir, Path::new("/bin/true"), &speech(), "pt", &pace).unwrap();
         assert_eq!(pace.lock().unwrap().within(), RUNAWAY_WITHIN, "answered: loaded");
         // its server crashed: the next piece may wait for it to start again
-        assert!(transcribe_with(&dir, Path::new("/bin/false"), &syllables(), "pt", &pace).is_err());
+        assert!(transcribe_with(&dir, Path::new("/bin/false"), &speech(), "pt", &pace).is_err());
         assert_eq!(pace.lock().unwrap().within(), COLD_WITHIN, "a failure: cold again");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1661,7 +5166,7 @@ mod tests {
         }
         let bin = transcriber().expect("kalango-agente");
         let raw = std::fs::read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA")).unwrap();
-        let speech: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let speech: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let dir = std::env::temp_dir().join(format!("kalango-cast-crash-{}", std::process::id()));
         let pace = std::sync::Mutex::new(Pace::new());
         for _ in 0..3 {
@@ -1681,10 +5186,10 @@ mod tests {
             let t0 = Instant::now();
             let r = transcribe_with(&dir, &bin, &speech, "en", &pace);
             most = most.max(audio_servers().len());
-            eprintln!("piece {k}: {:?} in {:?}, servers {:?}", r.as_ref().map(|(t, _)| t.is_some()), t0.elapsed(), audio_servers());
+            eprintln!("piece {k}: {:?} in {:?}, servers {:?}", r.as_ref().map(|(t, _, _)| t.is_some()), t0.elapsed(), audio_servers());
             match r {
-                Ok((Some(_), _)) => written += 1,
-                Ok((None, _)) => {}
+                Ok((Some(_), _, _)) => written += 1,
+                Ok((None, _, _)) => {}
                 Err(e) => {
                     assert!(!e.contains(&within_text()), "cut for taking long: {e}");
                     failed += 1;
@@ -1703,19 +5208,29 @@ mod tests {
         trf("The voice model took longer than {s} s for one piece", &[("s", String::new())]).split(' ').take(3).collect::<Vec<_>>().join(" ")
     }
 
-    /// The real model running on (KALANGO_CAST_RUNAWAY: a piece that makes it repeat one sound, e.g. a cello melody,
-    /// in KALANGO_CAST_LANG, pt when unset) is cut at the pace's deadline, and it writes the next piece (KALANGO_CAST_FALA,
-    /// speech in English) at once: it was not left working on the cut one. Both raw float stereo 48 kHz, 4 s.
+    /// A piece that makes the real model repeat one sound (KALANGO_CAST_RUNAWAY, raw float stereo 48 kHz; a 440 Hz
+    /// tone when unset: it made LFM3-Audio write "uh, uh," until its context was full) in KALANGO_CAST_LANG (pt when
+    /// unset) is cut — by the kalango-agente, which caps the tokens by the sound's length and says `cortada`, or by the
+    /// pace's deadline here (an older one) — within the deadline, and is never a caption; the next piece
+    /// (KALANGO_CAST_FALA, speech in English, 4 s) is written at once: nothing was left working on the cut one.
     #[test]
-    #[ignore = "needs kalango-agente, the LFM3-Audio model, KALANGO_CAST_RUNAWAY and KALANGO_CAST_FALA"]
-    fn the_real_model_running_on_is_cut_and_the_next_piece_is_written() {
+    #[ignore = "needs kalango-agente, the LFM3-Audio model and KALANGO_CAST_FALA"]
+    fn a_piece_the_real_model_would_run_on_is_cut_and_the_next_one_is_written() {
         let _alone = model_alone();
         let bin = transcriber().expect("kalango-agente");
-        let read = |var: &str| -> Vec<f32> {
-            let raw = std::fs::read(std::env::var(var).expect(var)).unwrap();
-            raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+        let read = |path: String| -> Vec<f32> {
+            let raw = std::fs::read(path).unwrap();
+            raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
         };
-        let (runaway, speech) = (read("KALANGO_CAST_RUNAWAY"), read("KALANGO_CAST_FALA"));
+        let runaway = std::env::var("KALANGO_CAST_RUNAWAY").map(read).unwrap_or_else(|_| {
+            (0..RATE * PIECE_S)
+                .flat_map(|i| {
+                    let v = (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.3;
+                    [v, v]
+                })
+                .collect()
+        });
+        let speech = read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA"));
         let lang = std::env::var("KALANGO_CAST_LANG").unwrap_or_else(|_| "pt".into());
         let dir = std::env::temp_dir().join(format!("kalango-cast-runaway-{}", std::process::id()));
         let pace = std::sync::Mutex::new(Pace::new());
@@ -1726,119 +5241,39 @@ mod tests {
         let within = pace.lock().unwrap().within();
         let t0 = Instant::now();
         let r = transcribe_with(&dir, &bin, &runaway, &lang, &pace);
-        let cut = t0.elapsed();
-        eprintln!("running on: {r:?} after {cut:?} (deadline {within:?})");
-        assert!(r.is_err(), "it ran on and was cut: {r:?}");
-        assert!(cut < within + Duration::from_secs(1), "at the deadline: {cut:?}");
+        let took = t0.elapsed();
+        eprintln!("the piece that runs on: {r:?} after {took:?} (deadline {within:?})");
+        assert!(took < within + Duration::from_secs(1), "within the deadline: {took:?}");
+        let cut = match &r {
+            Err(_) => true,
+            Ok((_, _, sure)) => sure.is_some_and(|s| s.cut),
+        };
+        assert!(cut || r.as_ref().is_ok_and(|(t, _, _)| t.is_none()), "cut (by the kalango-agente or the deadline): {r:?}");
+        let unsure = Hearing { speech_ms: 4000, sure_ms: 0, voice_ms: 4000, boosted: false, muffled: false };
+        let mut again = vec![r.clone()].into_iter();
+        let caption = caption_of(&runaway, unsure, &lang, |_| again.next().unwrap_or_else(|| Err("no more".to_string()))).ok().and_then(|c| c.0);
+        assert_eq!(caption, None, "never a caption");
         let t1 = Instant::now();
-        let (text, took) = transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap();
+        let (text, took, _) = transcribe_with(&dir, &bin, &speech, "en", &pace).unwrap();
         eprintln!("next: {text:?} in {took:?}");
         assert!(text.is_some() && t1.elapsed() < Duration::from_secs(PIECE_S as u64), "the next piece at once: {:?}", t1.elapsed());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no piece of sound left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Steady noise (a fan, white or pink) is never speech; syllables over it, 10 or 6 dB above, are; a swelling chord
-    /// under syllables at -12 dB does not hide them.
+    /// The voice model writes real speech (and its piece of sound is deleted).
     #[test]
-    fn speech_over_noise_or_music_is_speech() {
-        let mut seed = 7u64;
-        let mut noise = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
-        };
-        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
-        let speech = syllables();
-        let white: Vec<f32> = (0..speech.len()).map(|_| noise()).collect();
-        let scale = |v: &[f32], to: f32| -> Vec<f32> {
-            let k = to / rms(v);
-            v.iter().map(|x| x * k).collect()
-        };
-        let white = scale(&white, rms(&speech) / 10f32.powf(10.0 / 20.0));
-        assert!(!is_speech_like(&scale(&white, 0.05)), "noise alone");
-        let mix: Vec<f32> = speech.iter().zip(&white).map(|(a, b)| a + b).collect();
-        assert!(is_speech_like(&mix), "syllables 10 dB over white noise");
-        // louder noise, 6 dB below
-        let loud = scale(&white, rms(&speech) / 10f32.powf(6.0 / 20.0));
-        let mix: Vec<f32> = speech.iter().zip(&loud).map(|(a, b)| a + b).collect();
-        assert!(is_speech_like(&mix), "syllables 6 dB over white noise");
-        let chord: Vec<f32> = (0..RATE * PIECE_S)
-            .flat_map(|i| {
-                let t = i as f32 / RATE as f32;
-                let env = 0.6 + 0.4 * (t * 0.7 * std::f32::consts::TAU).sin();
-                let v = ((t * 262.0 * std::f32::consts::TAU).sin() + (t * 392.0 * std::f32::consts::TAU).sin()) * env;
-                [v, v]
-            })
-            .collect();
-        let chord = scale(&chord, rms(&speech) / 10f32.powf(12.0 / 20.0));
-        assert!(!is_speech_like(&scale(&chord, 0.1)), "the music alone");
-        let mix: Vec<f32> = speech.iter().zip(&chord).map(|(a, b)| a + b).collect();
-        assert!(is_speech_like(&mix), "syllables over music at -12 dB");
-    }
-
-    /// Real recorded speech (raw float stereo 48 kHz in KALANGO_CAST_FALA, e.g. the sound theme's spoken channel names)
-    /// is taken as speech, alone and over noise 10 dB below it, and the voice model writes it.
-    #[test]
-    #[ignore = "needs a recording of speech: KALANGO_CAST_FALA (and KALANGO_AGENTE for the model)"]
-    fn real_speech_is_taken_and_written() {
+    #[ignore = "needs kalango-agente and the LFM3-Audio model (KALANGO_AGENTE)"]
+    fn real_speech_is_written() {
         let _alone = model_alone();
-        let raw = std::fs::read(std::env::var("KALANGO_CAST_FALA").expect("KALANGO_CAST_FALA")).unwrap();
-        let pcm: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-        assert!(is_speech_like(&pcm), "real speech is speech");
-        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
-        let (mut seed, k) = (11u64, rms(&pcm) / 10f32.powf(10.0 / 20.0) * 3f32.sqrt());
-        let noisy: Vec<f32> = pcm
-            .iter()
-            .map(|x| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                x + ((seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0) * k
-            })
-            .collect();
-        assert!(is_speech_like(&noisy), "real speech 10 dB over white noise");
-        // pink noise (Paul Kellet's filter) 10 dB below, and a swelling chord 12 dB below
-        let (mut b0, mut b1, mut b2) = (0f32, 0f32, 0f32);
-        let pink: Vec<f32> = pcm
-            .iter()
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let w = (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0;
-                b0 = 0.99765 * b0 + w * 0.0990460;
-                b1 = 0.96300 * b1 + w * 0.2965164;
-                b2 = 0.57000 * b2 + w * 1.0526913;
-                b0 + b1 + b2 + w * 0.1848
-            })
-            .collect();
-        let k = rms(&pcm) / 10f32.powf(10.0 / 20.0) / rms(&pink);
-        let mix: Vec<f32> = pcm.iter().zip(&pink).map(|(a, b)| a + b * k).collect();
-        assert!(is_speech_like(&mix), "real speech 10 dB over pink noise");
-        let chord: Vec<f32> = (0..pcm.len())
-            .map(|i| {
-                let t = (i / CHANNELS) as f32 / RATE as f32;
-                let env = 0.6 + 0.4 * (t * 0.7 * std::f32::consts::TAU).sin();
-                ((t * 262.0 * std::f32::consts::TAU).sin() + (t * 330.0 * std::f32::consts::TAU).sin() + (t * 392.0 * std::f32::consts::TAU).sin())
-                    * env
-            })
-            .collect();
-        let k = rms(&pcm) / 10f32.powf(12.0 / 20.0) / rms(&chord);
-        let mix: Vec<f32> = pcm.iter().zip(&chord).map(|(a, b)| a + b * k).collect();
-        assert!(is_speech_like(&mix), "real speech over music 12 dB below");
-        assert!(!is_speech_like(&chord.iter().map(|c| c * k).collect::<Vec<_>>()), "the music alone");
-        assert!(!is_speech_like(&pink.iter().map(|c| c * k).collect::<Vec<_>>()), "the noise alone");
-        if let Some(bin) = transcriber() {
-            // a folder of its own (another test asking the model at the same time never sees this piece)
-            let dir = std::env::temp_dir().join(format!("kalango-cast-real-speech-{}", std::process::id()));
-            let (text, took) = transcribe_in(&dir, &bin, &pcm, "en").unwrap();
-            eprintln!("texto: {text:?} em {took:?}");
-            assert!(text.is_some(), "the model writes it");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        let bin = transcriber().expect("kalango-agente");
+        // a folder of its own (another test asking the model at the same time never sees this piece)
+        let dir = std::env::temp_dir().join(format!("kalango-cast-real-speech-{}", std::process::id()));
+        let (text, took, _) = transcribe_in(&dir, &bin, &speech(), "pt").unwrap();
+        eprintln!("texto: {text:?} em {took:?}");
+        assert!(text.is_some_and(|t| !looks_made_up(&t, hears(&speech()))), "the model writes it");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const S: u64 = 1_000_000_000;
@@ -1850,42 +5285,86 @@ mod tests {
         MODEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A look at "/v/a.mp4": recording since `since` s (its start or last resume), `media` s in, taken at `at` s.
-    fn look(since: f64, media: f64, at: f64) -> Look {
+    /// A look at "/v/a.mp4": a stretch since `since` s until `until` s (None: it goes on), `media` s in at its end (or at
+    /// the look, `at` s).
+    fn look(since: f64, until: Option<f64>, media: f64, at: f64) -> Look {
         let ns = |t: f64| (t * S as f64) as u64;
-        Look { path: PathBuf::from("/v/a.mp4"), media_s: media, running_since_ns: ns(since), origin_ns: ns(1.0), at_ns: ns(at) }
+        Look { path: PathBuf::from("/v/a.mp4"), origin_ns: ns(1.0), since_ns: ns(since), until_ns: until.map(ns), media_s: media, at_ns: ns(at) }
     }
 
-    /// A piece is kept only when the recording ran without a pause through all of it, whatever came before (no earlier
-    /// look needed: the first piece of speech after silence, after a resume or after the app restarted is kept), and its
-    /// moment is where its first sample was.
+    /// What of a piece goes in the recording: all of it when the recording ran through it; the part after the start
+    /// (or a resume) and the part before a pause or the stop when it straddles one; nothing said before the recording,
+    /// in a pause or after the stop. Its moment is its first kept sample's.
     #[test]
-    fn a_piece_is_kept_only_when_the_recording_ran_through_it() {
+    fn the_part_of_a_piece_inside_the_recording_is_kept() {
+        const P: u64 = 4 * S;
         // recording since 10 s, 20 s in at the look (30 s)
-        let l = look(10.0, 20.0, 30.0);
-        assert_eq!(place(&l, Some(20 * S)), Some(10.0), "its moment is its first sample's");
-        assert_eq!(place(&l, Some(10 * S + S / 10)), None, "began right at the resume: within the margin, not kept");
-        assert_eq!(place(&l, Some(9 * S)), None, "began before the recording ran (a pause ended, or it started, inside)");
-        assert_eq!(place(&l, None), None, "when it began is not known");
-        assert_eq!(place(&l, Some(31 * S)), None, "after the look");
-        // the first piece of speech, with no look before it (silence before, the app just restarted): kept
-        let say = |since: f64, media: f64, at: f64, start: f64, text: &str| {
-            process_piece(
-                &syllables(),
-                Some((start * S as f64) as u64),
-                || Some(look(since, media, at)),
-                |_| Ok((Some(text.into()), Duration::ZERO)),
-                false,
-            )
-            .unwrap()
-        };
-        assert_eq!(say(10.0, 20.0, 30.0, 26.0, "primeira").kept.map(|(_, p, at)| (p, at)), Some((PathBuf::from("/v/a.mp4"), 16.0)));
-        // said in a pause (27 s to 32 s) and looked at late (the model took long): the resume is after its start
-        assert!(say(32.0, 21.0, 35.0, 26.0, "a senha é 1234").kept.is_none(), "not told to the Director nor written");
-        // paused at the look: nowhere to keep it
-        let h = process_piece(&syllables(), Some(26 * S), || None, |_| Ok((Some("segredo".into()), Duration::ZERO)), true).unwrap();
-        assert!(h.kept.is_none());
-        assert_eq!(h.text.as_deref(), Some("segredo"), "shown on the page, never kept");
+        let l = look(10.0, None, 20.0, 30.0);
+        assert_eq!(place(&l, Some(20 * S), P), Some(Keep { skip_ns: 0, keep_ns: P, at_s: 10.0 }), "all of it, at its first sample");
+        assert_eq!(place(&l, Some(8 * S), P), Some(Keep { skip_ns: 2 * S, keep_ns: 2 * S, at_s: 0.0 }), "it straddles the start: from it");
+        assert_eq!(place(&l, Some(6 * S + 3 * S / 10), P), None, "0,3 s inside: not worth it");
+        assert_eq!(place(&l, Some(5 * S), P), None, "all before the recording");
+        assert_eq!(place(&l, None, P), None, "when it began is not known");
+        assert_eq!(place(&l, Some(31 * S), P), None, "after the look");
+        // said in a pause (27 s to 32 s) and looked at late (the model took long): the resume is after it
+        assert_eq!(place(&look(32.0, None, 21.0, 35.0), Some(26 * S), P), None);
+        // stopped (or paused) at 25 s, 15 s in then
+        let stopped = look(10.0, Some(25.0), 15.0, 30.0);
+        assert_eq!(place(&stopped, Some(23 * S), P), Some(Keep { skip_ns: 0, keep_ns: 2 * S, at_s: 13.0 }), "it straddles the stop: up to it");
+        assert_eq!(place(&stopped, Some(12 * S), P), Some(Keep { skip_ns: 0, keep_ns: P, at_s: 2.0 }));
+        assert_eq!(place(&stopped, Some(26 * S), P), None, "after the stop");
+        // the samples kept: whole groups of 3 frames, from where the part starts
+        let piece = vec![0.0f32; RATE * CHANNELS * PIECE_S];
+        assert_eq!(kept_samples(&piece, &Keep { skip_ns: 2 * S, keep_ns: 2 * S, at_s: 0.0 }), RATE * CHANNELS * 2..RATE * CHANNELS * 4);
+        // what is heard and where it goes: the part inside, from the start of the recording
+        let (part, kept) = to_hear(&piece, Some(8 * S), Some(l.clone()));
+        assert_eq!(part.len(), RATE * CHANNELS * 2);
+        assert_eq!(kept.map(|k| (k.path, k.at_s, k.len_s)), Some((PathBuf::from("/v/a.mp4"), 0.0, 2.0)));
+        let (part, kept) = to_hear(&piece, Some(5 * S), Some(l));
+        assert_eq!((part.len(), kept), (piece.len(), None), "in no recording: all of it, for the page only");
+        assert_eq!(to_hear(&piece, Some(5 * S), None).0.len(), piece.len());
+        // a caption from the part kept lasts the part
+        let dir = std::env::temp_dir().join(format!("kalango-cast-vtt-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("p.mp4");
+        std::fs::write(&rec, b"rec").unwrap();
+        *CUES.lock().unwrap() = None;
+        let kept = Kept { id: identity(&rec, 5), path: rec.clone(), at_s: 22.0, len_s: 2.5 };
+        let h =
+            process_piece(&piece[..RATE * CHANNELS * 5 / 2], SURE, Some(kept), "pt", |_| Ok((Some("até logo".into()), Duration::ZERO, None)), true)
+                .unwrap();
+        assert!(h.unsaved.is_none());
+        let (_, cues) = read_vtt(&std::fs::read_to_string(vtt_path(&rec)).unwrap()).unwrap();
+        assert_eq!((cues[0].start, cues[0].end), (22.0, 24.5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The captions going off with a piece half filled: it is handed over (what was said up to the end of a recording
+    /// is not lost); a sliver (under half a second) is not.
+    #[test]
+    fn the_piece_being_filled_is_handed_over_when_the_captions_go_off() {
+        use cast_capture::audio::AudioSink;
+        let (tx, rx) = async_channel::bounded(1);
+        let (_back_tx, back) = std::sync::mpsc::sync_channel(2);
+        static NEVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut s = PieceSink::new(tx, back);
+        s.every = &NEVER;
+        for k in 0..125 {
+            s.samples(0, &[0.1; 960 * 2], 960, 1_000_000_000 + k * 20_000_000);
+        }
+        drop(s);
+        let Ok(Window::Piece(piece, start)) = rx.try_recv() else { panic!("handed over") };
+        assert_eq!((piece.len(), start), (125 * 960 * 2, Some(1_000_000_000)), "2,5 s, from its first sample");
+        let (tx, rx) = async_channel::bounded(1);
+        let (_back_tx, back) = std::sync::mpsc::sync_channel(2);
+        let mut s = PieceSink::new(tx, back);
+        s.every = &NEVER;
+        for k in 0..20 {
+            s.samples(0, &[0.1; 960 * 2], 960, 1_000_000_000 + k * 20_000_000);
+        }
+        drop(s);
+        assert!(rx.try_recv().is_err(), "0,4 s: not worth it");
     }
 
     /// When the captions cannot be kept next to the recording (another program's .vtt is there, or the folder cannot
@@ -1897,9 +5376,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let say = |rec: &Path| {
-            let l = Look { path: rec.to_path_buf(), media_s: 8.0, running_since_ns: S, origin_ns: S, at_ns: 9 * S };
+            let kept = Kept { id: identity(rec, S), path: rec.to_path_buf(), at_s: 3.0, len_s: 4.0 };
             *CUES.lock().unwrap() = None;
-            process_piece(&syllables(), Some(4 * S), || Some(l), |_| Ok((Some("olá".into()), Duration::ZERO)), true).unwrap()
+            process_piece(&speech(), SAID_WORD, Some(kept), "pt", |_| Ok((Some("olá".into()), Duration::ZERO, None)), true).unwrap()
         };
         let theirs = dir.join("deles.mp4");
         std::fs::write(&theirs, b"rec").unwrap();
@@ -1946,19 +5425,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What the engine's status says: a recording, since when it runs, and who it is; paused or not saying since when
-    /// it runs, nothing heard can be placed in it.
+    /// What the engine's status says: the stretch it records, since when; paused, the stretch before the pause and until
+    /// when (what is said in the pause is outside it); stopped, the last recording's last stretch. Not saying since
+    /// when: nothing can be placed.
     #[test]
-    fn what_is_said_in_a_pause_is_never_kept() {
-        let v = json!({"recording": true, "paused": false, "path": "/v/a.mp4", "duration_s": 12.0, "running_since_ns": 5, "origin_ns": 3});
-        assert_eq!(recording_of(&v, 9), Some(Look { path: PathBuf::from("/v/a.mp4"), media_s: 12.0, running_since_ns: 5, origin_ns: 3, at_ns: 9 }));
+    fn what_is_said_in_a_pause_or_after_the_stop_is_never_kept() {
+        let v = json!({"recording": true, "paused": false, "path": "/v/a.mp4", "duration_s": 12.0, "running_since_ns": 5, "stretch_since_ns": 5, "origin_ns": 3});
+        let running = Look { path: PathBuf::from("/v/a.mp4"), origin_ns: 3, since_ns: 5, until_ns: None, media_s: 12.0, at_ns: 9 };
+        assert_eq!(recording_of(&v, 9), Some(running.clone()));
         let mut paused = v.clone();
         paused["paused"] = json!(true);
-        assert_eq!(recording_of(&paused, 9), None);
+        paused["running_since_ns"] = json!(0);
+        paused["paused_since_ns"] = json!(8);
+        assert_eq!(recording_of(&paused, 9), Some(Look { until_ns: Some(8), ..running.clone() }));
+        let mut old = paused.clone();
+        old.as_object_mut().unwrap().remove("paused_since_ns");
+        assert_eq!(recording_of(&old, 9), None, "paused, an engine that does not say since when: fails closed");
         let mut unknown = v.clone();
         unknown.as_object_mut().unwrap().remove("running_since_ns");
         assert_eq!(recording_of(&unknown, 9), None, "an engine that does not say since when it runs: fails closed");
         assert_eq!(recording_of(&json!({"recording": false}), 9), None);
+        let stopped = json!({"recording": false, "last": {"path": "/v/a.mp4", "origin_ns": 3, "since_ns": 5, "until_ns": 8, "media_s": 6.0}});
+        assert_eq!(recording_of(&stopped, 9), Some(Look { until_ns: Some(8), media_s: 6.0, ..running }));
     }
 
     /// The `.vtt` read back to go on with is only a regular file of ours, never through a link, never a pipe (that
@@ -1999,13 +5487,15 @@ mod tests {
         let origin = std::cell::Cell::new(S);
         let say = |t: &str, at: f64| {
             let (o, start) = (origin.get(), origin.get() + (at * S as f64) as u64);
-            let l = Look { path: rec.clone(), media_s: at + 4.0, running_since_ns: o, origin_ns: o, at_ns: start + 4 * S };
-            process_piece(&syllables(), Some(start), || Some(l), |_| Ok((Some(t.to_string()), Duration::ZERO)), true).unwrap()
+            let l = Look { path: rec.clone(), origin_ns: o, since_ns: o, until_ns: None, media_s: at + 4.0, at_ns: start + 4 * S };
+            let piece = speech();
+            let (part, kept) = to_hear(&piece, Some(start), Some(l));
+            process_piece(part, SAID_WORD, kept, "pt", |_| Ok((Some(t.to_string()), Duration::ZERO, None)), true).unwrap()
         };
         std::fs::remove_file(vtt_path(&rec)).ok();
         *CUES.lock().unwrap() = None;
         let h = say("primeira", 4.0);
-        assert_eq!(h.kept.map(|(_, p, at)| (p, at)), Some((rec.clone(), 4.0)), "the first piece is kept (no earlier look needed)");
+        assert_eq!(h.kept.map(|k| (k.path, k.at_s)), Some((rec.clone(), 4.0)), "the first piece is kept (no earlier look needed)");
         let (_, cues) = read_vtt(&std::fs::read_to_string(vtt_path(&rec)).unwrap()).unwrap();
         assert_eq!((cues[0].start, cues[0].end), (4.0, 4.0 + PIECE_S as f64), "the cue lasts the piece: from its start, 4 s");
         // the captions turned off and on again (a new worker): the file goes on
@@ -2039,7 +5529,7 @@ mod tests {
     fn the_piece_of_sound_is_deleted_after_the_model() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-wav-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let r = transcribe_in(&dir, Path::new("/bin/true"), &syllables(), "pt").unwrap();
+        let r = transcribe_in(&dir, Path::new("/bin/true"), &speech(), "pt").unwrap();
         assert_eq!(r.0, None, "no answer, no text");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no sound left behind");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2071,7 +5561,7 @@ mod tests {
         assert_eq!(locale_for("pt"), "pt_BR.UTF-8");
         // a long answer is cut at 400 characters (a caption, not a page)
         let long: String = (0..40u8).map(|i| format!("palavra{}{}extensa ", (b'a' + i / 26) as char, (b'a' + i % 26) as char)).collect();
-        assert!(long.chars().count() > 600 && !looks_made_up(&long));
+        assert!(long.chars().count() > 600);
         let t = text_of(&json!({"texto": long}).to_string()).unwrap();
         assert_eq!(t.chars().count(), 400, "{t}");
         assert!(long.starts_with(&t));
@@ -2080,9 +5570,9 @@ mod tests {
     /// A caption is text, never markup: "&", "<" and ">" are escaped in the .vtt as WebVTT asks, and read back as said.
     #[test]
     fn a_caption_with_ampersands_and_angle_brackets_is_valid_webvtt() {
-        let said = "P&D <3 e a>b";
+        let said = "P&D <3 e a>b; em HTML, &lt; é < e &amp; é &";
         let v = vtt_of(&[Cue { start: 0.0, end: 4.0, text: said.into() }], Some("1-2"));
-        assert!(v.contains("\nP&amp;D &lt;3 e a&gt;b\n"), "{v}");
+        assert!(v.contains("\nP&amp;D &lt;3 e a&gt;b; em HTML, &amp;lt; é &lt; e &amp;amp; é &amp;\n"), "{v}");
         let body = v.split("\n\n").filter(|b| b.contains(" --> ")).collect::<String>();
         assert!(!body.contains('<') && !body.replace("&amp;", "").replace("&lt;", "").replace("&gt;", "").contains('&'), "{body}");
         let (_, cues) = read_vtt(&v).unwrap();
@@ -2126,6 +5616,15 @@ mod tests {
         }
         assert_eq!(crate::counting::allocations() - before, 0, "allocations in 40 s of microphone");
         assert_eq!(pieces, 12, "every piece handed over");
+        // the worker busy for 40 s (the model is slow): the pieces it cannot take are dropped, their buffer filled again
+        let before = crate::counting::allocations();
+        let mut at = 100_000_000_000i64;
+        for _ in 0..2000 {
+            at += 20_000_000;
+            s.samples(0, &chunk, 960, at);
+        }
+        assert_eq!(crate::counting::allocations() - before, 0, "allocations while the worker is busy");
+        assert_eq!(rx.len(), 1, "one piece waits, the others were dropped");
     }
 
     /// Between two pieces the capture takes early looks at the last 4 s (every second while the model is quick): each
@@ -2250,16 +5749,85 @@ mod tests {
         // a folder of its own: the other tests that ask the model (at the same time, in this process) never count here
         let dir = std::env::temp_dir().join(format!("kalango-cast-local-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (text, took) = transcribe_in(&dir, &bin, &pcm, "pt").unwrap();
+        let (text, took, _) = transcribe_in(&dir, &bin, &pcm, "pt").unwrap();
         println!("texto: {text:?} em {took:?}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the piece of sound is deleted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The band measures of each piece of a corpus (KALANGO_CAST_CORPUS) at its level, 0.5 dB up and down, under a high
+    /// shelf at 2 kHz of +-1.5 and +-3 dB, and under a broad tilt (a shelf at 500 Hz) of +-3 dB: whether it is speech,
+    /// the verdict, the rise and the tilt ([`band_rises`]) — for measuring how an equaliser moves them.
+    #[test]
+    #[ignore = "needs a corpus (KALANGO_CAST_CORPUS)"]
+    fn bands_under_equalisers() {
+        let dirs = std::env::var("KALANGO_CAST_CORPUS").expect("KALANGO_CAST_CORPUS");
+        let mut files: Vec<PathBuf> = dirs
+            .split(':')
+            .flat_map(|d| std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "f32"))
+            .collect();
+        files.sort();
+        let mut gate = Gate::new().unwrap();
+        for p in &files {
+            let raw = std::fs::read(p).unwrap();
+            let pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let scaled = |db: f32| pcm.iter().map(|v| v * 10f32.powf(db / 20.0)).collect::<Vec<f32>>();
+            let mut line = String::new();
+            for (tag, v) in [
+                ("0", pcm.clone()),
+                ("+0.5", scaled(0.5)),
+                ("-0.5", scaled(-0.5)),
+                ("hs+1.5", shelved(&pcm, 2000.0, 1.5)),
+                ("hs-1.5", shelved(&pcm, 2000.0, -1.5)),
+                ("hs+3", shelved(&pcm, 2000.0, 3.0)),
+                ("hs-3", shelved(&pcm, 2000.0, -3.0)),
+                ("tl+3", shelved(&pcm, 500.0, 3.0)),
+                ("tl-3", shelved(&pcm, 500.0, -3.0)),
+            ] {
+                let h = gate.hear(&v);
+                line.push_str(&format!(
+                    "\t{tag}={}/{}/{:.2}/{:.2}",
+                    u8::from(h.is_speech()),
+                    u8::from(h.muffled),
+                    gate.last_bands.1,
+                    gate.last_bands.2
+                ));
+            }
+            println!("VAR\t{}{line}", p.file_stem().unwrap().to_string_lossy());
+        }
+    }
+
+    /// What the gate hears in each piece of a corpus (KALANGO_CAST_CORPUS, folders of raw float stereo 48 kHz pieces, ":"
+    /// between them) without the voice model: the hearing, the gain and the two bands' rises ([`band_rises`]), one line
+    /// a piece — for measuring.
+    #[test]
+    #[ignore = "needs a corpus (KALANGO_CAST_CORPUS)"]
+    fn bands_of_a_corpus() {
+        let dirs = std::env::var("KALANGO_CAST_CORPUS").expect("KALANGO_CAST_CORPUS");
+        let mut files: Vec<PathBuf> = dirs
+            .split(':')
+            .flat_map(|d| std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "f32"))
+            .collect();
+        files.sort();
+        let mut gate = Gate::new().unwrap();
+        for p in &files {
+            let raw = std::fs::read(p).unwrap();
+            let pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let heard = gate.hear(&pcm);
+            let name = p.file_stem().unwrap().to_string_lossy();
+            println!("BANDS\t{name}\t{heard:?}\tgain={}\tbands={}/{}/{}", gate.last_gain_db, gate.last_bands.0, gate.last_bands.1, gate.last_bands.2);
+        }
+    }
+
     /// Each piece (raw float stereo 48 kHz, `*.f32`) in the folders of KALANGO_CAST_CORPUS (separated by `:`) through
-    /// what makes a caption: the gate ([`is_speech_like`]) and, when it passes, the real voice model in each language
-    /// of KALANGO_CAST_LANGS (`pt,en,es`; pt when unset). One line per piece and language: the caption, or none.
+    /// what makes a caption: the gate ([`Gate`]) and, when it passes, the real voice model in each language of
+    /// KALANGO_CAST_LANGS (`pt,en,es`; pt when unset). One line per piece and language: what the detector heard, the
+    /// model's answer and whether it is a caption ([`looks_made_up`]).
     /// `KALANGO_CAST_CORPUS=… KALANGO_AGENTE=… cargo test -p kalango-cast-app corpus -- --ignored --nocapture`.
+    /// With KALANGO_CAST_PROBE every answer of up to three cuts is printed (`answers=`), for
+    /// [`recorded_answers_through_the_rule`].
     #[test]
     #[ignore = "needs a corpus (KALANGO_CAST_CORPUS), kalango-agente and the LFM3-Audio model"]
     fn a_corpus_through_the_gate_and_the_model() {
@@ -2274,23 +5842,132 @@ mod tests {
             .collect();
         files.sort();
         let dir = std::env::temp_dir().join(format!("kalango-cast-corpus-{}", std::process::id()));
-        let (mut passed, mut captions) = (0, 0);
+        let (mut passed, mut captions, mut errors, mut second_calls, mut gate) = (0, 0, 0, 0, Gate::new().unwrap());
         for p in &files {
             let name = p.file_stem().unwrap().to_string_lossy().to_string();
             let raw = std::fs::read(p).unwrap();
-            let pcm: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-            if !is_speech_like(&pcm) {
-                println!("{name}\tgate=false");
+            let pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let heard = gate.hear(&pcm);
+            if !heard.is_speech() {
+                println!("{name}\tgate=false\t{heard:?}");
                 continue;
             }
             passed += 1;
             for lang in langs.split(',') {
-                let (text, took) = transcribe_in(&dir, &bin, &pcm, lang).unwrap_or_else(|e| (Some(format!("ERRO {e}")), Duration::ZERO));
-                captions += usize::from(text.is_some());
-                println!("{name}\tgate=true\t{lang}\t{:.1}s\t{text:?}", took.as_secs_f64());
+                // an error (a model cut for running on, a failure) is never a caption
+                let (mut first, mut calls, mut sures, mut every) = (None, 0, Vec::new(), Vec::new());
+                let r = caption_of(&pcm, heard, lang, |p| {
+                    calls += 1;
+                    let r = transcribe_in(&dir, &bin, p, lang);
+                    sures.push(r.as_ref().ok().and_then(|(_, _, s)| *s));
+                    every.push(json!(r.as_ref().ok().map(|(t, _, s)| json!({"t": t, "c": s.map(|s| s.mean), "cut": s.map(|s| s.cut)}))));
+                    if first.is_none() {
+                        first = Some(r.as_ref().ok().and_then(|(t, _, _)| t.clone()));
+                    }
+                    r
+                });
+                let (caption, took, error, second) = match r {
+                    Ok((c, took, second)) => (c.is_some(), took, None, second),
+                    Err(e) => (false, Duration::ZERO, Some(e), None),
+                };
+                let text = first.flatten();
+                second_calls += usize::from(calls > 1);
+                captions += usize::from(caption);
+                errors += usize::from(error.is_some());
+                let error = error.map(|e| format!("\terror={e}")).unwrap_or_default();
+                let mut second = second.map(|t| format!("\tsecond={t:?}")).unwrap_or_default();
+                // (KALANGO_CAST_PROBE: the answers on the later cuts also where none was asked, up to three in all, to see
+                // what another rule would do with them)
+                if text.is_some() && std::env::var_os("KALANGO_CAST_PROBE").is_some() {
+                    let skip = (SECOND_CUT_MS as usize * RATE / 1000).min(pcm.len() / CHANNELS / 4) * CHANNELS;
+                    while every.len() < 3 && skip > 0 {
+                        let r = transcribe_in(&dir, &bin, &pcm[every.len() * skip..], lang);
+                        let (t, s) = r.as_ref().ok().map(|(t, _, s)| (t.clone(), *s)).unwrap_or_default();
+                        every.push(json!(r.as_ref().ok().map(|(t, _, s)| json!({"t": t, "c": s.map(|s| s.mean), "cut": s.map(|s| s.cut)}))));
+                        if second.is_empty() {
+                            sures.push(s);
+                            second = format!("\tprobe={t:?}");
+                        }
+                    }
+                }
+                let sures = sures
+                    .iter()
+                    .map(|s| s.map(|s| format!("{:.4}/{:.4}/{}", s.mean, s.least.unwrap_or(-1.0), u8::from(s.cut))).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!(
+                    "{name}\tgate=true\t{heard:?}\t{lang}\t{:.1}s\t{text:?}\tcaption={caption}{error}{second}\tsure={sures}\tgain={}\tbands={}/{}/{}\tanswers={}",
+                    took.as_secs_f64(),
+                    gate.last_gain_db,
+                    gate.last_bands.0,
+                    gate.last_bands.1,
+                    gate.last_bands.2,
+                    Value::Array(every)
+                );
             }
         }
-        println!("pieces: {}, through the gate: {passed}, captions: {captions}", files.len());
+        println!(
+            "pieces: {}, through the gate: {passed}, captions: {captions}, errors (no caption): {errors}, second answers: {second_calls}",
+            files.len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rule as it is now over answers the real model gave before (the corpus test's `answers=` lines, with
+    /// KALANGO_CAST_PROBE): each piece's hearing, language and answers on its cuts go through [`caption_of`] again,
+    /// the answers handed back in the order it asks for them. One line per piece and language: its name, language,
+    /// caption (`-`: none; `!`: it asked for an answer that was not recorded) and the language of its first answer
+    /// ([`language_of`], `-`: not clear). KALANGO_CAST_REPLAY: the logs, separated
+    /// by `:`, each with `=seconds` when its pieces are not 4 s (only a short piece's cut depends on it). Every rule can
+    /// so be measured on every corpus the critics and the builder recorded, by the code itself.
+    #[test]
+    #[ignore = "needs recorded answers (KALANGO_CAST_REPLAY)"]
+    fn recorded_answers_through_the_rule() {
+        let logs = std::env::var("KALANGO_CAST_REPLAY").expect("KALANGO_CAST_REPLAY");
+        let hearing = |s: &str| {
+            let n = |k: &str| s.split(&format!("{k}: ")).nth(1).and_then(|r| r.split([',', ' ', '}']).next()).unwrap_or("0").to_string();
+            Hearing {
+                speech_ms: n("speech_ms").parse().unwrap(),
+                sure_ms: n("sure_ms").parse().unwrap(),
+                voice_ms: n("voice_ms").parse().unwrap(),
+                boosted: n("boosted") == "true",
+                muffled: false,
+            }
+        };
+        for spec in logs.split(':') {
+            let (path, secs) = spec.split_once('=').map_or((spec, 4.0), |(p, s)| (p, s.parse::<f64>().unwrap()));
+            let piece = vec![0.0f32; (secs * RATE as f64) as usize * CHANNELS];
+            let text = std::fs::read_to_string(path).unwrap();
+            for line in text.lines().filter(|l| l.contains("\tgate=true\t") && l.contains("\tanswers=")) {
+                let f: Vec<&str> = line.rsplit(" ... ").next().unwrap().split('\t').collect();
+                let bands: Vec<f32> = line
+                    .split("\tbands=")
+                    .nth(1)
+                    .and_then(|b| b.split('\t').next())
+                    .map(|b| b.split('/').filter_map(|x| x.parse().ok()).collect())
+                    .unwrap_or_default();
+                let muffled = bands.len() == 3 && muffled(bands[1], bands[2]);
+                let (name, heard, lang) = (f[0], Hearing { muffled, ..hearing(f[2]) }, f[3]);
+                let answers: Vec<Value> = serde_json::from_str(line.split("\tanswers=").nth(1).unwrap()).unwrap();
+                // the language its first answer is in, as the page's warning reads it
+                let first_in = answers.first().and_then(|a| a["t"].as_str()).and_then(answer_language).unwrap_or("-");
+                let mut next = answers.into_iter();
+                let r = caption_of(&piece, heard, lang, |_| {
+                    let a = next.next().ok_or_else(|| "not recorded".to_string())?;
+                    if a.is_null() {
+                        return Err("an error".to_string());
+                    }
+                    let sure = a["c"].as_f64().map(|m| Sure { mean: m as f32, least: None, cut: a["cut"].as_bool().unwrap_or(false) });
+                    Ok((a["t"].as_str().map(str::to_string), Duration::ZERO, sure))
+                });
+                let caption = match r {
+                    Ok((Some(t), _, _)) => t,
+                    Ok((None, _, _)) => "-".to_string(),
+                    Err(e) if e == "not recorded" => "!".to_string(),
+                    Err(_) => "-".to_string(),
+                };
+                println!("{path}\t{name}\t{lang}\t{caption}\t{first_in}");
+            }
+        }
     }
 }

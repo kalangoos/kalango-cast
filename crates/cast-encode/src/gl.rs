@@ -110,7 +110,7 @@ macro_rules! sym {
 }
 
 struct Egl {
-    _lib: Library,
+    _lib: &'static Library,
     get_proc_address: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     initialize: unsafe extern "C" fn(EGLDisplay, *mut EGLint, *mut EGLint) -> EGLBoolean,
     terminate: unsafe extern "C" fn(EGLDisplay) -> EGLBoolean,
@@ -687,8 +687,8 @@ fn cstr(p: *const c_char) -> String {
 
 impl Egl {
     fn load() -> Result<Egl, GlError> {
-        // SAFETY: loading libEGL runs its initialisers, which are designed to be loaded this way (glvnd).
-        let lib = unsafe { Library::new("libEGL.so.1") }.map_err(|e| err(format!("libEGL: {e}")))?;
+        // (loaded once and kept: crate::driver_library)
+        let lib = crate::driver_library("libEGL.so.1").map_err(|e| err(format!("libEGL: {e}")))?;
         let get_proc_address: unsafe extern "C" fn(*const c_char) -> *mut c_void =
             sym!(lib, "eglGetProcAddress").ok_or_else(|| err("eglGetProcAddress"))?;
         macro_rules! ext {
@@ -820,6 +820,8 @@ impl GlContext {
     /// A desktop GL 4.5 core context on the GPU whose render node is `render_node` (or the first GPU with one), made
     /// current on this thread.
     pub fn new(render_node: Option<&str>) -> Result<GlContext, GlError> {
+        // no program is started while the driver starts (NVIDIA's fork handler before its lock: cast_core::fork)
+        let _gpu = cast_core::fork::gpu_starting();
         let egl = Egl::load()?;
         let mut devices = [ptr::null_mut(); 16];
         let mut n = 0;
@@ -900,6 +902,8 @@ impl GlContext {
             (gl.GenFramebuffers)(1, &mut read_fbo);
             (gl.GenFramebuffers)(1, &mut draw_fbo);
         }
+        // (the vendor's libraries the driver just loaded: held from now on)
+        crate::keep_vendor_libraries();
         let mut g = GlContext {
             egl,
             gl,
@@ -930,6 +934,8 @@ impl GlContext {
     /// A new context on the root's GPU that shares its textures and fences, made current on this thread. It leaves
     /// the display to the root: drop every shared context before the root.
     pub fn new_shared(root: ShareRoot, render_node: String) -> Result<GlContext, GlError> {
+        // no program is started while the driver makes a context (NVIDIA's fork handler before its lock: cast_core::fork)
+        let _gpu = cast_core::fork::gpu_starting();
         let egl = Egl::load()?;
         // SAFETY: a plain API switch.
         unsafe { (egl.bind_api)(EGL_OPENGL_API) };
@@ -2020,6 +2026,7 @@ impl Drop for GlContext {
             self.free_blur_target(t);
         }
         self.free_shrink();
+        let _gpu = cast_core::fork::gpu_starting();
         // SAFETY: the framebuffers are this handle's own, in its context, current on this thread.
         unsafe {
             (self.gl.DeleteFramebuffers)(1, &self.read_fbo);
@@ -2748,5 +2755,42 @@ mod tests {
             eprintln!("read back 640 × 360 after an upload, fresh context: {times:?} µs");
             g.delete_texture(tex);
         }
+    }
+}
+
+#[cfg(test)]
+mod area_tests {
+    use super::*;
+
+    /// On the GPU (skipped where there is none): an area with nothing of it on the frame (empty, past the edge) is never
+    /// copied as the whole frame: the copy fails and the target keeps what it had; an area on the frame is copied.
+    #[test]
+    fn an_area_off_the_frame_copies_nothing() {
+        let mut g = match GlContext::new(None) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("no GPU here ({e}): skipped");
+                return;
+            }
+        };
+        // a 64 × 32 frame: left half red, right half blue (BGRA)
+        let mut px = Vec::new();
+        for _y in 0..32 {
+            for x in 0..64 {
+                px.extend_from_slice(if x < 32 { &[0, 0, 255, 255] } else { &[255, 0, 0, 255] });
+            }
+        }
+        let frame = cast_core::VideoFrame::Shm(cast_core::ShmFrame { data: &px, width: 64, height: 32, stride: 256, fourcc: fourcc::XRGB8888 });
+        let (src, w, h) = g.frame_texture(&frame).unwrap();
+        let dst = g.create_texture(32, 32);
+        let rect = |x, y, width, height| Rect { x, y, width, height };
+        for off in [rect(0, 0, 0, 0), rect(0, 0, 1, 1), rect(5000, 0, 100, 100), rect(0, 32, 16, 16), rect(64, 0, 32, 32)] {
+            assert!(g.blit(src, w, h, Some(off), dst, 32, 32).is_err(), "{off:?}: the copy fails");
+        }
+        // the right half only: blue everywhere, nothing of the red half
+        g.blit(src, w, h, Some(rect(32, 0, 32, 32)), dst, 32, 32).unwrap();
+        let mut out = Vec::new();
+        g.read_bgra(dst, 32, 32, &mut out);
+        assert!(out.chunks(4).all(|p| p[..3] == [255, 0, 0]), "only the area");
     }
 }

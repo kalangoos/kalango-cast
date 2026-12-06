@@ -16,7 +16,9 @@ use serde_json::json;
 
 use crate::client::{self, CallError, EventLink};
 use crate::daemon::{self, Service};
-use crate::model::{format_timer, CaptureState, DaemonState, Effect, Model, Msg, Phase, Profile, SourceList, StartConfig};
+use crate::model::{
+    format_timer, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, RequestFacts, Scope, SourceList, StartConfig,
+};
 use crate::motion::{self, Spring};
 use crate::style;
 
@@ -65,8 +67,8 @@ pub(crate) struct Widgets {
     pub(crate) banner_label: gtk::Label,
     pub(crate) banner_dismiss: gtk::Button,
     pub(crate) banner_relink: gtk::Button,
-    pub(crate) banner_icon: gtk::DrawingArea,
-    pub(crate) banner_done_icon: gtk::DrawingArea,
+    /// The banner's alert icon and its check (a result that went well).
+    pub(crate) banner_icons: [gtk::DrawingArea; 2],
     pub(crate) profile_btns: Vec<(Profile, gtk::ToggleButton)>,
     /// The collection's scenes (rebuilt from `scenes`), its "+", and the collection's and transition's choices.
     pub(crate) scene_list: gtk::Box,
@@ -126,6 +128,15 @@ pub(crate) struct Widgets {
     pub(crate) folder_btn: gtk::Button,
     pub(crate) desktop_switch: gtk::Switch,
     pub(crate) mic_switch: gtk::Switch,
+    /// Under each Mixer row, while a recording runs: whether that recording captures it (from `record.status`; the
+    /// switch above is the choice for the next recording).
+    pub(crate) desktop_now: gtk::Label,
+    pub(crate) mic_now: gtk::Label,
+    /// The Audio page's line of what the recording in progress captures.
+    pub(crate) audio_now: gtk::Label,
+    /// The recording indicator in the window's own header, on every page: a red dot, what records and for how long.
+    pub(crate) header_rec: gtk::Box,
+    pub(crate) header_rec_label: gtk::Label,
     /// "Capture the cursor" (the Add source dialog): sent as `record.start`'s `cursor`.
     pub(crate) cursor_check: gtk::CheckButton,
     /// Each sound also in a file of its own (bound to the Audio page's "Own ISO track").
@@ -136,7 +147,14 @@ pub(crate) struct Widgets {
     pub(crate) scrim: gtk::Box,
     /// The output folder, shared with the "After recording" page.
     pub(crate) out_folder: Rc<RefCell<PathBuf>>,
+    /// The replay card's button and line (F9 presses the button).
+    pub(crate) replay: crate::iso::ReplayControls,
     pub(crate) file_label: gtk::Label,
+    /// Whether the click being handled comes from the person's own press of Record (or its shortcut): what says a start
+    /// is theirs.
+    pub(crate) hand: crate::control::Hand,
+    /// The Control page's list of the programs allowed for longer.
+    pub(crate) grants: crate::control::GrantsPanel,
 }
 
 struct UiState {
@@ -145,12 +163,19 @@ struct UiState {
     /// The rows' keys the recording had lost when the list was last drawn (a row says it is lost).
     rendered_lost: Vec<String>,
     last_config: Option<StartConfig>,
+    /// The start's folder may be created (it is the default Videos folder): done off the GTK thread, before the start.
+    last_folder_create: bool,
+    /// The list of the programs allowed for longer, as drawn (its version).
+    grants_drawn: Option<u64>,
     dialog: Option<gtk::Window>,
     /// The request the open dialog shows, and whether as our own (a different one, or the same one known to be
     /// ours only now, means a new dialog: its words say who asks).
     dialog_request: Option<(String, bool)>,
     dialog_countdown: Option<gtk::Label>,
-    dialog_buttons: Vec<gtk::Button>,
+    /// The open dialog's "Deny" and "Allow" (see [`allow_widget`]).
+    dialog_buttons: Option<(gtk::Button, allow_now::AllowNow)>,
+    /// Its "Deny and do not ask again" (another program's request only).
+    dialog_deny_block: Option<allow_now::AllowNow>,
     /// A row selection made by the code (a list rebuild) must not count as the person's choice.
     rebuilding: bool,
     /// The transition choice's texts are being rewritten (its selection then is not the person's).
@@ -175,7 +200,17 @@ struct App {
     link: EventLink,
     socket: PathBuf,
     service: Arc<Mutex<Option<Service>>>,
-    secret: Arc<Mutex<Option<String>>>,
+    /// The window's decisions about its service: when to start it (again, with backoff), the stop by force of a frozen
+    /// one (no other is started meanwhile), and none at all once the window quits.
+    lifecycle: RefCell<daemon::Lifecycle>,
+    /// The window quits (set before its service is taken to be stopped): a start already under way off the GTK thread
+    /// sees it, starts nothing, or stops what it started.
+    quitting: Arc<AtomicBool>,
+    /// Closing: the recording and the service are being finished off the GTK thread.
+    closing: Cell<bool>,
+    /// That is done: the window may really close.
+    closed: Cell<bool>,
+    secret: client::Credential,
     sources_busy: Arc<AtomicBool>,
     status_busy: Arc<AtomicBool>,
     /// A `preview.status` is under way (the editor's background blur's time).
@@ -184,6 +219,10 @@ struct App {
     tick: Cell<u64>,
     /// The preview asked for again once the scene's changes rest (see [`App::preview_follows_soon`]).
     preview_timer: RefCell<Option<glib::SourceId>>,
+    /// When the status may be asked next (later and later while the service does not answer).
+    next_status: Cell<Instant>,
+    /// Enter allows on the open dialog (our own start, once "Allow" can be pressed: see [`apply_keys`]).
+    dialog_enter: Rc<Cell<bool>>,
 }
 
 /// How long the scene's changes rest before the preview is asked for again.
@@ -214,11 +253,32 @@ pub fn default_folder() -> PathBuf {
     glib::user_special_dir(glib::UserDirectory::Videos).unwrap_or_else(|| glib::home_dir().join("Videos"))
 }
 
+/// Whether the process was started with `sig` ignored (SIG_IGN kept across exec).
+fn ignored(sig: libc::c_int) -> bool {
+    // SAFETY: sigaction only reads the disposition into a local (no new one is given)
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Makes the folder when it is the default one and missing (`create`), then checks it ([`check_folder`]). Touches the
+/// disk: never on the GTK thread.
+pub fn ready_folder(dir: &std::path::Path, create: bool) -> Result<(), String> {
+    if create && !dir.exists() {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            trf("The folder {dir} cannot be used: {why}", &[("dir", dir.display().to_string()), ("why", cast_core::text::humane(&e.to_string()))])
+        })?;
+    }
+    check_folder(dir)
+}
+
 /// Whether the folder exists and is the person's own (the engine refuses anything else), with the reason if not.
 pub fn check_folder(dir: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(dir)
-        .map_err(|e| trf("The folder {dir} cannot be used: {why}", &[("dir", dir.display().to_string()), ("why", e.to_string())]))?;
+    let meta = std::fs::metadata(dir).map_err(|e| {
+        trf("The folder {dir} cannot be used: {why}", &[("dir", dir.display().to_string()), ("why", cast_core::text::humane(&e.to_string()))])
+    })?;
     // SAFETY: getuid has no preconditions.
     let me = unsafe { libc::getuid() };
     if !meta.is_dir() || meta.uid() != me {
@@ -241,7 +301,7 @@ pub fn run() -> glib::ExitCode {
         }
         build(app);
     });
-    app.run()
+    end_now(app.run())
 }
 
 /// The texts and boxes on screen under `w`, with their place in `window` (for comparing the screens with the design).
@@ -270,20 +330,27 @@ fn dump_labels(w: &gtk::Widget, window: &gtk::ApplicationWindow, out: &mut Strin
     }
 }
 
-fn build(application: &gtk::Application) {
-    // decide the theme first (it reads the system's preference), then put GTK's own widgets in the same one: a dark
-    // GTK theme under light tokens leaves the buttons' text white on white
-    let light = crate::ui::style::wants_light();
-    if let Some(settings) = gtk::Settings::default() {
-        // GTK's own theme, never the desktop's (a theme like "Lunar" from the session would round, pad and size the
-        // widgets the sheet does not set): the design is drawn on GTK's defaults
-        settings.set_gtk_theme_name(Some("Default"));
-        settings.set_gtk_application_prefer_dark_theme(!light);
+/// Ends the process once the app is done (its window closed, the service it started stopped), without the libraries'
+/// exit handlers: the NVIDIA driver's (loaded by the encoder probe) waits for its threads, which wait with deadlines on
+/// the wall clock, so a clock stepped back while one waits holds the end that long (round 33: under the critic's clock
+/// shifted 8 days ahead, only the process's view, the app never ended after its window closed; a shift of 25 s or 60 s
+/// held it that long). What the process wrote is flushed first; the kernel frees the rest.
+fn end_now(code: glib::ExitCode) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: fflush(NULL) flushes C's open streams; _exit ends the process at once (no handler runs after it)
+    unsafe {
+        libc::fflush(std::ptr::null_mut());
+        libc::_exit(code.value())
     }
-    let provider = gtk::CssProvider::new();
-    // the sibling apps' sheet and the Studio's; of the first window's sheet only the consent dialog's rules stay
+}
+
+/// The window's style sheet: the sibling apps' sheet and the Studio's; of the first window's sheet only the consent
+/// dialog's rules stay.
+fn stylesheet(light: bool) -> String {
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
-    provider.load_from_string(&format!(
+    format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(light),
         crate::studio::CSS,
@@ -299,32 +366,53 @@ fn build(application: &gtk::Application) {
         crate::scene_editor::CSS,
         crate::add_source::CSS,
         dialog_rules
-    ));
+    )
+}
+
+fn build(application: &gtk::Application) {
+    // decide the theme first (it reads the system's preference), then put GTK's own widgets in the same one: a dark
+    // GTK theme under light tokens leaves the buttons' text white on white
+    let light = crate::ui::style::wants_light();
+    if let Some(settings) = gtk::Settings::default() {
+        // GTK's own theme, never the desktop's (a theme like "Lunar" from the session would round, pad and size the
+        // widgets the sheet does not set): the design is drawn on GTK's defaults
+        settings.set_gtk_theme_name(Some("Default"));
+        settings.set_gtk_application_prefer_dark_theme(!light);
+    }
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&stylesheet(light));
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
     }
 
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let Some(socket) = client::default_socket() else {
-        eprintln!("kalango-cast-app: XDG_RUNTIME_DIR is not set");
+        crate::say!("kalango-cast-app: {}", tr("The session's runtime folder (XDG_RUNTIME_DIR) is not set"));
         application.quit();
         return;
     };
-    let secret = Arc::new(Mutex::new(None));
+    // the event connection waits until the service is known, then registers at once with its secret
+    let secret = client::Credential::for_window();
+    // every call of the window, from any part of it, checks that the other end is the service it found or started (and
+    // with none, talks to nobody)
+    client::install(&secret);
     let link = client::spawn_events(socket.clone(), tx.clone(), secret.clone());
     let w = crate::studio::build_widgets(application);
     let app = Rc::new(App {
-        model: RefCell::new(Model::default()),
+        model: RefCell::new(Model { profile: crate::first_use::saved_profile().unwrap_or(Profile::Work), ..Model::default() }),
         w,
         st: RefCell::new(UiState {
             selected: None,
             rendered_sources: None,
             rendered_lost: Vec::new(),
             last_config: None,
+            last_folder_create: false,
+            grants_drawn: None,
             dialog: None,
             dialog_request: None,
             dialog_countdown: None,
-            dialog_buttons: Vec::new(),
+            dialog_buttons: None,
+            dialog_deny_block: None,
             rebuilding: false,
             filling_transitions: false,
             on_air: None,
@@ -344,12 +432,18 @@ fn build(application: &gtk::Application) {
         link,
         socket,
         service: Arc::new(Mutex::new(None)),
+        lifecycle: RefCell::new(daemon::Lifecycle::default()),
+        quitting: Arc::new(AtomicBool::new(false)),
+        closing: Cell::new(false),
+        closed: Cell::new(false),
+        dialog_enter: Rc::new(Cell::new(false)),
         secret,
         sources_busy: Arc::new(AtomicBool::new(false)),
         status_busy: Arc::new(AtomicBool::new(false)),
         blur_busy: Arc::new(AtomicBool::new(false)),
         tick: Cell::new(0),
         preview_timer: RefCell::new(None),
+        next_status: Cell::new(Instant::now()),
     });
     app.wire();
     app.wire_captions();
@@ -362,8 +456,17 @@ fn build(application: &gtk::Application) {
     {
         let app = app.clone();
         glib::spawn_future_local(async move {
-            while let Ok(msg) = rx.recv().await {
-                app.dispatch(msg);
+            // whatever has arrived is taken together and drawn once: a burst of messages (a program flooding the
+            // service with requests) costs one redraw, and the window keeps answering the person
+            while let Ok(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while batch.len() < MAX_BATCH {
+                    match rx.try_recv() {
+                        Ok(m) => batch.push(m),
+                        Err(_) => break,
+                    }
+                }
+                app.dispatch_all(batch);
             }
         });
     }
@@ -387,18 +490,25 @@ fn build(application: &gtk::Application) {
     }
 }
 
+/// The most messages taken together before the window draws (a burst is drawn in steps, never all at the end).
+const MAX_BATCH: usize = 512;
+
 impl App {
     /// The captions burned into the video: the pictures drawn again go to the engine (`scene.picture`, with the secret
     /// of the daemon this app spawned: it reads them again and shows them from its next frame); the editor says again
     /// why a captions layer shows nothing when the captions are turned on or off.
     fn wire_captions(self: &Rc<Self>) {
-        let (socket, secret) = (self.socket.clone(), self.secret.clone());
+        let (socket, cred) = (self.socket.clone(), self.secret.clone());
         crate::caption_layer::set_notify(move |paths| {
-            let Some(s) = secret.lock().ok().and_then(|s| s.clone()) else { return };
-            let socket = socket.clone();
+            // only the daemon this app spawned (it holds its secret) shows them
+            if cred.trust().secret.is_none() {
+                return;
+            }
+            let (socket, cred) = (socket.clone(), cred.clone());
             let _ = std::thread::Builder::new().name("cast-captions".into()).spawn(move || {
-                // (each call reads the files as they are then: two calls crossing show the newest either way)
-                if let Err(e) = client::call(&socket, "scene.picture", json!({"secret": s, "paths": paths}), Duration::from_secs(3)) {
+                // (each call reads the files as they are then: two calls crossing show the newest either way; the secret
+                // goes only to the daemon it belongs to)
+                if let Err(e) = client::call_with(&socket, "scene.picture", json!({"paths": paths}), &cred, Duration::from_secs(3)) {
                     eprintln!("{}: {}", tr("Live captions"), e.message());
                 }
             });
@@ -414,14 +524,14 @@ impl App {
         if !showing || !self.w.scene_editor.is_watching() || !self.w.scene_editor.blurs() || self.blur_busy.swap(true, Ordering::AcqRel) {
             return;
         }
-        let Some(secret) = self.secret.lock().ok().and_then(|s| s.clone()) else {
+        if self.secret.trust().secret.is_none() {
             self.blur_busy.store(false, Ordering::Release);
             return;
-        };
-        let (socket, busy) = (self.socket.clone(), self.blur_busy.clone());
+        }
+        let (socket, busy, cred) = (self.socket.clone(), self.blur_busy.clone(), self.secret.clone());
         let (tx, rx) = async_channel::bounded::<serde_json::Value>(1);
         let _ = std::thread::Builder::new().name("cast-preview-status".into()).spawn(move || {
-            let v = client::call(&socket, "preview.status", json!({"secret": secret}), Duration::from_secs(3)).unwrap_or_default();
+            let v = client::call_with(&socket, "preview.status", json!({}), &cred, Duration::from_secs(3)).unwrap_or_default();
             let _ = tx.send_blocking(v);
         });
         let editor = self.w.scene_editor.clone();
@@ -445,14 +555,20 @@ impl App {
         });
         let app = self.clone();
         self.w.record_btn.connect_clicked(move |_| app.on_record_clicked());
+        // the programs allowed for longer, asked of the service whenever the Control page shows them
         let app = self.clone();
-        self.w.banner_dismiss.connect_clicked(move |_| app.dispatch(Msg::DismissError));
+        self.w.grants.root.connect_map(move |_| app.dispatch(Msg::GrantsWanted));
+        let app = self.clone();
+        self.w.banner_dismiss.connect_clicked(move |_| app.dispatch(Msg::BannerAction(Instant::now())));
         let app = self.clone();
         self.w.banner_relink.connect_clicked(move |_| {
             if let Err(e) = app.link.relink() {
                 app.dispatch(Msg::Relinked(Err(e)));
             }
         });
+        // the replay card's button (F9 presses it too): the model asks, and says what the service says of the clip
+        let app = self.clone();
+        self.w.replay.button.connect_clicked(move |_| app.dispatch(Msg::ClipAsked));
         for (p, b) in &self.w.profile_btns {
             let (app, p) = (self.clone(), *p);
             b.connect_toggled(move |b| {
@@ -500,7 +616,7 @@ impl App {
         self.w.pause_btn.connect_clicked(move |b| {
             if b.has_css_class("paused") {
                 if let Err(e) = app.link.resume() {
-                    eprintln!("{e}");
+                    crate::say!("{e}");
                 }
                 return;
             }
@@ -580,7 +696,8 @@ impl App {
         // draw the dot from the spring
         let app = self.clone();
         self.w.dot.set_draw_func(move |_, cr, width, height| {
-            let recording = app.model.borrow().is_recording();
+            // the red dot: whatever records, ours or what the service itself says it records
+            let recording = app.model.borrow().indicator().1;
             let k = app.anim.borrow().dot.value().clamp(0.0, 1.6);
             let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
             let radius = f64::from(width.min(height)) / 2.0 * 0.62;
@@ -606,18 +723,25 @@ impl App {
             app.refresh_sources_if_idle();
             glib::ControlFlow::Continue
         });
-        // closing: finish a running recording first, stop a daemon we started
+        // closing: the window goes at once; a running recording is finished and the service the window started is
+        // stopped off the GTK thread, and the app ends once that is done (bounded)
         let app = self.clone();
         self.w.window.connect_close_request(move |_| {
+            if app.closed.get() {
+                return glib::Propagation::Proceed;
+            }
             app.shutdown();
-            glib::Propagation::Proceed
+            glib::Propagation::Stop
         });
-        // a signal (the script stopping us) does the same
-        for sig in [libc::SIGTERM, libc::SIGINT] {
+        // a signal (the script stopping us, the terminal it runs in closing: SIGHUP) does the same; one that whoever started
+        // us ignores (nohup's SIGHUP, the SIGINT of a job a script put in the background) stays ignored
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            if ignored(sig) {
+                continue;
+            }
             let app = self.clone();
             glib::unix_signal_add_local(sig, move || {
                 app.shutdown();
-                app.w.window.close();
                 glib::ControlFlow::Break
             });
         }
@@ -625,16 +749,42 @@ impl App {
         self.apply_profile_switches();
     }
 
-    fn shutdown(&self) {
+    /// Closing: the window is hidden at once (never a frozen window); off the GTK thread, a running recording is
+    /// finished (the service the window started finishes it as it stops: SIGTERM and SIGCONT, so even a frozen one
+    /// does; one it did not start is asked with `record.stop`), the service is stopped, and then the window really
+    /// closes (the app ends). Every wait there is bounded.
+    fn shutdown(self: &Rc<Self>) {
+        if self.closing.replace(true) {
+            return;
+        }
         // the scenes changed a moment ago are written before the window goes
         self.w.scene_saver.now();
-        if self.model.borrow().is_recording() {
-            // blocking on purpose: the file must be finished before the window is gone
-            let _ = client::call(&self.socket, "record.stop", json!({}), Duration::from_secs(15));
-        }
-        if let Some(mut s) = self.service.lock().ok().and_then(|mut s| s.take()) {
-            s.stop();
-        }
+        // no service is started from now on (the quit takes the window's own out of its hands while it finishes); one
+        // being started off the GTK thread sees it before it takes the slot (so this either takes it below or it stops it)
+        self.lifecycle.borrow_mut().quit();
+        self.quitting.store(true, Ordering::SeqCst);
+        self.w.window.set_visible(false);
+        let recording = self.model.borrow().is_recording() || self.model.borrow().service_recording.is_some();
+        let svc = self.service.lock().ok().and_then(|mut s| s.take());
+        let forced = self.lifecycle.borrow_mut().take_forced();
+        let socket = self.socket.clone();
+        let (tx, rx) = async_channel::bounded::<()>(1);
+        let _ = std::thread::Builder::new().name("cast-close".into()).spawn(move || {
+            let ours = svc.as_ref().is_some_and(Service::started_by_app);
+            if recording && !ours {
+                let _ = client::call(&socket, "record.stop", json!({}), Duration::from_secs(15));
+            }
+            // (dropping a service stops it if the window started it: SIGTERM and SIGCONT, a bounded wait, then a kill)
+            drop(forced);
+            drop(svc);
+            let _ = tx.send_blocking(());
+        });
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let _ = rx.recv().await;
+            app.closed.set(true);
+            app.w.window.close();
+        });
     }
 
     fn apply_profile_switches(&self) {
@@ -646,28 +796,19 @@ impl App {
 
     /// Starts (or finds) the daemon without blocking the window.
     fn start_service(self: &Rc<Self>) {
+        // (never while the window quits: its own service is finishing the file)
+        if !self.lifecycle.borrow().may_start() {
+            return;
+        }
         self.dispatch_quiet_connecting();
+        // a service found running is used only at the window's very first start; after that, only its own
+        let adopt = self.lifecycle.borrow_mut().starting();
         let (tx, slot, socket, secret) = (self.tx.clone(), self.service.clone(), self.socket.clone(), self.secret.clone());
+        let quitting = self.quitting.clone();
         let _ = std::thread::Builder::new().name("cast-service".into()).spawn(move || {
-            match Service::ensure_running(&socket, daemon::find_binary().as_deref()) {
-                Ok(svc) => {
-                    eprintln!(
-                        "kalango-cast-app: {}",
-                        if svc.started_by_app() { "started kalango-castd (stopped when the app exits)" } else { "using the running kalango-castd" }
-                    );
-                    // the handler secret is kept in memory only, ready before the first registration attempt
-                    if let Ok(mut s) = secret.lock() {
-                        *s = svc.secret().map(str::to_string);
-                    }
-                    if let Ok(mut s) = slot.lock() {
-                        *s = Some(svc);
-                    }
-                    let _ = tx.send_blocking(Msg::DaemonReady);
-                }
-                Err(e) => {
-                    let _ = tx.send_blocking(Msg::DaemonUnavailable(e));
-                }
-            }
+            // the event connection (already waiting) registers the moment this knows the daemon
+            let msg = Service::bring_up(&socket, daemon::find_binary().as_deref(), adopt, &secret, &slot, &quitting);
+            let _ = tx.send_blocking(msg);
         });
     }
 
@@ -676,31 +817,55 @@ impl App {
     }
 
     fn dispatch(self: &Rc<Self>, msg: Msg) {
-        if let Msg::SceneSwitched(r) = &msg {
-            let mut st = self.st.borrow_mut();
-            let pending = st.pending_switch.take();
-            if r.is_ok() {
-                st.on_air = pending;
-                st.next_scene = None;
+        self.dispatch_all(vec![msg]);
+    }
+
+    /// Updates the model with every message, then draws once and runs what they asked for.
+    fn dispatch_all(self: &Rc<Self>, msgs: Vec<Msg>) {
+        let (mut daemon_ready, mut profile_changed) = (false, false);
+        let mut effects = Vec::new();
+        for msg in msgs {
+            if let Msg::SceneSwitched(r) = &msg {
+                let mut st = self.st.borrow_mut();
+                let pending = st.pending_switch.take();
+                if r.is_ok() {
+                    st.on_air = pending;
+                    st.next_scene = None;
+                }
             }
-        }
-        // the scene editor says why its preview did not start (the Studio's banner is not on its page)
-        match &msg {
-            Msg::PreviewFailed { code, message, .. }
-                if *code != crate::model::CONSENT_REQUIRED && self.model.borrow().preview == crate::model::PreviewPhase::Asking =>
-            {
-                self.w.scene_editor.set_problem(Some(message))
+            // the scene editor says why its preview did not start (the Studio's banner is not on its page)
+            match &msg {
+                Msg::PreviewFailed { code, message, .. }
+                    if *code != crate::model::CONSENT_REQUIRED && self.model.borrow().preview == crate::model::PreviewPhase::Asking =>
+                {
+                    self.w.scene_editor.set_problem(Some(message))
+                }
+                Msg::PreviewClicked | Msg::PreviewStarted { .. } => self.w.scene_editor.set_problem(None),
+                _ => {}
             }
-            Msg::PreviewClicked | Msg::PreviewStarted { .. } => self.w.scene_editor.set_problem(None),
-            _ => {}
+            // the background blur's time per mask, as the recording says it (the editor's filter card shows it)
+            if let Msg::Status(v) = &msg {
+                self.w.scene_editor.set_blur_times(&v["background_blur"]);
+            }
+            daemon_ready |= matches!(msg, Msg::DaemonReady);
+            match &msg {
+                Msg::DaemonReady => {
+                    if self.lifecycle.borrow_mut().restarts.ready(Instant::now()) {
+                        // the service is back: what the one that went away left unfinished is finished (looked at now;
+                        // a file changed a moment ago is looked at again exactly when it has been still long enough)
+                        crate::recovery::rescan();
+                    }
+                    let ours = self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::started_by_app));
+                    self.model.borrow_mut().service_is_ours = ours;
+                }
+                // not there (a service the app did not start died too, or none was ever found): looked for again, and the
+                // app's own started if none answers, with a growing wait
+                Msg::DaemonUnavailable(_) => self.lifecycle.borrow_mut().restarts.failed(Instant::now()),
+                _ => {}
+            }
+            profile_changed |= matches!(msg, Msg::SelectProfile(_));
+            effects.extend(self.model.borrow_mut().update(msg));
         }
-        // the background blur's time per mask, as the recording says it (the editor's filter card shows it)
-        if let Msg::Status(v) = &msg {
-            self.w.scene_editor.set_blur_times(&v["background_blur"]);
-        }
-        let daemon_ready = matches!(msg, Msg::DaemonReady);
-        let profile_changed = matches!(msg, Msg::SelectProfile(_));
-        let effects = self.model.borrow_mut().update(msg);
         // a recording starting or running keeps its captions' pictures up to date (a preview's otherwise)
         crate::caption_layer::set_recording(!self.model.borrow().can_configure());
         if daemon_ready {
@@ -708,6 +873,8 @@ impl App {
         }
         if profile_changed {
             self.apply_profile_switches();
+            // kept for the next time the window opens (the first use's choice too)
+            crate::first_use::save_profile(self.model.borrow().profile);
         }
         self.render();
         for e in effects {
@@ -718,22 +885,63 @@ impl App {
     fn run(self: &Rc<Self>, effect: Effect) {
         let (tx, socket) = (self.tx.clone(), self.socket.clone());
         match effect {
-            Effect::StartRecording => {
+            Effect::SaveReplay => {
+                let _ = std::thread::Builder::new().name("cast-replay".into()).spawn(move || {
+                    let _ = tx.send_blocking(Msg::ClipAnswered(crate::iso::save_replay()));
+                });
+            }
+            Effect::FollowClip { id, path } => {
+                // the service's word from its status, if its event does not reach this window first (never the file)
+                let _ = std::thread::Builder::new().name("cast-clip".into()).spawn(move || {
+                    let msg = match crate::iso::wait_clip(id, &path) {
+                        Some((at, said)) => Msg::ClipEnded { id, path: at, said },
+                        None => Msg::ClipUnknown { id, path },
+                    };
+                    let _ = tx.send_blocking(msg);
+                });
+            }
+            Effect::StartRecording | Effect::StartRecordingByHand | Effect::AskAgain(_) => {
                 let Some(cfg) = self.st.borrow().last_config.clone() else { return };
+                let mut params = cfg.to_params();
+                // asking again for our held request names it (sent on the socket only): it never makes a new request
+                if let Effect::AskAgain(id) = &effect {
+                    params["request_id"] = json!(id);
+                }
+                // the person made this very start by hand (only such a start may use this window's "always"); any other
+                // start, asked again or relayed, never says so
+                if matches!(effect, Effect::StartRecordingByHand) {
+                    params["by_hand"] = json!(true);
+                }
+                let create = self.st.borrow().last_folder_create;
                 let _ = std::thread::Builder::new().name("cast-start".into()).spawn(move || {
+                    // the folder is made and checked here, off the GTK thread (a slow or remote disk never freezes the window)
+                    let dir = std::path::Path::new(&cfg.path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                    if let Err(why) = ready_folder(&dir, create) {
+                        let _ = tx.send_blocking(Msg::StartFailed { code: -32000, message: why, request_id: None, expires_in: None });
+                        return;
+                    }
                     let t0 = Instant::now();
-                    let answer = client::call(&socket, "record.start", cfg.to_params(), Duration::from_secs(40));
+                    let answer = client::call(&socket, "record.start", params, Duration::from_secs(40));
                     // (measured, not guessed: how long the engine took to start, when asked for)
                     if std::env::var_os("KALANGO_CASTD_TIMING").is_some() {
                         eprintln!("kalango-cast-app: timing record.start answered: {} ms", t0.elapsed().as_millis());
                     }
                     let msg = match answer {
                         Ok(status) => Msg::Started { at: Instant::now(), status },
-                        Err(CallError::Rpc { code, message, request_id }) => Msg::StartFailed { code, message, request_id },
+                        Err(CallError::Rpc { code, message, request_id, expires_in, .. }) => {
+                            Msg::StartFailed { code, message, request_id, expires_in }
+                        }
                         Err(CallError::Transport(m)) => {
                             let _ = tx.send_blocking(Msg::DaemonUnavailable(m.clone()));
                             return;
                         }
+                        // the service did not answer the start in time: said so (it is not taken for gone)
+                        Err(CallError::Silent(m)) => {
+                            let _ = tx.send_blocking(Msg::ServiceSilent { why: m.clone(), at: Instant::now() });
+                            Msg::StartFailed { code: -32000, message: m, request_id: None, expires_in: None }
+                        }
+                        // another program at the socket: its answer (a request it made, labelled ours) is never read
+                        Err(CallError::Impostor(m)) => Msg::Impostor(m),
                     };
                     let _ = tx.send_blocking(msg);
                 });
@@ -750,7 +958,7 @@ impl App {
                 // a collection of scenes previews a scene (the editor's while it is on screen, else the one that goes on
                 // the air); one screen whole previews it alone, as before scenes
                 let cursor = self.w.cursor_check.is_active();
-                let mut params = match self.preview_scene() {
+                let params = match self.preview_scene() {
                     Ok(Some((scene, formats))) => json!({"scene": scene, "cursor": cursor, "formats": formats}),
                     Ok(None) => json!({"source": serde_json::to_value(key.source()).unwrap_or(serde_json::Value::Null), "cursor": cursor}),
                     Err(message) => {
@@ -760,14 +968,15 @@ impl App {
                         return;
                     }
                 };
-                if let Some(secret) = self.secret.lock().ok().and_then(|s| s.clone()) {
-                    params["secret"] = json!(secret);
-                }
+                // the secret goes with it, only to the daemon it belongs to
+                let cred = self.secret.clone();
                 let _ = std::thread::Builder::new().name("cast-preview".into()).spawn(move || {
-                    let msg = match client::call(&socket, "preview.start", params, Duration::from_secs(20)) {
+                    let msg = match client::call_with(&socket, "preview.start", params, &cred, Duration::from_secs(20)) {
                         Ok(v) => Msg::PreviewStarted { recording: v["recording"].as_bool().unwrap_or(false) },
-                        Err(CallError::Rpc { code, message, request_id }) => Msg::PreviewFailed { code, message, request_id },
-                        Err(CallError::Transport(m)) => Msg::PreviewFailed { code: -32000, message: m, request_id: None },
+                        Err(CallError::Rpc { code, message, request_id, .. }) => Msg::PreviewFailed { code, message, request_id },
+                        Err(e @ (CallError::Transport(_) | CallError::Silent(_) | CallError::Impostor(_))) => {
+                            Msg::PreviewFailed { code: -32000, message: e.message(), request_id: None }
+                        }
                     };
                     let _ = tx.send_blocking(msg);
                 });
@@ -777,10 +986,57 @@ impl App {
                     let _ = tx.send_blocking(Msg::ApproveFailed(e));
                 }
             }
+            Effect::ApproveFor(token, scope) => {
+                if let Err(e) = self.link.approve_for(&token, scope) {
+                    let _ = tx.send_blocking(Msg::ApproveFailed(e));
+                }
+            }
+            Effect::ListGrants => {
+                if let Err(e) = self.link.list_grants() {
+                    let _ = tx.send_blocking(Msg::GrantsListed(Err(e)));
+                }
+            }
+            Effect::Revoke(key) => {
+                if let Err(e) = self.link.revoke(&key) {
+                    let _ = tx.send_blocking(Msg::Revoked(Err(e)));
+                }
+            }
             Effect::Deny(token) => {
                 let _ = self.link.deny(&token);
             }
+            Effect::DenyAndBlock(token) => {
+                let _ = self.link.deny_and_block(&token);
+            }
+            Effect::Cancel(id) => {
+                // (the request was this window's process's: the service lets only it withdraw it)
+                let _ = std::thread::Builder::new().name("cast-cancel".into()).spawn(move || {
+                    let _ = client::call(&socket, "consent.cancel", json!({"request_id": id}), Duration::from_secs(5));
+                });
+            }
+            Effect::KillService => {
+                // that very service is taken out of the slot and stopped (asked, then killed through its own Child if
+                // it does not go); its end is seen on the tick (ServiceExited: said, and only then another started)
+                if self.lifecycle.borrow().forcing() {
+                    return;
+                }
+                let Some(svc) = self.service.lock().ok().and_then(|mut s| s.take()) else { return };
+                let stopping = self.lifecycle.borrow_mut().force_stop(svc, Instant::now(), daemon::ForcedStop::GRACE);
+                match stopping {
+                    Ok(()) => {}
+                    // not the window's to stop: left as it was
+                    Err(svc) => {
+                        if let Ok(mut s) = self.service.lock() {
+                            *s = Some(svc);
+                        }
+                    }
+                }
+            }
             Effect::StopRecording => {
+                // on the registered connection, checked to be the service when it was made (a program that took the
+                // socket's place since cannot answer it); a new connection, checked too, only without one
+                if self.link.stop().is_ok() {
+                    return;
+                }
                 let _ = std::thread::Builder::new().name("cast-stop".into()).spawn(move || {
                     let msg = match client::call(&socket, "record.stop", json!({}), Duration::from_secs(30)) {
                         Ok(v) => crate::model::stopped(&v),
@@ -807,19 +1063,22 @@ impl App {
             return;
         }
         let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.sources_busy.clone());
-        // the daemon this app spawned hands window titles to whoever holds its secret (the app does)
-        let params = match self.secret.lock().ok().and_then(|s| s.clone()) {
-            Some(s) => json!({"secret": s}),
-            None => json!({}),
-        };
+        // the daemon this app spawned hands window titles to whoever holds its secret (the app does: sent to it only)
+        let cred = self.secret.clone();
         let _ = std::thread::Builder::new().name("cast-sources".into()).spawn(move || {
-            let msg = match client::call(&socket, "sources.list", params, Duration::from_secs(10)) {
+            let msg = match client::call_with(&socket, "sources.list", json!({}), &cred, Duration::from_secs(10)) {
                 Ok(v) => Some(Msg::Sources(Ok(SourceList::from_json(&v)))),
                 Err(CallError::Rpc { message, .. }) => Some(Msg::Sources(Err(message))),
                 Err(CallError::Transport(m)) => {
                     let _ = tx.send_blocking(Msg::DaemonUnavailable(m));
                     None
                 }
+                // the service the window used is gone and another answers there: looked for again (never believed as is)
+                Err(CallError::Impostor(_)) if trusted_gone(&cred) => {
+                    Some(Msg::DaemonUnavailable(tr("the recording service it used is gone").into()))
+                }
+                Err(CallError::Impostor(m)) => Some(Msg::Sources(Err(m))),
+                Err(CallError::Silent(m)) => Some(Msg::ServiceSilent { why: m, at: Instant::now() }),
             };
             busy.store(false, Ordering::Release);
             if let Some(m) = msg {
@@ -830,34 +1089,78 @@ impl App {
 
     fn on_second(self: &Rc<Self>) {
         let now = Instant::now();
-        let (recording, awaiting) = {
+        // the app's own service: its process ended (killed, crashed): said truthfully, and started again
+        let gone = self.service.lock().ok().and_then(|mut s| {
+            let why = s.as_mut().and_then(Service::exited);
+            if why.is_some() {
+                *s = None;
+            }
+            why
+        });
+        // the one being stopped by force: its own end, and only then another is started
+        if gone.is_some() {
+            self.lifecycle.borrow_mut().restarts.gone(now);
+        }
+        let forced_end = self.lifecycle.borrow_mut().poll_forced(now);
+        if let Some(why) = gone.or(forced_end) {
+            self.dispatch(Msg::ServiceExited(why));
+        }
+        // (never a second service while the app's own is still there, even frozen: it is waited for, or stopped)
+        let own_alive = self.service.lock().ok().is_some_and(|s| s.as_ref().is_some_and(Service::started_by_app));
+        if self.lifecycle.borrow_mut().restart_due(now, own_alive) {
+            self.start_service();
+        }
+        let (shown, awaiting) = {
             let m = self.model.borrow();
-            (m.is_recording(), m.phase == Phase::AwaitingConsent)
+            (m.indicator().1, m.phase == Phase::AwaitingConsent)
         };
         if awaiting {
             self.dispatch(Msg::Tick(now));
         }
-        if recording {
+        // the timer runs for whatever the indicator shows (also a recording only the service told us about); the banner
+        // counts a silence's seconds
+        if shown {
             self.render_indicator();
-            if !self.status_busy.swap(true, Ordering::AcqRel) {
-                let (tx, socket, busy) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone());
-                let _ = std::thread::Builder::new().name("cast-status".into()).spawn(move || {
-                    let msg = match client::call(&socket, "record.status", json!({}), Duration::from_secs(5)) {
-                        Ok(v) => Msg::Status(v),
-                        // the service answers but says the recording has a problem
-                        Err(CallError::Rpc { message, .. }) => Msg::Status(json!({"recording": true, "error": message})),
-                        Err(CallError::Transport(m)) => Msg::DaemonUnavailable(m),
-                    };
-                    busy.store(false, Ordering::Release);
-                    let _ = tx.send_blocking(msg);
-                });
+            if self.model.borrow().silent.is_some() {
+                self.render_banner();
             }
         }
+        // the status of whatever records (ours, or another program's the service told us of): what it captures, for the
+        // Mixer, and our own recording's numbers
+        // (while the service does not answer, asked again after 1, 2, 4, then 8 s; Stop stays: a frozen service is not a
+        // stopped recording)
+        if shown && now >= self.next_status.get() && !self.status_busy.swap(true, Ordering::AcqRel) {
+            self.next_status.set(now + self.model.borrow().status_wait());
+            self.model.borrow_mut().status_asked = Some(now);
+            let (tx, socket, busy, cred) = (self.tx.clone(), self.socket.clone(), self.status_busy.clone(), self.secret.clone());
+            let _ = std::thread::Builder::new().name("cast-status".into()).spawn(move || {
+                // (a question not answered counts from when it was asked)
+                let asked = Instant::now();
+                let msg = match client::call(&socket, "record.status", json!({}), Duration::from_secs(5)) {
+                    Ok(v) => Msg::Status(v),
+                    // the service answers but says the recording has a problem
+                    Err(CallError::Rpc { message, .. }) => Msg::Status(json!({"recording": true, "error": message})),
+                    // nothing at the socket: gone
+                    Err(CallError::Transport(m)) => Msg::DaemonUnavailable(m),
+                    // there, but not answering: the recording is not taken for stopped
+                    Err(CallError::Silent(m)) => Msg::ServiceSilent { why: m, at: asked },
+                    // the service the window used is gone (its process ended) and another answers at the socket: the
+                    // recording went with it; the one there now is looked for and checked again
+                    Err(CallError::Impostor(_)) if trusted_gone(&cred) => Msg::DaemonUnavailable(tr("the recording service it used is gone").into()),
+                    // another program at the socket: not believed, and not taken for the end of the recording
+                    Err(CallError::Impostor(m)) => Msg::Impostor(m),
+                };
+                busy.store(false, Ordering::Release);
+                let _ = tx.send_blocking(msg);
+            });
+        }
         self.update_countdown(now);
-        if !recording && self.tick.get() % 2 == 0 {
+        let recording = self.model.borrow().is_recording();
+        if !recording && self.tick.get().is_multiple_of(2) {
             self.poll_preview_blur();
         }
         self.tick.set(self.tick.get().wrapping_add(1));
+        self.apply_dialog_keys(now);
     }
 
     /// An obs-websocket request the studio answers.
@@ -907,8 +1210,9 @@ impl App {
     }
 
     fn on_record_clicked(self: &Rc<Self>) {
-        let phase = self.model.borrow().phase.clone();
-        if phase == Phase::Recording {
+        // the press's own word, taken first whatever happens next (a click that does not start leaves nothing behind)
+        let by_hand = self.w.hand.take();
+        if self.model.borrow().can_stop() {
             self.dispatch(Msg::StopClicked);
             return;
         }
@@ -922,25 +1226,26 @@ impl App {
         }
         match config {
             Ok(cfg) => {
-                self.st.borrow_mut().last_config = Some(cfg);
-                self.dispatch(Msg::StartClicked);
+                let create = std::path::Path::new(&cfg.path).parent() == Some(default_folder().as_path());
+                let mut st = self.st.borrow_mut();
+                st.last_config = Some(cfg);
+                st.last_folder_create = create;
+                drop(st);
+                // a real press of Record (or its shortcut) for this very click: never the accessibility bus's "click"
+                self.dispatch(if by_hand { Msg::StartByHand } else { Msg::StartClicked });
             }
             Err(why) => {
                 // shown as the error banner, like any failed start
                 let _ = self.model.borrow_mut().update(Msg::StartClicked);
-                self.dispatch(Msg::StartFailed { code: -32000, message: why, request_id: None });
+                self.dispatch(Msg::StartFailed { code: -32000, message: why, request_id: None, expires_in: None });
             }
         }
     }
 
     fn build_config(&self) -> Result<StartConfig, String> {
         let key = self.st.borrow().selected.clone().ok_or_else(|| tr("Choose a screen or a window to record first.").to_string())?;
+        // (no disk here: the folder is made and checked by the start's thread, ready_folder)
         let folder = self.w.out_folder.borrow().clone();
-        if !folder.exists() && folder == default_folder() {
-            std::fs::create_dir_all(&folder)
-                .map_err(|e| trf("The folder {dir} cannot be used: {why}", &[("dir", folder.display().to_string()), ("why", e.to_string())]))?;
-        }
-        check_folder(&folder)?;
         let stamp = glib::DateTime::now_local()
             .ok()
             .and_then(|d| d.format("%Y-%m-%d %H-%M-%S").ok())
@@ -1414,28 +1719,71 @@ impl App {
         self.render_scenes();
         self.render_indicator();
         self.render_banner();
+        self.render_replay();
         self.render_sources();
         self.render_preview_and_stats();
         self.render_output();
         self.render_dialog();
+        self.render_grants();
         self.render_locks();
         self.kick();
+    }
+
+    /// The Control page's list of the programs allowed for longer, drawn again when it changed: each with what it is,
+    /// for how long and what it may capture, and "Remove" (at once, by the service).
+    fn render_grants(self: &Rc<Self>) {
+        let (version, grants, note) = {
+            let m = self.model.borrow();
+            (m.grants_version, m.grants.clone(), m.grants_note.clone())
+        };
+        if self.st.borrow().grants_drawn == Some(version) {
+            return;
+        }
+        self.st.borrow_mut().grants_drawn = Some(version);
+        let app = self.clone();
+        self.w.grants.show(&grants, note.as_deref(), move |key| app.dispatch(Msg::RevokeGrant(key)));
     }
 
     fn render_indicator(&self) {
         let m = self.model.borrow();
         let now = Instant::now();
         let w = &self.w;
-        let (state, recording) = match &m.phase {
-            Phase::Recording if m.stats.paused => (tr("PAUSED"), true),
-            Phase::Recording => (tr("REC"), true),
-            Phase::Starting => (tr("Starting…"), false),
-            Phase::AwaitingConsent => (tr("Waiting for your permission"), false),
-            Phase::Stopping => (tr("Finishing the file…"), true),
-            Phase::Error(_) => (tr("Stopped with an error"), false),
-            Phase::Idle => (tr("Ready"), false),
-        };
+        let (state, recording) = m.indicator();
         w.state_label.set_label(state);
+        // the window's header, on every page: the same dot, words and time
+        w.header_rec.set_visible(recording);
+        if recording {
+            w.header_rec_label.set_label(&format!("{state} · {}", format_timer(m.elapsed_seconds(now))));
+        }
+        // the Mixer: what the recording in progress captures (its status) in place of the next recording's switches,
+        // which come back when it ends; the Audio page says the same above its routes
+        for (line, sw, on) in
+            [(&w.desktop_now, &w.desktop_switch, m.capture_now.map(|c| c.0)), (&w.mic_now, &w.mic_switch, m.capture_now.map(|c| c.1))]
+        {
+            line.set_visible(on.is_some());
+            sw.set_visible(on.is_none());
+            if let Some(on) = on {
+                line.set_label(match (on, m.paused()) {
+                    (true, true) => tr("In this recording: ON · paused, nothing is captured now"),
+                    (true, false) => tr("In this recording: ON"),
+                    (false, _) => tr("In this recording: off"),
+                });
+                if on && !m.paused() {
+                    line.add_css_class("capture-on");
+                } else {
+                    line.remove_css_class("capture-on");
+                }
+            }
+        }
+        w.audio_now.set_visible(m.capture_now.is_some());
+        if let Some((desktop, mic)) = m.capture_now {
+            let word = |on: bool| String::from(if on { tr("ON") } else { tr("off") });
+            let text = trf(
+                "In the recording in progress, the microphone is {mic} and the computer sound is {desktop}",
+                &[("mic", word(mic)), ("desktop", word(desktop))],
+            );
+            w.audio_now.set_label(&if m.paused() { format!("{text} · {}", tr("paused: nothing is captured now")) } else { text });
+        }
         w.timer_label.set_visible(recording);
         w.timer_label.set_label(&format_timer(m.elapsed_seconds(now)));
         if recording {
@@ -1445,6 +1793,8 @@ impl App {
         }
         let (chip, class) = match &m.daemon {
             DaemonState::Connecting => (tr("Service starting…").to_string(), ""),
+            // there, but not answering: never green
+            DaemonState::Ready if m.silent.is_some() => (tr("Service not answering").to_string(), "bad"),
             DaemonState::Ready => (tr("Service ready").to_string(), "ok"),
             DaemonState::Unavailable(_) => (tr("Service unavailable").to_string(), "bad"),
         };
@@ -1464,6 +1814,8 @@ impl App {
         let (text, enabled, stop) = match &m.phase {
             Phase::Recording => (tr("Stop"), true, true),
             Phase::Stopping => (tr("Stopping…"), false, true),
+            // a recording the service says runs, that this window did not start or lost track of: it can be stopped here
+            _ if m.can_stop() => (tr("Stop"), true, true),
             Phase::Starting | Phase::AwaitingConsent => (tr("Record"), false, false),
             _ => (tr("Record"), m.can_start(), false),
         };
@@ -1490,35 +1842,51 @@ impl App {
         w.dot.queue_draw();
     }
 
+    /// The replay card: the word on the last clip asked (until then, the card's own line on the buffer), and its
+    /// button while one is being asked.
+    fn render_replay(&self) {
+        let m = self.model.borrow();
+        let note = &self.w.replay.note;
+        match &m.clip_note {
+            Some(text) if note.label() != cast_core::text::humane(text).as_str() => note.set_label(&cast_core::text::humane(text)),
+            None if !note.label().is_empty() && !note.label().starts_with('⏺') => note.set_label(""),
+            _ => {}
+        }
+        self.w.replay.button.set_sensitive(!m.clip_asking);
+    }
+
     fn render_banner(&self) {
         let m = self.model.borrow();
         let w = &self.w;
-        // an error first; then a source the recording lost (until it is captured again); then the last action's result
-        let (text, error) = match (&m.phase, m.lost_text(), &m.notice) {
-            (Phase::Error(why), _, _) => (Some(why.clone()), true),
-            (_, Some(lost), _) => (Some(lost), false),
-            (_, _, Some(n)) => (Some(n.clone()), false),
-            _ => (None, false),
+        // coral: an error; gold: something that asks for attention; teal with a check: what went well (saved, a source
+        // back); a source the recording lost is said until it is captured again
+        let now = Instant::now();
+        let silence = m.silence_text(now);
+        let offer = m.offers_kill(now);
+        let lost = m.lost_text();
+        let (text, error, done) = match (&m.phase, &m.notice, &m.saved) {
+            _ if silence.is_some() => (silence.clone(), offer, false),
+            (Phase::Error(why), _, _) => (Some(why.clone()), true, false),
+            _ if lost.is_some() => (lost.clone(), false, false),
+            (_, Some(n), _) => (Some(n.clone()), false, m.notice_is_done()),
+            (_, None, Some(s)) => (Some(s.clone()), false, true),
+            _ => (None, false, false),
         };
         if let Some(t) = &text {
-            w.banner_label.set_label(t);
+            w.banner_label.set_label(&cast_core::text::humane(t));
         }
-        if error {
-            w.banner_box.add_css_class("error");
-        } else {
-            w.banner_box.remove_css_class("error");
+        for (class, on) in [("error", error), ("done", done)] {
+            if on {
+                w.banner_box.add_css_class(class);
+            } else {
+                w.banner_box.remove_css_class(class);
+            }
         }
-        // something that went well (saved, a source back) is a check, never the warning sign
-        let done = !error && m.lost_text().is_none() && m.notice_is_done();
-        if done {
-            w.banner_box.add_css_class("done");
-        } else {
-            w.banner_box.remove_css_class("done");
-        }
-        w.banner_icon.set_visible(!done);
-        w.banner_done_icon.set_visible(done);
+        w.banner_icons[0].set_visible(!done);
+        w.banner_icons[1].set_visible(done);
         w.banner_dismiss.set_visible(error);
         w.banner_relink.set_visible(!error && m.lost_text().is_some() && m.can_relink());
+        w.banner_dismiss.set_label(if offer { tr("Stop the service") } else { tr("Got it") });
         w.banner.set_reveal_child(text.is_some());
         // a banner takes its height from the first row (the markers and the Program, never the second row): the
         // markers' hint keeps to one line meanwhile (its whole text in its tooltip)
@@ -1753,12 +2121,12 @@ impl App {
             if region.borrow().is_none() {
                 // asked again now and then (the daemon may not be up yet, or may have been restarted)
                 tries += 1;
-                let secret = app.secret.lock().ok().and_then(|s| s.clone());
-                if !opening.get() && tries % 60 == 1 && (secret.is_some() || app.model.borrow().daemon == crate::model::DaemonState::Ready) {
+                let has_secret = app.secret.trust().secret.is_some();
+                if !opening.get() && tries % 60 == 1 && (has_secret || app.model.borrow().daemon == crate::model::DaemonState::Ready) {
                     opening.set(true);
-                    let (tx, socket) = (tx.clone(), app.socket.clone());
+                    let (tx, socket, cred) = (tx.clone(), app.socket.clone(), app.secret.clone());
                     std::thread::spawn(move || {
-                        let _ = tx.send_blocking(crate::client::open_preview(&socket, secret.as_deref()).ok());
+                        let _ = tx.send_blocking(crate::client::open_preview(&socket, &cred).ok());
                     });
                 }
                 return glib::ControlFlow::Continue;
@@ -1821,185 +2189,84 @@ impl App {
     // ---- the consent dialog -----------------------------------------------------------------------------------
 
     fn render_dialog(self: &Rc<Self>) {
-        let want = self.model.borrow().consent_dialog().map(|(r, own)| (r.request_id.clone(), r.what.clone(), own));
+        let want = self.model.borrow().consent_dialog().map(|(r, own)| (r.request_id.clone(), r.what.clone(), r.facts.clone(), own));
         let showing = self.st.borrow().dialog_request.clone();
         // the dialog shows exactly one request, as whose it is: when either changes (answered, replaced, expired) the
         // dialog does too
-        if showing.is_some() && showing != want.as_ref().map(|w| (w.0.clone(), w.2)) {
+        if showing.is_some() && showing != want.as_ref().map(|w| (w.0.clone(), w.3)) {
             if let Some(d) = self.st.borrow_mut().dialog.take() {
                 d.destroy();
             }
             let mut st = self.st.borrow_mut();
             st.dialog_request = None;
             st.dialog_countdown = None;
-            st.dialog_buttons.clear();
+            st.dialog_buttons = None;
+            st.dialog_deny_block = None;
             self.anim.borrow_mut().dialog_opacity.snap(0.0);
+            // shown again later, the request is a new showing ("Allow" waits its second again)
+            self.model.borrow_mut().dialog_hidden();
         }
-        if let Some((id, what, own)) = want {
+        if let Some((id, what, facts, own)) = want {
             if self.st.borrow().dialog_request.is_none() {
-                self.st.borrow_mut().dialog_request = Some((id, own));
-                self.open_dialog(&what, own);
+                self.st.borrow_mut().dialog_request = Some((id.clone(), own));
+                self.open_dialog(&id, &what, facts.as_ref(), own);
             }
         }
+        // (an answer on its way turns the buttons off)
+        self.apply_dialog_keys(Instant::now());
     }
 
-    fn open_dialog(self: &Rc<Self>, what: &str, own: bool) {
-        use crate::ui::widgets::{icon, line_height, spacer};
-        // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
-        let dialog = gtk::Window::builder()
-            .transient_for(&self.w.window)
-            .modal(true)
-            .resizable(false)
-            .title(tr("Allow recording?"))
-            .default_width(560)
-            .css_classes(["cast-dialog", "approve-dialog"])
-            .build();
-        let no_titlebar = hbox(0);
-        no_titlebar.set_visible(false);
-        dialog.set_titlebar(Some(&no_titlebar));
-        let root = vbox(0);
-        // header: who asks, when, and the system's seal
-        let head = hbox(12);
-        head.add_css_class("approve-head");
-        let logo = match gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
-            Ok(t) => gtk::Image::from_paintable(Some(&t)),
-            Err(_) => gtk::Image::new(),
-        };
-        logo.set_pixel_size(36);
-        head.append(&logo);
-        let who = vbox(4);
-        who.set_valign(gtk::Align::Center);
-        let t = label(if own { tr("Kalango Cast wants to capture") } else { tr("Another program wants to capture") }, &["approve-title"]);
-        line_height(&t, 18);
-        who.append(&t);
-        who.append(&crate::ui::widgets::label(tr("Asked now · approval of the system"), &["t11", "muted"]));
-        head.append(&who);
-        head.append(&spacer());
-        let seal = hbox(0);
-        seal.add_css_class("approve-seal");
-        seal.set_size_request(28, 28);
-        seal.set_valign(gtk::Align::Center);
-        seal.append(&icon("shield", 28, &["gold-fg"]));
-        head.append(&seal);
-        root.append(&head);
-        let line = hbox(0);
-        line.add_css_class("approve-line");
-        root.append(&line);
-        let body = vbox(12);
-        body.add_css_class("approve-body");
-        if !own {
-            // not ours: the person must not approve it believing this app asked
-            body.append(&label(tr("Request from another program"), &["t12", "semibold", "coral-fg"]));
+    fn open_dialog(self: &Rc<Self>, request_id: &str, what: &str, facts: Option<&RequestFacts>, own: bool) {
+        // a new showing (its arming starts now); marked new when it comes where another was just taken away
+        let new = self.model.borrow_mut().dialog_shown(request_id, Instant::now());
+        self.dialog_enter.set(false);
+        let DialogParts { window: dialog, deny, allow, countdown, deny_block, scopes, .. } = build_dialog(what, facts, own, new);
+        // "for how long": a real click or key only (another program must not turn "only now" into "always" under the
+        // person's click on Allow), for the request on the screen
+        for (scope, b) in &scopes {
+            let (app, id, scope, all, me) = (self.clone(), request_id.to_string(), *scope, scopes.clone(), b.clone());
+            on_real_choice(b, move || {
+                for (_, o) in &all {
+                    o.remove_css_class("on");
+                }
+                me.add_css_class("on");
+                app.dispatch(Msg::ScopeChosen { request_id: id.clone(), scope });
+            });
         }
-        body.append(&label(tr("What may be captured"), &["t12", "semibold"]));
-        let intro = if own {
-            tr("Kalango Cast asks the recording service to do this. It describes it exactly like this:")
-        } else {
-            tr("Another program asked the recording service to do this. It describes it exactly like this:")
-        };
-        let intro_l = label(intro, &["t11", "muted"]);
-        intro_l.set_wrap(true);
-        intro_l.set_max_width_chars(1);
-        intro_l.set_hexpand(true);
-        body.append(&intro_l);
-        // the service's own words, escaped by the service; shown as plain text (no markup), never edited here
-        let what_label = gtk::Label::builder()
-            .label(crate::model::clip_what(what))
-            .selectable(false)
-            .use_markup(false)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::Char)
-            .xalign(0.0)
-            .halign(gtk::Align::Fill)
-            .css_classes(["what", "mono"])
-            .build();
-        // a tall text scrolls inside its own box: the buttons below stay on the screen whatever the service sent
-        let what_scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vscrollbar_policy(gtk::PolicyType::Automatic)
-            .propagate_natural_height(true)
-            .max_content_height(220)
-            .child(&what_label)
-            .css_classes(["approve-what"])
-            .build();
-        body.append(&what_scroll);
-        let countdown = label("", &["t11", "muted"]);
-        body.append(&countdown);
-        // how long: the engine's approval is for this one request
-        body.append(&label(tr("For how long"), &["t12", "semibold"]));
-        let seg = hbox(2);
-        seg.add_css_class("approve-seg");
-        seg.set_halign(gtk::Align::Start);
-        for (i, name) in [tr("Only now"), tr("This session"), tr("Always for this app")].into_iter().enumerate() {
-            let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).build();
-            if i == 0 {
-                b.add_css_class("on");
-            } else {
-                b.set_sensitive(false);
-                b.set_tooltip_text(Some(tr("The recording service approves one request at a time.")));
-            }
-            seg.append(&b);
+        dialog.set_transient_for(Some(&self.w.window));
+        // what the buttons may do comes from the model ("Allow" off for its first second, the default only for our own
+        // start), applied now, when the second is over, and on every tick; the answers name the request on the screen
+        allow.set_sensitive(false);
+        let shown = request_id.to_string();
+        let (app, id) = (self.clone(), shown.clone());
+        deny.connect_clicked(move |_| app.dispatch(Msg::Deny(id.clone())));
+        if let Some(b) = &deny_block {
+            // like "Allow": real input only (another program must not silence a program of the person for the session)
+            let (app, id) = (self.clone(), shown.clone());
+            on_real_press(b, move || app.dispatch(Msg::DenyAndBlock { request_id: id.clone(), at: Instant::now() }));
         }
-        body.append(&seg);
-        let warn = hbox(10);
-        warn.add_css_class("approve-warn");
-        let dot = hbox(0);
-        dot.add_css_class("approve-dot");
-        dot.set_size_request(8, 8);
-        dot.set_valign(gtk::Align::Start);
-        warn.append(&dot);
-        let wl =
-            label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
-        wl.set_wrap(true);
-        wl.set_max_width_chars(1);
-        wl.set_hexpand(true);
-        warn.append(&wl);
-        body.append(&warn);
-        root.append(&body);
-        let line2 = hbox(0);
-        line2.add_css_class("approve-line");
-        root.append(&line2);
-        let buttons = hbox(8);
-        buttons.add_css_class("approve-foot");
-        let keys = crate::ui::widgets::label(tr("Tab moves · Enter allows · Esc denies"), &["t11", "dim"]);
-        keys.set_valign(gtk::Align::Center);
-        buttons.append(&keys);
-        buttons.append(&spacer());
-        let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
-        let allow_inner = hbox(6);
-        allow_inner.append(&icon("check", 14, &["accent-on"]));
-        allow_inner.append(&crate::ui::widgets::label(tr("Allow now"), &["t12", "medium"]));
-        let allow = gtk::Button::builder().child(&allow_inner).css_classes(["first-primary"]).build();
-        buttons.append(&deny);
-        buttons.append(&allow);
-        root.append(&buttons);
-        dialog.set_child(Some(&root));
-        dialog.set_default_widget(Some(&allow));
-        let app = self.clone();
-        deny.connect_clicked(move |_| app.dispatch(Msg::Deny));
-        let app = self.clone();
-        let allow_btn = allow.clone();
-        let deny_btn = deny.clone();
-        allow.connect_clicked(move |_| {
-            allow_btn.set_sensitive(false);
-            deny_btn.set_sensitive(false);
-            app.dispatch(Msg::Allow);
-        });
-        // Esc and closing the window mean no
+        // "Allow" answers real input only (a click, or Space/Enter on it): never the accessibility bus's "click"
+        let (app, id) = (self.clone(), shown.clone());
+        on_real_press(&allow, move || app.dispatch(Msg::Allow { request_id: id.clone(), at: Instant::now() }));
+        // Esc and closing the window mean no; Enter allows only our own start (the model says when)
         let key = gtk::EventControllerKey::new();
-        let app = self.clone();
-        key.connect_key_pressed(move |_, k, _, _| {
+        let (app, id) = (self.clone(), shown.clone());
+        let enter = self.dialog_enter.clone();
+        key.connect_key_pressed(move |c, k, _, _| {
             if k == gdk::Key::Escape {
-                app.dispatch(Msg::Deny);
+                app.dispatch(Msg::Deny(id.clone()));
+                glib::Propagation::Stop
+            } else if is_enter(k) && enter.get() && c.current_event().is_some() {
+                app.dispatch(Msg::Allow { request_id: id.clone(), at: Instant::now() });
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
             }
         });
         dialog.add_controller(key);
-        let app = self.clone();
+        let (app, id) = (self.clone(), shown.clone());
         dialog.connect_close_request(move |_| {
-            app.dispatch(Msg::Deny);
+            app.dispatch(Msg::Deny(id.clone()));
             glib::Propagation::Stop
         });
         self.w.scrim.set_visible(true);
@@ -2009,16 +2276,38 @@ impl App {
         }
         dialog.set_opacity(0.0);
         dialog.present();
+        // the focus starts on "Deny" (a stray Enter or Space says no)
+        deny.grab_focus();
         {
             let mut st = self.st.borrow_mut();
             st.dialog = Some(dialog);
             st.dialog_countdown = Some(countdown);
-            st.dialog_buttons = vec![deny, allow];
+            st.dialog_buttons = Some((deny, allow));
+            st.dialog_deny_block = deny_block;
+        }
+        self.apply_dialog_keys(Instant::now());
+        {
+            let app = self.clone();
+            let arming = self.model.borrow().arming();
+            glib::timeout_add_local_once(arming + Duration::from_millis(20), move || app.apply_dialog_keys(Instant::now()));
         }
         self.anim.borrow_mut().dialog_opacity.snap(0.0);
         self.anim.borrow_mut().dialog_opacity.set_target(1.0);
         self.update_countdown(Instant::now());
         self.kick();
+    }
+
+    /// Puts the dialog's buttons in the state the model gives for `now` (see [`apply_keys`]).
+    fn apply_dialog_keys(&self, now: Instant) {
+        let keys = self.model.borrow().dialog_keys(now);
+        let st = self.st.borrow();
+        if let (Some(keys), Some(dialog), Some((deny, allow))) = (keys, st.dialog.as_ref(), st.dialog_buttons.as_ref()) {
+            apply_keys(dialog, deny, allow, keys, &self.dialog_enter);
+            // armed with "Allow": while it waits, Tab from "Deny" never lands on it (a quick Tab+Space blocks nothing)
+            if let Some(b) = &st.dialog_deny_block {
+                b.set_sensitive(keys.allow);
+            }
+        }
     }
 
     fn update_countdown(&self, now: Instant) {
@@ -2061,6 +2350,11 @@ impl App {
         }
         moving
     }
+}
+
+/// The service the window trusts is gone: its process ended (a pid now another's has another start).
+fn trusted_gone(cred: &client::Credential) -> bool {
+    cred.trust().daemon.is_some_and(|(pid, start)| client::process_start(pid) != Some(start))
 }
 
 /// A path for display: the home folder shown as `~`.
@@ -2233,9 +2527,719 @@ fn parse_key(name: &str) -> Option<SourceKey> {
     name.strip_prefix("w:").and_then(|id| id.parse().ok()).map(SourceKey::Window)
 }
 
+/// The consent dialog's widgets, before anything is connected to them.
+struct DialogParts {
+    window: gtk::Window,
+    deny: gtk::Button,
+    allow: allow_now::AllowNow,
+    countdown: gtk::Label,
+    /// The values of the facts kept in view (program, microphone, computer sound, source, file; then the ISO files and the
+    /// replay buffer when asked), in that order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    facts: Vec<gtk::Label>,
+    /// The service's whole description, which scrolls in its own box.
+    #[cfg_attr(not(test), allow(dead_code))]
+    details: gtk::ScrolledWindow,
+    /// The "new request" mark, when the dialog has one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    new_mark: Option<gtk::Label>,
+    /// "Deny and do not ask again": for another program's request only.
+    deny_block: Option<allow_now::AllowNow>,
+    /// "For how long": only now, and what the service may allow beyond it for who asks (this window: the session and
+    /// always; another program: its session at most; one it cannot be sure of: nothing more).
+    scopes: Vec<(Scope, gtk::Button)>,
+}
+
+/// The consent dialog for a request: who asks; what is captured (the microphone, the computer's sound, the source and the
+/// file, each on a line of its own that stays in view whatever the rest says, cut with "…" when long); the service's
+/// whole description in a box of its own that scrolls (its scroll bar always shown); for how long; and the buttons.
+/// `new`: it comes where another request was just taken away (withdrawn, replaced, expired): marked so, at the top.
+fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) -> DialogParts {
+    use crate::ui::widgets::{icon, line_height, spacer};
+    // the system's approval as the design draws it ("Sistema · Aprovar captura de tela", 560 px)
+    let dialog = gtk::Window::builder()
+        .modal(true)
+        .resizable(false)
+        .title(tr("Allow recording?"))
+        .default_width(560)
+        .css_classes(["cast-dialog", "approve-dialog"])
+        .build();
+    let no_titlebar = hbox(0);
+    no_titlebar.set_visible(false);
+    dialog.set_titlebar(Some(&no_titlebar));
+    let root = vbox(0);
+    // header: who asks, when, and the system's seal
+    let head = hbox(12);
+    head.add_css_class("approve-head");
+    let logo = match gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)) {
+        Ok(t) => gtk::Image::from_paintable(Some(&t)),
+        Err(_) => gtk::Image::new(),
+    };
+    logo.set_pixel_size(36);
+    head.append(&logo);
+    let who = vbox(4);
+    who.set_valign(gtk::Align::Center);
+    let t = label(if own { tr("Kalango Cast wants to capture") } else { tr("Another program wants to capture") }, &["approve-title"]);
+    line_height(&t, 18);
+    who.append(&t);
+    who.append(&crate::ui::widgets::label(tr("Asked now · approval of the system"), &["t11", "muted"]));
+    head.append(&who);
+    head.append(&spacer());
+    let seal = hbox(0);
+    seal.add_css_class("approve-seal");
+    seal.set_size_request(28, 28);
+    seal.set_valign(gtk::Align::Center);
+    seal.append(&icon("shield", 28, &["gold-fg"]));
+    head.append(&seal);
+    root.append(&head);
+    let line = hbox(0);
+    line.add_css_class("approve-line");
+    root.append(&line);
+    let body = vbox(12);
+    body.add_css_class("approve-body");
+    // a new request where another was a moment ago: said first, so a click meant for the old one is not given to it
+    let new_mark = new.then(|| {
+        let l = label(
+            tr("NEW REQUEST — the one that was here was withdrawn or replaced. Read this one before you answer."),
+            &["t12", "semibold", "coral-fg", "approve-new"],
+        );
+        l.set_wrap(true);
+        l.set_max_width_chars(1);
+        l.set_hexpand(true);
+        body.append(&l);
+        l
+    });
+    if !own {
+        // not ours: the person must not approve it believing this app asked
+        body.append(&label(tr("Request from another program"), &["t12", "semibold", "coral-fg"]));
+    }
+    body.append(&label(tr("What may be captured"), &["t12", "semibold"]));
+    // what is captured, each on a line of its own, never pushed out of view by a long title or file name (cut with "…";
+    // the whole text is in the description below)
+    let mut fact_values = Vec::new();
+    match facts {
+        Some(f) => {
+            let grid = gtk::Grid::builder().row_spacing(4).column_spacing(10).css_classes(["approve-facts"]).build();
+            // who asks first (the person tells their own terminal from another program), then what is captured
+            // the whole destination (folder and file), and anything more that is captured (the sounds in files of their
+            // own, the last seconds in memory) on lines of their own too
+            let mut rows = vec![
+                (tr("Program"), &f.program, true),
+                // the state first and what may be said of the device last (a virtual output): both stay in view
+                (tr("Microphone"), &f.mic, true),
+                (tr("Desktop sound"), &f.desktop_audio, true),
+                (tr("Source"), &f.source, false),
+                (tr("File"), &f.file, true),
+            ];
+            if !f.iso_audio.is_empty() {
+                rows.push((tr("ISO sound files"), &f.iso_audio, false));
+            }
+            if !f.replay.is_empty() {
+                rows.push((tr("Replay buffer"), &f.replay, false));
+            }
+            for (row, (key, value, middle)) in rows.into_iter().enumerate() {
+                let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();
+                // a long program path or destination is cut in the middle: where it lives (the start) and its name (the
+                // end) stay; the whole is in the description below
+                let cut = if middle { gtk::pango::EllipsizeMode::Middle } else { gtk::pango::EllipsizeMode::End };
+                let v = gtk::Label::builder()
+                    .label(value.as_str())
+                    .use_markup(false)
+                    .selectable(false)
+                    .single_line_mode(true)
+                    .ellipsize(cut)
+                    .max_width_chars(1)
+                    .hexpand(true)
+                    .xalign(0.0)
+                    .css_classes(["t12", "mono"])
+                    .build();
+                grid.attach(&k, 0, row as i32, 1, 1);
+                grid.attach(&v, 1, row as i32, 1, 1);
+                fact_values.push(v);
+            }
+            body.append(&grid);
+        }
+        None => {
+            // a service that is not ours did not say: the person is told to read it all
+            let l = label(
+                tr("This recording service does not say on lines of their own what it captures: read all of it below before you allow it."),
+                &["t12", "coral-fg"],
+            );
+            l.set_wrap(true);
+            l.set_max_width_chars(1);
+            body.append(&l);
+        }
+    }
+    let intro = if own {
+        tr("Kalango Cast asks the recording service to do this. It describes it exactly like this:")
+    } else {
+        tr("Another program asked the recording service to do this. It describes it exactly like this:")
+    };
+    let intro_l = label(intro, &["t11", "muted"]);
+    intro_l.set_wrap(true);
+    intro_l.set_max_width_chars(1);
+    intro_l.set_hexpand(true);
+    body.append(&intro_l);
+    // the service's own words, escaped by the service; shown as plain text (no markup), never edited here
+    let what_label = gtk::Label::builder()
+        .label(crate::model::clip_what(what))
+        .selectable(false)
+        .use_markup(false)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::Char)
+        .xalign(0.0)
+        .halign(gtk::Align::Fill)
+        .css_classes(["what", "mono"])
+        .build();
+    // a tall text scrolls inside its own box, its scroll bar always shown: the facts above and the buttons below stay on
+    // the screen whatever the service sent
+    let what_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .overlay_scrolling(false)
+        .propagate_natural_height(true)
+        .max_content_height(130)
+        .child(&what_label)
+        .css_classes(["approve-what"])
+        .build();
+    body.append(&what_scroll);
+    let countdown = label("", &["t11", "muted"]);
+    body.append(&countdown);
+    // how long: only the options the service gives who asks (never a button that does nothing)
+    body.append(&label(tr("For how long"), &["t12", "semibold"]));
+    let seg = hbox(2);
+    seg.add_css_class("approve-seg");
+    seg.set_halign(gtk::Align::Start);
+    let offered = facts.map(|f| f.scopes.clone()).unwrap_or_default();
+    let mut scopes = Vec::new();
+    for scope in std::iter::once(Scope::Once).chain(offered) {
+        let (name, tip) = match scope {
+            Scope::Once => (tr("Only now"), tr("This recording only.")),
+            Scope::Session => (
+                tr("This session"),
+                if own {
+                    tr("Until the recording service stops.")
+                } else {
+                    tr("While this program's process runs (and the recording service): another run of it asks again.")
+                },
+            ),
+            Scope::Always => {
+                (tr("Always for this app"), tr("Kalango Cast's own window, for recordings you start here by hand, until you remove it in Control."))
+            }
+        };
+        let b = gtk::Button::builder().label(name).css_classes(["approve-opt"]).tooltip_text(tip).build();
+        if scope == Scope::Once {
+            b.add_css_class("on");
+        }
+        seg.append(&b);
+        scopes.push((scope, b));
+    }
+    body.append(&seg);
+    // why nothing longer is offered, when so (the service's words)
+    if let Some(note) = facts.map(|f| f.grant_note.as_str()).filter(|n| !n.is_empty()) {
+        let l = label(&trf("Only now: {why}.", &[("why", note.to_string())]), &["t11", "muted"]);
+        l.set_wrap(true);
+        l.set_max_width_chars(1);
+        l.set_hexpand(true);
+        body.append(&l);
+    }
+    let warn = hbox(10);
+    warn.add_css_class("approve-warn");
+    let dot = hbox(0);
+    dot.add_css_class("approve-dot");
+    dot.set_size_request(8, 8);
+    dot.set_valign(gtk::Align::Start);
+    warn.append(&dot);
+    let wl = label(tr("While recording, this window shows a red dot and a timer at the top. Nothing is recorded if you deny."), &["t11", "text2"]);
+    wl.set_wrap(true);
+    wl.set_max_width_chars(1);
+    wl.set_hexpand(true);
+    warn.append(&wl);
+    body.append(&warn);
+    root.append(&body);
+    let line2 = hbox(0);
+    line2.add_css_class("approve-line");
+    root.append(&line2);
+    let buttons = hbox(8);
+    buttons.add_css_class("approve-foot");
+    // Enter allows only our own start (the person just pressed Record); another program's request is allowed by a click
+    // on the button, never by a key pressed for something else
+    let keys =
+        crate::ui::widgets::label(if own { tr("Tab moves · Enter allows · Esc denies") } else { tr("Tab moves · Esc denies") }, &["t11", "dim"]);
+    keys.set_valign(gtk::Align::Center);
+    buttons.append(&keys);
+    buttons.append(&spacer());
+    let deny = gtk::Button::builder().label(tr("Deny")).css_classes(["add-cancel"]).build();
+    let allow = allow_widget();
+    buttons.append(&deny);
+    buttons.append(&allow);
+    root.append(&buttons);
+    // another program that asks again and again: the person can say no for the rest of the service's run
+    // last in the Tab order ("Deny" first, where the focus starts), and, like "Allow", real input only
+    let deny_block = (!own).then(|| {
+        let b = real_press_widget(
+            tr("Deny and do not ask again"),
+            tr("This program is not asked again while the recording service runs. Press it with the mouse, or with Space on the keyboard"),
+            "block-now",
+            None,
+        );
+        b.set_sensitive(false);
+        b.set_tooltip_text(Some(tr("This program is not asked again while the recording service runs.")));
+        let row = hbox(0);
+        row.add_css_class("approve-block-row");
+        row.append(&spacer());
+        row.append(&b);
+        root.append(&row);
+        b
+    });
+    dialog.set_child(Some(&root));
+    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll, new_mark, deny_block, scopes }
+}
+
+/// "Allow now": not a button. A button can be pressed through the accessibility bus (AT-SPI's "click" action, which
+/// activates it), by any program of the person, with nobody there; this answers only input the windowing system
+/// delivers (see [`on_real_press`]). It can take the focus (Tab), and screen readers read it (its label), but it has no
+/// action to press from outside: a person who needs a tool that presses buttons through accessibility allows on the
+/// terminal of a service started by hand instead (`kalango-cast approve CODE`; see the README).
+fn allow_widget() -> allow_now::AllowNow {
+    real_press_widget(tr("Allow now"), tr("Press it with the mouse, or with Space on the keyboard"), "allow-now", Some("check"))
+}
+
+/// A control that answers real input only (see [`allow_widget`]): `label` (read by screen readers, with `description`),
+/// styled `class`, with an `icon` before the label when given.
+fn real_press_widget(label: &str, description: &str, class: &str, icon: Option<&'static str>) -> allow_now::AllowNow {
+    let w = allow_now::AllowNow::new();
+    w.set_focusable(true);
+    w.set_valign(gtk::Align::Center);
+    w.add_css_class(class);
+    if let Some(name) = icon {
+        w.append(&crate::ui::widgets::icon(name, 14, &["accent-on"]));
+    }
+    w.append(&crate::ui::widgets::label(label, &["t12", "medium"]));
+    w.update_property(&[gtk::accessible::Property::Label(label), gtk::accessible::Property::Description(description)]);
+    w
+}
+
+/// "Allow now"'s own widget: a plain widget, not a button (no "activate" for the accessibility bus to call), that takes
+/// the focus itself (Tab reaches it; a box only passes the focus to its children) and lays its icon and label out in a
+/// row.
+mod allow_now {
+    use gtk::glib;
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+
+    mod imp {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct AllowNow;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for AllowNow {
+            const NAME: &'static str = "KalangoCastAllowNow";
+            type Type = super::AllowNow;
+            type ParentType = gtk::Widget;
+
+            fn class_init(klass: &mut Self::Class) {
+                klass.set_layout_manager_type::<gtk::BoxLayout>();
+                klass.set_accessible_role(gtk::AccessibleRole::Group);
+                klass.set_css_name("allownow");
+            }
+        }
+
+        impl ObjectImpl for AllowNow {
+            fn dispose(&self) {
+                while let Some(child) = self.obj().first_child() {
+                    child.unparent();
+                }
+            }
+        }
+
+        impl WidgetImpl for AllowNow {}
+    }
+
+    glib::wrapper! {
+        pub struct AllowNow(ObjectSubclass<imp::AllowNow>) @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+    }
+
+    impl AllowNow {
+        pub fn new() -> Self {
+            let w: Self = glib::Object::new();
+            if let Some(l) = w.layout_manager().and_downcast::<gtk::BoxLayout>() {
+                l.set_spacing(6);
+            }
+            w
+        }
+
+        /// Puts `child` last in the row.
+        pub fn append(&self, child: &impl IsA<gtk::Widget>) {
+            child.set_parent(self);
+        }
+    }
+}
+
+/// Whether `k` is one of the Enter keys.
+fn is_enter(k: gdk::Key) -> bool {
+    matches!(k, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter)
+}
+
+/// Calls `f` when `w` is pressed by input the windowing system delivered: a primary click released inside it, or Space
+/// or Enter while it has the focus. Nothing else reaches it (it has no "activate" for the accessibility bus to call).
+fn on_real_press(w: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
+    let f = Rc::new(f);
+    let click = gtk::GestureClick::builder().button(gdk::BUTTON_PRIMARY).build();
+    let f2 = f.clone();
+    click.connect_released(move |g, n, x, y| {
+        let inside = g.widget().is_some_and(|w| w.contains(x, y));
+        if n == 1 && inside && g.current_event().is_some() {
+            f2();
+        }
+    });
+    w.add_controller(click);
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |c, k, _, _| {
+        if (k == gdk::Key::space || is_enter(k)) && c.current_event().is_some() {
+            f();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    w.add_controller(keys);
+}
+
+/// Calls `f` for a real press on the button `b` only (a click on it, or Space/Enter while it has the focus), never for
+/// the accessibility bus's "click". Seen before the button's own handling (a button takes its clicks for itself, so a
+/// gesture of ours behind it would never see the release).
+fn on_real_choice(b: &gtk::Button, f: impl Fn() + 'static) {
+    let f = Rc::new(f);
+    let click = gtk::GestureClick::builder().button(gdk::BUTTON_PRIMARY).propagation_phase(gtk::PropagationPhase::Capture).build();
+    let f2 = f.clone();
+    click.connect_pressed(move |g, n, x, y| {
+        if n == 1 && g.current_event().is_some() && g.widget().is_some_and(|w| w.contains(x, y)) {
+            f2();
+        }
+    });
+    b.add_controller(click);
+    let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+    keys.connect_key_pressed(move |c, k, _, _| {
+        if (k == gdk::Key::space || is_enter(k)) && c.current_event().is_some() {
+            f();
+        }
+        glib::Propagation::Proceed
+    });
+    b.add_controller(keys);
+}
+
+/// Puts the consent dialog's buttons as `keys` says: what can be pressed ("Allow" off for its first second), and Enter
+/// and the focus on "Allow" only for our own start (`enter`), the focus set once when it becomes so.
+fn apply_keys(dialog: &gtk::Window, deny: &gtk::Button, allow: &allow_now::AllowNow, keys: DialogKeys, enter: &Cell<bool>) {
+    allow.set_sensitive(keys.allow);
+    deny.set_sensitive(keys.deny);
+    if keys.allow_is_default && !enter.get() {
+        allow.grab_focus();
+    }
+    let _ = dialog;
+    enter.set(keys.allow_is_default);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signal whoever started the app ignores is seen as such (nohup's SIGHUP is not taken over by the app).
+    #[test]
+    fn an_ignored_signal_is_seen() {
+        // SAFETY: only SIG_IGN is given (no handler code runs), and the old disposition is put back right after
+        unsafe {
+            let mut ign: libc::sigaction = std::mem::zeroed();
+            ign.sa_sigaction = libc::SIG_IGN;
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGUSR2, &ign, &mut old);
+            let seen = ignored(libc::SIGUSR2);
+            libc::sigaction(libc::SIGUSR2, &old, std::ptr::null_mut());
+            assert!(seen);
+        }
+        assert!(!ignored(libc::SIGWINCH), "a signal at its default is not");
+    }
+
+    /// The app's end is not held by an exit handler that never returns (the NVIDIA driver's waiting on a wall-clock
+    /// deadline a clock step put far away: round 33): run in a child process, which must end at once with its code.
+    #[test]
+    fn the_end_is_not_held_by_a_stuck_exit_handler() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::ends_past_a_stuck_exit_handler", "--ignored", "--test-threads=1"])
+            .env_clear()
+            .env("KALANGO_CAST_TEST_END", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > until {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the end waited for an exit handler");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(7), "{status:?}");
+    }
+
+    /// The child of [`the_end_is_not_held_by_a_stuck_exit_handler`]: an exit handler that never returns, then the app's
+    /// end (only there: run with the other ignored tests, it does nothing).
+    #[test]
+    #[ignore]
+    fn ends_past_a_stuck_exit_handler() {
+        if std::env::var_os("KALANGO_CAST_TEST_END").is_none() {
+            return;
+        }
+        extern "C" fn stuck() {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        // SAFETY: registers a plain function with no arguments as an exit handler
+        unsafe { libc::atexit(stuck) };
+        end_now(glib::ExitCode::from(7));
+    }
+
+    /// [`the_dialog_buttons_follow_the_model`] on every run of the tests, without the person's display: a private X
+    /// server (Xvfb, `-displayfd`) and a child process of this test binary on it; without Xvfb it says so and is skipped.
+    #[test]
+    fn the_dialog_buttons_on_a_private_display() {
+        let Ok(mut xvfb) = std::process::Command::new("Xvfb")
+            .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "1280x900x24"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            eprintln!("no Xvfb here: the dialog's buttons are not built (skipped)");
+            return;
+        };
+        // Xvfb says its display number once it is ready
+        let mut number = String::new();
+        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(xvfb.stdout.take().unwrap()), &mut number);
+        let scratch = cast_core::testing::path("kalango-cast-app-gtk");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::the_dialog_buttons_follow_the_model", "--ignored", "--test-threads=1"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &scratch)
+            .env("XDG_CACHE_HOME", &scratch)
+            .env("XDG_RUNTIME_DIR", &scratch)
+            .env("DISPLAY", format!(":{}", number.trim()))
+            .env("GDK_BACKEND", "x11")
+            .env("GSK_RENDERER", "cairo")
+            .env("GTK_A11Y", "none")
+            .env("LANG", "C.UTF-8")
+            .output()
+            .unwrap();
+        let _ = (xvfb.kill(), xvfb.wait());
+        let _ = std::fs::remove_dir_all(&scratch);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    /// The dialog's buttons follow the model: "Allow" off until the model says, and the default (Enter) only for our
+    /// own start. Needs a display: [`the_dialog_buttons_on_a_private_display`] runs it on a private one; by hand,
+    /// headless, with no real device: `xvfb-run -a cargo test -p kalango-cast-app -- --ignored
+    /// the_dialog_buttons_follow_the_model`.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn the_dialog_buttons_follow_the_model() {
+        crate::on_gtk(|| {
+            let dialog = gtk::Window::new();
+            let (deny, allow) = (gtk::Button::new(), allow_widget());
+            let row = hbox(0);
+            row.append(&deny);
+            row.append(&allow);
+            dialog.set_child(Some(&row));
+            let enter = Cell::new(false);
+            let focus_is_allow = || gtk::prelude::RootExt::focus(&dialog).as_ref() == Some(allow.upcast_ref::<gtk::Widget>());
+            // the first second, whoever asked
+            apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: true, allow_is_default: false }, &enter);
+            assert!(!allow.is_sensitive() && deny.is_sensitive());
+            assert!(!enter.get() && !focus_is_allow());
+            // another program's request after the second: "Allow" can be clicked, Enter never allows
+            apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: false }, &enter);
+            assert!(allow.is_sensitive());
+            assert!(!enter.get() && !focus_is_allow());
+            // our own start after the second: Enter allows, and the focus is on "Allow"
+            apply_keys(&dialog, &deny, &allow, DialogKeys { allow: true, deny: true, allow_is_default: true }, &enter);
+            assert!(enter.get() && focus_is_allow());
+            // an answer on its way: nothing can be pressed, and Enter is nobody's
+            apply_keys(&dialog, &deny, &allow, DialogKeys { allow: false, deny: false, allow_is_default: false }, &enter);
+            assert!(!allow.is_sensitive() && !deny.is_sensitive());
+            assert!(!enter.get());
+            // "Allow" cannot be pressed from outside: it is not a button, has no button role, and activating it (what the
+            // accessibility bus's "click" does to a button) does nothing
+            let pressed = Rc::new(Cell::new(false));
+            let p2 = pressed.clone();
+            on_real_press(&allow, move || p2.set(true));
+            allow.set_sensitive(true);
+            assert!(!allow.is::<gtk::Button>());
+            assert_ne!(allow.accessible_role(), gtk::AccessibleRole::Button);
+            assert!(!allow.activate(), "nothing to activate");
+            assert!(!pressed.get());
+            assert!(allow.is_focusable(), "Tab reaches it");
+            dialog.destroy();
+            // (one test: GTK is started once per process, on one thread)
+            the_facts_stay_in_view();
+            the_dialog_offers_only_what_applies();
+            the_grants_list_shows_and_removes();
+        });
+    }
+
+    /// "For how long" offers only what the service gives who asks, never a button that does nothing: this window all
+    /// three, another program "only now" and its session, one the service cannot be sure of "only now" (with why).
+    fn the_dialog_offers_only_what_applies() {
+        let offered = |scopes: Vec<Scope>, note: &str, own: bool| {
+            let f = RequestFacts { program: "pid 1 · /usr/bin/x".into(), scopes, grant_note: note.into(), window: own, ..RequestFacts::default() };
+            let parts = build_dialog("x", Some(&f), own, false);
+            assert!(parts.scopes.iter().all(|(_, b)| b.is_sensitive() && b.tooltip_text().is_some()), "no decoy");
+            assert!(parts.scopes.first().is_some_and(|(s, b)| *s == Scope::Once && b.has_css_class("on")), "only now, chosen");
+            let got: Vec<Scope> = parts.scopes.iter().map(|(s, _)| *s).collect();
+            parts.window.destroy();
+            got
+        };
+        assert_eq!(offered(vec![Scope::Session, Scope::Always], "", true), vec![Scope::Once, Scope::Session, Scope::Always]);
+        assert_eq!(offered(vec![Scope::Session], "", false), vec![Scope::Once, Scope::Session]);
+        assert_eq!(offered(vec![], "it runs other programs", false), vec![Scope::Once]);
+    }
+
+    /// The Control page's list: a row per grant with "Remove" (calling the removal with its key), and the note only when
+    /// there is none or the list could not be had.
+    fn the_grants_list_shows_and_removes() {
+        use crate::model::GrantRow;
+        let panel = crate::control::GrantsPanel::new();
+        let removed = Rc::new(RefCell::new(Vec::new()));
+        let rows = vec![
+            GrantRow { key: "always:window".into(), scope: "always".into(), window: true, pid: None, path: String::new(), mic: true, sound: true },
+            GrantRow {
+                key: "session:process:7:9".into(),
+                scope: "session".into(),
+                window: false,
+                pid: Some(7),
+                path: "/usr/bin/obs".into(),
+                mic: false,
+                sound: true,
+            },
+        ];
+        let r = removed.clone();
+        panel.show(&rows, None, move |k| r.borrow_mut().push(k));
+        let (buttons, note) = panel.shown();
+        assert_eq!((buttons.len(), note), (2, false));
+        buttons[1].emit_clicked();
+        assert_eq!(*removed.borrow(), vec!["session:process:7:9".to_string()]);
+        panel.show(&[], None, |_| {});
+        assert_eq!(panel.shown(), (Vec::new(), true));
+        panel.show(&rows, Some("not the handler"), |_| {});
+        assert!(panel.shown().1, "why it is missing is said");
+    }
+
+    /// The real consent dialog, laid out and drawn, with the longest request a program can make (the round-4 critic's:
+    /// a 255-byte file name of backslashes, a window whose app id and title are 200 backslashes each, device names of
+    /// 200 backslashes): the microphone, the computer's sound, the source and the file are each on a single line, outside
+    /// the description's scrolling box, and inside the dialog's visible area; "Allow" and "Deny" are too.
+    fn the_facts_stay_in_view() {
+        let long = |n: usize| format!("\"{}\"", "\\\\".repeat(n));
+        let facts = RequestFacts {
+            program: format!("pid 4194304 · {}", long(200)),
+            source: format!("janela 7 ({}: {})", long(200), long(200)),
+            desktop_audio: long(200),
+            mic: long(200),
+            file: format!("\"/{}/{}.mp4\"", "\\\\".repeat(2000), "\\\\".repeat(251)),
+            iso_audio: "um por som, ao lado do arquivo (substituindo os de mesmo nome)".into(),
+            replay: format!("os últimos 600 s na memória (não no disco), salvos como clipe só quando pedirem {}", long(100)),
+            window: false,
+            ..RequestFacts::default()
+        };
+        let what = format!(
+            "Modo: arquivo novo\nArquivo: {}\nFonte: {}\nSom do computador: {}\nMicrofone: {}\nVídeo: H.264, 60 qps\nPasta: {}",
+            facts.file,
+            facts.source,
+            facts.desktop_audio,
+            facts.mic,
+            long(4000)
+        );
+        // with the window's own style sheet, as the person sees it
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(&stylesheet(false));
+        gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &provider, gtk::STYLE_PROVIDER_PRIORITY_USER + 1);
+        let parts = build_dialog(&what, Some(&facts), false, true);
+        parts.window.present();
+        let ctx = glib::MainContext::default();
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end && parts.window.height() == 0 {
+            ctx.iteration(false);
+        }
+        for _ in 0..50 {
+            ctx.iteration(false);
+        }
+        let (w, h) = (parts.window.width() as f32, parts.window.height() as f32);
+        assert!(w > 0.0 && h > 0.0, "laid out");
+        assert_eq!(parts.facts.len(), 7);
+        let in_view = |widget: &gtk::Widget, what: &str| {
+            let b = widget.compute_bounds(&parts.window).unwrap_or_else(|| panic!("{what}: no bounds"));
+            assert!(b.width() > 0.0 && b.height() > 0.0, "{what} is drawn");
+            assert!(
+                b.x() >= 0.0 && b.y() >= 0.0 && b.x() + b.width() <= w + 0.5 && b.y() + b.height() <= h + 0.5,
+                "{what} {b:?} in the dialog {w}×{h}"
+            );
+            b
+        };
+        for (value, name) in parts.facts.iter().zip(["program", "microphone", "computer sound", "source", "file", "ISO files", "replay"]) {
+            assert!(!value.is_ancestor(&parts.details), "the {name} is not in the scrolling box");
+            let b = in_view(value.upcast_ref(), name);
+            // one line (the rest is cut with "…", the whole is in the description)
+            assert!(b.height() < 40.0, "the {name} takes one line: {b:?}");
+            if name != "ISO files" {
+                assert!(value.layout().is_ellipsized(), "the long {name} is cut to fit");
+            }
+        }
+        // the program and the destination are cut in the middle (where they live and their names stay)
+        assert_eq!(parts.facts[0].ellipsize(), gtk::pango::EllipsizeMode::Middle);
+        assert_eq!(parts.facts[4].ellipsize(), gtk::pango::EllipsizeMode::Middle);
+        // the "new request" mark, in view above the facts
+        let mark = in_view(parts.new_mark.as_ref().expect("marked new").upcast_ref(), "the new request mark");
+        assert!(mark.y() < parts.facts[0].compute_bounds(&parts.window).unwrap().y());
+        // and they come before the description, which is the one that scrolls
+        let details = in_view(parts.details.upcast_ref(), "the description box");
+        let last = parts.facts.last().unwrap().compute_bounds(&parts.window).unwrap();
+        assert!(last.y() + last.height() <= details.y() + 0.5, "the facts are above the description");
+        assert!(parts.details.vadjustment().upper() > parts.details.vadjustment().page_size(), "the description itself scrolls");
+        in_view(parts.allow.upcast_ref(), "Allow");
+        in_view(parts.deny.upcast_ref(), "Deny");
+        let block = parts.deny_block.as_ref().expect("another program's request");
+        in_view(block.upcast_ref(), "Deny and do not ask again");
+        assert!(build_dialog("x", None, true, false).deny_block.is_none(), "our own start: plain Deny only");
+        // the block answers real input only, like "Allow": not a button, nothing to activate from outside
+        assert!(!block.is::<gtk::Button>());
+        assert_ne!(block.accessible_role(), gtk::AccessibleRole::Button);
+        assert!(!block.is_sensitive(), "armed with Allow");
+        assert!(!block.activate());
+        // Tab order: "Deny" (where the focus starts), "Allow", the block last; while they are armed, Tab from "Deny"
+        // never lands on the block (a quick Tab and Space blocks nothing)
+        let focus = || gtk::prelude::RootExt::focus(&parts.window);
+        parts.allow.set_sensitive(false);
+        parts.deny.grab_focus();
+        parts.window.child_focus(gtk::DirectionType::TabForward);
+        assert_ne!(focus().as_ref(), Some(block.upcast_ref::<gtk::Widget>()), "while arming");
+        parts.allow.set_sensitive(true);
+        block.set_sensitive(true);
+        parts.deny.grab_focus();
+        parts.window.child_focus(gtk::DirectionType::TabForward);
+        assert_eq!(focus().as_ref(), Some(parts.allow.upcast_ref::<gtk::Widget>()), "Allow after Deny");
+        parts.window.child_focus(gtk::DirectionType::TabForward);
+        assert_eq!(focus().as_ref(), Some(block.upcast_ref::<gtk::Widget>()), "the block last");
+        parts.window.destroy();
+    }
 
     #[test]
     fn source_keys_round_trip_through_row_names() {
@@ -2254,11 +3258,26 @@ mod tests {
         assert_eq!(tilde(std::path::Path::new("/srv/x")), "/srv/x");
     }
 
+    /// The start's folder: the default one is made when missing; another missing one is refused, never made; one that
+    /// is not the person's is refused.
+    #[test]
+    fn the_folder_is_made_only_when_it_is_the_default() {
+        let base = cast_core::testing::path("kalango-cast-app-ready");
+        let _ = std::fs::remove_dir_all(&base);
+        let videos = base.join("Videos");
+        assert!(ready_folder(&videos, false).is_err(), "not the default: not made");
+        assert!(!videos.exists());
+        assert!(ready_folder(&videos, true).is_ok(), "the default: made");
+        assert!(videos.is_dir());
+        assert!(ready_folder(std::path::Path::new("/tmp"), true).is_err(), "/tmp is the root's");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_folder_that_is_not_the_persons_is_refused_with_the_reason() {
         assert!(check_folder(std::path::Path::new("/tmp")).is_err(), "/tmp is the root's");
         assert!(check_folder(std::path::Path::new("/nonexistent/kalango-cast")).is_err());
-        let dir = std::env::temp_dir().join(format!("kalango-cast-app-{}-folder", std::process::id()));
+        let dir = cast_core::testing::path("kalango-cast-app-folder");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert!(check_folder(&dir).is_ok());

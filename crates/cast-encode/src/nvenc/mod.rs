@@ -72,14 +72,14 @@ fn codec_guid(c: VideoCodec) -> GUID {
 
 /// libnvidia-encode and its function table.
 struct Api {
-    _lib: Library,
+    _lib: &'static Library,
     f: NV_ENCODE_API_FUNCTION_LIST,
 }
 
 impl Api {
     fn load() -> Result<Api, EncodeError> {
-        // SAFETY: loading the driver's encode library runs its initialisers, which support dlopen (ffmpeg, OBS do it).
-        let lib = unsafe { Library::new("libnvidia-encode.so.1") }.map_err(|e| EncodeError(format!("libnvidia-encode: {e}")))?;
+        // (loaded once and kept: crate::driver_library)
+        let lib = crate::driver_library("libnvidia-encode.so.1").map_err(|e| EncodeError(format!("libnvidia-encode: {e}")))?;
         type MaxVersion = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;
         type CreateInstance = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
         // SAFETY: the two entry points of nvEncodeAPI.h, looked up with their exact signatures.
@@ -141,6 +141,8 @@ impl Session {
         };
         let mut enc = ptr::null_mut();
         call!(api, nvEncOpenEncodeSessionEx(&mut params, &mut enc))?;
+        // (the vendor's libraries the session just loaded: held from now on)
+        crate::keep_vendor_libraries();
         Ok(Session { api, enc })
     }
 
@@ -175,21 +177,49 @@ impl Drop for Session {
     }
 }
 
-/// Is NVENC usable here, and with which codecs (opens a GL context and a session on a short-lived thread).
+/// Is NVENC usable here, and with which codecs (opens a GL context and a session on the probing thread).
 pub fn probe() -> Capability {
-    let result = std::thread::spawn(|| -> Result<(Vec<VideoCodec>, String), EncodeError> {
+    let result = on_probe_thread(|| -> Result<(Vec<VideoCodec>, String), EncodeError> {
         let gl = GlContext::new(None)?;
         let s = Session::open()?;
         let codecs = s.codecs()?;
         drop(s);
         Ok((codecs, gl.renderer.clone()))
-    })
-    .join()
-    .unwrap_or_else(|_| Err(EncodeError("probe panicked".into())));
+    });
     match result {
         Ok((codecs, device)) => Capability { kind: EncoderKind::Nvenc, available: !codecs.is_empty(), hardware: true, codecs, device, reason: None },
         Err(e) => Capability { kind: EncoderKind::Nvenc, available: false, hardware: true, codecs: vec![], device: String::new(), reason: Some(e.0) },
     }
+}
+
+/// A probe's work.
+type ProbeJob = Box<dyn FnOnce() -> Result<(Vec<VideoCodec>, String), EncodeError> + Send>;
+
+/// Runs `f` on the one thread of this process that probes the GPU, and waits for it. That thread never ends: NVIDIA's
+/// driver tears its per-thread state down when a thread that used GL exits, outside any lock, and a `fork` from
+/// another thread meanwhile crashes in its fork handler (`pthread_mutex_lock(NULL)`: seen in the app's tests, a probe
+/// thread exiting while the Director started kalango-agente). A thread that stays has nothing to tear down.
+fn on_probe_thread(
+    f: impl FnOnce() -> Result<(Vec<VideoCodec>, String), EncodeError> + Send + 'static,
+) -> Result<(Vec<VideoCodec>, String), EncodeError> {
+    type Reply = std::sync::mpsc::Sender<Result<(Vec<VideoCodec>, String), EncodeError>>;
+    static JOBS: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(ProbeJob, Reply)>>> = std::sync::OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(ProbeJob, Reply)>();
+        let _ = std::thread::Builder::new().name("cast-gpu-probe".into()).spawn(move || {
+            for (job, reply) in rx {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| Err(EncodeError("probe panicked".into())));
+                let _ = reply.send(r);
+            }
+        });
+        std::sync::Mutex::new(tx)
+    });
+    let (reply, answer) = std::sync::mpsc::channel();
+    let sent = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send((Box::new(f), reply));
+    if sent.is_err() {
+        return Err(EncodeError("the probing thread is gone".into()));
+    }
+    answer.recv().unwrap_or_else(|_| Err(EncodeError("probe panicked".into())))
 }
 
 pub struct NvencEncoder {

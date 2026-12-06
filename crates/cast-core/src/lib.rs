@@ -2,11 +2,15 @@
 //! engine crates exchange, and the UI/log translations (`tr`).
 
 pub mod clock;
+pub mod fork;
 pub mod formats;
 pub mod i18n;
 pub mod markers;
 pub mod picture;
 pub mod preview;
+pub mod rate;
+#[doc(hidden)]
+pub mod testing;
 pub mod text;
 pub mod types;
 

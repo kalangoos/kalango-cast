@@ -1,7 +1,7 @@
 //! "Controle (atalhos, celular, código)" (page "34 · Kalango Cast"). The shortcuts that work are the app's own
 //! (installed on the window here); global ones (with a game in full screen) need the compositor's bindings. The
 //! configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and import back, checked
-//! strictly. Pairing a phone and the obs-websocket protocol are not in the engine yet.
+//! strictly. The obs-websocket 5 server is here (see `obsws`, and the README); pairing a phone is not in the engine yet.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -177,6 +177,152 @@ pub struct Studio {
     pub scenes: gtk::Box,
     pub folder: Rc<RefCell<PathBuf>>,
     pub folder_label: gtk::Label,
+    /// The replay card's button: F9 presses it (the same word as clicking it, in the card and the banner).
+    pub replay: crate::iso::ReplayControls,
+    /// Whether the press being handled is the person's own: Record's shortcut says so (a key, never the accessibility bus).
+    pub hand: Hand,
+    /// The list of the programs allowed for longer.
+    pub grants: GrantsPanel,
+}
+
+/// Whether the click being handled is the person's own (a real click or key on Record, or its shortcut): true only
+/// while [`Hand::click`] runs the click, decided from that very event (see [`by_hand_release`], [`by_hand_key`],
+/// [`by_hand_shortcut`]); nothing persists past it (security review: a flag set by a press could outlive it).
+#[derive(Clone, Default)]
+pub struct Hand(Rc<std::cell::Cell<bool>>);
+
+impl Hand {
+    /// Runs `click` as the person's own: true for [`Hand::take`] during it, false right after, whatever happened.
+    pub fn click(&self, click: impl FnOnce()) {
+        self.0.set(true);
+        click();
+        self.0.set(false);
+    }
+
+    /// Whether the click being handled is the person's own, taken once.
+    pub fn take(&self) -> bool {
+        self.0.replace(false)
+    }
+}
+
+/// The modifiers that make a press not a plain one (Shift, Control, Alt, Super, Hyper, Meta).
+fn modified(state: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::ModifierType as M;
+    state.intersects(M::SHIFT_MASK | M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK)
+}
+
+/// Whether a pointer release on Record is the person's own click: one press, a real event (not one made by the
+/// accessibility bus), released on the button, no modifier held, and the window active.
+pub fn by_hand_release(presses: i32, real: bool, inside: bool, state: gtk::gdk::ModifierType, active: bool) -> bool {
+    presses == 1 && real && inside && !modified(state) && active
+}
+
+/// Whether a key on Record is the person's own press of it: Space, Return or the keypad's Enter, a real event, no
+/// modifier, and the window active.
+pub fn by_hand_key(key: gtk::gdk::Key, real: bool, state: gtk::gdk::ModifierType, active: bool) -> bool {
+    use gtk::gdk::Key;
+    matches!(key, Key::space | Key::Return | Key::KP_Enter) && real && !modified(state) && active
+}
+
+/// Whether a key is the person's own Ctrl+Shift+R (exactly those modifiers), a real event, with the window active.
+pub fn by_hand_shortcut(key: gtk::gdk::Key, real: bool, state: gtk::gdk::ModifierType, active: bool) -> bool {
+    use gtk::gdk::ModifierType as M;
+    let mods = state & (M::SHIFT_MASK | M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK);
+    matches!(key.to_lower(), gtk::gdk::Key::r) && real && mods == (M::SHIFT_MASK | M::CONTROL_MASK) && active
+}
+
+/// The programs the person allowed to record without asking for longer than one request, on the Control page: what
+/// each is, for how long and what it may capture, and "Remove" (at once, by the service).
+#[derive(Clone)]
+pub struct GrantsPanel {
+    pub root: gtk::Box,
+    list: gtk::Box,
+    note: gtk::Label,
+}
+
+impl Default for GrantsPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GrantsPanel {
+    pub fn new() -> Self {
+        let root = vbox(6);
+        root.add_css_class("perf-panel");
+        let list = vbox(0);
+        root.append(&list);
+        let note = wrap(
+            tr("None. Choose \"This session\" or \"Always for this app\" in a recording request to allow it without asking."),
+            &["t11", "muted"],
+        );
+        root.append(&note);
+        GrantsPanel { root, list, note }
+    }
+
+    /// Shows `grants` (or why they could not be had: `problem`), each with "Remove" calling `remove` with its key.
+    pub fn show(&self, grants: &[crate::model::GrantRow], problem: Option<&str>, remove: impl Fn(String) + Clone + 'static) {
+        while let Some(c) = self.list.first_child() {
+            self.list.remove(&c);
+        }
+        for g in grants {
+            let r = hbox(8);
+            r.add_css_class("ctl-row");
+            let text = vbox(2);
+            text.set_hexpand(true);
+            let who = if g.window {
+                tr("Kalango Cast (this window)").to_string()
+            } else {
+                trf("{path} · process {pid}", &[("path", g.path.clone()), ("pid", g.pid.map(|p| p.to_string()).unwrap_or_default())])
+            };
+            let name = label(&who, &["t12", "semibold"]);
+            name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            name.set_xalign(0.0);
+            text.append(&name);
+            let how = match (g.scope.as_str(), g.window) {
+                ("always", _) => tr("Always, for recordings started here by hand"),
+                (_, true) => tr("This session, for recordings started here by hand"),
+                _ => tr("This session, while that process runs"),
+            };
+            let what = match (g.mic, g.sound) {
+                (true, true) => tr("microphone and computer sound"),
+                (true, false) => tr("microphone, no computer sound"),
+                (false, true) => tr("computer sound, no microphone"),
+                (false, false) => tr("no microphone, no computer sound"),
+            };
+            let sub = label(&format!("{how} · {what}"), &["t11", "muted"]);
+            sub.set_xalign(0.0);
+            sub.set_wrap(true);
+            text.append(&sub);
+            r.append(&text);
+            let b = gtk::Button::builder().label(tr("Remove")).css_classes(["after-btn"]).valign(gtk::Align::Center).build();
+            let (remove, key) = (remove.clone(), g.key.clone());
+            b.connect_clicked(move |_| remove(key.clone()));
+            r.append(&b);
+            self.list.append(&r);
+        }
+        match problem {
+            Some(why) => self.note.set_label(&trf("The list could not be had: {why}", &[("why", why.to_string())])),
+            None => {
+                self.note.set_label(tr("None. Choose \"This session\" or \"Always for this app\" in a recording request to allow it without asking."))
+            }
+        }
+        self.note.set_visible(grants.is_empty() || problem.is_some());
+    }
+
+    /// Each row's "Remove" (for the tests), and whether the note (none, or why the list is missing) is shown.
+    #[cfg(test)]
+    pub fn shown(&self) -> (Vec<gtk::Button>, bool) {
+        let mut buttons = Vec::new();
+        let mut c = self.list.first_child();
+        while let Some(row) = c {
+            if let Some(b) = row.last_child().and_then(|w| w.downcast::<gtk::Button>().ok()) {
+                buttons.push(b);
+            }
+            c = row.next_sibling();
+        }
+        (buttons, self.note.is_visible())
+    }
 }
 
 impl Studio {
@@ -202,6 +348,17 @@ impl Studio {
     }
 }
 
+/// F9: the replay card's button, pressed (round 36: F9 saved a clip and said nothing; now it says what the button says,
+/// in the card and in the banner). While recording (the flag is on), and not while a clip is being asked (the button is
+/// off then). Whether the key was taken.
+fn replay_key(flag: &gtk::Button, replay: &crate::iso::ReplayControls) -> bool {
+    let recording = flag.is_sensitive();
+    if recording && replay.button.is_sensitive() {
+        replay.button.emit_clicked();
+    }
+    recording
+}
+
 /// Installs the app's shortcuts on the window.
 fn install_shortcuts(st: &Rc<Studio>) {
     let ctl = gtk::ShortcutController::new();
@@ -213,17 +370,27 @@ fn install_shortcuts(st: &Rc<Studio>) {
         }
     };
     {
-        let st = st.clone();
-        add(
-            "<Control><Shift>r",
-            Box::new(move || {
-                let ok = st.record.is_sensitive();
-                if ok {
-                    st.record.emit_clicked();
-                }
-                ok
-            }),
-        );
+        // Ctrl+Shift+R: decided from its own key event (a real one, exactly those modifiers, the window active), and the
+        // click it makes is the person's own only while it runs
+        let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+        let st2 = st.clone();
+        keys.connect_key_pressed(move |c, k, _, state| {
+            if !matches!(k.to_lower(), gtk::gdk::Key::r) || !state.contains(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            if !st2.record.is_sensitive() {
+                return glib::Propagation::Proceed;
+            }
+            let hand = by_hand_shortcut(k, c.current_event().is_some(), state, st2.window.is_active());
+            if hand {
+                st2.hand.click(|| st2.record.emit_clicked());
+            } else {
+                st2.record.emit_clicked();
+            }
+            glib::Propagation::Stop
+        });
+        st.window.add_controller(keys);
     }
     {
         let st = st.clone();
@@ -269,20 +436,7 @@ fn install_shortcuts(st: &Rc<Studio>) {
     {
         // F9 saves the replay buffer as a clip (while recording)
         let st = st.clone();
-        add(
-            "F9",
-            Box::new(move || {
-                let ok = st.flag.is_sensitive();
-                if ok {
-                    std::thread::spawn(|| {
-                        if let Err(e) = crate::iso::save_replay() {
-                            eprintln!("{e}");
-                        }
-                    });
-                }
-                ok
-            }),
-        );
+        add("F9", Box::new(move || replay_key(&st.flag, &st.replay)));
     }
     // Alt+1…9: the collection's scene n, as a click on its row (before recording, the one that goes on the air;
     // while recording scenes, the next one)
@@ -355,6 +509,10 @@ pub fn page(st: Studio) -> gtk::Box {
         tr("With a game in full screen the shortcuts must be the compositor's (niri binds): that integration comes with the system's."),
         &["t11", "muted"],
     ));
+    // what records without asking: the programs allowed for longer, removable at once
+    left.append(&section(tr("Allowed to record without asking")));
+    // (asked of the service again whenever the page is shown: the window does it)
+    left.append(&st.grants.root);
     body.append(&left);
 
     // phone, compatibility, code
@@ -468,7 +626,7 @@ pub fn page(st: Studio) -> gtk::Box {
                     let Some(path) = path else { return };
                     msg.set_label(&match std::fs::write(&path, &text) {
                         Ok(()) => trf("Saved in {path}.", &[("path", cast_core::text::escape_unsafe(&path.display().to_string()))]),
-                        Err(e) => trf("Could not save: {why}", &[("why", e.to_string())]),
+                        Err(e) => trf("Could not save: {why}", &[("why", cast_core::text::humane(&e.to_string()))]),
                     });
                 }
             });
@@ -483,9 +641,9 @@ pub fn page(st: Studio) -> gtk::Box {
                 let Some(path) = res.ok().and_then(|f| f.path()) else { return };
                 // a configuration is small: anything over 64 kB is not one
                 let text = match std::fs::metadata(&path) {
-                    Ok(m) if m.len() <= 64 * 1024 => std::fs::read_to_string(&path).map_err(|e| e.to_string()),
+                    Ok(m) if m.len() <= 64 * 1024 => std::fs::read_to_string(&path).map_err(|e| cast_core::text::humane(&e.to_string())),
                     Ok(_) => Err(tr("the file is too big for a configuration").into()),
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(cast_core::text::humane(&e.to_string())),
                 };
                 match text.and_then(|t| from_toml(&t, &st2.choices())) {
                     Ok(c) => {
@@ -633,6 +791,69 @@ textview.ctl-code, textview.ctl-code text { background: @k_sunken; color: @k_tex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "By hand" only while the click it decided runs, and only for a plain, real press with the window active: a press
+    /// with no click, a click made otherwise (the accessibility bus, a program), Ctrl+Space or a Shift-click are not
+    /// (security review: a flag set by a press could outlive it).
+    #[test]
+    fn by_hand_is_the_clicks_own_event_only() {
+        use gtk::gdk::{Key, ModifierType as M};
+        let hand = Hand::default();
+        assert!(!hand.take(), "nothing pressed");
+        let mut seen = None;
+        hand.click(|| seen = Some(hand.take()));
+        assert_eq!(seen, Some(true), "the click it runs has it");
+        assert!(!hand.take(), "and nothing after");
+        // a click it did not run (programmatic: activate, the accessibility bus) after a press, a focus out, anything
+        hand.click(|| {});
+        assert!(!hand.take(), "nothing outlives a click");
+        let none = M::empty();
+        assert!(by_hand_release(1, true, true, M::BUTTON1_MASK, true), "a real click");
+        assert!(!by_hand_release(1, false, true, none, true), "made, not real");
+        assert!(!by_hand_release(1, true, false, none, true), "released elsewhere");
+        assert!(!by_hand_release(2, true, true, none, true), "a double click");
+        assert!(!by_hand_release(1, true, true, M::SHIFT_MASK, true), "Shift-click");
+        assert!(!by_hand_release(1, true, true, none, false), "the window not active");
+        for k in [Key::space, Key::Return, Key::KP_Enter] {
+            assert!(by_hand_key(k, true, none, true), "{k:?}");
+            assert!(!by_hand_key(k, true, M::CONTROL_MASK, true), "Ctrl+{k:?}");
+            assert!(!by_hand_key(k, true, M::ALT_MASK, true) && !by_hand_key(k, true, M::SUPER_MASK, true));
+            assert!(!by_hand_key(k, false, none, true) && !by_hand_key(k, true, none, false));
+        }
+        assert!(!by_hand_key(Key::a, true, none, true));
+        let cs = M::CONTROL_MASK | M::SHIFT_MASK;
+        assert!(by_hand_shortcut(Key::r, true, cs, true) && by_hand_shortcut(Key::R, true, cs, true));
+        assert!(!by_hand_shortcut(Key::r, true, cs | M::ALT_MASK, true), "with Alt too");
+        assert!(!by_hand_shortcut(Key::r, true, M::CONTROL_MASK, true), "without Shift");
+        assert!(!by_hand_shortcut(Key::r, false, cs, true) && !by_hand_shortcut(Key::r, true, cs, false));
+    }
+
+    /// F9 is the replay card's button (round 36: F9 saved a clip and said nothing): pressed while recording, it clicks
+    /// it, so the card and the banner say what the button says; not again while a clip is being asked (the button is
+    /// off), nor when nothing records.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn f9_is_the_replay_button() {
+        crate::on_gtk(|| {
+            let flag = gtk::Button::new();
+            let replay = crate::iso::ReplayControls::new();
+            let clicks = Rc::new(std::cell::Cell::new(0));
+            {
+                let clicks = clicks.clone();
+                replay.button.connect_clicked(move |_| clicks.set(clicks.get() + 1));
+            }
+            flag.set_sensitive(true);
+            assert!(replay_key(&flag, &replay));
+            assert_eq!(clicks.get(), 1);
+            replay.button.set_sensitive(false);
+            assert!(replay_key(&flag, &replay));
+            assert_eq!(clicks.get(), 1, "one being asked: not again");
+            replay.button.set_sensitive(true);
+            flag.set_sensitive(false);
+            assert!(!replay_key(&flag, &replay));
+            assert_eq!(clicks.get(), 1, "nothing records");
+        });
+    }
 
     fn base() -> Choices {
         Choices { profile: Profile::Work, desktop_audio: true, mic: true, cursor: true, folder: PathBuf::from("/home/eu/Vídeos") }
