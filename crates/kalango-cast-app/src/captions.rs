@@ -503,7 +503,10 @@ const RESCUE_CONFIDENCE: f32 = 0.85;
 /// Slurs, in the forms they are written, in the three languages: words that are slurs in every use — never one that is
 /// also an everyday word, a name or part of a saying ("macaco", "bicha", "veado", "Kike" for Enrique, "a chink in the
 /// armor" stay as they are; the four that are both are in [`SLURS_UNLESS`]).
-const SLURS: [&str; 26] = [
+const SLURS: &[&str] = &[
+    "trannie",
+    "trannys",
+    "retardeds",
     "viadinho",
     "viadinhos",
     "marica",
@@ -533,10 +536,25 @@ const SLURS: [&str; 26] = [
 ];
 
 /// Words that are slurs in one use and everyday words in another ("faggots", a British dish; "retard", to delay an
-/// engine's spark; "tranny", a gearbox; "fag", a cigarette): always masked, as slurs are ([`SLURS`]), except inside one
-/// of their exact everyday phrases used as that phrase ([`everyday_at`]). An offensive caption is worse than a rare
-/// everyday use masked ("Mr Brain's faggots are on offer.", "My tranny went out on the highway." are masked).
-const SLURS_UNLESS: [&str; 9] = ["faggot", "faggots", "retard", "retards", "retarded", "tranny", "trannies", "fag", "fags"];
+/// engine's spark; "tranny", a gearbox; "fag", a cigarette; "retardado", delayed): always masked, as slurs are
+/// ([`SLURS`]), except inside one of their exact everyday phrases used as that phrase ([`everyday_at`]). An offensive
+/// caption is worse than a rare everyday use masked ("Mr Brain's faggots are on offer.", "My tranny went out on the
+/// highway.", "O trem está retardado." are masked).
+const SLURS_UNLESS: &[&str] = &[
+    "faggot",
+    "faggots",
+    "retard",
+    "retards",
+    "retarded",
+    "tranny",
+    "trannies",
+    "fag",
+    "fags",
+    "retardado",
+    "retardada",
+    "retardados",
+    "retardadas",
+];
 /// The exact everyday phrases, English nouns, a word of [`SLURS_UNLESS`] is left as it is in: the very words, in this
 /// order, in one clause (a hyphen joins: "tranny-fluid"), each word whole ("faggots and peasants" is no "faggots and
 /// peas") — and only used as that phrase ([`everyday_at`]).
@@ -559,6 +577,40 @@ const EVERYDAY_NOUNS: &[&str] = &[
 ];
 /// …and English verbs ("retard the timing": delay an engine's spark; "light a fag").
 const EVERYDAY_VERBS: &[&str] = &["retard the timing", "retard the ignition", "retard the spark", "light a fag"];
+/// …and Portuguese and Spanish ones where the word says what a thing is, after it ("voo retardado", delayed flight;
+/// "efecto retardado", delayed effect): bound to the noun before it, what follows cannot turn it on a person.
+const EVERYDAY_QUALIFIED: &[&str] = &[
+    "voo retardado",
+    "voos retardados",
+    "efeito retardado",
+    "efeitos retardados",
+    "ação retardada",
+    "liberação retardada",
+    "explosão retardada",
+    "detonação retardada",
+    "ignição retardada",
+    "fusível retardado",
+    "relé retardado",
+    "efecto retardado",
+    "efectos retardados",
+    "acción retardada",
+    "liberación retardada",
+    "explosión retardada",
+    "detonación retardada",
+    "ignición retardada",
+    "encendido retardado",
+    "fusible retardado",
+    "vuelo retardado",
+];
+
+/// How an everyday phrase is used: an English noun, an English verb, or a Portuguese or Spanish noun and the word that
+/// says what it is.
+#[derive(Clone, Copy, PartialEq)]
+enum Everyday {
+    Noun,
+    Verb,
+    Qualified,
+}
 /// What may come right after an everyday noun phrase, so that it stays that thing: a verb, a preposition, a joining or a
 /// time word, and three nouns of the car's own parts ("the tranny fluid level") — never another noun, which makes it a
 /// name for a person ("That tranny oil wrestler.", "Some faggots in gravy stains walked in."), nor "like" or "of"
@@ -732,18 +784,24 @@ pub fn mask_slurs(text: &str) -> String {
 }
 
 /// Whether the word at `k` of `words` (where it is, the word in lower case, its clause) is inside an everyday phrase
-/// used as that phrase: the very words of one of [`EVERYDAY_NOUNS`] or [`EVERYDAY_VERBS`], in order, whole, in one
-/// clause; no word that addresses somebody anywhere in the caption ([`ADDRESSING`]; before a verb, "you" as the doer is
-/// none: [`DOER_BEFORE`]); not called on somebody ([`CALLED_BEFORE`]); and the word after it, when the clause goes on,
-/// one that starts something else ([`AFTER_NOUN`], [`AFTER_VERB`], [`NOT_ON`]).
+/// used as that phrase: the very words of one of [`EVERYDAY_NOUNS`], [`EVERYDAY_VERBS`] or [`EVERYDAY_QUALIFIED`], in
+/// order, whole, in one clause; no word that addresses somebody anywhere in the caption ([`ADDRESSING`]; before a verb,
+/// "you" as the doer is none: [`DOER_BEFORE`]); an English noun not called on somebody ([`CALLED_BEFORE`]); and, in
+/// English, the word after it, when the clause goes on, one that starts something else ([`AFTER_NOUN`], [`AFTER_VERB`],
+/// [`NOT_ON`]).
 fn everyday_at(words: &[(std::ops::Range<usize>, String, usize)], k: usize) -> bool {
     let clause = words[k].2;
     let first = (0..=k).rev().take_while(|&i| words[i].2 == clause).last().unwrap_or(k);
     let last = (k..words.len()).take_while(|&i| words[i].2 == clause).last().unwrap_or(k);
     // the words of `seq` right before position `at`, in this clause
     let before = |at: usize, seq: &[&str]| at >= first + seq.len() && seq.iter().enumerate().all(|(i, w)| words[at - seq.len() + i].1 == *w);
-    let phrases = EVERYDAY_NOUNS.iter().map(|p| (*p, false)).chain(EVERYDAY_VERBS.iter().map(|p| (*p, true)));
-    phrases.into_iter().any(|(phrase, verb)| {
+    let phrases = EVERYDAY_NOUNS
+        .iter()
+        .map(|p| (*p, Everyday::Noun))
+        .chain(EVERYDAY_VERBS.iter().map(|p| (*p, Everyday::Verb)))
+        .chain(EVERYDAY_QUALIFIED.iter().map(|p| (*p, Everyday::Qualified)));
+    phrases.into_iter().any(|(phrase, kind)| {
+        let verb = kind == Everyday::Verb;
         let parts: Vec<&str> = phrase.split(' ').collect();
         parts.iter().enumerate().filter(|(_, p)| **p == words[k].1).any(|(at, _)| {
             if k < first + at || k - at + parts.len() > last + 1 {
@@ -756,10 +814,11 @@ fn everyday_at(words: &[(std::ops::Range<usize>, String, usize)], k: usize) -> b
             // "you" doing it, right before a verb phrase, is no addressing
             let doer = if verb { DOER_BEFORE.iter().find(|seq| before(start, seq)).map(|seq| start - seq.len()..start) } else { None };
             let addressed = (0..words.len()).any(|i| ADDRESSING.contains(&words[i].1.as_str()) && !doer.as_ref().is_some_and(|r| r.contains(&i)));
-            let called = !verb && CALLED_BEFORE.iter().any(|seq| before(start, seq));
+            let called = kind == Everyday::Noun && CALLED_BEFORE.iter().any(|seq| before(start, seq));
             let next = if end <= last { Some(words[end].1.as_str()) } else { None };
             let goes_on = match next {
                 None => true,
+                Some(_) if kind == Everyday::Qualified => true,
                 Some(w) if !verb => AFTER_NOUN.contains(&w),
                 Some("is" | "was") => start > first,
                 Some("on") => end == last || !NOT_ON.contains(&words[end + 1].1.as_str()),

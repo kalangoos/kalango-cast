@@ -1,8 +1,9 @@
 # The slur mask both ways (captions::mask_slurs): mask — a slur, or a two-use word outside its exact everyday
 # phrases used as those phrases (also an everyday use outside them: the accepted cost); keep — the exact everyday
 # phrases used as such, and words that only look like slurs. The 20th-23rd critics' sentences among them (the 23rd's
-# 591, with its 16 twisted uses), 50 twisted uses of my own, and near misses (a last word only the start of another:
-# "faggots and peasants"). Made by insultos23.py (round 23) and harness24.py (round 24).
+# 591, with its 16 twisted uses), 50 twisted uses of my own, near misses (a last word only the start of another:
+# "faggots and peasants"), and the spellings of round 24 ("trannys", "retardeds", pt/es "retardado(s)/retardada(s)"
+# and its everyday phrases). Made by insultos23.py (round 23), harness24.py and item5.py (round 24).
 mask	You nigga!
 mask	Don't be a nigga.
 mask	That nigga over there.
@@ -1151,3 +1152,41 @@ mask	Retard the spark is off.
 mask	That tranny fluid creep.
 mask	Can you pass the faggots and peas?
 mask	I'd like a fag break.
+mask	Bloody retardeds.
+mask	Bloody trannys.
+mask	That trannie over there.
+mask	Trannys everywhere.
+mask	Those retardeds again.
+mask	Seu retardado!
+mask	Você é um retardado.
+mask	Que retardado.
+mask	Esse cara é retardado.
+mask	Retardada!
+mask	Uns retardados.
+mask	Aquelas retardadas de novo.
+mask	Eres un retardado.
+mask	No seas retardado.
+mask	Qué retardada.
+mask	Son unos retardados.
+mask	O efeito retardado é você.
+mask	Voo retardado, seu idiota.
+mask	Ei, efeito retardado!
+mask	Oye, efecto retardado.
+mask	O trem está retardado.
+keep	O voo retardado chegou às dez.
+keep	Um efeito retardado do remédio.
+keep	Comprimido de liberação retardada.
+keep	A ação retardada do veneno.
+keep	Use um fusível retardado.
+keep	Os voos retardados foram remarcados.
+keep	Efeitos retardados da radiação.
+keep	Uma explosão retardada no túnel.
+keep	Efecto retardado de la medicina.
+keep	Cápsulas de liberación retardada.
+keep	Un fusible retardado.
+keep	El encendido retardado ahorra gasolina.
+keep	Una acción retardada del fármaco.
+keep	Vamos retardar o lançamento.
+keep	O retardo foi de dez minutos.
+keep	Retardante de chamas.
+keep	Retardo en el vuelo.
