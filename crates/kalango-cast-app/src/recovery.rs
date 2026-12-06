@@ -463,6 +463,27 @@ fn written_now(path: &Path) -> bool {
     std::fs::File::open(path).is_ok_and(|f| cast_mux::being_recorded(&f))
 }
 
+/// Whether the file at `path` is known not to be an interrupted recording of ours (another program's, or a finished one),
+/// read as the recovery reads: within its bounds (a file that is not ours is not read past its index, an index larger
+/// than any of ours is not read at all) and guarded (a file that breaks the reading is not known to be anything here: it
+/// is looked at like any other, and said).
+fn not_interrupted(path: &Path) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        breaks_the_reading(path);
+        std::fs::File::open(path).and_then(|f| cast_mux::inspect::inspect_open(&f, true)).is_ok_and(|i| !i.is_unfinished())
+    }))
+    .unwrap_or(false)
+}
+
+/// The tests' stand-in for a reading that breaks (the other files are still looked at).
+#[cfg(test)]
+fn breaks_the_reading(path: &Path) {
+    if path.file_name().is_some_and(|n| n == "quebra-a-leitura.mp4") {
+        panic!("a reading that breaks");
+    }
+}
+
 /// [`scan_and_finish`] with how long a file must stay unchanged to count as quiet (the tests make it short).
 fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scanned {
     let keep = folder.join(KEEP_DIR);
@@ -550,14 +571,14 @@ fn scan_and_finish_with(folder: &Path, engine: Engine, quiet: Duration) -> Scann
             // exactly when it has been quiet long enough
             Ok(age) if age < quiet => {
                 // a finished one is no interrupted recording, however recent (the recovery just finished it, say)
-                if !cast_mux::inspect::inspect_file(&path).is_ok_and(|i| !i.is_unfinished()) {
+                if !not_interrupted(&path) {
                     recent.push(quiet - age);
                 }
             }
             Ok(_) => look(&path, &meta, &mut found, &mut unlooked),
             // a finished one is no interrupted recording, whatever its date: never watched (round 40: a finished
             // recording dated after now was watched for 10 s again each time the page appeared)
-            Err(_) if cast_mux::inspect::inspect_file(&path).is_ok_and(|i| !i.is_unfinished()) => {}
+            Err(_) if not_interrupted(&path) => {}
             Err(_) => match watch(&path, signature(&meta), quiet) {
                 Watch::Quiet => {
                     // (still watched: the same file at the next scan is judged at once, never watched again)
@@ -645,11 +666,8 @@ fn forget_watched_in(folder: &Path, still: &[PathBuf]) {
 /// not finished (a recording of ours the recovery refuses), or nothing (not an interrupted recording of ours).
 fn look_at(path: &Path, keep: &Path, len: u64, when: i64) -> Option<Found> {
     let path = path.to_path_buf();
-    // (the tests' stand-in for a reading that breaks: the other files are still looked at)
     #[cfg(test)]
-    if path.file_name().is_some_and(|n| n == "quebra-a-leitura.mp4") {
-        panic!("a reading that breaks");
-    }
+    breaks_the_reading(&path);
     {
         // a file of ours where nothing was recorded or nothing plays (provably only its header, or its first fragment
         // torn: a video or an ISO sound track stopped before its first piece) is a leftover: set aside in the keep
@@ -1988,6 +2006,69 @@ mod tests {
         assert_eq!(watch_once(&p, sig, watch), Watch::Since(watch), "forgotten once no longer listed");
         forget_watched_in(&d, &[]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (reads, bytes read) of this thread so far, as the kernel counts them.
+    fn reads() -> (u64, u64) {
+        let text = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+        let of = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).unwrap().trim().parse::<u64>().unwrap();
+        (of("syscr:"), of("rchar:"))
+    }
+
+    /// The files the scan only asks whether they are finished (changed a moment ago, or dated after now) are read within
+    /// the recovery's bounds: one that is not ours is left at its index, however long what follows (half a million
+    /// boxes, here) or however large the index it claims; one that breaks the reading, or is only noise, stops nothing: the
+    /// interrupted recording beside them is still found (round 40: they were read with no bound and outside the guard).
+    #[test]
+    fn a_foreign_or_corrupt_file_is_read_within_bounds() {
+        use std::os::unix::fs::FileExt;
+        let bx = |kind: &[u8; 4], body: &[u8]| [&(8 + body.len() as u32).to_be_bytes()[..], kind, body].concat();
+        let ftyp = bx(b"ftyp", b"isom\0\0\0\0isom");
+        for (which, ahead) in [("recent", false), ("ahead", true)] {
+            let d = folder(&format!("bounds-{which}"));
+            let when = std::time::SystemTime::now() + Duration::from_secs(3600);
+            let dated = |p: &Path| {
+                if ahead {
+                    std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(when).unwrap();
+                }
+            };
+            // another program's film: its index first, then half a million boxes
+            let many = d.join("muitas-caixas.mp4");
+            let mvhd = bx(b"mvhd", &[0; 100]);
+            std::fs::write(&many, [ftyp.clone(), bx(b"moov", &mvhd), bx(b"free", b"").repeat(500_000)].concat()).unwrap();
+            dated(&many);
+            // one whose index claims 40 MB (there, all of it)
+            let wide = d.join("indice-enorme.mp4");
+            let f = std::fs::File::create(&wide).unwrap();
+            f.set_len(ftyp.len() as u64 + (40 << 20)).unwrap();
+            f.write_all_at(&[ftyp.clone(), (40u32 << 20).to_be_bytes().to_vec(), b"moov".to_vec()].concat(), 0).unwrap();
+            drop(f);
+            dated(&wide);
+            // noise, and one that breaks the reading
+            let noise = d.join("ruido.mp4");
+            std::fs::write(&noise, (0..200_000u32).flat_map(|n| (n.wrapping_mul(2_654_435_761) >> 7).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            dated(&noise);
+            let breaks = d.join("quebra-a-leitura.mp4");
+            std::fs::write(&breaks, b"x").unwrap();
+            dated(&breaks);
+            // an interrupted recording of ours beside them
+            let cut = d.join("cortada.mp4");
+            drop(recording(&cut));
+            released(&cut);
+            quiet(&cut);
+            let (n0, b0) = reads();
+            let s = scan_and_finish_with(&d, Engine::Idle, Duration::from_secs(60));
+            let (n, b) = {
+                let (n, b) = reads();
+                (n - n0, b - b0)
+            };
+            assert!(n < 2_000 && b < 8 << 20, "{which}: {n} reads, {b} bytes");
+            assert!(s.found.iter().any(|f| f.path == cut && f.result.is_ok()) && finished(&cut), "{which}: the recording beside them: {s:?}");
+            // (the one that breaks the reading is not known to be finished: it waits its turn, never taken for judged)
+            assert!(!s.unjudged.is_empty() && s.found.iter().all(|f| f.path != many && f.path != wide), "{which}: {s:?}");
+            forget_watched_in(&d, &[]);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     fn watch_once(p: &Path, sig: Signature, quiet: Duration) -> Watch {
