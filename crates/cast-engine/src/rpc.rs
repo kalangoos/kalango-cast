@@ -1395,6 +1395,9 @@ pub struct Daemon {
     refusals: Mutex<std::collections::HashMap<ProgramKey, Refusal>>,
     /// What the person allowed for longer than one request ("this session", "always for this app").
     grants: Grants,
+    /// Test seam: Yama's `ptrace_scope` as the tests set it (none: the system's).
+    #[cfg(test)]
+    ptrace_scope: Option<Option<String>>,
     /// Held through a start's consent step (the check, the compositor, the holding): two starts never decide at once.
     asking: Mutex<()>,
     /// The places taken (connections).
@@ -1598,9 +1601,12 @@ impl Daemon {
         if let Some(why) = c.pid.zip(c.pidfd.as_ref()).and_then(|(pid, fd)| tampered(pid, fd)) {
             return once(why);
         }
-        // a system where any program of the person may write another's memory binds nothing to a process
-        if crate::grants::any_process_can_inject(std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").ok().as_deref()) {
-            return once(tr("on this system any program of yours may change another's memory (Yama ptrace_scope 0)"));
+        // only where no program of the person may trace another or write its memory (Yama ptrace_scope 2 or 3) is the
+        // grant bound to this process: at 1 (the usual) the program that started it still may
+        if !crate::grants::binds_to_a_process(self.ptrace_scope().as_deref()) {
+            return once(tr(
+                "on this system the program that started it may still change its memory (Yama ptrace_scope below 2), so it can be allowed only now",
+            ));
         }
         match c.pid.zip(c.start) {
             Some((pid, start)) => {
@@ -1608,6 +1614,15 @@ impl Daemon {
             }
             None => once(tr("the program could not be checked (this system cannot tell the service which process connected)")),
         }
+    }
+
+    /// Yama's `ptrace_scope` now (none when Yama is absent).
+    fn ptrace_scope(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(set) = &self.ptrace_scope {
+            return set.clone();
+        }
+        std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").ok()
     }
 
     /// Whether `requester` is the window: the app that started this daemon, or the registered handler's own process.
@@ -7403,7 +7418,9 @@ mod tests {
     #[test]
     fn a_session_grant_is_bound_to_one_process() {
         let dir = scratch("grant-session");
-        let (d, log) = daemon(Consent::Ask);
+        let (mut d, log) = daemon(Consent::Ask);
+        // (where a grant can be bound to a process: Yama ptrace_scope 2)
+        d.ptrace_scope = Some(Some("2\n".into()));
         let prog = dir.join("prog");
         let (mut child, me) = program_at(&prog, b"", 1);
         let mut p = start_params(&dir.join("a.mp4"));
@@ -7466,7 +7483,8 @@ mod tests {
     fn another_program_is_never_allowed_always() {
         let dir = scratch("grant-always-other");
         let file = dir.join("cast-grants");
-        let (d, log) = daemon(Consent::Ask);
+        let (mut d, log) = daemon(Consent::Ask);
+        d.ptrace_scope = Some(Some("3".into()));
         let d = d.with_grants(Grants::from_file(file.clone()));
         let (mut child, ctx) = program_at(&dir.join("prog"), b"", 1);
         let p = start_params(&dir.join("a.mp4"));
@@ -7476,6 +7494,39 @@ mod tests {
         assert_eq!(approve_for(&d, &token, "always")["error"]["code"], -32602);
         assert!(lock(&d.pending).as_ref().is_some_and(|p| !p.approved), "nothing allowed");
         assert!(!file.exists(), "nothing kept");
+        let _ = (child.kill(), child.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "This session" for another program only where a grant can be bound to its process: Yama ptrace_scope 2 or 3; at 1
+    /// (Ubuntu's default: the program that started it may still change its memory), at 0 or with no Yama, "only now",
+    /// with why (security review: scope 1 was taken as sound).
+    #[test]
+    fn a_session_for_another_program_only_where_its_process_cannot_be_changed() {
+        let dir = scratch("grant-yama");
+        let (mut child, ctx) = program_at(&dir.join("prog"), b"", 1);
+        let p = start_params(&dir.join("a.mp4"));
+        for (scope, offered) in [(None, false), (Some("0\n"), false), (Some("1\n"), false), (Some("2\n"), true), (Some("3\n"), true)] {
+            let (mut d, log) = daemon(Consent::Ask);
+            d.ptrace_scope = Some(scope.map(String::from));
+            assert_eq!(call_from(&d, &ctx, "record.start", p.clone())["error"]["code"], CONSENT_REQUIRED);
+            let (token, facts) = asked(&log);
+            if offered {
+                assert_eq!((facts.scopes.clone(), facts.grant_note.as_str()), (vec!["session"], ""), "{scope:?}");
+            } else {
+                assert!(facts.scopes.is_empty() && facts.grant_note.contains("ptrace_scope"), "{scope:?}: {facts:?}");
+                assert_eq!(approve_for(&d, &token, "session")["error"]["code"], -32602, "{scope:?}");
+            }
+        }
+        // (the window is offered every scope whatever the system: its grants are bound to the secret, not a process)
+        let me = std::process::id();
+        let (mut d, log) = daemon(Consent::Ask);
+        d.ptrace_scope = Some(Some("1".into()));
+        let d = d.with_owner(Some(Peer { pid: me, uid: my_uid(), start: process_start(me), exe: None }));
+        let mut window = verified(me, 2);
+        window.exe = None;
+        assert_eq!(call_from(&d, &window, "record.start", p)["error"]["code"], CONSENT_REQUIRED);
+        assert_eq!(asked(&log).1.scopes, vec!["session", "always"]);
         let _ = (child.kill(), child.wait());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7522,7 +7573,8 @@ mod tests {
     fn a_process_with_code_put_into_it_is_allowed_only_once() {
         use std::os::unix::process::CommandExt;
         let dir = scratch("grant-tampered");
-        let (d, log) = daemon(Consent::Ask);
+        let (mut d, log) = daemon(Consent::Ask);
+        d.ptrace_scope = Some(Some("2\n".into()));
         let prog = dir.join("prog");
         let (mut clean, clean_ctx) = program_at(&prog, b"", 1);
         let p = start_params(&dir.join("a.mp4"));

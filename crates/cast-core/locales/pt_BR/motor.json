@@ -187,6 +187,6 @@
   "the program's state could not be read": "o estado do programa não pôde ser lido",
   "Only Kalango Cast's own window can be allowed always; another program, for this session at most": "Só a própria janela do Kalango Cast pode ser permitida sempre; outro programa, no máximo nesta sessão",
   "it was started with options that put other code into it": "ele foi iniciado com opções que põem outro código nele",
-  "on this system any program of yours may change another's memory (Yama ptrace_scope 0)": "neste sistema qualquer programa seu pode mudar a memória de outro (Yama ptrace_scope 0)",
-  "only Kalango Cast's own window can be allowed always": "só a própria janela do Kalango Cast pode ser permitida sempre"
+  "only Kalango Cast's own window can be allowed always": "só a própria janela do Kalango Cast pode ser permitida sempre",
+  "on this system the program that started it may still change its memory (Yama ptrace_scope below 2), so it can be allowed only now": "neste sistema o programa que o iniciou ainda pode mudar a memória dele (Yama ptrace_scope abaixo de 2), então ele só pode ser permitido agora"
 }

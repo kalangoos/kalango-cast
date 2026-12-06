@@ -400,11 +400,14 @@ pub fn injects_code(name: &str) -> bool {
     EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))
 }
 
-/// Whether Yama's `ptrace_scope` (the text of `/proc/sys/kernel/yama/ptrace_scope`, none when Yama is absent) lets any
-/// program of the person read and write another's memory (0, or no Yama): then nothing binds a grant to a process, and
-/// other programs are allowed only once.
-pub fn any_process_can_inject(ptrace_scope: Option<&str>) -> bool {
-    !matches!(ptrace_scope.map(str::trim), Some("1" | "2" | "3"))
+/// Whether a grant can be bound to one process of another program, by Yama's `ptrace_scope` (the text of
+/// `/proc/sys/kernel/yama/ptrace_scope`; none when Yama is absent): only at 2 (only an administrator may attach) or 3
+/// (nobody may). At 1 (Ubuntu's default) the program that started the process, or any of its ancestors, may still trace
+/// it or write its memory (`/proc/<pid>/mem`), and that program may be the one that wants to record; at 0, or with no
+/// Yama, any program of the person may. A process that hides itself (not dumpable) would be safe from that, but the
+/// service cannot see its executable either, so it cannot be named to the person: it is allowed only once too.
+pub fn binds_to_a_process(ptrace_scope: Option<&str>) -> bool {
+    matches!(ptrace_scope.map(str::trim), Some("2" | "3"))
 }
 
 #[cfg(test)]
@@ -566,7 +569,11 @@ mod tests {
             assert!(!injects_code(v), "{v}");
         }
         assert!(chromium_based("/opt/google/chrome/chrome") && !chromium_based("/usr/bin/sleep"));
-        assert!(any_process_can_inject(None) && any_process_can_inject(Some("0\n")) && any_process_can_inject(Some("x")));
-        assert!(!any_process_can_inject(Some("1\n")) && !any_process_can_inject(Some("2")) && !any_process_can_inject(Some("3")));
+        for unsound in [None, Some("0\n"), Some("1\n"), Some("1"), Some("x"), Some("")] {
+            assert!(!binds_to_a_process(unsound), "{unsound:?}");
+        }
+        for sound in [Some("2\n"), Some("2"), Some("3")] {
+            assert!(binds_to_a_process(sound), "{sound:?}");
+        }
     }
 }
