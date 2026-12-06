@@ -15,6 +15,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
+
 /// Who a grant is for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Who {
@@ -45,15 +47,67 @@ impl Scope {
     }
 }
 
+/// A sound of a recording other than the microphone and the computer's: what one program plays, or a media file's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum OtherSound {
+    /// A program, as its streams name it ([`cast_capture::AppSound`]).
+    Program { binary: String, name: String },
+    /// A media file a scene plays.
+    File(PathBuf),
+}
+
+impl OtherSound {
+    /// What people read: the program's name, the file's path.
+    pub fn label(&self) -> String {
+        match self {
+            OtherSound::Program { binary, name } if name.is_empty() => binary.clone(),
+            OtherSound::Program { name, .. } => name.clone(),
+            OtherSound::File(path) => path.display().to_string(),
+        }
+    }
+}
+
+/// Every sound a recording captures, or a grant lets it capture: what a recording asks for is let through only when all
+/// of it was allowed, each other sound by itself (allowing one program's sound allows neither another's nor the
+/// computer's, and allowing the computer's allows no program's: a program may play what never reaches the speakers, a
+/// microphone even).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sounds {
+    pub mic: bool,
+    /// The computer's sound.
+    pub computer: bool,
+    pub others: Vec<OtherSound>,
+}
+
+impl Sounds {
+    /// Whether all of it is in `allowed`.
+    pub fn within(&self, allowed: &Sounds) -> bool {
+        (allowed.mic || !self.mic) && (allowed.computer || !self.computer) && self.others.iter().all(|o| allowed.others.contains(o))
+    }
+
+    /// Adds what `more` has (at most [`MOST_OTHERS`] other sounds: past them, the rest is asked).
+    fn add(&mut self, more: &Sounds) {
+        self.mic |= more.mic;
+        self.computer |= more.computer;
+        for o in &more.others {
+            if !self.others.contains(o) && self.others.len() < MOST_OTHERS {
+                self.others.push(o.clone());
+            }
+        }
+    }
+}
+
+/// The most other sounds (programs', files') a grant holds.
+const MOST_OTHERS: usize = 32;
+
 /// One grant: recordings without the person being asked, capturing no more than they allowed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub who: Who,
     pub scope: Scope,
-    /// It may capture the microphone (it did in a request the person allowed this way).
-    pub mic: bool,
-    /// It may capture the computer's sound (likewise).
-    pub sound: bool,
+    /// What it may capture (what the requests the person allowed this way captured).
+    pub sounds: Sounds,
     /// When it was given (seconds since the epoch).
     pub since: u64,
 }
@@ -68,13 +122,13 @@ impl Grant {
     }
 
     /// Whether it lets `who` capture this without asking: the very window or process, and no sound it was not allowed.
-    pub fn covers(&self, who: &Who, mic: bool, sound: bool) -> bool {
+    pub fn covers(&self, who: &Who, sounds: &Sounds) -> bool {
         let same = match (&self.who, who) {
             (Who::Window, Who::Window) => true,
             (Who::Process { pid, start, .. }, Who::Process { pid: p, start: s, .. }) => (pid, start) == (p, s),
             _ => false,
         };
-        same && (self.mic || !mic) && (self.sound || !sound)
+        same && sounds.within(&self.sounds)
     }
 }
 
@@ -131,9 +185,9 @@ impl Grants {
         });
     }
 
-    /// Whether `who` may start a recording that captures this (`mic`, `sound`) without asking, and by which grant.
-    pub fn allows(&self, who: &Who, mic: bool, sound: bool) -> Option<Scope> {
-        self.lock().iter().find(|g| g.covers(who, mic, sound)).map(|g| g.scope)
+    /// Whether `who` may start a recording that captures `sounds` without asking, and by which grant.
+    pub fn allows(&self, who: &Who, sounds: &Sounds) -> Option<Scope> {
+        self.lock().iter().find(|g| g.covers(who, sounds)).map(|g| g.scope)
     }
 
     /// Every grant, the "always" one first.
@@ -153,8 +207,7 @@ impl Grants {
         let mut next = list.clone();
         match next.iter_mut().find(|o| o.who == g.who && o.scope == g.scope) {
             Some(o) => {
-                o.mic |= g.mic;
-                o.sound |= g.sound;
+                o.sounds.add(&g.sounds);
                 o.since = g.since;
             }
             None => next.push(g.clone()),
@@ -214,15 +267,24 @@ fn read_file(file: &Path) -> Result<Vec<Grant>, String> {
     Ok(lines.filter_map(parse_line).take(1).collect())
 }
 
-/// The window's "always" grant from its line: exactly `{"who":"window","mic":…,"sound":…,"since":…}`, nothing more.
+/// The window's "always" grant from its line: exactly `{"who":"window","mic":…,"sound":…,"since":…}`, with the programs'
+/// and files' sounds it allows in `"others"` when there are any, nothing more.
 fn parse_line(line: &str) -> Option<Grant> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let o = v.as_object()?;
     let known = ["who", "mic", "sound", "since"];
-    if o.len() != known.len() || !known.iter().all(|k| o.contains_key(*k)) || o["who"] != "window" {
+    let others: Vec<OtherSound> = match o.get("others") {
+        Some(v) => serde_json::from_value(v.clone()).ok()?,
+        None => Vec::new(),
+    };
+    if o.len() != known.len() + usize::from(o.contains_key("others")) || !known.iter().all(|k| o.contains_key(*k)) || o["who"] != "window" {
         return None;
     }
-    Some(Grant { who: Who::Window, scope: Scope::Always, mic: o["mic"].as_bool()?, sound: o["sound"].as_bool()?, since: o["since"].as_u64()? })
+    if others.len() > MOST_OTHERS {
+        return None;
+    }
+    let sounds = Sounds { mic: o["mic"].as_bool()?, computer: o["sound"].as_bool()?, others };
+    Some(Grant { who: Who::Window, scope: Scope::Always, sounds, since: o["since"].as_u64()? })
 }
 
 /// Writes the window's "always" grant (or none) to `file`, all at once: a new file of ours (0600) beside it, synced,
@@ -234,8 +296,16 @@ fn write_file(file: &Path, always: Option<&Grant>) -> std::io::Result<()> {
     }
     let mut text = format!("{HEADER}\n");
     if let Some(g) = always {
-        text.push_str(&serde_json::json!({"who": "window", "mic": g.mic, "sound": g.sound, "since": g.since}).to_string());
+        let mut line = serde_json::json!({"who": "window", "mic": g.sounds.mic, "sound": g.sounds.computer, "since": g.since});
+        if !g.sounds.others.is_empty() {
+            line["others"] = serde_json::to_value(&g.sounds.others).map_err(std::io::Error::other)?;
+        }
+        text.push_str(&line.to_string());
         text.push('\n');
+    }
+    // (one longer than is read back would be a permission that is never taken: not given, and said)
+    if text.len() as u64 > MOST_BYTES {
+        return Err(std::io::Error::other(cast_core::tr("too many programs and files are allowed already")));
     }
     let name = file.file_name().ok_or_else(|| std::io::Error::other("no name"))?.to_string_lossy().into_owned();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
@@ -426,8 +496,67 @@ mod tests {
         Who::Process { pid, start, path: "/usr/bin/a".into() }
     }
 
+    fn heard(mic: bool, computer: bool) -> Sounds {
+        Sounds { mic, computer, others: Vec::new() }
+    }
+
+    /// Each sound is allowed by itself: a grant given with one program's sound covers neither another program's, nor the
+    /// computer's, nor a file's; one given with the computer's sound covers no program's; and what it allows is added up,
+    /// kept in the file and read back exactly (a line with anything else in it grants nothing).
+    #[test]
+    fn each_other_sound_is_allowed_by_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let program = |n: &str| OtherSound::Program { binary: String::new(), name: n.into() };
+        let file_sound = || OtherSound::File("/v/a.mkv".into());
+        let with = |computer: bool, others: &[OtherSound]| Sounds { mic: false, computer, others: others.to_vec() };
+        let dir = cast_core::testing::path("grants-others");
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("cast-grants");
+        let g = Grants::from_file(file.clone());
+        let give = |s: Sounds| g.grant(Grant { who: Who::Window, scope: Scope::Always, sounds: s, since: 1 }).unwrap();
+        let may = |s: Sounds| g.allows(&Who::Window, &s).is_some();
+        // no sound, or the computer's: no program's and no file's
+        give(with(false, &[]));
+        assert!(may(with(false, &[])) && !may(with(false, &[program("Firefox")])) && !may(with(false, &[file_sound()])));
+        give(with(true, &[]));
+        assert!(
+            may(with(true, &[])) && !may(with(true, &[program("Firefox")])) && !may(with(false, &[file_sound()])),
+            "the computer's is not a program's"
+        );
+        assert!(g.revoke("always:window").unwrap());
+        // one program's: that one, and never the computer's
+        give(with(false, &[program("Firefox")]));
+        assert!(may(with(false, &[program("Firefox")])) && may(with(false, &[])));
+        assert!(
+            !may(with(true, &[program("Firefox")]))
+                && !may(with(false, &[program("Zoom")]))
+                && !may(with(false, &[program("Firefox"), program("Zoom")]))
+        );
+        assert!(!may(with(false, &[OtherSound::Program { binary: "firefox".into(), name: "Firefox".into() }])), "exactly as it was allowed");
+        give(with(false, &[file_sound()]));
+        assert!(may(with(false, &[file_sound(), program("Firefox")])) && !may(with(false, &[OtherSound::File("/v/b.mkv".into())])));
+        // kept, and read back
+        assert_eq!(Grants::from_file(file.clone()).list(), g.list());
+        for bad in [
+            r#"{"who":"window","mic":false,"sound":false,"since":1,"others":"all"}"#,
+            r#"{"who":"window","mic":false,"sound":false,"since":1,"others":[{"program":{"name":"x"}}]}"#,
+            r#"{"who":"window","mic":false,"sound":false,"since":1,"others":[{"any":"x"}]}"#,
+            r#"{"who":"window","mic":false,"sound":false,"since":1,"others":[],"more":1}"#,
+        ] {
+            std::fs::write(&file, format!("{HEADER}\n{bad}\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(Grants::from_file(file.clone()).list().is_empty(), "{bad}");
+        }
+        // a permission too long to be read back is not given
+        let long: Vec<OtherSound> = (0..MOST_OTHERS).map(|i| OtherSound::File(format!("/{i}/{}", "x".repeat(4000)).into())).collect();
+        let h = Grants::from_file(dir.join("other"));
+        assert!(h.grant(Grant { who: Who::Window, scope: Scope::Always, sounds: with(false, &long), since: 1 }).is_err());
+        assert!(h.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn grant(who: Who, scope: Scope, mic: bool, sound: bool) -> Grant {
-        Grant { who, scope, mic, sound, since: 1 }
+        Grant { who, scope, sounds: heard(mic, sound), since: 1 }
     }
 
     /// A process's grant lets only that very process through (another process of the same program, or the same pid
@@ -437,17 +566,17 @@ mod tests {
         let g = Grants::default();
         let a = process(10, 500);
         g.grant(grant(a.clone(), Scope::Session, false, true)).unwrap();
-        assert_eq!(g.allows(&a, false, true), Some(Scope::Session));
-        assert_eq!(g.allows(&a, false, false), Some(Scope::Session));
-        assert_eq!(g.allows(&a, true, true), None, "the microphone was not allowed");
-        assert_eq!(g.allows(&process(11, 500), false, false), None, "another process of the program");
-        assert_eq!(g.allows(&process(10, 900), false, false), None, "the same pid, another process");
-        assert_eq!(g.allows(&Who::Window, false, false), None);
+        assert_eq!(g.allows(&a, &heard(false, true)), Some(Scope::Session));
+        assert_eq!(g.allows(&a, &heard(false, false)), Some(Scope::Session));
+        assert_eq!(g.allows(&a, &heard(true, true)), None, "the microphone was not allowed");
+        assert_eq!(g.allows(&process(11, 500), &heard(false, false)), None, "another process of the program");
+        assert_eq!(g.allows(&process(10, 900), &heard(false, false)), None, "the same pid, another process");
+        assert_eq!(g.allows(&Who::Window, &heard(false, false)), None);
         g.grant(grant(a.clone(), Scope::Session, true, false)).unwrap();
-        assert_eq!(g.allows(&a, true, true), Some(Scope::Session));
+        assert_eq!(g.allows(&a, &heard(true, true)), Some(Scope::Session));
         assert_eq!(g.list().len(), 1);
         g.forget_ended(|pid, start| (pid, start) != (10, 500));
-        assert_eq!(g.allows(&a, false, false), None, "ended");
+        assert_eq!(g.allows(&a, &heard(false, false)), None, "ended");
         assert!(g.list().is_empty());
         // never "always" for another program
         assert!(g.grant(grant(a, Scope::Always, false, false)).is_err());
@@ -470,7 +599,7 @@ mod tests {
         assert!(next.problem().is_none());
         assert_eq!(next.list(), vec![grant(Who::Window, Scope::Always, false, true)], "the session's are not kept");
         assert_eq!(next.revoke("always:window"), Ok(true));
-        assert_eq!(next.allows(&Who::Window, false, false), None, "at once");
+        assert_eq!(next.allows(&Who::Window, &heard(false, false)), None, "at once");
         assert!(Grants::from_file(file.clone()).list().is_empty(), "and in the file");
         assert_eq!(next.revoke("always:window"), Ok(false));
         let _ = std::fs::remove_dir_all(&d);
@@ -525,7 +654,7 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let g = Grants::from_file(dir.join("cast-grants"));
         assert!(g.grant(grant(Who::Window, Scope::Always, false, false)).is_err());
-        assert_eq!(g.allows(&Who::Window, false, false), None);
+        assert_eq!(g.allows(&Who::Window, &heard(false, false)), None);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }

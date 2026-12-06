@@ -290,7 +290,15 @@ impl GrantsPanel {
                 (false, true) => tr("computer sound, no microphone"),
                 (false, false) => tr("no microphone, no computer sound"),
             };
-            let sub = label(&format!("{how} · {what}"), &["t11", "muted"]);
+            // (the programs and files whose sound it may capture too, by name)
+            let others = match g.others.is_empty() {
+                true => String::new(),
+                false => {
+                    let names = g.others.iter().map(|o| cast_core::text::escape_unsafe(o).to_string()).collect::<Vec<_>>().join(", ");
+                    format!(" · {}", trf("and the sound of {names}", &[("names", names)]))
+                }
+            };
+            let sub = label(&format!("{how} · {what}{others}"), &["t11", "muted"]);
             sub.set_xalign(0.0);
             sub.set_wrap(true);
             text.append(&sub);

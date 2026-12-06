@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use cast_capture::{AudioCapture, AudioSink, AudioTarget, ScreenCast, StreamFormat, VideoCapture, VideoSink};
-use cast_core::i18n::n_;
 
 use crate::stats::lock;
 use cast_core::{
@@ -71,6 +70,10 @@ pub struct RecordOptions {
     pub desktop_audio: Option<AudioChoice>,
     #[serde(default)]
     pub mic: Option<AudioChoice>,
+    /// The programs whose sound is recorded each on a track of its own (what each plays, every stream of it), at most
+    /// [`MAX_APP_SOUNDS`].
+    #[serde(default)]
+    pub app_audio: Vec<cast_capture::AppSound>,
     /// The compositor's session bus (None: this process's session bus).
     #[serde(default)]
     pub dbus_address: Option<String>,
@@ -126,10 +129,14 @@ pub struct RecordOptions {
 
 /// What a recording with these sound `targets` captures: (the computer's sound, the microphone); nothing when its sound
 /// did not start.
-fn captures_of(targets: &[(AudioTarget, &'static str)], started: bool) -> (bool, bool) {
-    let has = |desktop: bool| started && targets.iter().any(|(t, _)| matches!(t, AudioTarget::Desktop { .. }) == desktop);
-    (has(true), has(false))
+fn captures_of(targets: &[(AudioTarget, String)], started: bool) -> (bool, bool) {
+    let desktop = targets.iter().any(|(t, _)| matches!(t, AudioTarget::Desktop { .. }));
+    let mic = targets.iter().any(|(t, _)| matches!(t, AudioTarget::Mic { .. }));
+    (started && desktop, started && mic)
 }
+
+/// At most this many programs' sounds in a recording (each a track of its own).
+pub const MAX_APP_SOUNDS: usize = 4;
 
 /// The longest replay buffer, seconds.
 pub const MAX_REPLAY_S: u32 = 600;
@@ -161,6 +168,7 @@ impl RecordOptions {
             bitrate_kbps: 0,
             desktop_audio: Some(AudioChoice::Default),
             mic: Some(AudioChoice::Default),
+            app_audio: Vec::new(),
             dbus_address: None,
             cursor: true,
             overwrite: false,
@@ -214,7 +222,21 @@ impl RecordOptions {
         self.replay_s = self.replay_s.min(MAX_REPLAY_S);
     }
 
-    fn audio_targets(&self) -> Vec<(AudioTarget, &'static str)> {
+    /// The media files the scenes it may show play (each once): their sound is recorded with it.
+    pub fn media_files(&self) -> Vec<&Path> {
+        let mut files: Vec<&Path> = Vec::new();
+        for l in self.scene.iter().chain(self.collection.iter()).flat_map(|s| s.layers.iter()) {
+            if let Source::Media { path, .. } = &l.source {
+                if !files.contains(&path.as_path()) {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+
+    /// The sounds captured, each with its track's name (translated: the ISO files are named after it).
+    fn audio_targets(&self) -> Vec<(AudioTarget, String)> {
         let mut t = Vec::new();
         // a named device by its serial when the service resolved it (that very node), else by its name; either way that
         // device only (the capture never falls back to the default one)
@@ -223,10 +245,21 @@ impl RecordOptions {
             _ => None,
         };
         if let Some(c) = self.desktop_audio.as_ref().filter(|c| **c != AudioChoice::Off) {
-            t.push((AudioTarget::Desktop { sink: named(c, &self.desktop_serial) }, n_("Desktop")));
+            t.push((AudioTarget::Desktop { sink: named(c, &self.desktop_serial) }, tr("Desktop").to_string()));
         }
         if let Some(c) = self.mic.as_ref().filter(|c| **c != AudioChoice::Off) {
-            t.push((AudioTarget::Mic { source: named(c, &self.mic_serial) }, n_("Microphone")));
+            t.push((AudioTarget::Mic { source: named(c, &self.mic_serial) }, tr("Microphone").to_string()));
+        }
+        // each media file of the scenes: its sound on a track named after it (silent when it has none)
+        for path in self.media_files() {
+            let stem = path.file_stem().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
+            let name: String = stem.chars().map(|c| if c.is_control() { '_' } else { c }).take(40).collect();
+            t.push((AudioTarget::Media { path: path.to_string_lossy().into_owned() }, trf("Sound of {app}", &[("app", name)])));
+        }
+        // each program's sound: a track named after it (its ISO file too: no folder sign in it)
+        for app in self.app_audio.iter().take(MAX_APP_SOUNDS) {
+            let label: String = app.label().chars().map(|c| if c == '/' || c.is_control() { '_' } else { c }).take(40).collect();
+            t.push((AudioTarget::App { app: app.clone() }, trf("Sound of {app}", &[("app", label)])));
         }
         t
     }
@@ -761,6 +794,8 @@ pub struct View {
     info: EncoderInfo,
     size: (u32, u32),
     audio_tracks: u32,
+    /// How many of them the live sums ([`live_mix`]).
+    live_tracks: usize,
     /// What it captures: (the computer's sound, the microphone).
     captures: (bool, bool),
     cpu_start: u64,
@@ -1080,7 +1115,7 @@ impl Preview {
         };
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         let stream = match source {
-            Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
+            Source::Image { .. } | Source::Media { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
             // a camera: the very node the person approved (its serial; no compositor in it)
             Source::Camera { node } => {
                 let serial = crate::scene::approved_camera(node, &approved.cameras)?;
@@ -1577,6 +1612,17 @@ struct AudioTrackState {
     pending: Vec<f32>,
     /// Media time of the next packet.
     packets: u64,
+    /// Its place in the live's mix (none: the live hears it already, see [`live_mix`]).
+    live: Option<usize>,
+}
+
+/// Each track's place in the live, which sums its tracks into one sound: every track, but a program's when the computer's
+/// sound is there too (what the program plays is in it already: summed, it would be heard twice as loud). In the file each
+/// stays a track of its own.
+fn live_mix(targets: &[(AudioTarget, String)]) -> Vec<Option<usize>> {
+    let computer = targets.iter().any(|(t, _)| matches!(t, AudioTarget::Desktop { .. }));
+    let mut next = 0..;
+    targets.iter().map(|(t, _)| if computer && matches!(t, AudioTarget::App { .. }) { None } else { next.next() }).collect()
 }
 
 struct AudioState {
@@ -1605,11 +1651,11 @@ impl AudioState {
                 let start = t.timeline.start_ns().unwrap_or(0).max(0) as u64;
                 let pts = start + t.packets * 20_000_000;
                 // the live gets the same 20 ms (a reused buffer; never waits: a busy live loses it)
-                if let Some(tap) = lock(&self.live).as_ref() {
+                if let (Some(track), Some(tap)) = (t.live, lock(&self.live).as_ref()) {
                     let mut v = tap.pool.get();
                     v.clear();
                     v.extend_from_slice(&t.pending);
-                    offer_live(&tap.tx, crate::live::LiveIn::Pcm { track: index, pts_ns: pts, pcm: v }, None, Some(&tap.recycle));
+                    offer_live(&tap.tx, crate::live::LiveIn::Pcm { track, pts_ns: pts, pcm: v }, None, Some(&tap.recycle));
                 }
                 let mut data = self.pool.get();
                 if t.encoder.encode_frame(&t.pending, &mut data).is_ok() {
@@ -2657,7 +2703,7 @@ impl Recorder {
         let stream = match (&options.scene, &options.source) {
             // a camera has no compositor's stream: its own is opened below
             (Some(_), _) | (None, Source::Camera { .. }) => None,
-            (None, Source::Image { .. }) => return Err(tr("A picture is shown only as a layer of a scene").into()),
+            (None, Source::Image { .. } | Source::Media { .. }) => return Err(tr("A picture is shown only as a layer of a scene").into()),
             (None, Source::Monitor { connector } | Source::Area { connector, .. }) => {
                 Some(ScreenCast::connect(options.dbus_address.as_deref()).and_then(|c| c.record_monitor(connector, cursor)).map_err(|e| e.0)?)
             }
@@ -2676,14 +2722,16 @@ impl Recorder {
         let targets = options.audio_targets();
         let mut audio_tracks = Vec::new();
         let mut audio_states = Vec::new();
-        for (_, name) in &targets {
+        let mix = live_mix(&targets);
+        for ((_, name), live) in targets.iter().zip(&mix) {
             let enc = OpusEncoder::new(2, 128_000).map_err(|e| e.0)?;
-            audio_tracks.push(AudioTrack { channels: 2, pre_skip: enc.pre_skip, input_sample_rate: 48_000, name: tr(name).to_string() });
+            audio_tracks.push(AudioTrack { channels: 2, pre_skip: enc.pre_skip, input_sample_rate: 48_000, name: name.clone() });
             audio_states.push(AudioTrackState {
                 timeline: AudioTimeline::new(48_000, 10_000_000),
                 encoder: enc,
                 pending: Vec::with_capacity(FRAME_SAMPLES * 2),
                 packets: 0,
+                live: *live,
             });
         }
 
@@ -2876,6 +2924,7 @@ impl Recorder {
             (audio, why)
         };
         let audio_tracks = if audio.is_some() { targets.len() as u32 } else { 0 };
+        let live_tracks = if audio.is_some() { mix.iter().flatten().count() } else { 0 };
         let captures = captures_of(&targets, audio.is_some());
         let capture = Arc::new(Capture {
             video: Mutex::new(Some(video)),
@@ -2888,6 +2937,7 @@ impl Recorder {
         }
         let view = Arc::new(View {
             audio_tracks,
+            live_tracks,
             placeable,
             replay,
             captures,
@@ -2903,7 +2953,7 @@ impl Recorder {
             markers,
             clock,
             pauses,
-            iso_names: targets.iter().map(|(_, n)| tr(n).to_string()).collect(),
+            iso_names: targets.iter().map(|(_, n)| n.clone()).collect(),
             live: Mutex::new(None),
             live_sound,
             lost,
@@ -3012,7 +3062,7 @@ impl View {
         }
         let (video_pool, recycle_video) = Pool::new(256 << 10);
         let (sound_pool, recycle_sound) = Pool::new(FRAME_SAMPLES * 2);
-        let live = crate::live::Live::start(dests, self.audio_tracks as usize, recycle_video.clone(), recycle_sound.clone())?;
+        let live = crate::live::Live::start(dests, self.live_tracks, recycle_video.clone(), recycle_sound.clone())?;
         *lock(&self.live_sound) = Some(LiveSoundTap { tx: live.tap(), pool: sound_pool, recycle: recycle_sound });
         let tap = LiveTap { tx: live.tap(), pool: video_pool, recycle: recycle_video, fps: self.options.fps, kbps: self.options.bitrate_kbps };
         // never a wait on the writer here: a writer that is behind says try again
@@ -3397,13 +3447,71 @@ mod tests {
     /// What a recording captures, for the window: the sounds it asked for, when its sound started.
     #[test]
     fn what_a_recording_captures() {
-        let d = (AudioTarget::Desktop { sink: None }, "Desktop");
-        let m = (AudioTarget::Mic { source: None }, "Microphone");
+        let d = (AudioTarget::Desktop { sink: None }, "Desktop".to_string());
+        let m = (AudioTarget::Mic { source: None }, "Microphone".to_string());
+        let app = (AudioTarget::App { app: cast_capture::AppSound { binary: "firefox".into(), name: "Firefox".into() } }, "Firefox".to_string());
         assert_eq!(captures_of(&[d.clone(), m.clone()], true), (true, true));
         assert_eq!(captures_of(std::slice::from_ref(&m), true), (false, true));
         assert_eq!(captures_of(std::slice::from_ref(&d), true), (true, false));
-        assert_eq!(captures_of(&[d, m], false), (false, false), "the sound did not start");
+        assert_eq!(captures_of(&[d.clone(), m.clone()], false), (false, false), "the sound did not start");
         assert_eq!(captures_of(&[], true), (false, false));
+        // a program's sound is neither the computer's sound nor a microphone
+        assert_eq!(captures_of(std::slice::from_ref(&app), true), (false, false));
+        assert_eq!(captures_of(&[app, m], true), (false, true));
+    }
+
+    /// The live sums its tracks: a program's sound is left out of it when the computer's, which has it, is there.
+    #[test]
+    fn the_live_never_hears_a_program_twice() {
+        let app = || (AudioTarget::App { app: cast_capture::AppSound { binary: String::new(), name: "Firefox".into() } }, String::new());
+        let desktop = || (AudioTarget::Desktop { sink: None }, String::new());
+        let mic = || (AudioTarget::Mic { source: None }, String::new());
+        let media = || (AudioTarget::Media { path: "/v/a.mkv".into() }, String::new());
+        assert_eq!(live_mix(&[desktop(), mic(), app(), media(), app()]), [Some(0), Some(1), None, Some(2), None]);
+        assert_eq!(live_mix(&[mic(), app(), app()]), [Some(0), Some(1), Some(2)], "without the computer's sound, each is heard");
+        assert!(live_mix(&[]).is_empty());
+    }
+
+    /// Each media file of the scenes (the one on the air and the ones it may switch to) has its sound on a track of its
+    /// own, once however many layers show it, named after the file.
+    #[test]
+    fn each_media_file_has_its_sound_on_a_track() {
+        let mut o = RecordOptions::new(Source::Monitor { connector: "DP-1".into() }, PathBuf::from("/x/aula.mp4"));
+        o.desktop_audio = None;
+        o.mic = None;
+        let r = Rect { x: 0, y: 0, width: 640, height: 360 };
+        let media = |p: &str| crate::scene::Layer::plain(Source::Media { path: p.into(), looped: true }, r);
+        let scene = |layers| crate::scene::Scene { width: 1920, height: 1080, layers };
+        o.scene = Some(scene(vec![media("/v/vinheta.mkv"), media("/v/vinheta.mkv")]));
+        o.collection = vec![scene(vec![media("/v/fundo.webm")])];
+        let t = o.audio_targets();
+        assert_eq!(
+            t,
+            vec![
+                (AudioTarget::Media { path: "/v/vinheta.mkv".into() }, trf("Sound of {app}", &[("app", "vinheta".into())])),
+                (AudioTarget::Media { path: "/v/fundo.webm".into() }, trf("Sound of {app}", &[("app", "fundo".into())])),
+            ]
+        );
+    }
+
+    /// Each program's sound is a track of its own after the computer's sound and the microphone, named after the
+    /// program (its ISO file too, never with a folder sign in it), at most four.
+    #[test]
+    fn each_programs_sound_is_a_track_of_its_own() {
+        let mut o = RecordOptions::new(Source::Monitor { connector: "DP-1".into() }, PathBuf::from("/x/aula.mp4"));
+        let app = |b: &str, n: &str| cast_capture::AppSound { binary: b.into(), name: n.into() };
+        o.app_audio = vec![app("firefox", "Firefox"), app("", "a/b"), app("x1", ""), app("x2", "X2"), app("x3", "X3")];
+        o.iso_audio = true;
+        let t = o.audio_targets();
+        assert_eq!(t.len(), 2 + MAX_APP_SOUNDS);
+        assert_eq!(t[2].0, AudioTarget::App { app: app("firefox", "Firefox") });
+        assert_eq!(t[2].1, trf("Sound of {app}", &[("app", "Firefox".into())]));
+        assert_eq!(t[3].1, trf("Sound of {app}", &[("app", "a_b".into())]));
+        assert_eq!(t[4].1, trf("Sound of {app}", &[("app", "x1".into())]));
+        let names: Vec<String> = t.iter().map(|(_, n)| n.clone()).collect();
+        let isos = o.iso_paths(&names);
+        assert!(isos.iter().all(|p| p.parent() == Some(Path::new("/x"))), "{isos:?}");
+        assert!(isos[2].to_string_lossy().contains("firefox"), "{isos:?}");
     }
 
     /// A named device is taken by the serial the service resolved (that very node), else by its name; the defaults
@@ -5575,6 +5683,7 @@ mod tests {
                 encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
                 pending: Vec::with_capacity(FRAME_SAMPLES * 2),
                 packets: 0,
+                live: Some(0),
             }],
             pool,
             mux,
@@ -5742,6 +5851,7 @@ mod tests {
                 encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
                 pending: Vec::with_capacity(FRAME_SAMPLES * 2),
                 packets: 0,
+                live: Some(0),
             }],
             pool,
             mux,

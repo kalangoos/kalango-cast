@@ -47,7 +47,7 @@ use cast_core::i18n::n_;
 use cast_core::{tr, trf, Source};
 use serde_json::{json, Value};
 
-use crate::grants::{Grant, Grants, Scope, Who};
+use crate::grants::{Grant, Grants, OtherSound, Scope, Sounds, Who};
 use crate::recorder::{AudioChoice, FailNotify, RecordOptions, Recorder, StartError};
 use crate::scene::{Approved, Scene};
 use crate::stats::Status;
@@ -569,6 +569,10 @@ pub struct Facts {
     pub mic: String,
     /// The whole destination: the folder and the file (a file name alone could be in any folder).
     pub file: String,
+    /// The programs whose sound is recorded, each on a track of its own (empty: none).
+    pub app_audio: String,
+    /// The media files whose sound is recorded, each on a track of its own (empty: none).
+    pub media_audio: String,
     /// The sounds also in files of their own, when asked (empty otherwise).
     pub iso_audio: String,
     /// The last seconds kept in memory, when asked (empty otherwise).
@@ -648,7 +652,7 @@ struct Pending {
     exe: Option<Exe>,
     /// What allowing it for longer would be (who, and whether it captures the microphone and the computer's sound):
     /// none when it may be allowed only once.
-    grant: Option<(Who, bool, bool)>,
+    grant: Option<(Who, Sounds)>,
     created: Instant,
     approved: bool,
     wrong: u32,
@@ -2045,10 +2049,10 @@ impl Daemon {
     /// process, checked with its pidfd (its pid and start); never one the service cannot be sure of, and, as a defence in
     /// depth, never one that runs others' code, was started with code put into it, or is being traced.
     fn asks(&self, ctx: Option<&ConnCtx>, from_window: bool, exe: Option<&Exe>, o: &RecordOptions, by_hand: bool) -> Asks {
-        let (mic, sound) = (captures(&o.mic), captures(&o.desktop_audio));
+        let sounds = sounds_of(o);
         let once = |why: &str| Asks { grant: None, note: why.to_string(), by_hand };
         if from_window && ctx.is_some() {
-            return Asks { grant: Some((Who::Window, mic, sound)), note: String::new(), by_hand };
+            return Asks { grant: Some((Who::Window, sounds)), note: String::new(), by_hand };
         }
         let (Some(c), Some(exe)) = (ctx, exe) else {
             return once(tr("the program does not let the service see its executable"));
@@ -2075,9 +2079,7 @@ impl Daemon {
             ));
         }
         match c.pid.zip(c.start) {
-            Some((pid, start)) => {
-                Asks { grant: Some((Who::Process { pid, start, path: exe.path.clone() }, mic, sound)), note: String::new(), by_hand }
-            }
+            Some((pid, start)) => Asks { grant: Some((Who::Process { pid, start, path: exe.path.clone() }, sounds)), note: String::new(), by_hand },
             None => once(tr("the program could not be checked (this system cannot tell the service which process connected)")),
         }
     }
@@ -2367,11 +2369,11 @@ fn program_of(requester: Option<(u32, u64)>, window: bool, exe: Option<&Exe>, ve
     }
 }
 
-/// Who asks, for what the person allowed for longer: the grant it would be (who, and whether it captures the microphone
-/// and the computer's sound), or why it may be allowed only once.
+/// Who asks, for what the person allowed for longer: the grant it would be (who, and every sound it captures), or why it
+/// may be allowed only once.
 #[derive(Clone, Debug, Default)]
 struct Asks {
-    grant: Option<(Who, bool, bool)>,
+    grant: Option<(Who, Sounds)>,
     note: String,
     /// The window says the person made this start by hand in it (a real click or key on its Record): only such a start
     /// may use the window's grants (a start it relays from elsewhere is asked).
@@ -2382,12 +2384,12 @@ impl Asks {
     /// Whether the person allowed this for longer (a request that names a held one is that one: answered as such). The
     /// window's grants count only for a start made by hand in it; a process's, only while it runs (and the service).
     fn allowed(&self, grants: &Grants, shown_id: Option<&str>) -> Option<Scope> {
-        let (who, mic, sound) = self.grant.as_ref().filter(|_| shown_id.is_none())?;
+        let (who, sounds) = self.grant.as_ref().filter(|_| shown_id.is_none())?;
         if *who == Who::Window && !self.by_hand {
             return None;
         }
         grants.forget_ended(|pid, start| process_start(pid) == Some(start));
-        grants.allows(who, *mic, *sound)
+        grants.allows(who, sounds)
     }
 
     /// For how long the person may allow it beyond this request.
@@ -2411,7 +2413,16 @@ fn grant_json(g: &Grant) -> Value {
         Who::Window => json!("window"),
         Who::Process { pid, start, path } => json!({"pid": pid, "start": start, "path": path}),
     };
-    json!({"key": g.key(), "scope": g.scope.word(), "who": who, "mic": g.mic, "sound": g.sound, "since": g.since})
+    let others: Vec<String> = g.sounds.others.iter().map(OtherSound::label).collect();
+    json!({"key": g.key(), "scope": g.scope.word(), "who": who, "mic": g.sounds.mic, "sound": g.sounds.computer, "others": others, "since": g.since})
+}
+
+/// Every sound a recording with options `o` captures: the microphone, the computer's, each program's and each media
+/// file's. The one place that says it: what a grant is checked against, and whether a recording is silent, come from here.
+fn sounds_of(o: &RecordOptions) -> Sounds {
+    let programs = o.app_audio.iter().map(|a| OtherSound::Program { binary: a.binary.clone(), name: a.name.clone() });
+    let files = o.media_files().into_iter().map(|p| OtherSound::File(p.to_path_buf()));
+    Sounds { mic: captures(&o.mic), computer: captures(&o.desktop_audio), others: programs.chain(files).collect() }
 }
 
 /// Why the process `pid` (its pidfd: `fd`) is not as its executable alone would make it, if so: it is being traced (a
@@ -2512,6 +2523,8 @@ fn event_json(e: &Event) -> Value {
                 "source": facts.source,
                 "desktop_audio": facts.desktop_audio,
                 "mic": facts.mic,
+                "app_audio": facts.app_audio,
+                "media_audio": facts.media_audio,
                 "file": facts.file,
                 "iso_audio": facts.iso_audio,
                 "replay": facts.replay,
@@ -2555,7 +2568,7 @@ fn error(id: &Value, code: i64, message: impl Into<String>) -> Value {
 
 /// Whether a recording captures no sound at all (neither the computer's nor a microphone).
 fn silent(o: &RecordOptions) -> bool {
-    [&o.desktop_audio, &o.mic].iter().all(|c| matches!(c, None | Some(AudioChoice::Off)))
+    sounds_of(o) == Sounds::default()
 }
 
 fn audio_choice(v: Option<&Value>) -> Option<AudioChoice> {
@@ -2621,7 +2634,7 @@ fn plain_source(source: &Source) -> Result<(), RpcError> {
     source.check_area().map_err(|e| (-32602, e))?;
     match source {
         Source::Monitor { connector } | Source::Area { connector, .. } => plain("source", connector),
-        Source::Image { path } => plain_max("path", &path.to_string_lossy(), MAX_PATH_CHARS),
+        Source::Image { path } | Source::Media { path, .. } => plain_max("path", &path.to_string_lossy(), MAX_PATH_CHARS),
         Source::Camera { node } => plain("source", node),
         Source::Window { .. } => Ok(()),
     }
@@ -2837,7 +2850,7 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
         (_, v) => param("source", v.unwrap_or(&Value::Null))?,
     };
     // a picture is a layer of a scene, never a recording of its own
-    if scene.is_none() && matches!(source, Source::Image { .. }) {
+    if scene.is_none() && source.is_file() {
         return Err(bad(tr("A picture is shown only as a layer of a scene").into()));
     }
     let path_text = params.get("path").and_then(|p| p.as_str()).ok_or_else(|| typed_text("path"))?;
@@ -2943,6 +2956,24 @@ pub fn parse_start(params: &Value) -> Result<RecordOptions, RpcError> {
             plain(what, n)?;
         }
     }
+    // the programs whose sound goes on a track of its own: a short list of plain names, each once
+    if let Some(v) = params.get("app_audio").filter(|v| !v.is_null()) {
+        let list: Vec<cast_capture::AppSound> = param("app_audio", v)?;
+        if list.len() > crate::recorder::MAX_APP_SOUNDS {
+            return Err(bad(trf("At most {n} programs' sounds in a recording", &[("n", crate::recorder::MAX_APP_SOUNDS.to_string())])));
+        }
+        for app in list {
+            plain("app_audio", &app.binary)?;
+            plain("app_audio", &app.name)?;
+            if app.binary.trim().is_empty() && app.name.trim().is_empty() {
+                return Err(typed("app_audio", n_("a program's name or binary is expected")));
+            }
+            let app = cast_capture::AppSound { binary: app.binary.trim().to_string(), name: app.name.trim().to_string() };
+            if !o.app_audio.contains(&app) {
+                o.app_audio.push(app);
+            }
+        }
+    }
     Ok(o)
 }
 
@@ -3015,6 +3046,38 @@ fn audio_text(c: &Option<AudioChoice>) -> String {
     }
 }
 
+/// The programs' sound's line: each program as its streams name it (quoted: its own word), and that what a program plays
+/// may be anything, a microphone too; empty when there is none.
+fn app_audio_text(o: &RecordOptions) -> String {
+    if o.app_audio.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = o
+        .app_audio
+        .iter()
+        .map(|a| match (a.name.is_empty(), a.binary.is_empty()) {
+            (false, false) if a.name != a.binary => {
+                trf("{name} (program {binary})", &[("name", quote_short(&a.name)), ("binary", quote_short(&a.binary))])
+            }
+            (false, _) => quote_short(&a.name),
+            _ => quote_short(&a.binary),
+        })
+        .collect();
+    trf(
+        "ON — {apps}: everything they play, each on a track of its own (a program names itself, and what it plays may be anything, a microphone too)",
+        &[("apps", names.join(", "))],
+    )
+}
+
+/// The media files' sound's line: each file (quoted); empty when there is none.
+fn media_audio_text(o: &RecordOptions) -> String {
+    let files: Vec<String> = o.media_files().into_iter().map(|p| quote_short(&p.to_string_lossy())).collect();
+    if files.is_empty() {
+        return String::new();
+    }
+    trf("ON — {files}, each on a track of its own", &[("files", files.join(", "))])
+}
+
 /// The computer's sound's line: [`audio_text`], and, when the device named is virtual (a mix, a loopback), that it may
 /// carry other sounds, a microphone too (so "Microphone: off" does not promise no microphone is heard).
 fn desktop_text(o: &RecordOptions) -> String {
@@ -3061,6 +3124,11 @@ fn describe_source(source: &Source, seen: &Seen) -> String {
         Source::Image { path } => {
             trf("image {name}", &[("name", quote_short(&path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())))])
         }
+        // a media file: its sound goes into the recording too
+        Source::Media { path, looped } => trf(
+            if *looped { n_("media file {name}, in a loop, with its sound") } else { n_("media file {name}, with its sound") },
+            &[("name", quote_short(&path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())))],
+        ),
         // a program's camera says so: its name is the one the program gave it
         Source::Camera { node } => match seen.camera(node) {
             Some(c) if c.program => trf("camera {name} (from a program)", &[("name", quote_short(&c.name))]),
@@ -3158,6 +3226,8 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) -> Fa
         source,
         desktop_audio: desktop_text(o),
         mic: audio_text(&o.mic),
+        app_audio: app_audio_text(o),
+        media_audio: media_audio_text(o),
         // the folder and the file: the same file name in another folder is another destination (escaped; at most 4096
         // characters, the window cuts it in the middle and the description has it whole)
         file: quote(&o.path.to_string_lossy()),
@@ -3183,7 +3253,7 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
         (false, true) => tr("refused: the file already exists"),
         (false, false) => tr("new file"),
     };
-    let Facts { source, desktop_audio, mic, iso_audio, replay, .. } = facts_of(o, window, found);
+    let Facts { source, desktop_audio, mic, app_audio, media_audio, iso_audio, replay, .. } = facts_of(o, window, found);
     let file = quote(&o.path.file_name().unwrap_or_default().to_string_lossy());
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
@@ -3211,8 +3281,14 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
         (tr("Source"), source),
         (tr("Desktop sound"), desktop_audio),
         (tr("Microphone"), mic),
-        (tr("Video"), video),
     ];
+    if !app_audio.is_empty() {
+        facts.push((tr("Programs' sound"), app_audio));
+    }
+    if !media_audio.is_empty() {
+        facts.push((tr("Media files' sound"), media_audio));
+    }
+    facts.push((tr("Video"), video));
     let others = o.format_paths();
     if !others.is_empty() {
         // the other formats' files: said whole (more files of what is recorded, with its sound)
@@ -3336,7 +3412,7 @@ impl Daemon {
             return self.preview_scene(ctx, exe, params, scene);
         }
         let source: Source = param("source", params.get("source").unwrap_or(&Value::Null))?;
-        if matches!(source, Source::Image { .. }) {
+        if source.is_file() {
             return Err((-32602, tr("A picture is shown only as a layer of a scene").into()));
         }
         plain_source(&source)?;
@@ -3473,6 +3549,10 @@ impl Daemon {
                 // a bad picture fails here, before anybody is asked to approve it
                 Source::Image { path } => {
                     cast_core::picture::check(path)?;
+                }
+                // a media file is the person's: there and readable now (it is decoded when its layer appears)
+                Source::Media { path, .. } => {
+                    cast_capture::media::check(path).map_err(|e| format!("{}: {}", path.display(), e.0))?;
                 }
                 Source::Camera { node } => {
                     let now = match &mut cameras {
@@ -3799,7 +3879,7 @@ impl Daemon {
         // for longer: only a program the service knows for sure (see [`Facts::scopes`]); kept before the yes counts
         // (an "always" that cannot be written is not given, and the request stays to be answered)
         if let Some(scope) = scope {
-            let Some((who, mic, sound)) = p.grant.clone() else {
+            let Some((who, sounds)) = p.grant.clone() else {
                 return Err((-32602, tr("This program can be allowed only for this request").to_string()));
             };
             if scope == Scope::Always && who != Who::Window {
@@ -3810,7 +3890,7 @@ impl Daemon {
             }
             let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             self.grants
-                .grant(Grant { who, scope, mic, sound, since })
+                .grant(Grant { who, scope, sounds, since })
                 .map_err(|e| (-32000, trf("The permission could not be kept: {why}", &[("why", e)])))?;
         }
         p.approved = true;
@@ -3900,7 +3980,18 @@ impl Daemon {
                 "consent": match self.consent { Consent::Ask => "ask", Consent::Allow => "allow" },
                 "consent_handler": self.core.handler.lock().map(|h| h.is_some()).unwrap_or(false),
                 "ids_from": self.core.ids_from,
+                // whether a window's layer can be shown only while the window has the focus (the compositor says which)
+                "window_focus": crate::focus::available(),
             })),
+            "audio.apps" => {
+                // what each program is says what the person is doing: only the window (or a daemon that allows
+                // everything) is told
+                if !titles_visible(self.consent, self.authenticate(params).is_ok()) {
+                    return Err((-32003, tr("Only Kalango Cast's window may list the programs playing sound").to_string()));
+                }
+                let apps = cast_capture::app_sounds().map_err(|e| app(e.0))?;
+                Ok(json!({"apps": apps.into_iter().map(|(a, n)| json!({"binary": a.binary, "name": a.name, "streams": n})).collect::<Vec<_>>()}))
+            }
             "sources.list" => {
                 let s = self.listed().map_err(app)?;
                 // window titles say what the person is doing: only the app that spawned this daemon (it holds the secret),
@@ -5862,6 +5953,8 @@ mod tests {
             ("desktop_audio", json!(true), format!("{}: {}", tr("Desktop sound"), tr("ON — the default device"))),
             ("mic", json!("lab-mic"), format!("{}: {}", tr("Microphone"), trf("ON — device {name}", &[("name", quote_short("lab-mic"))]))),
             ("overwrite", json!(true), tr("Mode").to_string()),
+            // a program's sound is sound too (round 40: it was not counted, and was captured with nobody asked)
+            ("app_audio", json!([{"name": "Firefox"}]), tr("Programs' sound").to_string()),
         ] {
             let mut p = with("DP-1", true, true);
             p[field] = value;
@@ -10160,6 +10253,9 @@ mod tests {
                 "program": tr("an unknown program"),
                 "source": trf("monitor {name}", &[("name", "\"DP-1\"".into())]),
                 "desktop_audio": tr("ON — the default device"),
+                // (no program's sound asked for: said empty, as the other optional lines)
+                "app_audio": "",
+                "media_audio": "",
                 "mic": tr("ON — the default device"),
                 "file": quote(&dir.join("a.mp4").to_string_lossy()),
                 "iso_audio": "",
@@ -10671,6 +10767,106 @@ mod tests {
         let other = other.with_grants(Grants::from_file(file.clone()));
         assert_eq!(call_from(&other, &verified(me, 2), "record.start", by_hand)["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(questions(&olog), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the person allowed for longer never covers a sound they did not hear of (round 40: programs' and media files'
+    /// sounds were outside it, so a permission given without sound let them be captured with nobody asked): the window's
+    /// grant and a process's alike, given without a program's sound, ask for it, show it, and cover exactly the one shown
+    /// once allowed; and the computer's sound is not it either. The very request allowed is the one that starts: the same
+    /// one with a program's sound added is another.
+    #[test]
+    fn a_grant_never_covers_a_sound_the_person_did_not_allow() {
+        let dir = scratch("grant-sounds");
+        let me = std::process::id();
+        let owner = Peer { pid: me, uid: my_uid(), start: process_start(me), exe: None };
+        let clip = dir.join("vinheta.mkv");
+        std::fs::write(&clip, b"x").unwrap();
+        for window in [true, false] {
+            let (mut d, log) = daemon(Consent::Ask);
+            d.ptrace_scope = Some(Some("2".into()));
+            let d = if window { d.with_owner(Some(owner.clone())) } else { d };
+            let mut ctx = verified(me, 1);
+            if window {
+                ctx.exe = None;
+            }
+            let ask = |more: Value| {
+                let mut p = start_params(&dir.join("a.mp4"));
+                p["by_hand"] = json!(true);
+                for (k, v) in more.as_object().unwrap() {
+                    p[k] = v.clone();
+                }
+                call_from(&d, &ctx, "record.start", p)["error"]["code"] == CONSENT_REQUIRED
+            };
+            // asked, what the person is shown, and the question gone again
+            let shown = |more: Value| {
+                assert!(ask(more.clone()), "window {window}: let through unasked: {more}");
+                let facts = asked(&log).1;
+                lock(&d.pending).take();
+                facts
+            };
+            let allow = |more: Value| {
+                assert!(ask(more.clone()), "window {window}: {more}");
+                let (token, facts) = asked(&log);
+                if !facts.scopes.contains(&"session") {
+                    lock(&d.pending).take();
+                    return Err(facts.grant_note);
+                }
+                assert_eq!(approve_for(&d, &token, "session")["result"]["approved"], true);
+                lock(&d.pending).take();
+                Ok(())
+            };
+            let quiet = || json!({"mic": false, "desktop_audio": false});
+            let computer = || json!({"mic": false, "desktop_audio": true});
+            let hears = |desktop: bool, programs: Value| json!({"mic": false, "desktop_audio": desktop, "app_audio": programs});
+            let firefox = || json!([{"binary": "firefox", "name": "Firefox"}]);
+            // allowed for the session: with no sound at all, then with the computer's
+            if let Err(why) = allow(quiet()) {
+                assert!(!window, "the window may be allowed for longer");
+                eprintln!("this process cannot be allowed for longer here ({why}): skipped");
+                continue;
+            }
+            assert!(!ask(quiet()));
+            allow(computer()).unwrap();
+            assert!(!ask(computer()), "the computer's sound, allowed");
+            // a program's sound: asked, with or without the computer's, and the person is shown which
+            for desktop in [false, true] {
+                assert!(shown(hears(desktop, firefox())).app_audio.contains("Firefox"));
+            }
+            // a media file's, the same
+            let layer = json!({"source": {"kind": "media", "path": clip}, "place": {"x": 0, "y": 0, "width": 1280, "height": 720}});
+            let media = json!({"mic": false, "desktop_audio": false, "scene": {"width": 1280, "height": 720, "layers": [layer]}});
+            assert!(shown(media).media_audio.contains("vinheta.mkv"));
+            // one allowed: that one, never another, never two
+            allow(hears(false, firefox())).unwrap();
+            assert!(!ask(hears(false, firefox())), "allowed now");
+            shown(hears(false, json!([{"binary": "zoom", "name": "Zoom"}])));
+            shown(hears(false, json!([{"binary": "firefox", "name": "Firefox"}, {"name": "Zoom"}])));
+        }
+        // one answer is for one request: approved without a program's sound, the same with it never starts by it
+        let starts = Arc::new(AtomicUsize::new(0));
+        let s2 = starts.clone();
+        let (d, log) = daemon(Consent::Ask);
+        let d = d.with_starter(Arc::new(move |_, _| {
+            s2.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Fake { path: "/home/me/Videos/a.mp4".into(), ..Fake::default() }) as Box<dyn Running>)
+        }));
+        let ctx = verified(me, 1);
+        let plain = json!({"source": {"kind": "monitor", "connector": "DP-1"}, "path": dir.join("a.mp4"), "mic": false, "desktop_audio": false});
+        let mut with = plain.clone();
+        with["app_audio"] = json!([{"name": "Firefox"}]);
+        let finger = |p: &Value| fingerprint(&parse_start(p).unwrap());
+        assert_ne!(finger(&plain), finger(&with));
+        let id = call_from(&d, &ctx, "record.start", plain.clone())["error"]["data"]["request_id"].as_str().unwrap().to_string();
+        assert!(approve(&d, &asked(&log).0).get("result").is_some());
+        for p in [&with, &{
+            let mut p = with.clone();
+            p["request_id"] = json!(id);
+            p
+        }] {
+            let r = call_from(&d, &ctx, "record.start", p.clone());
+            assert!(r["error"].is_object() && starts.load(Ordering::SeqCst) == 0, "the answer to one request let another through: {r}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

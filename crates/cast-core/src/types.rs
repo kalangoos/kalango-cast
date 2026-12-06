@@ -23,12 +23,25 @@ pub enum Source {
     /// once when the scene starts (a changed picture is a new file). Only a scene's layer: it is the person's own
     /// file, so it needs no approval of its own, and the approval of the scene names it.
     Image { path: PathBuf },
+    /// A video or sound file of the person's (an absolute path), decoded while the scene runs, from its start again at
+    /// its end when `looped`; its sound goes on a track of its own. Only a scene's layer, like a picture: it needs no
+    /// approval of its own, the scene's names it.
+    Media {
+        path: PathBuf,
+        #[serde(default)]
+        looped: bool,
+    },
 }
 
 impl Source {
     /// Whether showing it needs the person's approval: everything but a picture of their own (the screen, a window).
     pub fn needs_consent(&self) -> bool {
-        !matches!(self, Source::Image { .. })
+        !matches!(self, Source::Image { .. } | Source::Media { .. })
+    }
+
+    /// Whether it is the person's own file (a picture, a media file): shown only as a layer of a scene.
+    pub fn is_file(&self) -> bool {
+        matches!(self, Source::Image { .. } | Source::Media { .. })
     }
 
     pub fn crop(&self) -> Option<Rect> {

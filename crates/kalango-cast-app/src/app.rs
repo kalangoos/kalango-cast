@@ -53,6 +53,10 @@ struct Anim {
 }
 
 pub(crate) struct Widgets {
+    /// The programs' sounds the recordings take, under the Mixer's channels.
+    pub(crate) app_sounds_box: gtk::Box,
+    /// How the "Add source" dialog lists the programs playing sound (set when the App is wired).
+    pub(crate) list_apps: crate::add_source::ListApps,
     pub(crate) window: gtk::ApplicationWindow,
     pub(crate) dot: gtk::DrawingArea,
     pub(crate) state_label: gtk::Label,
@@ -160,6 +164,8 @@ pub(crate) struct Widgets {
 struct UiState {
     selected: Option<SourceKey>,
     rendered_sources: Option<SourceList>,
+    /// The programs' sounds as last drawn under the Mixer (and whether they could be let go then).
+    rendered_app_sounds: Option<(Vec<cast_capture::AppSound>, bool)>,
     /// The rows' keys the recording had lost when the list was last drawn (a row says it is lost).
     rendered_lost: Vec<String>,
     last_config: Option<StartConfig>,
@@ -404,6 +410,7 @@ fn build(application: &gtk::Application) {
         st: RefCell::new(UiState {
             selected: None,
             rendered_sources: None,
+            rendered_app_sounds: None,
             rendered_lost: Vec::new(),
             last_config: None,
             last_folder_create: false,
@@ -1281,7 +1288,8 @@ impl App {
             t.push_str(&left_out.join(" · "));
             t
         });
-        Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset, scene })
+        let app_audio = self.with_collection(|c| c.app_sounds.clone());
+        Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset, scene, app_audio })
     }
 
     // ---- scenes -------------------------------------------------------------------------------------------------
@@ -1419,6 +1427,27 @@ impl App {
                 app.preview_follows_soon();
             }
         });
+        // the "Add source" dialog's list of the programs playing sound: asked of the service off the window's thread
+        // (their names say what the person does: sent with the secret, to this window only)
+        {
+            let app = Rc::downgrade(self);
+            *self.w.list_apps.borrow_mut() = Some(Rc::new(move |done: crate::add_source::AppsDone| {
+                let Some(app) = app.upgrade() else { return };
+                let (socket, cred) = (app.socket.clone(), app.secret.clone());
+                let (tx, rx) = async_channel::bounded::<Result<Vec<(cast_capture::AppSound, usize)>, String>>(1);
+                let _ = std::thread::Builder::new().name("cast-apps".into()).spawn(move || {
+                    let r = client::call_with(&socket, "audio.apps", json!({}), &cred, Duration::from_secs(10))
+                        .map_err(|e| e.message())
+                        .map(|v| crate::add_source::apps_of(&v));
+                    let _ = tx.send_blocking(r);
+                });
+                glib::spawn_future_local(async move {
+                    if let Ok(r) = rx.recv().await {
+                        done(r);
+                    }
+                });
+            }));
+        }
         let app = Rc::downgrade(self);
         self.w.scene_editor.on_preview(move || {
             if let Some(app) = app.upgrade() {
@@ -1465,8 +1494,53 @@ impl App {
         }
     }
 
+    /// The programs' sounds the recordings take, under the Mixer's channels: each with a button that lets it go (not
+    /// while recording: the recording takes what it started with).
+    fn render_app_sounds(self: &Rc<Self>) {
+        let apps = self.with_collection(|c| c.app_sounds.clone());
+        let editable = self.model.borrow().can_configure();
+        let key = (apps.clone(), editable);
+        if self.st.borrow().rendered_app_sounds.as_ref() == Some(&key) {
+            return;
+        }
+        self.st.borrow_mut().rendered_app_sounds = Some(key);
+        let b = &self.w.app_sounds_box;
+        while let Some(c) = b.first_child() {
+            b.remove(&c);
+        }
+        for a in apps {
+            let row = hbox(0);
+            row.add_css_class("channel");
+            row.set_size_request(-1, 32);
+            let ic = crate::ui::widgets::icon("music", 14, &["muted-fg"]);
+            row.append(&ic);
+            let n = label(&trf("Sound of {app}", &[("app", a.label().to_string())]), &["t12", "medium"]);
+            n.set_margin_start(6);
+            n.set_hexpand(true);
+            n.set_halign(gtk::Align::Fill);
+            n.set_wrap(false);
+            n.set_xalign(0.0);
+            n.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            n.set_max_width_chars(1);
+            row.append(&n);
+            let off = gtk::Button::builder().child(&crate::ui::widgets::icon("close", 14, &["muted-fg"])).css_classes(["toolbtn"]).build();
+            off.set_tooltip_text(Some(tr("Stop recording this program's sound")));
+            off.set_sensitive(editable);
+            let app = Rc::downgrade(self);
+            off.connect_clicked(move |_| {
+                if let Some(app) = app.upgrade() {
+                    app.with_collection(|c| c.app_sounds.retain(|x| *x != a));
+                    app.render_app_sounds();
+                }
+            });
+            row.append(&off);
+            b.append(&row);
+        }
+    }
+
     /// The scenes column, the collection's and transition's choices, the switch and the Prévia's title.
     fn render_scenes(self: &Rc<Self>) {
+        self.render_app_sounds();
         let profile = self.model.borrow().profile;
         let recording = self.model.borrow().is_recording();
         let scenes_on = recording && !self.st.borrow().scene_index.is_empty();
@@ -2631,6 +2705,13 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
                 (tr("Source"), &f.source, false),
                 (tr("File"), &f.file, true),
             ];
+            // the programs whose sound is taken, right under the other sounds
+            if !f.media_audio.is_empty() {
+                rows.insert(3, (tr("Media files' sound"), &f.media_audio, false));
+            }
+            if !f.app_audio.is_empty() {
+                rows.insert(3, (tr("Programs' sound"), &f.app_audio, false));
+            }
             if !f.iso_audio.is_empty() {
                 rows.push((tr("ISO sound files"), &f.iso_audio, false));
             }
@@ -3089,7 +3170,16 @@ mod tests {
         let panel = crate::control::GrantsPanel::new();
         let removed = Rc::new(RefCell::new(Vec::new()));
         let rows = vec![
-            GrantRow { key: "always:window".into(), scope: "always".into(), window: true, pid: None, path: String::new(), mic: true, sound: true },
+            GrantRow {
+                key: "always:window".into(),
+                scope: "always".into(),
+                window: true,
+                pid: None,
+                path: String::new(),
+                mic: true,
+                sound: true,
+                others: Vec::new(),
+            },
             GrantRow {
                 key: "session:process:7:9".into(),
                 scope: "session".into(),
@@ -3098,6 +3188,7 @@ mod tests {
                 path: "/usr/bin/obs".into(),
                 mic: false,
                 sound: true,
+                others: vec!["Firefox".into()],
             },
         ];
         let r = removed.clone();

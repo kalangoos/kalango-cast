@@ -1319,6 +1319,10 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         mixer_body.append(&ch);
         channel_meters.push((meter, db));
     }
+    // the programs' sounds the recordings take (the App fills it from the collection)
+    let app_sounds_box = vbox(4);
+    app_sounds_box.set_margin_top(4);
+    mixer_body.append(&app_sounds_box);
     // the levels while the Studio is on screen, for the sounds it takes
     {
         let mut it = channel_meters.into_iter();
@@ -1665,6 +1669,8 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     let root = hbox(0);
     root.append(&rail_handle);
     root.append(&content);
+    // how the "Add source" dialog asks the service which programs play sound (the App sets it: it holds the service)
+    let list_apps: crate::add_source::ListApps = std::rc::Rc::default();
     // the scrim that dims the window while one of its dialogs is open (the design's "Escurecer")
     let over = gtk::Overlay::new();
     over.set_child(Some(&root));
@@ -1684,11 +1690,15 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             desktop: desktop_switch.clone(),
             cursor: cursor_check.clone(),
             scrim: scrim.clone(),
+            editor: scene_editor.clone().expect("the scene editor page"),
+            list_apps: list_apps.clone(),
         });
         add.connect_clicked(move |_| crate::add_source::open(&targets));
     }
 
     Widgets {
+        app_sounds_box,
+        list_apps: list_apps.clone(),
         window,
         dot,
         state_label,

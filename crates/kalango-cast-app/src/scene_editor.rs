@@ -637,6 +637,10 @@ struct Widgets {
     sections: [gtk::Box; 4],
     name: gtk::Label,
     details: gtk::Label,
+    /// A window's layer: shown only while the window has the focus (offered where the compositor says which has it),
+    /// and why it is not offered where it does not.
+    focus_only: gtk::CheckButton,
+    focus_note: gtk::Label,
     fields: [NumField; 4],
     rotation: NumField,
     anchor: gtk::DropDown,
@@ -659,6 +663,13 @@ impl Editor {
         let si = self.scene.get();
         // as drawn: 9:16 and 1:1 in their automatic arrangement where nobody laid them out
         self.with(|c| c.scenes.get(si).map(|s| s.arranged().layers).unwrap_or_default())
+    }
+
+    /// The name of the scene a layer is added to, and whether one may be added now (it has room, and it can be edited).
+    pub(crate) fn scene_for_more(&self) -> (String, bool) {
+        let si = self.scene.get();
+        let editable = self.editable.get();
+        self.with(|c| c.scenes.get(si).map(|s| (s.name.clone(), editable && s.layers.len() < MAX_LAYERS)).unwrap_or_default())
     }
 
     /// The scene shown, as drawn and recorded (9:16 and 1:1 in their automatic arrangement where nobody laid them
@@ -1213,6 +1224,8 @@ impl Editor {
         let others = gtk::gio::Menu::new();
         others.append(Some(tr("Picture…")), Some("ed.add-picture"));
         others.append(Some(tr("Name tag…")), Some("ed.add-tag"));
+        others.append(Some(tr("Colour or shape…")), Some("ed.add-colour"));
+        others.append(Some(tr("Media file…")), Some("ed.add-media"));
         // one captions layer a scene (the captions are one)
         if !layers.iter().any(|l| matches!(l.source, SceneSource::Captions { .. })) {
             others.append(Some(tr("Live captions")), Some("ed.add-captions"));
@@ -1235,6 +1248,13 @@ impl Editor {
         let target = Some((self.profile.get(), si, (self.layer.get(), self.group.get())));
         let force = self.shown.replace(target) != target || self.force_fields.replace(false);
         w.details.set_tooltip_text(None);
+        // a window's layer: shown only with the focus, where the compositor says which window has it (one set so in
+        // another session keeps its check, to be turned off, with why it cannot work here)
+        let window = picked.as_ref().filter(|l| matches!(l.source, SceneSource::Window { .. }) && self.picked().len() == 1);
+        let known = window.is_some() && crate::scenes::focus_known();
+        w.focus_only.set_visible(window.is_some_and(|l| known || l.only_focused));
+        w.focus_only.set_active(window.is_some_and(|l| l.only_focused));
+        w.focus_note.set_visible(window.is_some() && !known);
         match &picked {
             Some(l) => {
                 w.name.set_label(&l.title());
@@ -1334,6 +1354,15 @@ impl Editor {
                 }
             }
             SceneSource::Captions { .. } => tr("Captions off: turn them on on the Captions page").to_string(),
+            SceneSource::Colour { rgba } => trf("Colour {colour} · its shape is the mask below", &[("colour", crate::scenes::colour_hex(*rgba))]),
+            SceneSource::Media { file, looped } => trf(
+                if *looped {
+                    cast_core::i18n::n_("Media file · {file} · in a loop")
+                } else {
+                    cast_core::i18n::n_("Media file · {file} · played once")
+                },
+                &[("file", safe(&crate::layer_images::file_name(file)))],
+            ),
         }
     }
 
@@ -1403,6 +1432,9 @@ impl Editor {
                 match me.layers().get(i).map(|l| &l.source) {
                     Some(SceneSource::NameTag { .. }) => menu.append(Some(tr("Edit the name tag…")), Some("ed.edit-tag")),
                     Some(SceneSource::Captions { .. }) => menu.append(Some(tr("Caption style…")), Some("ed.caption-style")),
+                    Some(SceneSource::Colour { .. }) => menu.append(Some(tr("Change the colour…")), Some("ed.edit-colour")),
+                    Some(SceneSource::Media { looped: true, .. }) => menu.append(Some(tr("Play once")), Some("ed.media-loop")),
+                    Some(SceneSource::Media { looped: false, .. }) => menu.append(Some(tr("Play in a loop")), Some("ed.media-loop")),
                     _ => {}
                 }
                 menu.append(Some(tr("Rename…")), Some("ed.rename-layer"));
@@ -1522,7 +1554,7 @@ impl Editor {
     /// Adds a layer showing `source` where its kind goes: a picture under everything filling the canvas (a
     /// background), a name tag at the bottom left, the captions in a band across the bottom of each format, a camera in
     /// a corner; a screen or a window fills the canvas when it is the first, else a corner. Never inside a group.
-    fn add_layer(self: &Rc<Self>, source: SceneSource) {
+    pub(crate) fn add_layer(self: &Rc<Self>, source: SceneSource) {
         let si = self.scene.get();
         let mut added = None;
         self.change(|c| {
@@ -1542,6 +1574,56 @@ impl Editor {
                 _ => (s.layers.len(), Placement::CornerBottomRight.rect(), Default::default()),
             };
             s.layers.insert(at, SceneLayer { place, places, ..full(source) });
+            crate::groups::normalize(s);
+            added = Some(at);
+            true
+        });
+        if added.is_some() {
+            self.group.set(None);
+            self.more.borrow_mut().clear();
+            self.layer.set(added);
+        }
+    }
+
+    /// Whether the recordings may take one more program's sound now (it can be changed, and has room).
+    pub(crate) fn app_sounds_room(&self) -> bool {
+        self.editable.get() && self.with(|c| c.app_sounds.len() < crate::scenes::MAX_APP_SOUNDS)
+    }
+
+    /// The recordings take the sound of `app` too (on a track of its own).
+    pub(crate) fn add_app_sound(self: &Rc<Self>, app: cast_capture::AppSound) {
+        if self.editable.get() {
+            self.change(|c| c.add_app_sound(app));
+        }
+    }
+
+    /// The bottom screen or window of the scene on the air (the Studio's source): a window shown only while it has the
+    /// focus (`on`), or always. Nothing when that layer is not a window.
+    pub(crate) fn set_base_focus(self: &Rc<Self>, on: bool) {
+        self.change(|c| {
+            let i = c.selected.min(c.scenes.len().saturating_sub(1));
+            let Some(l) = c.scenes.get_mut(i).and_then(|s| s.layers.iter_mut().find(|l| l.source.is_screen())) else { return false };
+            if !matches!(l.source, SceneSource::Window { .. }) || l.only_focused == on {
+                return false;
+            }
+            l.only_focused = on;
+            true
+        });
+    }
+
+    /// Adds a layer of colour `rgba` in `shape` ([`crate::scenes::Shape::layer`]): a background under everything, any
+    /// other shape on top. Never inside a group.
+    pub(crate) fn add_shape(self: &Rc<Self>, rgba: [u8; 4], shape: crate::scenes::Shape) {
+        let si = self.scene.get();
+        let mut added = None;
+        self.change(|c| {
+            let Some(s) = c.scenes.get_mut(si) else { return false };
+            if s.layers.len() >= MAX_LAYERS {
+                return false;
+            }
+            let (bottom, layer) = shape.layer(rgba);
+            let at = if bottom { 0 } else { s.layers.len() };
+            s.layers.insert(at, layer);
             crate::groups::normalize(s);
             added = Some(at);
             true
@@ -1838,6 +1920,8 @@ fn kind_icon(s: &SceneSource) -> &'static str {
         SceneSource::Picture { .. } => "image",
         SceneSource::NameTag { .. } => "text",
         SceneSource::Captions { .. } => "captions",
+        SceneSource::Colour { .. } => "shape",
+        SceneSource::Media { .. } => "video",
     }
 }
 
@@ -2286,6 +2370,16 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     details.set_max_width_chars(1);
     details.set_margin_top(3);
     side.append(&details);
+    let focus_only = gtk::CheckButton::builder().label(tr("Show only while the window has focus")).css_classes(["add-check"]).visible(false).build();
+    focus_only.set_margin_top(6);
+    side.append(&focus_only);
+    let focus_note = label(tr("This session's compositor does not say which window has the focus: the window always shows."), &["t11", "muted"]);
+    focus_note.set_wrap(true);
+    focus_note.set_max_width_chars(1);
+    focus_note.set_hexpand(true);
+    focus_note.set_visible(false);
+    focus_note.set_margin_top(6);
+    side.append(&focus_note);
     let inspector = vbox(0);
     inspector.set_vexpand(true);
     // as the design: Transform, Crop, Mask and Filters stacked under each other, scrolled together; the tabs above
@@ -2455,6 +2549,8 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
             sections: sections.clone(),
             name,
             details,
+            focus_only,
+            focus_note,
             fields,
             rotation,
             anchor,
@@ -2468,6 +2564,15 @@ pub fn page(scenes: Rc<RefCell<Scenes>>, saver: Rc<crate::scenes::Saver>) -> (gt
     {
         let ed = ed.clone();
         snap.connect_active_notify(move |s| ed.snap.set(s.is_active()));
+    }
+    {
+        let e = ed.clone();
+        ed.w.focus_only.connect_toggled(move |c| {
+            if !e.filling.get() {
+                let on = c.is_active();
+                e.edit_layer(|l| l.only_focused = on && matches!(l.source, SceneSource::Window { .. }));
+            }
+        });
     }
     {
         let e = Rc::downgrade(&ed);
@@ -2566,6 +2671,52 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
             let pop = tag_popover(tr("Name"), tr("Subtitle"), "", "", move |t, s| e2.add_layer(SceneSource::NameTag { title: t, subtitle: s }));
             let anchor = e.w.add_menu.clone();
             popup_at(&pop, &anchor, 8.0, 16.0);
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "add-media",
+        None,
+        Box::new(move |_| {
+            let window = e.w.stage.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+            let e2 = e.clone();
+            pick_media(window.as_ref(), move |file| e2.add_layer(SceneSource::Media { file, looped: true }));
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "media-loop",
+        None,
+        Box::new(move |_| {
+            e.edit_layer(|l| {
+                if let SceneSource::Media { looped, .. } = &mut l.source {
+                    *looped = !*looped;
+                }
+            })
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "add-colour",
+        None,
+        Box::new(move |_| {
+            let e2 = e.clone();
+            let pop = colour_popover([0x1c, 0x1d, 0x24, 0xff], true, move |rgba, shape| e2.add_shape(rgba, shape));
+            let anchor = e.w.add_menu.clone();
+            popup_at(&pop, &anchor, 8.0, 16.0);
+        }),
+    );
+    let e = ed.clone();
+    action(
+        "edit-colour",
+        None,
+        Box::new(move |_| {
+            let Some(li) = e.layer.get() else { return };
+            let Some(SceneSource::Colour { rgba }) = e.layers().get(li).map(|l| l.source.clone()) else { return };
+            let e2 = e.clone();
+            let pop = colour_popover(rgba, false, move |rgba, _| e2.edit_layer(|l| l.source = SceneSource::Colour { rgba }));
+            let anchor = e.w.name.clone();
+            popup_at(&pop, &anchor, 40.0, 16.0);
         }),
     );
     let e = ed.clone();
@@ -2975,6 +3126,83 @@ fn rename_popover(now: &str, done: impl Fn(String) + 'static) -> gtk::Popover {
 }
 
 /// A popover asking for a name tag's two texts; `done` gets them (the first one not empty).
+/// Asks the person for a video or sound file (GTK's file chooser), then gives its path to `done`.
+pub(crate) fn pick_media(window: Option<&gtk::Window>, done: impl Fn(String) + 'static) {
+    let dialog = gtk::FileDialog::builder().title(tr("A video or sound file for the scene")).modal(true).build();
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some(tr("Video and sound")));
+    filter.add_mime_type("video/*");
+    filter.add_mime_type("audio/*");
+    let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+    dialog.set_filters(Some(&filters));
+    dialog.open(window, gtk::gio::Cancellable::NONE, move |r| {
+        if let Some(path) = r.ok().and_then(|f| f.path()) {
+            done(path.to_string_lossy().into_owned());
+        }
+    });
+}
+
+/// A colour as GTK takes it.
+pub(crate) fn rgba_of(c: [u8; 4]) -> gdk::RGBA {
+    let f = |v: u8| f32::from(v) / 255.0;
+    gdk::RGBA::new(f(c[0]), f(c[1]), f(c[2]), f(c[3]))
+}
+
+/// A colour GTK picked, as a layer keeps it.
+pub(crate) fn rgba_from(c: &gdk::RGBA) -> [u8; 4] {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [b(c.red()), b(c.green()), b(c.blue()), b(c.alpha())]
+}
+
+/// The picker of a colour layer: its colour (with its transparency) and, when it is being added (`shapes`), the shape it
+/// starts as. `done` gets them.
+fn colour_popover(now: [u8; 4], shapes: bool, done: impl Fn([u8; 4], crate::scenes::Shape) + 'static) -> gtk::Popover {
+    use crate::scenes::Shape;
+    let pop = gtk::Popover::new();
+    let b = vbox(8);
+    b.set_margin_top(8);
+    b.set_margin_bottom(8);
+    b.set_margin_start(8);
+    b.set_margin_end(8);
+    let dialog = gtk::ColorDialog::builder().title(tr("Colour")).with_alpha(true).modal(true).build();
+    let colour = gtk::ColorDialogButton::new(Some(dialog));
+    colour.set_rgba(&rgba_of(now));
+    let row = hbox(8);
+    row.append(&label(tr("Colour"), &["t12"]));
+    row.append(&crate::ui::widgets::spacer());
+    row.append(&colour);
+    b.append(&row);
+    let shape: Rc<std::cell::Cell<Shape>> = Rc::new(std::cell::Cell::new(Shape::Background));
+    if shapes {
+        let mut first: Option<gtk::CheckButton> = None;
+        for s in Shape::ALL {
+            let c = gtk::CheckButton::builder().label(tr(s.title())).active(s == Shape::Background).build();
+            if let Some(f) = &first {
+                c.set_group(Some(f));
+            } else {
+                first = Some(c.clone());
+            }
+            let shape = shape.clone();
+            c.connect_toggled(move |c| {
+                if c.is_active() {
+                    shape.set(s);
+                }
+            });
+            b.append(&c);
+        }
+    }
+    let ok = gtk::Button::builder().label(tr("Done")).css_classes(["studio-btn"]).halign(gtk::Align::End).build();
+    b.append(&ok);
+    let p = pop.clone();
+    ok.connect_clicked(move |_| {
+        done(rgba_from(&colour.rgba()), shape.get());
+        p.popdown();
+    });
+    pop.set_child(Some(&b));
+    pop
+}
+
 fn tag_popover(first: &str, second: &str, now1: &str, now2: &str, done: impl Fn(String, String) + 'static) -> gtk::Popover {
     let pop = gtk::Popover::new();
     let b = vbox(6);

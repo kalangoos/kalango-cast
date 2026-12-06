@@ -10,6 +10,9 @@ publish.workspace = true
 
 [dependencies]
 cast-core.workspace = true
+# a media file as a scene's source: GStreamer decodes it (a system library, through the bindings: MIT/Apache)
+gstreamer.workspace = true
+gstreamer-app.workspace = true
 libc.workspace = true
 pipewire.workspace = true
 serde.workspace = true

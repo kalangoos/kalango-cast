@@ -352,6 +352,8 @@ name = "cast-capture"
 version = "0.1.0"
 dependencies = [
  "cast-core",
+ "gstreamer",
+ "gstreamer-app",
  "libc",
  "pipewire",
  "serde",

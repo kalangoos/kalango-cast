@@ -59,6 +59,19 @@ pub enum SceneSource {
         #[serde(default = "caption_size")]
         size: u32,
     },
+    /// A solid colour (a background, a frame, a band): red, green, blue and alpha (straight). Its shape is the layer's
+    /// own mask (a rectangle, rounded or not, or an ellipse); the engine draws it from a tiny picture of that colour,
+    /// stretched to its place.
+    Colour {
+        rgba: [u8; 4],
+    },
+    /// A video or sound file the person picked, played while the scene runs (from its start again at its end when
+    /// `looped`); its sound goes on a track of its own.
+    Media {
+        file: String,
+        #[serde(default = "yes")]
+        looped: bool,
+    },
 }
 
 /// How the captions are drawn.
@@ -144,6 +157,10 @@ pub struct SceneLayer {
     /// The group it is in ([`SceneDef::groups`]; the app's own: the engine gets every layer's place as it is).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u32>,
+    /// A window's layer shown only while the window has the focus (the compositor must say which window has it:
+    /// [`focus_known`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_focused: bool,
 }
 
 fn opaque() -> f32 {
@@ -403,7 +420,13 @@ pub struct Collection {
     /// The formats a recording of it makes besides 16:9 (9:16, 1:1), each to a file of its own, from the same captures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formats: Vec<Format>,
+    /// The programs whose sound its recordings take, each on a track of its own (at most [`MAX_APP_SOUNDS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_sounds: Vec<cast_capture::AppSound>,
 }
+
+/// At most this many programs' sounds in a recording (the engine's limit).
+pub const MAX_APP_SOUNDS: usize = 4;
 
 fn default_transition() -> TransitionKind {
     TransitionKind::Slide
@@ -430,6 +453,58 @@ pub fn full(source: SceneSource) -> SceneLayer {
         background_blur: None,
         places: FormatPlaces::default(),
         group: None,
+        only_focused: false,
+    }
+}
+
+/// Whether this session's compositor says which window has the focus (niri, on its socket): what a window's layer shown
+/// only while it has the focus needs. Elsewhere the option is not offered, and said why.
+pub fn focus_known() -> bool {
+    std::env::var_os("NIRI_SOCKET").filter(|p| !p.is_empty()).is_some_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok())
+}
+
+/// The shapes a colour layer starts as (then it is a layer like any other: its mask and its place can change): the whole
+/// canvas under everything (a background), or a rectangle, a rounded one or a circle in the middle, over the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Background,
+    Rectangle,
+    Rounded,
+    Ellipse,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 4] = [Shape::Background, Shape::Rectangle, Shape::Rounded, Shape::Ellipse];
+
+    /// The English name (translate with `tr` when shown).
+    pub fn title(self) -> &'static str {
+        match self {
+            Shape::Background => n_("Background (the whole canvas)"),
+            Shape::Rectangle => n_("Rectangle"),
+            Shape::Rounded => n_("Rounded rectangle"),
+            Shape::Ellipse => n_("Circle"),
+        }
+    }
+
+    /// The icon of its row.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Shape::Background => "image",
+            _ => "shape",
+        }
+    }
+
+    /// A layer of colour `rgba` in this shape, and whether it goes under everything (a background) rather than on top.
+    pub fn layer(self, rgba: [u8; 4]) -> (bool, SceneLayer) {
+        let (cw, ch) = CANVAS;
+        let middle = |w: u32, h: u32| Place { x: ((cw - w) / 2) as i32, y: ((ch - h) / 2) as i32, width: w, height: h };
+        let layer = |place: Place, mask: Mask| SceneLayer { place, mask, ..full(SceneSource::Colour { rgba }) };
+        match self {
+            Shape::Background => (true, full(SceneSource::Colour { rgba })),
+            Shape::Rectangle => (false, layer(middle(640, 360), Mask::default())),
+            Shape::Rounded => (false, layer(middle(640, 360), Mask::Rect { radius: 32, feather: 0 })),
+            Shape::Ellipse => (false, layer(middle(360, 360), Mask::Ellipse { feather: 0 })),
+        }
     }
 }
 
@@ -442,6 +517,7 @@ impl Collection {
             transition: default_transition(),
             transition_ms: default_ms(),
             formats: Vec::new(),
+            app_sounds: Vec::new(),
         }
     }
 
@@ -491,6 +567,15 @@ impl Collection {
             },
             _ => false,
         }
+    }
+
+    /// Takes the sound of `app` in its recordings (once; at most [`MAX_APP_SOUNDS`]): whether it was added.
+    pub fn add_app_sound(&mut self, app: cast_capture::AppSound) -> bool {
+        if self.app_sounds.contains(&app) || self.app_sounds.len() >= MAX_APP_SOUNDS {
+            return false;
+        }
+        self.app_sounds.push(app);
+        true
     }
 
     /// A name not used yet ("Cena 2", "Cena 3"…).
@@ -934,6 +1019,15 @@ pub fn resolve_source(s: &SceneSource, list: &SourceList) -> Option<Value> {
                 None
             }
         },
+        // a file that is there (it is decoded by the engine when the scene shows it)
+        SceneSource::Media { file, looped } => Path::new(file).is_file().then(|| json!({"kind": "media", "path": file, "looped": looped})),
+        SceneSource::Colour { rgba } => match crate::layer_images::colour(*rgba) {
+            Ok(p) => Some(json!({"kind": "image", "path": p})),
+            Err(e) => {
+                eprintln!("{e}");
+                None
+            }
+        },
         // a picture per format, drawn as the scene is resolved ([`resolve`]): no source of its own
         SceneSource::Captions { .. } => None,
     }
@@ -1060,6 +1154,9 @@ pub fn layer_json(l: &SceneLayer, source: Value) -> Value {
     if let Some(b) = l.background_blur.filter(|b| b.on && b.strength > 0.0 && l.source.is_video()) {
         v["background_blur"] = json!({"strength": b.strength});
     }
+    if l.only_focused && matches!(l.source, SceneSource::Window { .. }) {
+        v["only_focused"] = json!(true);
+    }
     v
 }
 
@@ -1072,7 +1169,19 @@ pub fn source_name(s: &SceneSource) -> String {
         SceneSource::Picture { file } => crate::layer_images::file_name(file),
         SceneSource::NameTag { title, .. } => trf("Name tag · {name}", &[("name", title.clone())]),
         SceneSource::Captions { .. } => tr("Live captions").to_string(),
+        SceneSource::Colour { rgba } => trf("Colour {colour}", &[("colour", colour_hex(*rgba))]),
+        SceneSource::Media { file, .. } => crate::layer_images::file_name(file),
         SceneSource::Window { app_id, title } => format!("{app_id} · {title}"),
+    }
+}
+
+/// A colour as the person reads and types it: `#RRGGBB`, and `#RRGGBBAA` when it is not opaque.
+pub fn colour_hex(rgba: [u8; 4]) -> String {
+    let [r, g, b, a] = rgba;
+    if a == 255 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
     }
 }
 
@@ -1146,7 +1255,9 @@ impl SceneDef {
                         let bottom = band_top.unwrap_or(ch as i32 - 64);
                         Place { x: m, y: (bottom - 24 - h as i32).max(0), width: w, height: h }
                     }
-                    SceneSource::Picture { .. } if whole(&p) => Place { x: 0, y: 0, width: cw, height: ch },
+                    SceneSource::Picture { .. } | SceneSource::Colour { .. } | SceneSource::Media { .. } if whole(&p) => {
+                        Place { x: 0, y: 0, width: cw, height: ch }
+                    }
                     s if s.is_video() && whole(&p) => main_place.unwrap_or(Place { x: 0, y: 0, width: cw, height: ch }),
                     s if s.is_video() => {
                         let k = insets.iter().position(|j| *j == i).unwrap_or(0);
@@ -1241,7 +1352,10 @@ pub fn left_out_now(s: &SceneDef, list: &SourceList) -> Option<String> {
             ));
         }
         any = true;
-        let external = !matches!(l.source, SceneSource::Captions { .. } | SceneSource::Picture { .. } | SceneSource::NameTag { .. });
+        let external = !matches!(
+            l.source,
+            SceneSource::Captions { .. } | SceneSource::Picture { .. } | SceneSource::NameTag { .. } | SceneSource::Colour { .. }
+        );
         if external && resolve_source(&l.source, list).is_none() {
             return Some(trf("\"{source}\" of the scene \"{name}\" is not on offer now", &[("source", l.title()), ("name", s.name.clone())]));
         }
@@ -1341,7 +1455,14 @@ mod tests {
         let path = dir.join("cenas.json");
         let mut scenes = Scenes::default();
         for p in Profile::ALL {
-            let mut c = Collection { scenes: Vec::new(), selected: 3, transition: TransitionKind::Fade, transition_ms: 400, formats: vec![] };
+            let mut c = Collection {
+                scenes: Vec::new(),
+                selected: 3,
+                transition: TransitionKind::Fade,
+                transition_ms: 400,
+                formats: vec![],
+                app_sounds: vec![],
+            };
             for k in 0..MAX_SCENES {
                 let mut sc =
                     SceneDef { name: format!("Cena {k} · abertura do episódio com a convidada e a tela"), layers: Vec::new(), groups: Vec::new() };
@@ -1516,10 +1637,12 @@ mod tests {
             path: "/home/me/Vídeos/Cast.mp4".into(),
             preset: Profile::Work.preset(),
             scene: Some(v),
+            app_audio: vec![cast_capture::AppSound { binary: "firefox".into(), name: "Firefox".into() }],
         };
         let o = cast_engine::rpc::parse_start(&cfg.to_params()).expect("the engine takes the app's request");
         assert_eq!(o.formats, [Format::Landscape, Format::Vertical, Format::Square]);
         assert_eq!(o.format_paths().len(), 2);
+        assert_eq!(o.app_audio, cfg.app_audio, "the programs' sounds as the app sends them");
         c.set_records(Format::Square, false);
         assert_eq!(c.formats, [Format::Vertical]);
         // kept, and a hand-edited format that is not there is dropped alone
@@ -1972,5 +2095,92 @@ mod tests {
         assert!(TransitionKind::Fade.label(800).ends_with("800 ms") && TransitionKind::Fade.motion(800).starts_with("800 ms"));
         assert!(!TransitionKind::Cut.label(800).contains("ms") && !TransitionKind::Cut.motion(800).contains("800"));
         assert_eq!(TransitionKind::Slide.to_json(320), json!({"kind": "slide", "ms": 320}));
+    }
+
+    /// A media file's layer: kept as its file (playing in a loop unless said otherwise), sent to the engine as the file
+    /// to play, only while it is there; the engine takes it, with its sound on a track of its own named after it.
+    #[test]
+    fn a_media_layer_is_its_file_played() {
+        let dir = cast_core::testing::path("kalango-cast-app-media-layer");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("vinheta.mkv");
+        std::fs::write(&file, b"not decoded here").unwrap();
+        let s = SceneSource::Media { file: file.to_string_lossy().into_owned(), looped: true };
+        assert_eq!(
+            serde_json::from_value::<SceneSource>(json!({"kind": "media", "file": "/x/a.mp4"})).unwrap(),
+            SceneSource::Media { file: "/x/a.mp4".into(), looped: true }
+        );
+        assert!(!s.is_video() && !s.is_screen());
+        assert_eq!(source_name(&s), "vinheta.mkv");
+        assert_eq!(resolve_source(&s, &SourceList::default()), Some(json!({"kind": "media", "path": file, "looped": true})));
+        assert_eq!(resolve_source(&SceneSource::Media { file: "/no/such/file.mkv".into(), looped: false }, &SourceList::default()), None);
+        // the engine takes the app's scene with it, and records its sound on a track of its own
+        let layer = SceneLayer { place: Placement::CornerBottomRight.rect(), ..full(s.clone()) };
+        let scene = SceneDef::new("Vinheta", vec![full(SceneSource::Colour { rgba: [0, 0, 0, 255] }), layer]);
+        let v = resolve(&scene, &SourceList::default(), &[Format::Landscape], Purpose::Record).unwrap();
+        let cfg = crate::model::StartConfig {
+            source: cast_core::Source::Monitor { connector: "DP-1".into() },
+            path: "/home/me/Vídeos/Cast.mp4".into(),
+            preset: Profile::Work.preset(),
+            scene: Some(json!({"scene": v, "collection": [v]})),
+            app_audio: Vec::new(),
+        };
+        let o = cast_engine::rpc::parse_start(&cfg.to_params()).expect("the engine takes a media layer");
+        let scene = o.scene.as_ref().unwrap();
+        assert_eq!(scene.layers[1].source, cast_core::Source::Media { path: file.clone(), looped: true });
+        assert_eq!(left_out_now(&SceneDef::new("x", vec![full(s)]), &SourceList::default()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A colour layer: kept as its colour, sent to the engine as a tiny picture of that colour (every pixel, its
+    /// transparency too) with the layer's own mask for its shape; a background goes under everything and fills each
+    /// format's canvas, the other shapes go on top in the middle; nothing of it waits for the compositor.
+    #[test]
+    fn a_colour_layer_is_a_tiny_picture_shaped_by_its_mask() {
+        let rgba = [0x12, 0x9a, 0xff, 0x80];
+        let s = SceneSource::Colour { rgba };
+        assert_eq!(serde_json::to_value(&s).unwrap(), json!({"kind": "colour", "rgba": [0x12, 0x9a, 0xff, 0x80]}));
+        assert_eq!(
+            serde_json::from_value::<SceneSource>(json!({"kind": "colour", "rgba": [1, 2, 3, 4]})).unwrap(),
+            SceneSource::Colour { rgba: [1, 2, 3, 4] }
+        );
+        assert!(!s.is_video() && !s.is_screen());
+        assert_eq!(source_name(&s), trf("Colour {colour}", &[("colour", "#129AFF80".to_string())]));
+        assert_eq!(colour_hex([0x12, 0x9a, 0xff, 0xff]), "#129AFF");
+        // the picture: KCI, tiny, every pixel the colour
+        let v = resolve_source(&s, &SourceList::default()).expect("a colour needs nothing on offer");
+        assert_eq!(v["kind"], "image");
+        let path = PathBuf::from(v["path"].as_str().unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+        let side = crate::layer_images::COLOUR_SIDE;
+        assert_eq!(&bytes[..4], b"KCI1");
+        assert_eq!((u32::from_le_bytes(bytes[4..8].try_into().unwrap()), u32::from_le_bytes(bytes[8..12].try_into().unwrap())), (side, side));
+        assert_eq!(bytes.len(), 12 + (side * side * 4) as usize);
+        assert!(bytes[12..].chunks(4).all(|p| p == rgba), "every pixel the colour, with its transparency");
+        assert_eq!(cast_core::picture::check(&path), Ok((side, side)), "the engine takes it");
+        // the shapes it starts as
+        let (bottom, bg) = Shape::Background.layer(rgba);
+        assert!(bottom && bg.place == Placement::Full.rect() && bg.mask.is_none());
+        let (bottom, round) = Shape::Rounded.layer(rgba);
+        assert!(!bottom && round.mask == Mask::Rect { radius: 32, feather: 0 });
+        let (_, circle) = Shape::Ellipse.layer(rgba);
+        assert_eq!(circle.mask, Mask::Ellipse { feather: 0 });
+        assert_eq!((circle.place.width, circle.place.height), (360, 360));
+        assert_eq!(circle.place.x + circle.place.width as i32 / 2, CANVAS.0 as i32 / 2, "in the middle");
+        for shape in Shape::ALL {
+            assert_eq!(layer_problem(&shape.layer(rgba).1), None, "{shape:?}");
+        }
+        // in a scene: resolved with nothing on offer, its shape as the engine's mask; a background fills 9:16 too
+        let scene = SceneDef::new("Cor", vec![bg.clone(), round.clone()]);
+        let sent = resolve(&scene, &SourceList::default(), &[Format::Landscape, Format::Vertical], Purpose::Record).unwrap();
+        let layers = sent["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 2);
+        assert!(layers.iter().all(|l| l["source"]["kind"] == "image"));
+        assert_eq!(layers[1]["mask"], json!({"shape": "rect", "radius": 32, "feather": 0}));
+        assert_eq!(
+            layers[0]["places"]["9:16"],
+            json!({"x": 0, "y": 0, "width": canvas_of(Format::Vertical).0, "height": canvas_of(Format::Vertical).1})
+        );
+        assert_eq!(left_out_now(&scene, &SourceList::default()), None, "nothing to wait for");
     }
 }
