@@ -478,8 +478,10 @@ fn caption_of(
     // ([`NOT_SAID`]: "[Música]", a subtitles credit): it says nothing
     let says_little = |t: &Option<String>| {
         t.as_deref().is_none_or(|t| {
+            // a stock phrase in any language says something, before it could be taken for a translation ("Thank you
+            // so much." beside a Portuguese first answer, round 24)
             let stock = (stock_phrase(t) || stock_with_a_word(t)) && !NOT_SAID.contains(&stock_form(t).as_str());
-            translated(t) || (!stock && (words_of(t).len() <= 2 || looks_made_up(t, heard)))
+            !stock && (translated(t) || words_of(t).len() <= 2 || looks_made_up(t, heard))
         })
     };
     let rescued = || {
@@ -560,7 +562,15 @@ fn stock_with_a_word(t: &str) -> bool {
 }
 
 /// The forms of a word folded into one ([`stock_form`]).
-const FOLDED: [(&str, &str); 4] = [("obrigada", "obrigado"), ("obrigados", "obrigado"), ("obrigadas", "obrigado"), ("valeus", "valeu")];
+const FOLDED: &[(&str, &str)] = &[
+    ("obrigada", "obrigado"),
+    ("obrigados", "obrigado"),
+    ("obrigadas", "obrigado"),
+    ("obrigadão", "obrigado"),
+    ("obrigadíssimo", "obrigado"),
+    ("obrigadíssima", "obrigado"),
+    ("valeus", "valeu"),
+];
 /// Words that only make a stock phrase stronger ("Muito obrigado.", "Thank you so much.", "Thanks a lot.", "Muchas
 /// gracias.").
 const STRONGER: [&str; 9] = ["muito", "muitíssimo", "very", "much", "so", "a", "lot", "muchas", "muchísimas"];
@@ -3058,7 +3068,16 @@ mod tests {
         for something in [
             "Obrigado.",
             "Muito obrigado!",
+            "Obrigadão.",
             "Thank you.",
+            // an English stock phrase beside a Portuguese first answer says something too: never a translation
+            "Thank you so much.",
+            "Thank you very much!",
+            "Thanks for watching!",
+            "Thank you for watching.",
+            "Oh, thank you.",
+            "Thank you, everyone.",
+            "Thank you. Thank you.",
             "Obrigado, obrigado.",
             "Obrigado, mãe.",
             "Valeu, irmão.",
@@ -3072,6 +3091,14 @@ mod tests {
             let r = caption_of(&speech(), wall, "pt", answers(first, something)).unwrap();
             assert_eq!(r.0, None, "says something: {something:?}");
         }
+        // the same beside a Spanish first answer
+        for something in ["Gracias.", "Muchísimas gracias.", "Thank you so much.", "Thanks for watching!", "Oh, thank you.", "Thank you. Thank you."]
+        {
+            let r = caption_of(&speech(), wall, "es", answers("Yo les digo a todos.", something)).unwrap();
+            assert_eq!(r.0, None, "says something beside Spanish: {something:?}");
+        }
+        let r = caption_of(&speech(), wall, "es", answers("Yo les digo a todos.", "I tell everyone here.")).unwrap();
+        assert_eq!(r.0.as_deref(), Some("Yo les digo a todos."), "a translation says nothing");
     }
 
     /// An answer that leans to no language ("Barcelona, Madrid, Lisboa.") is not heard in the language asked: with a
@@ -4353,6 +4380,7 @@ mod tests {
             "Obrigados.",
             "obrigadas",
             "Muito obrigado.",
+            "Obrigadão.",
             "MUITO OBRIGADA!!",
             "Thank you.",
             "THANK YOU",

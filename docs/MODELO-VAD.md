@@ -854,6 +854,15 @@ diz alguma coisa" perdia uma.
 - **Teste** `a_second_answer_that_says_something_never_rescues_another`: "Obrigado.", "Muito obrigado!", "Thank you."
   sozinhos dizem alguma coisa; "", "Hmm.", "Uh, um.", "Agora.", "Meus amigos.", uma tradução não.
   `unclear_pieces_need_two_answers_that_agree`: "[Música]" e "O, o, o, o." continuam dizendo nada.
+- **A frase de sons antes da tradução** (24º crítico): num pedaço pedido em português ou espanhol, uma frase de sons em
+  inglês de 3 palavras ou mais ("Thank you so much.", "Thanks for watching!", "Oh, thank you.", "Thank you. Thank
+  you.") passava por tradução e não dizia nada — e uma primeira resposta diferente ficava, onde "Obrigado." ou "Thank
+  you." no mesmo lugar não deixavam. Agora a frase de sons, em qualquer língua e forma, diz alguma coisa antes de ser
+  julgada tradução; "Obrigadão." e "Obrigadíssimo(a)." são "Obrigado." (`FOLDED`). Nos corpora: fala e som iguais
+  (15 437 / 988 contra a base); uma legenda de outro idioma a menos — um pedaço em inglês pedido em espanhol
+  ("Thank you, thank you, everyone." dito), cuja primeira resposta era a tradução do modelo, "Gracias, gracias a
+  todos.". `a_second_answer_that_says_something_never_rescues_another` cobre as formas ao lado de uma primeira em
+  português e em espanhol.
 - **Um mutante do 23º crítico que passava** agora cai: a inclinação pesada pela própria certeza em vez da rampa de
   0,35 a 0,65 (`the_tilt_counts_only_the_steps_heard_as_speech`: um passo abaixo de 0,35 — onde a fala do próprio
   detector termina — não conta, nem o ruído escuro de uma sala; um de 0,65 em diante conta inteiro). (Os achados sobre
