@@ -111,7 +111,20 @@ mod memory_tests {
     /// [`give_back_memory`](super::give_back_memory), which hands them back.
     #[test]
     fn freed_heap_goes_back_to_the_system() {
-        let Some((_, start)) = super::resident_kib() else { return };
+        // (the resident size is the whole process's: the tests running at once free and give back memory of their own
+        // meanwhile, so it is measured again, up to 5 times, until one measure is alone enough to tell)
+        let mut last = String::new();
+        for _ in 0..5 {
+            match measure() {
+                Ok(()) => return,
+                Err(e) => last = e,
+            }
+        }
+        panic!("{last}");
+    }
+
+    fn measure() -> Result<(), String> {
+        let Some((_, start)) = super::resident_kib() else { return Ok(()) };
         let mut blocks: Vec<Vec<u8>> = (0..64 * 1024).map(|i| vec![(i % 251) as u8; 1024]).collect();
         let kept: Vec<Vec<u8>> = blocks.iter_mut().step_by(64).map(std::mem::take).collect();
         let (_, full) = super::resident_kib().unwrap();
@@ -119,9 +132,16 @@ mod memory_tests {
         let (_, freed) = super::resident_kib().unwrap();
         super::give_back_memory("a test");
         let (_, after) = super::resident_kib().unwrap();
-        assert!(full > start + 50 * 1024, "the blocks were resident: {start} -> {full} KiB");
-        assert!(freed + 1024 > full - 8 * 1024, "freeing alone keeps them resident: {full} -> {freed} KiB");
-        assert!(after + 40 * 1024 < freed, "given back: {freed} -> {after} KiB");
         assert_eq!(kept.len(), 1024);
+        if full <= start + 50 * 1024 {
+            return Err(format!("the blocks were resident: {start} -> {full} KiB"));
+        }
+        if freed + 1024 <= full - 8 * 1024 {
+            return Err(format!("freeing alone keeps them resident: {full} -> {freed} KiB"));
+        }
+        if after + 40 * 1024 >= freed {
+            return Err(format!("given back: {freed} -> {after} KiB"));
+        }
+        Ok(())
     }
 }

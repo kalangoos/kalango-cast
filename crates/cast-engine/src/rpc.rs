@@ -10387,6 +10387,13 @@ mod tests {
             assert!(Instant::now() < end, "it never ran");
             std::thread::sleep(Duration::from_millis(5));
         }
+        // (and until its environment is there: the kernel names the new executable a moment before it writes the new
+        // environment, which reads empty meanwhile; PATH is always in it)
+        let environ = format!("/proc/{}/environ", child.id());
+        while std::fs::read(&environ).map_or(true, |e| e.is_empty()) {
+            assert!(Instant::now() < end, "its environment never showed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let ctx = verified(child.id(), id);
         (child, ctx)
     }
