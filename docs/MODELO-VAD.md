@@ -149,40 +149,10 @@ O texto do modelo de voz é julgado pela forma e pelo detector (`looks_made_up`)
   sozinha, repetida ou com uma palavra a mais: "Obrigado.", "Obrigado, mãe.", "Oh, thanks.", "Bye, bye." — diz alguma
   coisa (muitas vezes o que foi dito; rodadas 23 e 24), como várias outras palavras: não fica legenda.
 
-Toda legenda, a mostrada e a gravada no `.vtt`, passa por uma máscara de insultos (`mask_slurs`, rodada 19): o modelo
-ouviu "Ni idea." como "Nigga there." duas vezes, e isso era legenda por todas as regras. Uma palavra da lista (`SLURS`,
-pt/en/es: só palavras que são insulto em todo uso; nenhuma que também seja do dia a dia, nome ou ditado: "macaco",
-"veado", "Kike" de Enrique, "a chink in the armor" ficam) sai com a primeira letra e um asterisco por letra ("N****
-there."), como nos produtos de legenda — sempre, também quando alguém a disse, porque não há como saber se foi erro.
-Cinco palavras são insulto num uso e palavra comum noutro (`SLURS_UNLESS`): "faggot(s)" (um prato britânico),
-"retard(s)/retarded" (atrasar a ignição), "tranny/trannies" (câmbio de carro), "fag(s)" (cigarro) e, desde a rodada 24,
-"retardado(s)/retardada(s)" (atrasado, em português e espanhol). Desde a rodada 23
-são sempre mascaradas, como os insultos, menos dentro de uma lista curta de frases exatas do uso comum
-(`EVERYDAY_NOUNS`: "faggots and peas", "pork faggots", "tranny fluid", "a fag and a lighter", "fag break"…;
-`EVERYDAY_VERBS`: "retard the timing", "light a fag"; `EVERYDAY_QUALIFIED`: "voo retardado", "efeito retardado",
-"liberação retardada", "efecto retardado", "fusible retardado"…), as mesmas palavras inteiras, na mesma ordem, na mesma oração — sem
-curingas. Desde a rodada 24, e só usada como essa frase (`everyday_at`): nenhuma palavra que se dirige a alguém na
-legenda ("you", "your", "hey", "você", "seu", "oye"…: "Pork faggots like you.", "Hey, faggots and peas!"; antes de um
-verbo, "you" de quem faz não conta: "Can you retard the timing a bit?", "If you retard the ignition…"); ninguém chamado
-disso ("such a", "like a", "be a", "a real" antes: "Don't be such a fag end."); e a palavra seguinte, se a oração
-continua, começa outra coisa — depois de um substantivo, um verbo, uma preposição, uma conjunção ou uma palavra de tempo
-(e "level", "change", "filter" das peças do carro), nunca outro substantivo, que faz dela nome de uma pessoa ("That
-tranny oil wrestler.", "The fag break dancers left.", "Some faggots in gravy stains walked in."), nem "like" ou "of";
-depois de um verbo, quanto, quando, por quê ("a bit", "by two degrees"), "is" só fora do começo da oração ("Retard the
-timing is off." chama alguém), "on" nunca antes de "fire" ou de uma pessoa ("Light a fag on fire."); em português e
-espanhol a palavra vem depois do nome que ela qualifica e fica presa a ele (o que vem depois não a vira para uma pessoa),
-então só a regra de quem se dirige a alguém vale ("Voo retardado, seu idiota." sai mascarada). Uma legenda
-ofensiva é pior que um uso comum raro mascarado: "My tranny went out on the highway.", "Mr Brain's faggots are on
-offer.", "I'd like a fag break.", "Can you pass the faggots and peas?" e "O trem está retardado." saem mascaradas. As
-grafias "trannie", "trannys" e "retardeds" estão na lista de insultos (rodada 24). As rodadas 20 a 22 tentaram
-"uma palavra do uso comum por perto" e depois colocações com curinga ("* slips", "* problem", "* timing"), e insultos
-escapavam; na rodada 23 a frase exata escapava torcida (15 das 16 construções do 23º crítico: "Light a fag on fire.",
-"Pork faggots like you.", "You retard the timing is off."…). Testado nos dois sentidos com 1 186 frases
-(`tests-data/insultos-pt-en-es.tsv`: as 591 do 23º crítico — seus 169 usos do dia a dia ficam, suas 16 torcidas saem
-mascaradas —, 50 torcidas minhas, quase-iguais, as grafias novas e "retardado" nos dois sentidos, as dos críticos
-anteriores) e com as 9 000 palavras comuns das três
-línguas, que nunca são mascaradas. "viadinho(s)" e "marica(s)" estão na lista (por isso "Marica é uma praia." sai
-mascarada: a praia é Maricá; "Boiola? Não, bola." também — "boiola" é insulto em todo uso).
+As legendas mostram exatamente o que o modelo transcreveu — a mostrada e a gravada no `.vtt` —, palavrões e insultos
+incluídos: não há censura (decisão da pessoa). Um erro de audição pode escrever uma palavra ofensiva que ninguém disse
+("Ni idea." ouvido como "Nigga there." duas vezes, rodada 19): limite conhecido (abaixo). A máscara de insultos das
+rodadas 19 a 24 foi tirada.
 
 O descanso do trabalhador (pedaços desperdiçados seguidos fazem pular os próximos) nunca pula um pedaço de que o
 detector tem certeza: só os incertos.
@@ -677,7 +647,8 @@ pedido); que o trabalhador das legendas esperava `capacidades` (até 10 s); e um
 - **Página e `capacidades`**: o botão "Español" é olhado na hora e enquanto `capacidades` trava; a página olha o
   espanhol de novo (1 s nos testes); a espera de 15 s dobra até 10 min; uma resposta neutra não conta como no idioma
   pedido — os mutantes do crítico caem. O trabalhador das legendas nunca espera `capacidades` (seção 3, rodada 15).
-- **Insultos** (seção 2): mascarados em toda legenda.
+- **Insultos** (seção 2): mascarados em toda legenda (tirado depois, por decisão da pessoa: as legendas não têm
+  censura).
 
 Medido como na rodada 18 (as respostas gravadas do LFM3-Audio passadas pela regra do código), em todos os corpora:
 os antigos, os da rodada 17, o do 17º crítico refeito, os do 18º crítico (frases de sons a 0,7/1,0/1,35/1,5, pares
@@ -883,13 +854,15 @@ diz alguma coisa" perdia uma.
 - **Teste** `a_second_answer_that_says_something_never_rescues_another`: "Obrigado.", "Muito obrigado!", "Thank you."
   sozinhos dizem alguma coisa; "", "Hmm.", "Uh, um.", "Agora.", "Meus amigos.", uma tradução não.
   `unclear_pieces_need_two_answers_that_agree`: "[Música]" e "O, o, o, o." continuam dizendo nada.
-- **Dois mutantes do 23º crítico que passavam** agora caem: a frase do dia a dia casada pelo começo de uma palavra
-  ("faggots and peasants", "fag ending", "tranny oiled", "Light a faggot."; doze quase-iguais em
-  `tests-data/insultos-pt-en-es.tsv`, que precisam sair mascarados) e a inclinação pesada pela própria certeza em vez
-  da rampa de 0,35 a 0,65 (`the_tilt_counts_only_the_steps_heard_as_speech`: um passo abaixo de 0,35 — onde a fala do
-  próprio detector termina — não conta, nem o ruído escuro de uma sala; um de 0,65 em diante conta inteiro).
+- **Um mutante do 23º crítico que passava** agora cai: a inclinação pesada pela própria certeza em vez da rampa de
+  0,35 a 0,65 (`the_tilt_counts_only_the_steps_heard_as_speech`: um passo abaixo de 0,35 — onde a fala do próprio
+  detector termina — não conta, nem o ruído escuro de uma sala; um de 0,65 em diante conta inteiro). (Os achados sobre
+  a máscara de insultos desta rodada saíram com ela: as legendas não têm censura, seção 2.)
 
 ### Limites conhecidos do detector e das regras (medidos da rodada 11 à 24)
+
+- **Sem censura**: a legenda é o texto do modelo, palavrões e insultos incluídos; um erro de audição pode escrever uma
+  palavra ofensiva que ninguém disse ("Nigga there." de "Ni idea.").
 
 - **Fala gritada de dublagem** (o trecho "My passport, Jessica!" do r11): o Silero não a ouve como fala nem limpa, a
   −20 dBFS: a probabilidade passa de 0,5 em só 5 passos (160 ms, máximo 0,83), menos que os 250 ms do portão; mais
