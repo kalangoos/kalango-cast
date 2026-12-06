@@ -4877,10 +4877,13 @@ mod tests {
         assert_eq!(st["recording"], false, "{st}");
         assert!(st["last_error"].as_str().is_some_and(|e| e.contains("/x/a.mp4")), "the final word, with where: {st}");
         assert_eq!(call(&d, "record.status", json!({}))["result"], st, "and it stays");
-        // the next start: the old failure is no longer said
+        // the next start: the old failure is no longer said (what the stopped recording covered is, see `last`)
         assert!(call(&d, "record.start", start_params(Path::new("/x/a.mp4"))).get("error").is_none());
         assert!(call(&d, "record.stop", json!({})).get("error").is_none());
-        assert_eq!(call(&d, "record.status", json!({}))["result"], json!({"recording": false}));
+        let mut st = call(&d, "record.status", json!({}))["result"].clone();
+        assert_eq!(st["last"]["path"], "/x/a.mp4", "{st}");
+        st.as_object_mut().unwrap().remove("last");
+        assert_eq!(st, json!({"recording": false}));
     }
 
     /// The daemon's end waits for an answer being written over a real connection: the stop's caller hears how it ended

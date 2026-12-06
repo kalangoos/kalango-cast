@@ -644,7 +644,7 @@ fn the_end_runs_no_teardown() {
 /// any JSON) with the ids' own count below it.
 #[test]
 fn ids_differ_between_daemon_processes() {
-    let dir = scratch("ids-processes");
+    let dir = scratch("ids");
     let mut from = Vec::new();
     for _ in 0..3 {
         let (daemon, _) = castd(&dir, None);

@@ -729,26 +729,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Forks counted by a fork handler of this process (as the libraries register theirs).
-    static FORKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        /// Forks counted by a fork handler of this process (as the libraries register theirs), by the thread that
+        /// forks (the handler runs in it): the other tests' programs, started meanwhile on their threads, do not count.
+        static FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     extern "C" fn count_fork() {
-        FORKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        FORKS.with(|n| n.set(n.get() + 1));
     }
 
     /// The daemon's process is started without a fork: no library's fork handler runs (one that ran while another
     /// thread was unloading its library crashed the app), and the secret still reaches it, on its standard input.
     #[test]
     fn the_daemon_is_started_without_a_fork() {
-        // SAFETY: registers a plain function that only adds to an atomic counter (it is safe to run in any thread)
+        // SAFETY: registers a plain function that only adds to a counter of the thread it runs in (safe in any thread)
         assert_eq!(unsafe { libc::pthread_atfork(Some(count_fork), None, None) }, 0);
         let dir = scratch("no-fork");
         // started as the service is (its own process group, its messages to the log)
         let mut cmd = stand_in(&dir, true);
         as_service(&mut cmd, &dir.join("kalango").join("cast.sock"));
-        let before = FORKS.load(std::sync::atomic::Ordering::SeqCst);
+        let before = FORKS.with(std::cell::Cell::get);
         let (mut child, handshake) = spawn_with_secret(&mut cmd, READY_TIMEOUT).unwrap();
-        assert_eq!(FORKS.load(std::sync::atomic::Ordering::SeqCst), before, "no fork: the fork handlers never ran");
+        assert_eq!(FORKS.with(std::cell::Cell::get), before, "no fork: the fork handlers never ran");
         let (secret, _owner) = handshake.expect("the daemon said ready");
         let end = Instant::now() + Duration::from_secs(5);
         while std::fs::read_to_string(dir.join("seen")).map(|s| s.is_empty()).unwrap_or(true) {

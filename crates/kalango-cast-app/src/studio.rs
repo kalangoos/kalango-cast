@@ -1584,7 +1584,7 @@ mod tests {
     #[test]
     fn every_page_not_built_yet_says_what_is_missing() {
         for s in Section::RAIL.into_iter().chain([Section::Settings]) {
-            let built = matches!(s, Section::Studio | Section::Recording);
+            let built = matches!(s, Section::Studio | Section::Recording | Section::Broadcast | Section::Captions);
             assert_eq!(s.missing().is_empty(), built, "{s:?}");
         }
     }
