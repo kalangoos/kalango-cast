@@ -2896,6 +2896,31 @@ mod tests {
         }
     }
 
+    /// The tilt counts no step the detector heard no speech in — under 0.35, where its own speech ends: room noise there
+    /// (a fan, a hum, hiss) would make real speech look darker or brighter than it is — and counts every step it is
+    /// sure of (from 0.65) the same: only the steps in between are weighed (round 24: weighed by the sureness itself,
+    /// the dark noise of a far room at 0.2 counted a fifth). Bright steps (3 kHz), dark ones (300 Hz).
+    #[test]
+    fn the_tilt_counts_only_the_steps_heard_as_speech() {
+        const N: usize = cast_vad::FRAME;
+        let tone = |hz: f32, k: usize| (0..N).map(move |i| (std::f32::consts::TAU * hz * (k * N + i) as f32 / cast_vad::RATE as f32).sin() * 0.3);
+        let mono: Vec<f32> = (0..60).flat_map(|k| tone(if k % 3 == 2 { 3000.0 } else { 300.0 }, k)).collect();
+        let tilt = |bright: f32, dark: f32| {
+            let p: Vec<f32> = (0..60).map(|k| if k % 3 == 2 { bright } else { dark }).collect();
+            band_rises(&mono, &p).2
+        };
+        // the dark steps not speech: as if they were not there, at any sureness under 0.35
+        let none = tilt(0.9, 0.0);
+        for dark in [0.1, 0.2, 0.34] {
+            assert_eq!(tilt(0.9, dark), none, "dark steps at {dark}");
+        }
+        // every step sure: the same, at 0.65 or 1
+        let both = tilt(0.95, 0.95);
+        for (bright, dark) in [(0.7, 0.95), (0.95, 0.66), (0.66, 1.0)] {
+            assert_eq!(tilt(bright, dark), both, "bright at {bright}, dark at {dark}");
+        }
+    }
+
     /// `pcm` (48 kHz stereo) through a one-pole high shelf at `hz`: `db` above it, 0 below.
     fn shelved(pcm: &[f32], hz: f32, db: f32) -> Vec<f32> {
         let a = (-std::f32::consts::TAU * hz / 48000.0).exp();

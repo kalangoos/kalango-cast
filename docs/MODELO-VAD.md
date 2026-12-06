@@ -865,6 +865,11 @@ diz alguma coisa" perdia uma.
 - **Teste** `a_second_answer_that_says_something_never_rescues_another`: "Obrigado.", "Muito obrigado!", "Thank you."
   sozinhos dizem alguma coisa; "", "Hmm.", "Uh, um.", "Agora.", "Meus amigos.", uma tradução não.
   `unclear_pieces_need_two_answers_that_agree`: "[Música]" e "O, o, o, o." continuam dizendo nada.
+- **Dois mutantes do 23º crítico que passavam** agora caem: a frase do dia a dia casada pelo começo de uma palavra
+  ("faggots and peasants", "fag ending", "tranny oiled", "Light a faggot."; doze quase-iguais em
+  `tests-data/insultos-pt-en-es.tsv`, que precisam sair mascarados) e a inclinação pesada pela própria certeza em vez
+  da rampa de 0,35 a 0,65 (`the_tilt_counts_only_the_steps_heard_as_speech`: um passo abaixo de 0,35 — onde a fala do
+  próprio detector termina — não conta, nem o ruído escuro de uma sala; um de 0,65 em diante conta inteiro).
 
 ### Limites conhecidos do detector e das regras (medidos da rodada 11 à 24)
 
