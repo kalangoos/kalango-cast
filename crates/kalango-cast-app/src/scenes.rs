@@ -52,7 +52,8 @@ pub enum SceneSource {
         subtitle: String,
     },
     /// The live captions (what the Captions page hears), drawn by the app into the layer's place in each format: at
-    /// most two lines at its bottom, `size` px on the canvas, on a dark band or outlined.
+    /// most two lines, `size` px on the canvas, as its style says (a dark band or outlined at the bottom, word by word,
+    /// or at the top).
     Captions {
         #[serde(default)]
         style: CaptionStyle,
@@ -61,25 +62,33 @@ pub enum SceneSource {
     },
 }
 
-/// How the captions are drawn.
+/// How the captions are drawn (the Captions page's four styles).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CaptionStyle {
-    /// White on the design's dark band.
+    /// White on the design's dark band, at the bottom of the layer's place.
     #[default]
     Band,
     /// White with a dark outline, nothing behind.
     Outline,
+    /// On the dark band, each word appearing at its share of the speech's time, the newest one marked (the voice model
+    /// gives no word times: [`crate::caption_layer`] spreads them by syllables).
+    #[serde(rename = "words")]
+    WordByWord,
+    /// On the dark band, at the top of the layer's place.
+    Top,
 }
 
 impl CaptionStyle {
-    pub const ALL: [CaptionStyle; 2] = [CaptionStyle::Band, CaptionStyle::Outline];
+    pub const ALL: [CaptionStyle; 4] = [CaptionStyle::Band, CaptionStyle::Outline, CaptionStyle::WordByWord, CaptionStyle::Top];
 
     /// The English name (translate with `tr` when shown), as the Captions page names its styles.
     pub fn title(self) -> &'static str {
         match self {
             CaptionStyle::Band => n_("Dark band"),
             CaptionStyle::Outline => n_("Outline"),
+            CaptionStyle::WordByWord => n_("Word by word"),
+            CaptionStyle::Top => n_("At the top"),
         }
     }
 }

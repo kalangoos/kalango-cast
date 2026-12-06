@@ -231,6 +231,9 @@ entry.ed-field text { min-width: 0; }
 .cap-outline { color: #ffffff; text-shadow: 0 0 2px #000000, 0 0 2px #000000; }
 .cap-word { color: #ffffff; }
 .cap-word-on { padding: 0 4px; border-radius: 3px; background: @k_accent; color: @k_accent_fg; }
+button.cap-chip, menubutton.cap-chip > button { min-height: 26px; min-width: 0; padding: 0 8px; border-radius: 4px; border: none; background: @k_control; color: @k_text2; font-size: 11px; font-weight: 500; }
+button.cap-chip:checked { background: alpha(@k_accent, 0.24); color: @k_text; }
+button.cap-chip:disabled, menubutton.cap-chip > button:disabled { opacity: 0.55; }
 .cap-z-ok { background: @k_teal; border-radius: 4px 0 0 4px; }
 .cap-z-ok + .cap-z-ok { border-radius: 0; }
 .cap-z-good { background: @k_gold; }
@@ -240,6 +243,11 @@ entry.ed-field text { min-width: 0; }
 .cap-history { padding: 10px 12px; }
 .plan-canvas { border-radius: 6px; background: @k_sunken; border: 1px solid @k_border; }
 .plan-caption { padding: 6px 12px; border-radius: 4px; background: alpha(#000000, 0.6); color: #ffffff; }
+.spk-0 { color: @k_accent; }
+.spk-1 { color: @k_teal; }
+.spk-2 { color: @k_gold; }
+.spk-3 { color: @k_text2; }
+.spk-dot { min-width: 22px; min-height: 22px; border-radius: 11px; background: @k_surface2; }
 "#;
 
 #[cfg(test)]

@@ -9,6 +9,11 @@
 //! recording and a sample line in a preview (so the person sees where the captions go). A recording's pictures and a
 //! preview's are different files: the sample is never in a recording.
 //!
+//! Word by word ([`CaptionStyle::WordByWord`]): the voice model writes a piece's text without word times, so each word
+//! appears at its share of the speech the detector heard in the piece, by syllables, from the moment the line is heard
+//! (an estimate, not the words' real times); a line that goes on from the one shown (an early look, then its piece)
+//! goes on from the words already shown. A line lasts as long as its piece, or until a moment after its last word.
+//!
 //! The files are in the person's runtime folder (memory, owner-only), named after what they are for and this app's
 //! process; files of an app that is gone are removed the first time.
 
@@ -51,6 +56,11 @@ impl Spec {
     }
 }
 
+/// After the last word of a line shown word by word, the line stays this long at least.
+const LAST_WORD_STAYS: Duration = Duration::from_millis(1500);
+/// The shortest a word is shown alone before the next one (fast speech: a few words come out together).
+const MIN_WORD: Duration = Duration::from_millis(120);
+
 /// What a picture shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shown {
@@ -69,6 +79,8 @@ struct Picture {
 
 /// Who tells the engine that pictures changed (the app: `scene.picture` with its secret).
 type Notify = Rc<dyn Fn(Vec<PathBuf>)>;
+/// Who puts a style on every captions layer of the scenes (or says why not now).
+type Styler = Rc<dyn Fn(CaptionStyle) -> Result<(), String>>;
 
 #[derive(Default)]
 struct Burner {
@@ -77,6 +89,19 @@ struct Burner {
     /// The line heard, while it lasts.
     line: Option<String>,
     clear: Option<glib::SourceId>,
+    /// Word by word: how many of the line's words show, when the line was heard and when each word after them comes
+    /// (from then), and the timer of the next one.
+    words: usize,
+    since: Option<Instant>,
+    word_times: Vec<Duration>,
+    reveal: Option<glib::SourceId>,
+    /// The style the Captions page shows as picked (its preview, the live's captions track at the top or not), what puts
+    /// it on the scenes' captions layers (the app: the scene editor), and who wants to know it changed.
+    style: CaptionStyle,
+    styler: Option<Styler>,
+    style_watchers: Vec<Rc<dyn Fn()>>,
+    /// Who wants to know that what the captions show changed (the Captions page's picture).
+    shown_watchers: Vec<Rc<dyn Fn()>>,
     /// A recording is starting or running (its pictures are the ones kept up to date).
     recording: bool,
     pictures: Vec<Picture>,
@@ -93,14 +118,47 @@ thread_local! {
     static BURNER: RefCell<Burner> = RefCell::new(Burner::default());
 }
 
-/// What a picture for `purpose` shows now.
-fn shown_for(b: &Burner, purpose: Purpose) -> Shown {
+/// What a picture for `purpose` in `style` shows now (word by word: the words shown so far).
+fn shown_for(b: &Burner, purpose: Purpose, style: CaptionStyle) -> Shown {
     match (&b.line, purpose) {
         _ if !b.on => Shown::Nothing,
+        (Some(t), _) if style == CaptionStyle::WordByWord => match b.words {
+            0 => Shown::Nothing,
+            n => Shown::Line(t.split_whitespace().take(n).collect::<Vec<_>>().join(" ")),
+        },
         (Some(t), _) => Shown::Line(t.clone()),
         (None, Purpose::Preview) => Shown::Sample,
         (None, Purpose::Record) => Shown::Nothing,
     }
+}
+
+/// The words of `t` as compared (lower case, letters and digits).
+fn plain_words(t: &str) -> Vec<String> {
+    t.split_whitespace().map(|w| w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()).collect()
+}
+
+/// How many of `new`'s first words were shown already: the longest end of the words `shown` that `new` starts with (an
+/// early look, then its piece, or the next look a second later, say what was said again and go on).
+fn shown_already(shown: &[String], new: &[String]) -> usize {
+    (1..=shown.len().min(new.len())).rev().find(|m| shown[shown.len() - m..] == new[..*m]).unwrap_or(0)
+}
+
+/// When each word of `words` after the first `from` comes, from the moment the line is heard: its share of `speech`
+/// by syllables (a word of digits counts as one), each at least [`MIN_WORD`] after the one before.
+fn word_times(words: &[&str], from: usize, speech: Duration) -> Vec<Duration> {
+    let weight = |w: &str| crate::captions::syllables(w).max(1);
+    let total: u32 = words[from.min(words.len())..].iter().map(|w| weight(w)).sum();
+    let mut out = Vec::with_capacity(words.len().saturating_sub(from));
+    let mut done = 0u32;
+    let mut last = Duration::ZERO;
+    for (k, w) in words.iter().enumerate().skip(from) {
+        // the first word comes at once; each next one when the ones before it have been said
+        let at = if k == from { Duration::ZERO } else { (speech * done / total.max(1)).max(last + MIN_WORD) };
+        out.push(at);
+        last = at;
+        done += weight(w);
+    }
+    out
 }
 
 /// Where the pictures are kept: the runtime folder (memory), else the app's data folder; tests keep theirs apart.
@@ -156,7 +214,7 @@ pub fn picture(spec: Spec) -> Result<PathBuf, String> {
         }
         b.tick += 1;
         let tick = b.tick;
-        let want = shown_for(&b, spec.purpose);
+        let want = shown_for(&b, spec.purpose, spec.style);
         let k = match b.pictures.iter().position(|p| p.spec == spec) {
             Some(k) => k,
             None => {
@@ -225,8 +283,9 @@ pub fn set_recording(recording: bool) {
     }
 }
 
-/// A line was heard: shown now, for as long as its piece of speech lasted.
-pub fn heard(text: &str) {
+/// A line was heard, in a piece in which the detector heard `speech` of a voice: shown now, for as long as its piece
+/// of speech lasted (word by word: each word at its share of `speech`, the line until a moment after its last word).
+pub fn heard(text: &str, speech: Duration) {
     let text = text.trim();
     if text.is_empty() {
         return;
@@ -236,21 +295,113 @@ pub fn heard(text: &str) {
         if !b.on {
             return;
         }
+        let shown: Vec<String> = b.line.as_deref().map(|l| plain_words(l).into_iter().take(b.words).collect()).unwrap_or_default();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let already = shown_already(&shown, &plain_words(text));
+        b.word_times = word_times(&words, already, speech);
+        b.words = already;
+        b.since = Some(Instant::now());
         b.line = Some(text.to_string());
+        if let Some(t) = b.reveal.take() {
+            t.remove();
+        }
         if let Some(t) = b.clear.take() {
             t.remove();
         }
-        b.clear = Some(glib::timeout_add_local_once(Duration::from_secs(crate::captions::PIECE_S as u64), || {
+        let last = b.word_times.last().copied().unwrap_or_default();
+        let lasts = Duration::from_secs(crate::captions::PIECE_S as u64).max(last + LAST_WORD_STAYS);
+        b.clear = Some(glib::timeout_add_local_once(lasts, || {
             BURNER.with(|b| {
                 let mut b = b.borrow_mut();
                 // (this timer is done: forgotten, not removed)
                 b.clear.take();
+                if let Some(t) = b.reveal.take() {
+                    t.remove();
+                }
                 b.line = None;
+                b.words = 0;
             });
             changed();
         }));
     });
+    reveal();
     changed();
+}
+
+/// Word by word: shows the words whose time has come, and waits for the next one.
+fn reveal() {
+    let next = BURNER.with(|b| {
+        let mut b = b.borrow_mut();
+        let since = b.since?;
+        let elapsed = since.elapsed();
+        let (from, total) = (b.line.as_deref().map_or(0, |l| l.split_whitespace().count()).saturating_sub(b.word_times.len()), b.word_times.len());
+        let due = b.word_times.iter().filter(|t| **t <= elapsed).count();
+        b.words = from + due;
+        (due < total).then(|| b.word_times[due] - elapsed)
+    });
+    if let Some(wait) = next {
+        let id = glib::timeout_add_local_once(wait, || {
+            BURNER.with(|b| b.borrow_mut().reveal.take());
+            reveal();
+            changed();
+        });
+        BURNER.with(|b| b.borrow_mut().reveal = Some(id));
+    }
+}
+
+/// What a recording's captions in `style` show now (word by word: the words said so far), None when nothing.
+pub fn line_for(style: CaptionStyle) -> Option<String> {
+    BURNER.with(|b| match shown_for(&b.borrow(), Purpose::Record, style) {
+        Shown::Line(t) => Some(t),
+        _ => None,
+    })
+}
+
+/// `f` runs when what the captions show changed (a line, a word, the line gone, the captions on or off).
+pub fn on_shown(f: impl Fn() + 'static) {
+    BURNER.with(|b| b.borrow_mut().shown_watchers.push(Rc::new(f)));
+}
+
+/// The style the Captions page shows as picked.
+pub fn style() -> CaptionStyle {
+    BURNER.with(|b| b.borrow().style)
+}
+
+/// What puts a style on every captions layer of the scenes (the app: the scene editor), or says why it cannot now.
+pub fn set_styler(f: impl Fn(CaptionStyle) -> Result<(), String> + 'static) {
+    BURNER.with(|b| b.borrow_mut().styler = Some(Rc::new(f)));
+}
+
+/// `f` runs when the style shown as picked changes.
+pub fn on_style(f: impl Fn() + 'static) {
+    BURNER.with(|b| b.borrow_mut().style_watchers.push(Rc::new(f)));
+}
+
+/// The style the scenes' captions layers have (the app says it when it starts and when the editor changes one): the one
+/// the Captions page shows as picked.
+pub fn show_style(style: CaptionStyle) {
+    let watchers = BURNER.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.style == style {
+            return Vec::new();
+        }
+        b.style = style;
+        b.style_watchers.clone()
+    });
+    for w in watchers {
+        w();
+    }
+}
+
+/// The Captions page picked `style`: put on every captions layer of the scenes (when they may change now), and shown
+/// as picked. Why it could not be, when it could not.
+pub fn pick_style(style: CaptionStyle) -> Result<(), String> {
+    let styler = BURNER.with(|b| b.borrow().styler.clone());
+    if let Some(f) = styler {
+        f(style)?;
+    }
+    show_style(style);
+    Ok(())
 }
 
 /// What the pictures show changed: they are drawn again soon (at once, unless the last update was less than
@@ -269,15 +420,20 @@ fn changed() {
     });
 }
 
-/// Draws again the pictures of what runs (a recording's, or a preview's) whose text changed, and tells the engine.
+/// Draws again the pictures of what runs (a recording's, or a preview's) whose text changed, and tells the engine (and
+/// who watches what the captions show).
 fn flush() {
+    let watchers = BURNER.with(|b| b.borrow().shown_watchers.clone());
+    for w in watchers {
+        w();
+    }
     let (paths, notify) = BURNER.with(|b| {
         let mut b = b.borrow_mut();
         b.last_flush = Some(Instant::now());
         let purpose = if b.recording { Purpose::Record } else { Purpose::Preview };
-        let want = shown_for(&b, purpose);
+        let wants: Vec<Shown> = b.pictures.iter().map(|p| shown_for(&b, purpose, p.spec.style)).collect();
         let mut paths = Vec::new();
-        for p in b.pictures.iter_mut().filter(|p| p.spec.purpose == purpose && p.shown.is_some()) {
+        for (p, want) in b.pictures.iter_mut().zip(wants).filter(|(p, _)| p.spec.purpose == purpose && p.shown.is_some()) {
             if p.shown.as_ref() == Some(&want) {
                 continue;
             }
@@ -333,6 +489,63 @@ mod tests {
         let big = Spec { width: 3840, height: 400, ..spec(Purpose::Record) };
         assert_eq!(big.drawn(), (1920, 200, 18.0));
         let _ = std::fs::remove_dir_all(dir());
+    }
+
+    /// Word by word: each word at its share of the speech by syllables (never two closer than [`MIN_WORD`]), and a line
+    /// that says again what was shown goes on from there (an early look then its piece, or the next look).
+    #[test]
+    fn words_come_at_their_share_of_the_speech_and_go_on_from_what_was_shown() {
+        let words = ["e", "o", "borrow", "checker", "garante"];
+        let speech = Duration::from_millis(2000);
+        let t = word_times(&words, 0, speech);
+        let s = |w: &str| crate::captions::syllables(w).max(1);
+        let total: u32 = words.iter().map(|w| s(w)).sum();
+        assert_eq!(t[0], Duration::ZERO, "the first word at once");
+        assert_eq!(t[3], speech * (s("e") + s("o") + s("borrow")) / total, "\"checker\" when the words before it were said");
+        assert!(t.windows(2).all(|w| w[1] >= w[0] + MIN_WORD) && t[4] < speech, "{t:?}");
+        // no speech known: one after the other, quickly
+        assert_eq!(word_times(&words, 0, Duration::ZERO)[4], MIN_WORD * 4);
+        // from the third word on: the rest of the speech for the rest of the words
+        assert_eq!(word_times(&words, 2, speech).len(), 3);
+        let p = |t: &str| plain_words(t);
+        assert_eq!(shown_already(&p("e o borrow"), &p("E o borrow checker garante isso.")), 3, "the piece after its early look");
+        assert_eq!(shown_already(&p("e o borrow checker garante isso"), &p("checker garante isso em tempo")), 3, "the next look");
+        assert_eq!(shown_already(&p("bom dia"), &p("outra coisa")), 0);
+    }
+
+    #[test]
+    fn a_word_by_word_picture_shows_the_words_said_so_far() {
+        let mut b = Burner { on: true, line: Some("e o borrow checker".into()), words: 2, ..Burner::default() };
+        assert_eq!(shown_for(&b, Purpose::Record, CaptionStyle::WordByWord), Shown::Line("e o".into()));
+        assert_eq!(shown_for(&b, Purpose::Record, CaptionStyle::Band), Shown::Line("e o borrow checker".into()), "the other styles: all of it");
+        b.words = 0;
+        assert_eq!(shown_for(&b, Purpose::Record, CaptionStyle::WordByWord), Shown::Nothing);
+        b.on = false;
+        assert_eq!(shown_for(&b, Purpose::Preview, CaptionStyle::Top), Shown::Nothing);
+    }
+
+    /// The page's pick goes to every captions layer through the app's styler, or says why not (scenes on the air).
+    #[test]
+    fn a_style_picked_goes_to_the_layers_or_says_why_not() {
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::new(std::cell::Cell::new(0));
+        {
+            let got = got.clone();
+            set_styler(move |s| {
+                if s == CaptionStyle::Top {
+                    return Err("recording".into());
+                }
+                got.borrow_mut().push(s);
+                Ok(())
+            });
+            let seen = seen.clone();
+            on_style(move || seen.set(seen.get() + 1));
+        }
+        assert_eq!(pick_style(CaptionStyle::WordByWord), Ok(()));
+        assert_eq!(style(), CaptionStyle::WordByWord);
+        assert_eq!(pick_style(CaptionStyle::Top), Err("recording".into()));
+        assert_eq!(style(), CaptionStyle::WordByWord, "not picked when it could not be put on the layers");
+        assert_eq!((got.borrow().clone(), seen.get()), (vec![CaptionStyle::WordByWord], 1));
     }
 
     /// What one line heard costs the app: the three formats' pictures (the default places) drawn and written.

@@ -515,6 +515,28 @@ impl App {
         });
         let editor = self.w.scene_editor.clone();
         crate::caption_layer::on_state(move || editor.refresh());
+        // the Captions page's style goes on every captions layer of the scenes (the editor does it, as one step)
+        let editor = self.w.scene_editor.clone();
+        if let Some(st) = editor.first_caption_style() {
+            crate::caption_layer::show_style(st);
+        }
+        crate::caption_layer::set_styler(move |st| editor.set_caption_style_everywhere(st));
+        // each caption in the live's captions track, while a live is on (only the daemon this app spawned takes it)
+        let (socket, cred) = (self.socket.clone(), self.secret.clone());
+        crate::captions::set_live_sender(move |text, top| {
+            if cred.trust().secret.is_none() {
+                return;
+            }
+            let (socket, cred) = (socket.clone(), cred.clone());
+            let _ = std::thread::Builder::new().name("cast-live-caption".into()).spawn(move || {
+                // (no live on: nothing to do; anything else is said on the error output)
+                if let Err(e) = client::call_with(&socket, "live.caption", json!({"text": text, "top": top}), &cred, Duration::from_secs(3)) {
+                    if !e.message().contains(tr("The live is not on")) && !e.message().contains(tr("No recording is running")) {
+                        eprintln!("{}: {}", tr("Live captions"), e.message());
+                    }
+                }
+            });
+        });
     }
 
     /// The background blur's time per mask in the scene editor's preview (it shows it on the filter's card), asked

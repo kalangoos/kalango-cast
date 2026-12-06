@@ -37,6 +37,7 @@ mod planned;
 mod recovery;
 mod scene_editor;
 mod scenes;
+mod speakers;
 mod studio;
 mod style;
 mod ui;

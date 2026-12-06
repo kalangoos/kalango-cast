@@ -729,6 +729,8 @@ impl Editor {
                     *style = st;
                 }
             });
+            // the Captions page shows it as the style picked
+            crate::caption_layer::show_style(st);
         });
         if let Some(k) = CaptionStyle::ALL.iter().position(|s| *s == style) {
             btns[k].set_active(true);
@@ -749,7 +751,10 @@ impl Editor {
             });
         });
         b.append(&sc);
-        let note = wrap(tr("At most two lines, at the bottom of the layer's place in each format; what was said last stays."), &["t11", "muted"]);
+        let note = wrap(
+            tr("At most two lines in the layer's place in each format (at its top with “At the top”); what was said last stays."),
+            &["t11", "muted"],
+        );
         b.append(&note);
         pop.set_child(Some(&b));
         pop
@@ -932,6 +937,35 @@ impl Editor {
             crate::scenes::sanitize(l);
             *l != before
         });
+    }
+
+    /// The style of the first captions layer of this profile's scenes (None: no scene has one).
+    pub fn first_caption_style(&self) -> Option<CaptionStyle> {
+        self.with(|c| {
+            c.scenes.iter().flat_map(|s| &s.layers).find_map(|l| match l.source {
+                SceneSource::Captions { style, .. } => Some(style),
+                _ => None,
+            })
+        })
+    }
+
+    /// Puts `st` on every captions layer of this profile's scenes (one step to undo), as the Captions page picked it; why
+    /// not, while a recording has the scenes on the air.
+    pub fn set_caption_style_everywhere(self: &Rc<Self>, st: CaptionStyle) -> Result<(), String> {
+        if !self.editable.get() {
+            return Err(tr("The scenes are on the air: the style can be changed when nothing is recording.").to_string());
+        }
+        self.change_in(None, |c| {
+            let mut changed = false;
+            for l in c.scenes.iter_mut().flat_map(|s| s.layers.iter_mut()) {
+                if let SceneSource::Captions { style, .. } = &mut l.source {
+                    changed |= *style != st;
+                    *style = st;
+                }
+            }
+            changed
+        });
+        Ok(())
     }
 
     /// The app's context: the profile (its collection), the sources on offer, and whether scenes may change now.
@@ -2757,7 +2791,8 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
     action(
         "add-captions",
         None,
-        Box::new(move |_| e.add_layer(SceneSource::Captions { style: CaptionStyle::Band, size: crate::scenes::CAPTION_SIZE })),
+        // in the style the Captions page shows as picked
+        Box::new(move |_| e.add_layer(SceneSource::Captions { style: crate::caption_layer::style(), size: crate::scenes::CAPTION_SIZE })),
     );
     let e = ed.clone();
     action(

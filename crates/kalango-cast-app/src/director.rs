@@ -747,7 +747,19 @@ pub fn page() -> gtk::Box {
     };
     middle.append(&section(tr("Who is speaking"), 3));
     let who = boxed(150);
-    who.append(&wrap(tr("Telling the voices apart is not in the local model yet."), &["t11", "muted"]));
+    // as drawn: a row per person, their turns over the last 2 minutes; told from the voices, without a model
+    let who_rows = vbox(10);
+    who.append(&who_rows);
+    let who_note = wrap(
+        tr("With the captions on, the voices are told apart as people speak (Person 1, Person 2…): an estimate, on this computer."),
+        &["t11", "muted"],
+    );
+    who.append(&who_note);
+    let who_foot = label(tr("last 2 min · told from the voices on this computer, without a model: an estimate"), &["t10", "dim"]);
+    who_foot.set_xalign(0.0);
+    who_foot.set_margin_top(4);
+    who_foot.set_visible(false);
+    who.append(&who_foot);
     middle.append(&who);
     middle.append(&section(tr("Summary of what happened"), 16));
     let summary_panel = boxed(260);
@@ -756,8 +768,19 @@ pub fn page() -> gtk::Box {
     middle.append(&summary_panel);
     middle.append(&section(tr("Captions and translation"), 16));
     let cap_panel = boxed(90);
+    // as drawn: the languages (spoken → translated), the model, its delay and the tracks, and the last translated line
+    let cap_title = label("", &["t12", "semibold"]);
+    cap_title.set_xalign(0.0);
+    cap_title.set_visible(false);
+    cap_panel.append(&cap_title);
     let cap_state = wrap(tr("Captions are off: the Director listens through them. Turn them on on the Captions page."), &["t11", "muted"]);
     cap_panel.append(&cap_state);
+    let cap_line = label("", &["t11", "first-chip"]);
+    cap_line.set_halign(gtk::Align::Center);
+    cap_line.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    cap_line.set_max_width_chars(72);
+    cap_line.set_visible(false);
+    cap_panel.append(&cap_line);
     middle.append(&cap_panel);
     body.append(&middle);
     main.append(&body);
@@ -1094,26 +1117,127 @@ pub fn page() -> gtk::Box {
         });
     }
     {
-        let (cap_state, alive) = (cap_state.clone(), alive.clone());
+        let (cap_state, cap_title, cap_line, alive) = (cap_state.clone(), cap_title.clone(), cap_line.clone(), alive.clone());
+        let (who_rows, who_note, who_foot) = (who_rows.clone(), who_note.clone(), who_foot.clone());
+        let people: Rc<RefCell<Vec<(usize, Rc<RefCell<Vec<(f64, f64)>>>, gtk::DrawingArea)>>> = Rc::default();
         glib::timeout_add_seconds_local(1, move || {
             if alive.upgrade().is_none() {
                 return glib::ControlFlow::Break;
             }
+            // who is speaking: a row per person heard surely, their turns redrawn each second
+            let now = crate::captions::speakers_now(WHO_WINDOW_S);
+            let mut rows = people.borrow_mut();
+            for (n, turns) in &now {
+                if let Some((_, t, area)) = rows.iter().find(|(m, _, _)| m == n) {
+                    *t.borrow_mut() = turns.clone();
+                    area.queue_draw();
+                    continue;
+                }
+                let t = Rc::new(RefCell::new(turns.clone()));
+                let (row, area) = person_row(*n, t.clone());
+                who_rows.append(&row);
+                rows.push((*n, t, area));
+            }
+            if now.is_empty() && !rows.is_empty() {
+                // a new session: its people start again
+                while let Some(c) = who_rows.first_child() {
+                    who_rows.remove(&c);
+                }
+                rows.clear();
+            }
+            who_note.set_visible(rows.is_empty());
+            who_foot.set_visible(!rows.is_empty());
+            drop(rows);
+            let st = crate::captions::status();
             let on = crate::captions::listening();
-            cap_state.set_label(if on {
-                tr("Captions are on: the Director hears what is said (on this computer).")
-            } else {
-                tr("Captions are off: the Director listens through them. Turn them on on the Captions page.")
-            });
+            cap_title.set_visible(on);
+            cap_line.set_visible(on && st.last_translation.is_some());
+            if !on {
+                cap_state.set_label(tr("Captions are off: the Director listens through them. Turn them on on the Captions page."));
+                return glib::ControlFlow::Continue;
+            }
+            cap_title.set_label(&captions_title(&st));
+            let mut parts = vec![String::from("LFM3-Audio")];
+            if let Some(ms) = st.took_ms {
+                parts.push(trf("delay {ms} ms", &[("ms", ms.to_string())]));
+            }
+            let tracks = 1 + st.translations.len();
+            parts.push(if tracks == 1 { tr("1 caption track").to_string() } else { trf("{n} caption tracks", &[("n", tracks.to_string())]) });
+            cap_state.set_label(&parts.join(" · "));
+            if let Some((_, text)) = &st.last_translation {
+                cap_line.set_label(&format!("\u{201c}{text}\u{201d}"));
+            }
             glib::ControlFlow::Continue
         });
     }
     root
 }
 
+/// The window "Who is speaking" shows (s).
+const WHO_WINDOW_S: f64 = 120.0;
+
+/// A person's row in "Who is speaking": their mark and name, and their turns over the last [`WHO_WINDOW_S`] (seconds
+/// before now: from, to) drawn in their colour (the theme's, by the row's class).
+fn person_row(n: usize, turns: Rc<RefCell<Vec<(f64, f64)>>>) -> (gtk::Box, gtk::DrawingArea) {
+    let row = hbox(10);
+    let kind = format!("spk-{}", (n - 1) % 4);
+    let dot = label(&n.to_string(), &["t11", "semibold", "spk-dot", &kind]);
+    dot.set_valign(gtk::Align::Center);
+    row.append(&dot);
+    let name = label(&crate::captions::person(n), &["t12", "medium"]);
+    name.set_size_request(80, -1);
+    name.set_xalign(0.0);
+    row.append(&name);
+    let area = gtk::DrawingArea::new();
+    area.add_css_class(&kind);
+    area.set_hexpand(true);
+    area.set_content_height(8);
+    area.set_valign(gtk::Align::Center);
+    area.set_draw_func(move |a, cr, w, h| {
+        let c = a.color();
+        let (w, h) = (f64::from(w), f64::from(h));
+        let x = |ago: f64| (w * (1.0 - ago / WHO_WINDOW_S)).clamp(0.0, w);
+        // the track, faint; the turns on it
+        cr.set_source_rgba(f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), 0.12);
+        cr.rectangle(0.0, h / 2.0 - 1.0, w, 2.0);
+        let _ = cr.fill();
+        cr.set_source_rgba(f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), 1.0);
+        for (from, to) in turns.borrow().iter() {
+            let (x0, x1) = (x(*from), x(*to));
+            if x1 - x0 >= 1.0 {
+                let r = (h / 2.0).min((x1 - x0) / 2.0);
+                cr.new_sub_path();
+                cr.arc(x1 - r, h / 2.0, r, -std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+                cr.arc(x0 + r, h / 2.0, r, std::f64::consts::FRAC_PI_2, 1.5 * std::f64::consts::PI);
+                cr.close_path();
+                let _ = cr.fill();
+            }
+        }
+    });
+    row.append(&area);
+    (row, area)
+}
+
+/// "Português → English, Español": the language spoken and the ones it is translated into.
+fn captions_title(st: &crate::captions::Status) -> String {
+    let spoken = crate::captions::language_name(&st.language);
+    if st.translations.is_empty() {
+        return spoken.to_string();
+    }
+    let to: Vec<&str> = st.translations.iter().map(|l| crate::captions::language_name(l)).collect();
+    format!("{spoken} \u{2192} {}", to.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_captions_title_says_the_languages() {
+        let st = crate::captions::Status { language: "pt".into(), translations: vec!["en".into(), "es".into()], ..Default::default() };
+        assert_eq!(captions_title(&st), "Português \u{2192} English, Español");
+        assert_eq!(captions_title(&crate::captions::Status { language: "en".into(), ..Default::default() }), "English");
+    }
 
     fn lines(at: &[f64]) -> Vec<(f64, String)> {
         at.iter().map(|t| (*t, format!("fala {t}"))).collect()
