@@ -116,12 +116,20 @@ faixa do vídeo depois do começo de cada fala:
 - a primeira fala da gravação: 4,1–4,2 s (o primeiro pedaço inteiro de 4 s);
 - a frase inteira de cada pedaço chega 0,11–0,24 s depois do fim do pedaço;
 - modelo frio (o primeiro texto no editor depois de ligar as legendas): 6,6–6,8 s.
+### Tradução das legendas e vozes (modelo real)
+
+Na RTX 3090, sem outra carga: a tradução de uma legenda (LFM3 1.7B, pelo `kalango-agente`) leva 302 ms para 3 idiomas e
+381 ms para 5 (medianas), numa linha própria; separar as vozes custa 6 ms por pedaço de 4 s (perfil `dev`, máquina
+ocupada). Os números e o método estão em `docs/MODELO-VAD.md`, seções 5 e 8.
+
 ### Alocações por quadro: o que é zero e o que não é
 
 Contado por um alocador de teste (`counting`, só nos testes), não estimado:
 
 - **Transmissão**: o caminho de cada quadro (hub, AAC, FLV, pedaços RTMP) não aloca em regime: os corpos vêm de um
   pool e voltam a ele (`the_hub_allocates_nothing_per_frame` e `a_message_is_chunked_into_a_reused_buffer` em `cast-engine`).
+- **Faixa de legendas da transmissão**: um quadro que leva um par do CEA-608 também não aloca (a SEI e o corpo são
+  reusados; `a_caption_goes_in_the_frames_that_follow_without_allocating`). Uma legenda aloca os seus pares uma vez.
 - **Legendas, na captura**: a linha da captura do microfone não aloca por pedaço de 4 s; cada pedaço (1,5 MB) volta
   do trabalhador e é enchido de novo (`a_piece_is_filled_again_never_allocated`).
 - **Legendas, no trabalhador: aloca, sim.** A frase do commit f771d72 ("as legendas não alocam … nem por pedaço") foi
