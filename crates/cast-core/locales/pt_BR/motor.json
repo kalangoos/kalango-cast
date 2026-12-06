@@ -314,5 +314,8 @@
   "only Kalango Cast's own window can be allowed always": "só a própria janela do Kalango Cast pode ser permitida sempre",
   "on this system the program that started it may still change its memory (Yama ptrace_scope below 2), so it can be allowed only now": "neste sistema o programa que o iniciou ainda pode mudar a memória dele (Yama ptrace_scope abaixo de 2), então ele só pode ser permitido agora",
   "A caption has at most {n} characters": "Uma legenda tem no máximo {n} caracteres",
-  "The live is behind: this caption was left out": "A transmissão está atrasada: esta legenda ficou de fora"
+  "The live is behind: this caption was left out": "A transmissão está atrasada: esta legenda ficou de fora",
+  "This recording does not capture the microphone: what is said does not go out": "Esta gravação não capta o microfone: o que é dito não vai ao ar",
+  "The recording is paused: what is said does not go out": "A gravação está pausada: o que é dito não vai ao ar",
+  "Said before this stretch of the recording or before the live: it does not go out": "Dito antes deste trecho da gravação ou antes da transmissão: não vai ao ar"
 }

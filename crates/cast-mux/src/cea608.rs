@@ -277,6 +277,17 @@ impl Encoder {
         self.queue.extend(pairs.into_iter().map(|[a, b]| [parity(a), parity(b)]));
     }
 
+    /// Forgets what waits to go out, and erases what the screen shows or was being sent (a caption half sent included):
+    /// nothing said so far is read from here on.
+    pub fn clear(&mut self) {
+        let any = self.shown_ns.take().is_some() || !self.queue.is_empty();
+        self.queue.clear();
+        if any {
+            let code = |[a, b]: [u8; 2]| [parity(a), parity(b)];
+            self.queue.extend([code(EDM), code(EDM), code(ENM), code(ENM)]);
+        }
+    }
+
     /// Pairs waiting to go out.
     pub fn waiting(&self) -> usize {
         self.queue.len()
@@ -573,6 +584,34 @@ mod tests {
         assert_eq!(e.next(t + HOLD_NS / 2), None);
         let erase = e.next(t + HOLD_NS + 40_000_000).unwrap();
         assert_eq!([erase[0] & 0x7F, erase[1] & 0x7F], EDM);
+    }
+
+    /// Cleared while a caption is going out: none of its letters after that, and the screen erased; the next one whole.
+    #[test]
+    fn cleared_nothing_said_so_far_goes_out() {
+        let mut e = Encoder::default();
+        e.clear();
+        assert_eq!(e.waiting(), 0, "nothing was there: nothing to erase");
+        e.caption("dito antes da pausa", false);
+        let mut t = 0;
+        for _ in 0..12 {
+            t += 33_366_667;
+            assert!(e.next(t).is_some());
+        }
+        e.clear();
+        let mut rest = Vec::new();
+        while e.waiting() > 0 {
+            t += 33_366_667;
+            rest.extend(e.next(t).map(|[a, b]| [a & 0x7F, b & 0x7F]));
+        }
+        assert_eq!(rest, vec![EDM, EDM, ENM, ENM], "no letter of it");
+        e.caption("dito depois", false);
+        let mut pairs = Vec::new();
+        while e.waiting() > 0 {
+            t += 33_366_667;
+            pairs.extend(e.next(t));
+        }
+        assert_eq!(decode(&pairs)[0].concat().trim(), "dito depois");
     }
 
     #[test]

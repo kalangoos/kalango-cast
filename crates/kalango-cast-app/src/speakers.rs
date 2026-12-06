@@ -558,7 +558,9 @@ mod tests {
             .collect();
         names.sort();
         let mut gate = crate::captions::Gate::new().unwrap();
-        let (mut sums, mut times): (std::collections::BTreeMap<String, (usize, usize, usize, usize)>, Vec<f64>) = Default::default();
+        // per group: steps right, steps, dialogues with the voices counted right, dialogues
+        let mut sums = std::collections::BTreeMap::<String, (usize, usize, usize, usize)>::new();
+        let mut times: Vec<f64> = Vec::new();
         for name in &names {
             let b = std::fs::read(dir.join(format!("{name}.wav"))).unwrap();
             let mut i = 12;
@@ -566,7 +568,7 @@ mod tests {
             while i + 8 <= b.len() {
                 let n = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
                 if &b[i..i + 4] == b"data" {
-                    pcm = b[i + 8..i + 8 + n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                    pcm = b[i + 8..i + 8 + n].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
                     break;
                 }
                 i += 8 + n + (n & 1);
@@ -636,7 +638,7 @@ mod tests {
             search(0, &labels, &mut assign, n, &conf, &mut best);
             let found5 = (0..MAX_SPEAKERS).filter(|k| s.heard_ms(*k) >= ESTABLISHED_MS).count();
             eprintln!("{name}: {:.1}% of {total} steps, voices {} found {found5}", 100.0 * best as f64 / total.max(1) as f64, voices.len());
-            let group = name.rsplitn(2, '-').nth(1).unwrap_or(name).split('-').take(2).collect::<Vec<_>>().join("-");
+            let group = name.rsplit_once('-').map_or(name.as_str(), |x| x.0).split('-').take(2).collect::<Vec<_>>().join("-");
             let e = sums.entry(group).or_default();
             *e = (e.0 + best, e.1 + total, e.2 + usize::from(found5 == voices.len()), e.3 + 1);
         }

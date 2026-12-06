@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cast_core::clock::Spoken;
 use cast_core::i18n::n_;
 use cast_core::{tr, trf, Source};
 use serde_json::{json, Value};
@@ -820,7 +821,7 @@ pub trait Live: Send + Sync {
         Vec::new()
     }
     /// A caption for the live's captions track (CEA-608 in the video), at the bottom of the picture or at its top.
-    fn live_caption(&self, _text: &str, _top: bool) -> Result<(), String> {
+    fn live_caption(&self, _text: &str, _top: bool, _spoken: Spoken) -> Result<(), String> {
         Err(tr("The live is not on").into())
     }
     /// Captures again the sources the recording lost that are back now: what became of each.
@@ -832,8 +833,8 @@ pub trait Live: Send + Sync {
         Err(tr("This recording has no scenes").into())
     }
     /// The picture at `path` a layer on the air shows changed (see [`crate::scene::SceneCapture::refresh_picture`]):
-    /// how many pictures show it anew.
-    fn refresh_picture(&self, _path: &std::path::Path) -> Result<usize, String> {
+    /// how many pictures show it anew. `spoken`: it shows words, said then.
+    fn refresh_picture(&self, _path: &std::path::Path, _spoken: Option<Spoken>) -> Result<usize, String> {
         Ok(0)
     }
 }
@@ -886,8 +887,8 @@ impl Live for crate::recorder::View {
     fn live_status(&self) -> Vec<crate::live::DestStatus> {
         crate::recorder::View::live_status(self)
     }
-    fn live_caption(&self, text: &str, top: bool) -> Result<(), String> {
-        crate::recorder::View::live_caption(self, text, top)
+    fn live_caption(&self, text: &str, top: bool, spoken: Spoken) -> Result<(), String> {
+        crate::recorder::View::live_caption(self, text, top, spoken)
     }
     fn switch_scene(&self, index: usize, transition: crate::scene::Transition) -> Result<(), String> {
         crate::recorder::View::switch_scene(self, index, transition)
@@ -895,8 +896,8 @@ impl Live for crate::recorder::View {
     fn relink(&self) -> Result<Vec<crate::scene::Relinked>, String> {
         crate::recorder::View::relink(self)
     }
-    fn refresh_picture(&self, path: &std::path::Path) -> Result<usize, String> {
-        crate::recorder::View::refresh_picture(self, path)
+    fn refresh_picture(&self, path: &std::path::Path, spoken: Option<Spoken>) -> Result<usize, String> {
+        crate::recorder::View::refresh_picture(self, path, spoken)
     }
 }
 
@@ -3302,12 +3303,14 @@ impl Daemon {
         if paths.iter().any(|p| !p.is_absolute()) {
             return Err((-32602, tr("A picture's path must be absolute").into()));
         }
+        // when the words they show were said (none: they show no words); the recording shows them only if they may go out
+        let spoken: Option<Spoken> = param("spoken", params.get("spoken").unwrap_or(&Value::Null))?;
         let mut updated = 0;
         // which recording, with the lock; its pictures read again without it
         let live = self.running_now().ok();
         for p in &paths {
             if let Some(live) = &live {
-                updated += live.refresh_picture(p).map_err(app)?;
+                updated += live.refresh_picture(p, spoken).map_err(app)?;
             }
             if let Some(run) = lock(&self.core.previewing).as_ref() {
                 updated += run.run.refresh_picture(p).map_err(app)?;
@@ -4357,8 +4360,10 @@ impl Daemon {
                     return Err((-32602, trf("A caption has at most {n} characters", &[("n", MAX_LIVE_CAPTION.to_string())])));
                 }
                 let top = params.get("top").and_then(Value::as_bool).unwrap_or(false);
+                // when it was said: always (a caption of nobody knows when never goes out)
+                let spoken: Spoken = param("spoken", params.get("spoken").unwrap_or(&Value::Null))?;
                 let live = self.running_now()?;
-                live.live_caption(text, top).map_err(app)?;
+                live.live_caption(text, top, spoken).map_err(app)?;
                 Ok(json!({"sent": true}))
             }
             "live.status" => {
@@ -4972,8 +4977,10 @@ mod tests {
         switches: Arc<Mutex<Vec<(usize, crate::scene::Transition)>>>,
         /// The pictures shown anew.
         pictures: Arc<Mutex<Vec<PathBuf>>>,
-        /// The live captions sent (text, at the top).
-        captions: Arc<Mutex<Vec<(String, bool)>>>,
+        /// The live captions sent (text, at the top, when they were said).
+        captions: Arc<Mutex<Vec<(String, bool, Spoken)>>>,
+        /// When the words of the pictures shown anew were said.
+        pictures_spoken: Arc<Mutex<Vec<Option<Spoken>>>>,
     }
 
     impl Fake {
@@ -5037,8 +5044,9 @@ mod tests {
             self.switches.lock().unwrap().push((index, transition));
             Ok(())
         }
-        fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
+        fn refresh_picture(&self, path: &Path, spoken: Option<Spoken>) -> Result<usize, String> {
             self.pictures.lock().unwrap().push(path.to_path_buf());
+            self.pictures_spoken.lock().unwrap().push(spoken);
             Ok(1)
         }
         fn status(&self) -> Status {
@@ -5059,11 +5067,11 @@ mod tests {
             self.lives.lock().unwrap().extend(dests.into_iter().map(|d| (d.name, d.url, d.key)));
             Ok(())
         }
-        fn live_caption(&self, text: &str, top: bool) -> Result<(), String> {
+        fn live_caption(&self, text: &str, top: bool, spoken: Spoken) -> Result<(), String> {
             if !self.live_on.load(Ordering::SeqCst) {
                 return Err(tr("The live is not on").into());
             }
-            self.captions.lock().unwrap().push((text.to_string(), top));
+            self.captions.lock().unwrap().push((text.to_string(), top, spoken));
             Ok(())
         }
         fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
@@ -5211,20 +5219,29 @@ mod tests {
     fn only_the_app_puts_captions_on_the_live() {
         let d = Daemon::default().with_handler_secret(SECRET.into());
         let caption = |p: Value| call(&d, "live.caption", p);
-        assert_eq!(caption(json!({"text": "Olá", "secret": SECRET}))["error"]["message"], tr("No recording is running"));
+        let then = json!({"from_ns": 5, "to_ns": 9});
+        assert_eq!(caption(json!({"text": "Olá", "spoken": then, "secret": SECRET}))["error"]["message"], tr("No recording is running"));
         let fake = Fake::default();
-        let (captions, live_on) = (fake.captions.clone(), fake.live_on.clone());
+        let (captions, live_on, pictures) = (fake.captions.clone(), fake.live_on.clone(), fake.pictures_spoken.clone());
         let rec = Box::new(fake) as Box<dyn Running>;
         *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
         assert_eq!(caption(json!({"text": "Olá"}))["error"]["code"], NOT_HANDLER, "without the secret");
         assert_eq!(caption(json!({"text": "Olá", "secret": "outro"}))["error"]["code"], NOT_HANDLER);
-        assert_eq!(caption(json!({"text": "Olá", "secret": SECRET}))["error"]["message"], tr("The live is not on"));
+        assert_eq!(caption(json!({"text": "Olá", "spoken": then, "secret": SECRET}))["error"]["message"], tr("The live is not on"));
         live_on.store(true, Ordering::SeqCst);
-        assert_eq!(caption(json!({"text": "Que porra é essa?", "secret": SECRET}))["result"]["sent"], true);
-        assert_eq!(caption(json!({"text": "No topo", "top": true, "secret": SECRET}))["result"]["sent"], true);
-        assert_eq!(caption(json!({"text": "x".repeat(601), "secret": SECRET}))["error"]["code"], -32602);
-        assert_eq!(caption(json!({"secret": SECRET}))["error"]["code"], -32602);
-        assert_eq!(*captions.lock().unwrap(), vec![("Que porra é essa?".to_string(), false), ("No topo".to_string(), true)]);
+        assert_eq!(caption(json!({"text": "Olá", "secret": SECRET}))["error"]["code"], -32602, "said nobody knows when");
+        assert_eq!(caption(json!({"text": "Que porra é essa?", "spoken": then, "secret": SECRET}))["result"]["sent"], true);
+        assert_eq!(caption(json!({"text": "No topo", "top": true, "spoken": then, "secret": SECRET}))["result"]["sent"], true);
+        assert_eq!(caption(json!({"text": "x".repeat(601), "spoken": then, "secret": SECRET}))["error"]["code"], -32602);
+        assert_eq!(caption(json!({"spoken": then, "secret": SECRET}))["error"]["code"], -32602);
+        let at = Spoken { from_ns: 5, to_ns: 9 };
+        // the captions on the picture say when their words were said, too (none: they show no words)
+        for spoken in [then.clone(), Value::Null] {
+            assert_eq!(call(&d, "scene.picture", json!({"paths": ["/p/legenda.kci"], "spoken": spoken, "secret": SECRET}))["result"]["updated"], 1);
+        }
+        assert_eq!(call(&d, "scene.picture", json!({"paths": ["/p/legenda.kci"], "spoken": 5, "secret": SECRET}))["error"]["code"], -32602);
+        assert_eq!(*pictures.lock().unwrap(), vec![Some(at), None]);
+        assert_eq!(*captions.lock().unwrap(), vec![("Que porra é essa?".to_string(), false, at), ("No topo".to_string(), true, at)]);
     }
 
     /// Going live sends the screen off the computer: like resuming, only the handler (where the person approves), and

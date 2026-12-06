@@ -941,5 +941,6 @@
   "At most two lines in the layer's place in each format (at its top with “At the top”); what was said last stays.": "No máximo duas linhas no lugar da camada em cada formato (no topo com “No topo”); o que foi dito por último fica.",
   "Person {n}": "Pessoa {n}",
   "last 2 min · told from the voices on this computer, without a model: an estimate": "últimos 2 min · pelas vozes, neste computador, sem modelo: uma estimativa",
-  "With the captions on, the voices are told apart as people speak (Person 1, Person 2…): an estimate, on this computer.": "Com as legendas ligadas, as vozes são separadas enquanto as pessoas falam (Pessoa 1, Pessoa 2…): uma estimativa, neste computador."
+  "With the captions on, the voices are told apart as people speak (Person 1, Person 2…): an estimate, on this computer.": "Com as legendas ligadas, as vozes são separadas enquanto as pessoas falam (Pessoa 1, Pessoa 2…): uma estimativa, neste computador.",
+  "The microphone is off in the Studio: nothing said becomes a caption.": "O microfone está desligado no Estúdio: nada do que é dito vira legenda."
 }

@@ -5,7 +5,8 @@
 //! (a caption lasts as long as its piece, [`crate::captions::PIECE_S`]). Nothing is drawn or sent while nothing changes
 //! (one update for each line heard, at most one every [`MIN_GAP`]).
 //!
-//! What a picture shows: nothing while the captions are off; the line heard while it lasts; else nothing in a
+//! What a picture shows: nothing while the captions are off; the line heard while it lasts (in a recording's, only one
+//! that may go out: said in the stretch on the air, see `cast_engine::speech`); else nothing in a
 //! recording and a sample line in a preview (so the person sees where the captions go). A recording's pictures and a
 //! preview's are different files: the sample is never in a recording.
 //!
@@ -22,6 +23,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use cast_core::clock::Spoken;
 use cast_core::{tr, Format};
 use gtk::glib;
 
@@ -77,8 +79,9 @@ struct Picture {
     used: u64,
 }
 
-/// Who tells the engine that pictures changed (the app: `scene.picture` with its secret).
-type Notify = Rc<dyn Fn(Vec<PathBuf>)>;
+/// Who tells the engine that pictures changed (the app: `scene.picture` with its secret), and when the words they show
+/// were said (None: they show none).
+type Notify = Rc<dyn Fn(Vec<PathBuf>, Option<Spoken>)>;
 /// Who puts a style on every captions layer of the scenes (or says why not now).
 type Styler = Rc<dyn Fn(CaptionStyle) -> Result<(), String>>;
 
@@ -88,6 +91,8 @@ struct Burner {
     on: bool,
     /// The line heard, while it lasts.
     line: Option<String>,
+    /// When it was said, if it may go out to others (on a recording's picture); None: only the page shows it.
+    air: Option<Spoken>,
     clear: Option<glib::SourceId>,
     /// Word by word: how many of the line's words show, when the line was heard and when each word after them comes
     /// (from then), and the timer of the next one.
@@ -122,6 +127,8 @@ thread_local! {
 fn shown_for(b: &Burner, purpose: Purpose, style: CaptionStyle) -> Shown {
     match (&b.line, purpose) {
         _ if !b.on => Shown::Nothing,
+        // what may not go out is never in a recording
+        (Some(_), Purpose::Record) if b.air.is_none() => Shown::Nothing,
         (Some(t), _) if style == CaptionStyle::WordByWord => match b.words {
             0 => Shown::Nothing,
             n => Shown::Line(t.split_whitespace().take(n).collect::<Vec<_>>().join(" ")),
@@ -239,7 +246,7 @@ pub fn picture(spec: Spec) -> Result<PathBuf, String> {
 }
 
 /// The app's way to tell the engine (see [`Notify`]).
-pub fn set_notify(f: impl Fn(Vec<PathBuf>) + 'static) {
+pub fn set_notify(f: impl Fn(Vec<PathBuf>, Option<Spoken>) + 'static) {
     BURNER.with(|b| b.borrow_mut().notify = Some(Rc::new(f)));
 }
 
@@ -284,8 +291,9 @@ pub fn set_recording(recording: bool) {
 }
 
 /// A line was heard, in a piece in which the detector heard `speech` of a voice: shown now, for as long as its piece
-/// of speech lasted (word by word: each word at its share of `speech`, the line until a moment after its last word).
-pub fn heard(text: &str, speech: Duration) {
+/// of speech lasted (word by word: each word at its share of `speech`, the line until a moment after its last word). On a
+/// recording's picture only with `air`: when it was said, because it may go out.
+pub fn heard(text: &str, speech: Duration, air: Option<Spoken>) {
     let text = text.trim();
     if text.is_empty() {
         return;
@@ -302,6 +310,7 @@ pub fn heard(text: &str, speech: Duration) {
         b.words = already;
         b.since = Some(Instant::now());
         b.line = Some(text.to_string());
+        b.air = air;
         if let Some(t) = b.reveal.take() {
             t.remove();
         }
@@ -319,6 +328,7 @@ pub fn heard(text: &str, speech: Duration) {
                     t.remove();
                 }
                 b.line = None;
+                b.air = None;
                 b.words = 0;
             });
             changed();
@@ -349,9 +359,10 @@ fn reveal() {
     }
 }
 
-/// What a recording's captions in `style` show now (word by word: the words said so far), None when nothing.
+/// The line heard as captions in `style` show it now (word by word: the words said so far), None when nothing: the
+/// page's, whether or not it may go out.
 pub fn line_for(style: CaptionStyle) -> Option<String> {
-    BURNER.with(|b| match shown_for(&b.borrow(), Purpose::Record, style) {
+    BURNER.with(|b| match shown_for(&b.borrow(), Purpose::Preview, style) {
         Shown::Line(t) => Some(t),
         _ => None,
     })
@@ -427,28 +438,34 @@ fn flush() {
     for w in watchers {
         w();
     }
-    let (paths, notify) = BURNER.with(|b| {
+    // the pictures that show words go with when those were said, the others on their own (never held with them)
+    let (worded, clear, air, notify) = BURNER.with(|b| {
         let mut b = b.borrow_mut();
         b.last_flush = Some(Instant::now());
         let purpose = if b.recording { Purpose::Record } else { Purpose::Preview };
         let wants: Vec<Shown> = b.pictures.iter().map(|p| shown_for(&b, purpose, p.spec.style)).collect();
-        let mut paths = Vec::new();
+        let (mut worded, mut clear) = (Vec::new(), Vec::new());
         for (p, want) in b.pictures.iter_mut().zip(wants).filter(|(p, _)| p.spec.purpose == purpose && p.shown.is_some()) {
             if p.shown.as_ref() == Some(&want) {
                 continue;
             }
             match draw(&p.spec, &p.path, &want) {
                 Ok(()) => {
-                    p.shown = Some(want.clone());
-                    paths.push(p.path.clone());
+                    let words = purpose == Purpose::Record && matches!(want, Shown::Line(_));
+                    p.shown = Some(want);
+                    if words { &mut worded } else { &mut clear }.push(p.path.clone());
                 }
                 Err(e) => eprintln!("{}: {e}", tr("Live captions")),
             }
         }
-        (paths, b.notify.clone())
+        (worded, clear, b.air, b.notify.clone())
     });
-    if let (false, Some(n)) = (paths.is_empty(), notify) {
-        n(paths);
+    let Some(n) = notify else { return };
+    if !clear.is_empty() {
+        n(clear, None);
+    }
+    if !worded.is_empty() {
+        n(worded, air);
     }
 }
 
@@ -479,6 +496,8 @@ mod tests {
         assert_eq!(band(&prev), 255, "on, nobody speaks: the sample, in the preview");
         assert_eq!(band(&picture(spec(Purpose::Record)).unwrap()), 0, "never in a recording");
         BURNER.with(|b| b.borrow_mut().line = Some("e o borrow checker garante isso".into()));
+        assert_eq!(band(&picture(spec(Purpose::Record)).unwrap()), 0, "a line that may not go out (said in a pause): never in a recording");
+        BURNER.with(|b| b.borrow_mut().air = Some(Spoken { from_ns: 1, to_ns: 2 }));
         assert_eq!(band(&picture(spec(Purpose::Record)).unwrap()), 255, "the line heard, in the recording");
         // nothing is drawn while nothing changes
         let t = std::fs::metadata(&rec).unwrap().modified().unwrap();
@@ -513,15 +532,70 @@ mod tests {
         assert_eq!(shown_already(&p("bom dia"), &p("outra coisa")), 0);
     }
 
+    /// Heard, a line's words come out one after the other as time goes by, all of them by the end of the speech; a line that
+    /// goes on from it keeps the ones shown.
+    #[test]
+    fn the_words_of_a_line_come_out_as_time_goes_by() {
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            BURNER.with(|b| b.borrow_mut().on = true);
+            let shown = || line_for(CaptionStyle::WordByWord).map_or(0, |l| l.split(' ').count());
+            let run = |ms: u64| {
+                let end = Instant::now() + Duration::from_millis(ms);
+                while Instant::now() < end {
+                    while ctx.iteration(false) {}
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            heard("a casa da rua de cima", Duration::from_millis(1500), None);
+            assert_eq!(shown(), 1, "the first at once");
+            run(700);
+            let half = shown();
+            assert!((2..6).contains(&half), "some of them half way: {half}");
+            heard("a casa da rua de cima caiu ontem", Duration::from_millis(1500), None);
+            assert!(shown() > half, "it goes on from the words shown");
+            run(2000);
+            assert_eq!(line_for(CaptionStyle::WordByWord).as_deref(), Some("a casa da rua de cima caiu ontem"));
+        })
+        .unwrap();
+    }
+
     #[test]
     fn a_word_by_word_picture_shows_the_words_said_so_far() {
-        let mut b = Burner { on: true, line: Some("e o borrow checker".into()), words: 2, ..Burner::default() };
+        let air = Some(Spoken { from_ns: 1, to_ns: 2 });
+        let mut b = Burner { on: true, line: Some("e o borrow checker".into()), air, words: 2, ..Burner::default() };
         assert_eq!(shown_for(&b, Purpose::Record, CaptionStyle::WordByWord), Shown::Line("e o".into()));
         assert_eq!(shown_for(&b, Purpose::Record, CaptionStyle::Band), Shown::Line("e o borrow checker".into()), "the other styles: all of it");
         b.words = 0;
         assert_eq!(shown_for(&b, Purpose::Record, CaptionStyle::WordByWord), Shown::Nothing);
         b.on = false;
         assert_eq!(shown_for(&b, Purpose::Preview, CaptionStyle::Top), Shown::Nothing);
+    }
+
+    /// The pictures drawn again tell when their words were said; with words that may not go out, a recording's picture is
+    /// cleared (and says no words), while the page still shows the line.
+    #[test]
+    fn a_recordings_picture_says_when_its_words_were_said() {
+        let told: Rc<RefCell<Vec<Option<Spoken>>>> = Rc::default();
+        let path = picture(spec(Purpose::Record)).unwrap();
+        {
+            let told = told.clone();
+            set_notify(move |_, spoken| told.borrow_mut().push(spoken));
+        }
+        let at = Spoken { from_ns: 7, to_ns: 9 };
+        let say = |line: &str, air| {
+            BURNER.with(|b| {
+                let mut b = b.borrow_mut();
+                (b.on, b.recording, b.line, b.air) = (true, true, Some(line.into()), air);
+            });
+            flush();
+        };
+        say("dito no ar", Some(at));
+        assert_eq!((told.take(), band(&path)), (vec![Some(at)], 255));
+        say("dito na pausa", None);
+        assert_eq!((told.take(), band(&path)), (vec![None], 0));
+        assert_eq!(line_for(CaptionStyle::Band).as_deref(), Some("dito na pausa"), "the page's own");
+        let _ = std::fs::remove_dir_all(dir());
     }
 
     /// The page's pick goes to every captions layer through the app's styler, or says why not (scenes on the air).

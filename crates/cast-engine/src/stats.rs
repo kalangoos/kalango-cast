@@ -136,6 +136,9 @@ pub struct Status {
     /// Whether this recording captures the computer's sound and the microphone (asked for, and the capture started).
     pub captures_desktop: bool,
     pub captures_mic: bool,
+    /// Since when (CLOCK_MONOTONIC ns) what is said may go out in captions on the picture and on the live; 0: nothing
+    /// may now (paused, the microphone not captured).
+    pub speech_since_ns: u64,
     pub audio_packets: u64,
     pub audio_corrections: u64,
     pub encode_ms_avg: f64,

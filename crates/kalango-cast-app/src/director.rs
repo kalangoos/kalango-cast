@@ -1119,7 +1119,7 @@ pub fn page() -> gtk::Box {
     {
         let (cap_state, cap_title, cap_line, alive) = (cap_state.clone(), cap_title.clone(), cap_line.clone(), alive.clone());
         let (who_rows, who_note, who_foot) = (who_rows.clone(), who_note.clone(), who_foot.clone());
-        let people: Rc<RefCell<Vec<(usize, Rc<RefCell<Vec<(f64, f64)>>>, gtk::DrawingArea)>>> = Rc::default();
+        let people: RefCell<Vec<(usize, Turns, gtk::DrawingArea)>> = RefCell::default();
         glib::timeout_add_seconds_local(1, move || {
             if alive.upgrade().is_none() {
                 return glib::ControlFlow::Break;
@@ -1173,12 +1173,15 @@ pub fn page() -> gtk::Box {
     root
 }
 
+/// A person's turns, as seconds before now (from, to).
+type Turns = Rc<RefCell<Vec<(f64, f64)>>>;
+
 /// The window "Who is speaking" shows (s).
 const WHO_WINDOW_S: f64 = 120.0;
 
 /// A person's row in "Who is speaking": their mark and name, and their turns over the last [`WHO_WINDOW_S`] (seconds
 /// before now: from, to) drawn in their colour (the theme's, by the row's class).
-fn person_row(n: usize, turns: Rc<RefCell<Vec<(f64, f64)>>>) -> (gtk::Box, gtk::DrawingArea) {
+fn person_row(n: usize, turns: Turns) -> (gtk::Box, gtk::DrawingArea) {
     let row = hbox(10);
     let kind = format!("spk-{}", (n - 1) % 4);
     let dot = label(&n.to_string(), &["t11", "semibold", "spk-dot", &kind]);

@@ -13,6 +13,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use cast_core::clock::Spoken;
 use cast_core::{tr, trf};
 use serde_json::{json, Value};
 
@@ -1350,21 +1351,21 @@ fn delay_note() -> String {
 }
 
 /// Who sends a caption to the live's captions track (the app: `live.caption` with its secret).
-type LiveSender = std::rc::Rc<dyn Fn(String, bool)>;
+type LiveSender = std::rc::Rc<dyn Fn(String, bool, Spoken)>;
 
 thread_local! {
     static LIVE_SENDER: std::cell::RefCell<Option<LiveSender>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Each piece's caption goes to `f` too while "Separate track on the live" is on (it sends it to the live, when one is
-/// on), with whether it goes at the top.
-pub fn set_live_sender(f: impl Fn(String, bool) + 'static) {
+/// on), with whether it goes at the top and when it was said.
+pub fn set_live_sender(f: impl Fn(String, bool, Spoken) + 'static) {
     LIVE_SENDER.with(|s| *s.borrow_mut() = Some(std::rc::Rc::new(f)));
 }
 
-fn to_live(text: &str, top: bool) {
+fn to_live(text: &str, top: bool, spoken: Spoken) {
     if let Some(f) = LIVE_SENDER.with(|s| s.borrow().clone()) {
-        f(text.to_string(), top);
+        f(text.to_string(), top, spoken);
     }
 }
 
@@ -1677,8 +1678,11 @@ pub enum Window {
     Piece(Vec<f32>, Option<u64>),
     /// An early look at the last [`PIECE_S`] seconds, taken between two pieces ([`early_every`]): its text only puts
     /// what was just said on screen and in the video sooner (never written down: the piece that holds it is).
-    Early(Vec<f32>),
+    Early(Vec<f32>, Option<u64>),
 }
+
+/// Two pieces further apart than this have a hole between them.
+const HOLE_NS: u64 = 50_000_000;
 
 /// How many windows may wait for the worker: a piece always finds room behind an early look (an early look is only
 /// taken when none waits).
@@ -1713,7 +1717,6 @@ static MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// translation or the speaker turns. The one gate of the whole pipeline ([`PieceSink`]): the samples that come while
 /// muted are silence to it, from the very next buffer; what was said before stays in its piece. Whoever mutes the
 /// recording's microphone calls this too.
-#[allow(dead_code, reason = "the studio's mute calls it (the branch that adds that control)")]
 pub fn set_muted(muted: bool) {
     MUTED.store(muted, std::sync::atomic::Ordering::Release);
 }
@@ -1740,10 +1743,14 @@ impl PieceSink {
         let want = RATE * CHANNELS * PIECE_S;
         let Ok(mut w) = self.back.try_recv() else { return };
         w.clear();
-        let from_prev = self.prev.len().saturating_sub(want - n.min(want));
+        // the end of the piece before only when this one goes on from it (a hole in the sound would date it wrong, and
+        // what may go out is told by when it was said)
+        let follows = matches!((self.prev_start_ns, self.start_ns), (Some(p), Some(s)) if s.abs_diff(p + length_ns(self.prev.len())) < HOLE_NS);
+        let from_prev = if follows { self.prev.len().saturating_sub(want - n.min(want)) } else { self.prev.len() };
         w.extend_from_slice(&self.prev[from_prev..]);
         w.extend_from_slice(&self.buf[..n]);
-        let _ = self.tx.try_send(Window::Early(w));
+        let start_ns = self.start_ns.map(|s| s.saturating_sub(length_ns(self.prev.len() - from_prev)));
+        let _ = self.tx.try_send(Window::Early(w, start_ns));
     }
 }
 
@@ -1782,7 +1789,7 @@ impl cast_capture::audio::AudioSink for PieceSink {
                 Ok(()) => self.back.try_recv().unwrap_or_else(|_| Vec::with_capacity(want)),
                 // the worker is still busy: this piece is dropped and its buffer filled again
                 Err(e) => match e.into_inner() {
-                    Window::Piece(b, _) | Window::Early(b) => b,
+                    Window::Piece(b, _) | Window::Early(b, _) => b,
                 },
             };
             self.buf.clear();
@@ -1825,6 +1832,9 @@ pub struct Look {
     /// … and its media seconds at `until_ns` (or at `at_ns`).
     pub media_s: f64,
     pub at_ns: u64,
+    /// Since when what is said may go out in captions on the picture and on the live (the engine's word: in this
+    /// stretch, and since the live began); None: nothing may now.
+    pub air_since_ns: Option<u64>,
 }
 
 /// [`recording_now`] from a `record.status` answer: the stretch it records (or, paused, the one before the pause),
@@ -1835,6 +1845,10 @@ pub fn recording_of(v: &Value, at_ns: u64) -> Option<Look> {
     let media = |v: &Value| v.as_f64().filter(|d| d.is_finite() && *d >= 0.0);
     let path = |v: &Value| v.as_str().filter(|p| !p.is_empty()).map(PathBuf::from);
     if v["recording"] == json!(true) {
+        // a recording that does not capture the microphone has nothing of what is said in it
+        if v["captures_mic"] == json!(false) {
+            return None;
+        }
         let paused = v["paused"] == json!(true);
         return Some(Look {
             path: path(&v["path"])?,
@@ -1843,6 +1857,7 @@ pub fn recording_of(v: &Value, at_ns: u64) -> Option<Look> {
             until_ns: if paused { Some(num(&v["paused_since_ns"])?) } else { None },
             media_s: media(&v["duration_s"])?,
             at_ns,
+            air_since_ns: if paused { None } else { num(&v["speech_since_ns"]) },
         });
     }
     let last = &v["last"];
@@ -1853,6 +1868,7 @@ pub fn recording_of(v: &Value, at_ns: u64) -> Option<Look> {
         until_ns: Some(num(&last["until_ns"])?),
         media_s: media(&last["media_s"])?,
         at_ns,
+        air_since_ns: None,
     })
 }
 
@@ -1888,6 +1904,16 @@ pub struct Kept {
     pub path: PathBuf,
     pub at_s: f64,
     pub len_s: f64,
+    /// When it was said.
+    pub spoken: Spoken,
+}
+
+/// When what `kept` holds was said, if it may go out `now` (the captions on the picture and on the live): still in the
+/// stretch being recorded, since the live began — a caption comes seconds after its words, and what was on the air then
+/// may be over. The engine asks again, at the moment it goes out (`cast_engine::speech`).
+fn airable(now: Option<&Look>, kept: &Kept) -> Option<Spoken> {
+    let l = now.filter(|l| l.path == kept.path && identity(&l.path, l.origin_ns) == kept.id)?;
+    (l.until_ns.is_none() && l.air_since_ns.is_some_and(|s| kept.spoken.from_ns >= s)).then_some(kept.spoken)
 }
 
 /// The samples of `piece` (48 kHz stereo) that `keep` keeps, in whole groups of 3 frames (what goes down to 16 kHz).
@@ -1908,7 +1934,14 @@ fn length_ns(samples: usize) -> u64 {
 fn to_hear(piece: &[f32], start_ns: Option<u64>, look: Option<Look>) -> (&[f32], Option<Kept>) {
     let Some((look, keep)) = look.and_then(|l| place(&l, start_ns, length_ns(piece.len())).map(|k| (l, k))) else { return (piece, None) };
     let part = &piece[kept_samples(piece, &keep)];
-    let kept = Kept { id: identity(&look.path, look.origin_ns), path: look.path, at_s: keep.at_s, len_s: length_ns(part.len()) as f64 / 1e9 };
+    let from_ns = start_ns.unwrap_or(0) + keep.skip_ns;
+    let kept = Kept {
+        id: identity(&look.path, look.origin_ns),
+        path: look.path,
+        at_s: keep.at_s,
+        len_s: length_ns(part.len()) as f64 / 1e9,
+        spoken: Spoken { from_ns, to_ns: from_ns + keep.keep_ns },
+    };
     (part, Some(kept))
 }
 
@@ -2085,6 +2118,14 @@ struct Heard {
     /// Who spoke when in it ([`crate::speakers`]), and how much speech each voice of the session has had (ms).
     turns: Vec<SpeakerTurn>,
     voices: [u32; crate::speakers::MAX_SPEAKERS],
+    /// When it was said, if it may go out to others ([`airable`]): on the recording's picture, and on the live.
+    air: Option<Spoken>,
+}
+
+/// When the caption `h` goes to the live's captions track (`ticked`: the person wants it there), when it was said: only a
+/// piece's, kept in the recording running, that may go out.
+fn to_the_live(h: &Heard, ticked: bool) -> Option<Spoken> {
+    h.air.filter(|_| ticked && !h.early && h.kept.is_some() && h.text.is_some())
 }
 
 /// The languages the captions tell apart, in the order of [`language_scores`].
@@ -2848,6 +2889,13 @@ pub fn speakers_now(window_s: f64) -> Vec<(usize, Vec<(f64, f64)>)> {
     })
 }
 
+/// The captions hear the microphone only while the Studio's switch has it on (the Audio page's M is the same switch): now,
+/// and from each change of it.
+fn follow_mic(mic: &gtk::Switch) {
+    set_muted(!mic.is_active());
+    mic.connect_active_notify(|m| set_muted(!m.is_active()));
+}
+
 /// What a style's card says of it.
 fn style_tip(style: crate::scenes::CaptionStyle) -> &'static str {
     use crate::scenes::CaptionStyle;
@@ -2889,8 +2937,9 @@ fn show_on_picture(caption: &gtk::Label, style: crate::scenes::CaptionStyle, lin
     }
 }
 
-/// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on), shows and writes.
-pub fn page() -> gtk::Box {
+/// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on, and while `mic`, the Studio's
+/// switch, has it on), shows and writes.
+pub fn page(mic: &gtk::Switch) -> gtk::Box {
     use gtk::glib;
     use gtk::prelude::*;
     use std::cell::{Cell, RefCell};
@@ -2899,6 +2948,7 @@ pub fn page() -> gtk::Box {
     use crate::scenes::CaptionStyle;
     use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
+    follow_mic(mic);
     let root = vbox(0);
     root.add_css_class("after-page");
     let head = hbox(8);
@@ -3410,6 +3460,10 @@ pub fn page() -> gtk::Box {
     note.set_hexpand(true);
     note.set_margin_top(8);
     right.append(&note);
+    // why nothing comes while the Studio's microphone is off
+    let mic_note = crate::ui::widgets::wrapping(tr("The microphone is off in the Studio: nothing said becomes a caption."), &["t11", "muted"]);
+    mic.bind_property("active", &mic_note, "visible").sync_create().invert_boolean().build();
+    right.append(&mic_note);
     main.append(&right);
     root.append(&main);
     crate::ui::widgets::reflow(&main, 1300, vec![(right.clone().upcast(), 420)]);
@@ -3491,9 +3545,9 @@ pub fn page() -> gtk::Box {
                 while let Ok(mut window) = piece_rx.recv_blocking() {
                     // an early look with something behind it (a piece, or a newer look) gives way: a piece never waits
                     // for a look, and the newest look wins
-                    while matches!(window, Window::Early(_)) {
+                    while matches!(window, Window::Early(..)) {
                         let Ok(next) = piece_rx.try_recv() else { break };
-                        if let Window::Early(stale) = std::mem::replace(&mut window, next) {
+                        if let Window::Early(stale, _) = std::mem::replace(&mut window, next) {
                             let _ = back_tx.try_send(stale);
                         }
                     }
@@ -3502,12 +3556,15 @@ pub fn page() -> gtk::Box {
                         // an early look: what was just said goes on screen sooner (never while resting, nor when the
                         // model is not quick any more); only speech the gate hears, and only what would stand as a
                         // piece's caption (the same rules: never a made-up or unsure answer)
-                        Window::Early(look) => {
+                        Window::Early(look, start_ns) => {
                             if !rest.resting() && early_every() > 0 {
-                                let hearing = gate.hear(&look);
+                                // (cut to the recording as a piece is: what was said in a pause or before it never shows there)
+                                let (part, kept) = to_hear(&look, start_ns, recording_now());
+                                let hearing = gate.hear(part);
                                 if hearing.is_speech() {
-                                    if let Ok((Some(text), took, _)) = caption_of(&look, hearing, &lang, |p| transcribe(&bin, p, &lang)) {
-                                        let h = Heard { early: true, text: Some(text), took, speech_ms: hearing.voice_ms, ..Heard::default() };
+                                    if let Ok((Some(text), took, _)) = caption_of(part, hearing, &lang, |p| transcribe(&bin, p, &lang)) {
+                                        let air = kept.as_ref().and_then(|k| airable(recording_now().as_ref(), k));
+                                        let h = Heard { early: true, text: Some(text), took, speech_ms: hearing.voice_ms, air, ..Heard::default() };
                                         if heard_tx.send_blocking(h).is_err() {
                                             return;
                                         }
@@ -3547,6 +3604,8 @@ pub fn page() -> gtk::Box {
                     heard.turns = turns;
                     heard.voices = std::array::from_fn(|k| speakers.heard_ms(k));
                     heard.switching = switching.see(heard.answered_in, &lang);
+                    // whether it may go out, asked now (the model took its time: the recording may be paused since)
+                    heard.air = heard.kept.as_ref().filter(|_| heard.text.is_some()).and_then(|k| airable(recording_now().as_ref(), k));
                     rest.heard(&heard);
                     // its translations, when languages are picked (never an early look's: only a piece's caption)
                     if let Some(text) = heard.text.clone() {
@@ -3626,20 +3685,22 @@ pub fn page() -> gtk::Box {
                     let speech = Duration::from_millis(u64::from(h.speech_ms));
                     if h.early {
                         if let Some(t) = &h.text {
-                            crate::caption_layer::heard(t, speech);
+                            crate::caption_layer::heard(t, speech, h.air);
                         }
                         continue;
                     }
                     if let (Some(t), Some(k)) = (&h.text, &h.kept) {
                         tell(&k.id, &k.path, k.at_s, t);
                     }
+                    let live = to_the_live(&h, live_check.is_active());
                     if let Some(t) = h.text {
-                        // burned into the video where a scene has a captions layer (the page's picture follows it)
-                        crate::caption_layer::heard(&t, speech);
+                        // burned into the video where a scene has a captions layer, when it may go out (the page's
+                        // picture shows it either way)
+                        crate::caption_layer::heard(&t, speech, h.air);
                         track_last.set_label(&t);
                         // and in the live's captions track, while a live is on
-                        if live_check.is_active() {
-                            to_live(&t, crate::caption_layer::style() == crate::scenes::CaptionStyle::Top);
+                        if let Some(spoken) = live {
+                            to_live(&t, crate::caption_layer::style() == crate::scenes::CaptionStyle::Top, spoken);
                         }
                         // as drawn: "01:12:31 · Pessoa 1" over the line (the voice that spoke most of it)
                         let who = heard_voices(&h.turns, &h.voices);
@@ -3689,6 +3750,22 @@ mod tests {
     }
 
     /// What the detector hears in a piece.
+    /// A moment in the tests' recordings.
+    const THEN: Spoken = Spoken { from_ns: 1, to_ns: 2 };
+
+    /// A sink no page mutes (the real one's mute is the whole app's: a page test must not silence these).
+    fn sink(tx: async_channel::Sender<Window>, back: std::sync::mpsc::Receiver<Vec<f32>>) -> PieceSink {
+        static HEARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let mut s = PieceSink::new(tx, back);
+        s.muted = &HEARD;
+        s
+    }
+
+    /// The Studio's microphone switch, on.
+    fn mic_on() -> gtk::Switch {
+        gtk::Switch::builder().active(true).build()
+    }
+
     fn hears(pcm: &[f32]) -> Hearing {
         Gate::new().unwrap().hear(pcm)
     }
@@ -4389,7 +4466,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let rec = dir.join("aula.mp4");
         std::fs::write(&rec, b"").unwrap();
-        let kept = Kept { id: "7-42".into(), path: rec.clone(), at_s: 12.0, len_s: 4.0 };
+        let kept = Kept { id: "7-42".into(), path: rec.clone(), at_s: 12.0, len_s: 4.0, spoken: THEN };
         let job = |text: &str| TranslateJob { text: text.into(), to: vec!["en".into(), "fr".into()], kept: Some(kept.clone()) };
         let answer = |t: &str, to: &[String]| -> Result<Translated, String> {
             Ok((to.iter().map(|l| (l.clone(), format!("{l}: {t}"))).collect(), Duration::from_millis(300)))
@@ -4552,7 +4629,7 @@ mod tests {
             let bin = agent("com", ",\"transcrever_idiomas\":[\"pt\",\"en\",\"es\"]");
             // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
             unsafe { std::env::set_var("KALANGO_AGENTE", &bin) };
-            let page = super::page();
+            let page = super::page(&mic_on());
             spin(1.5);
             let es = find(page.upcast_ref(), "es").expect("the Español button");
             let pt = find(page.upcast_ref(), "pt").expect("the Português button");
@@ -4647,7 +4724,7 @@ mod tests {
             cast_core::fork::write_program(&hangs, "#!/bin/sh\n# kalango-agente:comando:capacidades\nsleep 30\n").unwrap();
             // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
             unsafe { std::env::set_var("KALANGO_AGENTE", &hangs) };
-            let page = super::page();
+            let page = super::page(&mic_on());
             let es = find(page.upcast_ref(), "es").expect("the Español button");
             assert!(!es.is_sensitive(), "off at once");
             spin(2.0);
@@ -4657,7 +4734,7 @@ mod tests {
             let updated = agent("atualizado", ",\"transcrever_idiomas\":[\"pt\",\"en\"]");
             // SAFETY: as above
             unsafe { std::env::set_var("KALANGO_AGENTE", &updated) };
-            let page = super::page();
+            let page = super::page(&mic_on());
             spin(1.5);
             let es = find(page.upcast_ref(), "es").expect("the Español button");
             assert!(!es.is_sensitive(), "off: it does not say Spanish");
@@ -4687,7 +4764,7 @@ mod tests {
                 let bin = agent(name, languages);
                 // SAFETY: the page tests run one at a time on the GTK thread, and set the variable before the page reads it
                 unsafe { std::env::set_var("KALANGO_AGENTE", &bin) };
-                let page = super::page();
+                let page = super::page(&mic_on());
                 spin(2.0);
                 let es = find(page.upcast_ref(), "es").expect("the Español button");
                 assert_eq!(es.is_sensitive(), on, "{name}");
@@ -6100,7 +6177,15 @@ mod tests {
     /// the look, `at` s).
     fn look(since: f64, until: Option<f64>, media: f64, at: f64) -> Look {
         let ns = |t: f64| (t * S as f64) as u64;
-        Look { path: PathBuf::from("/v/a.mp4"), origin_ns: ns(1.0), since_ns: ns(since), until_ns: until.map(ns), media_s: media, at_ns: ns(at) }
+        Look {
+            path: PathBuf::from("/v/a.mp4"),
+            origin_ns: ns(1.0),
+            since_ns: ns(since),
+            until_ns: until.map(ns),
+            media_s: media,
+            at_ns: ns(at),
+            air_since_ns: None,
+        }
     }
 
     /// What of a piece goes in the recording: all of it when the recording ran through it; the part after the start
@@ -6141,7 +6226,7 @@ mod tests {
         let rec = dir.join("p.mp4");
         std::fs::write(&rec, b"rec").unwrap();
         CUES.lock().unwrap().clear();
-        let kept = Kept { id: identity(&rec, 5), path: rec.clone(), at_s: 22.0, len_s: 2.5 };
+        let kept = Kept { id: identity(&rec, 5), path: rec.clone(), at_s: 22.0, len_s: 2.5, spoken: THEN };
         let h =
             process_piece(&piece[..RATE * CHANNELS * 5 / 2], SURE, Some(kept), "pt", |_| Ok((Some("até logo".into()), Duration::ZERO, None)), true)
                 .unwrap();
@@ -6159,7 +6244,7 @@ mod tests {
         let (tx, rx) = async_channel::bounded(1);
         let (_back_tx, back) = std::sync::mpsc::sync_channel(2);
         static NEVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let mut s = PieceSink::new(tx, back);
+        let mut s = sink(tx, back);
         s.every = &NEVER;
         for k in 0..125 {
             s.samples(0, &[0.1; 960 * 2], 960, 1_000_000_000 + k * 20_000_000);
@@ -6169,7 +6254,7 @@ mod tests {
         assert_eq!((piece.len(), start), (125 * 960 * 2, Some(1_000_000_000)), "2,5 s, from its first sample");
         let (tx, rx) = async_channel::bounded(1);
         let (_back_tx, back) = std::sync::mpsc::sync_channel(2);
-        let mut s = PieceSink::new(tx, back);
+        let mut s = sink(tx, back);
         s.every = &NEVER;
         for k in 0..20 {
             s.samples(0, &[0.1; 960 * 2], 960, 1_000_000_000 + k * 20_000_000);
@@ -6187,7 +6272,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let say = |rec: &Path| {
-            let kept = Kept { id: identity(rec, S), path: rec.to_path_buf(), at_s: 3.0, len_s: 4.0 };
+            let kept = Kept { id: identity(rec, S), path: rec.to_path_buf(), at_s: 3.0, len_s: 4.0, spoken: THEN };
             CUES.lock().unwrap().clear();
             process_piece(&speech(), SAID_WORD, Some(kept), "pt", |_| Ok((Some("olá".into()), Duration::ZERO, None)), true).unwrap()
         };
@@ -6242,7 +6327,8 @@ mod tests {
     #[test]
     fn what_is_said_in_a_pause_or_after_the_stop_is_never_kept() {
         let v = json!({"recording": true, "paused": false, "path": "/v/a.mp4", "duration_s": 12.0, "running_since_ns": 5, "stretch_since_ns": 5, "origin_ns": 3});
-        let running = Look { path: PathBuf::from("/v/a.mp4"), origin_ns: 3, since_ns: 5, until_ns: None, media_s: 12.0, at_ns: 9 };
+        let running =
+            Look { path: PathBuf::from("/v/a.mp4"), origin_ns: 3, since_ns: 5, until_ns: None, media_s: 12.0, at_ns: 9, air_since_ns: None };
         assert_eq!(recording_of(&v, 9), Some(running.clone()));
         let mut paused = v.clone();
         paused["paused"] = json!(true);
@@ -6298,7 +6384,8 @@ mod tests {
         let origin = std::cell::Cell::new(S);
         let say = |t: &str, at: f64| {
             let (o, start) = (origin.get(), origin.get() + (at * S as f64) as u64);
-            let l = Look { path: rec.clone(), origin_ns: o, since_ns: o, until_ns: None, media_s: at + 4.0, at_ns: start + 4 * S };
+            let l =
+                Look { path: rec.clone(), origin_ns: o, since_ns: o, until_ns: None, media_s: at + 4.0, at_ns: start + 4 * S, air_since_ns: None };
             let piece = speech();
             let (part, kept) = to_hear(&piece, Some(start), Some(l));
             process_piece(part, SAID_WORD, kept, "pt", |_| Ok((Some(t.to_string()), Duration::ZERO, None)), true).unwrap()
@@ -6399,7 +6486,7 @@ mod tests {
         static NEVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (tx, rx) = async_channel::bounded(WINDOWS_WAITING);
         let (back_tx, back) = std::sync::mpsc::sync_channel(WINDOWS_WAITING + 2);
-        let mut s = PieceSink::new(tx, back);
+        let mut s = sink(tx, back);
         s.every = &NEVER;
         let chunk = vec![0.1f32; 960 * 2];
         let mut pieces = 0;
@@ -6414,7 +6501,7 @@ mod tests {
                         pieces += 1;
                         back_tx.try_send(p).unwrap();
                     }
-                    Ok(Window::Early(p)) => back_tx.try_send(p).unwrap(),
+                    Ok(Window::Early(p, _)) => back_tx.try_send(p).unwrap(),
                     Err(_) => {}
                 }
             }
@@ -6456,7 +6543,7 @@ mod tests {
         for _ in 0..WINDOWS_WAITING + 2 {
             back_tx.try_send(Vec::with_capacity(RATE * CHANNELS * PIECE_S)).unwrap();
         }
-        let mut s = PieceSink::new(tx, back);
+        let mut s = sink(tx, back);
         s.every = &EVERY_SECOND;
         // the sample at time t (s) carries t, so a window says what it holds
         let mut k = 0u64;
@@ -6471,7 +6558,7 @@ mod tests {
                 while let Ok(w) = rx.try_recv() {
                     let (early, b) = match w {
                         Window::Piece(b, _) => (false, b),
-                        Window::Early(b) => (true, b),
+                        Window::Early(b, _) => (true, b),
                     };
                     out.push((early, b.len(), b[0], b[b.len() - 1]));
                     back_tx.try_send(b).unwrap();
@@ -6494,7 +6581,7 @@ mod tests {
         // a piece waiting: no look is taken, and the piece is not held for one
         let mut waiting = Vec::new();
         let (tx2, rx2) = async_channel::bounded(WINDOWS_WAITING);
-        let mut busy = PieceSink::new(tx2, std::sync::mpsc::sync_channel(1).1);
+        let mut busy = sink(tx2, std::sync::mpsc::sync_channel(1).1);
         busy.every = &EVERY_SECOND;
         let chunk = vec![0.1f32; 960 * 2];
         for k in 0..(8 * 50) {
@@ -6514,6 +6601,137 @@ mod tests {
         assert_eq!(more.iter().filter(|w| !w.0).count(), 3);
     }
 
+    /// The capture's sink reads the app's mute, the Studio gives the page its own microphone switch, and the page follows
+    /// it (what it does then: [`the_captions_follow_the_studios_microphone`]).
+    #[test]
+    fn the_page_is_wired_to_the_studios_microphone() {
+        assert!(std::ptr::eq(PieceSink::new(async_channel::bounded(1).0, std::sync::mpsc::sync_channel(1).1).muted, &MUTED));
+        assert!(include_str!("studio.rs").contains("crate::captions::page(&mic_switch)"));
+        let code = include_str!("captions.rs").split("mod tests {").next().unwrap();
+        assert!(code.split("pub fn page(mic: &gtk::Switch)").nth(1).unwrap().contains("    follow_mic(mic);\n"));
+    }
+
+    /// The captions hear the microphone only while the Studio's switch has it on: when the page is made (the app
+    /// starting), at each change, and from the Audio page's M (the same switch).
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_captions_follow_the_studios_microphone() {
+        use gtk::prelude::*;
+        use std::sync::atomic::Ordering;
+        crate::gtk_thread::on_gtk(|| {
+            let muted = || MUTED.load(Ordering::Acquire);
+            let mic = gtk::Switch::new();
+            let page = page(&mic);
+            assert!(muted(), "off when the app starts");
+            mic.set_active(true);
+            assert!(!muted());
+            let audio = crate::audio::page(gtk::Switch::new(), mic.clone(), gtk::CheckButton::new(), gtk::Label::new(None));
+            let mut todo: Vec<gtk::Widget> = vec![audio.upcast()];
+            let mut m = None;
+            while let (None, false) = (&m, todo.is_empty()) {
+                let w = todo.remove(0);
+                m = w.downcast_ref::<gtk::ToggleButton>().filter(|b| b.label().as_deref() == Some("M")).cloned();
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    c = x.next_sibling();
+                    todo.push(x);
+                }
+            }
+            let m = m.expect("the microphone's M (the first strip's)");
+            m.set_active(true);
+            assert!(muted() && !mic.is_active(), "the Audio page's M");
+            m.set_active(false);
+            assert!(!muted());
+            drop(page);
+        });
+    }
+
+    /// What may go out of what was said (the captions on the picture, the live's track): words of this very recording,
+    /// said since it runs without a pause and since the live began — never in a pause (then resumed), before a pause but
+    /// written after it, just before going live, in a recording without the microphone, or while the engine does not say.
+    #[test]
+    fn only_what_was_said_on_the_air_goes_out() {
+        let rec = std::env::temp_dir().join(format!("kalango-cast-no-ar-{}.mp4", std::process::id()));
+        std::fs::write(&rec, b"").unwrap();
+        let status = |more: Value| {
+            let mut v = json!({"recording": true, "paused": false, "path": rec, "origin_ns": S, "running_since_ns": S, "speech_since_ns": S, "duration_s": 60.0, "captures_mic": true});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v
+        };
+        // a piece of 4 s that began at `t` (s), heard when the recording looked so, its caption ready when it looks so
+        let piece = vec![0.0f32; RATE * CHANNELS * PIECE_S];
+        let goes = |t: u64, heard: &Value, ready: &Value, at: u64| {
+            let (part, kept) = to_hear(&piece, Some(t * S), recording_of(heard, (t + 4) * S));
+            let air = kept.as_ref().and_then(|k| airable(recording_of(ready, at * S).as_ref(), k));
+            let h = Heard { text: Some("palavras".into()), air, kept, ..Heard::default() };
+            assert!(to_the_live(&h, false).is_none(), "not ticked");
+            assert!(
+                to_the_live(&Heard { early: true, ..Heard { air, kept: h.kept.clone(), text: h.text.clone(), ..Heard::default() } }, true).is_none()
+            );
+            to_the_live(&h, true).map(|s| (s.from_ns as f64 / 1e9, part.len() / RATE / CHANNELS))
+        };
+        let on = status(json!({}));
+        assert_eq!(goes(10, &on, &on, 15), Some((10.0, 4)));
+        // spoken in a pause (10 to 20 s), then resumed
+        let paused = status(json!({"paused": true, "running_since_ns": 0, "stretch_since_ns": S, "paused_since_ns": 10 * S, "speech_since_ns": 0}));
+        let resumed = status(json!({"running_since_ns": 20 * S, "speech_since_ns": 20 * S}));
+        assert_eq!(goes(12, &paused, &paused, 17), None, "in the pause");
+        assert_eq!(goes(12, &paused, &resumed, 21), None, "in the pause, ready after it");
+        assert_eq!(goes(12, &resumed, &resumed, 21), None);
+        assert_eq!(goes(18, &resumed, &resumed, 23), Some((20.0, 2)), "only its part since it resumed (what the model heard)");
+        // said before the pause, transcribed after it
+        assert_eq!(goes(5, &on, &paused, 11), None, "paused since");
+        assert_eq!(goes(5, &on, &resumed, 21), None, "a late transcription");
+        // just before going live (at 30 s)
+        let live = status(json!({"speech_since_ns": 30 * S}));
+        assert_eq!(goes(25, &on, &live, 31), None);
+        assert_eq!(goes(28, &live, &live, 33), None, "across its start");
+        assert_eq!(goes(30, &live, &live, 35), Some((30.0, 4)));
+        // no microphone in it; an engine that does not say; another recording by now; stopped
+        let no_mic = status(json!({"captures_mic": false, "speech_since_ns": 0}));
+        assert_eq!(recording_of(&no_mic, 5), None);
+        assert_eq!(goes(10, &no_mic, &no_mic, 15), None);
+        assert_eq!(goes(10, &on, &status(json!({"speech_since_ns": null})), 15), None);
+        assert_eq!(goes(10, &on, &status(json!({"origin_ns": 2 * S})), 15), None);
+        assert_eq!(goes(10, &on, &json!({"recording": false}), 15), None);
+        let _ = std::fs::remove_file(&rec);
+    }
+
+    /// An early look says when it began (its part of the piece before counted), and leaves that part out when there is a
+    /// hole in the sound between them (it would be dated wrong).
+    #[test]
+    fn an_early_look_says_when_it_was_said() {
+        use cast_capture::audio::AudioSink;
+        static EACH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let (tx, rx) = async_channel::bounded(2);
+        let (back_tx, back) = std::sync::mpsc::sync_channel(4);
+        back_tx.send(Vec::new()).unwrap();
+        let mut s = sink(tx, back);
+        s.every = &EACH;
+        let voice = vec![0.1f32; 960 * 2];
+        let feed = |s: &mut PieceSink, from_ns: u64, seconds: u64| {
+            let mut got = Vec::new();
+            for b in 0..seconds * 50 {
+                s.samples(0, &voice, 960, (from_ns + b * 20_000_000) as i64);
+                while let Ok(w) = rx.try_recv() {
+                    let b = match w {
+                        Window::Early(b, at) => {
+                            got.push((at.unwrap() / S, b.len() / RATE / CHANNELS));
+                            b
+                        }
+                        Window::Piece(b, _) => b,
+                    };
+                    let _ = back_tx.try_send(b);
+                }
+            }
+            got
+        };
+        assert_eq!(feed(&mut s, 10 * S, 5), vec![(10, 1), (10, 2), (10, 3), (11, 4)]);
+        // the rest of that piece, then one after a hole of 20 s
+        assert_eq!(feed(&mut s, 15 * S, 3), vec![(12, 4), (13, 4)]);
+        assert_eq!(feed(&mut s, 38 * S, 1), vec![(38, 1)], "what came before the hole is left out");
+    }
+
     /// Muted, what the microphone gives is silence in the piece, sample for sample (the pieces' times stay right), and
     /// so to the early looks; what was said before and after the mute stays; no speech while muted reaches anything.
     #[test]
@@ -6524,7 +6742,7 @@ mod tests {
         static QUIET: AtomicBool = AtomicBool::new(false);
         let (tx, rx) = async_channel::bounded(8);
         let (back_tx, back) = std::sync::mpsc::sync_channel(4);
-        let mut s = PieceSink::new(tx, back);
+        let mut s = sink(tx, back);
         (s.every, s.muted) = (&EACH, &QUIET);
         let voice = vec![0.5f32; 960 * 2];
         let second = |s: &mut PieceSink, k: u64| {
@@ -6544,7 +6762,7 @@ mod tests {
         while let Ok(w) = rx.try_recv() {
             match w {
                 Window::Piece(p, start) => pieces.push((p, start)),
-                Window::Early(p) => {
+                Window::Early(p, _) => {
                     assert!(p.iter().take(960 * 2).all(|x| *x == 0.5), "an early look holds what was said before");
                     let _ = back_tx.try_send(p);
                 }
@@ -6572,7 +6790,7 @@ mod tests {
         use cast_capture::audio::AudioSink;
         static NEVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (tx, rx) = async_channel::bounded(2);
-        let mut s = PieceSink::new(tx, std::sync::mpsc::sync_channel(1).1);
+        let mut s = sink(tx, std::sync::mpsc::sync_channel(1).1);
         s.every = &NEVER;
         let chunk = vec![0.1f32; 960 * 2];
         // 20 ms buffers, the first captured at 5 s
@@ -6595,7 +6813,7 @@ mod tests {
         assert_eq!(start, Some(9 * S));
         assert_eq!(s.start_ns, Some(9 * S + 4 * S), "the rest of the last buffer begins the next piece");
         // an unknown moment stays unknown (that piece is never placed in a recording)
-        let mut u = PieceSink::new(async_channel::bounded(1).0, std::sync::mpsc::sync_channel(1).1);
+        let mut u = sink(async_channel::bounded(1).0, std::sync::mpsc::sync_channel(1).1);
         u.start_ns = Some(1);
         u.samples(0, &chunk, 960, 0);
         assert_eq!(u.start_ns, None);

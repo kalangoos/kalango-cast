@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use cast_capture::{AudioCapture, AudioSink, AudioTarget, ScreenCast, StreamFormat, VideoCapture, VideoSink};
+use cast_core::clock::Spoken;
 use cast_core::i18n::n_;
 
 use crate::stats::lock;
@@ -569,6 +570,8 @@ struct LiveTap {
     recycle: SyncSender<Vec<u8>>,
     fps: u32,
     kbps: u32,
+    /// The media time the live began: a frame from before it (still being encoded then, the captions on it) is not its.
+    from_ns: u64,
 }
 
 impl LiveTap {
@@ -787,6 +790,8 @@ pub struct View {
     format_counters: Vec<Arc<OutputCounters>>,
     /// The writer's queue, to hand it the live's tap (never waited on: [`hand_to_writer`]).
     live_mux: SyncSender<MuxMsg>,
+    /// What may go out of what is said (the captions on the picture and on the live).
+    speech: crate::speech::SpeechGate,
 }
 
 /// Says how long a step of a recording's start took (to the daemon's log), when `KALANGO_CASTD_TIMING` is set: the start
@@ -2229,7 +2234,7 @@ fn mux_thread(
                         counters.replay_ms.store((r.ring.held_s() * 1000.0) as u64, Ordering::Relaxed);
                     }
                 }
-                if let Some(t) = &live {
+                if let Some(t) = live.as_ref().filter(|t| pts_ns >= t.from_ns) {
                     // the live's copy, in its FLV form, from its own pool (never waits: a busy live loses the frame and
                     // waits for the next keyframe on its side)
                     let mut body = t.pool.get();
@@ -2887,6 +2892,7 @@ impl Recorder {
             watch_lost(Arc::downgrade(&capture), lost.clone());
         }
         let view = Arc::new(View {
+            speech: crate::speech::SpeechGate::new(pauses.clone(), captures.1),
             audio_tracks,
             placeable,
             replay,
@@ -3006,6 +3012,22 @@ impl View {
         if self.options.codec != VideoCodec::H264 {
             return Err(tr("The live needs a recording in H.264").into());
         }
+        if lock(&self.live).is_some() {
+            return Err(tr("The live is already on").into());
+        }
+        // what was said until now is not for the live: the captions on the picture go before its first frame (without the
+        // live's lock: a hush takes it inside the gate's)
+        self.speech.set_live_since(Some(monotonic_ns()));
+        self.speech.hush(|| ());
+        let began = self.begin_live(dests);
+        if began.is_err() {
+            self.speech.set_live_since(None);
+        }
+        began
+    }
+
+    /// [`View::live_start`], the captions out of the way.
+    fn begin_live(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
         let mut slot = lock(&self.live);
         if slot.is_some() {
             return Err(tr("The live is already on").into());
@@ -3014,7 +3036,14 @@ impl View {
         let (sound_pool, recycle_sound) = Pool::new(FRAME_SAMPLES * 2);
         let live = crate::live::Live::start(dests, self.audio_tracks as usize, recycle_video.clone(), recycle_sound.clone())?;
         *lock(&self.live_sound) = Some(LiveSoundTap { tx: live.tap(), pool: sound_pool, recycle: recycle_sound });
-        let tap = LiveTap { tx: live.tap(), pool: video_pool, recycle: recycle_video, fps: self.options.fps, kbps: self.options.bitrate_kbps };
+        let tap = LiveTap {
+            tx: live.tap(),
+            pool: video_pool,
+            recycle: recycle_video,
+            fps: self.options.fps,
+            kbps: self.options.bitrate_kbps,
+            from_ns: self.pauses.media_now(&self.clock).max(0) as u64,
+        };
         // never a wait on the writer here: a writer that is behind says try again
         if let Err(e) = hand_to_writer(&self.live_mux, MuxMsg::Live(Some(tap))) {
             *lock(&self.live_sound) = None;
@@ -3027,22 +3056,39 @@ impl View {
 
     /// Ends the live (the recording goes on); what each destination did.
     pub fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
-        end_live(&self.live, &self.live_sound, &self.live_mux).ok_or_else(|| tr("The live is not on").to_string())
+        let ended = end_live(&self.live, &self.live_sound, &self.live_mux).ok_or_else(|| tr("The live is not on").to_string())?;
+        self.speech.set_live_since(None);
+        Ok(ended)
     }
 
     pub fn live_status(&self) -> Vec<crate::live::DestStatus> {
         lock(&self.live).as_ref().map(|l| l.status()).unwrap_or_default()
     }
 
-    /// A live caption for the live's captions track (CEA-608 in the video), at the bottom of the picture or at its top.
-    pub fn live_caption(&self, text: &str, top: bool) -> Result<(), String> {
-        let live = lock(&self.live);
-        let live = live.as_ref().ok_or_else(|| tr("The live is not on").to_string())?;
-        if live.caption(text, top) {
-            Ok(())
-        } else {
-            Err(tr("The live is behind: this caption was left out").into())
-        }
+    /// A caption for the live's captions track (CEA-608 in the video), said then, at the bottom of the picture or at its
+    /// top: only what may go out ([`crate::speech`]).
+    pub fn live_caption(&self, text: &str, top: bool, spoken: Spoken) -> Result<(), String> {
+        let ticket = self.speech.ticket(spoken, self.origin_ns(), monotonic_ns())?;
+        // (the gate, then the live: the same order as a hush)
+        self.speech.air(ticket, self.origin_ns(), monotonic_ns(), |_| match lock(&self.live).as_ref() {
+            Some(live) if live.caption(text, top) => Ok(()),
+            Some(_) => Err(tr("The live is behind: this caption was left out").to_string()),
+            None => Err(tr("The live is not on").to_string()),
+        })?
+    }
+
+    /// Takes what was said off the air: the captions on the picture and on the live's track (at a pause; a mute's too).
+    fn hush(&self) {
+        self.speech.hush(|| {
+            if let Some(live) = lock(&self.live).as_ref() {
+                live.hush();
+            }
+        });
+    }
+
+    /// When the recording started (CLOCK_MONOTONIC ns).
+    fn origin_ns(&self) -> u64 {
+        self.counters.started_ns.load(Ordering::Relaxed)
     }
 
     /// Captures again the sources the recording lost that are back now ([`crate::scene::SceneCapture::relink`]): what
@@ -3062,16 +3108,32 @@ impl View {
     }
 
     /// The picture at `path` a layer on the air shows changed: shown anew (see
-    /// [`crate::scene::SceneCapture::refresh_picture`]). 0 when this recording shows no such picture.
-    pub fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
-        match lock(&self.capture.video).as_ref() {
-            Some(VideoInput::Scene(s)) => s.refresh_picture(path),
-            _ => Ok(0),
+    /// [`crate::scene::SceneCapture::refresh_picture`]). 0 when this recording shows no such picture. One that shows
+    /// words (`spoken`: when they were said) only when they may go out ([`crate::speech`]).
+    pub fn refresh_picture(&self, path: &Path, spoken: Option<Spoken>) -> Result<usize, String> {
+        let ticket = spoken.map(|s| self.speech.ticket(s, self.origin_ns(), monotonic_ns())).transpose()?;
+        let new = match lock(&self.capture.video).as_ref() {
+            Some(VideoInput::Scene(s)) => s.read_picture(path)?,
+            _ => None,
+        };
+        let Some(new) = new else { return Ok(0) };
+        let show = |aired: &mut Vec<crate::scene::PictureSlot>| {
+            for s in new.slots() {
+                if !aired.iter().any(|a| a.is(s)) {
+                    aired.push(s.clone());
+                }
+            }
+            new.show()
+        };
+        match ticket {
+            Some(t) => self.speech.air(t, self.origin_ns(), monotonic_ns(), show),
+            None => Ok(self.speech.put(show)),
         }
     }
 
     pub fn pause(&self) -> Result<(), String> {
         if self.pauses.pause(monotonic_ns()) {
+            self.hush();
             Ok(())
         } else {
             Err(tr("The recording is already paused").into())
@@ -3185,6 +3247,7 @@ impl View {
             origin_ns: started,
             markers: self.markers.list(),
             paused: self.pauses.is_paused(),
+            speech_since_ns: self.speech.since(started).unwrap_or(0),
             running_since_ns: self.pauses.running_since(started).unwrap_or(0),
             stretch_since_ns: self.pauses.stretch(started).0,
             paused_since_ns: self.pauses.stretch(started).1,
@@ -5507,7 +5570,7 @@ mod tests {
         let (live_tx, live_rx) = mpsc::sync_channel(64);
         let tap = |tx| {
             let (pool, recycle) = Pool::new(1 << 10);
-            LiveTap { tx, pool, recycle, fps: 30, kbps: 6000 }
+            LiveTap { tx, pool, recycle, fps: 30, kbps: 6000, from_ns: 0 }
         };
         tx.send(MuxMsg::Live(Some(tap(live_tx)))).unwrap();
         tx.send(MuxMsg::Start(track())).unwrap();
@@ -5550,7 +5613,7 @@ mod tests {
         let (live_tx, live_rx) = mpsc::sync_channel(2);
         let (pool, recycle) = Pool::new(1 << 10);
         recycle.try_send(Vec::with_capacity(777_777)).unwrap();
-        tx.send(MuxMsg::Live(Some(LiveTap { tx: live_tx, pool, recycle, fps: 30, kbps: 6000 }))).unwrap();
+        tx.send(MuxMsg::Live(Some(LiveTap { tx: live_tx, pool, recycle, fps: 30, kbps: 6000, from_ns: 0 }))).unwrap();
         tx.send(MuxMsg::Start(track())).unwrap();
         for i in 0..60 {
             tx.send(video(i * 33, i % 30 == 0)).unwrap();

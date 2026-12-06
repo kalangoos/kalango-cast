@@ -575,8 +575,9 @@ disco; e, sem gravação, `last`: o que a última gravação parada cobriu), `re
 gravado) e `record.unmark` (`at_s`, `label`), os dois com `path` e `origin_ns` opcionais que recusam a marca feita para
 outra gravação, `record.replay` (salva os últimos `replay_s` segundos como um clipe), a transmissão: `live.start`
 (`destinations`: lista de `{name, url, key}`), `live.stop` e `live.status` (`live`: o estado de cada destino; `ended`:
-por que o serviço encerrou a última), `live.caption` (`text`, `top`: uma legenda na faixa de legendas da transmissão,
-CEA-608 no vídeo; só a janela, com o segredo), as cenas: `scene.switch` (`index`, `transition`) e `scene.relink` (só a janela
+por que o serviço encerrou a última), `live.caption` (`text`, `top`, `spoken`: uma legenda na faixa de legendas da
+transmissão, CEA-608 no vídeo; só a janela, com o segredo, e só o que foi dito — `from_ns` a `to_ns` — com a gravação
+correndo sem pausa, o microfone captado e a transmissão já no ar), as cenas: `scene.switch` (`index`, `transition`) e `scene.relink` (só a janela
 registrada, sob `ask`), `scene.picture` (uma imagem da cena mudou: as legendas), `preview.start`/`preview.status`/
 `preview.stop`/`preview.open` (a imagem ao vivo antes de gravar, só para a janela, aprovada como uma gravação), e o
 consentimento: `consent.approve` (`token`, e `scope`: `once`,

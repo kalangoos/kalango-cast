@@ -528,6 +528,55 @@ impl LostSources {
     }
 }
 
+/// A picture read again for the layers on the air that show it ([`SceneCapture::read_picture`]).
+pub struct NewPicture {
+    slots: Vec<PictureSlot>,
+    picture: cast_core::picture::Picture,
+}
+
+impl NewPicture {
+    /// The places that show it.
+    pub fn slots(&self) -> &[PictureSlot] {
+        &self.slots
+    }
+
+    /// Shows it, from the compositor's next canvas: how many places show it.
+    pub fn show(self) -> usize {
+        let (mut picture, mut n) = (Some(self.picture), 0);
+        let last = self.slots.len().saturating_sub(1);
+        for (k, s) in self.slots.iter().enumerate() {
+            let mut l = lock(&s.0);
+            if !l.retired {
+                // (one place shows it, nearly always: its pixels are moved there, not copied)
+                l.picture = if k == last { picture.take() } else { picture.clone() };
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+/// A picture's place on the air, which can be cleared without the capture's lock (a pause that takes the captions off
+/// never waits for a scene switch).
+#[derive(Clone)]
+pub struct PictureSlot(Arc<Mutex<LayerShared>>);
+
+impl PictureSlot {
+    /// Shows nothing there (clear pixels of the same size) from the compositor's next canvas, until it is shown again.
+    pub fn clear(&self) {
+        let mut l = lock(&self.0);
+        let size = l.picture.as_ref().map(|p| (p.width, p.height)).or(l.bufs[0].map(|b| (b.width, b.height)));
+        if let (false, Some((width, height))) = (l.retired, size) {
+            l.picture = Some(cast_core::picture::Picture { width, height, rgba: vec![0; width as usize * height as usize * 4] });
+        }
+    }
+
+    /// Whether `other` is the same place.
+    pub fn is(&self, other: &PictureSlot) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// The capture thread's side of a layer: each frame copied into a texture of the share group.
 struct LayerSink {
     gl: GlContext,
@@ -1084,6 +1133,12 @@ impl SceneCapture {
     /// pixels from its next canvas. Only a picture already shown can change: nothing new is captured, no layer is
     /// added. How many pictures changed (0: none shows it).
     pub fn refresh_picture(&self, path: &std::path::Path) -> Result<usize, String> {
+        Ok(self.read_picture(path)?.map_or(0, NewPicture::show))
+    }
+
+    /// [`SceneCapture::refresh_picture`] in two steps: the file read (it may wait for its disk), then shown
+    /// ([`NewPicture::show`]: in memory, at once). None when no layer on the air shows it.
+    pub fn read_picture(&self, path: &std::path::Path) -> Result<Option<NewPicture>, String> {
         let shown: Vec<usize> = self
             .slots
             .iter()
@@ -1092,21 +1147,11 @@ impl SceneCapture {
             .map(|(i, _)| i)
             .collect();
         if shown.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
-        let mut picture = Some(cast_core::picture::load(path)?);
+        let picture = cast_core::picture::load(path)?;
         let shared = lock(&self.shared).clone();
-        let (mut n, last) = (0, shown.len() - 1);
-        for (k, i) in shown.into_iter().enumerate() {
-            let Some(sh) = shared.get(i) else { continue };
-            let mut l = lock(sh);
-            if !l.retired {
-                // (one picture shows it, nearly always: its pixels are moved there, not copied)
-                l.picture = if k == last { picture.take() } else { picture.clone() };
-                n += 1;
-            }
-        }
-        Ok(n)
+        Ok(Some(NewPicture { slots: shown.into_iter().filter_map(|i| shared.get(i).cloned().map(PictureSlot)).collect(), picture }))
     }
 
     /// The capture of `source`: the running one (never restarted), or, for a source not captured yet, a new one (its
@@ -2526,6 +2571,13 @@ mod tests {
         assert_eq!(px(&c[0], 32, 16), (0, 255, 0), "16:9: the new pixels");
         assert_eq!(px(&c[1], 540, 960), (255, 0, 0), "9:16: unchanged");
         assert_eq!(tex(), first, "written into the same texture");
+        // its place cleared (the words on it, at a pause): nothing there from the next canvas, until it is shown again
+        capture.read_picture(&wide_pic).unwrap().unwrap().slots()[0].clear();
+        let c = after(ticks.load(Ordering::Relaxed));
+        assert_eq!(px(&c[0], 32, 16), (0, 0, 0), "16:9: clear");
+        assert_eq!(capture.refresh_picture(&wide_pic), Ok(1));
+        let c = after(ticks.load(Ordering::Relaxed));
+        assert_eq!(px(&c[0], 32, 16), (0, 255, 0), "16:9: shown again");
         // another size: a texture of that size
         write("wide.kci", 8, [255, 255, 0, 255]);
         assert_eq!(capture.refresh_picture(&wide_pic), Ok(1));

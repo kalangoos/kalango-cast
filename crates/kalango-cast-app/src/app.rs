@@ -499,7 +499,7 @@ impl App {
     /// why a captions layer shows nothing when the captions are turned on or off.
     fn wire_captions(self: &Rc<Self>) {
         let (socket, cred) = (self.socket.clone(), self.secret.clone());
-        crate::caption_layer::set_notify(move |paths| {
+        crate::caption_layer::set_notify(move |paths, spoken| {
             // only the daemon this app spawned (it holds its secret) shows them
             if cred.trust().secret.is_none() {
                 return;
@@ -508,7 +508,8 @@ impl App {
             let _ = std::thread::Builder::new().name("cast-captions".into()).spawn(move || {
                 // (each call reads the files as they are then: two calls crossing show the newest either way; the secret
                 // goes only to the daemon it belongs to)
-                if let Err(e) = client::call_with(&socket, "scene.picture", json!({"paths": paths}), &cred, Duration::from_secs(3)) {
+                if let Err(e) = client::call_with(&socket, "scene.picture", json!({"paths": paths, "spoken": spoken}), &cred, Duration::from_secs(3))
+                {
                     eprintln!("{}: {}", tr("Live captions"), e.message());
                 }
             });
@@ -523,14 +524,16 @@ impl App {
         crate::caption_layer::set_styler(move |st| editor.set_caption_style_everywhere(st));
         // each caption in the live's captions track, while a live is on (only the daemon this app spawned takes it)
         let (socket, cred) = (self.socket.clone(), self.secret.clone());
-        crate::captions::set_live_sender(move |text, top| {
+        crate::captions::set_live_sender(move |text, top, spoken| {
             if cred.trust().secret.is_none() {
                 return;
             }
             let (socket, cred) = (socket.clone(), cred.clone());
             let _ = std::thread::Builder::new().name("cast-live-caption".into()).spawn(move || {
                 // (no live on: nothing to do; anything else is said on the error output)
-                if let Err(e) = client::call_with(&socket, "live.caption", json!({"text": text, "top": top}), &cred, Duration::from_secs(3)) {
+                if let Err(e) =
+                    client::call_with(&socket, "live.caption", json!({"text": text, "top": top, "spoken": spoken}), &cred, Duration::from_secs(3))
+                {
                     if !e.message().contains(tr("The live is not on")) && !e.message().contains(tr("No recording is running")) {
                         eprintln!("{}: {}", tr("Live captions"), e.message());
                     }
