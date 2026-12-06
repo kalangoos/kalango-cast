@@ -39,6 +39,9 @@ pub enum LiveIn {
     Video { body: Vec<u8>, pts_ns: u64, key: bool },
     /// 20 ms of one sound track (960 stereo frames, interleaved), at its media time.
     Pcm { track: usize, pts_ns: u64, pcm: Vec<f32> },
+    /// A live caption for the separate captions track (CEA-608 in the video's SEI, [`cast_mux::cea608`]), at the
+    /// bottom of the picture or at its top.
+    Caption { text: String, top: bool },
 }
 
 /// The FLV video body of an MP4 sample, into a reused buffer.
@@ -233,6 +236,11 @@ impl Live {
         self.tx.clone()
     }
 
+    /// A caption for the live's captions track (from the next frames on); false when the hub had no room for it.
+    pub fn caption(&self, text: &str, top: bool) -> bool {
+        self.tx.try_send(LiveIn::Caption { text: text.to_string(), top }).is_ok()
+    }
+
     pub fn status(&self) -> Vec<DestStatus> {
         self.names
             .iter()
@@ -397,6 +405,12 @@ struct Hub {
     video_bodies: Bodies,
     audio_bodies: Bodies,
     aac_frame: Vec<u8>,
+    /// The captions track: its encoder, the frame rate and NAL length size of the video (from the header), and the
+    /// SEI of a frame (reused).
+    captions: cast_mux::cea608::Encoder,
+    fps: u32,
+    nal_len: usize,
+    sei: Vec<u8>,
     /// The allocations made inside the AAC encoder's calls (push, pull): the encoder's, not the hub's (for the test).
     #[cfg(test)]
     encoder_allocations: u64,
@@ -429,6 +443,10 @@ impl Hub {
             // AAC frames are at most 1536 bytes (6144 bits a channel) and come a few at a time
             audio_bodies: Bodies::with(32, 1600),
             aac_frame: Vec::with_capacity(1600),
+            captions: cast_mux::cea608::Encoder::default(),
+            fps: 30,
+            nal_len: 4,
+            sei: Vec::with_capacity(160),
             #[cfg(test)]
             encoder_allocations: 0,
         }
@@ -437,6 +455,7 @@ impl Hub {
     fn handle(&mut self, msg: LiveIn) {
         match msg {
             LiveIn::Header { avcc, width, height, fps, kbps } => {
+                (self.fps, self.nal_len) = (fps.max(1), cast_mux::cea608::nal_length_size(&avcc));
                 let meta = Arc::new(flv::metadata(width, height, f64::from(fps), f64::from(kbps), self.aac.is_some()));
                 let video = Arc::new(flv::video_header(&avcc));
                 let audio = self.aac.as_ref().map(|_| Arc::new(flv::audio_header(&flv::aac_lc_config(48_000, 2))));
@@ -445,7 +464,16 @@ impl Hub {
                 }
             }
             LiveIn::Video { body, pts_ns, key } => {
-                let shared = self.video_bodies.take(|v| v.extend_from_slice(&body));
+                // a caption's next pair, when one goes out with this frame: in an SEI before its first slice
+                let pair = self.captions.next(pts_ns);
+                if let Some(p) = pair {
+                    cast_mux::cea608::sei_into(p, self.fps, &mut self.sei);
+                }
+                let (sei, nal_len) = (&self.sei, self.nal_len);
+                let shared = self.video_bodies.take(|v| match pair {
+                    Some(_) => cast_mux::cea608::insert_sei_into(&body, sei, nal_len, v),
+                    None => v.extend_from_slice(&body),
+                });
                 // the recorder's buffer goes back at once (a bounded channel: no allocation)
                 let _ = self.recycle_video.try_send(body);
                 let ms = (pts_ns / 1_000_000) as u32;
@@ -489,6 +517,7 @@ impl Hub {
                     }
                 }
             }
+            LiveIn::Caption { text, top } => self.captions.caption(&text, top),
         }
     }
 }
@@ -895,6 +924,132 @@ mod tests {
             assert_eq!(crate::counting::allocations() - before, 0, "a body grew again ({small} then {big} bytes)");
             assert!(held.iter().all(|b| b.len() == big));
         }
+    }
+
+    /// A caption goes out as CEA-608 pairs in an SEI before the first slice of the frames that follow, one pair each
+    /// 1/30 s (every other frame at 60), the same body for every destination; once it is queued, no frame allocates.
+    #[test]
+    fn a_caption_goes_in_the_frames_that_follow_without_allocating() {
+        let (rv, back_v) = mpsc::sync_channel(64);
+        let (rp, _back_p) = mpsc::sync_channel(64);
+        let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
+        let mut hub = Hub::new(vec![DestOut { tx, skip_to_key: false, shared: Arc::new(DestShared::default()) }], 0, rv, rp);
+        // an avcC with 4-byte lengths, 60 frames a second
+        hub.handle(LiveIn::Header { avcc: vec![1, 0x64, 0, 0x1F, 0xFF, 0xE1], width: 1280, height: 720, fps: 60, kbps: 4000 });
+        let _ = rx.try_iter().count();
+        let slice = [&[0x27u8, 1, 0, 0, 0][..], &[0, 0, 0, 4, 0x41, 1, 2, 3]].concat();
+        let mut video = slice.clone();
+        let mut frame = |hub: &mut Hub, k: u64| -> Option<bool> {
+            video.clear();
+            video.extend_from_slice(&slice);
+            hub.handle(LiveIn::Video { body: std::mem::take(&mut video), pts_ns: k * 16_666_667, key: false });
+            video = back_v.try_recv().expect("the buffer came back");
+            let out = rx.try_iter().next()?;
+            let Out::Video { body, .. } = out else { return None };
+            let sei = body.windows(4).position(|w| w == b"GA94");
+            // the SEI's length prefix and header right after the FLV header, the slice whole after it
+            Some(sei.is_some_and(|i| body[9] == 0x06 && body.ends_with(&slice[5..]) && i > 9))
+        };
+        assert_eq!(frame(&mut hub, 0), Some(false), "no caption: the frame as it was");
+        hub.handle(LiveIn::Caption { text: "Que porra é essa, o jogo travou bem na hora do gol. ".repeat(3), top: false });
+        let waiting = hub.captions.waiting();
+        let with: Vec<bool> = (1..=40).map(|k| frame(&mut hub, k).unwrap()).collect();
+        assert_eq!(with.iter().filter(|w| **w).count(), 20, "every other frame at 60 a second: {with:?}");
+        let before = crate::counting::allocations();
+        for k in 41..=140 {
+            frame(&mut hub, k);
+        }
+        assert_eq!(crate::counting::allocations() - before, 0, "a frame with a caption's pair allocates nothing");
+        assert_eq!(hub.captions.waiting(), waiting - 70);
+    }
+
+    /// The captions track read back by a real decoder: an H.264 stream made by ffmpeg (libx264) goes through the hub with
+    /// two captions, the hub's output becomes an FLV file, and ffmpeg's own closed-caption decoder (`cc_dec`, through
+    /// `movie=…[out+subcc]`) finds both, with their accents and swearing, in order. Run by hand (needs ffmpeg with
+    /// libx264): `cargo test -p cast-engine --lib -- --ignored --nocapture ffmpeg_reads_the_captions_track`.
+    #[test]
+    #[ignore = "needs ffmpeg with libx264"]
+    fn ffmpeg_reads_the_captions_track() {
+        let dir = std::env::temp_dir().join(format!("kalango-cast-cc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out, srt) = (dir.join("src.flv"), dir.join("cc.flv"), dir.join("cc.srt"));
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=12"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", "60", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status()
+            .expect("ffmpeg");
+        assert!(made.success());
+        // its FLV video tags: the sequence header (avcC) and the frames, as the recorder hands them
+        let flv = std::fs::read(&src).unwrap();
+        let (mut avcc, mut frames) = (None, Vec::new());
+        let mut i = 13;
+        while i + 11 <= flv.len() {
+            let n = u32::from_be_bytes([0, flv[i + 1], flv[i + 2], flv[i + 3]]) as usize;
+            let ms = u32::from_be_bytes([flv[i + 7], flv[i + 4], flv[i + 5], flv[i + 6]]);
+            let body = &flv[i + 11..i + 11 + n];
+            if flv[i] == 9 && body.len() > 5 {
+                if body[1] == 0 {
+                    avcc = Some(body[5..].to_vec());
+                } else {
+                    frames.push((body.to_vec(), u64::from(ms) * 1_000_000, body[0] >> 4 == 1));
+                }
+            }
+            i += 11 + n + 4;
+        }
+        let (rv, back_v) = mpsc::sync_channel(64);
+        let (rp, _back_p) = mpsc::sync_channel(64);
+        let (tx, rx) = mpsc::sync_channel::<Out>(DEST_QUEUE);
+        let mut hub = Hub::new(vec![DestOut { tx, skip_to_key: false, shared: Arc::new(DestShared::default()) }], 0, rv, rp);
+        hub.handle(LiveIn::Header { avcc: avcc.expect("the avcC"), width: 640, height: 360, fps: 30, kbps: 2000 });
+        let mut file = cast_mux::flv::FlvFile::new(std::fs::File::create(&out).unwrap(), false).unwrap();
+        let said = ["Que porra é essa, o jogo travou bem na hora do gol!", "Ação à vista: até amanhã, pessoal."];
+        for (k, (body, pts, key)) in frames.into_iter().enumerate() {
+            match k {
+                30 => hub.handle(LiveIn::Caption { text: said[0].into(), top: false }),
+                200 => hub.handle(LiveIn::Caption { text: said[1].into(), top: true }),
+                _ => {}
+            }
+            hub.handle(LiveIn::Video { body, pts_ns: pts, key });
+            let _ = back_v.try_recv();
+            for o in rx.try_iter() {
+                match o {
+                    Out::Header { meta, video, .. } => {
+                        file.tag(18, 0, &meta).unwrap();
+                        file.tag(9, 0, &video).unwrap();
+                    }
+                    Out::Video { ms, body, .. } => file.tag(9, ms, &body).unwrap(),
+                    Out::Audio { .. } => {}
+                }
+            }
+        }
+        drop(file);
+        let read = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("movie={}[out0+subcc]", out.display()))
+            .args(["-map", "0:1"])
+            .arg(&srt)
+            .status()
+            .expect("ffmpeg");
+        assert!(read.success());
+        let text = std::fs::read_to_string(&srt).unwrap();
+        eprintln!("{text}");
+        // the text without the decoder's own marks: the font, the place ({\an7}) and the hard spaces of the centring
+        let mut plain = String::new();
+        let mut skip = None;
+        for c in text.replace("\\h", " ").chars() {
+            match (skip, c) {
+                (None, '<') => skip = Some('>'),
+                (None, '{') => skip = Some('}'),
+                (Some(end), c) if c == end => skip = None,
+                (Some(_), _) => {}
+                (None, c) => plain.push(c),
+            }
+        }
+        let flat = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (a, b) = (flat.find(said[0]).expect("the first caption"), flat.find(said[1]).expect("the second caption"));
+        assert!(a < b, "in order");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What [`hub_allocations`] saw in its window.

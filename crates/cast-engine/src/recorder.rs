@@ -608,7 +608,7 @@ fn offer_live(
                     let _ = s.try_send(pcm);
                 }
             }
-            LiveIn::Header { .. } => {}
+            LiveIn::Header { .. } | LiveIn::Caption { .. } => {}
         }
     }
 }
@@ -3032,6 +3032,17 @@ impl View {
 
     pub fn live_status(&self) -> Vec<crate::live::DestStatus> {
         lock(&self.live).as_ref().map(|l| l.status()).unwrap_or_default()
+    }
+
+    /// A live caption for the live's captions track (CEA-608 in the video), at the bottom of the picture or at its top.
+    pub fn live_caption(&self, text: &str, top: bool) -> Result<(), String> {
+        let live = lock(&self.live);
+        let live = live.as_ref().ok_or_else(|| tr("The live is not on").to_string())?;
+        if live.caption(text, top) {
+            Ok(())
+        } else {
+            Err(tr("The live is behind: this caption was left out").into())
+        }
     }
 
     /// Captures again the sources the recording lost that are back now ([`crate::scene::SceneCapture::relink`]): what

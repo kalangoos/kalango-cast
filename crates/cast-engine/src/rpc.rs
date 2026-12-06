@@ -819,6 +819,10 @@ pub trait Live: Send + Sync {
     fn live_status(&self) -> Vec<crate::live::DestStatus> {
         Vec::new()
     }
+    /// A caption for the live's captions track (CEA-608 in the video), at the bottom of the picture or at its top.
+    fn live_caption(&self, _text: &str, _top: bool) -> Result<(), String> {
+        Err(tr("The live is not on").into())
+    }
     /// Captures again the sources the recording lost that are back now: what became of each.
     fn relink(&self) -> Result<Vec<crate::scene::Relinked>, String> {
         Err(tr("This recording has no scenes").into())
@@ -881,6 +885,9 @@ impl Live for crate::recorder::View {
     }
     fn live_status(&self) -> Vec<crate::live::DestStatus> {
         crate::recorder::View::live_status(self)
+    }
+    fn live_caption(&self, text: &str, top: bool) -> Result<(), String> {
+        crate::recorder::View::live_caption(self, text, top)
     }
     fn switch_scene(&self, index: usize, transition: crate::scene::Transition) -> Result<(), String> {
         crate::recorder::View::switch_scene(self, index, transition)
@@ -1774,6 +1781,8 @@ fn admit(window: bool, reserve: bool, places: &Places, pid: u32, limits: &Limits
 const MAX_DESTINATIONS: usize = 8;
 /// Pictures one `scene.picture` refreshes, at most (the captions: one per format, for the recording and the preview).
 const MAX_REFRESHED_PICTURES: usize = 16;
+/// Characters of one live caption, at most (the Captions page keeps 400).
+const MAX_LIVE_CAPTION: usize = 600;
 
 #[derive(Default)]
 pub struct Daemon {
@@ -4339,6 +4348,19 @@ impl Daemon {
                 let _turn = lock(&self.core.live_turn);
                 Ok(json!({"live": live.live_stop().map_err(app)?}))
             }
+            "live.caption" => {
+                // words on the person's live: only the app that holds the daemon's secret (its Captions page) puts them
+                // there, never another program
+                self.authenticate(params)?;
+                let text = params.get("text").and_then(Value::as_str).ok_or((-32602, "text".to_string()))?;
+                if text.chars().count() > MAX_LIVE_CAPTION {
+                    return Err((-32602, trf("A caption has at most {n} characters", &[("n", MAX_LIVE_CAPTION.to_string())])));
+                }
+                let top = params.get("top").and_then(Value::as_bool).unwrap_or(false);
+                let live = self.running_now()?;
+                live.live_caption(text, top).map_err(app)?;
+                Ok(json!({"sent": true}))
+            }
             "live.status" => {
                 // the app the person uses asks every second while it shows a live: that it asks is that it is alive
                 // (another program asking says nothing of whether the person still sees the live)
@@ -4950,6 +4972,8 @@ mod tests {
         switches: Arc<Mutex<Vec<(usize, crate::scene::Transition)>>>,
         /// The pictures shown anew.
         pictures: Arc<Mutex<Vec<PathBuf>>>,
+        /// The live captions sent (text, at the top).
+        captions: Arc<Mutex<Vec<(String, bool)>>>,
     }
 
     impl Fake {
@@ -5033,6 +5057,13 @@ mod tests {
             self.touch_unless_quiet();
             self.live_on.store(true, Ordering::SeqCst);
             self.lives.lock().unwrap().extend(dests.into_iter().map(|d| (d.name, d.url, d.key)));
+            Ok(())
+        }
+        fn live_caption(&self, text: &str, top: bool) -> Result<(), String> {
+            if !self.live_on.load(Ordering::SeqCst) {
+                return Err(tr("The live is not on").into());
+            }
+            self.captions.lock().unwrap().push((text.to_string(), top));
             Ok(())
         }
         fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
@@ -5172,6 +5203,28 @@ mod tests {
         assert_eq!(call_from(&d, &anyone, "record.resume", json!({}))["error"]["code"], NOT_HANDLER);
         assert_eq!(call(&d, "record.resume", json!({}))["error"]["code"], NOT_HANDLER, "nor without a connection");
         assert!(paused.load(Ordering::SeqCst), "still paused");
+    }
+
+    /// Words go on the person's live only from the app that holds the daemon's secret, only while a live is on, and
+    /// as they were said (a long one is refused, never cut).
+    #[test]
+    fn only_the_app_puts_captions_on_the_live() {
+        let d = Daemon::default().with_handler_secret(SECRET.into());
+        let caption = |p: Value| call(&d, "live.caption", p);
+        assert_eq!(caption(json!({"text": "Olá", "secret": SECRET}))["error"]["message"], tr("No recording is running"));
+        let fake = Fake::default();
+        let (captions, live_on) = (fake.captions.clone(), fake.live_on.clone());
+        let rec = Box::new(fake) as Box<dyn Running>;
+        *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
+        assert_eq!(caption(json!({"text": "Olá"}))["error"]["code"], NOT_HANDLER, "without the secret");
+        assert_eq!(caption(json!({"text": "Olá", "secret": "outro"}))["error"]["code"], NOT_HANDLER);
+        assert_eq!(caption(json!({"text": "Olá", "secret": SECRET}))["error"]["message"], tr("The live is not on"));
+        live_on.store(true, Ordering::SeqCst);
+        assert_eq!(caption(json!({"text": "Que porra é essa?", "secret": SECRET}))["result"]["sent"], true);
+        assert_eq!(caption(json!({"text": "No topo", "top": true, "secret": SECRET}))["result"]["sent"], true);
+        assert_eq!(caption(json!({"text": "x".repeat(601), "secret": SECRET}))["error"]["code"], -32602);
+        assert_eq!(caption(json!({"secret": SECRET}))["error"]["code"], -32602);
+        assert_eq!(*captions.lock().unwrap(), vec![("Que porra é essa?".to_string(), false), ("No topo".to_string(), true)]);
     }
 
     /// Going live sends the screen off the computer: like resuming, only the handler (where the person approves), and
