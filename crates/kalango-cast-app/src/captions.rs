@@ -478,9 +478,14 @@ fn caption_of(
     // ([`NOT_SAID`]: "[Música]", a subtitles credit): it says nothing
     let says_little = |t: &Option<String>| {
         t.as_deref().is_none_or(|t| {
+            // a tag or a credit says nothing, however surely it was heard (round 24: heard surely, a credit of five
+            // words fell into "several words")
+            if NOT_SAID.contains(&stock_form(t).as_str()) {
+                return true;
+            }
             // a stock phrase in any language says something, before it could be taken for a translation ("Thank you
             // so much." beside a Portuguese first answer, round 24)
-            let stock = (stock_phrase(t) || stock_with_a_word(t)) && !NOT_SAID.contains(&stock_form(t).as_str());
+            let stock = stock_phrase(t) || stock_with_a_word(t);
             !stock && (translated(t) || words_of(t).len() <= 2 || looks_made_up(t, heard))
         })
     };
@@ -3099,6 +3104,14 @@ mod tests {
         }
         let r = caption_of(&speech(), wall, "es", answers("Yo les digo a todos.", "I tell everyone here.")).unwrap();
         assert_eq!(r.0.as_deref(), Some("Yo les digo a todos."), "a translation says nothing");
+        // a tag or a credit says nothing, through a wall or heard surely (brought up from quiet, so asked twice)
+        let surely = Hearing { speech_ms: 2400, sure_ms: 2300, voice_ms: 2400, boosted: true, muffled: false };
+        for heard in [wall, surely] {
+            for tag in ["[Música]", "Música.", "Legendas pela comunidade Amara.org", "Legendas pela comunidade Amara.org."] {
+                let r = caption_of(&speech(), heard, "pt", answers(first, tag)).unwrap();
+                assert_eq!(r.0.as_deref(), Some(first), "a tag says nothing: {tag:?} ({heard:?})");
+            }
+        }
     }
 
     /// An answer that leans to no language ("Barcelona, Madrid, Lisboa.") is not heard in the language asked: with a

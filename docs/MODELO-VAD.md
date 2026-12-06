@@ -863,6 +863,9 @@ diz alguma coisa" perdia uma.
   ("Thank you, thank you, everyone." dito), cuja primeira resposta era a tradução do modelo, "Gracias, gracias a
   todos.". `a_second_answer_that_says_something_never_rescues_another` cobre as formas ao lado de uma primeira em
   português e em espanhol.
+- **Uma etiqueta ou um crédito nunca diz nada** (24º crítico): "Legendas pela comunidade Amara.org", ouvida com
+  certeza, caía em "várias palavras" e passava a dizer alguma coisa. Agora `NOT_SAID` vem antes de tudo; o teste cobre
+  as etiquetas através da parede e ouvidas com certeza. Nos corpora, nada muda (15 437 / 988).
 - **Um mutante do 23º crítico que passava** agora cai: a inclinação pesada pela própria certeza em vez da rampa de
   0,35 a 0,65 (`the_tilt_counts_only_the_steps_heard_as_speech`: um passo abaixo de 0,35 — onde a fala do próprio
   detector termina — não conta, nem o ruído escuro de uma sala; um de 0,65 em diante conta inteiro). (Os achados sobre
