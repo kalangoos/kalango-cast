@@ -168,5 +168,22 @@
   "the connection was cut": "a conexão caiu",
   "nothing answered the connection": "nada atendeu a conexão",
   "no thread could be made to finish it ({why})": "não foi possível criar um fio para terminá-lo ({why})",
-  "{why}: nothing playable was written, and the file was removed": "{why}: nada que toque foi gravado, e o arquivo foi removido"
+  "{why}: nothing playable was written, and the file was removed": "{why}: nada que toque foi gravado, e o arquivo foi removido",
+  "The permission could not be kept: {why}": "A permissão não pôde ser guardada: {why}",
+  "The permission could not be removed: {why}": "A permissão não pôde ser removida: {why}",
+  "The programs allowed always were not read: {why}": "Os programas permitidos sempre não foram lidos: {why}",
+  "There is no such permission (it was removed already)": "Essa permissão não existe (já foi removida)",
+  "This program can be allowed only for this request": "Este programa só pode ser permitido para este pedido",
+  "expected once, session or always": "esperado once, session ou always",
+  "it is being traced by another program (a debugger)": "ele está sendo rastreado por outro programa (um depurador)",
+  "it is built on Electron or Chromium, which take code from their command line and environment": "ele é feito com Electron ou Chromium, que aceitam código da linha de comando e do ambiente",
+  "it runs other programs and scripts: allowing it for longer would allow all of them": "ele roda outros programas e scripts: permiti-lo por mais tempo permitiria todos eles",
+  "it was started with settings that put other code into it (such as LD_PRELOAD)": "ele foi iniciado com variáveis que põem outro código nele (como LD_PRELOAD)",
+  "its executable could not be read": "o executável dele não pôde ser lido",
+  "recording allowed without asking ({scope}, as the person chose): {program}": "gravação permitida sem perguntar ({scope}, como a pessoa escolheu): {program}",
+  "the file of permissions is not in a format this service knows": "o arquivo de permissões não está num formato que este serviço conhece",
+  "the file of permissions is not only the person's (another owner, open to others, or not a plain file)": "o arquivo de permissões não é só da pessoa (outro dono, aberto a outros, ou não é um arquivo comum)",
+  "the program could not be checked (this system cannot tell the service which process connected)": "o programa não pôde ser conferido (este sistema não diz ao serviço qual processo se conectou)",
+  "the program does not let the service see its executable": "o programa não deixa o serviço ver o executável dele",
+  "the program's state could not be read": "o estado do programa não pôde ser lido"
 }

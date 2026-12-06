@@ -70,6 +70,10 @@ fn event_line(e: &Event) -> String {
         Event::RecordingFailed { path, error } => trf("RECORDING FAILED: {path}: {error}", &[("path", path.clone()), ("error", error.clone())]),
         Event::ReplaySaved { path, .. } => trf("replay clip saved: {path}", &[("path", path.clone())]),
         Event::ReplayFailed { path, error, .. } => trf("replay clip not saved: {path}: {error}", &[("path", path.clone()), ("error", error.clone())]),
+        Event::ConsentAutoApproved { program, scope } => trf(
+            "recording allowed without asking ({scope}, as the person chose): {program}",
+            &[("program", program.clone()), ("scope", scope.to_string())],
+        ),
     }
 }
 
@@ -137,6 +141,14 @@ fn main() {
     // daemon hands consent events to the app only
     let hook = Box::new(|e: &Event| print_event(&mut std::io::stderr(), e));
     let mut daemon = Daemon::with_bus(bus).with_consent(rpc::load_consent()).with_hook(hook);
+    // what the person allowed always (their file, read now; one that is not safely theirs is not read, and said)
+    if let Some(file) = cast_engine::grants::Grants::default_file() {
+        let grants = cast_engine::grants::Grants::from_file(file);
+        if let Some(why) = grants.problem() {
+            say!("kalango-castd: {}", trf("The programs allowed always were not read: {why}", &[("why", why.to_string())]));
+        }
+        daemon = daemon.with_grants(grants);
+    }
     if let Some(s) = secret {
         // the app at the other end of the pair is the window, from the start
         daemon = daemon.with_handler_secret(s).with_owner(owner.as_ref().and_then(rpc::peer_process));
