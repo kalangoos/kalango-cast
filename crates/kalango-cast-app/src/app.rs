@@ -2706,9 +2706,6 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
                 (tr("File"), &f.file, true),
             ];
             // the programs whose sound is taken, right under the other sounds
-            if !f.media_audio.is_empty() {
-                rows.insert(3, (tr("Media files' sound"), &f.media_audio, false));
-            }
             if !f.app_audio.is_empty() {
                 rows.insert(3, (tr("Programs' sound"), &f.app_audio, false));
             }
@@ -2717,6 +2714,10 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
             }
             if !f.replay.is_empty() {
                 rows.push((tr("Replay buffer"), &f.replay, false));
+            }
+            // the media files' paths, cut in the middle as the destination's, after everything else
+            if !f.media_audio.is_empty() {
+                rows.push((tr("Media files' sound"), &f.media_audio, true));
             }
             for (row, (key, value, middle)) in rows.into_iter().enumerate() {
                 let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();

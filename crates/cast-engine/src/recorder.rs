@@ -222,12 +222,14 @@ impl RecordOptions {
         self.replay_s = self.replay_s.min(MAX_REPLAY_S);
     }
 
-    /// The media files the scenes it may show play (each once): their sound is recorded with it.
-    pub fn media_files(&self) -> Vec<&Path> {
-        let mut files: Vec<&Path> = Vec::new();
+    /// The media files the scenes it may show play (each once, however its path is spelled: no "/./", no "//"): their
+    /// sound is recorded with it.
+    pub fn media_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = Vec::new();
         for l in self.scene.iter().chain(self.collection.iter()).flat_map(|s| s.layers.iter()) {
             if let Source::Media { path, .. } = &l.source {
-                if !files.contains(&path.as_path()) {
+                let path: PathBuf = path.components().collect();
+                if !files.contains(&path) {
                     files.push(path);
                 }
             }
@@ -3482,7 +3484,7 @@ mod tests {
         let r = Rect { x: 0, y: 0, width: 640, height: 360 };
         let media = |p: &str| crate::scene::Layer::plain(Source::Media { path: p.into(), looped: true }, r);
         let scene = |layers| crate::scene::Scene { width: 1920, height: 1080, layers };
-        o.scene = Some(scene(vec![media("/v/vinheta.mkv"), media("/v/vinheta.mkv")]));
+        o.scene = Some(scene(vec![media("/v/vinheta.mkv"), media("/v//./vinheta.mkv")]));
         o.collection = vec![scene(vec![media("/v/fundo.webm")])];
         let t = o.audio_targets();
         assert_eq!(

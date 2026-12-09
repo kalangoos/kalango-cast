@@ -2421,7 +2421,7 @@ fn grant_json(g: &Grant) -> Value {
 /// file's. The one place that says it: what a grant is checked against, and whether a recording is silent, come from here.
 fn sounds_of(o: &RecordOptions) -> Sounds {
     let programs = o.app_audio.iter().map(|a| OtherSound::Program { binary: a.binary.clone(), name: a.name.clone() });
-    let files = o.media_files().into_iter().map(|p| OtherSound::File(p.to_path_buf()));
+    let files = o.media_files().into_iter().map(OtherSound::File);
     Sounds { mic: captures(&o.mic), computer: captures(&o.desktop_audio), others: programs.chain(files).collect() }
 }
 
@@ -2596,6 +2596,8 @@ const MAX_NAME_CHARS: usize = 256;
 const MAX_PATH_CHARS: usize = 4096;
 /// How much of any one field the approval text shows; the rest is counted, not shown.
 const SHOW_CHARS: usize = 200;
+/// At most this many characters of a media file's path in the approval text ([`quote_path`]).
+const SHOW_PATH: usize = 120;
 
 fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
     if s.chars().nth(max).is_some() {
@@ -3036,6 +3038,17 @@ fn quote_short(s: &str) -> String {
     format!("{}…\" {}", &q[..q.len() - 1], trf("({n} characters in all)", &[("n", total.to_string())]))
 }
 
+/// [`quote`] for a media file's path or name: whole up to [`SHOW_PATH`] characters, else its start and its end (where it
+/// is and its name), each in quotes of its own (a path cannot fake them: its own quotes are escaped).
+fn quote_path(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= SHOW_PATH {
+        return quote(s);
+    }
+    let part = |c: &[char]| quote(&c.iter().collect::<String>());
+    format!("{}…{}", part(&chars[..SHOW_PATH / 2]), part(&chars[chars.len() - SHOW_PATH / 2..]))
+}
+
 /// A sound's line: whether it is captured is a fixed word of ours ("off", or "ON —" and which device), never a name the
 /// requester spelled (a device named "off" reads `ON — device "off"`).
 fn audio_text(c: &Option<AudioChoice>) -> String {
@@ -3069,14 +3082,14 @@ fn app_audio_text(o: &RecordOptions) -> String {
     )
 }
 
-/// The media files' sound's line: each file (quoted), by its name, or by its path (`whole`); empty when there is none.
-fn media_audio_text(o: &RecordOptions, whole: bool) -> String {
-    let shown = |p: &Path| p.file_name().filter(|_| !whole).map_or_else(|| quote(&p.to_string_lossy()), |n| quote_short(&n.to_string_lossy()));
-    let files: Vec<String> = o.media_files().into_iter().map(shown).collect();
+/// The media files' sound's line: each file's path (at most [`MAX_SCENE_SOURCES`] of them, each as [`quote_path`] shows
+/// it); empty when there is none.
+fn media_audio_text(o: &RecordOptions) -> String {
+    let files: Vec<String> = o.media_files().iter().map(|p| quote_path(&p.to_string_lossy())).collect();
     if files.is_empty() {
         return String::new();
     }
-    trf("ON — {files}, each on a track of its own", &[("files", files.join(", "))])
+    trf("ON — {files}", &[("files", files.join(", "))])
 }
 
 /// The computer's sound's line: [`audio_text`], and, when the device named is virtual (a mix, a loopback), that it may
@@ -3128,7 +3141,7 @@ fn describe_source(source: &Source, seen: &Seen) -> String {
         // a media file: its sound goes into the recording too
         Source::Media { path, looped } => trf(
             if *looped { n_("media file {name}, in a loop, with its sound") } else { n_("media file {name}, with its sound") },
-            &[("name", quote_short(&path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())))],
+            &[("name", quote_path(&path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())))],
         ),
         // a program's camera says so: its name is the one the program gave it
         Source::Camera { node } => match seen.camera(node) {
@@ -3228,7 +3241,8 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) -> Fa
         desktop_audio: desktop_text(o),
         mic: audio_text(&o.mic),
         app_audio: app_audio_text(o),
-        media_audio: media_audio_text(o, false),
+        // (whole paths, as the file's: the window cuts them in the middle)
+        media_audio: media_audio_text(o),
         // the folder and the file: the same file name in another folder is another destination (escaped; at most 4096
         // characters, the window cuts it in the middle and the description has it whole)
         file: quote(&o.path.to_string_lossy()),
@@ -3254,7 +3268,7 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
         (false, true) => tr("refused: the file already exists"),
         (false, false) => tr("new file"),
     };
-    let Facts { source, desktop_audio, mic, app_audio, iso_audio, replay, .. } = facts_of(o, window, found);
+    let Facts { source, desktop_audio, mic, app_audio, media_audio, iso_audio, replay, .. } = facts_of(o, window, found);
     let file = quote(&o.path.file_name().unwrap_or_default().to_string_lossy());
     let codec = match o.codec {
         cast_core::VideoCodec::H264 => "H.264",
@@ -3286,10 +3300,6 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
     if !app_audio.is_empty() {
         facts.push((tr("Programs' sound"), app_audio));
     }
-    let media_audio = media_audio_text(o, true);
-    if !media_audio.is_empty() {
-        facts.push((tr("Media files' sound"), media_audio));
-    }
     facts.push((tr("Video"), video));
     let others = o.format_paths();
     if !others.is_empty() {
@@ -3311,6 +3321,10 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
         facts.push((tr("Replay buffer"), replay));
     }
     facts.push((tr("Folder"), folder));
+    // the media files' paths after everything else: whatever they are, no other line is pushed out of view by them
+    if !media_audio.is_empty() {
+        facts.push((tr("Media files' sound"), media_audio));
+    }
     facts.iter().map(|(label, value)| format!("{label}: {value}")).collect::<Vec<_>>().join("\n")
 }
 
@@ -10770,6 +10784,34 @@ mod tests {
         assert_eq!(call_from(&other, &verified(me, 2), "record.start", by_hand)["error"]["code"], CONSENT_REQUIRED);
         assert_eq!(questions(&olog), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A media file's path never hides another line of what the person approves: it comes last, its start and its end
+    /// at most, the same file once however it is spelled, and never by way of "..".
+    #[test]
+    fn a_media_path_never_hides_another_line_of_the_approval() {
+        let start = |paths: &[&str]| {
+            let layer = |p: &&str| json!({"source": {"kind": "media", "path": p}, "place": {"x": 0, "y": 0, "width": 1280, "height": 720}});
+            let layers: Vec<Value> = paths.iter().map(layer).collect();
+            parse_start(&json!({"path": "/home/me/Videos/a.mp4", "mic": true, "scene": {"width": 1280, "height": 720, "layers": layers}}))
+        };
+        let long = format!("/v/{}vinheta.mkv", "pasta/".repeat(600));
+        let o = start(&[&long, "/v//x/./b.mkv", "/v/x/b.mkv"]).unwrap();
+        assert_eq!(o.media_files(), [PathBuf::from(&long), PathBuf::from("/v/x/b.mkv")]);
+        assert!(o.media_files()[1].to_string_lossy() == "/v/x/b.mkv", "as it is read");
+        let text = describe(&o);
+        let (others, media) = text.rsplit_once('\n').unwrap();
+        assert!(media.starts_with(tr("Media files' sound")), "{text}");
+        assert!(media.contains("\"/v/pasta/") && media.contains("/vinheta.mkv\"") && media.contains("\"/v/x/b.mkv\""), "{media}");
+        assert!(media.chars().count() < 2 * SHOW_PATH + 60 && others.lines().all(|l| l.chars().count() < 600), "{text}");
+        assert!(others.contains(tr("Microphone")) && others.contains(tr("Folder")), "{text}");
+        let facts = facts_of(&o, None, &Seen::default()).media_audio;
+        assert!(media.ends_with(&facts), "the same words on its own row: {facts}");
+        // the quotes around what was left out are ours: a path's own are escaped
+        assert_eq!(quote_path("/v/a\"…\"b.mkv"), r#""/v/a\"…\"b.mkv""#);
+        for bad in ["/v/../etc/x.mkv", "/v/x/..", "v/x.mkv"] {
+            assert!(start(&[bad]).is_err(), "{bad}");
+        }
     }
 
     /// What the person allowed for longer never covers a sound they did not hear of (round 40: programs' and media files'

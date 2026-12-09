@@ -297,7 +297,7 @@ pub fn open(t: &Rc<Targets>) {
     left.append(&opts_title);
     let opts = vbox(10);
     opts.set_margin_top(12);
-    // the cursor is the engine's; the others are the design's and not in the engine yet
+    // the cursor is the engine's
     t.cursor.add_css_class("add-check");
     if let Some(parent) = t.cursor.parent() {
         if let Some(b) = parent.downcast_ref::<gtk::Box>() {
@@ -305,12 +305,7 @@ pub fn open(t: &Rc<Targets>) {
         }
     }
     opts.append(&t.cursor);
-    // (a separate ISO file per video source is not in the engine: not offered, never a dead check)
-    for name in [tr("Crop the window's borders")] {
-        let c = gtk::CheckButton::builder().label(name).css_classes(["add-check"]).sensitive(false).build();
-        c.set_tooltip_text(Some(tr("Not in the engine yet.")));
-        opts.append(&c);
-    }
+    // (a separate ISO file per video source and the crop of a window's borders are not in the engine: not offered)
     // a window shown only while it has the focus: where the compositor says which window has it; elsewhere said why
     let focus = gtk::CheckButton::builder().label(tr("Show only while the window has focus")).css_classes(["add-check"]).build();
     let focus_note = label(tr("This session's compositor does not say which window has the focus: the window always shows."), &["t11", "muted"]);

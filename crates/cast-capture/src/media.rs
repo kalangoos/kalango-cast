@@ -10,6 +10,8 @@
 //! The pictures are written into buffers handed back by whoever takes them ([`MediaFrames`]): none is allocated per
 //! picture once the first two exist.
 
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,6 +122,8 @@ fn hand_out(path: &Path, pcm: &[u8], first_ns: i64) {
 /// A file playing: stopped when dropped.
 pub struct MediaPlayer {
     pipeline: gst::Pipeline,
+    /// The file, open for as long as anything plays it (the pipeline reads it by its descriptor).
+    opened: Arc<File>,
     stop: Arc<AtomicBool>,
     bus: Option<JoinHandle<()>>,
     pub frames: Arc<Mutex<MediaFrames>>,
@@ -129,15 +133,20 @@ fn err(e: impl std::fmt::Display) -> CaptureError {
     CaptureError(cast_core::trf("The media file could not be played: {why}", &[("why", e.to_string())]))
 }
 
-/// Whether `path` may be played: a plain file (never a device or a pipe, whose opening could wait) that can be read.
+/// Whether `path` may be played now ([`open`]).
 pub fn check(path: &Path) -> Result<(), CaptureError> {
+    open(path).map(|_| ())
+}
+
+/// Opens `path` to be played: a plain file (never a device or a pipe, whose opening could wait) that can be read.
+fn open(path: &Path) -> Result<File, CaptureError> {
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| err(cast_core::text::humane(&e.to_string())))?;
     match f.metadata() {
-        Ok(m) if m.is_file() => Ok(()),
+        Ok(m) if m.is_file() => Ok(f),
         _ => Err(err(cast_core::tr("it is not a file"))),
     }
 }
@@ -163,12 +172,14 @@ impl MediaPlayer {
     /// Plays `path` (from its start again at its end when `looped`): its pictures at `size` into [`MediaPlayer::frames`],
     /// its sound to whoever takes it ([`take_sound`]). `on_error` is told, once, if it stops on an error.
     pub fn start(path: &Path, looped: bool, size: (u32, u32), on_error: impl FnOnce(&str) + Send + 'static) -> Result<MediaPlayer, CaptureError> {
-        check(path)?;
+        // opened once: every time round plays this very file, whatever is at its path by then
+        let opened = Arc::new(open(path)?);
         gst::init().map_err(err)?;
         let (w, h) = decode_size(size);
         let frames: Arc<Mutex<MediaFrames>> = Arc::default();
         let pipeline = gst::Pipeline::new();
-        let src = gst::ElementFactory::make("filesrc").property("location", path).build().map_err(err)?;
+        let location = format!("/proc/self/fd/{}", opened.as_raw_fd());
+        let src = gst::ElementFactory::make("filesrc").property("location", location).build().map_err(err)?;
         let decode = gst::ElementFactory::make("decodebin").build().map_err(err)?;
         pipeline.add_many([&src, &decode]).map_err(err)?;
         src.link(&decode).map_err(err)?;
@@ -215,12 +226,14 @@ impl MediaPlayer {
         });
         let stop = Arc::new(AtomicBool::new(false));
         let bus = pipeline.bus().ok_or_else(|| err("bus"))?;
-        let mut player = MediaPlayer { pipeline, stop: stop.clone(), bus: None, frames: frames.clone() };
+        let mut player = MediaPlayer { pipeline, opened: opened.clone(), stop: stop.clone(), bus: None, frames: frames.clone() };
         let pipeline = &player.pipeline;
         play(pipeline, &bus, &stop).map_err(err)?;
         let thread = {
             let (stop, frames, weak) = (stop.clone(), frames.clone(), pipeline.downgrade());
             let watch = move || {
+                // (kept open while this may start it again: its number is never another file's)
+                let _opened = opened;
                 let kinds = [gst::MessageType::Eos, gst::MessageType::Error];
                 let mut began = std::time::Instant::now();
                 while !stop.load(Ordering::Acquire) {
@@ -284,6 +297,9 @@ impl MediaPlayer {
         }
     }
 }
+
+/// How long stopping one waits for its threads (they end by themselves after it).
+const END_WITHIN: Duration = Duration::from_secs(2);
 
 /// How long a file has to be ready to play (its decoders found, its first picture and sound decoded).
 const READY_WITHIN: Duration = Duration::from_secs(10);
@@ -382,12 +398,28 @@ fn audio_branch(pipeline: &gst::Pipeline, file: &Path) -> Result<gst::Element, C
 impl Drop for MediaPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // (its thread first: it never starts the file again once this stops it; dropped from that very thread, it ends by
-        // itself)
-        if let Some(t) = self.bus.take().filter(|t| t.thread().id() != std::thread::current().id()) {
-            let _ = t.join();
+        let (pipeline, opened, watch) = (self.pipeline.clone(), self.opened.clone(), self.bus.take());
+        let own = watch.as_ref().is_some_and(|t| t.thread().id() == std::thread::current().id());
+        let (tx, ended) = std::sync::mpsc::channel::<()>();
+        // its thread first (it never starts the file again once this stops it), then the pipeline, then the file
+        let end = move || {
+            if let Some(t) = watch {
+                let _ = t.join();
+            }
+            let _ = pipeline.set_state(gst::State::Null);
+            drop((opened, tx));
+        };
+        // either may be waiting (for a slow disk, for a lock the caller holds): waited for a moment, never for good, and
+        // not at all from its own thread
+        match std::thread::Builder::new().name("cast-media-end".into()).spawn(end) {
+            Ok(_) if own => {}
+            Ok(_) => {
+                let _ = ended.recv_timeout(END_WITHIN);
+            }
+            Err(_) => {
+                let _ = self.pipeline.set_state(gst::State::Null);
+            }
         }
-        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
 
@@ -506,6 +538,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The file opened is the one that plays, every time round: with a pipe put at its path meanwhile (opening it would
+    /// wait for ever), it goes on.
+    #[test]
+    fn a_file_replaced_while_it_loops_is_never_opened_again() {
+        let dir = scratch("replaced");
+        let file = dir.join("a.mkv");
+        if made(&file, CLIP) {
+            let p = MediaPlayer::start(&file, true, (64, 36), |why| panic!("{why}")).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+            let end = Instant::now() + Duration::from_secs(20);
+            // (pictures of the third time round: `at` is how many there were at its start)
+            let mut at = None;
+            loop {
+                let (loops, shown, failed) = {
+                    let f = lock(&p.frames);
+                    (f.loops, f.shown, f.failed.clone())
+                };
+                assert!(Instant::now() < end && failed.is_none(), "{loops} loops, {failed:?}");
+                if loops >= 2 && shown > *at.get_or_insert(shown) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let t = Instant::now();
+            drop(p);
+            assert!(t.elapsed() < END_WITHIN, "stopped at once: {:?}", t.elapsed());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stopping one never waits for good, not even for a thread of its own that waits for what the caller holds.
+    #[test]
+    fn stopping_a_file_never_waits_for_good() {
+        let dir = scratch("stop");
+        let file = dir.join("a.mkv");
+        if made(&file, CLIP) {
+            let p = MediaPlayer::start(&file, true, (64, 36), |_| {}).unwrap();
+            p.started(Duration::from_secs(10)).unwrap();
+            let frames = p.frames.clone();
+            let held = lock(&frames);
+            std::thread::sleep(Duration::from_millis(500));
+            let t = Instant::now();
+            drop(p);
+            assert!(t.elapsed() < END_WITHIN + Duration::from_secs(3), "{:?}", t.elapsed());
+            drop(held);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A piece of sound: when it is due, how many samples, its peak, how long after its moment it came.
+    type Heard = (i64, usize, f32, i64);
+
     /// A file with pictures and sound, looping: the pictures come at the layer's size as they are due, again from the
     /// start at its end; the sound comes whole (no gap but at a loop), each piece when it is due and at the very moment
     /// the last one ends, as loud as it is in the file and never louder (a decoder carried over the loop made an Opus
@@ -518,8 +603,7 @@ mod tests {
             if !made(&file, &clip) {
                 continue;
             }
-            // (when it is due, how many samples, its peak, how long after its moment it came)
-            let heard: Arc<Mutex<Vec<(i64, usize, f32, i64)>>> = Arc::default();
+            let heard: Arc<Mutex<Vec<Heard>>> = Arc::default();
             let h2 = heard.clone();
             let taking = take_sound(&file, move |p| {
                 let peak = p.pcm.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -552,7 +636,7 @@ mod tests {
             let peaks: Vec<f32> = pieces.iter().map(|p| p.2).collect();
             assert!(peaks.iter().filter(|p| (0.45..0.55).contains(*p)).count() > peaks.len() / 2, "{which}: as loud as in the file: {peaks:?}");
             assert!(peaks.iter().all(|p| *p < 0.6), "{which}: never louder: {peaks:?}");
-            let after = |w: &[(i64, usize, f32, i64)]| w[1].0 - w[0].0 - w[0].1 as i64 * 1_000_000_000 / i64::from(RATE);
+            let after = |w: &[Heard]| w[1].0 - w[0].0 - w[0].1 as i64 * 1_000_000_000 / i64::from(RATE);
             let gaps = pieces.windows(2).filter(|w| after(w).abs() > 10_000_000).count();
             assert!(gaps as u64 <= loops + 1, "{which}: {gaps} gaps in the sound, {loops} loops");
             drop(taking);

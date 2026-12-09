@@ -358,8 +358,10 @@ impl Scene {
             if matches!(&l.source, Source::Image { path } if !path.is_absolute()) {
                 return Err(tr("A picture's path must be absolute").into());
             }
-            if matches!(&l.source, Source::Media { path, .. } if !path.is_absolute()) {
-                return Err(tr("A media file's path must be absolute").into());
+            // (no "..": what the person reads is where the file is)
+            let up = |p: &std::path::Path| p.components().any(|c| c == std::path::Component::ParentDir);
+            if matches!(&l.source, Source::Media { path, .. } if !path.is_absolute() || up(path)) {
+                return Err(tr("A media file's path must be absolute, with no .. in it").into());
             }
             // an area too small or past any screen: refused, never drawn as its whole monitor
             l.source.check_area()?;
