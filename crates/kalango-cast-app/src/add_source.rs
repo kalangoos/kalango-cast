@@ -374,6 +374,7 @@ pub fn open(t: &Rc<Targets>) {
         .resizable(false)
         .css_classes(["cast-dialog", "add-dialog"])
         .build();
+    crate::panic_key::listen(&dialog);
     let no_titlebar = hbox(0);
     no_titlebar.set_visible(false);
     dialog.set_titlebar(Some(&no_titlebar));
@@ -1008,7 +1009,7 @@ mod tests {
             pick(&d, "Camera");
             act(&d);
             assert_eq!(layers(), before);
-            assert!(note(&d).contains("record"), "{}", note(&d));
+            assert_eq!(note(&d), tr("The scenes do not change while recording: add it when the recording ends."));
             assert!(dialog().is_some(), "it stays open, saying why");
             d.close();
             spin(0.05);

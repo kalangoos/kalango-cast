@@ -122,6 +122,78 @@ pub struct RecordOptions {
     /// The computer's sound named is a virtual device (a mix, a loopback): it may carry a microphone (said to the person).
     #[serde(skip)]
     pub desktop_virtual: bool,
+    /// What is muted (`audio.mute`), shared with the service: a recording still starting is muted from its first sample.
+    #[serde(skip)]
+    pub mutes: MuteSwitch,
+}
+
+/// What a recording has muted (`audio.mute`): the computer's sound and the microphone, read by the sound thread (an atomic
+/// each) and set by the service, also while the recording is still starting. It remembers when the microphone was muted:
+/// what is said then is heard by nobody, the captions (which listen to the microphone on their own) included.
+#[derive(Clone, Default)]
+pub struct MuteSwitch(Arc<Mutes>);
+
+/// Nothing of it: a request is told from another by how it prints ([`RecordOptions`]), and what is muted captures less,
+/// never more: the same request to the person, muted or not.
+impl std::fmt::Debug for MuteSwitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MuteSwitch")
+    }
+}
+
+#[derive(Default)]
+struct Mutes {
+    desktop: AtomicBool,
+    mic: AtomicBool,
+    /// When the microphone was muted: since, until (CLOCK_MONOTONIC ns; None: still), in order.
+    mic_spans: Mutex<Vec<(u64, Option<u64>)>>,
+}
+
+/// The stretches of a muted microphone remembered: past it the two oldest become one (muted between them too).
+const MAX_MUTE_SPANS: usize = 64;
+
+impl MuteSwitch {
+    /// Mutes (`true`) or unmutes each sound (`None`: as it is): what is muted now (the computer's sound, the microphone).
+    pub fn set(&self, desktop: Option<bool>, mic: Option<bool>) -> (bool, bool) {
+        if let Some(on) = desktop {
+            self.0.desktop.store(on, Ordering::Release);
+        }
+        if let Some(on) = mic {
+            let mut spans = lock(&self.0.mic_spans);
+            if on != self.0.mic.load(Ordering::Acquire) {
+                // muted from before its first silent sample, until after its last one
+                if on {
+                    spans.push((monotonic_ns(), None));
+                    if spans.len() > MAX_MUTE_SPANS {
+                        let first = spans.remove(0);
+                        spans[0].0 = first.0;
+                    }
+                    self.0.mic.store(true, Ordering::Release);
+                } else {
+                    self.0.mic.store(false, Ordering::Release);
+                    if let Some(last) = spans.last_mut() {
+                        last.1 = Some(monotonic_ns());
+                    }
+                }
+            }
+        }
+        self.now()
+    }
+
+    /// What is muted now: (the computer's sound, the microphone).
+    pub fn now(&self) -> (bool, bool) {
+        (self.is_muted(true), self.is_muted(false))
+    }
+
+    fn is_muted(&self, desktop: bool) -> bool {
+        let flag = if desktop { &self.0.desktop } else { &self.0.mic };
+        flag.load(Ordering::Acquire)
+    }
+
+    /// When the microphone was muted: since, until (None: still), CLOCK_MONOTONIC ns, in order.
+    pub fn mic_spans(&self) -> Vec<(u64, Option<u64>)> {
+        lock(&self.0.mic_spans).clone()
+    }
 }
 
 /// What a recording with these sound `targets` captures: (the computer's sound, the microphone); nothing when its sound
@@ -177,6 +249,7 @@ impl RecordOptions {
             desktop_serial: None,
             mic_serial: None,
             desktop_virtual: false,
+            mutes: MuteSwitch::default(),
         }
     }
 
@@ -761,8 +834,6 @@ pub struct View {
     info: EncoderInfo,
     size: (u32, u32),
     audio_tracks: u32,
-    /// Each sound track's mute (shared with the sound thread), with whether it is the computer's sound.
-    mutes: Vec<(bool, Arc<AtomicBool>)>,
     /// What it captures: (the computer's sound, the microphone).
     captures: (bool, bool),
     cpu_start: u64,
@@ -1579,8 +1650,10 @@ struct AudioTrackState {
     pending: Vec<f32>,
     /// Media time of the next packet.
     packets: u64,
-    /// Muted (`audio.mute`): each 20 ms frame is made silent before it is encoded and offered to the live.
-    muted: Arc<AtomicBool>,
+    /// Muted (`audio.mute`): its samples are made silent before they are encoded and offered to the live.
+    mutes: MuteSwitch,
+    /// The computer's sound (else the microphone).
+    desktop: bool,
 }
 
 struct AudioState {
@@ -1603,13 +1676,16 @@ impl AudioState {
         let mut rest = samples;
         while !rest.is_empty() {
             let take = (frame_len - t.pending.len()).min(rest.len());
-            t.pending.extend_from_slice(&rest[..take]);
+            // muted: silence in the samples' place (the track keeps its time; the file and the live get the same), and
+            // in what waited to fill this frame
+            if t.mutes.is_muted(t.desktop) {
+                t.pending.fill(0.0);
+                t.pending.resize(t.pending.len() + take, 0.0);
+            } else {
+                t.pending.extend_from_slice(&rest[..take]);
+            }
             rest = &rest[take..];
             if t.pending.len() == frame_len {
-                // muted: the frame goes as silence (the track keeps its time; the file and the live get the same)
-                if t.muted.load(Ordering::Relaxed) {
-                    t.pending.fill(0.0);
-                }
                 let start = t.timeline.start_ns().unwrap_or(0).max(0) as u64;
                 let pts = start + t.packets * 20_000_000;
                 // the live gets the same 20 ms (a reused buffer; never waits: a busy live loses it)
@@ -2684,19 +2760,16 @@ impl Recorder {
         let targets = options.audio_targets();
         let mut audio_tracks = Vec::new();
         let mut audio_states = Vec::new();
-        // each track's mute, with whether it is the computer's sound (else the microphone)
-        let mut mutes: Vec<(bool, Arc<AtomicBool>)> = Vec::new();
         for (target, name) in &targets {
             let enc = OpusEncoder::new(2, 128_000).map_err(|e| e.0)?;
             audio_tracks.push(AudioTrack { channels: 2, pre_skip: enc.pre_skip, input_sample_rate: 48_000, name: tr(name).to_string() });
-            let muted = Arc::new(AtomicBool::new(false));
-            mutes.push((matches!(target, AudioTarget::Desktop { .. }), muted.clone()));
             audio_states.push(AudioTrackState {
                 timeline: AudioTimeline::new(48_000, 10_000_000),
                 encoder: enc,
                 pending: Vec::with_capacity(FRAME_SAMPLES * 2),
                 packets: 0,
-                muted,
+                mutes: options.mutes.clone(),
+                desktop: matches!(target, AudioTarget::Desktop { .. }),
             });
         }
 
@@ -2890,8 +2963,6 @@ impl Recorder {
         };
         let audio_tracks = if audio.is_some() { targets.len() as u32 } else { 0 };
         let captures = captures_of(&targets, audio.is_some());
-        // (no sound captured: nothing to mute)
-        let mutes = if audio.is_some() { mutes } else { Vec::new() };
         let capture = Arc::new(Capture {
             video: Mutex::new(Some(video)),
             audio: Mutex::new(audio),
@@ -2903,7 +2974,6 @@ impl Recorder {
         }
         let view = Arc::new(View {
             audio_tracks,
-            mutes,
             placeable,
             replay,
             captures,
@@ -3091,25 +3161,12 @@ impl View {
         }
     }
 
-    /// Mutes or unmutes the computer's sound and the microphone (`None` leaves it as it is): silence goes in their
-    /// place from the next 20 ms frame, in the file, its ISO tracks, the replay buffer and the live. What is muted now
-    /// (the computer's sound, the microphone); an error when the recording captures no sound at all.
-    pub fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> Result<(bool, bool), String> {
-        if self.mutes.is_empty() {
-            return Err(tr("This recording captures no sound").into());
-        }
-        for (is_desktop, flag) in &self.mutes {
-            if let Some(on) = if *is_desktop { desktop } else { mic } {
-                flag.store(on, Ordering::Relaxed);
-            }
-        }
-        Ok(self.muted())
-    }
-
-    /// What is muted now: (the computer's sound, the microphone).
-    fn muted(&self) -> (bool, bool) {
-        let of = |desktop: bool| self.mutes.iter().any(|(d, f)| *d == desktop && f.load(Ordering::Relaxed));
-        (of(true), of(false))
+    /// Mutes or unmutes the computer's sound and the microphone (`None` leaves it as it is): silence goes in their place
+    /// from now on, in the file, its ISO tracks, the replay buffer and the live; what is said to a muted microphone is
+    /// not captioned either ([`Status::mic_mutes`]), so a recording with no microphone track mutes it too. What is muted
+    /// now (the computer's sound, the microphone).
+    pub fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> (bool, bool) {
+        self.options.mutes.set(desktop, mic)
     }
 
     /// A copy of the replay buffer and where its clip goes: next to the recording, named by the media time.
@@ -3194,8 +3251,9 @@ impl View {
             audio_tracks: self.audio_tracks,
             captures_desktop: self.captures.0,
             captures_mic: self.captures.1,
-            muted_desktop: self.muted().0,
-            muted_mic: self.muted().1,
+            muted_desktop: self.options.mutes.now().0,
+            muted_mic: self.options.mutes.now().1,
+            mic_mutes: self.options.mutes.mic_spans(),
             audio_packets: c.audio_packets.load(Ordering::Relaxed),
             audio_corrections: c.audio_corrections.load(Ordering::Relaxed),
             encode_ms_avg: c.encode_ns_sum.load(Ordering::Relaxed) as f64 / frames.max(1) as f64 / 1e6,
@@ -5614,7 +5672,8 @@ mod tests {
                 encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
                 pending: Vec::with_capacity(FRAME_SAMPLES * 2),
                 packets: 0,
-                muted: Arc::default(),
+                mutes: MuteSwitch::default(),
+                desktop: true,
             }],
             pool,
             mux,
@@ -5638,8 +5697,9 @@ mod tests {
         assert!(pcm.capacity() >= 55_555, "from the pool");
     }
 
-    /// A muted track keeps its time (a packet every 20 ms, in the file and on the live) but carries silence from the
-    /// next frame; unmuted, the sound comes back.
+    /// A muted track keeps its time (a packet every 20 ms, in the file and on the live) but carries silence from that
+    /// moment, what waited to fill a frame included; unmuted, the sound comes back, with nothing of what was muted; the
+    /// other sound's mute is not its own.
     #[test]
     fn a_muted_track_goes_on_as_silence() {
         use crate::live::LiveIn;
@@ -5647,7 +5707,7 @@ mod tests {
         let (pool, _recycle) = Pool::new(1 << 10);
         let (live_tx, live_rx) = mpsc::sync_channel(64);
         let (pcm_pool, pcm_recycle) = Pool::new(FRAME_SAMPLES * 2);
-        let muted: Arc<AtomicBool> = Arc::default();
+        let mutes = MuteSwitch::default();
         let mut st = AudioState {
             live: Arc::new(Mutex::new(Some(LiveSoundTap { tx: live_tx, pool: pcm_pool, recycle: pcm_recycle }))),
             clock: MediaClock::with_origin(0),
@@ -5657,7 +5717,8 @@ mod tests {
                 encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
                 pending: Vec::with_capacity(FRAME_SAMPLES * 2),
                 packets: 0,
-                muted: muted.clone(),
+                mutes: mutes.clone(),
+                desktop: false,
             }],
             pool,
             mux,
@@ -5665,31 +5726,65 @@ mod tests {
             error: Arc::new(Mutex::new(None)),
             notify: Arc::new(|_| {}),
         };
-        let tone: Vec<f32> = (0..FRAME_SAMPLES * 2).map(|i| ((i / 2) as f32 * 0.05).sin() * 0.5).collect();
+        // half frames of a steady 0.5, so a mute falls in the middle of a frame
+        let half = vec![0.5f32; FRAME_SAMPLES];
         let mut k = 0i64;
         let mut feed = |st: &mut AudioState, n: i64| {
             for _ in 0..n {
-                AudioSink::samples(st, 0, &tone, FRAME_SAMPLES, k * 20_000_000);
+                AudioSink::samples(st, 0, &half, FRAME_SAMPLES / 2, k * 10_000_000);
                 k += 1;
             }
         };
-        let live_loud = |rx: &mpsc::Receiver<LiveIn>| -> Vec<bool> {
+        // each 20 ms on the live: the samples that carry sound, of all of them
+        let loud = |rx: &mpsc::Receiver<LiveIn>| -> Vec<usize> {
             std::iter::from_fn(|| rx.try_recv().ok())
-                .filter_map(|m| if let LiveIn::Pcm { pcm, .. } = m { Some(pcm.iter().any(|s| s.abs() > 1e-6)) } else { None })
+                .filter_map(|m| if let LiveIn::Pcm { pcm, .. } = m { Some(pcm.iter().filter(|s| **s != 0.0).count()) } else { None })
                 .collect()
         };
         let packets = |rx: &mpsc::Receiver<MuxMsg>| std::iter::from_fn(|| rx.try_recv().ok()).filter(|m| matches!(m, MuxMsg::Audio { .. })).count();
+        let whole = FRAME_SAMPLES * 2;
+        feed(&mut st, 4);
+        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole; 2], 2), "sound before the mute");
+        // the computer's sound muted: not this track
+        assert_eq!(mutes.set(Some(true), None), (true, false));
+        feed(&mut st, 3);
+        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole], 1));
+        // muted half a frame in: that half is silent too, and the file keeps its packet every 20 ms
+        assert_eq!(mutes.set(None, Some(true)), (true, true));
         feed(&mut st, 10);
-        assert!(live_loud(&live_rx).iter().all(|l| *l), "sound before the mute");
-        let before = packets(&mux_rx);
-        muted.store(true, Ordering::Relaxed);
-        feed(&mut st, 10);
-        let heard = live_loud(&live_rx);
-        assert!(!heard.is_empty() && heard.iter().all(|l| !*l), "silence while muted: {heard:?}");
-        assert_eq!(packets(&mux_rx), 10, "the file keeps a packet every 20 ms while muted (had {before} before)");
-        muted.store(false, Ordering::Relaxed);
-        feed(&mut st, 10);
-        assert!(live_loud(&live_rx).iter().all(|l| *l), "the sound comes back");
+        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![0; 5], 5), "silence while muted");
+        // back half a frame in: only what came after it is heard
+        assert_eq!(mutes.set(Some(false), Some(false)), (false, false));
+        feed(&mut st, 3);
+        assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole / 2, whole], 2), "the sound comes back, nothing muted with it");
+    }
+
+    /// When the microphone was muted is remembered, each time it was (asked twice, once); a long list keeps its newest
+    /// stretches, and never forgets a muted moment.
+    #[test]
+    fn the_switch_remembers_when_the_microphone_was_muted() {
+        let m = MuteSwitch::default();
+        assert!(m.mic_spans().is_empty());
+        m.set(Some(true), None);
+        assert!(m.mic_spans().is_empty(), "the computer's sound is not the microphone");
+        let t0 = monotonic_ns();
+        m.set(None, Some(true));
+        m.set(None, Some(true));
+        let t1 = monotonic_ns();
+        let spans = m.mic_spans();
+        assert!(matches!(spans[..], [(since, None)] if since >= t0 && since <= t1), "{spans:?}");
+        m.set(None, Some(false));
+        m.set(None, Some(false));
+        let spans = m.mic_spans();
+        assert!(matches!(spans[..], [(since, Some(until))] if since <= until && until <= monotonic_ns()), "{spans:?}");
+        for _ in 0..MAX_MUTE_SPANS + 5 {
+            m.set(None, Some(true));
+            m.set(None, Some(false));
+        }
+        let many = m.mic_spans();
+        assert_eq!(many.len(), MAX_MUTE_SPANS);
+        assert_eq!(many[0].0, spans[0].0, "muted since the first time, as far as the list says");
+        assert!(many.windows(2).all(|w| w[0].1.is_some_and(|u| u <= w[1].0)));
     }
 
     /// What the live has no room for goes back to its pool (no allocation per frame under congestion).
@@ -5836,7 +5931,8 @@ mod tests {
                 encoder: OpusEncoder::new(2, 128_000).expect("libopus is installed (libopus0)"),
                 pending: Vec::with_capacity(FRAME_SAMPLES * 2),
                 packets: 0,
-                muted: Arc::default(),
+                mutes: MuteSwitch::default(),
+                desktop: true,
             }],
             pool,
             mux,

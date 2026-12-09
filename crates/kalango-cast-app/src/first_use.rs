@@ -952,13 +952,13 @@ mod tests {
             assert!(cards.iter().any(|(p, b)| *p == Profile::Podcast && b.is_active()), "the card lit");
             assert!(!st.desktop.is_active() && st.mic.is_active() && !st.cursor.is_active());
             assert_eq!(*st.folder.borrow(), dir.join("Vídeos"));
-            assert!(note.label().starts_with("Imported"), "{}", note.label());
+            assert_eq!(note.label(), tr("Imported: the Studio now uses these choices."));
             // a key it does not know: nothing changes, and why
             let bad = dir.join("b.kalcast.toml");
             std::fs::write(&bad, "[perfil]\ntipo = \"gamer\"\n[som]\nvolume = true\n").unwrap();
             assert!(import_into(&st, &cards, &note, &bad).is_err());
             assert!(st.profiles.iter().any(|(p, b)| *p == Profile::Podcast && b.is_active()), "unchanged");
-            assert!(note.label().starts_with("Not imported"), "{}", note.label());
+            assert!(note.label().starts_with(&trf("Not imported: {why}", &[("why", String::new())])), "{}", note.label());
             // too big to be a configuration
             let big = dir.join("c.kalcast.toml");
             std::fs::write(&big, "#".repeat(70 * 1024)).unwrap();
@@ -991,15 +991,15 @@ mod tests {
             parts.show(&Test::Reading(Some(11.4), Some(64)));
             assert_eq!((parts.cpu.label().as_str(), parts.gpu.label().as_str()), ("11 %", "64 %"));
             parts.show(&Test::Reading(None, None));
-            assert_eq!(parts.gpu.label().as_str(), "no reading", "no NVML: said, not made up");
+            assert_eq!(parts.gpu.label().as_str(), tr("no reading"), "no NVML: said, not made up");
             let mut c = Capacity { when: 1, encoder: "NVENC".into(), ..Capacity::default() };
             for (j, fps) in [300.0, 70.0, 20.0].into_iter().enumerate() {
                 parts.show(&Test::Cell(1, j, fps));
                 c.fps.push((1, j, fps));
             }
-            assert_eq!(parts.rate.label().as_str(), "20 fps");
+            assert_eq!(parts.rate.label().as_str(), trf("{n} fps", &[("n", "20".into())]));
             let sub = parts.rows[1].sub.label();
-            assert!(sub.contains("room") && sub.contains("at the limit") && sub.contains("no"), "{sub}");
+            assert!([tr("room"), tr("at the limit"), tr("no")].iter().all(|w| sub.contains(w)), "{sub}");
             assert!(!parts.rows[1].bar.is_visible());
             assert!(!parts.cont.is_sensitive(), "on only at the end");
             c.fps.extend([(0, 0, 300.0), (0, 1, 300.0), (0, 2, 300.0)]);

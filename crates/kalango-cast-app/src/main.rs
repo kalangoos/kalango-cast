@@ -32,6 +32,7 @@ mod levels;
 mod model;
 mod motion;
 mod obsws;
+mod panic_key;
 mod performance;
 mod planned;
 mod recovery;

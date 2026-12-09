@@ -567,7 +567,7 @@ fn events_once(socket: &Path, tx: &Sender<Msg>, secret: &Credential, shared: &Mu
             }
             if let Some(r) = reply_of(&line, MUTE_ID) {
                 let muted = r.map(|v| (v["muted_desktop"].as_bool().unwrap_or(false), v["muted_mic"].as_bool().unwrap_or(false)));
-                let _ = tx.send_blocking(Msg::Muted(muted));
+                let _ = tx.send_blocking(Msg::Muted { at: Instant::now(), muted });
                 continue;
             }
             if let Some(r) = live_reply_of(&line) {
@@ -832,6 +832,9 @@ mod tests {
     }
 
     impl rpc::Live for LiveOnly {
+        fn set_muted(&self, _desktop: Option<bool>, _mic: Option<bool>) -> (bool, bool) {
+            (false, false)
+        }
         fn status(&self) -> cast_engine::stats::Status {
             cast_engine::stats::Status { recording: true, ..Default::default() }
         }

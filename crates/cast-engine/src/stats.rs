@@ -140,6 +140,9 @@ pub struct Status {
     /// file and on the live, so the tracks keep their length).
     pub muted_desktop: bool,
     pub muted_mic: bool,
+    /// When this recording's microphone was muted: since, until (None: still), CLOCK_MONOTONIC ns, in order. What was said
+    /// then is in no file: the captions leave it out too.
+    pub mic_mutes: Vec<(u64, Option<u64>)>,
     pub audio_packets: u64,
     pub audio_corrections: u64,
     pub encode_ms_avg: f64,

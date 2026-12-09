@@ -807,9 +807,7 @@ pub trait Live: Send + Sync {
     }
     /// Mutes or unmutes the computer's sound and the microphone (`None`: as it is): what is muted now (the computer's
     /// sound, the microphone).
-    fn set_muted(&self, _desktop: Option<bool>, _mic: Option<bool>) -> Result<(bool, bool), String> {
-        Err(tr("This recording captures no sound").into())
-    }
+    fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> (bool, bool);
     /// A copy of the replay buffer and where its clip goes.
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         Err(tr("This recording has no replay buffer").into())
@@ -875,7 +873,7 @@ impl Live for crate::recorder::View {
             self.resume()
         }
     }
-    fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> Result<(bool, bool), String> {
+    fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> (bool, bool) {
         crate::recorder::View::set_muted(self, desktop, mic)
     }
     fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
@@ -1092,6 +1090,8 @@ enum Slot {
         cancel: Arc<AtomicBool>,
         /// A failure that came before the recording was published.
         failed: Option<String>,
+        /// What is muted in it already (`audio.mute` while it starts: the panic key), from its first sample.
+        mutes: crate::recorder::MuteSwitch,
     },
     Running {
         id: u64,
@@ -2971,7 +2971,18 @@ fn new_token() -> Result<String, RpcError> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-/// What an approval is for: every field of the parsed request, so a different request needs its own approval.
+/// `desktop` and `mic` of an `audio.mute` (or of a start's `muted`): true mutes, false unmutes, left out stays as it is.
+fn mutes_param(v: &Value) -> Result<(Option<bool>, Option<bool>), RpcError> {
+    let flag = |k: &str| match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err((-32602, format!("{k}: {}", tr("expected true or false")))),
+    };
+    Ok((flag("desktop")?, flag("mic")?))
+}
+
+/// What an approval is for: every field of the parsed request, so a different request needs its own approval (what it
+/// starts muted aside: [`crate::recorder::MuteSwitch`]).
 fn fingerprint(o: &RecordOptions) -> String {
     format!("{o:?}")
 }
@@ -3988,6 +3999,13 @@ impl Daemon {
                 // the cameras too: each the very node the person approves (its serial), never another of that name
                 let approved = found.approved();
                 (o.approved_windows, o.approved_cameras) = (approved.windows, approved.cameras);
+                // muted from its first sample (the panic key pressed while it waited): less is captured, never more, so it
+                // is the same request to the person
+                let (desktop, mic) = match params.get("muted").filter(|v| !v.is_null()) {
+                    Some(v) => mutes_param(v)?,
+                    None => (None, None),
+                };
+                o.mutes.set(desktop, mic);
                 // a flood, a made-up request_id, a request that may not replace the held one: refused here, cheaply,
                 // before the compositor (for one source) or the file system is asked anything (two starts never decide at
                 // once; the lock is held only while deciding, never while the compositor, PipeWire or the file system
@@ -4140,7 +4158,7 @@ impl Daemon {
                     }
                     let id = self.core.next_id.fetch_add(1, Ordering::Relaxed) + 1;
                     let cancel = Arc::new(AtomicBool::new(false));
-                    *slot = Slot::Starting { id, cancel: cancel.clone(), failed: None };
+                    *slot = Slot::Starting { id, cancel: cancel.clone(), failed: None, mutes: o.mutes.clone() };
                     // who started it, set with the slot under its lock: never a moment where a recording is there and
                     // its owner is not known
                     *lock(&self.core.started_by) = Some(StartedBy { requester, exe: exe.clone(), window: from_window });
@@ -4388,17 +4406,19 @@ impl Daemon {
                 // silence in place of the computer's sound and/or the microphone (the panic key), or the sound back:
                 // only the registered handler (unmuting captures again)
                 self.may_mute(ctx)?;
-                let flag = |k: &str| match params.get(k) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::Bool(b)) => Ok(Some(*b)),
-                    Some(_) => Err((-32602, format!("{k}: expected true or false"))),
-                };
-                let (desktop, mic) = (flag("desktop")?, flag("mic")?);
+                let (desktop, mic) = mutes_param(params)?;
                 if desktop.is_none() && mic.is_none() {
                     return Err((-32602, "desktop, mic".to_string()));
                 }
-                // which recording, with the lock; the flags set without it
-                let (d, m) = self.running_now()?.set_muted(desktop, mic).map_err(app)?;
+                // which recording (one still starting too: muted from its first sample), with the lock; asked without it
+                let starting = match &*self.core.slot.lock() {
+                    Slot::Starting { mutes, .. } => Some(mutes.clone()),
+                    _ => None,
+                };
+                let (d, m) = match starting {
+                    Some(mutes) => mutes.set(desktop, mic),
+                    None => self.running_now()?.set_muted(desktop, mic),
+                };
                 Ok(json!({"muted_desktop": d, "muted_mic": m}))
             }
             "record.pause" | "record.resume" => {
@@ -4500,6 +4520,8 @@ impl Daemon {
                     "since_ns": before.stretch_since_ns,
                     "until_ns": before.paused_since_ns.unwrap_or_else(cast_core::clock::monotonic_ns),
                     "media_s": before.duration_s,
+                    // what was said to a muted microphone stays out of the captions after the stop too
+                    "mic_mutes": before.mic_mutes.clone(),
                 }));
                 let status = Status { recording: false, ..before };
                 drop(live);
@@ -4980,8 +5002,8 @@ mod tests {
         switches: Arc<Mutex<Vec<(usize, crate::scene::Transition)>>>,
         /// The pictures shown anew.
         pictures: Arc<Mutex<Vec<PathBuf>>>,
-        /// What is muted (the computer's sound, the microphone).
-        mutes: Arc<Mutex<(bool, bool)>>,
+        /// What is muted.
+        mutes: crate::recorder::MuteSwitch,
     }
 
     impl Fake {
@@ -5049,19 +5071,22 @@ mod tests {
             self.pictures.lock().unwrap().push(path.to_path_buf());
             Ok(1)
         }
-        fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> Result<(bool, bool), String> {
-            let mut m = self.mutes.lock().unwrap();
-            if let Some(d) = desktop {
-                m.0 = d;
-            }
-            if let Some(x) = mic {
-                m.1 = x;
-            }
-            Ok(*m)
+        fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> (bool, bool) {
+            self.mutes.set(desktop, mic)
         }
         fn status(&self) -> Status {
             self.touch_unless_quiet();
-            Status { recording: true, path: self.path.clone(), error: self.error.lock().unwrap().clone(), ..Status::default() }
+            let (muted_desktop, muted_mic) = self.mutes.now();
+            let error = self.error.lock().unwrap().clone();
+            Status {
+                recording: true,
+                path: self.path.clone(),
+                error,
+                muted_desktop,
+                muted_mic,
+                mic_mutes: self.mutes.mic_spans(),
+                ..Status::default()
+            }
         }
         fn set_paused(&self, paused: bool) -> Result<(), String> {
             self.touch_unless_quiet();
@@ -5799,7 +5824,7 @@ mod tests {
     /// and a malformed ask is refused before anything changes.
     #[test]
     fn only_the_handler_mutes_and_unmutes_the_sound() {
-        let mutes = Arc::new(Mutex::new((false, false)));
+        let mutes = crate::recorder::MuteSwitch::default();
         let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
         let (ui, _ui_in) = conn(1, my_uid());
         let (other, _other_in) = conn(2, my_uid());
@@ -5810,14 +5835,68 @@ mod tests {
         *d.core.slot.lock() = Slot::Running { id: 1, live: rec.live(), rec, notified: false };
         assert_eq!(call_from(&d, &other, "audio.mute", both.clone())["error"]["code"], NOT_HANDLER, "another program may not mute");
         assert_eq!(call(&d, "audio.mute", json!({"mic": false}))["error"]["code"], NOT_HANDLER, "nor unmute");
-        assert_eq!(*mutes.lock().unwrap(), (false, false));
+        assert_eq!(mutes.now(), (false, false));
         let r = call_from(&d, &ui, "audio.mute", both);
         assert_eq!((r["result"]["muted_desktop"].clone(), r["result"]["muted_mic"].clone()), (json!(true), json!(true)), "{r}");
         let r = call_from(&d, &ui, "audio.mute", json!({"mic": false}));
         assert_eq!((r["result"]["muted_desktop"].clone(), r["result"]["muted_mic"].clone()), (json!(true), json!(false)), "only the mic back: {r}");
         assert_eq!(call_from(&d, &ui, "audio.mute", json!({}))["error"]["code"], -32602, "nothing asked");
         assert_eq!(call_from(&d, &ui, "audio.mute", json!({"desktop": "yes"}))["error"]["code"], -32602);
-        assert_eq!(*mutes.lock().unwrap(), (true, false), "a refused ask changed nothing");
+        assert_eq!(mutes.now(), (true, false), "a refused ask changed nothing");
+    }
+
+    /// The panic key while a recording still starts: the mute is that recording's from its first sample (the very switch
+    /// it starts with), asked meanwhile or with the start itself; the next start is not muted; and what was said to a
+    /// muted microphone is known after the stop too (the captions leave it out).
+    #[test]
+    fn a_recording_still_starting_is_muted_from_its_first_sample() {
+        let seen: Arc<Mutex<Option<crate::recorder::MuteSwitch>>> = Arc::default();
+        let go = Arc::new(AtomicBool::new(false));
+        let (seen2, go2) = (seen.clone(), go.clone());
+        let d = Daemon::default().with_consent(Consent::Allow).with_starter(Arc::new(move |o, _| {
+            *seen2.lock().unwrap() = Some(o.mutes.clone());
+            while !go2.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(Box::new(Fake { path: "/home/me/Videos/p.mp4".into(), mutes: o.mutes.clone(), ..Fake::default() }) as Box<dyn Running>)
+        }));
+        let params = start_params(Path::new("/home/me/Videos/p.mp4"));
+        let both = json!({"muted_desktop": true, "muted_mic": true});
+        std::thread::scope(|sc| {
+            let starting = sc.spawn(|| call(&d, "record.start", params.clone()));
+            let until = Instant::now() + Duration::from_secs(5);
+            while seen.lock().unwrap().is_none() {
+                assert!(Instant::now() < until, "the start began");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(call(&d, "audio.mute", json!({"desktop": true, "mic": true}))["result"], both);
+            assert_eq!(seen.lock().unwrap().as_ref().unwrap().now(), (true, true), "the recording being started");
+            go.store(true, Ordering::SeqCst);
+            assert!(starting.join().unwrap().get("error").is_none());
+        });
+        let st = call(&d, "record.status", json!({}))["result"].clone();
+        assert_eq!((st["muted_desktop"].clone(), st["muted_mic"].clone()), (json!(true), json!(true)), "{st}");
+        assert!(st["mic_mutes"][0][0].as_u64().is_some_and(|t| t > 0) && st["mic_mutes"][0][1].is_null(), "muted since then: {st}");
+        assert!(call(&d, "record.stop", json!({})).get("error").is_none());
+        let last = call(&d, "record.status", json!({}))["result"]["last"].clone();
+        assert_eq!(last["mic_mutes"], st["mic_mutes"], "known after the stop");
+        // with the start itself
+        let mut muted = params.clone();
+        muted["muted"] = json!({"desktop": true, "mic": true});
+        assert!(call(&d, "record.start", muted.clone()).get("error").is_none());
+        assert_eq!(seen.lock().unwrap().as_ref().unwrap().now(), (true, true));
+        assert!(call(&d, "record.stop", json!({})).get("error").is_none());
+        muted["muted"] = json!({"mic": "yes"});
+        assert_eq!(call(&d, "record.start", muted)["error"]["code"], -32602);
+        // the next one is not
+        assert!(call(&d, "record.start", params).get("error").is_none());
+        assert_eq!(seen.lock().unwrap().as_ref().unwrap().now(), (false, false));
+        assert!(call(&d, "record.stop", json!({})).get("error").is_none());
+        // muted or not, it is the same request to the person
+        let o = RecordOptions::new(Source::Monitor { connector: "DP-1".into() }, "/home/me/Videos/p.mp4".into());
+        let fp = fingerprint(&o);
+        o.mutes.set(Some(true), Some(true));
+        assert_eq!(fingerprint(&o), fp);
     }
 
     #[test]

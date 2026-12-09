@@ -253,6 +253,20 @@ pub fn heard(text: &str) {
     changed();
 }
 
+/// What is shown goes at once (the microphone was muted: the last words heard leave the video).
+pub fn clear() {
+    let shown = BURNER.with(|b| {
+        let mut b = b.borrow_mut();
+        if let Some(t) = b.clear.take() {
+            t.remove();
+        }
+        b.line.take().is_some()
+    });
+    if shown {
+        changed();
+    }
+}
+
 /// What the pictures show changed: they are drawn again soon (at once, unless the last update was less than
 /// [`MIN_GAP`] ago).
 fn changed() {

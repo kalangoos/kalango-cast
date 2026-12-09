@@ -1,7 +1,8 @@
 //! "Controle (atalhos, celular, código)" (page "34 · Kalango Cast"). The shortcuts are the app's own, installed on the
 //! window here: recording, the live (the Streaming page's button), the scenes, the marker, the pause, the replay, the
-//! microphone and the panic key (the window's `win.panic`); global ones (with a game in full screen) need the
-//! compositor's bindings. The configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and
+//! microphone and the panic key (`panic_key`); global ones (with a game in full screen) need the compositor's bindings.
+//! Each is a key of the window, never a GTK action of the window or the application: those are on the session bus, where
+//! any program could start a live with one. The configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and
 //! import back, checked strictly. The obs-websocket 5 server is here (see `obsws`, and the README). Pairing a phone has
 //! no code to show yet: the panel says so.
 
@@ -229,6 +230,8 @@ pub struct Studio {
     pub hand: Hand,
     /// The list of the programs allowed for longer.
     pub grants: GrantsPanel,
+    /// The Streaming page's "Go live" / "End live".
+    pub live: gtk::Button,
 }
 
 /// Whether the click being handled is the person's own (a real click or key on Record, or its shortcut): true only
@@ -275,6 +278,11 @@ pub fn by_hand_shortcut(key: gtk::gdk::Key, real: bool, state: gtk::gdk::Modifie
     use gtk::gdk::ModifierType as M;
     let mods = state & (M::SHIFT_MASK | M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK);
     matches!(key.to_lower(), gtk::gdk::Key::r) && real && mods == (M::SHIFT_MASK | M::CONTROL_MASK) && active
+}
+
+/// Whether a key press is the person's own Ctrl+Shift+L: a real event, exactly those modifiers, the window active.
+pub fn by_hand_live(key: gtk::gdk::Key, real: bool, state: gtk::gdk::ModifierType, active: bool) -> bool {
+    crate::panic_key::is_combo(key, gtk::gdk::Key::l, state) && real && active
 }
 
 /// The programs the person allowed to record without asking for longer than one request, on the Control page: what
@@ -482,12 +490,29 @@ fn install_shortcuts(st: &Rc<Studio>) {
         let st = st.clone();
         add("F9", Box::new(move || replay_key(&st.flag, &st.replay)));
     }
-    // Ctrl+Shift+L goes live or ends it (the Streaming page's button, with its destinations); Ctrl+Shift+P is the panic
-    // key: the safe scene on the air and the sound muted (the window's actions)
-    for (trigger, action) in [("<Control><Shift>l", "win.live"), ("<Control><Shift>p", "win.panic")] {
-        let window = st.window.clone();
-        add(trigger, Box::new(move || WidgetExt::activate_action(&window, action, None).is_ok()));
+    {
+        // Ctrl+Shift+L goes live or ends it (the Streaming page's button, with its destinations): the screen goes out of
+        // this computer, so only for the person's own key (a real event, exactly those modifiers, the window active), and
+        // once for a key held down
+        let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+        let (live, window, seen) = (st.live.clone(), st.window.clone(), std::cell::Cell::new(None));
+        keys.connect_key_pressed(move |c, k, _, state| {
+            if !crate::panic_key::is_combo(k, gtk::gdk::Key::l, state) {
+                return glib::Propagation::Proceed;
+            }
+            let now = std::time::Instant::now();
+            // (each repeat of a key held down counts as the last press: only a new press, a second later, is another)
+            let fresh = crate::panic_key::counts(&seen, now, std::time::Duration::from_secs(1));
+            seen.set(Some(now));
+            if fresh && by_hand_live(k, c.current_event().is_some(), state, window.is_active()) && live.is_sensitive() {
+                live.emit_clicked();
+            }
+            glib::Propagation::Stop
+        });
+        st.window.add_controller(keys);
     }
+    // Ctrl+Shift+P, the panic key
+    crate::panic_key::listen(&st.window);
     // Alt+1…9: the collection's scene n, as a click on its row (before recording, the one that goes on the air;
     // while recording scenes, the next one)
     for i in 0..9u32 {
@@ -897,6 +922,45 @@ mod tests {
             assert!(!replay_key(&flag, &replay));
             assert_eq!(clicks.get(), 1, "nothing records");
         });
+    }
+
+    /// Going live by its key is the person's own press only: a real event with the window active and exactly Ctrl+Shift+L.
+    #[test]
+    fn only_the_persons_key_goes_live() {
+        use gtk::gdk::{Key, ModifierType as M};
+        let cs = M::CONTROL_MASK | M::SHIFT_MASK;
+        assert!(by_hand_live(Key::L, true, cs, true));
+        assert!(!by_hand_live(Key::L, false, cs, true), "made up");
+        assert!(!by_hand_live(Key::L, true, cs, false), "another window has the person's attention");
+        assert!(!by_hand_live(Key::L, true, cs | M::SUPER_MASK, true) && !by_hand_live(Key::l, true, M::CONTROL_MASK, true));
+        assert!(!by_hand_live(Key::R, true, cs, true));
+    }
+
+    /// Nothing of the app is a GTK action of the window or the application: they are exported on the session bus
+    /// (`org.gtk.Actions`), where any program of the person could call them (start a live, change what is captured). A
+    /// group of a page's own (`insert_action_group`, the scene editor's) is not exported.
+    #[test]
+    fn nothing_is_an_action_on_the_bus() {
+        let src = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()).join("src");
+        let (mut dirs, mut seen) = (vec![src], 0);
+        while let Some(d) = dirs.pop() {
+            for p in std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                seen += 1;
+                for (n, line) in text.lines().enumerate() {
+                    let adds = [".add_", "action"].concat();
+                    let action =
+                        line.contains(&adds) || line.contains(&["Action", "Entry"].concat()) || line.contains(&["set_", "action_group"].concat());
+                    let on_a_group = line.contains(&format!("group{adds}"));
+                    assert!(!action || on_a_group, "{}:{}: an action of the window or the app is on the bus: {line}", p.display(), n + 1);
+                }
+            }
+        }
+        assert!(seen > 30, "the sources were looked at ({seen})");
     }
 
     fn base() -> Choices {

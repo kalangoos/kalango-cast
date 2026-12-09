@@ -20,6 +20,7 @@ use crate::model::{
     format_timer, CaptureState, DaemonState, DialogKeys, Effect, Model, Msg, Phase, Profile, RequestFacts, Scope, SourceList, StartConfig,
 };
 use crate::motion::{self, Spring};
+use crate::panic_key::{Next, Stage};
 use crate::style;
 
 /// The app's identity: the application id, the `.desktop` file's name and the icon's name.
@@ -161,45 +162,6 @@ pub(crate) struct Widgets {
     pub(crate) mute_now: [gtk::ToggleButton; 2],
 }
 
-/// What the panic key does now ([`plan_panic`]).
-#[derive(Debug, PartialEq)]
-enum Panic {
-    /// Before recording: the next recording starts on this scene of the collection (none chosen, or not there: as it
-    /// is), with no microphone and no computer sound.
-    Before { scene: Option<usize> },
-    /// While recording: the safe scene on the air (its place in the collection and in the recording) or why not, and
-    /// whether there is sound to mute.
-    Recording { switch: Result<(usize, usize), String>, mute: bool },
-}
-
-/// The panic key's plan: `recording` (anything running), `scenes_on` (a recording of scenes), the profile's safe scene
-/// by name, the collection's scene names, each scene's place in the recording (or why it was left out), and what the
-/// recording captures (the computer's sound, the microphone).
-fn plan_panic(
-    recording: bool,
-    scenes_on: bool,
-    safe: Option<&str>,
-    names: &[String],
-    scene_index: &[Result<usize, String>],
-    capture_now: Option<(bool, bool)>,
-) -> Panic {
-    let scene = safe.and_then(|s| names.iter().position(|n| n == s));
-    if !recording {
-        return Panic::Before { scene };
-    }
-    let switch = match (safe, scene) {
-        (None, _) => Err(tr("no safe scene is chosen (Settings)").to_string()),
-        (Some(name), None) => Err(trf("the safe scene “{name}” is not in this profile any more", &[("name", name.to_string())])),
-        (Some(_), Some(_)) if !scenes_on => Err(tr("this recording has no scenes to switch").to_string()),
-        (Some(name), Some(i)) => match scene_index.get(i) {
-            Some(Ok(idx)) => Ok((i, *idx)),
-            _ => Err(trf("“{name}” was left out of this recording", &[("name", name.to_string())])),
-        },
-    };
-    // (not known yet, right after the start: asked anyway, the service says if there is no sound)
-    Panic::Recording { switch, mute: capture_now.is_none_or(|(d, m)| d || m) }
-}
-
 /// Whether a scene picked while recording goes on the air at once: with studio mode off, unless it is on the air
 /// already or a switch is under way (then it is only picked).
 fn switches_at_once(studio_mode: bool, on_air: Option<usize>, pending: Option<usize>, picked: usize) -> bool {
@@ -238,6 +200,14 @@ struct UiState {
     preview_after_picture: bool,
     /// The Mixer's mute buttons are being set by the window (their toggling then asks nothing).
     syncing_mutes: bool,
+    /// The last press of the panic key, what the banner said of it, and whether its mute is about to be asked again.
+    panic: crate::panic_key::PanicKey,
+    panic_said: Option<String>,
+    mute_again: bool,
+    /// How many recordings this window has started: which one runs (what was approved in one is never done in another).
+    recording_no: u64,
+    /// The scenes' names as the recording started with them, in the order of `scene_index`.
+    scene_names: Vec<String>,
     scene_index: Vec<Result<usize, String>>,
 }
 
@@ -463,6 +433,11 @@ fn build(application: &gtk::Application) {
             pending_switch: None,
             preview_after_picture: false,
             syncing_mutes: false,
+            panic: Default::default(),
+            panic_said: None,
+            mute_again: false,
+            recording_no: 0,
+            scene_names: Vec::new(),
             scene_index: Vec::new(),
         }),
         anim: RefCell::new(Anim {
@@ -591,26 +566,11 @@ impl App {
         });
         let (scenes, switch) = (Rc::downgrade(self), Rc::downgrade(self));
         crate::director::set_scene_hooks(crate::director::SceneHooks {
-            scenes: Box::new(move || {
-                let app = scenes.upgrade()?;
-                if !app.model.borrow().is_recording() {
-                    return None;
-                }
-                let (can, on_air) = {
-                    let st = app.st.borrow();
-                    (st.scene_index.iter().map(Result::is_ok).collect::<Vec<_>>(), st.on_air)
-                };
-                if can.is_empty() {
-                    return None;
-                }
-                let names = app.with_collection(|c| c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
-                Some((names.into_iter().enumerate().map(|(i, n)| (n, can.get(i).copied().unwrap_or(false))).collect(), on_air))
-            }),
-            switch: Box::new(move |i: usize| {
+            scenes: Box::new(move || scenes.upgrade()?.recorded_scenes()),
+            switch: Box::new(move |ask: &crate::director::SceneAsk| {
                 let app = switch.upgrade().ok_or_else(|| tr("The Studio is not there.").to_string())?;
-                if !app.model.borrow().is_recording() || app.st.borrow().scene_index.is_empty() {
-                    return Err(tr("No recording with scenes is running.").to_string());
-                }
+                // the very scene the person approved, in the very recording it was proposed in
+                let i = ask.place_in(app.recorded_scenes().as_ref())?;
                 // as the Studio's switch: the scene picked to go next, put on the air with the collection's transition
                 app.st.borrow_mut().next_scene = Some(i);
                 app.switch_to_next();
@@ -948,6 +908,18 @@ impl App {
                     st.on_air = pending;
                     st.next_scene = None;
                 }
+                st.panic.scene_answered(r);
+            }
+            if let Msg::Muted { muted, .. } = &msg {
+                let mut st = self.st.borrow_mut();
+                st.panic.sound_answered(muted);
+                // refused only until the service gets to the start (it is asked again): not a word of it
+                if st.panic.is_held() && muted.is_err() {
+                    continue;
+                }
+            }
+            if matches!(&msg, Msg::Started { .. }) {
+                self.st.borrow_mut().recording_no += 1;
             }
             // the scene editor says why its preview did not start (the Studio's banner is not on its page)
             match &msg {
@@ -982,6 +954,13 @@ impl App {
             profile_changed |= matches!(msg, Msg::SelectProfile(_));
             effects.extend(self.model.borrow_mut().update(msg));
         }
+        self.follow_panic();
+        // what the Director proposed of a recording's scenes goes with it
+        let recording = {
+            let st = self.st.borrow();
+            (self.model.borrow().is_recording() && !st.scene_index.is_empty()).then_some(st.recording_no)
+        };
+        crate::director::recording_is(recording);
         // a recording starting or running keeps its captions' pictures up to date (a preview's otherwise)
         crate::caption_layer::set_recording(!self.model.borrow().can_configure());
         if daemon_ready {
@@ -1382,8 +1361,10 @@ impl App {
                 None => (None, Vec::new()),
             }
         };
+        let names = self.with_collection(|c| c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
         {
             let mut st = self.st.borrow_mut();
+            st.scene_names = names;
             st.on_air = scene.is_some().then(|| self.current_scene());
             st.next_scene = None;
             st.pending_switch = None;
@@ -1397,7 +1378,7 @@ impl App {
             t.push_str(&left_out.join(" · "));
             t
         });
-        Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset, scene })
+        Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset, scene, muted: false })
     }
 
     // ---- scenes -------------------------------------------------------------------------------------------------
@@ -1543,17 +1524,15 @@ impl App {
         });
     }
 
-    /// The panic key (Ctrl+Shift+P, the window's `win.panic`), the Mixer's Mute while recording, what going live from
-    /// elsewhere (Ctrl+Shift+L) said, and the studio mode as it changes.
+    /// The panic key (Ctrl+Shift+P), the Mixer's Mute while recording, what going live from elsewhere (Ctrl+Shift+L) said,
+    /// and the studio mode as it changes.
     fn wire_panic_and_mutes(self: &Rc<Self>) {
-        let panic = gtk::gio::SimpleAction::new("panic", None);
         let app = Rc::downgrade(self);
-        panic.connect_activate(move |_, _| {
+        crate::panic_key::on_press(move || {
             if let Some(app) = app.upgrade() {
                 app.panic();
             }
         });
-        self.w.window.add_action(&panic);
         for (i, b) in self.w.mute_now.iter().enumerate() {
             let app = Rc::downgrade(self);
             b.connect_toggled(move |b| {
@@ -1564,7 +1543,7 @@ impl App {
                 let on = Some(b.is_active());
                 let asked = if i == 0 { app.link.mute(on, None) } else { app.link.mute(None, on) };
                 if let Err(e) = asked {
-                    app.dispatch(Msg::Muted(Err(e)));
+                    app.dispatch(Msg::Muted { at: Instant::now(), muted: Err(e) });
                 }
             });
         }
@@ -1591,65 +1570,147 @@ impl App {
         });
     }
 
-    /// The panic key: the safe scene on the air at once (a cut, whatever the studio mode) and the microphone and the
-    /// computer's sound muted. Before recording, the next recording starts on it, with both sounds off. What it did,
-    /// and what it could not, is said in the banner.
+    /// The panic key (see [`crate::panic_key`]): the safe scene on the air at once (a cut, whatever the studio mode) and the
+    /// microphone and the computer's sound muted, in what records now, in what is starting, or in the next recording.
     fn panic(self: &Rc<Self>) {
+        let stage = self.model.borrow().panic_stage();
+        match stage {
+            Stage::Nothing => self.panic_before_recording(),
+            Stage::Starting => {
+                // it goes with the start, should that be asked again (the permission given), and to the service now
+                if let Some(cfg) = self.st.borrow_mut().last_config.as_mut() {
+                    cfg.muted = true;
+                }
+                let sent = self.link.mute(Some(true), Some(true));
+                self.st.borrow_mut().panic.hold(sent);
+            }
+            Stage::Recording => self.panic_recording(),
+        }
+        self.follow_panic();
+        self.render();
+    }
+
+    /// The next recording starts on the safe scene, with no microphone and no computer sound.
+    fn panic_before_recording(self: &Rc<Self>) {
         let profile = self.model.borrow().profile;
         let safe = crate::settings::prefs().safe_scene_of(profile).map(str::to_string);
-        let names = self.with_collection(|c| c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
-        let plan = {
+        let scene = safe.as_ref().and_then(|name| self.with_collection(|c| c.scenes.iter().position(|s| &s.name == name)));
+        // as a click on its row: the scene the recording starts on, its source picked, a preview following it
+        if let Some(i) = scene {
+            self.on_scene_clicked(i);
+        }
+        self.w.mic_switch.set_active(false);
+        self.w.desktop_switch.set_active(false);
+        let mut said = match (&safe, scene) {
+            (Some(name), Some(_)) => {
+                trf("Panic: the next recording starts on “{name}”, with no microphone and no computer sound.", &[("name", name.clone())])
+            }
+            _ => tr("Panic: the next recording starts with no microphone and no computer sound.").to_string(),
+        };
+        if safe.is_none() {
+            said = format!("{said} {}", tr("Choose a safe scene in Settings."));
+        }
+        self.model.borrow_mut().notice = Some(said);
+    }
+
+    /// Asks the safe scene and the mute of what records now (what came of each is said as the service answers).
+    fn panic_recording(self: &Rc<Self>) {
+        let profile = self.model.borrow().profile;
+        let safe = crate::settings::prefs().safe_scene_of(profile).map(str::to_string);
+        // the scenes as the recording started with them
+        let (scene, on_air) = {
             let (m, st) = (self.model.borrow(), self.st.borrow());
             let scenes_on = m.is_recording() && !st.scene_index.is_empty();
-            plan_panic(!m.can_configure(), scenes_on, safe.as_deref(), &names, &st.scene_index, m.capture_now)
+            let scene = crate::panic_key::scene_for(scenes_on, safe.as_deref(), &st.scene_names, &st.scene_index);
+            (scene, st.on_air.filter(|_| st.pending_switch.is_none()))
         };
-        let mut said: Vec<String> = Vec::new();
-        match plan {
-            Panic::Before { scene } => {
-                // as a click on its row: the scene the recording starts on, its source picked, a preview following it
-                if let Some(i) = scene {
-                    self.on_scene_clicked(i);
-                }
-                self.w.mic_switch.set_active(false);
-                self.w.desktop_switch.set_active(false);
-                said.push(match scene.and_then(|i| names.get(i)) {
-                    Some(name) => {
-                        trf("Panic: the next recording starts on “{name}”, with no microphone and no computer sound.", &[("name", name.clone())])
-                    }
-                    None => tr("Panic: the next recording starts with no microphone and no computer sound.").to_string(),
-                });
-                if safe.is_none() {
-                    said.push(tr("Choose a safe scene in Settings.").to_string());
-                }
+        let already = matches!(&scene, Ok((i, _)) if on_air == Some(*i));
+        let switched = scene.and_then(|(i, idx)| {
+            if !already {
+                self.link.switch_scene(idx, crate::scenes::TransitionKind::Cut.to_json(0))?;
+                let mut st = self.st.borrow_mut();
+                st.pending_switch = Some(i);
+                st.next_scene = None;
             }
-            Panic::Recording { switch, mute } => {
-                let switched = switch.and_then(|(i, idx)| {
-                    self.link
-                        .switch_scene(idx, crate::scenes::TransitionKind::Cut.to_json(0))
-                        .map(|()| (i, names.get(i).cloned().unwrap_or_default()))
-                });
-                match switched {
-                    Ok((i, name)) => {
-                        let mut st = self.st.borrow_mut();
-                        st.pending_switch = Some(i);
-                        st.next_scene = None;
-                        said.push(trf("Panic: “{name}” is on the air", &[("name", name)]));
-                    }
-                    Err(why) => said.push(trf("Panic: the scene stays ({why})", &[("why", why)])),
-                }
-                if mute {
-                    match self.link.mute(Some(true), Some(true)) {
-                        Ok(()) => said.push(tr("the microphone and the computer sound are muted (Mute in the Mixer brings each back)").to_string()),
-                        Err(e) => said.push(trf("the sound could not be muted: {why}", &[("why", e)])),
-                    }
-                } else {
-                    said.push(tr("this recording takes no sound").to_string());
-                }
+            Ok(safe.unwrap_or_default())
+        });
+        let muted = self.link.mute(Some(true), Some(true));
+        {
+            let mut st = self.st.borrow_mut();
+            st.panic.ask(switched, muted);
+            if already {
+                st.panic.scene_answered(&Ok(()));
             }
         }
-        self.model.borrow_mut().notice = Some(said.join(" · "));
         self.render_scenes();
-        self.render();
+    }
+
+    /// Follows the last press of the panic key: one held while a recording was starting goes on once it runs (or the next
+    /// recording is made safe, when it does not); what it says is kept up to what the service answered; and while silence
+    /// is asked for or there, nothing said is captioned.
+    fn follow_panic(self: &Rc<Self>) {
+        let (stage, muted, starting) = {
+            let m = self.model.borrow();
+            (m.panic_stage(), m.muted_now, m.phase == Phase::Starting)
+        };
+        let next = {
+            let mut st = self.st.borrow_mut();
+            if stage == Stage::Recording && muted == (true, true) {
+                st.panic.sound_answered(&Ok(muted));
+            }
+            st.panic.next(stage)
+        };
+        match next {
+            Some(Next::Ask) => self.panic_recording(),
+            Some(Next::Prepare) => self.panic_before_recording(),
+            // (a start that waits for the person's permission carries the mute with it when it is given)
+            Some(Next::MuteAgain) if starting => self.mute_the_start_again(),
+            Some(Next::MuteAgain) | None => {}
+        }
+        let (text, waits) = {
+            let mut st = self.st.borrow_mut();
+            let text = st.panic.text();
+            let changed = text != st.panic_said;
+            st.panic_said.clone_from(&text);
+            (text.filter(|_| changed), st.panic.waits_for_silence())
+        };
+        if let Some(t) = text {
+            self.model.borrow_mut().notice = Some(t);
+        }
+        crate::captions::set_mic_muted(waits || (stage == Stage::Recording && muted.1));
+    }
+
+    /// The service was not at the start yet when the panic key's mute came: asked again in a moment.
+    fn mute_the_start_again(self: &Rc<Self>) {
+        if std::mem::replace(&mut self.st.borrow_mut().mute_again, true) {
+            return;
+        }
+        let app = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(100), move || {
+            let Some(app) = app.upgrade() else { return };
+            app.st.borrow_mut().mute_again = false;
+            if !app.st.borrow().panic.is_held() || app.model.borrow().phase != Phase::Starting {
+                return;
+            }
+            app.st.borrow_mut().panic.mute_asked_again();
+            if let Err(e) = app.link.mute(Some(true), Some(true)) {
+                app.dispatch(Msg::Muted { at: Instant::now(), muted: Err(e) });
+            }
+        });
+    }
+
+    /// The scenes of the recording that runs, as the Director may propose them (None: no recording of scenes runs).
+    fn recorded_scenes(&self) -> Option<crate::director::SceneList> {
+        if !self.model.borrow().is_recording() {
+            return None;
+        }
+        let now = self.with_collection(|c| c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+        let st = self.st.borrow();
+        if st.scene_index.is_empty() {
+            return None;
+        }
+        let scenes = crate::director::recorded_scenes(&st.scene_names, &now, &st.scene_index);
+        Some(crate::director::SceneList { recording: st.recording_no, scenes, on_air: st.on_air })
     }
 
     /// The preview is asked for again [`PREVIEW_AFTER`] after the last of a run of scene changes.
@@ -2566,6 +2627,8 @@ impl App {
             }
         });
         dialog.add_controller(key);
+        // asked over a recording, it does not take the panic key's place
+        crate::panic_key::listen(&dialog);
         let (app, id) = (self.clone(), shown.clone());
         dialog.connect_close_request(move |_| {
             app.dispatch(Msg::Deny(id.clone()));
@@ -3248,41 +3311,6 @@ fn apply_keys(dialog: &gtk::Window, deny: &gtk::Button, allow: &allow_now::Allow
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The panic key: before recording, the next recording starts on the safe scene with both sounds off; while
-    /// recording scenes, the safe scene goes on the air by its place in the recording (never one left out, never a
-    /// scene of another name) and the sound is muted when there is any; what it cannot do is said.
-    #[test]
-    fn the_panic_key_plans_the_safe_scene_and_the_mute() {
-        let names: Vec<String> = ["Tela", "Câmera", "Intervalo"].map(String::from).to_vec();
-        let index = vec![Ok(0), Err("gone".to_string()), Ok(1)];
-        assert_eq!(plan_panic(false, false, Some("Intervalo"), &names, &[], None), Panic::Before { scene: Some(2) });
-        assert_eq!(plan_panic(false, false, None, &names, &[], None), Panic::Before { scene: None });
-        assert_eq!(plan_panic(false, false, Some("Sumiu"), &names, &[], None), Panic::Before { scene: None });
-        // recording scenes: the recording's own index of the scene (the left-out one shifts the rest)
-        assert_eq!(
-            plan_panic(true, true, Some("Intervalo"), &names, &index, Some((true, true))),
-            Panic::Recording { switch: Ok((2, 1)), mute: true }
-        );
-        let Panic::Recording { switch: Err(why), mute: true } = plan_panic(true, true, Some("Câmera"), &names, &index, Some((false, true))) else {
-            panic!("a scene left out of the recording is not switched to")
-        };
-        assert!(why.contains("Câmera"), "{why}");
-        assert_eq!(
-            plan_panic(true, true, Some("Tela"), &names, &index, Some((false, false))),
-            Panic::Recording { switch: Ok((0, 0)), mute: false },
-            "no sound captured: nothing to mute"
-        );
-        let Panic::Recording { switch: Err(_), mute: true } = plan_panic(true, false, Some("Tela"), &names, &[], Some((true, false))) else {
-            panic!("a plain screen recording has no scene to switch: it only mutes")
-        };
-        let Panic::Recording { switch: Err(_), mute: true } = plan_panic(true, true, None, &names, &index, None) else {
-            panic!("no safe scene: only the mute (asked even before the first status)")
-        };
-        let Panic::Recording { switch: Err(_), .. } = plan_panic(true, true, Some("Outra"), &names, &index, None) else {
-            panic!("a safe scene renamed away is not guessed")
-        };
-    }
 
     /// Studio mode off: a scene picked while recording goes on the air at once, unless it is on the air or a switch is
     /// under way; on, it only waits in the Preview for Switch.

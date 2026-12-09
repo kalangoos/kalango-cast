@@ -1688,6 +1688,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
                 replay: replay.clone(),
                 hand: hand.clone(),
                 grants: grants.clone(),
+                live: live_controls.as_ref().expect("the streaming page comes before").go.clone(),
             });
             stack.add_named(&page_scroll(&page), Some(s.key()));
         } else if s == Section::Audio {
@@ -1813,18 +1814,6 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     over.add_overlay(&scrim);
     window.set_child(Some(&over));
     write_geometry_later(&window);
-    if let Some(live) = &live_controls {
-        // Ctrl+Shift+L (Control): "Go live" / "End live", as its button on the Streaming page (the window says how it
-        // went when that page is not on screen)
-        let action = gtk::gio::SimpleAction::new("live", None);
-        let go_btn = live.go.clone();
-        action.connect_activate(move |_, _| {
-            if go_btn.is_sensitive() {
-                go_btn.emit_clicked();
-            }
-        });
-        window.add_action(&action);
-    }
     {
         let targets = std::rc::Rc::new(crate::add_source::Targets {
             window: window.clone(),

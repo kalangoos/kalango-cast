@@ -415,20 +415,65 @@ fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static, done: i
     });
 }
 
+/// The scenes of the recording that runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneList {
+    /// Which recording (one number each, in this window's life).
+    pub recording: u64,
+    /// Each scene it started with: its name, and whether it can go on the air.
+    pub scenes: Vec<(String, bool)>,
+    /// The one on the air.
+    pub on_air: Option<usize>,
+}
+
+/// Each scene a recording started with (`started`, their names; `index`: its place in the recording, or why it was left
+/// out) and whether it can go on the air: in the recording, and still the one at its place in the collection (`now`): a
+/// place whose scene is another now is nobody's approval.
+pub fn recorded_scenes(started: &[String], now: &[String], index: &[Result<usize, String>]) -> Vec<(String, bool)> {
+    started.iter().enumerate().map(|(i, name)| (name.clone(), matches!(index.get(i), Some(Ok(_))) && now.get(i) == Some(name))).collect()
+}
+
+/// The scene a proposal is for: which recording it was proposed in, its place there and its name. Approving it is
+/// approving that scene, never whatever took its place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneAsk {
+    pub recording: u64,
+    pub place: usize,
+    pub name: String,
+}
+
+impl SceneAsk {
+    /// Its place among the scenes of what records `now`; Err: it is not that recording, or not that scene, any more.
+    pub fn place_in(&self, now: Option<&SceneList>) -> Result<usize, String> {
+        let Some(list) = now.filter(|l| l.recording == self.recording) else {
+            return Err(tr("the recording it was proposed in is over").to_string());
+        };
+        match list.scenes.get(self.place) {
+            Some((name, true)) if *name == self.name => Ok(self.place),
+            _ => Err(trf("the scenes changed: “{scene}” is not where it was", &[("scene", self.name.clone())])),
+        }
+    }
+}
+
 /// The Studio's scenes, as the Director proposes switching them (the app sets it).
 pub struct SceneHooks {
-    /// While a recording with scenes runs: each scene's name and whether it can go on the air, and the one on the air;
-    /// None otherwise (no scene is proposed then).
-    pub scenes: Box<dyn Fn() -> Option<(Vec<(String, bool)>, Option<usize>)>>,
-    /// Puts scene `i` on the air, with the collection's transition (as the Studio's "Switch" does); Err: why not.
-    pub switch: Box<dyn Fn(usize) -> Result<(), String>>,
+    /// The scenes of the recording that runs (None: none of scenes does, and no scene is proposed).
+    pub scenes: Box<dyn Fn() -> Option<SceneList>>,
+    /// Puts the scene approved on the air, with the collection's transition (as the Studio's "Switch" does), when it is
+    /// still that one of that recording ([`SceneAsk::place_in`]); Err: why not.
+    pub switch: Box<SwitchScene>,
 }
+
+/// Puts a scene on the air, or says why not.
+pub type SwitchScene = dyn Fn(&SceneAsk) -> Result<(), String>;
+/// What the service answered to a clip asked.
+pub type ClipAnswer = Result<crate::iso::Clip, (Option<u64>, String)>;
 
 /// The app's clips (the replay card's): whether one is being saved now, and the answer to a clip the Director saved,
 /// shown by the card and the banner as the card's own.
 pub struct ClipHooks {
     pub busy: Box<dyn Fn() -> bool>,
-    pub answered: Box<dyn Fn(Result<crate::iso::Clip, (Option<u64>, String)>)>,
+    pub answered: Box<dyn Fn(ClipAnswer)>,
 }
 
 /// Who wants to know the Director's state (the Studio's strip): its level and how many proposals wait.
@@ -439,6 +484,20 @@ thread_local! {
     static CLIP_HOOKS: RefCell<Option<Rc<ClipHooks>>> = const { RefCell::new(None) };
     static STATE: Cell<(Autonomy, usize)> = const { Cell::new((Autonomy::Manual, 0)) };
     static WATCHERS: RefCell<Vec<StateWatcher>> = const { RefCell::new(Vec::new()) };
+    /// The recording of scenes that runs, as the app last said ([`recording_is`]), and who wants to know of another.
+    static RECORDING: Cell<Option<u64>> = const { Cell::new(None) };
+    static RECORDING_WATCHERS: RefCell<Vec<Rc<dyn Fn()>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The app's word on the recording of scenes that runs (None: none): what was proposed in another one goes.
+pub fn recording_is(recording: Option<u64>) {
+    if RECORDING.with(|r| r.replace(recording)) == recording {
+        return;
+    }
+    let all: Vec<Rc<dyn Fn()>> = RECORDING_WATCHERS.with(|w| w.borrow().clone());
+    for f in all {
+        f();
+    }
 }
 
 /// The app's way to the scenes (see [`SceneHooks`]).
@@ -824,6 +883,20 @@ fn children(list: &gtk::Box) -> usize {
     std::iter::successors(list.first_child(), |c| c.next_sibling()).count()
 }
 
+/// The name of a scene proposal's row.
+const SCENE_ROW: &str = "dir-scene-proposal";
+
+/// Takes the scene proposals off the list of proposals (the recording is over, the Director is off, another one came).
+fn drop_scene_rows(proposals: &gtk::Box) {
+    let mut c = proposals.first_child();
+    while let Some(w) = c {
+        c = w.next_sibling();
+        if w.widget_name() == SCENE_ROW {
+            proposals.remove(&w);
+        }
+    }
+}
+
 /// Empties a list of rows (shows its "none" line again).
 fn clear(list: &gtk::Box, none: &impl IsA<gtk::Widget>) {
     while let Some(c) = list.first_child() {
@@ -872,10 +945,11 @@ pub fn page() -> gtk::Box {
     let syncing = Rc::new(Cell::new(false));
     // the proposals waiting for the person (their count goes to the Studio's strip with the level)
     let proposals = vbox(6);
+    let no_proposal = empty_panel(tr("Nothing proposed"), tr("With the captions on and a recording running, each new subject the Director hears becomes a chapter proposal here, at the moment it started."));
     // the level shown and used: Manual turns the switch on (no choice lit); any other turns it off and lights that choice
     let select: Rc<dyn Fn(Autonomy)> = {
         let (all, autonomy, chosen, manual, syncing) = (opts.clone(), autonomy.clone(), chosen.clone(), manual.clone(), syncing.clone());
-        let proposals = proposals.clone();
+        let (proposals, no_proposal) = (proposals.clone(), no_proposal.clone());
         Rc::new(move |level: Autonomy| {
             if level != Autonomy::Manual {
                 chosen.set(level);
@@ -887,6 +961,11 @@ pub fn page() -> gtk::Box {
             manual.set_active(level == Autonomy::Manual);
             syncing.set(false);
             autonomy.set(level);
+            // below proposing, no scene waits to be switched to
+            if level < Autonomy::Proposes {
+                drop_scene_rows(&proposals);
+                no_proposal.set_visible(children(&proposals) == 0);
+            }
             tell_state(level, children(&proposals));
         })
     };
@@ -953,7 +1032,6 @@ pub fn page() -> gtk::Box {
     left.append(&section(tr("Proposals now"), 3));
     let prop_area = vbox(0);
     prop_area.set_margin_top(8);
-    let no_proposal = empty_panel(tr("Nothing proposed"), tr("With the captions on and a recording running, each new subject the Director hears becomes a chapter proposal here, at the moment it started."));
     no_proposal.set_size_request(-1, 196);
     // its empty state fills it, without growing the column (the history takes the rest)
     no_proposal.set_vexpand(false);
@@ -1081,6 +1159,22 @@ pub fn page() -> gtk::Box {
             tell_state(autonomy.get(), n);
         })
     };
+    // the recording is over (or is another), or scenes are not allowed any more: the scenes proposed go
+    {
+        let drop_scenes: Rc<dyn Fn()> = {
+            let (proposals, recount) = (proposals.clone(), recount.clone());
+            Rc::new(move || {
+                drop_scene_rows(&proposals);
+                recount();
+            })
+        };
+        RECORDING_WATCHERS.with(|w| w.borrow_mut().push(drop_scenes.clone()));
+        allow_scenes.connect_active_notify(move |sw| {
+            if !sw.is_active() {
+                drop_scenes();
+            }
+        });
+    }
     // a chapter the Director did alone: with its undo
     let done_row = {
         let (done, no_done, add_history) = (done.clone(), no_done.clone(), add_history.clone());
@@ -1257,17 +1351,12 @@ pub fn page() -> gtk::Box {
     // a switch of scene asked aloud, waiting for the person (one at a time: a newer one takes the older one's place)
     let scene_row = {
         let (proposals, add_history, recount) = (proposals.clone(), add_history.clone(), recount.clone());
-        Rc::new(move |i: usize, scene: String, said: &str| {
-            let mut c = proposals.first_child();
-            while let Some(w) = c {
-                c = w.next_sibling();
-                if w.widget_name() == "dir-scene-proposal" {
-                    proposals.remove(&w);
-                }
-            }
+        Rc::new(move |ask: SceneAsk, said: &str| {
+            let scene = ask.name.clone();
+            drop_scene_rows(&proposals);
             let row = vbox(6);
             row.add_css_class("perf-panel");
-            row.set_widget_name("dir-scene-proposal");
+            row.set_widget_name(SCENE_ROW);
             let t = wrap(&trf("Switch to “{scene}”", &[("scene", scene.clone())]), &["t13", "semibold"]);
             row.append(&t);
             let quote: String = said.chars().take(90).collect();
@@ -1293,7 +1382,7 @@ pub fn page() -> gtk::Box {
             }
             let (row, proposals, add_history, recount) = (row.clone(), proposals.clone(), add_history.clone(), recount.clone());
             yes.connect_clicked(move |_| {
-                let r = scene_hooks().map_or_else(|| Err(tr("The Studio is not there.").to_string()), |h| (h.switch)(i));
+                let r = scene_hooks().map_or_else(|| Err(tr("The Studio is not there.").to_string()), |h| (h.switch)(&ask));
                 proposals.remove(&row);
                 recount();
                 add_history(match r {
@@ -1312,7 +1401,7 @@ pub fn page() -> gtk::Box {
             if autonomy.get() < Autonomy::Proposes || !allow_scenes.is_active() {
                 return;
             }
-            let Some((scenes, on_air)) = scene_hooks().and_then(|h| (h.scenes)()) else { return };
+            let Some(SceneList { recording, scenes, on_air }) = scene_hooks().and_then(|h| (h.scenes)()) else { return };
             let names: Vec<String> = scenes.iter().map(|(n, _)| n.clone()).collect();
             let Some(i) = scene_asked(text, &names) else { return };
             if on_air == Some(i) || !state.borrow_mut().scene_asks.allow(i, at) {
@@ -1320,7 +1409,7 @@ pub fn page() -> gtk::Box {
             }
             let (name, can) = scenes[i].clone();
             if can {
-                scene_row(i, name, text);
+                scene_row(SceneAsk { recording, place: i, name }, text);
             } else {
                 add_history(trf("Heard “{scene}”, a scene that is not in this recording: not proposed", &[("scene", name)]));
             }
@@ -1595,6 +1684,31 @@ mod tests {
         assert_eq!(scene_asked("troca para conversa", &pair), None, "a short form two scenes share");
         assert_eq!(scene_asked("troca para conversa 3", &pair), Some(1));
         assert_eq!(scene_asked("troca para o jogo", &names(&["", "  "])), None, "names of nothing");
+    }
+
+    /// Approving a scene is approving that scene of that recording: not what took its place in a collection reordered,
+    /// renamed or cut meanwhile, not a scene of the next recording, not one left out, nor anything once none records.
+    #[test]
+    fn an_approval_is_for_that_scene_of_that_recording_only() {
+        let started = names(&["Abertura", "Só tela", "Conversa"]);
+        let index = vec![Ok(0), Ok(1), Err("gone".to_string())];
+        let list = |recording: u64, now: &[&str]| SceneList { recording, scenes: recorded_scenes(&started, &names(now), &index), on_air: Some(0) };
+        let ask = SceneAsk { recording: 3, place: 1, name: "Só tela".into() };
+        let same = list(3, &["Abertura", "Só tela", "Conversa"]);
+        assert_eq!(same.scenes, vec![("Abertura".to_string(), true), ("Só tela".to_string(), true), ("Conversa".to_string(), false)]);
+        assert_eq!(ask.place_in(Some(&same)), Ok(1));
+        assert!(ask.place_in(None).is_err(), "nothing records");
+        assert!(ask.place_in(Some(&list(4, &["Abertura", "Só tela", "Conversa"]))).is_err(), "another recording, of the same scenes");
+        assert!(ask.place_in(Some(&list(3, &["Só tela", "Abertura", "Conversa"]))).is_err(), "reordered");
+        assert!(ask.place_in(Some(&list(3, &["Abertura", "Banco", "Conversa"]))).is_err(), "renamed");
+        assert!(ask.place_in(Some(&list(3, &["Abertura", "Conversa"]))).is_err(), "removed");
+        assert!(ask.place_in(Some(&list(3, &["Abertura"]))).is_err(), "cut short");
+        assert!(ask.place_in(Some(&list(3, &["Nova", "Abertura", "Só tela", "Conversa"]))).is_err(), "pushed down");
+        let other = SceneAsk { place: 0, ..ask.clone() };
+        assert!(other.place_in(Some(&same)).is_err(), "another place than its name's");
+        let gone = SceneAsk { place: 2, name: "Conversa".into(), ..ask.clone() };
+        assert!(gone.place_in(Some(&same)).is_err(), "left out of the recording");
+        assert!(SceneAsk { place: 9, ..ask }.place_in(Some(&same)).is_err());
     }
 
     /// The same scene is proposed again only [`SCENE_COOLDOWN_S`] after it was; another scene at once; an earlier moment
@@ -2104,15 +2218,18 @@ mod tests {
                 let (sw, rec) = (switched.clone(), recording.clone());
                 set_scene_hooks(SceneHooks {
                     scenes: Box::new(move || {
-                        rec.get().then(|| {
-                            (vec![("Abertura".into(), true), ("Só tela".into(), true), ("Câmera".into(), false), ("Conversa".into(), true)], Some(0))
+                        rec.get().then(|| SceneList {
+                            recording: 1,
+                            scenes: vec![("Abertura".into(), true), ("Só tela".into(), true), ("Câmera".into(), false), ("Conversa".into(), true)],
+                            on_air: Some(0),
                         })
                     }),
-                    switch: Box::new(move |i| {
-                        sw.borrow_mut().push(i);
+                    switch: Box::new(move |ask: &SceneAsk| {
+                        sw.borrow_mut().push((ask.recording, ask.place, ask.name.clone()));
                         Ok(())
                     }),
                 });
+                recording_is(Some(1));
             }
             let page = super::page();
             let allow = {
@@ -2153,7 +2270,7 @@ mod tests {
                 .contains(&trf("Heard “{scene}”, a scene that is not in this recording: not proposed", &[("scene", "Câmera".into())])));
             assert!(switched.borrow().is_empty(), "never a switch on its own");
             press(&page, tr("Approve"));
-            assert_eq!(*switched.borrow(), vec![1]);
+            assert_eq!(*switched.borrow(), vec![(1, 1, "Só tela".to_string())]);
             assert_eq!(state().1, 0);
             assert!(page_text(&page).contains(&trf("Switched to “{scene}” (approved by you)", &[("scene", "Só tela".into())])));
             // "Not now" switches nothing; a newer ask takes the older one's place
@@ -2172,7 +2289,30 @@ mod tests {
             assert_eq!(state().1, 1, "no recording with scenes: nothing more proposed");
             press(&page, tr("Not now"));
             assert_eq!((switched.borrow().len(), state().1), (1, 0), "not now: nothing switched");
-            press(&page, tr("Manual"));
+            // a proposal goes with its recording (over, or another started), with the permission, and with the Director
+            recording.set(true);
+            let propose = |at: f64| {
+                say(at, "troca para só tela");
+                spin(0.3);
+                assert_eq!(state().1, 1, "proposed at {at}");
+            };
+            propose(100.0);
+            recording_is(None);
+            assert_eq!(state().1, 0, "the recording is over");
+            propose(130.0);
+            recording_is(Some(2));
+            assert_eq!(state().1, 0, "another recording");
+            propose(160.0);
+            recording_is(Some(2));
+            assert_eq!(state().1, 1, "the same one: it stays");
+            allow.set_active(false);
+            assert_eq!(state().1, 0, "not allowed any more");
+            allow.set_active(true);
+            propose(190.0);
+            manual_switch(&page).set_active(true);
+            assert_eq!(state(), (Autonomy::Manual, 0), "off: no scene waits to be approved");
+            assert!(!page_text(&page).contains(&shown));
+            assert_eq!(switched.borrow().len(), 1, "none of it switched anything");
             drop(page);
             spin(0.5);
             // SAFETY: as above

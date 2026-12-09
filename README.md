@@ -577,7 +577,9 @@ outra gravação, `record.replay` (salva os últimos `replay_s` segundos como um
 (`destinations`: lista de `{name, url, key}`), `live.stop` e `live.status` (`live`: o estado de cada destino; `ended`:
 por que o serviço encerrou a última), as cenas: `scene.switch` (`index`, `transition`) e `scene.relink` (só a janela
 registrada, sob `ask`), `audio.mute` (`desktop` e/ou `mic`: silêncio no lugar do som do computador e/ou do microfone, no
-arquivo e na live, ou o som de volta: a tecla de pânico; só a janela registrada, sob `ask`), `scene.picture` (uma imagem
+arquivo e na live, ou o som de volta: a tecla de pânico; vale para uma gravação que ainda está começando, desde a primeira
+amostra, e `record.start` aceita o mesmo em `muted`; o que se diz com o microfone mudo também não vira legenda:
+`mic_mutes` no estado; só a janela registrada, sob `ask`), `scene.picture` (uma imagem
 da cena mudou: as legendas), `preview.start`/`preview.status`/
 `preview.stop`/`preview.open` (a imagem ao vivo antes de gravar, só para a janela, aprovada como uma gravação), e o
 consentimento: `consent.approve` (`token`, e `scope`: `once`,
