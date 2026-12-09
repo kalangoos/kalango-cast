@@ -1,5 +1,6 @@
-//! Sound capture: the desktop (the default output's monitor, or a named sink's) and the microphone (the default
-//! input, or a named source), each a PipeWire capture stream of 48 kHz stereo float, all on one thread.
+//! Sound capture: the desktop (the default output's monitor, or a named sink's), the microphone (the default input, or a
+//! named source) and the sound of one program (every playback stream it has, linked into one capture as they come and
+//! go: PipeWire mixes them), each a PipeWire capture stream of 48 kHz stereo float, all on one thread.
 //!
 //! Each buffer's first sample is placed on the monotonic clock from the stream's own timing
 //! (`pw_stream_get_time_n`: the graph cycle's time, minus the delay the samples spent before reaching us).
@@ -28,6 +29,214 @@ pub enum AudioTarget {
     Desktop { sink: Option<String> },
     /// A source (None: the default input; Some: that source, by its `object.serial` or node name, never another).
     Mic { source: Option<String> },
+    /// What one program plays ([`AppSound`]): each of its playback streams, now and later, linked into this capture by
+    /// Kalango Cast itself (no session manager decides where it goes); none playing, silence.
+    App { app: AppSound },
+    /// The sound of a media file a scene of this process plays, handed to it by the player itself
+    /// ([`crate::media::take_sound`]): no stream of PipeWire's, so no other program hears it or stands in for it.
+    Media { path: String },
+}
+
+/// A program whose sound can be recorded alone, as its playback streams name it (`application.process.binary`, and
+/// `application.name`, what people read). What a stream says of itself is the program's own word: another program can
+/// say the same, and what a program plays may be anything (a microphone too): the person is told so.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct AppSound {
+    /// Its executable's name (empty when its streams do not say it).
+    #[serde(default)]
+    pub binary: String,
+    /// The name it gives itself.
+    #[serde(default)]
+    pub name: String,
+}
+
+impl AppSound {
+    /// The program a playback stream with these properties is (its binary and its name), None when it says neither.
+    pub fn of(binary: Option<&str>, name: Option<&str>) -> Option<AppSound> {
+        let (binary, name) = (binary.unwrap_or_default().trim(), name.unwrap_or_default().trim());
+        (!binary.is_empty() || !name.is_empty()).then(|| AppSound { binary: binary.to_string(), name: name.to_string() })
+    }
+
+    /// Whether a playback stream with these properties is this program's: by its binary when this one has one, else by
+    /// its name.
+    pub fn matches(&self, binary: Option<&str>, name: Option<&str>) -> bool {
+        if self.binary.is_empty() {
+            !self.name.is_empty() && name.map(str::trim) == Some(self.name.as_str())
+        } else {
+            binary.map(str::trim) == Some(self.binary.as_str())
+        }
+    }
+
+    /// What people read: its name, else its binary.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.binary
+        } else {
+            &self.name
+        }
+    }
+}
+
+/// The `media.class` of a program's playback stream.
+const PLAYBACK: &str = "Stream/Output/Audio";
+
+/// Whether a playback stream is Kalango Cast's own (never offered: recording our own sound makes an echo).
+fn is_ours(binary: Option<&str>, name: Option<&str>) -> bool {
+    name == Some("Kalango Cast") || matches!(binary, Some("kalango-castd" | "kalango-cast-app" | "kalango-cast"))
+}
+
+/// The programs playing sound now, each once, with how many playback streams it has (Kalango Cast's own left out),
+/// sorted by what people read. Asked on a thread of its own, within 5 s.
+pub fn app_sounds() -> Result<Vec<(AppSound, usize)>, CaptureError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("cast-audio-apps".into())
+        .spawn(move || {
+            let r = std::panic::catch_unwind(list_apps).unwrap_or_else(|p| Err(CaptureError(crate::guard::panic_text(&*p))));
+            let _ = tx.send(r);
+        })
+        .map_err(|e| CaptureError(e.to_string()))?;
+    rx.recv_timeout(START_WAIT)
+        .unwrap_or_else(|_| Err(CaptureError(cast_core::trf("PipeWire did not answer in {s} s", &[("s", START_WAIT.as_secs().to_string())]))))
+}
+
+fn list_apps() -> Result<Vec<(AppSound, usize)>, CaptureError> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_rc(None)?;
+    let registry = core.get_registry_rc()?;
+    let found: Rc<RefCell<Vec<AppSound>>> = Rc::new(RefCell::new(Vec::new()));
+    let done = Rc::new(std::cell::Cell::new(false));
+    let pending = core.sync(0)?;
+    let _core_listener = {
+        let (ml, done) = (mainloop.clone(), done.clone());
+        core.add_listener_local()
+            .done(move |id, seq| {
+                if id == pw::core::PW_ID_CORE && seq == pending {
+                    done.set(true);
+                    ml.quit();
+                }
+            })
+            .register()
+    };
+    let _registry_listener = {
+        let found = found.clone();
+        registry
+            .add_listener_local()
+            .global(move |g| {
+                let Some(props) = g.props else { return };
+                if g.type_ != pw::types::ObjectType::Node || props.get("media.class") != Some(PLAYBACK) {
+                    return;
+                }
+                let (binary, name) = (props.get("application.process.binary"), props.get("application.name"));
+                if is_ours(binary, name) {
+                    return;
+                }
+                if let Some(app) = AppSound::of(binary, name) {
+                    found.borrow_mut().push(app);
+                }
+            })
+            .register()
+    };
+    while !done.get() {
+        mainloop.run();
+    }
+    Ok(count_apps(found.take()))
+}
+
+/// Each program once, with how many streams it has, sorted by what people read (then by binary).
+fn count_apps(mut all: Vec<AppSound>) -> Vec<(AppSound, usize)> {
+    all.sort_by(|a, b| a.label().to_lowercase().cmp(&b.label().to_lowercase()).then_with(|| a.cmp(b)));
+    let mut out: Vec<(AppSound, usize)> = Vec::new();
+    for a in all {
+        match out.last_mut() {
+            Some((last, n)) if *last == a => *n += 1,
+            _ => out.push((a, 1)),
+        }
+    }
+    out
+}
+
+/// Which input port of a capture each output port of a program's stream goes to (`outs`, `ins`: (port id, its
+/// `audio.channel`)): the same channel; a mono one ("MONO", or a port that says none) to every input; any other channel
+/// by its place, so nothing it plays is left out. Nothing until the capture's every input is known (round 40: with
+/// only its left one known, the right channel went there too, and stayed there once the right one came).
+pub fn port_pairs(outs: &[(u32, String)], ins: &[(u32, String)]) -> Vec<(u32, u32)> {
+    let mut pairs = Vec::new();
+    if ins.len() < CHANNELS {
+        return pairs;
+    }
+    for (k, (out, ch)) in outs.iter().enumerate() {
+        if ch == "MONO" || ch.is_empty() {
+            pairs.extend(ins.iter().map(|(i, _)| (*out, *i)));
+        } else if let Some((i, _)) = ins.iter().find(|(_, c)| c == ch) {
+            pairs.push((*out, *i));
+        } else {
+            pairs.push((*out, ins[k % ins.len()].0));
+        }
+    }
+    pairs
+}
+
+/// A port of PipeWire's graph, as the registry says it.
+#[derive(Clone, Debug)]
+struct PortFacts {
+    id: u32,
+    node: u32,
+    output: bool,
+    channel: String,
+}
+
+/// What the audio thread knows of the graph for the programs' sounds: the playback streams it takes (node, the
+/// capture it goes to), the ports, the clients' processes, the captures' own nodes, and the links it made (kept while
+/// they hold).
+#[derive(Default)]
+struct AppGraph {
+    /// Per capture: its index, what it takes, and its capture stream's node once PipeWire has it.
+    captures: Vec<(usize, AppSound, Option<u32>)>,
+    /// The playback streams taken: (node, the capture's index).
+    streams: Vec<(u32, usize)>,
+    ports: Vec<PortFacts>,
+    links: Vec<(u32, u32, pw::link::Link)>,
+}
+
+impl AppGraph {
+    /// Links what is not linked yet: every output port of each capture's program's streams to the capture's inputs.
+    fn link(&mut self, core: &pw::core::CoreRc) {
+        for (index, _, node) in &self.captures {
+            let Some(node) = *node else { continue };
+            let ins: Vec<(u32, String)> = self.ports.iter().filter(|p| p.node == node && !p.output).map(|p| (p.id, p.channel.clone())).collect();
+            for (stream, _) in self.streams.iter().filter(|(_, i)| i == index) {
+                let outs: Vec<(u32, String)> =
+                    self.ports.iter().filter(|p| p.node == *stream && p.output).map(|p| (p.id, p.channel.clone())).collect();
+                for (out, inp) in port_pairs(&outs, &ins) {
+                    if self.links.iter().any(|(o, i, _)| *o == out && *i == inp) {
+                        continue;
+                    }
+                    let props = pw::properties::properties! {
+                        "link.output.node" => stream.to_string(),
+                        "link.output.port" => out.to_string(),
+                        "link.input.node" => node.to_string(),
+                        "link.input.port" => inp.to_string(),
+                        "object.linger" => "false",
+                    };
+                    match core.create_object::<pw::link::Link>("link-factory", &props) {
+                        Ok(l) => self.links.push((out, inp, l)),
+                        Err(e) => eprintln!("kalango-cast: {}: {e}", cast_core::tr("A program's sound could not be linked")),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Something left the graph: what of it was known goes (its links with it).
+    fn removed(&mut self, id: u32) {
+        self.streams.retain(|(n, _)| *n != id);
+        self.ports.retain(|p| p.id != id && p.node != id);
+        let ports: Vec<u32> = self.ports.iter().map(|p| p.id).collect();
+        self.links.retain(|(o, i, _)| ports.contains(o) && ports.contains(i));
+    }
 }
 
 /// A sound device PipeWire offers to record from.
@@ -369,11 +578,32 @@ fn run(
     };
     let pod = format_pod();
     let mut streams = Vec::new();
+    let graph: Rc<RefCell<AppGraph>> = Rc::default();
+    // the media files' sounds taken (until this thread ends)
+    let mut files = Vec::new();
     for (index, target) in targets.into_iter().enumerate() {
         let (name, target_name, capture_sink) = match &target {
             AudioTarget::Desktop { sink } => ("kalango-cast-desktop", sink.clone(), true),
             AudioTarget::Mic { source } => ("kalango-cast-mic", source.clone(), false),
+            AudioTarget::App { app } => {
+                graph.borrow_mut().captures.push((index, app.clone(), None));
+                ("kalango-cast-app-sound", None, false)
+            }
+            // a media file's: its player's own pieces, on this loop like every other sound
+            AudioTarget::Media { path } => {
+                let (tx, rx) = pw::channel::channel::<crate::media::Piece>();
+                let taking = crate::media::take_sound(std::path::Path::new(path), move |p| {
+                    let _ = tx.send(p);
+                });
+                let (sink, quit) = (sink.clone(), quit_loop.clone());
+                let attached = rx.attach(mainloop.loop_(), move |p| {
+                    sink.borrow_mut().call(&*quit, |s| s.samples(index, &p.pcm, p.pcm.len() / CHANNELS, p.first_ns));
+                });
+                files.push((taking, attached));
+                continue;
+            }
         };
+        let app = matches!(target, AudioTarget::App { .. });
         let mut props = pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -388,8 +618,22 @@ fn run(
             props.insert(k, v);
         }
         let stream = pw::stream::StreamBox::new(&core, name, props)?;
+        let linked = (graph.clone(), core.clone());
         let listener = stream
             .add_local_listener_with_user_data(StreamData { index, sink: sink.clone(), quit: quit_loop.clone() })
+            // a program's capture: its node, once PipeWire has it, is where the program's streams are linked
+            .state_changed(move |stream, data, _, new| {
+                if !matches!(new, pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming) {
+                    return;
+                }
+                let (graph, core) = &linked;
+                let mut g = graph.borrow_mut();
+                let node = stream.node_id();
+                if let Some(c) = g.captures.iter_mut().find(|(i, _, n)| *i == data.index && n.is_none()) {
+                    c.2 = Some(node);
+                    g.link(core);
+                }
+            })
             .process(|stream, data| {
                 // SAFETY: null or a buffer owned by us until queued back below.
                 let buf = unsafe { stream.dequeue_raw_buffer() };
@@ -410,14 +654,49 @@ fn run(
         stream.connect(
             Direction::Input,
             None,
-            // (no RT_PROCESS: the callbacks run on this thread's loop, where the shared sink lives)
-            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            // (no RT_PROCESS: the callbacks run on this thread's loop, where the shared sink lives; a program's capture
+            // is linked by us, never by the session manager)
+            if app { pw::stream::StreamFlags::MAP_BUFFERS } else { pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS },
             &mut params,
         )?;
         streams.push((stream, listener));
     }
+    // the programs' playback streams and the ports, as they come and go: each program's linked into its capture
+    let registry = core.get_registry_rc()?;
+    let _registry_listener = (!graph.borrow().captures.is_empty()).then(|| {
+        let (graph, graph2, core) = (graph.clone(), graph.clone(), core.clone());
+        registry
+            .add_listener_local()
+            .global(move |g| {
+                let Some(props) = g.props else { return };
+                let mut gr = graph.borrow_mut();
+                match g.type_ {
+                    pw::types::ObjectType::Node if props.get("media.class") == Some(PLAYBACK) => {
+                        let (binary, name) = (props.get("application.process.binary"), props.get("application.name"));
+                        if is_ours(binary, name) {
+                            return;
+                        }
+                        let taking: Vec<usize> = gr.captures.iter().filter(|(_, a, _)| a.matches(binary, name)).map(|(i, _, _)| *i).collect();
+                        gr.streams.extend(taking.into_iter().map(|i| (g.id, i)));
+                    }
+                    pw::types::ObjectType::Port => {
+                        let (Some(node), Some(dir)) = (props.get("node.id").and_then(|n| n.parse().ok()), props.get("port.direction")) else {
+                            return;
+                        };
+                        let channel = props.get("audio.channel").unwrap_or_default().to_string();
+                        gr.ports.push(PortFacts { id: g.id, node, output: dir == "out", channel });
+                    }
+                    _ => return,
+                }
+                gr.link(&core);
+            })
+            .global_remove(move |id| graph2.borrow_mut().removed(id))
+            .register()
+    });
     let _ = ready.send(Ok(()));
     mainloop.run();
+    // (the links first: they go with this client anyway)
+    graph.borrow_mut().links.clear();
     for (s, _) in &streams {
         let _ = s.disconnect();
     }
@@ -709,6 +988,201 @@ mod tests {
         PANIC_IN_READ.with(|p| p.set(false));
         assert_eq!(failed.lock().unwrap().as_deref(), Some("injected panic reading the buffer"), "the sink is told");
         assert_eq!(quits.get(), 2, "and the loop is stopped");
+    }
+
+    /// Which input of a capture each output of a program's stream goes to: the same channel, a mono stream to both, any
+    /// other channel by its place (nothing it plays is left out).
+    #[test]
+    fn a_programs_ports_go_to_the_capture_by_channel() {
+        let s = |v: &[(u32, &str)]| v.iter().map(|(i, c)| (*i, c.to_string())).collect::<Vec<_>>();
+        let ins = s(&[(10, "FL"), (11, "FR")]);
+        assert_eq!(port_pairs(&s(&[(1, "FL"), (2, "FR")]), &ins), [(1, 10), (2, 11)]);
+        assert_eq!(port_pairs(&s(&[(2, "FR"), (1, "FL")]), &ins), [(2, 11), (1, 10)]);
+        assert_eq!(port_pairs(&s(&[(1, "MONO")]), &ins), [(1, 10), (1, 11)]);
+        assert_eq!(port_pairs(&s(&[(1, "")]), &ins), [(1, 10), (1, 11)], "a port that says no channel: mono");
+        // the stream's ports come one by one: its left alone is the left only, never both
+        assert_eq!(port_pairs(&s(&[(1, "FL")]), &ins), [(1, 10)]);
+        // the capture's ports too: nothing until both are known (never the right channel into the left)
+        assert!(port_pairs(&s(&[(1, "FL"), (2, "FR")]), &ins[..1]).is_empty());
+        // 5.1: front by name, the rest by place
+        let surround = s(&[(1, "FL"), (2, "FR"), (3, "FC"), (4, "LFE"), (5, "RL"), (6, "RR")]);
+        assert_eq!(port_pairs(&surround, &ins), [(1, 10), (2, 11), (3, 10), (4, 11), (5, 10), (6, 11)]);
+        assert!(port_pairs(&surround, &[]).is_empty(), "no capture port yet: nothing");
+    }
+
+    /// A program is known by its binary when its streams say one, else by its name; Kalango Cast's own streams are never
+    /// offered; each program is listed once, with its streams counted, by the name people read.
+    #[test]
+    fn a_program_is_known_by_its_binary_then_its_name() {
+        let ff = AppSound::of(Some("firefox"), Some("Firefox")).unwrap();
+        assert!(ff.matches(Some("firefox"), Some("Other")), "its binary decides");
+        assert!(!ff.matches(Some("chrome"), Some("Firefox")), "a name alone is not it");
+        let named = AppSound::of(None, Some("Lab Player")).unwrap();
+        assert!(named.matches(Some("anything"), Some("Lab Player")) && !named.matches(Some("x"), Some("Lab")));
+        assert_eq!(AppSound::of(Some("  "), None), None, "says nothing: none");
+        assert_eq!(named.label(), "Lab Player");
+        assert_eq!(AppSound::of(Some("mpv"), None).unwrap().label(), "mpv");
+        assert!(is_ours(None, Some("Kalango Cast")) && is_ours(Some("kalango-castd"), None) && !is_ours(Some("firefox"), Some("Firefox")));
+        let listed = count_apps(vec![ff.clone(), named.clone(), ff.clone(), AppSound::of(Some("mpv"), None).unwrap()]);
+        assert_eq!(
+            listed.iter().map(|(a, n)| (a.label().to_string(), *n)).collect::<Vec<_>>(),
+            [("Firefox".to_string(), 2), ("Lab Player".into(), 1), ("mpv".into(), 1)]
+        );
+    }
+
+    /// A stand-in program for the tests: a playback stream named `name` that plays the constant `value` on both channels
+    /// (what a capture holds then tells which streams were mixed into it), sent to the test's own null sink `sink` and
+    /// never to another device, until dropped.
+    struct Player {
+        quit: pw::channel::Sender<()>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for Player {
+        fn drop(&mut self) {
+            let _ = self.quit.send(());
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    fn player(name: &str, sink: &str, value: f32) -> Player {
+        let (quit, rx) = pw::channel::channel::<()>();
+        let (name, sink) = (name.to_string(), sink.to_string());
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            pw::init();
+            let ml = pw::main_loop::MainLoopRc::new(None).unwrap();
+            let ctx = pw::context::ContextRc::new(&ml, None).unwrap();
+            let core = ctx.connect_rc(None).unwrap();
+            let ml2 = ml.clone();
+            let _q = rx.attach(ml.loop_(), move |_| ml2.quit());
+            let props = pw::properties::properties! {
+                *pw::keys::MEDIA_TYPE => "Audio",
+                *pw::keys::MEDIA_CATEGORY => "Playback",
+                *pw::keys::APP_NAME => name.as_str(),
+                "target.object" => sink.as_str(),
+                "node.dont-reconnect" => "true",
+                "node.dont-fallback" => "true",
+            };
+            let stream = pw::stream::StreamBox::new(&core, &name, props).unwrap();
+            let _l = stream
+                .add_local_listener_with_user_data(value)
+                .process(|stream, value| {
+                    let Some(mut buf) = stream.dequeue_buffer() else { return };
+                    let datas = buf.datas_mut();
+                    let Some(d) = datas.first_mut() else { return };
+                    let n = {
+                        let Some(bytes) = d.data() else { return };
+                        let n = bytes.len() / 4;
+                        for c in bytes.chunks_exact_mut(4) {
+                            c.copy_from_slice(&value.to_le_bytes());
+                        }
+                        n
+                    };
+                    let chunk = d.chunk_mut();
+                    *chunk.offset_mut() = 0;
+                    *chunk.stride_mut() = (CHANNELS * 4) as i32;
+                    *chunk.size_mut() = (n * 4) as u32;
+                })
+                .register()
+                .unwrap();
+            let pod = format_pod();
+            let mut params = [Pod::from_bytes(&pod).unwrap()];
+            stream
+                .connect(Direction::Output, None, pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS, &mut params)
+                .unwrap();
+            let _ = ready_tx.send(());
+            ml.run();
+            let _ = stream.disconnect();
+        });
+        ready_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the player started");
+        Player { quit, thread: Some(thread) }
+    }
+
+    /// A null sink of the test's own: the graph's clock for the players and the capture, and where the players play (no
+    /// device is ever played to).
+    fn null_sink(name: &str) -> Player {
+        let (quit, rx) = pw::channel::channel::<()>();
+        let name = name.to_string();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            pw::init();
+            let ml = pw::main_loop::MainLoopRc::new(None).unwrap();
+            let ctx = pw::context::ContextRc::new(&ml, None).unwrap();
+            let core = ctx.connect_rc(None).unwrap();
+            let props = pw::properties::properties! {
+                "factory.name" => "support.null-audio-sink",
+                "node.name" => name.as_str(),
+                "node.description" => "Kalango Cast test",
+                "media.class" => "Audio/Sink",
+                "audio.position" => "[ FL FR ]",
+                "audio.rate" => "48000",
+                "object.linger" => "false",
+            };
+            let node: pw::node::Node = core.create_object("adapter", &props).unwrap();
+            let ml2 = ml.clone();
+            let _q = rx.attach(ml.loop_(), move |_| ml2.quit());
+            let _ = ready_tx.send(());
+            ml.run();
+            drop(node);
+        });
+        ready_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the null sink started");
+        Player { quit, thread: Some(thread) }
+    }
+
+    /// What the capture of a program's sound holds now: the newest buffer's first sample of each channel.
+    struct Level(Arc<Mutex<Option<(f32, f32)>>>);
+
+    impl AudioSink for Level {
+        fn samples(&mut self, _index: usize, pcm: &[f32], frames: usize, _first_ns: i64) {
+            if frames > 0 {
+                *self.0.lock().unwrap() = Some((pcm[0], pcm[1]));
+            }
+        }
+    }
+
+    /// The sound of one program, in a PipeWire of the test's environment (skipped where there is none; run with a private
+    /// one: nothing here is played to a device): what it plays is captured, and only what it plays (another program's
+    /// is not), every stream of it mixed in, the ones it opens later too, the ones it closes leaving; and it is listed
+    /// among the programs playing sound.
+    #[test]
+    fn the_sound_of_one_program_and_only_it() {
+        if audio_devices().is_err() {
+            eprintln!("no PipeWire here: skipped");
+            return;
+        }
+        let pid = std::process::id();
+        let sink_name = format!("kalango-cast-test-sink-{pid}");
+        let _sink = null_sink(&sink_name);
+        let (ours, theirs) = (format!("Kalango Test Player {pid}"), format!("Kalango Other Player {pid}"));
+        let first = player(&ours, &sink_name, 0.25);
+        let _other = player(&theirs, &sink_name, 0.5);
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !f() {
+                assert!(std::time::Instant::now() < end, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        wait("the program is listed", &|| app_sounds().is_ok_and(|l| l.iter().any(|(a, n)| a.name == ours && *n == 1)));
+        let level = Arc::new(Mutex::new(None));
+        let app = AppSound { binary: String::new(), name: ours.clone() };
+        let capture = AudioCapture::start(vec![AudioTarget::App { app }], Box::new(Level(level.clone()))).expect("the capture starts");
+        let near = |want: f32| {
+            let l = level.clone();
+            move || l.lock().unwrap().is_some_and(|(a, b)| (a - want).abs() < 0.01 && (b - want).abs() < 0.01)
+        };
+        wait("its sound, and only its", &near(0.25));
+        // it opens another stream: mixed in
+        let second = player(&ours, &sink_name, 0.125);
+        wait("its new stream mixed in", &near(0.375));
+        drop(first);
+        wait("its closed stream gone", &near(0.125));
+        drop(second);
+        drop(capture);
+        eprintln!("the program's sound was captured alone, its streams followed as they came and went");
     }
 
     #[test]

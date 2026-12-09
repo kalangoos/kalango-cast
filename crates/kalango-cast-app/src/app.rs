@@ -54,6 +54,10 @@ struct Anim {
 }
 
 pub(crate) struct Widgets {
+    /// The programs' sounds the recordings take, under the Mixer's channels.
+    pub(crate) app_sounds_box: gtk::Box,
+    /// How the "Add source" dialog lists the programs playing sound (set when the App is wired).
+    pub(crate) list_apps: crate::add_source::ListApps,
     pub(crate) window: gtk::ApplicationWindow,
     pub(crate) dot: gtk::DrawingArea,
     pub(crate) state_label: gtk::Label,
@@ -171,6 +175,8 @@ fn switches_at_once(studio_mode: bool, on_air: Option<usize>, pending: Option<us
 struct UiState {
     selected: Option<SourceKey>,
     rendered_sources: Option<SourceList>,
+    /// The programs' sounds as last drawn under the Mixer (and whether they could be let go then).
+    rendered_app_sounds: Option<(Vec<cast_capture::AppSound>, bool)>,
     /// The rows' keys the recording had lost when the list was last drawn (a row says it is lost).
     rendered_lost: Vec<String>,
     last_config: Option<StartConfig>,
@@ -204,6 +210,8 @@ struct UiState {
     panic: crate::panic_key::PanicKey,
     /// The Mixer's Mute of the microphone was pressed, not answered yet.
     mic_mute_asked: bool,
+    /// The panic key was pressed with nothing recording: the next recording starts with no sound.
+    panicked: bool,
     panic_said: Option<String>,
     mute_again: bool,
     /// What the banner says in the Streaming page's place (going live by its key, from another page).
@@ -421,6 +429,7 @@ fn build(application: &gtk::Application) {
         st: RefCell::new(UiState {
             selected: None,
             rendered_sources: None,
+            rendered_app_sounds: None,
             rendered_lost: Vec::new(),
             last_config: None,
             last_folder_create: false,
@@ -439,6 +448,7 @@ fn build(application: &gtk::Application) {
             syncing_mutes: false,
             panic: Default::default(),
             mic_mute_asked: false,
+            panicked: false,
             panic_said: None,
             mute_again: false,
             live_said: None,
@@ -1407,7 +1417,15 @@ impl App {
             t.push_str(&left_out.join(" · "));
             t
         });
-        Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset, scene, muted: false })
+        let app_audio = self.with_collection(|c| c.app_sounds.clone());
+        // the panic key pressed before it: the sounds with no switch in the Studio (the programs', the media files') start
+        // muted too, unless the person turned a sound on since
+        let panicked = std::mem::take(&mut self.st.borrow_mut().panicked) && !preset.mic && !preset.desktop_audio;
+        let more_sound = !app_audio.is_empty()
+            || self.with_collection(|c| {
+                c.scenes.iter().flat_map(|s| s.layers.iter()).any(|l| matches!(l.source, crate::scenes::SceneSource::Media { .. }))
+            });
+        Ok(StartConfig { source: key.source(), path: path.display().to_string(), preset, scene, muted: panicked && more_sound, app_audio })
     }
 
     // ---- scenes -------------------------------------------------------------------------------------------------
@@ -1545,6 +1563,27 @@ impl App {
                 app.preview_follows_soon();
             }
         });
+        // the "Add source" dialog's list of the programs playing sound: asked of the service off the window's thread
+        // (their names say what the person does: sent with the secret, to this window only)
+        {
+            let app = Rc::downgrade(self);
+            *self.w.list_apps.borrow_mut() = Some(Rc::new(move |done: crate::add_source::AppsDone| {
+                let Some(app) = app.upgrade() else { return };
+                let (socket, cred) = (app.socket.clone(), app.secret.clone());
+                let (tx, rx) = async_channel::bounded::<Result<Vec<(cast_capture::AppSound, usize)>, String>>(1);
+                let _ = std::thread::Builder::new().name("cast-apps".into()).spawn(move || {
+                    let r = client::call_with(&socket, "audio.apps", json!({}), &cred, Duration::from_secs(10))
+                        .map_err(|e| e.message())
+                        .map(|v| crate::add_source::apps_of(&v));
+                    let _ = tx.send_blocking(r);
+                });
+                glib::spawn_future_local(async move {
+                    if let Ok(r) = rx.recv().await {
+                        done(r);
+                    }
+                });
+            }));
+        }
         let app = Rc::downgrade(self);
         self.w.scene_editor.on_preview(move || {
             if let Some(app) = app.upgrade() {
@@ -1640,6 +1679,7 @@ impl App {
         }
         self.w.mic_switch.set_active(false);
         self.w.desktop_switch.set_active(false);
+        self.st.borrow_mut().panicked = true;
         let mut said = match (&safe, scene) {
             (Some(name), Some(_)) => {
                 trf("Panic: the next recording starts on “{name}”, with no microphone and no computer sound.", &[("name", name.clone())])
@@ -1792,8 +1832,53 @@ impl App {
         }
     }
 
+    /// The programs' sounds the recordings take, under the Mixer's channels: each with a button that lets it go (not
+    /// while recording: the recording takes what it started with).
+    fn render_app_sounds(self: &Rc<Self>) {
+        let apps = self.with_collection(|c| c.app_sounds.clone());
+        let editable = self.model.borrow().can_configure();
+        let key = (apps.clone(), editable);
+        if self.st.borrow().rendered_app_sounds.as_ref() == Some(&key) {
+            return;
+        }
+        self.st.borrow_mut().rendered_app_sounds = Some(key);
+        let b = &self.w.app_sounds_box;
+        while let Some(c) = b.first_child() {
+            b.remove(&c);
+        }
+        for a in apps {
+            let row = hbox(0);
+            row.add_css_class("channel");
+            row.set_size_request(-1, 32);
+            let ic = crate::ui::widgets::icon("music", 14, &["muted-fg"]);
+            row.append(&ic);
+            let n = label(&trf("Sound of {app}", &[("app", a.label().to_string())]), &["t12", "medium"]);
+            n.set_margin_start(6);
+            n.set_hexpand(true);
+            n.set_halign(gtk::Align::Fill);
+            n.set_wrap(false);
+            n.set_xalign(0.0);
+            n.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            n.set_max_width_chars(1);
+            row.append(&n);
+            let off = gtk::Button::builder().child(&crate::ui::widgets::icon("close", 14, &["muted-fg"])).css_classes(["toolbtn"]).build();
+            off.set_tooltip_text(Some(tr("Stop recording this program's sound")));
+            off.set_sensitive(editable);
+            let app = Rc::downgrade(self);
+            off.connect_clicked(move |_| {
+                if let Some(app) = app.upgrade() {
+                    app.with_collection(|c| c.app_sounds.retain(|x| *x != a));
+                    app.render_app_sounds();
+                }
+            });
+            row.append(&off);
+            b.append(&row);
+        }
+    }
+
     /// The scenes column, the collection's and transition's choices, the switch and the Prévia's title.
     fn render_scenes(self: &Rc<Self>) {
+        self.render_app_sounds();
         let profile = self.model.borrow().profile;
         let recording = self.model.borrow().is_recording();
         let scenes_on = recording && !self.st.borrow().scene_index.is_empty();
@@ -2140,9 +2225,10 @@ impl App {
         {
             line.set_visible(on.is_some());
             sw.set_visible(on.is_none());
-            // its Mute while the recording takes it (silence in its place, and back)
+            // its Mute while the recording takes it (silence in its place, and back); muted, always a way back (the panic
+            // key mutes the programs' and the media files' sound with the computer's)
             let mute = &w.mute_now[k];
-            mute.set_visible(on == Some(true));
+            mute.set_visible(on.is_some_and(|on| on || muted));
             if mute.is_active() != muted {
                 self.st.borrow_mut().syncing_mutes = true;
                 mute.set_active(muted);
@@ -3037,11 +3123,19 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
                 (tr("Source"), &f.source, false),
                 (tr("File"), &f.file, true),
             ];
+            // the programs whose sound is taken, right under the other sounds
+            if !f.app_audio.is_empty() {
+                rows.insert(3, (tr("Programs' sound"), &f.app_audio, false));
+            }
             if !f.iso_audio.is_empty() {
                 rows.push((tr("ISO sound files"), &f.iso_audio, false));
             }
             if !f.replay.is_empty() {
                 rows.push((tr("Replay buffer"), &f.replay, false));
+            }
+            // the media files' paths, cut in the middle as the destination's, after everything else
+            if !f.media_audio.is_empty() {
+                rows.push((tr("Media files' sound"), &f.media_audio, true));
             }
             for (row, (key, value, middle)) in rows.into_iter().enumerate() {
                 let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();
@@ -3384,7 +3478,7 @@ mod tests {
     /// deadline a clock step put far away: round 33): run in a child process, which must end at once with its code.
     #[test]
     fn the_end_is_not_held_by_a_stuck_exit_handler() {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = crate::dies_with_test(std::env::current_exe().unwrap())
             .args(["--exact", "app::tests::ends_past_a_stuck_exit_handler", "--ignored", "--test-threads=1"])
             .env_clear()
             .env("KALANGO_CAST_TEST_END", "1")
@@ -3429,38 +3523,7 @@ mod tests {
     /// server (Xvfb, `-displayfd`) and a child process of this test binary on it; without Xvfb it says so and is skipped.
     #[test]
     fn the_dialog_buttons_on_a_private_display() {
-        let Ok(mut xvfb) = std::process::Command::new("Xvfb")
-            .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "1280x900x24"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            eprintln!("no Xvfb here: the dialog's buttons are not built (skipped)");
-            return;
-        };
-        // Xvfb says its display number once it is ready
-        let mut number = String::new();
-        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(xvfb.stdout.take().unwrap()), &mut number);
-        let scratch = cast_core::testing::path("kalango-cast-app-gtk");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "app::tests::the_dialog_buttons_follow_the_model", "--ignored", "--test-threads=1"])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &scratch)
-            .env("XDG_CACHE_HOME", &scratch)
-            .env("XDG_RUNTIME_DIR", &scratch)
-            .env("DISPLAY", format!(":{}", number.trim()))
-            .env("GDK_BACKEND", "x11")
-            .env("GSK_RENDERER", "cairo")
-            .env("GTK_A11Y", "none")
-            .env("LANG", "C.UTF-8")
-            .output()
-            .unwrap();
-        let _ = (xvfb.kill(), xvfb.wait());
-        let _ = std::fs::remove_dir_all(&scratch);
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        crate::on_private_display("app::tests::the_dialog_buttons_follow_the_model");
     }
 
     /// The dialog's buttons follow the model: "Allow" off until the model says, and the default (Enter) only for our
@@ -3537,7 +3600,16 @@ mod tests {
         let panel = crate::control::GrantsPanel::new();
         let removed = Rc::new(RefCell::new(Vec::new()));
         let rows = vec![
-            GrantRow { key: "always:window".into(), scope: "always".into(), window: true, pid: None, path: String::new(), mic: true, sound: true },
+            GrantRow {
+                key: "always:window".into(),
+                scope: "always".into(),
+                window: true,
+                pid: None,
+                path: String::new(),
+                mic: true,
+                sound: true,
+                others: Vec::new(),
+            },
             GrantRow {
                 key: "session:process:7:9".into(),
                 scope: "session".into(),
@@ -3546,6 +3618,7 @@ mod tests {
                 path: "/usr/bin/obs".into(),
                 mic: false,
                 sound: true,
+                others: vec!["Firefox".into()],
             },
         ];
         let r = removed.clone();

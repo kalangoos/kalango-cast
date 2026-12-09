@@ -49,6 +49,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::blur::{Segmentation, SegmentationStats, Worker, SAMPLE_H, SAMPLE_W};
 
+/// How long a media file has to show its first picture (or start its sound) when its layer first appears.
+const MEDIA_START: Duration = Duration::from_secs(10);
+
+/// Why a layer shown only while its window has the focus cannot be drawn (English: translate with `tr`).
+pub const FOCUS_UNKNOWN: &str = cast_core::i18n::n_(
+    "Showing a window only while it has the focus needs a compositor that says which window has it (niri); this session's does not",
+);
+
 /// At most this many layers in a scene (each is a capture of its own).
 pub const MAX_LAYERS: usize = 8;
 
@@ -97,6 +105,10 @@ pub struct Layer {
     /// to its width) is not drawn stretched in another.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formats: Vec<Format>,
+    /// Drawn only while its window has the focus (a window's layer only): the compositor says which window has it
+    /// ([`crate::focus`]); while that is not known, it is not drawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_focused: bool,
 }
 
 fn opaque() -> f32 {
@@ -206,6 +218,18 @@ impl Layer {
             background_blur: None,
             places: FormatPlaces::default(),
             formats: Vec::new(),
+            only_focused: false,
+        }
+    }
+
+    /// Whether it is drawn now, `focused` being the window that has the focus: always, unless it shows only while its
+    /// window has the focus.
+    pub fn shown_with(&self, focused: &crate::focus::Focused) -> bool {
+        match (&self.source, self.only_focused) {
+            (_, false) => true,
+            (Source::Window { id }, true) => focused.is(*id),
+            // (refused by the check: never drawn)
+            (_, true) => false,
         }
     }
 
@@ -239,7 +263,7 @@ impl Layer {
             chroma_key: self.chroma_key.map(|k| (k.color, k.tolerance)),
             temperature: self.color.map_or(0.0, |c| c.temperature),
             contrast: self.color.map_or(0.0, |c| c.contrast),
-            picture_alpha: matches!(self.source, Source::Image { .. }),
+            picture_alpha: self.source.is_file(),
             background_blur: self.blur_strength(),
         }
     }
@@ -262,6 +286,9 @@ impl Layer {
             }
             _ => {}
         }
+        if self.only_focused && !matches!(self.source, Source::Window { .. }) {
+            return Err(tr("Only a window's layer can be shown only while it has the focus").into());
+        }
         if self.chroma_key.is_some_and(|k| !(0.0..=1.0).contains(&k.tolerance)) {
             return Err(tr("A layer's chroma key tolerance goes from 0 to 1").into());
         }
@@ -272,7 +299,7 @@ impl Layer {
             if !(0.0..=1.0).contains(&b.strength) {
                 return Err(tr("A layer's background blur strength goes from 0 to 1").into());
             }
-            if b.on && matches!(self.source, Source::Image { .. }) {
+            if b.on && self.source.is_file() {
                 return Err(tr("The background blur is for a camera's, a window's or a screen's layer, not a picture's").into());
             }
         }
@@ -330,6 +357,11 @@ impl Scene {
             }
             if matches!(&l.source, Source::Image { path } if !path.is_absolute()) {
                 return Err(tr("A picture's path must be absolute").into());
+            }
+            // (no "..": what the person reads is where the file is)
+            let up = |p: &std::path::Path| p.components().any(|c| c == std::path::Component::ParentDir);
+            if matches!(&l.source, Source::Media { path, .. } if !path.is_absolute() || up(path)) {
+                return Err(tr("A media file's path must be absolute, with no .. in it").into());
             }
             // an area too small or past any screen: refused, never drawn as its whole monitor
             l.source.check_area()?;
@@ -405,6 +437,10 @@ pub(crate) struct LayerShared {
     frames: u64,
     /// A picture's pixels, until the compositor uploads them (into `bufs[0]`, then its `front` for good).
     picture: Option<cast_core::picture::Picture>,
+    /// A media file's pictures as it plays: the compositor writes the newest into `bufs[0]` each tick there is one.
+    media: Option<Arc<Mutex<cast_capture::media::MediaFrames>>>,
+    /// A media file played once, to its end: nothing of it is drawn any more (never its last picture, frozen).
+    over: bool,
     /// A picture no scene on the air shows any more, or a capture stopped: its textures went to the compositor to
     /// delete (until it is captured again in this slot).
     retired: bool,
@@ -845,15 +881,22 @@ enum Feed {
     Capture(VideoCapture, Option<cast_capture::Stream>),
     /// A picture: read once, its texture uploaded by the compositor.
     Picture,
+    /// A media file playing (its pictures uploaded by the compositor as they come; its sound to its own stream).
+    Media(cast_capture::media::MediaPlayer),
 }
 
 impl Feed {
     fn stop(self) {
-        if let Feed::Capture(v, stream) = self {
-            let _ = v.stop();
-            if let Some(s) = stream {
-                s.stop();
+        match self {
+            Feed::Capture(v, stream) => {
+                let _ = v.stop();
+                if let Some(s) = stream {
+                    s.stop();
+                }
             }
+            // the file stops playing, and its sound's stream goes with it
+            Feed::Media(player) => drop(player),
+            Feed::Picture => {}
         }
     }
 }
@@ -917,6 +960,12 @@ pub struct SceneCapture {
     retiring: Vec<Worker>,
     /// How many workers run (they share a pace).
     blur_running: Arc<AtomicUsize>,
+    /// The window with the focus, for the layers shown only while theirs has it (read by the compositor every tick),
+    /// and its watch, started with the first such layer.
+    focused: crate::focus::Focused,
+    focus: Option<crate::focus::FocusWatch>,
+    /// The media layers of the scene being put on the air (the size their files are decoded at).
+    media_layers: Vec<Layer>,
 }
 
 /// What the compositor deletes in its context before its next canvas: textures nothing draws any more, and fences
@@ -990,10 +1039,12 @@ impl SceneCapture {
         let shared: Arc<Mutex<Vec<Arc<Mutex<LayerShared>>>>> = Arc::default();
         let retired: Arc<Mutex<Retired>> = Arc::default();
         let program: Arc<Mutex<Arc<Program>>> = Arc::default();
+        let focused = crate::focus::Focused::default();
         let (root_tx, root_rx) = mpsc::channel::<Result<(ShareRoot, String), String>>();
         let (w, h) = (scene.width, scene.height);
         let compositor = {
             let (stop, frames, shared, program, retired) = (stop.clone(), frames.clone(), shared.clone(), program.clone(), retired.clone());
+            let focused = focused.clone();
             std::thread::Builder::new()
                 .name("cast-scene".into())
                 .spawn(move || {
@@ -1012,7 +1063,7 @@ impl SceneCapture {
                             return;
                         }
                     };
-                    compose(&outputs[..n], &shared, &retired, &program, &mut *sink, fps, &stop, &frames);
+                    compose(&outputs[..n], &shared, &retired, &program, &mut *sink, fps, &stop, &frames, &focused);
                 })
                 .map_err(|e| e.to_string())?
         };
@@ -1049,6 +1100,9 @@ impl SceneCapture {
             parked: Vec::new(),
             retiring: Vec::new(),
             blur_running: Arc::default(),
+            focused,
+            focus: None,
+            media_layers: Vec::new(),
         };
         let layers = out.layers_of(&scene)?;
         *lock(&out.program) = Arc::new(Program { current: layers, ..Program::default() });
@@ -1058,6 +1112,11 @@ impl SceneCapture {
     /// The scene's layers, each with the capture of its source (a running one when the source is already captured);
     /// a source whose background a layer blurs gets its segmentation.
     fn layers_of(&mut self, scene: &Scene) -> Result<Drawn, String> {
+        if scene.layers.iter().any(|l| l.only_focused) {
+            self.watch_focus()?;
+        }
+        // (a media file is decoded at the size its layers show it at)
+        self.media_layers = scene.layers.iter().filter(|l| matches!(l.source, Source::Media { .. })).cloned().collect();
         let mut out = Vec::with_capacity(scene.layers.len());
         for l in &scene.layers {
             out.push((l.clone(), self.slot_for(&l.source)?));
@@ -1068,6 +1127,33 @@ impl SceneCapture {
             }
         }
         Ok(out.into())
+    }
+
+    /// The size a media file's pictures are decoded at: the largest place a layer of the scenes on the air or kept shows
+    /// it at (never more than the scene's canvas), the canvas when none is known yet.
+    fn media_size(&self, source: &Source) -> (u32, u32) {
+        let p = lock(&self.program).clone();
+        let biggest = p
+            .current
+            .iter()
+            .chain(p.next.iter().flat_map(|(n, _, _)| n.iter()))
+            .map(|(l, _)| l)
+            .chain(self.media_layers.iter())
+            .filter(|l| &l.source == source)
+            .map(|l| (l.place.width, l.place.height))
+            .max_by_key(|(w, h)| u64::from(*w) * u64::from(*h));
+        let (cw, ch) = self.canvas;
+        biggest.map_or((cw, ch), |(w, h)| (w.min(cw), h.min(ch)))
+    }
+
+    /// Starts following which window has the focus (once), or why it cannot be (a compositor that does not say it).
+    fn watch_focus(&mut self) -> Result<(), String> {
+        if self.focus.is_some() {
+            return Ok(());
+        }
+        let socket = crate::focus::socket().ok_or_else(|| tr(FOCUS_UNKNOWN).to_string())?;
+        self.focus = Some(crate::focus::FocusWatch::start(&socket, self.focused.clone()).map_err(|e| e.to_string())?);
+        Ok(())
     }
 
     /// Starts the segmentation of slot `i`'s source (once; a picture has none): its paused worker taken up again, or a
@@ -1153,6 +1239,12 @@ impl SceneCapture {
     /// now is only logged: it is tried again when a scene that shows it comes on the air.
     pub fn keep<'a>(&mut self, scenes: impl IntoIterator<Item = &'a Scene>) {
         let layers: Vec<&Layer> = scenes.into_iter().flat_map(|sc| sc.layers.iter()).collect();
+        // (a scene it may switch to shows a window only while it has the focus: followed from now on)
+        if layers.iter().any(|l| l.only_focused) {
+            if let Err(e) = self.watch_focus() {
+                eprintln!("{e}");
+            }
+        }
         for l in &layers {
             let key = slot_key(&l.source);
             if !self.kept.contains(&key) {
@@ -1349,7 +1441,8 @@ impl SceneCapture {
     }
 
     /// Starts feeding `sh` with `captured`: a picture read now, once (the compositor uploads it when it first draws
-    /// it), or a capture of its own (its context shares the compositor's textures).
+    /// it), a media file playing (decoded at the scene's size at most), or a capture of its own (its context shares the
+    /// compositor's textures).
     fn start_feed(&self, captured: &Source, sh: &Arc<Mutex<LayerShared>>) -> Result<Feed, String> {
         if let Source::Image { path } = captured {
             let picture = cast_core::picture::load(path)?;
@@ -1357,6 +1450,25 @@ impl SceneCapture {
             let _ = put_picture(&self.speech, &PicturePlace(sh.clone()), picture);
             lock(sh).frames = 1;
             return Ok(Feed::Picture);
+        }
+        if let Source::Media { path, looped } = captured {
+            // one that stops on an error while it plays is lost like any other source (not drawn, listed, told); one that
+            // never started is the start's error
+            let playing = Arc::new(AtomicBool::new(false));
+            let (p2, sh2, lost, source) = (playing.clone(), sh.clone(), self.lost.clone(), captured.clone());
+            let on_error = move |why: &str| {
+                if p2.load(Ordering::Acquire) {
+                    lose_layer(&sh2, &lost, &source, why);
+                }
+            };
+            let player = cast_capture::media::MediaPlayer::start(path, *looped, self.media_size(captured), on_error).map_err(|e| e.0)?;
+            player.started(MEDIA_START).map_err(|e| e.0)?;
+            playing.store(true, Ordering::Release);
+            let mut l = lock(sh);
+            l.media = Some(player.frames.clone());
+            l.over = false;
+            l.frames = 1;
+            return Ok(Feed::Media(player));
         }
         let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
         let (source, lost) = (captured.clone(), self.lost.clone());
@@ -1372,7 +1484,7 @@ impl SceneCapture {
                 let camera = cast_capture::cameras::by_serial(approved_camera(node, &self.approved.cameras)?, node).map_err(|e| e.0)?;
                 (VideoCapture::start_camera(&camera, make_sink), None)
             }
-            Source::Image { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
+            Source::Image { .. } | Source::Media { .. } => return Err(tr("A picture is shown only as a layer of a scene").into()),
             Source::Window { id } => {
                 let cast = ScreenCast::connect(self.dbus_address.as_deref()).map_err(|e| e.0)?;
                 // a window is captured only while it is still the window the person approved (its app): an id the
@@ -1637,7 +1749,7 @@ fn take_frame(sh: &Mutex<LayerShared>) -> (Option<Buf>, Option<Fence>, Option<us
     let mut s = lock(sh);
     let ready = s.ready.take();
     // a source gone: nothing of it is drawn (never its last picture, frozen)
-    if s.lost {
+    if s.lost || s.over {
         return (None, ready, None);
     }
     let front = s.front;
@@ -1651,11 +1763,19 @@ type TickFrame = (usize, Option<Buf>, Option<u32>);
 
 /// Draws `layers` onto `target`, the canvas of `out` (cleared first), from the frames of this tick: each layer where
 /// that format puts it on a scene whose own canvas is `main`.
-fn render(gl: &mut GlContext, layers: &[(Layer, usize)], frames: &[TickFrame], target: u32, out: Output, main: (u32, u32)) -> Result<(), String> {
+fn render(
+    gl: &mut GlContext,
+    layers: &[(Layer, usize)],
+    frames: &[TickFrame],
+    target: u32,
+    out: Output,
+    main: (u32, u32),
+    focused: &crate::focus::Focused,
+) -> Result<(), String> {
     let (w, h) = (out.width, out.height);
     gl.clear(target, w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
     for (layer, slot) in layers {
-        if !layer.shows_in(out.format) {
+        if !layer.shows_in(out.format) || !layer.shown_with(focused) {
             continue;
         }
         let Some((Some(b), person)) = frames.iter().find(|(i, _, _)| i == slot).map(|(_, b, m)| (*b, *m)) else { continue };
@@ -1682,14 +1802,15 @@ fn render_output(
     tex: [u32; 3],
     out: Output,
     main: (u32, u32),
+    focused: &crate::focus::Focused,
 ) -> Result<(), String> {
     let (w, h) = (out.width, out.height);
     match incoming {
-        None => render(gl, current, frames, tex[0], out, main),
-        Some((next, None)) => render(gl, next, frames, tex[0], out, main),
+        None => render(gl, current, frames, tex[0], out, main, focused),
+        Some((next, None)) => render(gl, next, frames, tex[0], out, main, focused),
         Some((next, Some((t, a)))) => {
-            render(gl, current, frames, tex[1], out, main)?;
-            render(gl, next, frames, tex[2], out, main)?;
+            render(gl, current, frames, tex[1], out, main, focused)?;
+            render(gl, next, frames, tex[2], out, main, focused)?;
             gl.clear(tex[0], w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
             for (new, part, place, alpha) in transition_draws(t, a, w, h).into_iter().flatten() {
                 let src = if new { tex[2] } else { tex[1] };
@@ -1814,6 +1935,7 @@ fn compose(
     fps: u32,
     stop: &AtomicBool,
     frames: &AtomicU64,
+    focused: &crate::focus::Focused,
 ) {
     let main = (outputs[0].width, outputs[0].height);
     sink.format(&StreamFormat { width: main.0, height: main.1, fourcc: fourcc::XRGB8888, modifier: None });
@@ -1878,10 +2000,45 @@ fn compose(
             let Some(sh) = slots.get(i) else { continue };
             // a picture shown for the first time: uploaded now, once (its texture is then its frame for good); a picture
             // that changed (refreshed by the app) is written into the same texture when its size is the same
-            let (picture, held) = {
+            let (picture, held, media) = {
                 let mut l = lock(sh);
-                (l.picture.take(), l.bufs[0])
+                (l.picture.take(), l.bufs[0], l.media.clone())
             };
+            // a media file's newest picture, when it has a new one: written into its texture (the same one while the
+            // size stays), and its buffer given back to the player (nothing is allocated per picture)
+            if let Some(m) = media {
+                let (fresh, over) = {
+                    let mut f = lock(&m);
+                    (f.take(), f.over)
+                };
+                if over {
+                    lock(sh).over = true;
+                }
+                if let Some((w, h, rgba)) = fresh {
+                    match held {
+                        Some(b) if b.width == w && b.height == h => {
+                            if let Err(e) = gl.upload_picture(b.tex, w, h, &rgba) {
+                                eprintln!("{}: {e}", tr("scene"));
+                            }
+                        }
+                        _ => match gl.picture_texture(w, h, &rgba) {
+                            Ok(t) => {
+                                let mut l = lock(sh);
+                                if l.retired {
+                                    gl.delete_texture(t);
+                                } else {
+                                    if let Some(old) = l.bufs[0].replace(Buf { tex: t, width: w, height: h }) {
+                                        gl.delete_texture(old.tex);
+                                    }
+                                    l.front = Some(0);
+                                }
+                            }
+                            Err(e) => eprintln!("{}: {e}", tr("scene")),
+                        },
+                    }
+                    lock(&m).give_back(rgba);
+                }
+            }
             if let Some(pic) = picture {
                 match held {
                     Some(b) if b.width == pic.width && b.height == pic.height => {
@@ -1956,7 +2113,7 @@ fn compose(
             for (t, c) in tex.iter_mut().zip(canvases[k].iter_mut()) {
                 *t = *c.get_or_insert_with(|| gl.create_texture(out.width, out.height));
             }
-            drawn = render_output(gl, &p.current, incoming, this_tick, tex, *out, main);
+            drawn = render_output(gl, &p.current, incoming, this_tick, tex, *out, main, focused);
             if drawn.is_err() {
                 break;
             }
@@ -2204,6 +2361,35 @@ mod tests {
         let not_picture = tr("The background blur is for a camera's, a window's or a screen's layer, not a picture's");
         assert_eq!(at(picture.clone(), blur(0.5)).check(), Err(not_picture.to_string()));
         assert_eq!(at(picture, Some(BackgroundBlur { on: false, strength: 0.5 })).check(), Ok(()));
+    }
+
+    /// A window's layer shown only while the window has the focus: drawn exactly while the compositor says that window
+    /// has it, never while it is not known; refused on any other kind of layer; its JSON without it is as before.
+    #[test]
+    fn a_layer_shown_only_with_the_focus() {
+        let rect = Rect { x: 0, y: 0, width: 640, height: 360 };
+        let win = Layer { only_focused: true, ..Layer::plain(Source::Window { id: 7 }, rect) };
+        let always = Layer::plain(Source::Window { id: 7 }, rect);
+        let f = crate::focus::Focused::default();
+        assert!(!win.shown_with(&f), "not known: not drawn");
+        assert!(always.shown_with(&f));
+        f.set(Some(7));
+        assert!(win.shown_with(&f));
+        f.set(Some(8));
+        assert!(!win.shown_with(&f) && always.shown_with(&f));
+        f.set(None);
+        assert!(!win.shown_with(&f));
+        let ok = Scene { width: 1280, height: 720, layers: vec![win.clone()] };
+        assert_eq!(ok.check(), Ok(()));
+        let screen = Layer { only_focused: true, ..Layer::plain(Source::Monitor { connector: "DP-1".into() }, rect) };
+        assert_eq!(
+            Scene { layers: vec![screen], ..ok.clone() }.check(),
+            Err(tr("Only a window's layer can be shown only while it has the focus").into())
+        );
+        assert!(!serde_json::to_value(&always).unwrap().as_object().unwrap().contains_key("only_focused"));
+        assert_eq!(serde_json::to_value(&win).unwrap()["only_focused"], json!(true));
+        let back: Layer = serde_json::from_value(json!({"source": {"kind": "window", "id": 7}, "place": rect})).unwrap();
+        assert!(!back.only_focused);
     }
 
     #[test]

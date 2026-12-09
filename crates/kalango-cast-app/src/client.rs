@@ -297,6 +297,8 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
                     source: p["facts"]["source"].as_str().unwrap_or_default().to_string(),
                     desktop_audio: p["facts"]["desktop_audio"].as_str().unwrap_or_default().to_string(),
                     mic: p["facts"]["mic"].as_str().unwrap_or_default().to_string(),
+                    app_audio: p["facts"]["app_audio"].as_str().unwrap_or_default().to_string(),
+                    media_audio: p["facts"]["media_audio"].as_str().unwrap_or_default().to_string(),
                     file: p["facts"]["file"].as_str().unwrap_or_default().to_string(),
                     iso_audio: p["facts"]["iso_audio"].as_str().unwrap_or_default().to_string(),
                     replay: p["facts"]["replay"].as_str().unwrap_or_default().to_string(),
@@ -400,6 +402,7 @@ pub fn grant_rows(v: &Value) -> Vec<crate::model::GrantRow> {
                 path: g["who"]["path"].as_str().unwrap_or_default().to_string(),
                 mic: g["mic"].as_bool().unwrap_or(false),
                 sound: g["sound"].as_bool().unwrap_or(false),
+                others: g["others"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             })
         })
         .collect()
@@ -1141,12 +1144,13 @@ mod tests {
         let f = facts_of(ev(json!({"program": "p", "grant_note": "why"})));
         assert!(f.scopes.is_empty() && f.grant_note == "why");
         let rows = grant_rows(&json!({"grants": [
-            {"key": "always:window", "scope": "always", "who": "window", "mic": true, "sound": false, "since": 1},
+            {"key": "always:window", "scope": "always", "who": "window", "mic": true, "sound": false, "others": ["Firefox", "/v/a.mkv"], "since": 1},
             {"key": "session:process:7:9", "scope": "session", "who": {"pid": 7, "start": 9, "path": "/usr/bin/obs"}, "mic": false, "sound": true, "since": 2},
             {"scope": "session"}
         ]}));
         assert_eq!(rows.len(), 2, "a row without a key is dropped");
         assert!(rows[0].window && rows[0].pid.is_none());
+        assert_eq!((rows[0].others.join(" "), rows[1].others.len()), ("Firefox /v/a.mkv".to_string(), 0));
         assert_eq!((rows[1].pid, rows[1].path.as_str(), rows[1].window), (Some(7), "/usr/bin/obs", false));
         let auto =
             json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "consent_auto_approved", "program": "pid 7 · x", "scope": "session"}});

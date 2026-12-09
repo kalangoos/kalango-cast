@@ -206,6 +206,21 @@ fn decode(path: &Path, out: &Path) -> Result<PathBuf, String> {
     Ok(out.to_path_buf())
 }
 
+/// The side of a colour layer's picture: tiny (stretched to the layer's place on the GPU, a solid colour stays solid),
+/// so a colour costs 256 bytes and one upload, whatever its size on the canvas.
+pub const COLOUR_SIDE: u32 = 8;
+
+/// The engine's file for a solid colour (written the first time): [`COLOUR_SIDE`] square, every pixel `rgba`.
+pub fn colour(rgba: [u8; 4]) -> Result<PathBuf, String> {
+    let out = named(("colour", 1, rgba), "kci");
+    if out.is_file() {
+        return Ok(out);
+    }
+    let pixels: Vec<u8> = rgba.iter().copied().cycle().take((COLOUR_SIDE * COLOUR_SIDE * 4) as usize).collect();
+    write_kci(&out, COLOUR_SIDE, COLOUR_SIDE, &pixels).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 /// The engine's file for a name tag (drawn the first time): a dark band with the accent's bar, the name and, under
 /// it, the subtitle — the design's "Rodapé com nome".
 pub fn name_tag(title: &str, subtitle: &str) -> Result<PathBuf, String> {

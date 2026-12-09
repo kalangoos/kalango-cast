@@ -607,7 +607,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("wireplumber");
         std::fs::copy("/usr/bin/sleep", &copy).unwrap();
-        let mut child = std::process::Command::new(&copy).arg("30").spawn().unwrap();
+        let mut child = cast_core::fork::spawn(std::process::Command::new(&copy).arg("30")).unwrap();
         let pid = child.id();
         let fake = exe_of(pid).expect("the copy's exe");
         let _ = child.kill();

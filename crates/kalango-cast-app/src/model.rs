@@ -89,6 +89,10 @@ pub struct RequestFacts {
     pub source: String,
     pub desktop_audio: String,
     pub mic: String,
+    /// The programs whose sound is recorded, each on a track of its own (empty: none).
+    pub app_audio: String,
+    /// The media files whose sound is recorded (empty: none).
+    pub media_audio: String,
     /// The whole destination (the folder and the file).
     pub file: String,
     /// The sounds also in files of their own, when asked (empty otherwise).
@@ -139,6 +143,8 @@ pub struct GrantRow {
     pub path: String,
     pub mic: bool,
     pub sound: bool,
+    /// The programs and media files whose sound it may capture.
+    pub others: Vec<String>,
 }
 
 /// Whether the service is there.
@@ -327,6 +333,8 @@ pub struct StartConfig {
     pub scene: Option<Value>,
     /// Muted from its first sample (the panic key pressed while it waited to start).
     pub muted: bool,
+    /// The programs whose sound is recorded, each on a track of its own.
+    pub app_audio: Vec<cast_capture::AppSound>,
 }
 
 impl StartConfig {
@@ -344,6 +352,9 @@ impl StartConfig {
             "replay_s": if self.preset.replay { REPLAY_S } else { 0 },
             "iso_audio": self.preset.iso_audio,
         });
+        if !self.app_audio.is_empty() {
+            v["app_audio"] = serde_json::to_value(&self.app_audio).unwrap_or(Value::Null);
+        }
         if let Some(sc) = &self.scene {
             v["scene"] = sc["scene"].clone();
             v["collection"] = sc["collection"].clone();
@@ -3421,6 +3432,7 @@ mod tests {
             preset: p.preset(),
             muted: false,
             scene: None,
+            app_audio: Vec::new(),
         };
         assert_eq!(Profile::Gamer.preset().fps, 60);
         assert!(!Profile::Podcast.preset().desktop_audio && Profile::Podcast.preset().mic);
@@ -3542,8 +3554,16 @@ mod tests {
     fn the_grants_list_follows_the_service() {
         let mut m = ready();
         assert_eq!(m.update(Msg::GrantsWanted), vec![Effect::ListGrants]);
-        let row =
-            GrantRow { key: "always:window".into(), scope: "always".into(), window: true, pid: None, path: String::new(), mic: true, sound: true };
+        let row = GrantRow {
+            key: "always:window".into(),
+            scope: "always".into(),
+            window: true,
+            pid: None,
+            path: String::new(),
+            mic: true,
+            sound: true,
+            others: Vec::new(),
+        };
         let v = m.grants_version;
         m.update(Msg::GrantsListed(Ok(vec![row.clone()])));
         assert_eq!((m.grants.clone(), m.grants_note.clone(), m.grants_version), (vec![row.clone()], None, v + 1));

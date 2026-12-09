@@ -9,10 +9,11 @@
 pub mod audio;
 pub mod cameras;
 pub mod guard;
+pub mod media;
 pub mod screencast;
 pub mod video;
 
-pub use audio::{audio_devices, device_kind, AudioCapture, AudioDevice, AudioSink, AudioTarget};
+pub use audio::{app_sounds, audio_devices, device_kind, AppSound, AudioCapture, AudioDevice, AudioSink, AudioTarget};
 pub use cameras::{Camera, CameraNode};
 pub use screencast::{Monitor, ScreenCast, Sources, Stream, Window};
 pub use video::{StreamFormat, VideoCapture, VideoSink};
