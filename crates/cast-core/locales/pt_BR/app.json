@@ -975,7 +975,6 @@
   "kalango-castd exited right away ({how}); see {log}": "o kalango-castd saiu logo ao iniciar ({how}); veja {log}",
   "kalango-castd was not found: install it next to this app or set KALANGO_CASTD": "o kalango-castd não foi encontrado: instale-o ao lado deste aplicativo ou defina KALANGO_CASTD",
   "last 60 s": "últimos 60 s",
-  "local vision: sensitive windows, the game's highlights": "visão local: janelas sensíveis, destaques do jogo",
   "never alone": "nunca sozinho",
   "no": "não",
   "no meter": "sem medidor",
@@ -1293,5 +1292,8 @@
   "{n} clips saved next to the recording.": "{n} clipes salvos ao lado da gravação.",
   "{n} s": "{n} s",
   "{what} (asked and approved by you)": "{what} (pedido e aprovado por você)",
-  "{what}?": "{what}?"
+  "{what}?": "{what}?",
+  "The clip was asked for: the Studio says how it went.": "Clipe pedido: o Estúdio diz como foi.",
+  "screens hidden": "telas escondidas",
+  "local vision (Kalango Cast does not use it yet)": "visão local (o Kalango Cast ainda não usa)"
 }

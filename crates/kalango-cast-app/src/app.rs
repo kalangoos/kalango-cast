@@ -729,7 +729,13 @@ impl App {
         use crate::ask::Act;
         let gone = || tr("It cannot be done any more.").to_string();
         let w = &self.w;
-        let press = |b: &gtk::Button| if b.is_sensitive() { Ok(b.emit_clicked()) } else { Err(gone()) };
+        let press = |b: &gtk::Button| {
+            if !b.is_sensitive() {
+                return Err(gone());
+            }
+            b.emit_clicked();
+            Ok(())
+        };
         let said = |t: &str| Ok(t.to_string());
         match act {
             // (a scene, a mute while recording, starting the microphone again… are looked at anew, never as they were listed)
@@ -749,7 +755,7 @@ impl App {
                 said(if *on { tr("The next recording takes the microphone.") } else { tr("The next recording does not take the microphone.") })
             }
             Act::Mark => press(&w.flag_btn).and_then(|()| said(tr("Marked."))),
-            Act::Clip => press(&w.replay.button).map(|()| String::new()),
+            Act::Clip => press(&w.replay.button).and_then(|()| said(tr("The clip was asked for: the Studio says how it went."))),
             Act::Pause => press(&w.pause_btn).map(|()| String::new()),
             Act::Hide(on) => crate::privacy::hide_now(*on).map(|()| String::new()),
             Act::Folder => {
@@ -2549,7 +2555,9 @@ impl App {
         // the window's header, on every page: the same dot, words and time
         w.header_rec.set_visible(recording);
         if recording {
-            w.header_rec_label.set_label(&format!("{state} · {}", format_timer(m.elapsed_seconds(now))));
+            // (and that the screens are hidden in it: no banner on the other pages)
+            let hidden = if crate::privacy::covering() { format!(" · {}", tr("screens hidden")) } else { String::new() };
+            w.header_rec_label.set_label(&format!("{state} · {}{hidden}", format_timer(m.elapsed_seconds(now))));
         }
         // the Mixer: what the recording in progress captures (its status) in place of the next recording's switches,
         // which come back when it ends; the Audio page says the same above its routes

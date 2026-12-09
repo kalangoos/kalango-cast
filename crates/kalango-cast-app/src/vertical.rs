@@ -118,7 +118,7 @@ fn draw(rgba: &[u8], bgrx: &mut [u8], width: usize) {
         let Some(src) = rgba.get(row * w * 4..(row + 1) * w * 4) else { return };
         let at = ((y + row) * width + x) * 4;
         let Some(dst) = bgrx.get_mut(at..at + w * 4) else { return };
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
             let a = u32::from(s[3]);
             if a == 0 {
                 continue;
@@ -168,6 +168,17 @@ impl Drop for Unfinished {
     }
 }
 
+/// Removes what a clip being cut left in `dir` when its process ended in the middle (a hidden `.parte` of a process gone).
+fn sweep(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let pid = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".parte")?.rsplit_once(".mp4.")?.1.parse::<u32>().ok());
+        if pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists()) && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Cuts `clip` (see the module); `progress` is told how far it is (0 to 1). Where it was saved.
 pub fn cut(clip: &Clip, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<PathBuf, Stopped> {
     let failed = |e: String| Stopped::Failed(e);
@@ -201,11 +212,14 @@ pub fn cut(clip: &Clip, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<P
         opus.iter().map(|o| AudioTrack { channels: 2, pre_skip: o.pre_skip, input_sample_rate: 48_000, name: tr("Sound").to_string() }).collect();
     let at = target(&clip.recording, &clip.title);
     let name = at.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if let Some(dir) = at.parent() {
+        sweep(dir);
+    }
     let hidden = Unfinished(at.with_file_name(format!(".{name}.{}.parte", std::process::id())));
     let config = Config { video: Some(track), audio, fragment_ns: 2_000_000_000, sync: false };
     let mut writer = Writer::create(&hidden.0, &config, true).map_err(io)?;
     let (mut out, mut sample, mut packet) = (EncodedFrame::default(), Vec::new(), Vec::new());
-    let mut pieces = sound.chunks_exact(FRAME_SAMPLES * 2).enumerate();
+    let mut pieces = sound.as_chunks::<{ FRAME_SAMPLES * 2 }>().0.iter().enumerate();
     let mut next = pieces.next();
     // the sound up to `until` (ns)
     let mut write_sound = |writer: &mut Writer, until: u64| -> Result<(), String> {
@@ -297,6 +311,13 @@ mod tests {
         assert_eq!(vertical_file(&rec), None);
         std::fs::write(d.join("Aula 1 · 9x16.mp4"), "x").unwrap();
         assert_eq!(vertical_file(&rec), Some(d.join("Aula 1 · 9x16.mp4")));
+        // what a process gone left half cut goes; one being cut now, and anybody's file, stay
+        let (gone, now, others) = (".a.mp4.4294967.parte".to_string(), format!(".b.mp4.{}.parte", std::process::id()), ".c.parte".to_string());
+        for n in [&gone, &now, &others] {
+            std::fs::write(d.join(n), "x").unwrap();
+        }
+        sweep(&d);
+        assert!(!d.join(gone).exists() && d.join(now).exists() && d.join(others).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

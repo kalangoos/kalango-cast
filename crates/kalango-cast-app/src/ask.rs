@@ -115,12 +115,15 @@ impl Act {
     }
 }
 
+/// Does an act: what to say of it, or why it was not done.
+pub type RunAct = dyn Fn(&Act) -> Result<String, String>;
+
 /// The app's way to what can be done (it sets it).
 pub struct Hooks {
     /// What can be done now.
     pub acts: Box<dyn Fn() -> Vec<Act>>,
     /// Does it, if it still is what it was; what to say of it, or why not.
-    pub run: Box<dyn Fn(&Act) -> Result<String, String>>,
+    pub run: Box<RunAct>,
 }
 
 thread_local! {
@@ -148,7 +151,7 @@ pub enum Found {
 
 const MAX_ROWS: usize = 7;
 
-const NOT: &[&str] = &["nao", "nunca", "never", "don", "dont", "not", "sem"];
+const NOT: &[&str] = &["nao", "nunca", "never", "don", "dont", "not"];
 /// (the verbs as they are said in an order, in Portuguese and English, with no accents)
 const START_STOP: &[&str] = &[
     "comeca",
@@ -226,8 +229,19 @@ pub fn understand(text: &str, acts: &[Act]) -> Found {
     if has(NOT) && !acts.iter().any(|a| names_it(a, &w)) {
         return Found::Not;
     }
+    let scenes: Vec<(&Act, &str)> = acts
+        .iter()
+        .filter_map(|a| match a {
+            Act::Scene(s) => Some((a, s.name.as_str())),
+            Act::PickScene(_, n) => Some((a, n.as_str())),
+            _ => None,
+        })
+        .collect();
+    let scene_names: Vec<String> = scenes.iter().map(|(_, n)| n.to_string()).collect();
+    // a scene by its whole name, after a cue ("corta para ao vivo", with a scene called so)
+    let scene = crate::director::scene_asked(text, &scene_names).map(|i| scenes[i].0);
     let names = has(RECORD) || has(LIVE);
-    if names && !has(CLIP) && !has(PAUSE) && (has(START_STOP) || first(FIRST)) {
+    if scene.is_none() && names && !has(CLIP) && !has(PAUSE) && (has(START_STOP) || first(FIRST)) {
         return Found::Never;
     }
     let mut out: Vec<Act> = Vec::new();
@@ -238,6 +252,8 @@ pub fn understand(text: &str, acts: &[Act]) -> Found {
             }
         }
     };
+    // what is called just that, or a scene asked by name, before anything else
+    add(&|a| words(&a.title()) == w || Some(a) == scene);
     if has(SAVE) && has(CLIP) || w == ["clipe"] || w == ["clip"] {
         add(&|a| *a == Act::Clip);
     }
@@ -265,20 +281,8 @@ pub fn understand(text: &str, acts: &[Act]) -> Found {
     } else if has(MUTE) && (mic || sound || first(&["muta", "mutar", "mute", "mudo", "silencia"])) {
         add(&|a| quiet(a).is_some_and(|(m, on)| on && (m != sound || mic && m)));
     }
-    // a scene: its whole name after a cue, else what is left of the words after it
-    let scenes: Vec<(&Act, &str)> = acts
-        .iter()
-        .filter_map(|a| match a {
-            Act::Scene(s) => Some((a, s.name.as_str())),
-            Act::PickScene(_, n) => Some((a, n.as_str())),
-            _ => None,
-        })
-        .collect();
-    let scene_names: Vec<String> = scenes.iter().map(|(_, n)| n.to_string()).collect();
-    if let Some(i) = crate::director::scene_asked(text, &scene_names) {
-        let it = scenes[i].0;
-        add(&|a| a == it);
-    } else if first(CUES) {
+    // a scene by some of its words, after a cue
+    if scene.is_none() && first(CUES) {
         let rest: Vec<&String> = w.iter().skip_while(|x| CUES.contains(&x.as_str())).collect();
         if !rest.is_empty() {
             add(&|a| scenes.iter().any(|(s, n)| *s == a && rest.iter().all(|r| words(n).contains(r))));
@@ -502,7 +506,7 @@ impl Asking {
         let (m, a) = (Rc::downgrade(self), act.clone());
         b.connect_clicked(move |_| {
             if let Some(m) = m.upgrade() {
-                m.press(&a);
+                m.press(&a, false);
             }
         });
         self.list.append(&b);
@@ -533,7 +537,7 @@ impl Asking {
     fn enter(self: &Rc<Self>) {
         let it = self.rows.borrow().get(self.at.get()).map(|(a, _)| a.clone());
         if let Some(a) = it {
-            self.press(&a);
+            self.press(&a, true);
             return;
         }
         let text = self.entry.text().to_string();
@@ -572,10 +576,11 @@ impl Asking {
         });
     }
 
-    fn press(self: &Rc<Self>, act: &Act) {
+    /// An act's row is pressed (`key`: with Enter, which may still be down).
+    fn press(self: &Rc<Self>, act: &Act, key: bool) {
         match step(act, allowed) {
             Step::Run => self.run(act, false),
-            Step::Approve => self.approve(act),
+            Step::Approve => self.approve(act, key),
             Step::Refuse(why) => {
                 self.clear();
                 self.say(why);
@@ -592,8 +597,9 @@ impl Asking {
         }
     }
 
-    /// The person approves it, or not.
-    fn approve(self: &Rc<Self>, act: &Act) {
+    /// The person approves it, or not: with a press of its own (the Enter that asked, held down, repeats: until it is let
+    /// go, it approves nothing).
+    fn approve(self: &Rc<Self>, act: &Act, key: bool) {
         self.clear();
         *self.approving.borrow_mut() = Some(act.clone());
         self.say(&trf("{what}?", &[("what", act.title())]));
@@ -621,6 +627,19 @@ impl Asking {
                 }
             }
         });
+        let held = Rc::new(Cell::new(key));
+        let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+        let h = held.clone();
+        keys.connect_key_pressed(move |_, k, _, _| {
+            let presses = matches!(k, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter | gtk::gdk::Key::space);
+            if h.get() && presses {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        keys.connect_key_released(move |_, _, _, _| held.set(false));
+        yes.add_controller(keys);
         yes.grab_focus();
     }
 
@@ -717,6 +736,12 @@ mod tests {
         // "the screen" is in two scenes: both offered, none chosen
         let both = understand("corta pra tela", &acts);
         assert!(matches!(&both, Found::Acts(a) if a[..2] == [scene(0, "Só tela"), scene(1, "Câmera + tela")]), "{both:?}");
+        // scenes with odd names: asked by them, nothing else
+        let odd = [scene(0, "Ao vivo"), scene(1, "Som ambiente"), scene(2, "Tela sem câmera"), Act::Mute { recording: 3, mic: false, on: true }];
+        assert_eq!(first("corta para ao vivo", &odd), Some(odd[0].clone()));
+        assert_eq!(first("corta para som ambiente", &odd), Some(odd[1].clone()));
+        assert_eq!(first("troca pra tela sem câmera", &odd), Some(odd[2].clone()));
+        assert_eq!(understand("vai ao vivo", &odd), Found::Never);
         // a page by what it is called
         let p = Section::Performance;
         assert_eq!(first(&p.title().to_lowercase(), &acts), Some(Act::Page(p)));

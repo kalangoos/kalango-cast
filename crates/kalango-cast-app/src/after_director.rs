@@ -182,13 +182,16 @@ fn why(m: &Moment) -> String {
     }
 }
 
+/// Shows a recording (or none).
+type Show = Rc<dyn Fn(Option<&Path>)>;
+
 /// The panels, to be put where the page draws them.
 #[derive(Clone)]
 pub struct Panels {
     pub summary: gtk::Box,
     pub highlights: gtk::Box,
     pub titles: gtk::Box,
-    show: Rc<dyn Fn(Option<&Path>)>,
+    show: Show,
     find: Rc<dyn Fn()>,
 }
 
@@ -212,7 +215,7 @@ pub fn panels(page: Page) -> Panels {
     let summary = SummaryPanel::new(data.clone(), page.clone());
     let highlights = Highlights::new(data.clone(), page.clone());
     let titles = Titles::new(data.clone(), shown.clone(), page.clone());
-    let show: Rc<dyn Fn(Option<&Path>)> = {
+    let show: Show = {
         let (shown, data, page) = (shown.clone(), data.clone(), page.clone());
         let (summary, highlights, titles) = (summary.clone(), highlights.clone(), titles.clone());
         Rc::new(move |recording: Option<&Path>| {
@@ -544,6 +547,7 @@ impl Highlights {
         self.said.set_label(tr("The Director is looking for the best moments…"));
         self.bar.set_fraction(0.0);
         self.busy(true);
+        self.in_view();
         let (main, cues, marks, model, cancel) = (d.main.clone(), d.cues.clone(), d.marks.clone(), d.model.is_ok(), me.clone());
         let (on_step, on_done, step_job) = (self.clone(), self.clone(), me.clone());
         run(
@@ -621,6 +625,18 @@ impl Highlights {
             self.found.borrow_mut().push((m, check));
         }
         self.busy(false);
+        self.in_view();
+    }
+
+    /// The page scrolls to the panel (it is under the cards), once it is laid out.
+    fn in_view(&self) {
+        let root = self.root.downgrade();
+        glib::timeout_add_local_once(Duration::from_millis(80), move || {
+            let Some(root) = root.upgrade() else { return };
+            if let Some(v) = root.ancestor(gtk::Viewport::static_type()).and_downcast::<gtk::Viewport>() {
+                v.scroll_to(&root, None);
+            }
+        });
     }
 
     /// Cuts the ones chosen, one after the other.
@@ -673,6 +689,11 @@ impl Highlights {
                     Some(Stopped::Failed(why)) => format!("{done} {}", trf("The next one could not be cut: {why}", &[("why", why)])),
                     Some(Stopped::Cancelled) | None => done,
                 });
+                // the ones saved are done: pressed again, only what is left is cut
+                let chosen: Vec<gtk::CheckButton> = on_done.found.borrow().iter().map(|(_, c)| c.clone()).filter(|c| c.is_active()).collect();
+                for c in chosen.iter().take(saved.len()) {
+                    c.set_active(false);
+                }
                 on_done.busy(false);
             },
         );

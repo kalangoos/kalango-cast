@@ -109,10 +109,13 @@ impl Status {
     }
 }
 
+/// Sends the service a call.
+pub type Send = dyn Fn(&str, Value) -> Result<(), String>;
+
 /// The app's way to the service and the window.
 pub struct Hooks {
     /// Sends the service a call (on the connection it takes these from).
-    pub send: Box<dyn Fn(&str, Value) -> Result<(), String>>,
+    pub send: Box<Send>,
     /// What the banner says (None: nothing any more).
     pub say: Box<dyn Fn(Option<String>)>,
     /// The windows open: their app and title.
@@ -126,6 +129,8 @@ struct State {
     /// The person covered the screens (told to the service again when it comes back).
     now: bool,
     said: Option<String>,
+    /// Why what was asked is not done (None: it is, or nothing was asked).
+    refusal: Option<String>,
     hooks: Option<Rc<Hooks>>,
     watchers: Vec<Rc<dyn Fn()>>,
 }
@@ -215,14 +220,15 @@ pub fn connected() {
     }
     if choice().on {
         tell_choice();
-    } else {
-        let _ = send("privacy.status", json!({}));
     }
+    // (whether it can be done here at all: what the Director's page shows)
+    let _ = send("privacy.status", json!({}));
 }
 
 /// Once a second, while something is recorded or previewed: what is covered now.
 pub fn poll() {
-    if with(|s| s.now) || choice().on {
+    let (now, available) = with(|s| (s.now, s.status.available));
+    if now || (choice().on && available != Some(false)) {
         let _ = send("privacy.status", json!({}));
     }
 }
@@ -238,7 +244,15 @@ pub fn answered(r: Result<Value, String>) {
         let window = window.chars().take(60).collect();
         crate::director::add_to_history(trf("Hid the screen {screen}: “{window}” is open on it", &[("screen", screen.clone()), ("window", window)]));
     }
-    say(new.said());
+    // (what was asked and is not done stays said until it is)
+    let undone = (choice().on && !new.on) || (with(|s| s.now) && !new.now);
+    let refusal = with(|s| {
+        if !undone {
+            s.refusal = None;
+        }
+        s.refusal.clone()
+    });
+    say(new.said().or(refusal));
     if old.available != new.available || old.on != new.on {
         changed();
     }
@@ -247,8 +261,15 @@ pub fn answered(r: Result<Value, String>) {
 /// What was asked was not done: said, whatever it was (nothing is thought hidden that is not).
 fn refused(why: &str) {
     if with(|s| s.now) || choice().on {
-        say(Some(trf("Nothing is being hidden: {why}", &[("why", why.to_string())])));
+        let text = trf("Nothing is being hidden: {why}", &[("why", why.to_string())]);
+        with(|s| s.refusal = Some(text.clone()));
+        say(Some(text));
     }
+}
+
+/// Whether something of what is recorded is covered now, as the service last said.
+pub fn covering() -> bool {
+    with(|s| s.status.said().is_some())
 }
 
 /// Whether the person has covered the screens.
@@ -455,9 +476,15 @@ mod tests {
             windows: Box::new(Vec::new),
         });
         connected();
-        assert_eq!(*sent.borrow(), [("privacy.set".to_string(), json!({"on": true, "marked": ["Correio"]}))]);
+        assert_eq!(sent.borrow()[0], ("privacy.set".to_string(), json!({"on": true, "marked": ["Correio"]})));
+        assert_eq!(sent.borrow()[1].0, "privacy.status");
         answered(Err("sem compositor".into()));
         assert!(told.borrow()[0].as_ref().unwrap().contains("sem compositor"));
+        answered(Ok(json!({"available": false, "on": false, "now": false, "known": true, "screens": {}})));
+        assert_eq!(told.borrow().len(), 1, "still said: what was asked is not done");
+        sent.borrow_mut().clear();
+        poll();
+        assert!(sent.borrow().is_empty(), "nothing to ask again and again");
         hide_now(true).unwrap();
         answered(Ok(json!({"available": true, "on": true, "now": true, "known": true, "screens": {}})));
         assert!(told.borrow()[1].as_ref().unwrap().contains("Ctrl+Shift+H"));

@@ -33,8 +33,8 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
 - Marcadores: casca. Fontes: `sources_list` real (`sources.list`). Mixer: som do sistema e microfone
   = `desktop_switch`/`mic_switch` (reais); níveis: casca. Saúde da saída: `stat_values`, `cpu_bar`, `gpu_bar` (reais).
 - Pasta e arquivo (`folder_label`, `folder_btn`, `file_label`): rodapé da Saúde da saída ("Caminho").
-- Faixa do Diretor IA (borda direita): recolhida; o Diretor de verdade está na página Diretor (perguntar em palavras
-  ainda não existe).
+- Faixa do Diretor IA (borda direita): recolhida; o Diretor de verdade está na página Diretor, e o que se pede em
+  palavras, na busca (Ctrl K: `ask.rs`).
 
 ## Andamento
 - [x] Casca (trilho, barra, tokens, widgets, ícones do desenho) — `ui/`, `studio.rs`.
@@ -46,7 +46,7 @@ A lógica do app (`app.rs`: `Model`, efeitos, consentimento, status) fica; muda 
 - [x] Adicionar fonte (12 tipos; Tela/Janela/Microfone/Som do sistema reais) + aprovação do sistema (texto exato do
       serviço, "Só agora") + escurecer atrás dos diálogos. `fa0ecc8`.
 - [x] Pós-gravação: MP4 da pasta de saída (lista, player, Mostrar na pasta, Abrir em FilmCraft/EffectCraft/
-      SoundCraft instalados); capítulos/destaques/títulos dizem que dependem do Diretor IA. Captura com arquivos de
+      SoundCraft instalados); o resumo, os destaques em 9:16 e os títulos são do Diretor (`after_director.rs`). Captura com arquivos de
       teste: `VIDEOS=~/.cache/cast-teste-videos kalango-cast-ver …`.
 - [x] Recuperação após falha (página Gravação): acha as gravações do Cast interrompidas (sem `mfra`, só cabeçalhos),
       termina com `cast_mux::recover` (corta o pedaço rasgado para `.recuperação` por 7 dias, escreve índice e

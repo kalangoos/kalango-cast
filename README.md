@@ -409,10 +409,10 @@ A lista abaixo ("O que já faz") é o que o código **foi escrito para fazer**, 
   reinicia nada). `.desktop` e ícone: `crates/kalango-cast-app/dist/` e `assets/logo-kalango-cast.png`.
 - **Atalhos** (página Controle): Ctrl+Shift+R grava/para, Alt+1…3 escolhem o perfil, M marca o momento, P pausa e
   retoma, F9 salva o replay (o mesmo que o botão "Salvar replay": diz no cartão e no aviso do alto o que o serviço
-  disse do clipe, salvo ou por que não, nunca o que o arquivo parece), Ctrl+Shift+M liga/desliga o microfone antes de gravar. Os de transmissão, pânico e
-  janelas privadas aparecem desligados, com o motivo (o motor não os tem).
-- **O que não faz**: o "Modo estúdio" e a faixa do Diretor no Estúdio ainda não funcionam (estão desligados e dizem
-  isso); não manda a legenda como faixa da transmissão (ela vai queimada na imagem); não escolhe codificador nem
+  disse do clipe, salvo ou por que não, nunca o que o arquivo parece), Ctrl+Shift+M liga/desliga o microfone antes de gravar, Ctrl+Shift+L
+  entra ao vivo ou encerra, Ctrl+Shift+P é o pânico, Ctrl+Shift+H esconde todas as telas no que é gravado (de novo:
+  mostra) e Ctrl+K busca ou pede ao Diretor.
+- **O que não faz**: não manda a legenda como faixa da transmissão (ela vai queimada na imagem); não escolhe codificador nem
   codec (H.264 e o melhor disponível); a área da tela está no serviço, não na janela; só o tema escuro.
 
 ## Cenas
@@ -559,6 +559,27 @@ canvas de 1920 × 1080; uma **coleção** é o conjunto de cenas entre as quais 
   e a página diz por quê. Um script que embrulha o `kalango-agente` pode trazer a marca num comentário. O que roda é uma cópia selada
   em memória dos bytes verificados; um programa a recebe fechada para tudo o que ele inicia, mas um script não (o
   interpretador a abre pelo nome), então o descritor da cópia fica aberto para o script e para o que ele iniciar.
+- **O Diretor depois de gravar** (Pós-gravação, e "Pedir resumo ao Diretor" no cartão da recuperação): **resumo** pelas
+  legendas (`.vtt`), em partes quando é longa, com Parar; sem legendas, diz que não há (nada é transcrito em silêncio).
+  **Títulos**: um clique copia, "Renomear" dá o nome à gravação e aos arquivos dela, todos ou nenhum, com Desfazer.
+  **Destaques em 9:16**: momentos em volta dos marcadores e dos trechos falados, com nota do modelo; a pessoa escolhe, e
+  cada um vira um MP4 1080 × 1920 ao lado da gravação (do arquivo 9:16 dela, quando há; senão o meio da imagem, ou ela
+  toda entre faixas), com as faixas de som misturadas e a legenda na imagem, no codificador das gravações, fora da
+  interface; nunca durante uma gravação. Precisa de `kalango-agente diretor-gravacao` (procurado no arquivo, como o
+  `diretor`); sem ele, só os destaques dos marcadores.
+- **Buscar ou pedir ao Diretor** (Ctrl+K): uma lista fechada do que o app já faz (páginas, cenas, marcar, clipe, mudo,
+  pausa, esconder telas, pasta). As palavras decidem primeiro, sempre do mesmo jeito; o que elas não resolvem vai, com
+  Enter, ao modelo local, que só escolhe um item da lista, e ele espera outro aperto. Começar ou parar uma gravação ou
+  transmissão não está na lista. Trocar de cena e mudo enquanto grava pedem a permissão da página do Diretor e a
+  aprovação, e valem só para a gravação e a cena em que foram pedidos.
+- **Esconder janelas privadas e senhas** (página Diretor; desligado até a pessoa ligar): enquanto um gerenciador de
+  senhas conhecido, ou uma janela marcada (pelo app ou por palavras do título), está aberto numa tela, **a tela inteira**
+  vira um quadro liso antes do codificador: no arquivo, na transmissão, nos clipes e na prévia. Nunca só o retângulo da
+  janela: menus e dicas saem dele, ele se mexe ao abrir e fechar, e os espaços da tela deslizam num gesto que o compositor
+  não avisa; por isso conta em qualquer espaço daquela tela, e por mais 1,5 s depois de fechar. Quais janelas estão abertas
+  quem diz é o niri (IPC); o que não se sabe (o niri sumiu, uma janela sendo arrastada) cobre tudo, e numa sessão que não
+  diz a opção some e a página explica. Não cobre o que não é janela (avisos, telas de senha em camada própria). Não usa
+  modelo de visão.
 - **Testado**: testes de unidade e de integração com o serviço de verdade num socket (inclusive pelo caminho real da
   janela: registro, `live.start` pela conexão registrada, perguntas pelo `call()`); os testes `#[ignore]` das legendas
   usam o modelo de voz real (`KALANGO_AGENTE=… KALANGO_CAST_FALA=… KALANGO_CAST_RUNAWAY=… KALANGO_CAST_CORPUS=… cargo
@@ -676,7 +697,9 @@ correndo sem pausa, o microfone captado e sem mudo e a transmissão já no ar), 
 do som do computador e/ou do microfone, no arquivo e na live, ou o som de volta: a tecla de pânico; vale para uma gravação
 que ainda está começando, desde a primeira amostra, e `record.start` aceita o mesmo em `muted`; o que se diz com o
 microfone mudo também não vira legenda, e a que estava na imagem some na hora: `mic_muted_since_ns` e `mic_back_ns` no
-estado; só a janela registrada, sob `ask`), `scene.picture` (uma imagem da cena mudou: as legendas), `preview.start`/`preview.status`/
+estado; só a janela registrada, sob `ask`), `privacy.set` (`on`, `marked`: cobre as telas com janelas privadas),
+`privacy.now` (`on`: cobre todas as telas e janelas na hora) e `privacy.status` (só a janela registrada, sob `ask`),
+`scene.picture` (uma imagem da cena mudou: as legendas), `preview.start`/`preview.status`/
 `preview.stop`/`preview.open` (a imagem ao vivo antes de gravar, só para a janela, aprovada como uma gravação), e o
 consentimento: `consent.approve` (`token`, e `scope`: `once`,
 `session` ou `always`, como `facts.scopes` diz) e `consent.deny` (`token`), `consent.grants` e `consent.revoke` (`key`),

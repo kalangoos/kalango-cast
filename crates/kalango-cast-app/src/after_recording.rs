@@ -32,6 +32,9 @@ pub fn recording_saved() {
     }
 }
 
+/// Lists the folder again (set once the page is made).
+type Refill = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
 /// Shows a recording (or none) in the page.
 type Pick = Rc<dyn Fn(Option<&Recording>)>;
 
@@ -438,7 +441,7 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     let current: Rc<RefCell<Vec<Recording>>> = Rc::new(RefCell::new(Vec::new()));
     // the recording to show once the folder is listed again (None: the one shown), and the listing, for the Director
     let next: Rc<RefCell<Option<PathBuf>>> = Rc::default();
-    let refill: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::default();
+    let refill: Refill = Rc::default();
     // "Summary and chapters" can be saved when there is one of them
     let can_save: Rc<dyn Fn()> = {
         let (selected, s1) = (selected.clone(), s1.clone());

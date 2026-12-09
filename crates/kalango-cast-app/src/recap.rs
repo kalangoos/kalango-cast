@@ -112,7 +112,7 @@ pub fn titles(cues: &[Cue], marks: &[Marker], summary: Option<&str>, ask: Ask) -
     if cues.is_empty() && marks.is_empty() {
         return Err(no_captions().to_string());
     }
-    let chapters: Vec<&str> = marks.iter().map(|m| m.label.trim()).filter(|l| !l.is_empty()).take(40).collect();
+    let chapters: Vec<&str> = marks.iter().map(named).filter(|l| !l.is_empty()).take(40).collect();
     let v = ask(&json!({"tarefa": "titulos", "resumo": summary.unwrap_or(""), "capitulos": chapters, "falas": said(&sample(cues, 60))}))?;
     let mut out: Vec<String> = Vec::new();
     for t in v["titulos"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -196,6 +196,16 @@ fn overlap(a: (f64, f64), b: (f64, f64)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
+/// What the person called a mark (nothing: the name the engine gives one made with the key).
+fn named(m: &Marker) -> &str {
+    let l = m.label.trim();
+    if l == tr("Marker") {
+        ""
+    } else {
+        l
+    }
+}
+
 /// The moments a recording of `duration` seconds offers: one around each marker, then the most promising stretches of
 /// what was said, none over another; in time order.
 pub fn moments(cues: &[Cue], marks: &[Marker], duration: f64) -> Vec<Moment> {
@@ -205,22 +215,30 @@ pub fn moments(cues: &[Cue], marks: &[Marker], duration: f64) -> Vec<Moment> {
         (to - from >= SHORTEST && from.is_finite() && to.is_finite()).then_some((from, to))
     };
     for m in marks.iter().filter(|m| m.at_s.is_finite() && m.at_s >= 0.0 && m.at_s <= duration) {
-        // the sentence it is in or right after (marked as it was said, or a moment later), else a stretch around it
+        let name = named(m);
+        // a mark in a moment there already: one clip, named by both
+        if let Some(o) = out.iter_mut().find(|o| o.from <= m.at_s && m.at_s <= o.to) {
+            if !name.is_empty() && !o.title.contains(name) {
+                o.title = if o.title.is_empty() { name.to_string() } else { format!("{} · {name}", o.title) };
+            }
+            continue;
+        }
+        // the sentence it is in or right after (marked as it was said, or a moment later), else a stretch around it; never
+        // over another moment
         let spoken = cues
             .iter()
             .enumerate()
             .filter(|(i, c)| c.start <= m.at_s && c.start >= m.at_s - BEFORE_MARK && starts_at(cues, *i))
             .map(|(i, _)| grow(cues, i))
             .find(|(_, to)| *to >= m.at_s);
-        let span = spoken.unwrap_or((m.at_s - BEFORE_MARK, m.at_s + AFTER_MARK));
-        let Some(span) = fits(span).or_else(|| fits((m.at_s - BEFORE_MARK, m.at_s + AFTER_MARK))) else { continue };
-        match out.iter_mut().find(|o| overlap((o.from, o.to), span)) {
-            // two marks in one moment: one clip, named by both
-            Some(o) if !m.label.trim().is_empty() && !o.title.contains(m.label.trim()) => {
-                o.title = if o.title.is_empty() { m.label.trim().to_string() } else { format!("{} · {}", o.title, m.label.trim()) };
-            }
-            Some(_) => {}
-            None => out.push(Moment { from: span.0, to: span.1, title: m.label.trim().to_string(), marked: true, grade: None }),
+        let around = (m.at_s - BEFORE_MARK, m.at_s + AFTER_MARK);
+        let clear = |(from, to): (f64, f64)| {
+            let before = out.iter().filter(|o| o.to <= m.at_s).map(|o| o.to).fold(from, f64::max);
+            let after = out.iter().filter(|o| o.from >= m.at_s).map(|o| o.from).fold(to, f64::min);
+            fits((before, after))
+        };
+        if let Some(span) = spoken.and_then(clear).or_else(|| clear(around)) {
+            out.push(Moment { from: span.0, to: span.1, title: name.to_string(), marked: true, grade: None });
         }
     }
     let mut said: Vec<((f64, f64), f64)> =
@@ -531,6 +549,12 @@ mod tests {
         // with no captions: around the markers alone, inside the recording
         let m = moments(&[], &[mark(3.0, "a"), mark(118.0, "b")], 120.0);
         assert_eq!(m.iter().map(|x| (x.from, x.to)).collect::<Vec<_>>(), [(0.0, 23.0), (108.0, 120.0)]);
+        // close to each other: each its own, none over another; one made with the key has no name of its own
+        let m = moments(&talk(30), &[mark(9.5, tr("Marker")), mark(30.0, "Compilou")], 120.0);
+        let marked: Vec<&Moment> = m.iter().filter(|x| x.marked).collect();
+        assert_eq!(marked.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["", "Compilou"], "{marked:?}");
+        assert!(marked[0].from <= 9.5 && marked[0].to >= 9.5 && marked[1].from <= 30.0 && marked[1].to >= 30.0, "{marked:?}");
+        assert!(m.windows(2).all(|w| w[0].to <= w[1].from), "{m:?}");
         // nothing that short is a clip
         assert!(moments(&talk(1), &[mark(1.0, "x")], 4.0).is_empty());
         assert!(moments(&[], &[], 100.0).is_empty());

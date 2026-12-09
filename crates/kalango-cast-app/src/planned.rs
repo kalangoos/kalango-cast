@@ -124,7 +124,7 @@ fn model_use(name: &str) -> &'static str {
     if name.starts_with("LFM3-Audio") {
         tr("captions, translation and who is speaking")
     } else if name.starts_with("LFM3-VL") {
-        tr("local vision: sensitive windows, the game's highlights")
+        tr("local vision (Kalango Cast does not use it yet)")
     } else if name.starts_with("LFM3-Omni") {
         tr("sound and image together")
     } else {
