@@ -1981,9 +1981,10 @@ fn compose(
             std::thread::sleep(Duration::from_nanos((next - now).min(step)));
             continue;
         }
-        // a late tick goes on from now (no burst of frames to catch up); the canvases it missed are told
+        // a late tick goes on with the next one due (no burst of frames to catch up); the canvases it missed are told.
+        // (Going on from now drew one more at once, and each stall put the told time one tick ahead of the clock.)
         let missed = (now - next) / step;
-        next = (next + step).max(now.saturating_sub(step) + step);
+        next += (missed + 1) * step;
         if missed > 0 {
             sink.missed(missed, now);
         }
@@ -3276,7 +3277,7 @@ mod tests {
 
     /// On the GPU (skipped where there is none): canvases the compositor could not draw on time (a stall of 200 ms at
     /// 50 a second: at least 8) are told as missed, so the recording counts them as lost instead of a silent jump in
-    /// its timestamps. On a busy machine it misses others too: every moment it ran was drawn or told, however many.
+    /// its timestamps. On a busy machine it misses others too: every moment it ran was drawn or told, once.
     #[test]
     fn canvases_missed_in_a_stall_are_told() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-stall", std::process::id()));
@@ -3306,10 +3307,11 @@ mod tests {
         let d = *lock(&drawn);
         assert!(d.canvases >= 60, "{d:?}");
         assert!(d.after_stall.is_some_and(|m| m >= 8), "a 200 ms stall at 50 a second misses at least 8 canvases: {d:?}");
-        // each time it was late, less than one more than it said had passed
+        // what was drawn or told is the time that passed, within a tick, however busy the machine
+        assert!(d.late >= 1, "{d:?}");
         let ticks = (d.last - d.first) / 20_000_000;
         let said = d.canvases - 1 + d.missed;
-        assert!(said <= ticks + 1 && ticks <= said + d.late + 1, "{ticks} canvases were due, {said} were drawn or told: {d:?}");
+        assert!(ticks <= said && said <= ticks + 1, "{ticks} canvases were due, {said} were drawn or told: {d:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

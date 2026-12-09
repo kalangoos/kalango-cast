@@ -160,8 +160,11 @@ struct Chooser {
     act: gtk::Button,
     /// The file there already, which "Replace" was offered for.
     replacing: RefCell<Option<PathBuf>>,
-    done: RefCell<Option<Box<dyn FnOnce(PathBuf)>>>,
+    done: RefCell<Option<Done>>,
 }
+
+/// What is done with the path chosen.
+type Done = Box<dyn FnOnce(PathBuf)>;
 
 impl Chooser {
     fn entry(&self) -> Option<Entry> {

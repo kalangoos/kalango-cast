@@ -895,7 +895,7 @@ impl App {
                         let starting = !recording;
                         let q = crate::dialogs::Question {
                             title: if starting { tr("Start recording?") } else { tr("Resume the recording?") },
-                            detail: &detail,
+                            detail,
                             no: if starting { tr("Don't record") } else { tr("Keep paused") },
                             yes: if starting { tr("Record") } else { tr("Resume") },
                         };
