@@ -121,19 +121,6 @@ pub fn status_line(v: &Value) -> String {
 thread_local! {
     /// The Studio's "Streaming" block, which shows whether the live is on.
     static BADGE: RefCell<Option<gtk::Label>> = const { RefCell::new(None) };
-    /// The page's "Go live" / "End live" (the Control page's Ctrl+Shift+L presses it).
-    static GO: RefCell<Option<gtk::Button>> = const { RefCell::new(None) };
-}
-
-/// Ctrl+Shift+L: "Go live" or "End live", as a click on the page's button when it can be clicked (whether it was).
-pub fn toggle_live() -> bool {
-    GO.with(|g| match g.borrow().as_ref() {
-        Some(b) if b.is_sensitive() => {
-            b.emit_clicked();
-            true
-        }
-        _ => false,
-    })
 }
 
 /// The Studio's block that follows the live.
@@ -500,7 +487,6 @@ pub fn page(ask: async_channel::Sender<Ask>) -> (gtk::Box, LiveControls) {
     }
     let go = gtk::Button::builder().css_classes(["after-btn", "primary"]).name("go-live").build();
     let go_label = label(tr("Go live"), &["t12", "medium"]);
-    GO.with(|g| *g.borrow_mut() = Some(go.clone()));
     {
         let r = hbox(6);
         r.append(&icon("broadcast", 14, &[]));

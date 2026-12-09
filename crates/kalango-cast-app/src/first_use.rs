@@ -560,12 +560,15 @@ pub fn page(st: Studio, sources: &gtk::ListBox, finish: impl Fn() + 'static, adj
     {
         let (st, card_btns, imported) = (st.clone(), card_btns.clone(), imported.clone());
         import.connect_clicked(move |_| {
-            let dialog = gtk::FileDialog::builder().title(tr("Import a configuration")).modal(true).build();
+            let ask = crate::files::Ask {
+                title: tr("Import a configuration").into(),
+                pick: crate::files::Pick::Open,
+                kind: Some(crate::files::configurations()),
+                folder: None,
+            };
             let (st2, card_btns, imported) = (st.clone(), card_btns.clone(), imported.clone());
-            dialog.open(Some(&st.window), gtk::gio::Cancellable::NONE, move |res| {
-                if let Some(path) = res.ok().and_then(|f| f.path()) {
-                    let _ = import_into(&st2, &card_btns, &imported, &path);
-                }
+            crate::files::choose(Some(st.window.upcast_ref()), ask, move |path| {
+                let _ = import_into(&st2, &card_btns, &imported, &path);
             });
         });
     }

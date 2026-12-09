@@ -19,9 +19,12 @@ mod broadcast;
 mod caption_layer;
 mod captions;
 mod client;
+mod colour;
 mod control;
 mod daemon;
+mod dialogs;
 mod director;
+mod files;
 mod first_use;
 mod groups;
 #[cfg(test)]

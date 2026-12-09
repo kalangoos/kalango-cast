@@ -56,8 +56,20 @@ pub struct Clip {
 /// Saves the replay buffer as a clip (blocking: for a worker thread); the clip, or why not.
 /// (Not saved: the clip's id when the service gave it one, and why.)
 pub fn save_replay() -> Result<Clip, (Option<u64>, String)> {
+    save_last(None)
+}
+
+/// The seconds of a highlight the Director saves.
+pub const HIGHLIGHT_S: u32 = 30;
+
+/// Saves the replay buffer's last [`HIGHLIGHT_S`] seconds as a clip (as [`save_replay`] does).
+pub fn save_highlight() -> Result<Clip, (Option<u64>, String)> {
+    save_last(Some(HIGHLIGHT_S))
+}
+
+fn save_last(last_s: Option<u32>) -> Result<Clip, (Option<u64>, String)> {
     let socket = crate::client::default_socket().ok_or_else(|| (None, tr("not connected to the service").to_string()))?;
-    let v = crate::client::call(&socket, "record.replay", json!({}), std::time::Duration::from_secs(60)).map_err(|e| {
+    let v = crate::client::call(&socket, "record.replay", json!({"last_s": last_s}), std::time::Duration::from_secs(60)).map_err(|e| {
         let id = match &e {
             crate::client::CallError::Rpc { clip, .. } => *clip,
             _ => None,

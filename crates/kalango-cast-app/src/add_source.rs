@@ -591,8 +591,7 @@ pub fn open(t: &Rc<Targets>) {
     // which ask for that list is the last one (an answer to an older one is dropped)
     let asked: Rc<std::cell::Cell<u64>> = Rc::default();
     // the colour a colour layer is added with
-    let colour = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::builder().title(tr("Colour")).with_alpha(true).modal(true).build()));
-    colour.set_rgba(&crate::scene_editor::rgba_of(DEFAULT_COLOUR));
+    let (colour, picked_colour) = crate::colour::button(DEFAULT_COLOUR);
     let current: Rc<Cell<Kind>> = Rc::new(Cell::new(Kind::Screen));
     // the picture chosen and read (None: none yet)
     let image: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
@@ -839,16 +838,8 @@ pub fn open(t: &Rc<Targets>) {
     {
         let (dialog, image, image_name, detail_note, ready) = (dialog.clone(), image.clone(), image_name.clone(), detail_note.clone(), ready.clone());
         pick_image.connect_clicked(move |_| {
-            let chooser = gtk::FileDialog::builder().title(tr("A picture for the scene")).modal(true).build();
-            let filter = gtk::FileFilter::new();
-            filter.set_name(Some(tr("Pictures")));
-            filter.add_pixbuf_formats();
-            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
-            filters.append(&filter);
-            chooser.set_filters(Some(&filters));
             let (image, image_name, detail_note, ready) = (image.clone(), image_name.clone(), detail_note.clone(), ready.clone());
-            chooser.open(Some(&dialog), gtk::gio::Cancellable::NONE, move |r| {
-                let Some(path) = r.ok().and_then(|f| f.path()) else { return };
+            crate::scene_editor::pick_picture(Some(&dialog), move |path| {
                 // read now (off the window's thread): a bad or too large file says so here, not when recording
                 *image.borrow_mut() = None;
                 image_name.set_label(&crate::layer_images::file_name(&path.to_string_lossy()));
@@ -924,7 +915,7 @@ pub fn open(t: &Rc<Targets>) {
         let (t, d, choices, current, detail_note) = (t.clone(), dialog.clone(), choices.clone(), current.clone(), detail_note.clone());
         let (area, image, text_name, text_sub, crop_borders) =
             (area.clone(), image.clone(), text_name.clone(), text_sub.clone(), crop_borders.clone());
-        let (colour, focus, listed, media, looped) = (colour.clone(), focus.clone(), listed.clone(), media.clone(), looped.clone());
+        let (focus, listed, media, looped) = (focus.clone(), listed.clone(), media.clone(), looped.clone());
         act.connect_clicked(move |_| {
             let key = choices.selected_row().map(|r| r.widget_name().to_string()).unwrap_or_default();
             let offered = t.editor.offered();
@@ -942,7 +933,7 @@ pub fn open(t: &Rc<Targets>) {
             };
             if current.get() == Kind::Colour {
                 let shape = key.strip_prefix("s:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| crate::scenes::Shape::ALL.get(i).copied());
-                if let Some(Err(why)) = shape.map(|s| t.editor.add_shape_on_air(crate::scene_editor::rgba_from(&colour.rgba()), s)) {
+                if let Some(Err(why)) = shape.map(|s| t.editor.add_shape_on_air(picked_colour.value(), s)) {
                     detail_note.set_label(&why);
                     return;
                 }

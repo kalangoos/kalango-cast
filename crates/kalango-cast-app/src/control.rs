@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use cast_core::{tr, trf};
+use gtk::glib;
 use gtk::prelude::*;
-use gtk::{gio, glib};
 
 use crate::model::Profile;
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
@@ -496,10 +496,6 @@ fn install_shortcuts(st: &Rc<Studio>) {
         );
     }
     {
-        // Ctrl+Shift+L: the Transmissão page's "Go live" / "End live", as a click on it (when it can be clicked)
-        add("<Control><Shift>l", Box::new(crate::broadcast::toggle_live));
-    }
-    {
         // F9 saves the replay buffer as a clip (while recording)
         let st = st.clone();
         add("F9", Box::new(move || replay_key(&st.flag, &st.replay)));
@@ -674,35 +670,38 @@ pub fn page(st: Studio) -> gtk::Box {
     {
         let (st, msg) = (st.clone(), msg.clone());
         export.connect_clicked(move |_| {
-            let dialog =
-                gtk::FileDialog::builder().title(tr("Export the configuration")).initial_name("kalango-cast.kalcast.toml").modal(true).build();
+            let ask = crate::files::Ask {
+                title: tr("Export the configuration").into(),
+                pick: crate::files::Pick::Save("kalango-cast.kalcast.toml".into()),
+                kind: Some(crate::files::configurations()),
+                folder: None,
+            };
             let (text, msg) = (to_toml(&st.choices()), msg.clone());
-            dialog.save(Some(&st.window), gio::Cancellable::NONE, move |res| {
-                if let Ok(path) = res.map(|f| f.path()) {
-                    let Some(path) = path else { return };
-                    msg.set_label(&match std::fs::write(&path, &text) {
-                        Ok(()) => trf("Saved in {path}.", &[("path", cast_core::text::escape_unsafe(&path.display().to_string()))]),
-                        Err(e) => trf("Could not save: {why}", &[("why", cast_core::text::humane(&e.to_string()))]),
-                    });
-                }
+            crate::files::choose(Some(st.window.upcast_ref()), ask, move |path| {
+                msg.set_label(&match std::fs::write(&path, &text) {
+                    Ok(()) => trf("Saved in {path}.", &[("path", cast_core::text::escape_unsafe(&path.display().to_string()))]),
+                    Err(e) => trf("Could not save: {why}", &[("why", cast_core::text::humane(&e.to_string()))]),
+                });
             });
         });
     }
     {
         let (st, msg, refresh) = (st.clone(), msg.clone(), refresh.clone());
         import.connect_clicked(move |_| {
-            let dialog = gtk::FileDialog::builder().title(tr("Import a configuration")).modal(true).build();
+            let ask = crate::files::Ask {
+                title: tr("Import a configuration").into(),
+                pick: crate::files::Pick::Open,
+                kind: Some(crate::files::configurations()),
+                folder: None,
+            };
             let (st2, msg, refresh) = (st.clone(), msg.clone(), refresh.clone());
-            dialog.open(Some(&st.window), gio::Cancellable::NONE, move |res| {
-                let Some(path) = res.ok().and_then(|f| f.path()) else { return };
-                match read_file(&path, &st2.choices()) {
-                    Ok(c) => {
-                        st2.apply(&c);
-                        refresh();
-                        msg.set_label(tr("Imported: the Studio now uses these choices."));
-                    }
-                    Err(e) => msg.set_label(&trf("Not imported: {why}", &[("why", cast_core::text::escape_unsafe(&e))])),
+            crate::files::choose(Some(st.window.upcast_ref()), ask, move |path| match read_file(&path, &st2.choices()) {
+                Ok(c) => {
+                    st2.apply(&c);
+                    refresh();
+                    msg.set_label(tr("Imported: the Studio now uses these choices."));
                 }
+                Err(e) => msg.set_label(&trf("Not imported: {why}", &[("why", cast_core::text::escape_unsafe(&e))])),
             });
         });
     }
@@ -1034,17 +1033,14 @@ fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
         lan.set_active(s.lan);
     }
     // (re)starts or stops the server from the settings, and says how it went
-    let apply: Rc<dyn Fn()> = {
-        let (settings, server, note, ask) = (settings.clone(), server.clone(), note.clone(), ask.clone());
-        Rc::new(move || {
-            *server.borrow_mut() = None;
-            let s = settings.borrow().clone();
-            let _ = s.save();
+    let listen: Rc<dyn Fn(&Settings)> = {
+        let (server, note, ask) = (server.clone(), note.clone(), ask.clone());
+        Rc::new(move |s| {
             if !s.enabled {
                 note.set_label(tr("Off: nothing listens."));
                 return;
             }
-            match obsws::start(&s, ask.clone()) {
+            match obsws::start(s, ask.clone()) {
                 Ok(srv) => {
                     *server.borrow_mut() = Some(srv);
                     note.set_label(&if s.lan {
@@ -1056,6 +1052,44 @@ fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
                 Err(e) => note.set_label(&trf("Could not listen on port {port}: {why}", &[("port", s.port.to_string()), ("why", e.to_string())])),
             }
         })
+    };
+    // what is asked now: nothing listens until it is kept on disk (one that cannot be is said, and tried again)
+    let asked = Rc::new(std::cell::Cell::new(0u64));
+    let apply = {
+        let (settings, note, keeper) = (settings.clone(), note.clone(), obsws::Keeper::default());
+        // (what it calls to try again: itself)
+        let itself: Rc<RefCell<std::rc::Weak<dyn Fn()>>> = Rc::new(RefCell::new(std::rc::Weak::<fn()>::new()));
+        let again = itself.clone();
+        let apply: Rc<dyn Fn()> = Rc::new(move || {
+            *server.borrow_mut() = None;
+            let n = asked.get() + 1;
+            asked.set(n);
+            let s = settings.borrow().clone();
+            let kept = keeper.keep(s.clone());
+            let (asked, note, listen, again) = (asked.clone(), note.clone(), listen.clone(), again.clone());
+            glib::spawn_future_local(async move {
+                let Ok(kept) = kept.recv().await else { return };
+                if asked.get() != n {
+                    return;
+                }
+                if let Err(e) = kept {
+                    let text = obsws::unkept_text(&e);
+                    crate::say!("{text}");
+                    note.add_css_class("ctl-trouble");
+                    note.set_label(&text);
+                    glib::timeout_future_seconds(5).await;
+                    let again = again.borrow().upgrade();
+                    if let Some(again) = again.filter(|_| asked.get() == n) {
+                        again();
+                    }
+                    return;
+                }
+                note.remove_css_class("ctl-trouble");
+                listen(&s);
+            });
+        });
+        *itself.borrow_mut() = Rc::downgrade(&apply);
+        apply
     };
     apply();
     {
@@ -1080,9 +1114,12 @@ fn obs_panel(ask: async_channel::Sender<crate::obsws::Ask>) -> gtk::Box {
         });
     }
     {
-        let (settings, apply, pass) = (settings.clone(), apply.clone(), pass.clone());
+        let (settings, apply, pass, note) = (settings.clone(), apply.clone(), pass.clone(), note.clone());
         renew.connect_clicked(move |_| {
-            let Some(p) = obsws::new_password() else { return };
+            let Some(p) = obsws::new_password() else {
+                note.set_label(tr("This computer gave no randomness: the password is the same."));
+                return;
+            };
             pass.set_text(&p);
             settings.borrow_mut().password = p;
             apply();

@@ -97,7 +97,18 @@ impl Ring {
     /// A copy of what the ring holds, from its first video keyframe (what comes before cannot be decoded), with the
     /// times starting at zero.
     pub fn snapshot(&self) -> Vec<Sample> {
-        let Some(first_key) = self.entries.iter().position(|e| e.kind == Kind::Video { key: true }) else { return Vec::new() };
+        self.snapshot_of(None)
+    }
+
+    /// [`Ring::snapshot`] of the last `last_s` seconds only (all of it when none): from the last keyframe they all come
+    /// after, so a little more, never less.
+    pub fn snapshot_of(&self, last_s: Option<u32>) -> Vec<Sample> {
+        let key = |e: &Entry| e.kind == Kind::Video { key: true };
+        let Some(mut first_key) = self.entries.iter().position(key) else { return Vec::new() };
+        let newest = self.entries.iter().rev().find(|e| matches!(e.kind, Kind::Video { .. })).map_or(0, |e| e.pts_ns);
+        if let Some(from) = last_s.and_then(|s| newest.checked_sub(u64::from(s) * 1_000_000_000)) {
+            first_key = self.entries.iter().rposition(|e| key(e) && e.pts_ns <= from).unwrap_or(first_key);
+        }
         let base = self.entries[first_key].pts_ns;
         let skip: usize = self.entries.iter().take(first_key).map(|e| e.len).sum();
         let mut at = skip;
@@ -356,6 +367,25 @@ mod tests {
         assert_eq!((*pts_ns, *key), (0, true), "times start at zero on a keyframe");
         assert_eq!(data[0], 40, "the keyframe at 4 s (the one at 2 s left the 3 s window)");
         assert!(snap.iter().all(|s| matches!(s, Sample::Video { pts_ns, .. } | Sample::Audio { pts_ns, .. } if *pts_ns < 2 * S)));
+    }
+
+    /// The last seconds only: every one of them, from the keyframe right before; more than it holds is all of it.
+    #[test]
+    fn the_last_seconds_are_all_there() {
+        let mut r = Ring::new(120, 1 << 20);
+        // 100 s at 10 fps, a keyframe every 2 s, and sound
+        for i in 0..1000u64 {
+            r.push_video(&[1; 10], i * S / 10, i % 20 == 0);
+            r.push_audio(0, &[7; 10], i * S / 10);
+        }
+        for (last, frames) in [(30, 320), (1, 20), (2, 40), (99, 1000), (120, 1000)] {
+            let snap = r.snapshot_of(Some(last));
+            let video = snap.iter().filter(|s| matches!(s, Sample::Video { .. })).count();
+            assert_eq!(video, frames, "{last} s");
+            assert_eq!(snap.len(), 2 * frames, "and its sound");
+            assert!(matches!(snap.first(), Some(Sample::Video { pts_ns: 0, key: true, .. })));
+        }
+        assert_eq!(r.snapshot_of(None), r.snapshot());
     }
 
     #[test]

@@ -284,7 +284,7 @@ fn menu_popover(
                 let dir = folder.borrow().clone();
                 gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir))).launch(Some(&window), gtk::gio::Cancellable::NONE, |_| {});
             }
-            MenuItem::About => about(&window),
+            MenuItem::About => crate::dialogs::about(window.upcast_ref()),
             MenuItem::Quit => window.close(),
         })
     };
@@ -319,24 +319,6 @@ fn menu_popover(
     window.add_controller(keys);
     pop.set_child(Some(&col));
     button.connect_clicked(move |_| pop.popup());
-}
-
-/// "Sobre o Kalango Cast": the name, the version, the licence and where the code is.
-pub(crate) fn about(window: &gtk::ApplicationWindow) {
-    let logo = gdk::Texture::from_bytes(&glib::Bytes::from_static(LOGO)).ok();
-    let d = gtk::AboutDialog::builder()
-        .transient_for(window)
-        .modal(true)
-        .program_name(tr("Kalango Cast"))
-        .version(env!("CARGO_PKG_VERSION"))
-        .comments(tr("Screen recording and streaming studio of KalangoOS."))
-        .license_type(gtk::License::Gpl30)
-        .website(env!("CARGO_PKG_REPOSITORY"))
-        .build();
-    if let Some(t) = logo {
-        d.set_logo(Some(&t));
-    }
-    d.present();
 }
 
 /// A line of text turned 90° (read from top to bottom, as the design's folded Director strip): GTK 4 labels cannot
@@ -1820,6 +1802,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     scrim.set_hexpand(true);
     scrim.set_vexpand(true);
     scrim.set_visible(false);
+    crate::dialogs::dims(&scrim);
     over.add_overlay(&scrim);
     window.set_child(Some(&over));
     write_geometry_later(&window);

@@ -392,7 +392,7 @@ pub(crate) fn end_now(code: glib::ExitCode) -> ! {
 fn stylesheet(light: bool) -> String {
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(light),
         crate::studio::CSS,
         crate::first_use::CSS,
@@ -407,6 +407,8 @@ fn stylesheet(light: bool) -> String {
         crate::broadcast::CSS,
         crate::scene_editor::CSS,
         crate::add_source::CSS,
+        crate::files::CSS,
+        crate::colour::CSS,
         dialog_rules,
         crate::settings::CSS
     )
@@ -766,15 +768,13 @@ impl App {
                     // capturing (again) is the person's decision: a program on obs-websocket never takes it alone
                     if let Some(detail) = crate::obsws::asks_person(&ask.action, recording, paused) {
                         let starting = !recording;
-                        let d = gtk::AlertDialog::builder()
-                            .message(if starting { tr("Start recording?") } else { tr("Resume the recording?") })
-                            .detail(detail)
-                            .buttons(if starting { [tr("Don't record"), tr("Record")] } else { [tr("Keep paused"), tr("Resume")] })
-                            .cancel_button(0)
-                            .default_button(0)
-                            .modal(true)
-                            .build();
-                        let yes = d.choose_future(Some(&app.w.window)).await == Ok(1);
+                        let q = crate::dialogs::Question {
+                            title: if starting { tr("Start recording?") } else { tr("Resume the recording?") },
+                            detail: &detail,
+                            no: if starting { tr("Don't record") } else { tr("Keep paused") },
+                            yes: if starting { tr("Record") } else { tr("Resume") },
+                        };
+                        let yes = crate::dialogs::ask(app.w.window.upcast_ref(), q, &gtk::gio::Cancellable::new()).await;
                         // decided again now: the recording may have started, resumed or ended while the dialog was open
                         let decided = crate::obsws::decide(yes, starting, &app.model.borrow());
                         let answer = match decided {
@@ -1419,7 +1419,6 @@ impl App {
         still: &crate::phone::Still,
     ) -> Result<bool, String> {
         self.phone_questions.take(who, Instant::now())?;
-        let d = gtk::AlertDialog::builder().message(message).detail(detail).buttons(buttons).cancel_button(0).default_button(0).modal(true).build();
         let over = gtk::gio::Cancellable::new();
         // looked at twice a second: out of time, or the phone revoked (the control turned off) with the question open
         let (o2, s2, since) = (over.clone(), still.clone(), Instant::now());
@@ -1433,11 +1432,9 @@ impl App {
                 glib::ControlFlow::Continue
             }
         });
-        let (tx, rx) = async_channel::bounded(1);
-        d.choose(Some(&self.w.window), Some(&over), move |r| {
-            let _ = tx.try_send(r == Ok(1));
-        });
-        let yes = rx.recv().await.unwrap_or(false) && still() && !over.is_cancelled();
+        let [no, yes] = buttons;
+        let q = crate::dialogs::Question { title: message, detail, no, yes };
+        let yes = crate::dialogs::ask(self.w.window.upcast_ref(), q, &over).await && still() && !over.is_cancelled();
         over.cancel();
         self.phone_questions.done(who, yes, Instant::now());
         Ok(yes)
@@ -2365,16 +2362,16 @@ impl App {
     }
 
     fn choose_folder(self: &Rc<Self>) {
-        let dialog = gtk::FileDialog::builder().title(tr("Choose where recordings are saved")).modal(true).build();
-        dialog.set_initial_folder(Some(&gtk::gio::File::for_path(&*self.w.out_folder.borrow())));
+        let ask = crate::files::Ask {
+            title: tr("Choose where recordings are saved").into(),
+            pick: crate::files::Pick::Folder,
+            kind: None,
+            folder: Some(self.w.out_folder.borrow().clone()),
+        };
         let app = self.clone();
-        dialog.select_folder(Some(&self.w.window), gtk::gio::Cancellable::NONE, move |res| {
-            if let Ok(file) = res {
-                if let Some(path) = file.path() {
-                    *app.w.out_folder.borrow_mut() = path;
-                    app.render_output();
-                }
-            }
+        crate::files::choose(Some(self.w.window.upcast_ref()), ask, move |path| {
+            *app.w.out_folder.borrow_mut() = path;
+            app.render_output();
         });
     }
 
@@ -3554,7 +3551,7 @@ fn allow_widget() -> allow_now::AllowNow {
 
 /// A control that answers real input only (see [`allow_widget`]): `label` (read by screen readers, with `description`),
 /// styled `class`, with an `icon` before the label when given.
-fn real_press_widget(label: &str, description: &str, class: &str, icon: Option<&'static str>) -> allow_now::AllowNow {
+pub(crate) fn real_press_widget(label: &str, description: &str, class: &str, icon: Option<&'static str>) -> allow_now::AllowNow {
     let w = allow_now::AllowNow::new();
     w.set_focusable(true);
     w.set_valign(gtk::Align::Center);
@@ -3632,7 +3629,7 @@ fn is_enter(k: gdk::Key) -> bool {
 
 /// Calls `f` when `w` is pressed by input the windowing system delivered: a primary click released inside it, or Space
 /// or Enter while it has the focus. Nothing else reaches it (it has no "activate" for the accessibility bus to call).
-fn on_real_press(w: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
+pub(crate) fn on_real_press(w: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
     let f = Rc::new(f);
     let click = gtk::GestureClick::builder().button(gdk::BUTTON_PRIMARY).build();
     let f2 = f.clone();

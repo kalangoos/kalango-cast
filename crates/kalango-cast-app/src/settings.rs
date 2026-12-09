@@ -623,7 +623,7 @@ pub fn page(d: PageDeps) -> gtk::Box {
     let about_btn = gtk::Button::builder().label(tr("About Kalango Cast")).css_classes(["after-btn"]).build();
     {
         let window = d.window.clone();
-        about_btn.connect_clicked(move |_| crate::studio::about(&window));
+        about_btn.connect_clicked(move |_| crate::dialogs::about(window.upcast_ref()));
     }
     about.append(&row(
         &trf("Kalango Cast {version}", &[("version", env!("CARGO_PKG_VERSION").to_string())]),

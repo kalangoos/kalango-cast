@@ -3129,12 +3129,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What a compositor drew and said it missed, from its first canvas (at `first`) to its last (at `last`).
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Counted {
+        first: u64,
+        last: u64,
+        canvases: u64,
+        missed: u64,
+        /// The times it said so, and what it said first after the stall.
+        late: u64,
+        after_stall: Option<u64>,
+    }
+
     /// A sink that stalls once (a slow encoder, the driver busy) and counts what the compositor says it missed.
     struct Stalls {
         gl: GlContext,
         stall_at: u64,
-        canvases: u64,
-        missed: Arc<AtomicU64>,
+        told: (u64, u64),
+        drawn: Arc<Mutex<Counted>>,
     }
 
     impl VideoSink for Stalls {
@@ -3150,20 +3162,34 @@ mod tests {
         }
 
         fn missed(&mut self, ticks: u64, _now_ns: u64) {
-            self.missed.fetch_add(ticks, Ordering::Relaxed);
+            self.told = (self.told.0 + ticks, self.told.1 + 1);
+            let mut d = lock(&self.drawn);
+            if d.canvases >= self.stall_at && d.after_stall.is_none() {
+                d.after_stall = Some(ticks);
+            }
         }
 
-        fn canvases(&mut self, _canvases: &[TextureFrame], _now_ns: u64) {
-            self.canvases += 1;
-            if self.canvases == self.stall_at {
+        fn canvases(&mut self, _canvases: &[TextureFrame], now_ns: u64) {
+            let stall = {
+                let mut d = lock(&self.drawn);
+                if d.canvases == 0 {
+                    // (what it missed before its first is not between the two)
+                    (d.first, self.told) = (now_ns, (0, 0));
+                }
+                d.last = now_ns;
+                d.canvases += 1;
+                (d.missed, d.late) = self.told;
+                d.canvases == self.stall_at
+            };
+            if stall {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
     }
 
     /// On the GPU (skipped where there is none): canvases the compositor could not draw on time (a stall of 200 ms at
-    /// 50 a second: about 10) are told as missed, so the recording counts them as lost instead of a silent jump in
-    /// its timestamps; a steady run misses none.
+    /// 50 a second: at least 8) are told as missed, so the recording counts them as lost instead of a silent jump in
+    /// its timestamps. On a busy machine it misses others too: every moment it ran was drawn or told, however many.
     #[test]
     fn canvases_missed_in_a_stall_are_told() {
         let dir = std::env::temp_dir().join(format!("kalango-cast-scene-{}-stall", std::process::id()));
@@ -3173,10 +3199,10 @@ mod tests {
         std::fs::write(&p, cast_core::picture::encode(4, 4, &[255, 0, 0, 255].repeat(16))).unwrap();
         std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         let scene = Scene { width: 64, height: 32, layers: vec![layer_of(&p)] };
-        let missed = Arc::new(AtomicU64::new(0));
-        let m2 = missed.clone();
+        let drawn: Arc<Mutex<Counted>> = Arc::default();
+        let d2 = drawn.clone();
         let mut capture = match SceneCapture::start(scene, None, Approved::default(), 0, 50, LostSources::default(), move |gl| {
-            Ok(Box::new(Stalls { gl, stall_at: 20, canvases: 0, missed: m2 }) as Box<dyn SceneSink>)
+            Ok(Box::new(Stalls { gl, stall_at: 20, told: (0, 0), drawn: d2 }) as Box<dyn SceneSink>)
         }) {
             Ok(c) => c,
             Err(e) if e.starts_with(tr("The scene needs the GPU's OpenGL context")) => {
@@ -3186,12 +3212,17 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         let t = std::time::Instant::now();
-        while capture.frames.load(Ordering::Relaxed) < 60 && t.elapsed() < Duration::from_secs(10) {
+        while lock(&drawn).canvases < 60 && t.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(Duration::from_millis(10));
         }
         capture.stop();
-        let m = missed.load(Ordering::Relaxed);
-        assert!((8..=20).contains(&m), "a 200 ms stall at 50 a second misses about 10 canvases: {m}");
+        let d = *lock(&drawn);
+        assert!(d.canvases >= 60, "{d:?}");
+        assert!(d.after_stall.is_some_and(|m| m >= 8), "a 200 ms stall at 50 a second misses at least 8 canvases: {d:?}");
+        // each time it was late, less than one more than it said had passed
+        let ticks = (d.last - d.first) / 20_000_000;
+        let said = d.canvases - 1 + d.missed;
+        assert!(said <= ticks + 1 && ticks <= said + d.late + 1, "{ticks} canvases were due, {said} were drawn or told: {d:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

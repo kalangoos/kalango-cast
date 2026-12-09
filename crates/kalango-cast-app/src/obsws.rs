@@ -5,17 +5,18 @@
 //! approval is asked as always. Status, chapters (markers), pause and replay go to the engine; resuming goes on the
 //! app's registered connection (the engine takes it from there only).
 
-use std::io::Write as _;
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
+use cast_core::trf;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+use crate::kept::{self, Unkept};
 
 /// The port obs-websocket uses.
 pub const DEFAULT_PORT: u16 = 4455;
@@ -63,34 +64,77 @@ pub fn new_password() -> Option<String> {
 
 impl Settings {
     pub fn load() -> Settings {
-        let v: Value = std::fs::read_to_string(settings_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        Self::load_from(&settings_path())
+    }
+
+    /// What was kept; off when there is nothing (or nothing readable): an erased file is a control turned off. Off too in a
+    /// folder that cannot be changed: what is there may be what could not be erased.
+    fn load_from(path: &std::path::Path) -> Settings {
+        let believed = path.parent().is_some_and(|d| kept::writable(d).is_ok());
+        let v: Value = kept::read(path, 16 << 10).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
         // a kept password, or a new one; without randomness, none (and the server refuses to start)
         let password = v["password"].as_str().filter(|p| p.len() >= 12).map(str::to_string).or_else(new_password).unwrap_or_default();
         Settings {
-            enabled: v["enabled"].as_bool().unwrap_or(false),
+            enabled: believed && v["enabled"].as_bool().unwrap_or(false),
             port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024).unwrap_or(DEFAULT_PORT),
             password,
             lan: v["lan"].as_bool().unwrap_or(false),
         }
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        self.save_to(&settings_path())
+    /// Keeps the settings in `path`, a private file; when they cannot be, what was there (it may be on, with a password
+    /// since changed) does not survive, or it is said that it does.
+    fn keep_in(&self, path: &std::path::Path) -> Result<(), Unkept> {
+        let body = json!({"enabled": self.enabled, "port": self.port, "password": self.password, "lan": self.lan}).to_string();
+        kept::keep(path, body.as_bytes())
+    }
+}
+
+/// Keeps the settings off the GTK thread: one at a time, and only the last ones asked for.
+#[derive(Clone)]
+pub struct Keeper {
+    path: PathBuf,
+    last: Arc<AtomicU64>,
+    disk: Arc<std::sync::Mutex<()>>,
+}
+
+impl Default for Keeper {
+    fn default() -> Keeper {
+        Keeper::at(settings_path())
+    }
+}
+
+impl Keeper {
+    fn at(path: PathBuf) -> Keeper {
+        Keeper { path, last: Arc::default(), disk: Arc::default() }
     }
 
-    /// Keeps the settings in `path` (a private file: 0600, written beside and renamed, never through a link).
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let path = path.to_path_buf();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let body = json!({"enabled": self.enabled, "port": self.port, "password": self.password, "lan": self.lan}).to_string();
-        let tmp = path.with_extension("json.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
-        f.write_all(body.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(tmp, path)
+    /// How keeping `s` went; no answer (the channel closes) when others were asked for meanwhile.
+    pub fn keep(&self, s: Settings) -> async_channel::Receiver<Result<(), Unkept>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let n = self.last.fetch_add(1, Ordering::AcqRel) + 1;
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let _one = me.disk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if me.last.load(Ordering::Acquire) == n {
+                let _ = tx.send_blocking(s.keep_in(&me.path));
+            }
+        });
+        rx
+    }
+}
+
+/// What the window says of settings that could not be kept (nothing listens meanwhile).
+pub fn unkept_text(e: &Unkept) -> String {
+    match e {
+        Unkept::Erased(why) => trf(
+            "The obs-websocket settings could not be kept on disk ({why}): what was there was erased. Nothing listens until they can be. Trying again…",
+            &[("why", why.clone())],
+        ),
+        Unkept::Stuck(why) => trf(
+            "The obs-websocket settings could not be kept on disk ({why}), nor what was there erased. Nothing listens until they can be; if you close Kalango Cast before that, look here when you open it again. Trying again…",
+            &[("why", why.clone())],
+        ),
     }
 }
 
@@ -922,15 +966,52 @@ mod tests {
         assert!(asks_person(&Action::StopRecord, true, false).is_none());
     }
 
-    /// The settings (the password) are private.
+    /// The settings (the password) are private; kept as asked last; and those that cannot be kept never leave the old ones
+    /// (on, with the old password) to be believed later.
     #[test]
-    fn the_settings_are_private() {
+    fn the_settings_are_private_and_never_the_old_ones() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("kalango-cast-obsws-{}", std::process::id()));
+        let mode = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+        let _ = mode(&dir, 0o700);
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("obs-websocket.json");
-        Settings { enabled: true, port: 4455, password: "a-password-long-enough".into(), lan: false }.save_to(&path).unwrap();
+        let on = Settings { enabled: true, port: 4455, password: "a-password-long-enough".into(), lan: true };
+        on.keep_in(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let read = Settings::load_from(&path);
+        assert!(read.enabled && read.lan && read.password == on.password);
+        // many at once, in whatever order their threads run: the last one is what is kept
+        let k = Keeper::at(path.clone());
+        let mut answers: Vec<_> = (0..40).map(|i| k.keep(Settings { port: 5000 + i, ..on.clone() })).collect();
+        assert_eq!(answers.pop().unwrap().recv_blocking(), Ok(Ok(())));
+        answers.into_iter().for_each(|a| {
+            let _ = a.recv_blocking();
+        });
+        assert_eq!(Settings::load_from(&path).port, 5039);
+        // SAFETY: geteuid only reads.
+        if unsafe { libc::geteuid() } == 0 {
+            return eprintln!("root writes anywhere: the read-only folder is not checked");
+        }
+        // turned off, and it cannot be written: the old one does not come back on
+        mode(&dir, 0o500).unwrap();
+        let e = k.keep(Settings { enabled: false, ..on.clone() }).recv_blocking().unwrap().unwrap_err();
+        assert!(
+            matches!(e, Unkept::Erased(_))
+                && unkept_text(&e).contains(match &e {
+                    Unkept::Erased(w) | Unkept::Stuck(w) => w.as_str(),
+                })
+        );
+        assert!(!Settings::load_from(&path).enabled);
+        mode(&dir, 0o700).unwrap();
+        assert!(!Settings::load_from(&path).enabled, "erased");
+        // nor can it be erased: said so, and not believed while the folder is so
+        on.keep_in(&path).unwrap();
+        mode(&path, 0o400).unwrap();
+        mode(&dir, 0o500).unwrap();
+        assert!(matches!(k.keep(Settings { enabled: false, ..on.clone() }).recv_blocking(), Ok(Err(Unkept::Stuck(_)))));
+        assert!(!Settings::load_from(&path).enabled);
+        mode(&dir, 0o700).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

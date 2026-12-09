@@ -694,15 +694,14 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             let marks = cast_core::markers::read(&r.path);
             let name = r.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let text = cast_core::markers::chapters_markdown(&name, &marks);
-            let dialog =
-                gtk::FileDialog::builder().title(tr("Save the chapters")).initial_name(format!("{name} · {}.md", tr("chapters"))).modal(true).build();
-            if let Some(dir) = r.path.parent() {
-                dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
-            }
-            dialog.save(Some(&win), gio::Cancellable::NONE, move |res| {
-                if let Some(path) = res.ok().and_then(|f| f.path()) {
-                    let _ = std::fs::write(path, &text);
-                }
+            let ask = crate::files::Ask {
+                title: tr("Save the chapters").into(),
+                pick: crate::files::Pick::Save(format!("{name} · {}.md", tr("chapters"))),
+                kind: None,
+                folder: r.path.parent().map(Path::to_path_buf),
+            };
+            crate::files::choose(Some(&win), ask, move |path| {
+                let _ = std::fs::write(path, &text);
             });
         });
     }
@@ -771,17 +770,13 @@ fn export(win: &gtk::Window, recording: &Path, kind: Kind, note: &gtk::Label, bu
         };
         note.set_visible(false);
         let stem = recording.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let dialog = gtk::FileDialog::builder()
-            .title(trf("Save the project file ({format})", &[("format", kind.label().to_string())]))
-            .initial_name(kind.file_name(&stem))
-            .modal(true)
-            .build();
-        if let Some(dir) = recording.parent() {
-            dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
-        }
-        dialog.save(Some(&win), gio::Cancellable::NONE, move |res| {
-            // dismissed: nothing to say
-            let Some(target) = res.ok().and_then(|f| f.path()) else { return };
+        let ask = crate::files::Ask {
+            title: trf("Save the project file ({format})", &[("format", kind.label().to_string())]),
+            pick: crate::files::Pick::Save(kind.file_name(&stem)),
+            kind: None,
+            folder: recording.parent().map(Path::to_path_buf),
+        };
+        crate::files::choose(Some(&win), ask, move |target| {
             let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
             let t2 = target.clone();
             std::thread::spawn(move || {

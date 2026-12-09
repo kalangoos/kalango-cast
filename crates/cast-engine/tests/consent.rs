@@ -511,10 +511,13 @@ fn the_terminal_asks_again_while_another_programs_question_is_read() {
     let dir = scratch("cli-busy");
     let (daemon, _) = castd(&dir, None);
     wait_for_socket(&dir);
+    // (from before the other's question is there: however long this machine takes to say so, it is read 10 s from then)
+    let t = Instant::now();
+    // how long something that must come is waited for (only so that the test ends: a busy machine is slow)
+    const COMES: Duration = Duration::from_secs(120);
     // another program asks first
     let other = call(&dir, "record.start", record_params(&dir, "other.mp4"));
     assert_eq!(other["error"]["code"], -32001, "{other}");
-    let t = Instant::now();
     let params = record_params(&dir, "mine.mp4").to_string();
     let mut cli = Reaped(
         ours(&mut Command::new(CLI))
@@ -527,7 +530,7 @@ fn the_terminal_asks_again_while_another_programs_question_is_read() {
             .unwrap(),
     );
     // its own question comes after the other's was there 10 s (the code on the daemon's terminal changes)
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + COMES;
     let first = loop {
         if let Some(c) = std::fs::read_to_string(dir.join("castd.log")).ok().as_deref().and_then(code_in) {
             break c;
@@ -535,7 +538,7 @@ fn the_terminal_asks_again_while_another_programs_question_is_read() {
         assert!(Instant::now() < end, "no code on the daemon's terminal");
         std::thread::sleep(Duration::from_millis(20));
     };
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + COMES;
     let code = loop {
         let log = std::fs::read_to_string(dir.join("castd.log")).unwrap();
         let codes: Vec<_> = log.split(|c: char| !c.is_ascii_hexdigit()).filter(|w| w.len() == 32).collect();
@@ -548,10 +551,10 @@ fn the_terminal_asks_again_while_another_programs_question_is_read() {
     };
     assert_ne!(code, first);
     let asked_after = t.elapsed();
-    assert!(asked_after >= Duration::from_secs(9), "the other program's question was read first: {asked_after:?}");
+    assert!(asked_after >= Duration::from_secs(10), "the other program's question was read first: {asked_after:?}");
     let approved = ours(&mut Command::new(CLI)).args(["approve", &code, "--socket"]).arg(socket(&dir)).output().unwrap();
     assert!(approved.status.success(), "{approved:?}");
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + COMES;
     while cli.try_wait().unwrap().is_none() {
         assert!(Instant::now() < end, "the terminal did not go on");
         std::thread::sleep(Duration::from_millis(20));

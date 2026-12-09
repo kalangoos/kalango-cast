@@ -80,9 +80,17 @@ impl AppSound {
 /// The `media.class` of a program's playback stream.
 const PLAYBACK: &str = "Stream/Output/Audio";
 
-/// Whether a playback stream is Kalango Cast's own (never offered: recording our own sound makes an echo).
-fn is_ours(binary: Option<&str>, name: Option<&str>) -> bool {
-    name == Some("Kalango Cast") || matches!(binary, Some("kalango-castd" | "kalango-cast-app" | "kalango-cast"))
+/// Whether a playback stream that says `said` of itself (its binary, its program's name, its node's name) is Kalango
+/// Cast's own: never offered (recording our own sound makes an echo). Which of them it says, and how, depends on how the
+/// sound goes out: PipeWire's own streams name the node only, PulseAudio's the program, ALSA's "PipeWire ALSA [binary]"
+/// and "alsa_playback.binary".
+fn is_ours(said: &[Option<&str>]) -> bool {
+    const OURS: [&str; 5] = ["kalango-castd", "kalango-cast-app", "kalango-cast", "kalango cast", "os.kalango.cast"];
+    said.iter().flatten().any(|s| {
+        let s = s.trim().to_lowercase();
+        let inside = s.strip_prefix("pipewire alsa [").and_then(|r| r.strip_suffix(']')).or(s.strip_prefix("alsa_playback."));
+        OURS.contains(&inside.unwrap_or(&s))
+    })
 }
 
 /// The programs playing sound now, each once, with how many playback streams it has (Kalango Cast's own left out),
@@ -130,7 +138,7 @@ fn list_apps() -> Result<Vec<(AppSound, usize)>, CaptureError> {
                     return;
                 }
                 let (binary, name) = (props.get("application.process.binary"), props.get("application.name"));
-                if is_ours(binary, name) {
+                if is_ours(&[binary, name, props.get("node.name")]) {
                     return;
                 }
                 if let Some(app) = AppSound::of(binary, name) {
@@ -673,7 +681,7 @@ fn run(
                 match g.type_ {
                     pw::types::ObjectType::Node if props.get("media.class") == Some(PLAYBACK) => {
                         let (binary, name) = (props.get("application.process.binary"), props.get("application.name"));
-                        if is_ours(binary, name) {
+                        if is_ours(&[binary, name, props.get("node.name")]) {
                             return;
                         }
                         let taking: Vec<usize> = gr.captures.iter().filter(|(_, a, _)| a.matches(binary, name)).map(|(i, _, _)| *i).collect();
@@ -1022,7 +1030,12 @@ mod tests {
         assert_eq!(AppSound::of(Some("  "), None), None, "says nothing: none");
         assert_eq!(named.label(), "Lab Player");
         assert_eq!(AppSound::of(Some("mpv"), None).unwrap().label(), "mpv");
-        assert!(is_ours(None, Some("Kalango Cast")) && is_ours(Some("kalango-castd"), None) && !is_ours(Some("firefox"), Some("Firefox")));
+        for ours in ["Kalango Cast", "kalango-castd", "kalango-cast-app", "PipeWire ALSA [kalango-cast-app]", "alsa_playback.kalango-cast-app"] {
+            assert!(is_ours(&[None, Some(ours)]) && is_ours(&[Some(ours), Some("x")]) && is_ours(&[None, None, Some(ours)]), "{ours}");
+        }
+        for other in ["Firefox", "PipeWire ALSA [mpv]", "alsa_playback.kalango-audio", "kalango-audio", ""] {
+            assert!(!is_ours(&[Some(other), None, Some(other)]), "{other}");
+        }
         let listed = count_apps(vec![ff.clone(), named.clone(), ff.clone(), AppSound::of(Some("mpv"), None).unwrap()]);
         assert_eq!(
             listed.iter().map(|(a, n)| (a.label().to_string(), *n)).collect::<Vec<_>>(),

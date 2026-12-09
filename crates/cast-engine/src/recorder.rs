@@ -3200,8 +3200,8 @@ impl Recorder {
         self.view.resume()
     }
 
-    pub fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
-        self.view.replay_snapshot()
+    pub fn replay_snapshot(&self, last_s: Option<u32>) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+        self.view.replay_snapshot(last_s)
     }
 
     pub fn mark(&self, label: &str, at_s: Option<f64>) -> Result<(cast_core::markers::Marker, crate::rpc::Saving), String> {
@@ -3416,7 +3416,7 @@ impl View {
     }
 
     /// A copy of the replay buffer and where its clip goes: next to the recording, named by the media time.
-    pub fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+    pub fn replay_snapshot(&self, last_s: Option<u32>) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         if self.options.replay_s == 0 {
             return Err(tr("This recording has no replay buffer").into());
         }
@@ -3424,7 +3424,7 @@ impl View {
         let (config, samples) = match &self.replay {
             Some(r) => {
                 let r = lock(r);
-                (r.config.clone(), r.ring.snapshot())
+                (r.config.clone(), r.ring.snapshot_of(last_s))
             }
             None => (None, Vec::new()),
         };

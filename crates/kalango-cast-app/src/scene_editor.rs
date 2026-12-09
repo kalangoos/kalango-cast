@@ -2744,29 +2744,20 @@ fn wire(ed: &Rc<Editor>, root: &gtk::Box) {
         "add-picture",
         None,
         Box::new(move |_| {
-            let dialog = gtk::FileDialog::builder().title(tr("A picture for the scene")).modal(true).build();
-            let filter = gtk::FileFilter::new();
-            filter.set_name(Some(tr("Pictures")));
-            filter.add_pixbuf_formats();
-            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
-            filters.append(&filter);
-            dialog.set_filters(Some(&filters));
             let window = e.w.stage.root().and_then(|r| r.downcast::<gtk::Window>().ok());
             let e2 = e.clone();
-            dialog.open(window.as_ref(), gtk::gio::Cancellable::NONE, move |r| {
-                if let Some(path) = r.ok().and_then(|f| f.path()) {
-                    // read now (off the window's thread: a large picture never freezes it), so a bad or too large file
-                    // says so here and not when recording
-                    e2.w.details.set_label(tr("Reading the picture…"));
-                    let e3 = e2.clone();
-                    crate::layer_images::prepare(path.clone(), move |r| match r {
-                        Ok(_) => {
-                            e3.w.details.set_label("");
-                            e3.add_layer(SceneSource::Picture { file: path.to_string_lossy().into_owned() });
-                        }
-                        Err(why) => e3.w.details.set_label(&why),
-                    });
-                }
+            pick_picture(window.as_ref(), move |path| {
+                // read now (off the window's thread: a large picture never freezes it), so a bad or too large file says so
+                // here and not when recording
+                e2.w.details.set_label(tr("Reading the picture…"));
+                let e3 = e2.clone();
+                crate::layer_images::prepare(path.clone(), move |r| match r {
+                    Ok(_) => {
+                        e3.w.details.set_label("");
+                        e3.add_layer(SceneSource::Picture { file: path.to_string_lossy().into_owned() });
+                    }
+                    Err(why) => e3.w.details.set_label(&why),
+                });
             });
         }),
     );
@@ -3234,34 +3225,18 @@ fn rename_popover(now: &str, done: impl Fn(String) + 'static) -> gtk::Popover {
     pop
 }
 
-/// A popover asking for a name tag's two texts; `done` gets them (the first one not empty).
-/// Asks the person for a video or sound file (GTK's file chooser), then gives its path to `done`.
+/// Asks the person for a video or sound file, then gives its path to `done`.
 pub(crate) fn pick_media(window: Option<&gtk::Window>, done: impl Fn(String) + 'static) {
-    let dialog = gtk::FileDialog::builder().title(tr("A video or sound file for the scene")).modal(true).build();
-    let filter = gtk::FileFilter::new();
-    filter.set_name(Some(tr("Video and sound")));
-    filter.add_mime_type("video/*");
-    filter.add_mime_type("audio/*");
-    let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
-    filters.append(&filter);
-    dialog.set_filters(Some(&filters));
-    dialog.open(window, gtk::gio::Cancellable::NONE, move |r| {
-        if let Some(path) = r.ok().and_then(|f| f.path()) {
-            done(path.to_string_lossy().into_owned());
-        }
-    });
+    use crate::files::{choose, video_and_sound, Ask, Pick};
+    let ask = Ask { title: tr("A video or sound file for the scene").into(), pick: Pick::Open, kind: Some(video_and_sound()), folder: None };
+    choose(window, ask, move |path| done(path.to_string_lossy().into_owned()));
 }
 
-/// A colour as GTK takes it.
-pub(crate) fn rgba_of(c: [u8; 4]) -> gdk::RGBA {
-    let f = |v: u8| f32::from(v) / 255.0;
-    gdk::RGBA::new(f(c[0]), f(c[1]), f(c[2]), f(c[3]))
-}
-
-/// A colour GTK picked, as a layer keeps it.
-pub(crate) fn rgba_from(c: &gdk::RGBA) -> [u8; 4] {
-    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    [b(c.red()), b(c.green()), b(c.blue()), b(c.alpha())]
+/// Asks the person for a picture, then gives its path to `done`.
+pub(crate) fn pick_picture(window: Option<&gtk::Window>, done: impl Fn(std::path::PathBuf) + 'static) {
+    use crate::files::{choose, pictures, Ask, Pick};
+    let folder = gtk::glib::user_special_dir(gtk::glib::UserDirectory::Pictures);
+    choose(window, Ask { title: tr("A picture for the scene").into(), pick: Pick::Open, kind: Some(pictures()), folder }, done);
 }
 
 /// The picker of a colour layer: its colour (with its transparency) and, when it is being added (`shapes`), the shape it
@@ -3274,14 +3249,8 @@ fn colour_popover(now: [u8; 4], shapes: bool, done: impl Fn([u8; 4], crate::scen
     b.set_margin_bottom(8);
     b.set_margin_start(8);
     b.set_margin_end(8);
-    let dialog = gtk::ColorDialog::builder().title(tr("Colour")).with_alpha(true).modal(true).build();
-    let colour = gtk::ColorDialogButton::new(Some(dialog));
-    colour.set_rgba(&rgba_of(now));
-    let row = hbox(8);
-    row.append(&label(tr("Colour"), &["t12"]));
-    row.append(&crate::ui::widgets::spacer());
-    row.append(&colour);
-    b.append(&row);
+    let colour = crate::colour::Colour::new(now);
+    b.append(&colour.root);
     let shape: Rc<std::cell::Cell<Shape>> = Rc::new(std::cell::Cell::new(Shape::Background));
     if shapes {
         let mut first: Option<gtk::CheckButton> = None;
@@ -3305,13 +3274,14 @@ fn colour_popover(now: [u8; 4], shapes: bool, done: impl Fn([u8; 4], crate::scen
     b.append(&ok);
     let p = pop.clone();
     ok.connect_clicked(move |_| {
-        done(rgba_from(&colour.rgba()), shape.get());
+        done(colour.value(), shape.get());
         p.popdown();
     });
     pop.set_child(Some(&b));
     pop
 }
 
+/// A popover asking for a name tag's two texts; `done` gets them (the first one not empty).
 fn tag_popover(first: &str, second: &str, now1: &str, now2: &str, done: impl Fn(String, String) + 'static) -> gtk::Popover {
     let pop = gtk::Popover::new();
     let b = vbox(6);

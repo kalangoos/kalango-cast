@@ -813,8 +813,8 @@ pub trait Live: Send + Sync {
     /// Mutes or unmutes the computer's sound and the microphone (`None`: as it is): what is muted now (the computer's
     /// sound, the microphone).
     fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> (bool, bool);
-    /// A copy of the replay buffer and where its clip goes.
-    fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+    /// A copy of the replay buffer (its last `last_s` seconds, or all of it) and where its clip goes.
+    fn replay_snapshot(&self, _last_s: Option<u32>) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
         Err(tr("This recording has no replay buffer").into())
     }
     /// The live: what is recorded also goes to these destinations (with its own encoder under the quality governor when
@@ -890,8 +890,8 @@ impl Live for crate::recorder::View {
     fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> (bool, bool) {
         crate::recorder::View::set_muted(self, desktop, mic)
     }
-    fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
-        crate::recorder::View::replay_snapshot(self)
+    fn replay_snapshot(&self, last_s: Option<u32>) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+        crate::recorder::View::replay_snapshot(self, last_s)
     }
     fn live_start(&self, dests: Vec<crate::live::Destination>, governor: Option<crate::governor::GovernorAsk>) -> Result<(), String> {
         crate::recorder::View::live_start(self, dests, governor)
@@ -4443,7 +4443,14 @@ impl Daemon {
             "record.replay" => {
                 // which recording, with the lock; the copy taken without it, from memory (never the mux, which a stuck
                 // disk may hold: round 35, nor the disk: round 36); the clip is written after it, on a thread of its own
-                let (config, samples, path) = self.running_live(ctx, exe.as_ref())?.replay_snapshot().map_err(app)?;
+                let last_s = match params.get("last_s").filter(|v| !v.is_null()) {
+                    None => None,
+                    Some(v) => Some(v.as_u64().filter(|n| (1..=u64::from(crate::recorder::MAX_REPLAY_S)).contains(n)).ok_or_else(|| {
+                        let hint = tr("a whole number from 0 to 600 is expected").to_string();
+                        (-32602, trf("Invalid value in {where}: {hint}", &[("where", "last_s".to_string()), ("hint", hint)]))
+                    })? as u32),
+                };
+                let (config, samples, path) = self.running_live(ctx, exe.as_ref())?.replay_snapshot(last_s).map_err(app)?;
                 // written on a thread of its own and listed as being finished, like a recording's file: the answer
                 // waits a while for it, never for a disk that does not finish; a clip still being written is said so,
                 // and `replay_saved` or `replay_failed` says when it ends
@@ -5362,7 +5369,7 @@ mod tests {
             });
             Ok((cast_core::markers::Marker { at_s: m.len() as f64, label: label.to_string() }, save))
         }
-        fn replay_snapshot(&self) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
+        fn replay_snapshot(&self, _last_s: Option<u32>) -> Result<(cast_mux::Config, Vec<crate::replay::Sample>, PathBuf), String> {
             self.touch_unless_quiet();
             self.replay.clone().ok_or_else(|| tr("This recording has no replay buffer").into())
         }

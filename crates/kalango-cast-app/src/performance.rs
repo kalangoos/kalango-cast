@@ -417,7 +417,8 @@ pub(crate) fn capacity_verdict(fps: f64) -> Verdict {
 }
 
 /// While the window is not in focus and the person keeps the preview light: a picture read at most this often (10 a
-/// second instead of the engine's 20)…
+/// second instead of the engine's 20). Measured recording 1080p60 (the window drawn on the CPU): the app from 52–55 % to
+/// 44 % of a core, the service from 17 to 15,5 %; without it, out of focus, 51 % and 17 %…
 pub const SLOW_PREVIEW_EVERY_NS: u64 = 100_000_000;
 /// …and the engine asked for pictures only this long after each read (it scales and reads back none in between).
 pub const SLOW_PREVIEW_WANT_NS: u64 = 60_000_000;

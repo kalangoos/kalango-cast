@@ -1130,8 +1130,8 @@ pub fn page() -> gtk::Box {
     // saving the replay buffer as a clip with each chapter it marks alone (as drawn: on)
     let allow_clips = gtk::Switch::builder().active(true).valign(gtk::Align::Center).css_classes(["toggle30"]).name("dir-clips").build();
     let clips = crate::planned::permission_row(
-        &trf("Save clips (last {n} min)", &[("n", (crate::model::REPLAY_S / 60).to_string())]),
-        tr("with each chapter it marks alone · Gamer profile"),
+        &trf("Save clips (last {n} s)", &[("n", crate::iso::HIGHLIGHT_S.to_string())]),
+        tr("with each chapter it marks alone · replay buffer on"),
         Some(&allow_clips),
     );
     clips.set_margin_top(4);
@@ -1353,7 +1353,7 @@ pub fn page() -> gtk::Box {
                 return;
             }
             let (state, add_history, clip_row) = (state.clone(), add_history.clone(), clip_row.clone());
-            off_thread(crate::iso::save_replay, move |r| match r {
+            off_thread(crate::iso::save_highlight, move |r| match r {
                 Ok(clip) => {
                     (hooks.answered)(Ok(clip.clone()));
                     clip_row(clip);
