@@ -702,7 +702,7 @@ fn ids_differ_between_daemon_processes() {
 fn orphans_helper() {
     const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
     let Some(dir) = std::env::var_os("KALANGO_CAST_ORPHANS").map(PathBuf::from) else { return };
-    let owned = dir.join("owned");
+    let owned = dir.join("own");
     for d in [&dir, &owned] {
         std::fs::create_dir_all(d.join("config")).unwrap();
     }
@@ -741,7 +741,7 @@ fn started(pid: u32) -> Option<u64> {
 /// the person (round 40: they stayed, the daemons with nobody to stop them).
 #[test]
 fn a_test_killed_from_outside_leaves_none_of_its_programs() {
-    let dir = scratch("orphans");
+    let dir = scratch("orph");
     let me = std::env::current_exe().unwrap();
     let mut helper = Reaped(
         ours(&mut Command::new(&me))

@@ -35,6 +35,10 @@ const RCL: [u8; 2] = [0x14, 0x20];
 const EDM: [u8; 2] = [0x14, 0x2C];
 const ENM: [u8; 2] = [0x14, 0x2E];
 const EOC: [u8; 2] = [0x14, 0x2F];
+/// Deletes to the end of the row.
+const DER: [u8; 2] = [0x14, 0x24];
+/// The pairs that take everything off ([`Encoder::clear`]).
+pub const ERASE_PAIRS: usize = 6 + 2 * MAX_ROWS * 4;
 
 /// `b` with its top bit set so it has an odd number of ones (CEA-608's parity).
 pub fn parity(b: u8) -> u8 {
@@ -283,8 +287,13 @@ impl Encoder {
         let any = self.shown_ns.take().is_some() || !self.queue.is_empty();
         self.queue.clear();
         if any {
-            let code = |[a, b]: [u8; 2]| [parity(a), parity(b)];
-            self.queue.extend([code(EDM), code(EDM), code(ENM), code(ENM)]);
+            // the screen, then what was loaded off it: by its own code, and row by row (the ones a caption may use), for a
+            // decoder that does not know that code (ffmpeg's, which then shows the half sent caption with the next one)
+            let rows = (1..=MAX_ROWS).chain(16 - MAX_ROWS..=15).flat_map(|row| [pac(row, 0), DER]);
+            for code in [EDM, ENM, RCL].into_iter().chain(rows) {
+                self.queue.extend([code.map(parity); 2]);
+            }
+            debug_assert_eq!(self.queue.len(), ERASE_PAIRS);
         }
     }
 
@@ -604,7 +613,8 @@ mod tests {
             t += 33_366_667;
             rest.extend(e.next(t).map(|[a, b]| [a & 0x7F, b & 0x7F]));
         }
-        assert_eq!(rest, vec![EDM, EDM, ENM, ENM], "no letter of it");
+        assert_eq!((&rest[..4], rest.len()), (&[EDM, EDM, ENM, ENM][..], ERASE_PAIRS));
+        assert!(rest.iter().all(|[a, _]| (0x10..=0x1F).contains(a)), "no letter of it: {rest:02x?}");
         e.caption("dito depois", false);
         let mut pairs = Vec::new();
         while e.waiting() > 0 {

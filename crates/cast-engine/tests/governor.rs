@@ -144,15 +144,8 @@ fn a_governed_live_follows_a_throttled_uplink() {
     assert!(p.contains("h264"), "{p}");
 }
 
-/// The live's frames came out at the rung's frames a second (the capture's pace gate), and the governor's state says
-/// what the encoder made: the GPU test, skipped without a GPU or encoder.
-#[test]
-fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
-    use cast_core::{Rect, Source};
-    use cast_engine::recorder::{RecordOptions, Recorder};
-    use cast_engine::scene::{Layer, Scene};
-    let d = dir("cast-governor-gpu");
-    // a picture of noise: what an encoder cannot make small (the live has something to step down from)
+/// A 256 × 256 picture of noise in `d`: what an encoder cannot make small.
+fn noise(d: &std::path::Path) -> std::path::PathBuf {
     let mut seed = 0x1234_5678u32;
     let noise: Vec<u8> = (0..256 * 256)
         .flat_map(|_| {
@@ -166,6 +159,88 @@ fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
     let pic = d.join("noise.kci");
     std::fs::write(&pic, cast_core::picture::encode(256, 256, &noise)).unwrap();
     std::fs::set_permissions(&pic, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    pic
+}
+
+/// The captions track goes out with a governed live at every one of its rungs: the uplink falls step by step, a caption is
+/// said at each rung the live comes to, and ffmpeg reads all of them in what the server got (its own encoder's video, whose
+/// size and frames a second change on the way). By hand, with a virtual microphone in the session's PipeWire:
+/// `cargo test -p cast-engine --test governor -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs a GPU, ffmpeg and a virtual microphone in the session's PipeWire"]
+fn captions_go_out_at_every_rung_of_a_governed_live() {
+    use cast_core::clock::{monotonic_ns, Spoken};
+    use cast_core::{Rect, Source};
+    use cast_engine::recorder::{AudioChoice, RecordOptions, Recorder};
+    use cast_engine::scene::{Layer, Scene};
+    let d = dir("cast-governor-captions");
+    let pic = noise(&d);
+    let mut o = RecordOptions::new(Source::Image { path: pic.clone() }, d.join("cena.mp4"));
+    o.scene = Some(Scene {
+        width: 1280,
+        height: 720,
+        layers: vec![Layer::plain(Source::Image { path: pic }, Rect { x: 0, y: 0, width: 1280, height: 720 })],
+    });
+    o.fps = 30;
+    o.desktop_audio = None;
+    o.mic = Some(AudioChoice::Default);
+    let rec = Recorder::start(o).expect("a GPU");
+    let (port, out) = (quiet_port(), d.join("got.flv"));
+    let server = rtmp_server(port, "s", &out);
+    let bucket = Bucket::new(20_000);
+    let proxy = Throttle::start(port, bucket.clone());
+    let view = rec.view();
+    let dest = Destination { name: "Local".into(), url: format!("rtmp://127.0.0.1:{}/live", proxy.port), key: "s".into() };
+    view.live_start(vec![dest], Some(cast_engine::governor::GovernorAsk { kbps: 4000, keep: Keep::Sharpness })).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let state = || view.live_governor().unwrap();
+    let rungs: Vec<u64> = state()["rungs"].as_array().unwrap().iter().map(|r| r["kbps"].as_u64().unwrap()).collect();
+    let mut said: Vec<(u64, String)> = Vec::new();
+    for (want, kbps) in rungs.iter().enumerate() {
+        // what this rung fits in (the one above does not)
+        bucket.set_kbps(if want == 0 { 20_000 } else { (kbps + u64::from(OVERHEAD_KBPS)) * 100 / 85 + 40 });
+        let t0 = Instant::now();
+        while state()["at"].as_u64().unwrap() < want as u64 && t0.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // (the live settles at it: what it dropped to get here is gone)
+        std::thread::sleep(Duration::from_secs(3));
+        for turn in 0..2 {
+            let (g, now) = (state(), monotonic_ns());
+            let text = format!("degrau {} vez {want}{turn}", g["at"]);
+            view.live_caption(&text, false, Spoken { from_ns: now - 600_000_000, to_ns: now - 100_000_000 }).unwrap();
+            eprintln!("{text} (asked {want}): {}", g["applied"]);
+            said.push((g["at"].as_u64().unwrap(), text));
+            std::thread::sleep(Duration::from_millis(3500));
+        }
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = view.live_stop();
+    rec.stop().unwrap();
+    drop(proxy);
+    wait_exit(server);
+    let srt = d.join("live.srt");
+    let movie = format!("movie={}[out0+subcc]", out.display());
+    let ok = std::process::Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", &movie, "-map", "0:1"]).arg(&srt).status();
+    assert!(ok.unwrap().success());
+    let text = std::fs::read_to_string(&srt).unwrap().replace("\\h", " ");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    eprintln!("{flat}");
+    for at in 0..rungs.len() as u64 {
+        assert!(said.iter().any(|(a, t)| *a == at && flat.contains(t.as_str())), "no caption read at rung {at} of {}: {flat}", rungs.len());
+    }
+}
+
+/// The live's frames came out at the rung's frames a second (the capture's pace gate), and the governor's state says
+/// what the encoder made: the GPU test, skipped without a GPU or encoder.
+#[test]
+fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
+    use cast_core::{Rect, Source};
+    use cast_engine::recorder::{RecordOptions, Recorder};
+    use cast_engine::scene::{Layer, Scene};
+    let d = dir("cast-governor-gpu");
+    // (the live has something to step down from)
+    let pic = noise(&d);
     let scene = Scene {
         width: 1920,
         height: 1080,

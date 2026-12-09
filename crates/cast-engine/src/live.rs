@@ -1356,15 +1356,15 @@ mod tests {
         hub.hushes.fetch_add(1, Ordering::AcqRel);
         // let through before the hush, it reaches the hub after it
         hub.handle(caption(0));
-        assert_eq!(hub.captions.waiting(), 4, "only the erasing is left to send");
-        frames(&mut hub, 10);
+        assert_eq!(hub.captions.waiting(), cast_mux::cea608::ERASE_PAIRS, "only the erasing is left to send");
+        frames(&mut hub, 40);
         assert_eq!(hub.captions.waiting(), 0);
         hub.handle(caption(1));
         assert!(hub.captions.waiting() > 10, "said since: it goes out");
         // and with no caption after it, the next frame sees the hush
         hub.hushes.fetch_add(1, Ordering::AcqRel);
         frames(&mut hub, 1);
-        assert_eq!(hub.captions.waiting(), 3);
+        assert_eq!(hub.captions.waiting(), cast_mux::cea608::ERASE_PAIRS - 1);
     }
 
     /// The captions track read back by a real decoder: an H.264 stream made by ffmpeg (libx264) goes through the hub with
