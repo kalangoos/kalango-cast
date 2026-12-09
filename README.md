@@ -619,8 +619,10 @@ as cenas do perfil e o estado (gravando, pausado, há quanto tempo). Não há ap
   cortadas e um pedido dele à espera de resposta não vale mais; desligar a chave do painel corta todas.
 - **O que não se consegue gravar não volta.** Se a lista (ou a escolha de desligar) não puder ser gravada, o arquivo
   antigo é apagado, a janela diz por quê e tenta de novo; se nem apagar der, o controle fica desligado. Um celular que
-  não pôde ser gravado não é emparelhado. Sobra um caso: disco só de leitura ao revogar, Kalango Cast fechado assim
-  e disco gravável de novo ao reabrir: a lista antiga vale, e por isso a janela pede para conferi-la.
+  não pôde ser gravado não é emparelhado, e numa pasta em que não se pode gravar nem a lista nem a chave ligada valem.
+  Fechar a janela logo depois de revogar espera a gravação (até 5 s). Sobram dois casos: disco só de leitura ao revogar,
+  Kalango Cast fechado assim e disco gravável de novo ao reabrir (a lista antiga vale, e por isso a janela pede para
+  conferi-la); e o processo morto à força, ou o disco parado por mais de 5 s, no instante em que se revoga.
 - **O que um celular pode.** Ver o estado, parar, marcar e trocar de cena (como os botões e o Alt+1…9 do Estúdio);
   **começar ou retomar uma gravação
   sempre pergunta na janela**, mesmo com `consent = "allow"`: Enter, Esc e o silêncio são "não" (a pergunta some

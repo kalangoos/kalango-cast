@@ -25,7 +25,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -335,6 +335,28 @@ const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs
 #[cfg(test)]
 const RETRY: (Duration, Duration) = (Duration::from_millis(40), Duration::from_millis(100));
 
+/// How long the app's end waits for the disk ([`keep_before_end`]).
+const END_WAIT: Duration = Duration::from_secs(5);
+
+/// The process's [`Shared`]s, for [`keep_before_end`].
+static OPEN: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// What was just revoked or turned off reaches the disk before the process ends (its end joins no thread, the one
+/// [`Shared::keep_soon`] started included). A disk that does not answer holds the end for [`END_WAIT`] at most.
+pub fn keep_before_end() {
+    let open: Vec<_> = lock(&OPEN).iter().filter_map(Weak::upgrade).collect();
+    if open.is_empty() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("cast-phone-end".into()).spawn(move || {
+        let _ = tx.send(open.iter().map(|s| s.keep_now()).filter(Result::is_err).count());
+    });
+    if spawned.is_err() || rx.recv_timeout(END_WAIT).is_err() {
+        crate::say!("{}", tr("The disk did not answer in time: look at the list of phones when you open Kalango Cast again."));
+    }
+}
+
 /// Something that has to reach the disk: how many times it was changed, and the change known to be there.
 #[derive(Default)]
 struct Owed {
@@ -396,15 +418,15 @@ impl Drop for Listed {
 
 impl Shared {
     pub fn new(dir: &Path) -> Arc<Shared> {
-        // a folder that cannot be changed may hold a phone that was revoked and could not be taken off it: its list is not
-        // believed (and, once it can be, is replaced)
+        // a folder that cannot be changed may hold a phone that was revoked, or a switch that was turned off, and could not
+        // be taken off it: neither is believed (and, once they can be, they are replaced)
         let believed = kept::writable(dir).is_ok();
         let devices =
             kept::read(&dir.join(DEVICES), 256 << 10).filter(|_| believed).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let shared = Arc::new(Shared {
             dir: dir.to_path_buf(),
             devices: Mutex::new(devices),
-            settings: Mutex::new(Settings::load(dir)),
+            settings: Mutex::new(if believed { Settings::load(dir) } else { Settings::default() }),
             // (none until the page showing it is seen)
             pairing: Mutex::new(None),
             fails: Mutex::new(HashMap::new()),
@@ -421,7 +443,9 @@ impl Shared {
         });
         if !believed {
             shared.owed_devices.ask();
+            shared.owed_settings.ask();
         }
+        lock(&OPEN).push(Arc::downgrade(&shared));
         // (closed from the start then; otherwise nothing is owed, and nothing is written)
         let _ = shared.keep_now();
         shared
@@ -499,7 +523,7 @@ impl Shared {
     pub fn keep_now(self: &Arc<Self>) -> Result<(), Unkept> {
         let r = self.settle();
         if let Err(e) = &r {
-            eprintln!("{}", unkept_text(e));
+            crate::say!("{}", unkept_text(e));
             self.keep_trying();
         }
         r
@@ -1626,6 +1650,97 @@ mod tests {
         until("kept in the end", || s.trouble().is_none());
         assert!(d.join(SETTINGS).exists() && !Settings::load(&d).enabled);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Security review (2026-12-08): the switch of a folder that cannot be changed may be one that was turned off and could
+    /// not be kept. It is off, like its list is empty, and stays off once the folder can be changed.
+    #[test]
+    fn a_switch_in_a_folder_that_cannot_be_changed_is_off() {
+        // SAFETY: geteuid only reads.
+        if unsafe { libc::geteuid() } == 0 {
+            return eprintln!("root writes anywhere: skipped");
+        }
+        let d = dir("stale-on");
+        let s = Shared::new(&d);
+        s.choose(Settings { enabled: true, ..Settings::default() });
+        s.keep_now().unwrap();
+        drop(s);
+        assert!(Shared::new(&d).settings().enabled, "on, in a folder that can be changed");
+        modes(&[(&d, 0o500)]);
+        let s = Shared::new(&d);
+        let (on, closed) = (s.settings().enabled, s.closed());
+        modes(&[(&d, 0o700)]);
+        assert!(!on && closed);
+        until("the folder changed again", || !s.closed() && s.trouble().is_none());
+        assert!(!s.settings().enabled && !Settings::load(&d).enabled, "nor later, nor when reopened");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Security review (2026-12-08): the app's end joins no thread, so a phone revoked right before quitting came back.
+    /// Quit at once (in a child process, with the disk busy meanwhile), the phone stays revoked and the switch off; a disk
+    /// that never answers does not hold the end.
+    #[test]
+    fn a_phone_revoked_right_before_quitting_stays_revoked() {
+        for busy_ms in ["500", "600000"] {
+            let d = dir("quit");
+            let s = Shared::new(&d);
+            let ((_, a_token), (_, b_token)) = (s.add("A", here()).unwrap(), s.add("B", here()).unwrap());
+            s.choose(Settings { enabled: true, ..Settings::default() });
+            s.keep_now().unwrap();
+            drop(s);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "phone::tests::revokes_and_quits", "--ignored", "--test-threads=1"])
+                .env_clear()
+                .env("KALANGO_CAST_TEST_QUIT", &d)
+                .env("KALANGO_CAST_TEST_BUSY", busy_ms)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let t0 = Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if t0.elapsed() > Duration::from_secs(30) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the end waited for the disk for ever");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.code(), Some(7), "{status:?}");
+            if busy_ms == "500" {
+                let s = Shared::new(&d);
+                assert!(!lets_in(&s, &a_token), "the revoked phone came back");
+                assert!(lets_in(&s, &b_token) && !s.settings().enabled);
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The child of [`a_phone_revoked_right_before_quitting_stays_revoked`] (only there: run with the other ignored tests,
+    /// it does nothing): what the window does, then the app's end at once.
+    #[test]
+    #[ignore]
+    fn revokes_and_quits() {
+        let Some(d) = std::env::var_os("KALANGO_CAST_TEST_QUIT") else { return };
+        let busy = Duration::from_millis(std::env::var("KALANGO_CAST_TEST_BUSY").unwrap().parse().unwrap());
+        let s = Shared::new(Path::new(&d));
+        let a = s.devices().into_iter().find(|d| d.name == "A").unwrap().id;
+        let (tx, rx) = mpsc::channel();
+        let disk = s.clone();
+        std::thread::spawn(move || {
+            let _one = lock(&disk.disk);
+            tx.send(()).unwrap();
+            std::thread::sleep(busy);
+        });
+        rx.recv().unwrap();
+        s.forget(&a);
+        s.choose(Settings::default());
+        s.keep_soon();
+        drop(s);
+        crate::app::end_now(gtk::glib::ExitCode::from(7));
     }
 
     /// A phone that cannot be kept is not paired (said to it), and the ones there were stay.

@@ -211,6 +211,7 @@
   "The live's own encoder could not run, the live carries the recording's video: {why}": "O encoder próprio da live não pôde rodar, a live leva o vídeo da gravação: {why}",
   "The pairing was not confirmed on the computer.": "O emparelhamento não foi confirmado no computador.",
   "The person just said no: wait a little before asking again.": "A pessoa acabou de dizer não: espere um pouco antes de pedir de novo.",
+  "The disk did not answer in time: look at the list of phones when you open Kalango Cast again.": "O disco não respondeu a tempo: confira a lista de celulares ao abrir o Kalango Cast de novo.",
   "The phone could not be kept on disk, so it was not paired: {why}": "O celular não pôde ser guardado no disco, por isso não foi emparelhado: {why}",
   "The recording keeps its own encoder and quality; the live has its own ({encoder}), now {pic} at {rate}.": "A gravação mantém o próprio encoder e a própria qualidade; a live tem o dela ({encoder}), agora {pic} a {rate}.",
   "The recording's picture and frames · the top rate": "A imagem e os quadros da gravação · a taxa máxima",

@@ -337,9 +337,11 @@ fn dump_labels(w: &gtk::Widget, window: &gtk::ApplicationWindow, out: &mut Strin
 /// exit handlers: the NVIDIA driver's (loaded by the encoder probe) waits for its threads, which wait with deadlines on
 /// the wall clock, so a clock stepped back while one waits holds the end that long (round 33: under the critic's clock
 /// shifted 8 days ahead, only the process's view, the app never ended after its window closed; a shift of 25 s or 60 s
-/// held it that long). What the process wrote is flushed first; the kernel frees the rest.
-fn end_now(code: glib::ExitCode) -> ! {
+/// held it that long). What the process wrote is flushed first (a phone just revoked too: nothing waits for the threads
+/// that write); the kernel frees the rest.
+pub(crate) fn end_now(code: glib::ExitCode) -> ! {
     use std::io::Write;
+    crate::phone::keep_before_end();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     // SAFETY: fflush(NULL) flushes C's open streams; _exit ends the process at once (no handler runs after it)
