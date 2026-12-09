@@ -1186,14 +1186,35 @@ struct PreviewOnly {
     tap: PreviewTap,
     gl: Option<GlContext>,
     crop: Option<Rect>,
+    /// What it shows, and what is covered of it.
+    source: Source,
+    covers: crate::privacy::Covers,
 }
 
 impl VideoSink for PreviewOnly {
     fn format(&mut self, _f: &StreamFormat) {}
 
     fn frame(&mut self, frame: &VideoFrame, received_ns: u64) -> Option<u64> {
-        self.tap.frame(frame, received_ns, self.crop, self.gl.as_mut());
+        self.covers.settle(&self.source);
+        if self.covers.covers(&self.source) {
+            self.tick(received_ns);
+        } else {
+            self.tap.frame(frame, received_ns, self.crop, self.gl.as_mut());
+        }
         None
+    }
+
+    /// Covered with no frame coming (a still screen): the cover shows all the same.
+    fn every(&self) -> Option<std::time::Duration> {
+        Some(COVER_EVERY)
+    }
+
+    fn tick(&mut self, now_ns: u64) {
+        if self.covers.covers(&self.source) {
+            let black = [0u8; 16 * 9 * 4];
+            let frame = VideoFrame::Shm(cast_core::ShmFrame { data: &black, width: 16, height: 9, stride: 64, fourcc: fourcc::XRGB8888 });
+            self.tap.frame(&frame, now_ns, None, None);
+        }
     }
 
     fn skipped(&mut self) {}
@@ -1214,12 +1235,13 @@ impl Preview {
         shared: Arc<cast_core::preview::Shared>,
     ) -> Result<Preview, String> {
         let crop = source.crop();
+        let (shown, covers) = (source.clone(), crate::privacy::Covers::here());
         let make_sink = move || {
             // the GPU context lives on this (the capture) thread; without one, only shared memory frames are shown
             let gl = GlContext::new(None).ok();
             let mut modifiers = gl.as_ref().map(|g| g.dmabuf_modifiers(fourcc::XRGB8888)).unwrap_or_default();
             modifiers.dedup();
-            Ok((Box::new(PreviewOnly { tap: PreviewTap::new(shared), gl, crop }) as Box<dyn VideoSink>, modifiers))
+            Ok((Box::new(PreviewOnly { tap: PreviewTap::new(shared), gl, crop, source: shown, covers }) as Box<dyn VideoSink>, modifiers))
         };
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         let stream = match source {
@@ -1402,7 +1424,17 @@ struct VideoState {
     live_seen: u64,
     live_feed: Option<crate::live_encoder::Feed>,
     live_retired: Vec<crate::live_encoder::Feed>,
+    /// The one source recorded (a scene's compositor covers its layers itself), what is covered of it, and the cover: a
+    /// black picture of the recording's size (made the first time), and whether it is what the file shows now.
+    source: Option<Source>,
+    covers: crate::privacy::Covers,
+    cover: Vec<u8>,
+    size: (u32, u32),
+    covered: bool,
 }
+
+/// How often a still screen's cover is looked at (it sends no frame, and the file would go on showing its last one).
+const COVER_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl Drop for VideoState {
     fn drop(&mut self) {
@@ -1639,6 +1671,27 @@ impl VideoState {
         feed.offer(gl, src, crop, pts);
     }
 
+    /// Whether what is recorded is covered now (the one source: a scene's compositor covers its own).
+    fn is_covered(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| self.covers.covers(s))
+    }
+
+    /// The cover in the source's place, in the file, the live picture and the live.
+    fn encode_cover(&mut self, at_ns: u64) {
+        let (w, h) = self.size;
+        let mut cover = std::mem::take(&mut self.cover);
+        cover.resize(w as usize * h as usize * 4, 0);
+        let frame = VideoFrame::Shm(cast_core::ShmFrame { data: &cover, width: w, height: h, stride: w * 4, fourcc: fourcc::XRGB8888 });
+        // the cover is the picture as recorded: nothing of it is cropped
+        let crop = self.crop.take();
+        if let Some((pts, _)) = self.encode_main(&frame, at_ns, true) {
+            self.feed_live(&frame, pts);
+            self.covered = true;
+        }
+        self.crop = crop;
+        self.cover = cover;
+    }
+
     fn fail(&mut self, e: String) {
         if let Some(tx) = self.opened.take() {
             let _ = tx.send(Err(e.clone()));
@@ -1735,6 +1788,7 @@ impl VideoSink for VideoState {
                 };
                 let track = VideoTrack { codec: self.codec, width: settings.width, height: settings.height, config };
                 let info = enc.info().clone();
+                self.size = (settings.width, settings.height);
                 self.encoder = Some(enc);
                 // the other formats' encoders, on the main one's context; their tracks reach the writer before the start
                 if !self.extras.is_empty() {
@@ -1768,10 +1822,29 @@ impl VideoSink for VideoState {
                 }
             }
         }
+        if let Some(s) = &self.source {
+            self.covers.settle(s);
+        }
+        if self.is_covered() {
+            self.encode_cover(received_ns);
+            return None;
+        }
+        self.covered = false;
         if let Some((pts, _)) = self.encode_main(frame, received_ns, true) {
             self.feed_live(frame, pts);
         }
         None
+    }
+
+    fn every(&self) -> Option<std::time::Duration> {
+        self.source.as_ref().map(|_| COVER_EVERY)
+    }
+
+    /// Covered with no frame coming: the cover goes in all the same, once.
+    fn tick(&mut self, now_ns: u64) {
+        if self.encoder.is_some() && !self.covered && self.is_covered() {
+            self.encode_cover(now_ns);
+        }
     }
 
     fn skipped(&mut self) {
@@ -3006,6 +3079,7 @@ impl Recorder {
         let canvas = options.scene.as_ref().map_or((0, 0), |sc| (sc.width, sc.height));
         let live_feed = Arc::new(crate::live_encoder::FeedSlot::default());
         let vlive_feed = live_feed.clone();
+        let (single, covers) = (options.scene.is_none().then(|| options.source.clone()), crate::privacy::Covers::here());
         let make_state = move |gl: Option<GlContext>| VideoState {
             extras: extras
                 .into_iter()
@@ -3049,6 +3123,11 @@ impl Recorder {
             live_seen: 0,
             live_feed: None,
             live_retired: Vec::new(),
+            source: single,
+            covers,
+            cover: Vec::new(),
+            size: (0, 0),
+            covered: false,
         };
         let lost = crate::scene::LostSources::new(options.on_lost.clone());
         let video = match options.scene.clone() {
@@ -3688,8 +3767,101 @@ mod tests {
             live_seen: 0,
             live_feed: None,
             live_retired: Vec::new(),
+            source: None,
+            covers: crate::privacy::Covers::default(),
+            cover: Vec::new(),
+            size: (64, 32),
+            covered: false,
         };
         (st, rx)
+    }
+
+    /// An encoder that keeps what it was given: the frame's size, its first pixel and what was cropped of it.
+    struct Looking(EncoderInfo, Arc<Mutex<Vec<Given>>>);
+
+    type Given = (u32, u8, Option<Rect>);
+
+    impl VideoEncoder for Looking {
+        fn info(&self) -> &EncoderInfo {
+            &self.0
+        }
+        fn parameter_sets(&self) -> &[u8] {
+            &[]
+        }
+        fn encode(&mut self, f: &VideoFrame, c: Option<Rect>, _pts: u64, out: &mut EncodedFrame) -> Result<(), cast_encode::EncodeError> {
+            if let VideoFrame::Shm(f) = f {
+                lock(&self.1).push((f.width, f.data.iter().copied().max().unwrap_or(0), c));
+            }
+            out.data.clear();
+            out.data.extend_from_slice(&[0, 0, 0, 1, 0x41, 1, 2, 3]);
+            Ok(())
+        }
+        fn force_keyframe(&mut self) {}
+    }
+
+    /// A screen recorded alone, covered: the cover goes in every frame's place (nothing of the screen, none of its crop),
+    /// and at once on a screen that sends no frame; a camera is never covered; uncovered, the screen is back.
+    #[test]
+    fn a_covered_screen_is_never_encoded() {
+        const S: u64 = 1_000_000_000;
+        let area = Source::Area { connector: "DP-1".into(), x: 8, y: 8, width: 64, height: 32 };
+        for (source, covered) in [(area.clone(), true), (Source::Window { id: 3 }, true), (Source::Camera { node: "c".into() }, false)] {
+            let (mut st, _rx) = tiny_video_state(Arc::new(Pauses::default()), Arc::new(|_| {}));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let info = EncoderInfo { kind: EncoderKind::Openh264, codec: VideoCodec::H264, device: String::new(), hardware: false, zero_copy: false };
+            st.encoder = Some(Box::new(Looking(info, seen.clone())));
+            st.crop = source.crop();
+            st.source = Some(source.clone());
+            let px = vec![200u8; 128 * 64 * 4];
+            let frame = VideoFrame::Shm(cast_core::ShmFrame { data: &px, width: 128, height: 64, stride: 512, fourcc: fourcc::XRGB8888 });
+            st.frame(&frame, S + 100_000_000);
+            assert_eq!(*lock(&seen), [(128, 200, source.crop())], "as it is: {source:?}");
+            st.tick(S + 150_000_000);
+            assert_eq!(lock(&seen).len(), 1, "nothing to do");
+            st.covers.set_now(true);
+            // the screen sends nothing: covered all the same, once
+            st.tick(S + 200_000_000);
+            st.tick(S + 250_000_000);
+            if covered {
+                assert_eq!(lock(&seen)[1..], [(64, 0, None)], "the cover, as big as the recording: {source:?}");
+            }
+            let n = lock(&seen).len();
+            st.frame(&frame, S + 300_000_000);
+            let last = *lock(&seen).last().unwrap();
+            assert_eq!(lock(&seen).len(), n + 1);
+            assert_eq!(last, if covered { (64, 0, None) } else { (128, 200, None) }, "{source:?}");
+            st.covers.set_now(false);
+            st.frame(&frame, S + 400_000_000);
+            assert_eq!(lock(&seen).last(), Some(&(128, 200, source.crop())), "back, its crop too: {source:?}");
+        }
+    }
+
+    /// The same of a preview of one source: covered, its picture is black, with or without frames.
+    #[test]
+    fn a_covered_screen_is_never_previewed() {
+        let shared = Arc::new(cast_core::preview::Shared::create().unwrap());
+        shared.want_until(u64::MAX);
+        let covers = crate::privacy::Covers::default();
+        let mut p = PreviewOnly {
+            tap: PreviewTap::new(shared.clone()),
+            gl: None,
+            crop: None,
+            source: Source::Monitor { connector: "DP-1".into() },
+            covers: covers.clone(),
+        };
+        let px = vec![200u8; 64 * 36 * 4];
+        let frame = VideoFrame::Shm(cast_core::ShmFrame { data: &px, width: 64, height: 36, stride: 256, fourcc: fourcc::XRGB8888 });
+        let mut out = Vec::new();
+        p.frame(&frame, 1_000_000_000);
+        shared.read(&mut out).unwrap();
+        assert!(out.iter().any(|b| *b > 0));
+        covers.set_now(true);
+        p.tick(2_000_000_000);
+        shared.read(&mut out).unwrap();
+        assert!(out.chunks(4).all(|p| p[..3] == [0, 0, 0]), "with no frame");
+        p.frame(&frame, 3_000_000_000);
+        shared.read(&mut out).unwrap();
+        assert!(out.chunks(4).all(|p| p[..3] == [0, 0, 0]), "with one");
     }
 
     /// A recording's pauses are watched from the start: the process is seen running every moment (so a freeze is

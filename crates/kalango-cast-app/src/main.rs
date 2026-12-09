@@ -12,8 +12,10 @@ macro_rules! say {
 pub(crate) use say;
 
 mod add_source;
+mod after_director;
 mod after_recording;
 mod app;
+mod ask;
 mod audio;
 mod broadcast;
 mod caption_layer;
@@ -41,7 +43,9 @@ mod performance;
 mod phone;
 mod planned;
 mod player;
+mod privacy;
 mod project_export;
+mod recap;
 mod recovery;
 mod scene_editor;
 mod scenes;
@@ -50,6 +54,7 @@ mod speakers;
 mod studio;
 mod style;
 mod ui;
+mod vertical;
 
 /// For the tests that need GTK (a display): GTK belongs to one thread of the process, so each such test runs its body
 /// there, one after the other (round 36: two of them, each on a thread of its own, could not both have GTK).

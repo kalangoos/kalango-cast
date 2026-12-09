@@ -48,6 +48,12 @@ pub trait VideoSink {
     /// when this returns `Some(t)`, it is kept and the frame handed again at monotonic `t` (as received then), unless a
     /// newer frame comes first (it then goes back unseen). Handed again, it goes back whatever this returns.
     fn frame(&mut self, frame: &VideoFrame, received_ns: u64) -> Option<u64>;
+    /// How often [`VideoSink::tick`] is wanted, whether frames come or not (a still screen sends none); None: never.
+    fn every(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// That time came (`now_ns`: monotonic).
+    fn tick(&mut self, _now_ns: u64) {}
     /// A frame the compositor sent empty or marked corrupted, or that came while the sink was busy.
     fn skipped(&mut self) {}
     /// A callback panicked (in this sink or below it): the capture stops and nothing else reaches the sink.
@@ -264,6 +270,7 @@ where
         Ok(x) => x,
         Err(e) => return fail(CaptureError(e)),
     };
+    let every = sink.every();
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
         Ok(m) => m,
         Err(e) => return fail(e.into()),
@@ -302,7 +309,7 @@ where
         let ml = mainloop.clone();
         std::rc::Rc::new(move || ml.quit())
     };
-    let (quit_a, quit_b, quit_c, quit_d) = (quit_loop.clone(), quit_loop.clone(), quit_loop.clone(), quit_loop);
+    let (quit_a, quit_b, quit_c, quit_d, quit_e) = (quit_loop.clone(), quit_loop.clone(), quit_loop.clone(), quit_loop.clone(), quit_loop);
     // set before the stream is let go: its own disconnection is no failure
     let stopping = std::rc::Rc::new(std::cell::Cell::new(false));
     let stopping_seen = stopping.clone();
@@ -320,6 +327,15 @@ where
         // SAFETY: the stream outlives this timer (declared before it), and `buf` is given back once.
         unsafe { pw::sys::pw_stream_queue_buffer(stream_ptr, buf) };
     });
+    // what the sink does now and then, with or without frames
+    let tick_state = state.clone();
+    let ticker = mainloop.loop_().add_timer(move |_| {
+        let mut st = tick_state.borrow_mut();
+        st.sink.call(&*quit_e, |sink| sink.tick(monotonic_ns()));
+    });
+    if let Some(d) = every {
+        let _ = ticker.update_timer(Some(d), Some(d));
+    }
     // SAFETY: the timer lives until this function returns, after the listener (declared after it, dropped before it)
     // whose callbacks are the only ones to use this reference.
     let timer_ref: &'static pw::loop_::TimerSource<'static> = unsafe { &*std::ptr::from_ref(&timer).cast::<pw::loop_::TimerSource<'static>>() };

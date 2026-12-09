@@ -90,18 +90,6 @@ pub(crate) fn permission_row(text: &str, sub: &str, switch: Option<&gtk::Switch>
     r
 }
 
-/// A list of permissions, off (not in the engine yet), 4 px apart.
-pub(crate) fn off_switches(items: &[(&str, &str)], why: &str) -> gtk::Box {
-    let b = vbox(4);
-    for (t, sub) in items {
-        let sw = gtk::Switch::builder().sensitive(false).css_classes(["toggle30"]).build();
-        let r = permission_row(t, sub, Some(&sw));
-        r.set_tooltip_text(Some(why));
-        b.append(&r);
-    }
-    b
-}
-
 /// The local models (`$XDG_DATA_HOME/kalango/modelos/LFM3-*.gguf`): (file name, bytes). Off the GTK thread.
 pub fn local_models() -> Vec<(String, u64)> {
     models_in(&model_dirs())
@@ -136,7 +124,7 @@ fn model_use(name: &str) -> &'static str {
     if name.starts_with("LFM3-Audio") {
         tr("captions, translation and who is speaking")
     } else if name.starts_with("LFM3-VL") {
-        tr("local vision: sensitive windows, the game's highlights")
+        tr("local vision (Kalango Cast does not use it yet)")
     } else if name.starts_with("LFM3-Omni") {
         tr("sound and image together")
     } else {

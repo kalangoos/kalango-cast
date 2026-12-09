@@ -8,6 +8,7 @@
 
 pub mod audio;
 pub mod cameras;
+pub mod clip;
 pub mod guard;
 pub mod media;
 pub mod screencast;

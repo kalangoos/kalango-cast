@@ -217,6 +217,8 @@ struct UiState {
     /// phone changes no scene meanwhile.
     panic_holds: bool,
     panic_said: Option<String>,
+    /// What the banner says of the screens hidden.
+    private_said: Option<String>,
     mute_again: bool,
     /// What the banner says in the Streaming page's place (going live by its key, from another page).
     live_said: Option<String>,
@@ -392,7 +394,7 @@ pub(crate) fn end_now(code: glib::ExitCode) -> ! {
 fn stylesheet(light: bool) -> String {
     let dialog_rules: String = style::CSS.lines().filter(|l| l.contains("cast-dialog")).collect::<Vec<_>>().join("\n");
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::ui::style::css(light),
         crate::studio::CSS,
         crate::first_use::CSS,
@@ -410,7 +412,10 @@ fn stylesheet(light: bool) -> String {
         crate::files::CSS,
         crate::colour::CSS,
         dialog_rules,
-        crate::settings::CSS
+        crate::settings::CSS,
+        crate::after_director::CSS,
+        crate::ask::CSS,
+        crate::privacy::CSS
     )
 }
 
@@ -463,6 +468,7 @@ fn build(application: &gtk::Application) {
             panicked: false,
             panic_holds: false,
             panic_said: None,
+            private_said: None,
             mute_again: false,
             live_said: None,
             recording_no: 0,
@@ -496,6 +502,8 @@ fn build(application: &gtk::Application) {
     app.wire();
     app.wire_captions();
     app.wire_scene_hooks();
+    app.wire_privacy();
+    app.wire_ask();
     if let Some(note) = app.w.scenes_note.clone() {
         eprintln!("kalango-cast-app: {note}");
         app.model.borrow_mut().notice = Some(note);
@@ -641,6 +649,123 @@ impl App {
                 }
             }),
         });
+    }
+
+    /// What is hidden of the screens ([`crate::privacy`]): its way to the service, the banner and the windows open.
+    fn wire_privacy(self: &Rc<Self>) {
+        let (link, say, windows) = (self.link.clone(), Rc::downgrade(self), Rc::downgrade(self));
+        crate::privacy::set_hooks(crate::privacy::Hooks {
+            send: Box::new(move |method, params| link.privacy(method, params)),
+            say: Box::new(move |text| {
+                let Some(app) = say.upgrade() else { return };
+                let old = std::mem::replace(&mut app.st.borrow_mut().private_said, text.clone());
+                {
+                    let mut m = app.model.borrow_mut();
+                    if text.is_some() || m.notice == old {
+                        m.notice = text;
+                    }
+                }
+                app.render();
+            }),
+            windows: Box::new(move || {
+                let Some(app) = windows.upgrade() else { return Vec::new() };
+                let all = app.model.borrow().sources.windows.iter().map(|w| (w.app_id.clone(), w.title.clone())).collect();
+                all
+            }),
+        });
+    }
+
+    /// "Search or ask the Director" ([`crate::ask`]): what can be done now, and doing it as the Studio's own buttons do.
+    fn wire_ask(self: &Rc<Self>) {
+        let (acts, run) = (Rc::downgrade(self), Rc::downgrade(self));
+        crate::ask::set_hooks(crate::ask::Hooks {
+            acts: Box::new(move || acts.upgrade().map(|app| app.can_ask()).unwrap_or_default()),
+            run: Box::new(move |act| run.upgrade().ok_or_else(|| tr("The Studio is not there.").to_string())?.do_asked(act)),
+        });
+    }
+
+    /// What can be asked now in the search box.
+    fn can_ask(&self) -> Vec<crate::ask::Act> {
+        use crate::ask::Act;
+        let w = &self.w;
+        let mut out = Vec::new();
+        let recording = self.model.borrow().is_recording();
+        if let Some(list) = self.recorded_scenes() {
+            for (place, (name, can)) in list.scenes.into_iter().enumerate() {
+                if can && list.on_air != Some(place) {
+                    out.push(Act::Scene(crate::director::SceneAsk { recording: list.recording, place, name }));
+                }
+            }
+        } else if self.model.borrow().can_configure() {
+            let names = self.with_collection(|c| c.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+            out.extend(names.into_iter().enumerate().map(|(i, n)| Act::PickScene(i, n)));
+        }
+        if recording {
+            let no = self.st.borrow().recording_no;
+            for (i, b) in w.mute_now.iter().enumerate() {
+                if b.get_visible() {
+                    out.push(Act::Mute { recording: no, mic: i == 1, on: !b.is_active() });
+                }
+            }
+        } else if w.mic_switch.is_sensitive() && self.model.borrow().can_configure() {
+            out.push(Act::Mic(!w.mic_switch.is_active()));
+        }
+        if w.flag_btn.is_sensitive() {
+            out.push(Act::Mark);
+            if w.replay.button.is_sensitive() {
+                out.push(Act::Clip);
+            }
+        }
+        if w.pause_btn.is_sensitive() && !w.pause_btn.has_css_class("paused") {
+            out.push(Act::Pause);
+        }
+        out.push(Act::Hide(!crate::privacy::hidden_now()));
+        out.push(Act::Folder);
+        out.extend(crate::studio::Section::RAIL.into_iter().chain([crate::studio::Section::Settings]).map(Act::Page));
+        out
+    }
+
+    /// Does what was asked in the search box, if it can still be done: in the recording it was asked for, and as the
+    /// Studio's own button or row does it. What to say of it (nothing: it shows).
+    fn do_asked(self: &Rc<Self>, act: &crate::ask::Act) -> Result<String, String> {
+        use crate::ask::Act;
+        let gone = || tr("It cannot be done any more.").to_string();
+        let w = &self.w;
+        let press = |b: &gtk::Button| {
+            if !b.is_sensitive() {
+                return Err(gone());
+            }
+            b.emit_clicked();
+            Ok(())
+        };
+        let said = |t: &str| Ok(t.to_string());
+        match act {
+            // (a scene, a mute while recording, starting the microphone again… are looked at anew, never as they were listed)
+            _ if !self.can_ask().contains(act) => Err(gone()),
+            Act::Page(_) => Err(gone()),
+            Act::Scene(ask) => crate::director::switch_scene(ask).map(|()| String::new()),
+            Act::PickScene(i, _) => {
+                self.on_scene_clicked(*i);
+                Ok(String::new())
+            }
+            Act::Mute { mic, on, .. } => {
+                w.mute_now[usize::from(*mic)].set_active(*on);
+                Ok(String::new())
+            }
+            Act::Mic(on) => {
+                w.mic_switch.set_active(*on);
+                said(if *on { tr("The next recording takes the microphone.") } else { tr("The next recording does not take the microphone.") })
+            }
+            Act::Mark => press(&w.flag_btn).and_then(|()| said(tr("Marked."))),
+            Act::Clip => press(&w.replay.button).and_then(|()| said(tr("The clip was asked for: the Studio says how it went."))),
+            Act::Pause => press(&w.pause_btn).map(|()| String::new()),
+            Act::Hide(on) => crate::privacy::hide_now(*on).map(|()| String::new()),
+            Act::Folder => {
+                let dir = w.out_folder.borrow().clone();
+                gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir))).launch(Some(&w.window), gtk::gio::Cancellable::NONE, |_| {});
+                Ok(String::new())
+            }
+        }
     }
 
     /// The background blur's time per mask in the scene editor's preview (it shows it on the filter's card), asked
@@ -980,9 +1105,14 @@ impl App {
 
     /// Updates the model with every message, then draws once and runs what they asked for.
     fn dispatch_all(self: &Rc<Self>, msgs: Vec<Msg>) {
-        let (mut daemon_ready, mut profile_changed) = (false, false);
+        let (mut daemon_ready, mut profile_changed, mut registered) = (false, false, false);
         let mut effects = Vec::new();
         for msg in msgs {
+            registered |= matches!(msg, Msg::HandlerRegistered);
+            if let Msg::Privacy(r) = &msg {
+                crate::privacy::answered(r.clone());
+                continue;
+            }
             if let Msg::SceneSwitched(r) = &msg {
                 let mut st = self.st.borrow_mut();
                 let pending = st.pending_switch.take();
@@ -1036,6 +1166,10 @@ impl App {
             }
             profile_changed |= matches!(msg, Msg::SelectProfile(_));
             effects.extend(self.model.borrow_mut().update(msg));
+        }
+        // the service takes this window's word now: what is hidden of the screens, before anything else is asked
+        if registered {
+            crate::privacy::connected();
         }
         self.follow_panic();
         // what the Director proposed of a recording's scenes goes with it
@@ -1336,6 +1470,9 @@ impl App {
         }
         self.update_countdown(now);
         let recording = self.model.borrow().is_recording();
+        if recording || self.model.borrow().preview == crate::model::PreviewPhase::On {
+            crate::privacy::poll();
+        }
         if !recording && self.tick.get().is_multiple_of(2) {
             self.poll_preview_blur();
         }
@@ -2415,7 +2552,9 @@ impl App {
         // the window's header, on every page: the same dot, words and time
         w.header_rec.set_visible(recording);
         if recording {
-            w.header_rec_label.set_label(&format!("{state} · {}", format_timer(m.elapsed_seconds(now))));
+            // (and that the screens are hidden in it: no banner on the other pages)
+            let hidden = if crate::privacy::covering() { format!(" · {}", tr("screens hidden")) } else { String::new() };
+            w.header_rec_label.set_label(&format!("{state} · {}{hidden}", format_timer(m.elapsed_seconds(now))));
         }
         // the Mixer: what the recording in progress captures (its status) in place of the next recording's switches,
         // which come back when it ends; the Audio page says the same above its routes
@@ -2969,6 +3108,7 @@ impl App {
         dialog.add_controller(key);
         // asked over a recording, it does not take the panic key's place
         crate::panic_key::listen(&dialog);
+        crate::privacy::listen(&dialog);
         let (app, id) = (self.clone(), shown.clone());
         dialog.connect_close_request(move |_| {
             app.dispatch(Msg::Deny(id.clone()));

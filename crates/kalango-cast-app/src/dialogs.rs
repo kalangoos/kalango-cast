@@ -26,7 +26,8 @@ pub fn dims(scrim: &impl IsA<gtk::Widget>) {
     SCRIM.with(|s| *s.borrow_mut() = Some(scrim.clone().upcast()));
 }
 
-/// A modal window of Kalango Cast over `parent` (`width` px), with nothing in it: the panic key works in it, Esc closes it.
+/// A modal window of Kalango Cast over `parent` (`width` px), with nothing in it: the panic key and the one that hides the
+/// screens work in it, Esc closes it.
 pub fn window(parent: Option<&gtk::Window>, title: &str, width: i32, height: i32) -> gtk::Window {
     let w = gtk::Window::builder()
         .modal(true)
@@ -41,6 +42,7 @@ pub fn window(parent: Option<&gtk::Window>, title: &str, width: i32, height: i32
     no_titlebar.set_visible(false);
     w.set_titlebar(Some(&no_titlebar));
     crate::panic_key::listen(&w);
+    crate::privacy::listen(&w);
     let keys = gtk::EventControllerKey::new();
     keys.connect_key_pressed(|c, k, _, _| {
         let w = c.widget().and_downcast::<gtk::Window>();

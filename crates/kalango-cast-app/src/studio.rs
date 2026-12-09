@@ -90,17 +90,6 @@ impl Section {
             Section::Settings => "gear",
         })
     }
-
-    /// What the page cannot do yet, said where it shows (empty: everything it shows works). Every destination has its
-    /// page now; only asking the Director in your own words (the toolbar's box) is not there yet.
-    pub fn missing(self) -> &'static str {
-        match self {
-            Section::Director => {
-                tr("Asking the Director in your own words is not there yet: its page proposes chapters from what the captions hear.")
-            }
-            _ => "",
-        }
-    }
 }
 
 /// `(width, height)` of the first window: `$KALANGO_CAST_TAMANHO` (`1792x962`, the design's window) or 1280 × 800.
@@ -745,8 +734,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
     entry.set_hexpand(true);
     entry.set_width_chars(1);
     entry.set_widget_name("search-entry");
-    entry.set_sensitive(false);
-    entry.set_tooltip_text(Some(Section::Director.missing()));
+    // (put to work below, once the pages it opens are there: `crate::ask`)
     search.append(&entry);
     let kbd = label("Ctrl K", &["kbd"]);
     // a 17 px chip in the middle of the box, as drawn (not the box's full height)
@@ -1778,6 +1766,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
         Some(Section::Settings.key()),
     );
     menu_popover(&menu, &window, go.clone(), out_folder.clone());
+    crate::ask::attach(&window, &search, &entry, go.clone());
     if crate::first_use::needed() {
         stack.set_visible_child_name("first-use");
     } else {
@@ -2022,14 +2011,6 @@ list.sources row:selected { background: @k_control2; }
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every destination has its page: none says "not built yet" (only the Director's own words, for the toolbar's box).
-    #[test]
-    fn every_page_is_built() {
-        for s in Section::RAIL.into_iter().chain([Section::Settings]) {
-            assert_eq!(s.missing().is_empty(), s != Section::Director, "{s:?}");
-        }
-    }
 
     /// The narrow window as the design draws it (960 px): scenes as a strip, "Programa | Prévia" tabs with the
     /// transitions under them, Mixer/Fontes/Saúde/Diretor IA tabs, no service badge in the bar; the wide one keeps the

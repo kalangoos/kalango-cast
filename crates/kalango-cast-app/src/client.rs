@@ -385,6 +385,7 @@ const LIVE_ID: u64 = 8;
 const SWITCH_ID: u64 = 9;
 const RELINK_ID: u64 = 10;
 const MUTE_ID: u64 = 11;
+const PRIVACY_ID: u64 = 12;
 
 /// Where the reply to `live.start` goes (one at a time).
 type LiveReply = Arc<Mutex<Option<async_channel::Sender<Result<Value, String>>>>>;
@@ -496,6 +497,12 @@ impl EventLink {
         self.send_params(MUTE_ID, "audio.mute", json!({"desktop": desktop, "mic": mic}))
     }
 
+    /// A call about what is hidden of the screens (`privacy.set`, `privacy.now`, `privacy.status`): on this connection (the
+    /// daemon takes it from the handler only); the answer comes as `Msg::Privacy`.
+    pub fn privacy(&self, method: &str, params: Value) -> Result<(), String> {
+        self.send_params(PRIVACY_ID, method, params)
+    }
+
     /// Goes live: on this connection too (sending the screen out is the person's decision, taken in this app); the
     /// reply comes back on `reply` (dropped, unanswered, if the connection goes).
     pub fn live_start(
@@ -582,6 +589,10 @@ fn events_once(socket: &Path, tx: &Sender<Msg>, secret: &Credential, shared: &Mu
             if let Some(r) = reply_of(&line, MUTE_ID) {
                 let muted = r.map(|v| (v["muted_desktop"].as_bool().unwrap_or(false), v["muted_mic"].as_bool().unwrap_or(false)));
                 let _ = tx.send_blocking(Msg::Muted { at: Instant::now(), muted });
+                continue;
+            }
+            if let Some(r) = reply_of(&line, PRIVACY_ID) {
+                let _ = tx.send_blocking(Msg::Privacy(r));
                 continue;
             }
             if let Some(r) = live_reply_of(&line) {
