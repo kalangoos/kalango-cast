@@ -91,8 +91,8 @@ pub struct RequestFacts {
     pub mic: String,
     /// The programs whose sound is recorded, each on a track of its own (empty: none).
     pub app_audio: String,
-    /// The media files whose sound is recorded (empty: none).
-    pub media_audio: String,
+    /// The media files whose sound is recorded, each shown whole (empty: none).
+    pub media_audio: Vec<String>,
     /// The whole destination (the folder and the file).
     pub file: String,
     /// The sounds also in files of their own, when asked (empty otherwise).

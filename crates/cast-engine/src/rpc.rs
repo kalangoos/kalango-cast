@@ -573,7 +573,7 @@ pub struct Facts {
     /// The programs whose sound is recorded, each on a track of its own (empty: none).
     pub app_audio: String,
     /// The media files whose sound is recorded, each on a track of its own (empty: none).
-    pub media_audio: String,
+    pub media_audio: Vec<String>,
     /// The sounds also in files of their own, when asked (empty otherwise).
     pub iso_audio: String,
     /// The last seconds kept in memory, when asked (empty otherwise).
@@ -2619,8 +2619,11 @@ const MAX_NAME_CHARS: usize = 256;
 const MAX_PATH_CHARS: usize = 4096;
 /// How much of any one field the approval text shows; the rest is counted, not shown.
 const SHOW_CHARS: usize = 200;
-/// At most this many characters of a media file's path in the approval text ([`quote_path`]).
-const SHOW_PATH: usize = 120;
+/// The longest a media file's path may read in the approval: each is shown whole, or the request is refused (never cut:
+/// what the person allows is what they read; and at most [`MAX_SCENE_SOURCES`] of them).
+const MAX_MEDIA_PATH: usize = 300;
+/// The longest approval text: the window lays it all out (its `MAX_WHAT_CHARS`); a request with a longer one is refused.
+pub const MAX_APPROVAL_CHARS: usize = 12_000;
 
 fn plain_max(what: &str, s: &str, max: usize) -> Result<(), RpcError> {
     if s.chars().nth(max).is_some() {
@@ -2659,7 +2662,17 @@ fn plain_source(source: &Source) -> Result<(), RpcError> {
     source.check_area().map_err(|e| (-32602, e))?;
     match source {
         Source::Monitor { connector } | Source::Area { connector, .. } => plain("source", connector),
-        Source::Image { path } | Source::Media { path, .. } => plain_max("path", &path.to_string_lossy(), MAX_PATH_CHARS),
+        Source::Image { path } => plain_max("path", &path.to_string_lossy(), MAX_PATH_CHARS),
+        Source::Media { path, .. } => {
+            let path = path.to_string_lossy();
+            plain_max("path", &path, MAX_PATH_CHARS)?;
+            // (as it is read: the quotes aside, what has to be escaped counts as it shows)
+            if quote(&path).chars().count() > MAX_MEDIA_PATH + 2 {
+                let why = tr("A media file's path is too long to be shown whole when the person is asked: at most {n} characters");
+                return Err((-32602, why.replace("{n}", &MAX_MEDIA_PATH.to_string())));
+            }
+            Ok(())
+        }
         Source::Camera { node } => plain("source", node),
         Source::Window { .. } => Ok(()),
     }
@@ -3072,17 +3085,6 @@ fn quote_short(s: &str) -> String {
     format!("{}…\" {}", &q[..q.len() - 1], trf("({n} characters in all)", &[("n", total.to_string())]))
 }
 
-/// [`quote`] for a media file's path or name: whole up to [`SHOW_PATH`] characters, else its start and its end (where it
-/// is and its name), each in quotes of its own (a path cannot fake them: its own quotes are escaped).
-fn quote_path(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= SHOW_PATH {
-        return quote(s);
-    }
-    let part = |c: &[char]| quote(&c.iter().collect::<String>());
-    format!("{}…{}", part(&chars[..SHOW_PATH / 2]), part(&chars[chars.len() - SHOW_PATH / 2..]))
-}
-
 /// A sound's line: whether it is captured is a fixed word of ours ("off", or "ON —" and which device), never a name the
 /// requester spelled (a device named "off" reads `ON — device "off"`).
 fn audio_text(c: &Option<AudioChoice>) -> String {
@@ -3116,14 +3118,9 @@ fn app_audio_text(o: &RecordOptions) -> String {
     )
 }
 
-/// The media files' sound's line: each file's path (at most [`MAX_SCENE_SOURCES`] of them, each as [`quote_path`] shows
-/// it); empty when there is none.
-fn media_audio_text(o: &RecordOptions) -> String {
-    let files: Vec<String> = o.media_files().iter().map(|p| quote_path(&p.to_string_lossy())).collect();
-    if files.is_empty() {
-        return String::new();
-    }
-    trf("ON — {files}", &[("files", files.join(", "))])
+/// The media files' sound's lines, one for each file: its path, whole ([`MAX_MEDIA_PATH`]).
+fn media_audio_lines(o: &RecordOptions) -> Vec<String> {
+    o.media_files().iter().map(|p| trf("ON — {files}", &[("files", quote(&p.to_string_lossy()))])).collect()
 }
 
 /// The computer's sound's line: [`audio_text`], and, when the device named is virtual (a mix, a loopback), that it may
@@ -3175,7 +3172,7 @@ fn describe_source(source: &Source, seen: &Seen) -> String {
         // a media file: its sound goes into the recording too
         Source::Media { path, looped } => trf(
             if *looped { n_("media file {name}, in a loop, with its sound") } else { n_("media file {name}, with its sound") },
-            &[("name", quote_path(&path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())))],
+            &[("name", quote(&path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())))],
         ),
         // a program's camera says so: its name is the one the program gave it
         Source::Camera { node } => match seen.camera(node) {
@@ -3276,7 +3273,7 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) -> Fa
         mic: audio_text(&o.mic),
         app_audio: app_audio_text(o),
         // (whole paths, as the file's: the window cuts them in the middle)
-        media_audio: media_audio_text(o),
+        media_audio: media_audio_lines(o),
         // the folder and the file: the same file name in another folder is another destination (escaped; at most 4096
         // characters, the window cuts it in the middle and the description has it whole)
         file: quote(&o.path.to_string_lossy()),
@@ -3287,6 +3284,15 @@ fn facts_of(o: &RecordOptions, window: Option<(&str, &str)>, found: &Seen) -> Fa
         grant_note: String::new(),
         windows: Vec::new(),
     }
+}
+
+/// Refuses a question the window would cut ([`MAX_APPROVAL_CHARS`]): what the person allows is what they read.
+fn fits_the_question(what: &str) -> Result<(), RpcError> {
+    if what.chars().count() > MAX_APPROVAL_CHARS {
+        let why = tr("What this recording captures does not fit in the question to the person: use shorter paths or fewer media files");
+        return Err((-32602, why.into()));
+    }
+    Ok(())
 }
 
 /// What the person reads in full: who asks, then [`describe_with`].
@@ -3355,9 +3361,9 @@ fn describe_with(o: &RecordOptions, window: Option<(&str, &str)>, exists: bool, 
         facts.push((tr("Replay buffer"), replay));
     }
     facts.push((tr("Folder"), folder));
-    // the media files' paths after everything else: whatever they are, no other line is pushed out of view by them
-    if !media_audio.is_empty() {
-        facts.push((tr("Media files' sound"), media_audio));
+    // the media files after everything else, each whole on a line of its own: no other line is pushed out of view by them
+    for file in media_audio {
+        facts.push((tr("Media files' sound"), file));
     }
     facts.iter().map(|(label, value)| format!("{label}: {value}")).collect::<Vec<_>>().join("\n")
 }
@@ -4187,7 +4193,11 @@ impl Daemon {
                         facts.scopes = asks.scopes();
                         facts.grant_note = asks.note.clone();
                         facts.windows = window.iter().map(|(id, app, _)| (*id, app.clone())).collect();
-                        (describe_request(&facts.program, &o, shown, exists, &found), facts)
+                        let what = describe_request(&facts.program, &o, shown, exists, &found);
+                        if self.consent == Consent::Ask {
+                            fits_the_question(&what)?;
+                        }
+                        (what, facts)
                     }
                 };
                 // a recording that failed is over: tell, then make room for a new one (stopped outside the lock).
@@ -10478,7 +10488,7 @@ mod tests {
                 "desktop_audio": tr("ON — the default device"),
                 // (no program's sound asked for: said empty, as the other optional lines)
                 "app_audio": "",
-                "media_audio": "",
+                "media_audio": [],
                 "mic": tr("ON — the default device"),
                 "file": quote(&dir.join("a.mp4").to_string_lossy()),
                 "iso_audio": "",
@@ -10993,32 +11003,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A media file's path never hides another line of what the person approves: it comes last, its start and its end
-    /// at most, the same file once however it is spelled, and never by way of "..".
+    /// Every media file the person allows is read whole: a line of its own for each, after all the others (which are always
+    /// there), the same file once however it is spelled, never by way of "..". What cannot be shown whole is refused: a path
+    /// too long, or a text longer than the window lays out. Sixteen files, as long as they may be, all show, nothing cut.
     #[test]
-    fn a_media_path_never_hides_another_line_of_the_approval() {
-        let start = |paths: &[&str]| {
-            let layer = |p: &&str| json!({"source": {"kind": "media", "path": p}, "place": {"x": 0, "y": 0, "width": 1280, "height": 720}});
-            let layers: Vec<Value> = paths.iter().map(layer).collect();
-            parse_start(&json!({"path": "/home/me/Videos/a.mp4", "mic": true, "scene": {"width": 1280, "height": 720, "layers": layers}}))
+    fn every_media_file_is_shown_whole_or_the_request_is_refused() {
+        let layer = |p: &str| json!({"source": {"kind": "media", "path": p}, "place": {"x": 0, "y": 0, "width": 1280, "height": 720}});
+        let request = |file: &str, paths: &[String]| {
+            let scenes: Vec<Value> = paths
+                .chunks(crate::scene::MAX_LAYERS)
+                .map(|c| json!({"width": 1280, "height": 720, "layers": c.iter().map(|p| layer(p)).collect::<Vec<_>>()}))
+                .collect();
+            json!({"path": file, "mic": true, "scene": scenes[0], "collection": scenes})
         };
-        let long = format!("/v/{}vinheta.mkv", "pasta/".repeat(600));
-        let o = start(&[&long, "/v//x/./b.mkv", "/v/x/b.mkv"]).unwrap();
-        assert_eq!(o.media_files(), [PathBuf::from(&long), PathBuf::from("/v/x/b.mkv")]);
-        assert!(o.media_files()[1].to_string_lossy() == "/v/x/b.mkv", "as it is read");
+        let start = |paths: &[&str]| parse_start(&request("/home/me/Videos/a.mp4", &paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()));
+        let o = start(&["/v//x/./b.mkv", "/v/x/b.mkv", "/v/a\"…\"b.mkv"]).unwrap();
+        assert_eq!(facts_of(&o, None, &Seen::default()).media_audio.len(), 2, "the same file once");
         let text = describe(&o);
-        let (others, media) = text.rsplit_once('\n').unwrap();
-        assert!(media.starts_with(tr("Media files' sound")), "{text}");
-        assert!(media.contains("\"/v/pasta/") && media.contains("/vinheta.mkv\"") && media.contains("\"/v/x/b.mkv\""), "{media}");
-        assert!(media.chars().count() < 2 * SHOW_PATH + 60 && others.lines().all(|l| l.chars().count() < 600), "{text}");
-        assert!(others.contains(tr("Microphone")) && others.contains(tr("Folder")), "{text}");
-        let facts = facts_of(&o, None, &Seen::default()).media_audio;
-        assert!(media.ends_with(&facts), "the same words on its own row: {facts}");
-        // the quotes around what was left out are ours: a path's own are escaped
-        assert_eq!(quote_path("/v/a\"…\"b.mkv"), r#""/v/a\"…\"b.mkv""#);
+        assert!(text.ends_with(r#""/v/a\"…\"b.mkv""#), "a path's own quotes are escaped: {text}");
         for bad in ["/v/../etc/x.mkv", "/v/x/..", "v/x.mkv"] {
             assert!(start(&[bad]).is_err(), "{bad}");
         }
+        // as long as it may be, and one character more; what is escaped counts as it shows
+        let long = |n: usize| format!("/v/{}.mkv", "p".repeat(n - 7));
+        assert!(start(&[&long(MAX_MEDIA_PATH)]).is_ok());
+        for bad in [long(MAX_MEDIA_PATH + 1), long(3000), format!("/v/{}.mkv", "\"".repeat(MAX_MEDIA_PATH / 2))] {
+            let e = start(&[&bad]).unwrap_err();
+            assert_eq!(e.0, -32602);
+            assert!(e.1.contains(&MAX_MEDIA_PATH.to_string()), "{}", e.1);
+        }
+        // sixteen of them
+        let many: Vec<String> = (0..16).map(|i| format!("/v/{i:02}{}.mkv", "p".repeat(MAX_MEDIA_PATH - 9))).collect();
+        let all = request("/home/me/Videos/a.mp4", &many);
+        let o = parse_start(&all).unwrap();
+        let (facts, text) = (facts_of(&o, None, &Seen::default()), describe(&o));
+        assert!(text.chars().count() <= MAX_APPROVAL_CHARS && !text.contains('…'), "{} characters", text.chars().count());
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, m) in many.iter().enumerate() {
+            let line = format!("{}: {}", tr("Media files' sound"), facts.media_audio[i]);
+            assert!(line.contains(&quote(m)) && lines[lines.len() - 16 + i] == line, "{m}");
+        }
+        for label in [tr("Mode"), tr("File"), tr("Source"), tr("Desktop sound"), tr("Microphone"), tr("Video"), tr("Folder")] {
+            assert!(lines[..lines.len() - 16].iter().any(|l| l.starts_with(&format!("{label}: "))), "{label}: {text}");
+        }
+        // a seventeenth, or a folder so long that the window would cut the text: nobody is asked
+        let more: Vec<String> = many.iter().cloned().chain(["/v/mais.mkv".to_string()]).collect();
+        assert!(parse_start(&request("/home/me/Videos/a.mp4", &more)).is_err());
+        let folder = format!("/home/me/{}", "\\".repeat(2000));
+        let o = parse_start(&request(&format!("{folder}/a.mp4"), &many)).unwrap();
+        assert_eq!(fits_the_question(&text), Ok(()));
+        assert!(fits_the_question(&describe(&o)).is_err());
     }
 
     /// What the person allowed for longer never covers a sound they did not hear of (round 40: programs' and media files'
@@ -11087,7 +11121,7 @@ mod tests {
             // a media file's, the same
             let layer = json!({"source": {"kind": "media", "path": clip}, "place": {"x": 0, "y": 0, "width": 1280, "height": 720}});
             let media = json!({"mic": false, "desktop_audio": false, "scene": {"width": 1280, "height": 720, "layers": [layer]}});
-            assert!(shown(media).media_audio.contains("vinheta.mkv"));
+            assert!(shown(media).media_audio.iter().any(|m| m.contains("vinheta.mkv")));
             // one allowed: that one, never another, never two
             allow(hears(false, firefox())).unwrap();
             assert!(!ask(hears(false, firefox())), "allowed now");

@@ -298,7 +298,10 @@ pub fn event_to_msg(line: &str, now: Instant) -> Option<Msg> {
                     desktop_audio: p["facts"]["desktop_audio"].as_str().unwrap_or_default().to_string(),
                     mic: p["facts"]["mic"].as_str().unwrap_or_default().to_string(),
                     app_audio: p["facts"]["app_audio"].as_str().unwrap_or_default().to_string(),
-                    media_audio: p["facts"]["media_audio"].as_str().unwrap_or_default().to_string(),
+                    media_audio: match &p["facts"]["media_audio"] {
+                        Value::Array(files) => files.iter().filter_map(|f| f.as_str().map(str::to_string)).collect(),
+                        other => other.as_str().filter(|f| !f.is_empty()).map(str::to_string).into_iter().collect(),
+                    },
                     file: p["facts"]["file"].as_str().unwrap_or_default().to_string(),
                     iso_audio: p["facts"]["iso_audio"].as_str().unwrap_or_default().to_string(),
                     replay: p["facts"]["replay"].as_str().unwrap_or_default().to_string(),

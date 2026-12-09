@@ -3029,6 +3029,9 @@ struct DialogParts {
     /// replay buffer when asked), in that order.
     #[cfg_attr(not(test), allow(dead_code))]
     facts: Vec<gtk::Label>,
+    /// The media files, one row each.
+    #[cfg_attr(not(test), allow(dead_code))]
+    media: Vec<gtk::Label>,
     /// The service's whole description, which scrolls in its own box.
     #[cfg_attr(not(test), allow(dead_code))]
     details: gtk::ScrolledWindow,
@@ -3109,6 +3112,7 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
     // what is captured, each on a line of its own, never pushed out of view by a long title or file name (cut with "…";
     // the whole text is in the description below)
     let mut fact_values = Vec::new();
+    let mut media = Vec::new();
     match facts {
         Some(f) => {
             let grid = gtk::Grid::builder().row_spacing(4).column_spacing(10).css_classes(["approve-facts"]).build();
@@ -3133,10 +3137,6 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
             if !f.replay.is_empty() {
                 rows.push((tr("Replay buffer"), &f.replay, false));
             }
-            // the media files' paths, cut in the middle as the destination's, after everything else
-            if !f.media_audio.is_empty() {
-                rows.push((tr("Media files' sound"), &f.media_audio, true));
-            }
             for (row, (key, value, middle)) in rows.into_iter().enumerate() {
                 let k = gtk::Label::builder().label(key).xalign(0.0).css_classes(["t12", "semibold"]).build();
                 // a long program path or destination is cut in the middle: where it lives (the start) and its name (the
@@ -3158,6 +3158,37 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
                 fact_values.push(v);
             }
             body.append(&grid);
+            // the media files after everything else, each whole on a row of its own (wrapped, never cut: the service refuses
+            // what would not fit), in a box that scrolls so the other rows and the buttons stay in view
+            if !f.media_audio.is_empty() {
+                body.append(&label(tr("Media files' sound"), &["t12", "semibold"]));
+                let list = vbox(6);
+                for file in &f.media_audio {
+                    let v = gtk::Label::builder()
+                        .label(file.as_str())
+                        .use_markup(false)
+                        .selectable(false)
+                        .wrap(true)
+                        .wrap_mode(gtk::pango::WrapMode::Char)
+                        .max_width_chars(1)
+                        .hexpand(true)
+                        .xalign(0.0)
+                        .css_classes(["t12", "mono"])
+                        .build();
+                    list.append(&v);
+                    media.push(v);
+                }
+                let scroll = gtk::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk::PolicyType::Never)
+                    .vscrollbar_policy(gtk::PolicyType::Automatic)
+                    .overlay_scrolling(false)
+                    .propagate_natural_height(true)
+                    .max_content_height(90)
+                    .child(&list)
+                    .css_classes(["approve-what"])
+                    .build();
+                body.append(&scroll);
+            }
         }
         None => {
             // a service that is not ours did not say: the person is told to read it all
@@ -3198,7 +3229,7 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .overlay_scrolling(false)
         .propagate_natural_height(true)
-        .max_content_height(130)
+        .max_content_height(if media.is_empty() { 130 } else { 80 })
         .child(&what_label)
         .css_classes(["approve-what"])
         .build();
@@ -3293,7 +3324,7 @@ fn build_dialog(what: &str, facts: Option<&RequestFacts>, own: bool, new: bool) 
         b
     });
     dialog.set_child(Some(&root));
-    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, details: what_scroll, new_mark, deny_block, scopes }
+    DialogParts { window: dialog, deny, allow, countdown, facts: fact_values, media, details: what_scroll, new_mark, deny_block, scopes }
 }
 
 /// "Allow now": not a button. A button can be pressed through the accessibility bus (AT-SPI's "click" action, which
@@ -3647,6 +3678,8 @@ mod tests {
             file: format!("\"/{}/{}.mp4\"", "\\\\".repeat(2000), "\\\\".repeat(251)),
             iso_audio: "um por som, ao lado do arquivo (substituindo os de mesmo nome)".into(),
             replay: format!("os últimos 600 s na memória (não no disco), salvos como clipe só quando pedirem {}", long(100)),
+            // and sixteen media files, each as long as the service takes
+            media_audio: (0..16).map(|i| format!("LIGADO — \"/v/{i:02}{}.mkv\"", "p".repeat(291))).collect(),
             window: false,
             ..RequestFacts::default()
         };
@@ -3673,6 +3706,10 @@ mod tests {
             ctx.iteration(false);
         }
         let (w, h) = (parts.window.width() as f32, parts.window.height() as f32);
+        assert_eq!(parts.media.len(), 16, "a row for each media file");
+        for (m, file) in parts.media.iter().zip(&facts.media_audio) {
+            assert!(m.label() == *file && !m.layout().is_ellipsized() && m.layout().line_count() > 1, "whole, wrapped: {file}");
+        }
         assert!(w > 0.0 && h > 0.0, "laid out");
         assert_eq!(parts.facts.len(), 7);
         let in_view = |widget: &gtk::Widget, what: &str| {
