@@ -18,6 +18,7 @@ pub mod live;
 pub mod live_encoder;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod lockwatch;
+pub mod privacy;
 pub mod recorder;
 pub mod replay;
 pub mod rpc;

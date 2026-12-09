@@ -1088,6 +1088,19 @@ impl Seen {
     }
 }
 
+/// The windows marked as private in a `privacy.set` (`marked`: a list of names, bounded).
+fn marked_param(params: &Value) -> Result<Vec<String>, RpcError> {
+    let bad = || (-32602, "marked".to_string());
+    let list = match params.get("marked") {
+        None => return Ok(Vec::new()),
+        Some(v) => v.as_array().ok_or_else(bad)?,
+    };
+    if list.len() > crate::privacy::MAX_MARKED {
+        return Err(bad());
+    }
+    list.iter().map(|t| t.as_str().filter(|t| t.chars().count() <= crate::privacy::MAX_TEXT).map(str::to_string).ok_or_else(bad)).collect()
+}
+
 /// A scene's sources, each once.
 fn scene_sources(scene: &Scene) -> Vec<Source> {
     let mut out: Vec<Source> = Vec::new();
@@ -4623,6 +4636,20 @@ impl Daemon {
                 };
                 Ok(json!({"muted_desktop": d, "muted_mic": m}))
             }
+            // what is covered of the screens (the windows the person marked as private, or everything at once): only the
+            // registered handler (uncovering captures again; and the windows' names are the person's)
+            "privacy.set" | "privacy.now" | "privacy.status" => {
+                self.only_the_handler(ctx, tr("Only Kalango Cast, open, can hide or show what is captured of the screen (the person decides)"))?;
+                let covers = crate::privacy::Covers::here();
+                let on = params["on"].as_bool();
+                match (method, on) {
+                    ("privacy.set", Some(on)) => covers.set(on, marked_param(params)?).map_err(app)?,
+                    ("privacy.now", Some(on)) => covers.set_now(on),
+                    ("privacy.status", _) => {}
+                    _ => return Err((-32602, "on".to_string())),
+                }
+                Ok(covers.status())
+            }
             "record.pause" | "record.resume" => {
                 // pausing only stops capturing; resuming captures again, so it is a decision like consent's: only
                 // the registered handler (the app the person uses) may take it, never another program of the user
@@ -6059,6 +6086,43 @@ mod tests {
         );
         assert_eq!(consent_asks(&log), 1, "nobody was asked about a bad picture");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What is covered of the screens is the handler's to say (another program neither shows what was hidden nor learns
+    /// what the person hides); marks are bounded; and without a compositor that tells, hiding private windows is refused.
+    #[test]
+    fn only_the_handler_hides_and_shows_the_screens() {
+        let covers = crate::privacy::Covers::default();
+        crate::privacy::with(&covers, || {
+            let d = Daemon::default().with_consent(Consent::Ask).with_handler_secret(SECRET.into());
+            let (ui, _ui_in) = conn(1, my_uid());
+            let (other, _other_in) = conn(2, my_uid());
+            assert_eq!(call_from(&d, &ui, "consent.handler.register", json!({"secret": SECRET}))["result"]["registered"], true);
+            let screen = Source::Monitor { connector: "DP-1".into() };
+            assert_eq!(call_from(&d, &ui, "privacy.now", json!({"on": true}))["result"]["now"], true);
+            assert!(covers.covers(&screen));
+            for (m, p) in [("privacy.now", json!({"on": false})), ("privacy.set", json!({"on": false})), ("privacy.status", json!({}))] {
+                assert_eq!(call_from(&d, &other, m, p.clone())["error"]["code"], NOT_HANDLER, "{m}");
+                assert_eq!(call(&d, m, p)["error"]["code"], NOT_HANDLER, "{m}");
+            }
+            assert!(covers.covers(&screen), "still covered");
+            for bad in [
+                json!({}),
+                json!({"on": "yes"}),
+                json!({"on": false, "marked": "x"}),
+                json!({"on": false, "marked": [1]}),
+                json!({"on": false, "marked": vec!["x"; 65]}),
+                json!({"on": false, "marked": ["x".repeat(200)]}),
+            ] {
+                assert_eq!(call_from(&d, &ui, "privacy.set", bad.clone())["error"]["code"], -32602, "{bad}");
+            }
+            assert_eq!(call_from(&d, &ui, "privacy.now", json!({"on": false}))["result"]["now"], false);
+            assert!(!covers.covers(&screen));
+            if !crate::focus::available() {
+                assert!(call_from(&d, &ui, "privacy.set", json!({"on": true}))["error"].is_object(), "refused, never left to chance");
+                assert!(!covers.covers(&screen));
+            }
+        });
     }
 
     #[test]

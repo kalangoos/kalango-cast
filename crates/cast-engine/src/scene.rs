@@ -672,6 +672,8 @@ impl PicturePlace {
 /// The capture thread's side of a layer: each frame copied into a texture of the share group.
 struct LayerSink {
     gl: GlContext,
+    /// What is covered (the compositor covers it; here a screen's frame waits for the word on it).
+    covers: crate::privacy::Covers,
     shared: Arc<Mutex<LayerShared>>,
     /// The layer's capture hands DMA-BUF frames (no copy through memory).
     dmabuf: Arc<AtomicBool>,
@@ -761,6 +763,7 @@ impl VideoSink for LayerSink {
             return None;
         }
         let fence = self.gl.fence();
+        self.covers.settle(&self.source);
         let stale = {
             let mut s = lock(&self.shared);
             s.bufs[idx] = Some(buf);
@@ -964,6 +967,8 @@ pub struct SceneCapture {
     /// and its watch, started with the first such layer.
     focused: crate::focus::Focused,
     focus: Option<crate::focus::FocusWatch>,
+    /// What is covered of the screens and the windows ([`crate::privacy`]).
+    covers: crate::privacy::Covers,
     /// The media layers of the scene being put on the air (the size their files are decoded at).
     media_layers: Vec<Layer>,
 }
@@ -1040,11 +1045,12 @@ impl SceneCapture {
         let retired: Arc<Mutex<Retired>> = Arc::default();
         let program: Arc<Mutex<Arc<Program>>> = Arc::default();
         let focused = crate::focus::Focused::default();
+        let covers = crate::privacy::Covers::here();
         let (root_tx, root_rx) = mpsc::channel::<Result<(ShareRoot, String), String>>();
         let (w, h) = (scene.width, scene.height);
         let compositor = {
             let (stop, frames, shared, program, retired) = (stop.clone(), frames.clone(), shared.clone(), program.clone(), retired.clone());
-            let focused = focused.clone();
+            let (focused, covers) = (focused.clone(), covers.clone());
             std::thread::Builder::new()
                 .name("cast-scene".into())
                 .spawn(move || {
@@ -1063,7 +1069,7 @@ impl SceneCapture {
                             return;
                         }
                     };
-                    compose(&outputs[..n], &shared, &retired, &program, &mut *sink, fps, &stop, &frames, &focused);
+                    compose(&outputs[..n], &shared, &retired, &program, &mut *sink, fps, &stop, &frames, Seen { focused, covers, cover: None });
                 })
                 .map_err(|e| e.to_string())?
         };
@@ -1102,6 +1108,7 @@ impl SceneCapture {
             blur_running: Arc::default(),
             focused,
             focus: None,
+            covers,
             media_layers: Vec::new(),
         };
         let layers = out.layers_of(&scene)?;
@@ -1471,12 +1478,12 @@ impl SceneCapture {
             return Ok(Feed::Media(player));
         }
         let (root, node, dmabuf, sink_shared) = (self.root, self.node.clone(), self.dmabuf.clone(), sh.clone());
-        let (source, lost) = (captured.clone(), self.lost.clone());
+        let (source, lost, covers) = (captured.clone(), self.lost.clone(), self.covers.clone());
         let make_sink = move || {
             let gl = GlContext::new_shared(root, node).map_err(|e| e.0)?;
             let mut modifiers = gl.dmabuf_modifiers(fourcc::XRGB8888);
             modifiers.dedup();
-            Ok((Box::new(LayerSink { gl, shared: sink_shared, dmabuf, source, lost }) as Box<dyn VideoSink>, modifiers))
+            Ok((Box::new(LayerSink { gl, covers, shared: sink_shared, dmabuf, source, lost }) as Box<dyn VideoSink>, modifiers))
         };
         let (started, stream) = match captured {
             // a camera: the very node the person approved (its serial), never another of that name; gone: refused
@@ -1761,6 +1768,18 @@ fn take_frame(sh: &Mutex<LayerShared>) -> (Option<Buf>, Option<Fence>, Option<us
 /// blurs its background).
 type TickFrame = (usize, Option<Buf>, Option<u32>);
 
+/// What decides which layers are drawn, and as what: the window with the focus, what is covered, and the texture drawn in
+/// a covered layer's place.
+struct Seen {
+    focused: crate::focus::Focused,
+    covers: crate::privacy::Covers,
+    cover: Option<u32>,
+}
+
+/// The cover's texture's side, and its colour (the design's background).
+const COVER_SIDE: u32 = 16;
+const COVER: [f32; 4] = [0.055, 0.059, 0.071, 1.0];
+
 /// Draws `layers` onto `target`, the canvas of `out` (cleared first), from the frames of this tick: each layer where
 /// that format puts it on a scene whose own canvas is `main`.
 fn render(
@@ -1770,15 +1789,24 @@ fn render(
     target: u32,
     out: Output,
     main: (u32, u32),
-    focused: &crate::focus::Focused,
+    seen: &Seen,
 ) -> Result<(), String> {
     let (w, h) = (out.width, out.height);
     gl.clear(target, w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
     for (layer, slot) in layers {
-        if !layer.shows_in(out.format) || !layer.shown_with(focused) {
+        if !layer.shows_in(out.format) || !layer.shown_with(&seen.focused) {
             continue;
         }
         let Some((Some(b), person)) = frames.iter().find(|(i, _, _)| i == slot).map(|(_, b, m)| (*b, *m)) else { continue };
+        // covered: a plain picture where the layer is, and nothing of what it captures
+        if seen.covers.covers(&layer.source) {
+            let Some(cover) = seen.cover else { continue };
+            let place = layer.place_in(out.format, main);
+            if let Err(e) = gl.draw_layer(cover, COVER_SIDE, COVER_SIDE, None, target, w, h, place, 1.0, &LayerEffects::NONE) {
+                eprintln!("{}: {e}", tr("scene"));
+            }
+            continue;
+        }
         let Some(crop) = layer_crop(&layer.source, layer.crop) else { continue };
         let place = layer.place_in(out.format, main);
         if let Err(e) = gl.draw_layer_with_person(b.tex, b.width, b.height, crop, target, w, h, place, layer.opacity, &layer.effects(), person) {
@@ -1802,15 +1830,15 @@ fn render_output(
     tex: [u32; 3],
     out: Output,
     main: (u32, u32),
-    focused: &crate::focus::Focused,
+    seen: &Seen,
 ) -> Result<(), String> {
     let (w, h) = (out.width, out.height);
     match incoming {
-        None => render(gl, current, frames, tex[0], out, main, focused),
-        Some((next, None)) => render(gl, next, frames, tex[0], out, main, focused),
+        None => render(gl, current, frames, tex[0], out, main, seen),
+        Some((next, None)) => render(gl, next, frames, tex[0], out, main, seen),
         Some((next, Some((t, a)))) => {
-            render(gl, current, frames, tex[1], out, main, focused)?;
-            render(gl, next, frames, tex[2], out, main, focused)?;
+            render(gl, current, frames, tex[1], out, main, seen)?;
+            render(gl, next, frames, tex[2], out, main, seen)?;
             gl.clear(tex[0], w, h, [0.0, 0.0, 0.0, 1.0]).map_err(|e| e.0)?;
             for (new, part, place, alpha) in transition_draws(t, a, w, h).into_iter().flatten() {
                 let src = if new { tex[2] } else { tex[1] };
@@ -1935,7 +1963,7 @@ fn compose(
     fps: u32,
     stop: &AtomicBool,
     frames: &AtomicU64,
-    focused: &crate::focus::Focused,
+    mut seen: Seen,
 ) {
     let main = (outputs[0].width, outputs[0].height);
     sink.format(&StreamFormat { width: main.0, height: main.1, fourcc: fourcc::XRGB8888, modifier: None });
@@ -2103,6 +2131,17 @@ fn compose(
                 }
             }
         };
+        // the cover's texture, made once (one that cannot be made draws nothing in a covered layer's place)
+        if seen.cover.is_none() {
+            let tex = gl.create_texture(COVER_SIDE, COVER_SIDE);
+            match gl.clear(tex, COVER_SIDE, COVER_SIDE, COVER) {
+                Ok(()) => seen.cover = Some(tex),
+                Err(e) => {
+                    eprintln!("{}: {e}", tr("scene"));
+                    gl.delete_texture(tex);
+                }
+            }
+        }
         let mut drawn = Ok(());
         for (k, out) in outputs.iter().enumerate() {
             if !drawn_formats[k] {
@@ -2113,7 +2152,7 @@ fn compose(
             for (t, c) in tex.iter_mut().zip(canvases[k].iter_mut()) {
                 *t = *c.get_or_insert_with(|| gl.create_texture(out.width, out.height));
             }
-            drawn = render_output(gl, &p.current, incoming, this_tick, tex, *out, main, focused);
+            drawn = render_output(gl, &p.current, incoming, this_tick, tex, *out, main, &seen);
             if drawn.is_err() {
                 break;
             }
@@ -2140,6 +2179,9 @@ fn compose(
         frames.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(gl) = sink.gl() {
+        if let Some(t) = seen.cover.take() {
+            gl.delete_texture(t);
+        }
         for m in scratch.masks.drain(..) {
             gl.delete_texture(m.tex);
         }
@@ -2576,6 +2618,51 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(!wait_first_frames(&program, &shared, &mut Scratch::new(), &stop, FIRST_FRAMES_WAIT_NS));
         assert!(t.elapsed() < Duration::from_millis(100));
+    }
+
+    /// On the GPU (skipped where there is none): a covered screen's, area's or window's layer is drawn as a plain dark
+    /// picture in its place whatever its effects and opacity, nothing of its frame; the other layers are as they are.
+    #[test]
+    fn a_covered_layer_shows_nothing_of_what_it_captures() {
+        let Ok(mut gl) = GlContext::new(None) else {
+            eprintln!("skipped: no GPU context");
+            return;
+        };
+        let covers = crate::privacy::Covers::default();
+        let cover = gl.create_texture(COVER_SIDE, COVER_SIDE);
+        gl.clear(cover, COVER_SIDE, COVER_SIDE, COVER).unwrap();
+        let seen = Seen { focused: crate::focus::Focused::default(), covers: covers.clone(), cover: Some(cover) };
+        let red = gl.picture_texture(4, 4, &[255, 0, 0, 255].repeat(16)).unwrap();
+        let frames: Vec<TickFrame> = vec![(0, Some(Buf { tex: red, width: 4, height: 4 }), None)];
+        let target = gl.create_texture(64, 32);
+        let out = Output { format: Format::Landscape, width: 64, height: 32 };
+        let rect = Rect { x: 0, y: 0, width: 32, height: 32 };
+        let camera = Layer::plain(Source::Camera { node: "c".into() }, Rect { x: 32, y: 0, width: 32, height: 32 });
+        for source in [
+            Source::Monitor { connector: "DP-1".into() },
+            Source::Area { connector: "DP-1".into(), x: 0, y: 0, width: 4, height: 4 },
+            Source::Window { id: 3 },
+        ] {
+            let odd =
+                Layer { opacity: 0.5, chroma_key: Some(ChromaKey { color: [0, 255, 0], tolerance: 0.1 }), ..Layer::plain(source.clone(), rect) };
+            for layer in [Layer::plain(source.clone(), rect), odd] {
+                let layers = vec![(layer, 0), (camera.clone(), 0)];
+                let mut px = Vec::new();
+                let mut left_and_right = |gl: &mut GlContext| {
+                    render(gl, &layers, &frames, target, out, (64, 32), &seen).unwrap();
+                    gl.read_bgra(target, 64, 32, &mut px);
+                    let at = |x: usize, y: usize| [px[(y * 64 + x) * 4], px[(y * 64 + x) * 4 + 1], px[(y * 64 + x) * 4 + 2]];
+                    ((0..32).flat_map(|y| (0..31).map(move |x| (x, y))).map(|(x, y)| at(x, y)[2]).max().unwrap(), at(48, 16))
+                };
+                covers.set_now(false);
+                let (l, r) = left_and_right(&mut gl);
+                assert!(l > 100 && r == [0, 0, 255], "as it is: {l} {r:?}");
+                covers.set_now(true);
+                let (l, r) = left_and_right(&mut gl);
+                assert!(l < 20, "nothing of the screen ({source:?}): {l}");
+                assert_eq!(r, [0, 0, 255], "the camera as it is");
+            }
+        }
     }
 
     /// On the GPU (skipped where there is none), with no screen at all: two pictures read from their files and composed,
