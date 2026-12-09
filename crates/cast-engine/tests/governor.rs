@@ -162,9 +162,10 @@ fn noise(d: &std::path::Path) -> std::path::PathBuf {
     pic
 }
 
-/// The captions track goes out with a governed live at every one of its rungs: the uplink falls step by step, a caption is
-/// said at each rung the live comes to, and ffmpeg reads all of them in what the server got (its own encoder's video, whose
-/// size and frames a second change on the way). By hand, with a virtual microphone in the session's PipeWire:
+/// The captions track goes out with a governed live at every picture of its ladder: the uplink falls step by step, captions
+/// are said at each rung the live comes to, and ffmpeg reads all of them in what the server got (its own encoder's video,
+/// whose size and frames a second change on the way). The governor may step over a rung that only differs from its
+/// neighbours in bitrate (it goes to the best one that fits). By hand, with a virtual microphone in the session's PipeWire:
 /// `cargo test -p cast-engine --test governor -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs a GPU, ffmpeg and a virtual microphone in the session's PipeWire"]
@@ -194,9 +195,11 @@ fn captions_go_out_at_every_rung_of_a_governed_live() {
     view.live_start(vec![dest], Some(cast_engine::governor::GovernorAsk { kbps: 4000, keep: Keep::Sharpness })).unwrap();
     std::thread::sleep(Duration::from_secs(4));
     let state = || view.live_governor().unwrap();
-    let rungs: Vec<u64> = state()["rungs"].as_array().unwrap().iter().map(|r| r["kbps"].as_u64().unwrap()).collect();
-    let mut said: Vec<(u64, String)> = Vec::new();
-    for (want, kbps) in rungs.iter().enumerate() {
+    let rungs = state()["rungs"].as_array().unwrap().clone();
+    let picture = |r: &serde_json::Value| (r["height"].as_u64().unwrap(), r["fps"].as_u64().unwrap());
+    let mut said: Vec<((u64, u64), String)> = Vec::new();
+    for (want, rung) in rungs.iter().enumerate() {
+        let kbps = rung["kbps"].as_u64().unwrap();
         // what this rung fits in (the one above does not)
         bucket.set_kbps(if want == 0 { 20_000 } else { (kbps + u64::from(OVERHEAD_KBPS)) * 100 / 85 + 40 });
         let t0 = Instant::now();
@@ -210,7 +213,7 @@ fn captions_go_out_at_every_rung_of_a_governed_live() {
             let text = format!("degrau {} vez {want}{turn}", g["at"]);
             view.live_caption(&text, false, Spoken { from_ns: now - 600_000_000, to_ns: now - 100_000_000 }).unwrap();
             eprintln!("{text} (asked {want}): {}", g["applied"]);
-            said.push((g["at"].as_u64().unwrap(), text));
+            said.push((picture(&g["applied"]), text));
             std::thread::sleep(Duration::from_millis(3500));
         }
     }
@@ -226,8 +229,11 @@ fn captions_go_out_at_every_rung_of_a_governed_live() {
     let text = std::fs::read_to_string(&srt).unwrap().replace("\\h", " ");
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     eprintln!("{flat}");
-    for at in 0..rungs.len() as u64 {
-        assert!(said.iter().any(|(a, t)| *a == at && flat.contains(t.as_str())), "no caption read at rung {at} of {}: {flat}", rungs.len());
+    for (_, t) in &said {
+        assert!(flat.contains(t.as_str()), "not read: {t} ({flat})");
+    }
+    for r in &rungs {
+        assert!(said.iter().any(|(p, _)| *p == picture(r)), "the live never came to {r}");
     }
 }
 
