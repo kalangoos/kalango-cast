@@ -5,5 +5,6 @@
   "The compositor did not give the stream.": "O compositor não entregou o fluxo.",
   "The media file could not be played: {why}": "Não deu para tocar o arquivo de mídia: {why}",
   "it is not a file": "não é um arquivo",
-  "it showed nothing in time": "não mostrou nada a tempo"
+  "it showed nothing in time": "não mostrou nada a tempo",
+  "The recording could not be read: {why}": "Não deu para ler a gravação: {why}"
 }

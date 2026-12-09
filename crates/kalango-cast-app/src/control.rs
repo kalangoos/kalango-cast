@@ -170,10 +170,10 @@ impl ChoiceWidgets<'_> {
 }
 
 /// A shortcut as drawn: its text, then its keys (19 px caps, 4 apart) at the right, rows 45 px apart.
-fn kbd_row(text: &str, keys: &[&str], live: bool, why: &str) -> gtk::Box {
+fn kbd_row(text: &str, keys: &[&str]) -> gtk::Box {
     let r = hbox(8);
     r.add_css_class("ctl-row");
-    let l = label(text, &["t12", if live { "text2" } else { "muted" }]);
+    let l = label(text, &["t12", "text2"]);
     line_height(&l, 15);
     l.set_hexpand(true);
     r.append(&l);
@@ -183,10 +183,6 @@ fn kbd_row(text: &str, keys: &[&str], live: bool, why: &str) -> gtk::Box {
         caps.append(&label(k, &["kbd"]));
     }
     r.append(&caps);
-    if !live {
-        r.set_opacity(0.6);
-        r.set_tooltip_text(Some(why));
-    }
     r
 }
 
@@ -527,6 +523,8 @@ fn install_shortcuts(st: &Rc<Studio>) {
     }
     // Ctrl+Shift+P, the panic key
     crate::panic_key::listen(&st.window);
+    // Ctrl+Shift+H hides every screen in what is recorded, or shows them again
+    crate::privacy::listen(&st.window);
     // Alt+1…9: the collection's scene n, as a click on its row (before recording, the one that goes on the air;
     // while recording scenes, the next one)
     for i in 0..9u32 {
@@ -583,16 +581,16 @@ pub fn page(st: Studio) -> gtk::Box {
     list.add_css_class("perf-panel");
     list.add_css_class("ctl-list");
     list.set_size_request(-1, 470);
-    let not_engine = tr("Not in the engine yet.");
-    list.append(&kbd_row(tr("Start / stop recording"), &["Ctrl", "Shift", "R"], true, ""));
-    list.append(&kbd_row(tr("Start / end live (with the recording)"), &["Ctrl", "Shift", "L"], true, ""));
-    list.append(&kbd_row(tr("Go to scene 1–9"), &["Alt", "1", "…", "9"], true, ""));
-    list.append(&kbd_row(tr("Mark the moment (while recording)"), &["M"], true, ""));
-    list.append(&kbd_row(tr("Pause / resume (while recording)"), &["P"], true, ""));
-    list.append(&kbd_row(tr("Save the replay (last 2 min, while recording)"), &["F9"], true, ""));
-    list.append(&kbd_row(tr("Microphone on / off (before recording)"), &["Ctrl", "Shift", "M"], true, ""));
-    list.append(&kbd_row(tr("Panic: safe scene + mute (the scene is chosen in Settings)"), &["Ctrl", "Shift", "P"], true, ""));
-    list.append(&kbd_row(tr("Hide private windows now"), &["Ctrl", "Shift", "H"], false, not_engine));
+    list.append(&kbd_row(tr("Start / stop recording"), &["Ctrl", "Shift", "R"]));
+    list.append(&kbd_row(tr("Start / end live (with the recording)"), &["Ctrl", "Shift", "L"]));
+    list.append(&kbd_row(tr("Go to scene 1–9"), &["Alt", "1", "…", "9"]));
+    list.append(&kbd_row(tr("Mark the moment (while recording)"), &["M"]));
+    list.append(&kbd_row(tr("Pause / resume (while recording)"), &["P"]));
+    list.append(&kbd_row(tr("Save the replay (last 2 min, while recording)"), &["F9"]));
+    list.append(&kbd_row(tr("Microphone on / off (before recording)"), &["Ctrl", "Shift", "M"]));
+    list.append(&kbd_row(tr("Panic: safe scene + mute (the scene is chosen in Settings)"), &["Ctrl", "Shift", "P"]));
+    list.append(&kbd_row(tr("Hide the screens in what is recorded now (again: show them)"), &["Ctrl", "Shift", "H"]));
+    list.append(&kbd_row(tr("Search or ask the Director"), &["Ctrl", "K"]));
     left.append(&list);
     left.append(&wrap(
         tr("With a game in full screen the shortcuts must be the compositor's (niri binds): that integration comes with the system's."),

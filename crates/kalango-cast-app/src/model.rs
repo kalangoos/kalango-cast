@@ -498,6 +498,8 @@ pub enum Msg {
         at: Instant,
         muted: Result<(bool, bool), String>,
     },
+    /// The service's answer to a call about what is hidden of the screens (`privacy.*`).
+    Privacy(Result<serde_json::Value, String>),
     /// The daemon's answer to "Relink" (capture again the sources the recording lost that are back): what became of
     /// each.
     Relinked(Result<Value, String>),
@@ -1393,6 +1395,8 @@ impl Model {
                 self.muted_at = Some(at);
             }
             Msg::Muted { muted: Err(why), .. } => self.notice = Some(why),
+            // (what is hidden: `crate::privacy`'s)
+            Msg::Privacy(_) => {}
             Msg::Relinked(Err(why)) => self.relink_said = Some(why),
             Msg::Relinked(Ok(v)) => {
                 let list = v["relinked"].as_array().cloned().unwrap_or_default();

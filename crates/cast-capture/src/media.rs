@@ -139,7 +139,7 @@ pub fn check(path: &Path) -> Result<(), CaptureError> {
 }
 
 /// Opens `path` to be played: a plain file (never a device or a pipe, whose opening could wait) that can be read.
-fn open(path: &Path) -> Result<File, CaptureError> {
+pub(crate) fn open(path: &Path) -> Result<File, CaptureError> {
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -161,7 +161,7 @@ pub fn decode_size(want: (u32, u32)) -> (u32, u32) {
 
 /// Whether the decoder may go on into something of this type: pictures, sound and the files that hold them. Anything
 /// else is left alone, a playlist most of all (what it names would be fetched, from the network too).
-fn is_media(kind: &str) -> bool {
+pub(crate) fn is_media(kind: &str) -> bool {
     let playlist = ["mpegurl", "x-scpls", "x-ms-asx"].iter().any(|p| kind.contains(p));
     // (image/jpeg and image/png: films whose every picture is one, as many cameras write)
     const ALSO: [&str; 5] = ["application/ogg", "application/x-id3", "application/x-apetag", "image/jpeg", "image/png"];

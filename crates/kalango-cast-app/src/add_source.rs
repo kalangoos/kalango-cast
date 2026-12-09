@@ -413,6 +413,7 @@ pub fn open(t: &Rc<Targets>) {
         .css_classes(["cast-dialog", "add-dialog"])
         .build();
     crate::panic_key::listen(&dialog);
+    crate::privacy::listen(&dialog);
     let no_titlebar = hbox(0);
     no_titlebar.set_visible(false);
     dialog.set_titlebar(Some(&no_titlebar));

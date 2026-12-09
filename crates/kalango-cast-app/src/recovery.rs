@@ -1073,8 +1073,7 @@ fn idle(
                 };
                 let show = btn(tr("Show in folder"), "folder", false);
                 let ask = btn(tr("Ask the Director for a summary"), "spark", false);
-                ask.set_sensitive(false);
-                ask.set_tooltip_text(Some(tr("The AI Director is not in the engine yet.")));
+                ask.set_widget_name("recovery-summary");
                 let open = btn(tr("Open in After recording"), "timeline", true);
                 {
                     let (win, first) = (win.clone(), found.first().map(|f| f.path.clone()));
@@ -1087,6 +1086,16 @@ fn idle(
                 {
                     let open_after = open_after.clone();
                     open.connect_clicked(move |_| open_after());
+                }
+                {
+                    // on the After recording page, where the summary is made and shown (the first recording finished here)
+                    let (open_after, first) = (open_after.clone(), found.iter().find(|f| f.finished()).map(|f| f.path.clone()));
+                    ask.connect_clicked(move |_| {
+                        if let Some(p) = &first {
+                            crate::after_director::want_summary(p);
+                        }
+                        open_after();
+                    });
                 }
                 actions.append(&show);
                 // (nothing to summarize or to open when nothing was recovered)

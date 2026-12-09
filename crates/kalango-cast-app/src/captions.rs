@@ -1109,6 +1109,14 @@ fn read_vtt_file(path: &Path) -> Option<String> {
     Some(text)
 }
 
+/// What was said in a recording, from the captions kept next to it (a `.vtt` of ours), in order; None when there are none.
+pub fn cues_of(recording: &Path) -> Option<Vec<Cue>> {
+    let (_, mut cues) = read_vtt(&read_vtt_file(&vtt_path(recording))?)?;
+    cues.retain(|c| c.start.is_finite() && c.end.is_finite() && c.start >= 0.0 && c.end > c.start);
+    cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+    (!cues.is_empty()).then_some(cues)
+}
+
 /// `<file>.vtt` next to a recording (`a.mp4` → `a.vtt`).
 pub fn vtt_path(recording: &Path) -> PathBuf {
     recording.with_extension("vtt")

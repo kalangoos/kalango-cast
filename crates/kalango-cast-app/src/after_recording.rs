@@ -1,9 +1,9 @@
 //! "Pós-gravação" (page "34 · Kalango Cast", frame "Pós-gravação"): what was recorded. The engine writes MP4 files to the
 //! output folder: they are listed, played, shown in the folder and opened in the Craft apps installed here (FilmCraft,
 //! EffectCraft, SoundCraft), and saved as a project file for other editors (DaVinci Resolve, Premiere Pro, Final Cut
-//! Pro, OpenTimelineIO: [`crate::project_export`]), by hand or automatically when a recording ends. Highlights and the
-//! Director's suggested titles are not in the engine yet and say so where the design draws them; the design's "the
-//! Director sends the highlights to FilmCraft" is not offered (there are no highlights to send).
+//! Pro, OpenTimelineIO: [`crate::project_export`]), by hand or automatically when a recording ends. The Director's summary,
+//! highlights and titles are [`crate::after_director`]'s; the design's "the Director sends the highlights to FilmCraft" is
+//! not offered (the clips are the person's to approve first).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,9 @@ use cast_core::{tr, trf};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
+use crate::after_director;
 use crate::project_export::{self, Auto, Kind};
+use crate::recap;
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
 thread_local! {
@@ -253,6 +255,10 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     bar.set_size_request(-1, 30);
     track.append(&bar);
     tlb.append(&track);
+    // (the Director's summary goes here: made below, once the page's parts it uses are)
+    let summary_place = vbox(0);
+    summary_place.set_margin_top(16);
+    tlb.append(&summary_place);
     let share_t = label(tr("Share"), &["t13", "semibold"]);
     share_t.set_margin_top(16);
     tlb.append(&share_t);
@@ -272,11 +278,17 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     };
     let s1 = share_card(
         tr("Summary and chapters"),
-        tr("The markers as chapters, in Markdown with the times: for the class or the meeting's notes."),
+        tr("The summary and the markers as chapters, in Markdown with the times: for the class or the meeting's notes."),
         "doc",
         true,
     );
-    let s2 = share_card(tr("Highlights in 9:16"), tr("Not in the engine yet: the AI Director finds them."), "phone", false);
+    let s2 = share_card(
+        tr("Highlights in 9:16"),
+        tr("Short vertical clips of the best moments, with their captions: you choose which ones first."),
+        "phone",
+        true,
+    );
+    s2.set_widget_name("share-highlights");
     let s3 = share_card(tr("Final file"), tr("The MP4 as recorded, with no re-encoding: show it in its folder."), "folder", true);
     // on only with a recording to show (set when the page is filled)
     s3.set_sensitive(false);
@@ -413,7 +425,9 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     line_height(&sug, 17);
     sug.set_margin_top(14);
     right.append(&sug);
-    right.append(&later_note(tr("The AI Director (titles and thumbnails, which you approve before use) is not in the engine yet.")));
+    let titles_place = vbox(0);
+    titles_place.set_margin_top(7);
+    right.append(&titles_place);
     body.append(&right);
     root.append(&body);
     // narrow windows: the right column goes under, then the player over the list, then the sharing cards stack
@@ -421,12 +435,67 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
     crate::ui::widgets::reflow(&top, 1100, vec![]);
     crate::ui::widgets::reflow(&share, 1100, vec![]);
 
-    // the chosen recording: title, player, chapters (its markers file)
     let current: Rc<RefCell<Vec<Recording>>> = Rc::new(RefCell::new(Vec::new()));
+    // the recording to show once the folder is listed again (None: the one shown), and the listing, for the Director
+    let next: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+    let refill: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::default();
+    // "Summary and chapters" can be saved when there is one of them
+    let can_save: Rc<dyn Fn()> = {
+        let (selected, s1) = (selected.clone(), s1.clone());
+        Rc::new(move || {
+            let some = selected
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| after_director::summary_of(&r.path).is_some() || !cast_core::markers::read(&recap::main_of(&r.path)).is_empty());
+            s1.set_sensitive(some);
+        })
+    };
+    let director = after_director::panels(after_director::Page {
+        refresh: {
+            let (next, refill) = (next.clone(), refill.clone());
+            Box::new(move |at| {
+                *next.borrow_mut() = at;
+                let f = refill.borrow().clone();
+                if let Some(f) = f {
+                    f();
+                }
+            })
+        },
+        play: {
+            let video = video.clone();
+            Box::new(move |at| {
+                if let Some(m) = video.media_stream() {
+                    m.seek((at * 1e6) as i64);
+                    m.play();
+                }
+            })
+        },
+        changed: {
+            let can_save = can_save.clone();
+            Box::new(move || can_save())
+        },
+        highlights: {
+            let s2 = s2.clone();
+            Box::new(move |there| {
+                s2.set_sensitive(there);
+                s2.set_tooltip_text((!there).then(|| tr("This recording has neither captions nor markers to find its highlights in.")));
+            })
+        },
+    });
+    summary_place.append(&director.summary);
+    tlb.append(&director.highlights);
+    titles_place.append(&director.titles);
+    s2.set_sensitive(false);
+    {
+        let director = director.clone();
+        s2.connect_clicked(move |_| director.find_highlights());
+    }
+    // the chosen recording: title, player, chapters (its markers file)
     let pick: Pick = {
-        let (title, video, selected, chapters, chapters_note, s1) =
-            (title.clone(), video.clone(), selected.clone(), chapters.clone(), chapters_note.clone(), s1.clone());
+        let (title, video, selected, chapters, chapters_note, can_save) =
+            (title.clone(), video.clone(), selected.clone(), chapters.clone(), chapters_note.clone(), can_save.clone());
         Rc::new(move |r: Option<&Recording>| {
+            let same = selected.borrow().as_ref().map(|s| s.path.clone()) == r.map(|r| r.path.clone());
             while let Some(c) = chapters.first_child() {
                 chapters.remove(&c);
             }
@@ -435,13 +504,18 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 video.set_file(None::<&gio::File>);
                 *selected.borrow_mut() = None;
                 chapters_note.set_label("");
-                s1.set_sensitive(false);
+                can_save();
+                director.show(None);
                 return;
             };
             title.set_label(&trf("After recording · {name}", &[("name", file_name(&r.path))]));
-            video.set_filename(Some(&r.path));
+            // (the one shown already plays on)
+            if !same {
+                video.set_filename(Some(&r.path));
+            }
             *selected.borrow_mut() = Some(r.clone());
-            let marks = cast_core::markers::read(&r.path);
+            director.show(Some(&r.path));
+            let marks = cast_core::markers::read(&recap::main_of(&r.path));
             for m in &marks {
                 let row = hbox(12);
                 row.add_css_class("after-chapter");
@@ -450,11 +524,11 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                 chapters.append(&row);
             }
             chapters_note.set_label(if marks.is_empty() {
-                tr("No markers in this recording: while recording, M or the flag marks a moment. Highlights and ISO tracks come later.")
+                tr("No markers in this recording: while recording, M or the flag marks a moment.")
             } else {
                 ""
             });
-            s1.set_sensitive(!marks.is_empty());
+            can_save();
         })
     };
     {
@@ -560,8 +634,10 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
         let (exports, export_note, auto_state, show_auto, auto_note, auto_read) =
             (export_btns.clone(), export_note.clone(), auto_state.clone(), show_auto.clone(), auto_note.clone(), auto_read.clone());
         let folder = folder.clone();
+        let (selected, next) = (selected.clone(), next.clone());
         move || {
             let dir = folder.borrow().clone();
+            let (selected, next) = (selected.clone(), next.clone());
             let (tx, rx) = async_channel::bounded::<(Vec<Recording>, Option<Auto>)>(1);
             let d2 = dir.clone();
             let read_auto = !auto_read.get();
@@ -651,14 +727,28 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
                     export_note.set_visible(false);
                 }
                 *current.borrow_mut() = recs.clone();
-                pick(recs.first());
-                if let Some(row) = rows.row_at_index(0) {
+                // the one asked for (a summary asked elsewhere, a recording just renamed), else the one shown, else the
+                // newest
+                let asked =
+                    after_director::wanted().into_iter().chain(next.borrow_mut().take()).chain(selected.borrow().as_ref().map(|r| r.path.clone()));
+                let i = asked.into_iter().find_map(|p| recs.iter().position(|r| r.path == p)).unwrap_or(0);
+                pick(recs.get(i));
+                if let Some(row) = rows.row_at_index(i as i32) {
                     rows.select_row(Some(&row));
                 }
             });
         }
     };
     let fill = Rc::new(fill);
+    {
+        // (weak: the listing holds the panels that ask for it)
+        let fill = Rc::downgrade(&fill);
+        *refill.borrow_mut() = Some(Rc::new(move || {
+            if let Some(f) = fill.upgrade() {
+                f();
+            }
+        }));
+    }
     {
         let fill = fill.clone();
         root.connect_map(move |_| fill());
@@ -691,9 +781,9 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
         let (selected, win) = (selected.clone(), win.clone());
         s1.connect_clicked(move |_| {
             let Some(r) = selected.borrow().clone() else { return };
-            let marks = cast_core::markers::read(&r.path);
+            let marks = cast_core::markers::read(&recap::main_of(&r.path));
             let name = r.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let text = cast_core::markers::chapters_markdown(&name, &marks);
+            let text = recap::markdown(&name, after_director::summary_of(&r.path).as_deref(), &marks);
             let dialog =
                 gtk::FileDialog::builder().title(tr("Save the chapters")).initial_name(format!("{name} · {}.md", tr("chapters"))).modal(true).build();
             if let Some(dir) = r.path.parent() {

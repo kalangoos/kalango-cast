@@ -23,7 +23,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use serde_json::{json, Value};
 
-use crate::planned::{caps, empty_panel, header, off_switches, page_root, wrap};
+use crate::planned::{caps, empty_panel, header, page_root, wrap};
 use crate::ui::widgets::{hbox, label, line_height, vbox};
 
 /// What came just before, for the comparison.
@@ -133,6 +133,12 @@ fn ask_at(dir: &Path, bin: &Path, input: &Value) -> Result<Value, String> {
     // one question at a time in the whole program (two pages, a page and a test): never two model servers at once
     static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ASKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // (a question with a `tarefa` is the other command's: about a recording, or what was typed in the search box)
+    if input.get("tarefa").is_some() {
+        let Some(program) = looked_program(bin, true) else { return Err(no_tasks().to_string()) };
+        return ask_command_in(dir, bin, &program, "diretor-gravacao", input)
+            .map_err(|e| if e == no_director() { no_tasks().to_string() } else { e });
+    }
     let Some(program) = director_program(bin) else { return Err(no_director().to_string()) };
     let r = ask_in(dir, bin, &program, input);
     // (only an answer that is not the command's says it has none: a failure this time does not)
@@ -199,6 +205,9 @@ pub fn director_failed() -> &'static str {
 /// the program, or the question its Director asks the model (KalangoOS's Kalango Cast integration, `cast-integracao`
 /// c4268ab, has no mark). A wrapper script can carry the mark in a comment.
 const DIRECTOR_MARKS: [&[u8]; 2] = [b"kalango-agente:comando:diretor", b"Does B start a NEW main subject"];
+/// What shows that it has the `diretor-gravacao` command too (a recording's summary, titles and highlights, and what is
+/// asked in the search box).
+const TASKS_MARK: &[u8] = b"kalango-agente:comando:diretor-gravacao";
 /// The biggest program taken (a kalango-agente is tens of MB): it is copied, 1 MB at a time, into memory.
 const PROBE_MAX: u64 = 256 << 20;
 
@@ -218,6 +227,8 @@ struct Looked {
     file: std::sync::Arc<std::fs::File>,
     stamp: Stamp,
     yes: bool,
+    /// It has the `diretor-gravacao` command too.
+    tasks: bool,
 }
 
 /// Reads the program at `bin` (at most [`PROBE_MAX`]: a bigger one is not taken) into a sealed in-memory copy, 1 MB at a
@@ -233,9 +244,9 @@ fn look(bin: &Path) -> Option<Looked> {
     if !meta.is_file() || stamp.2 > PROBE_MAX {
         return None;
     }
-    let longest = DIRECTOR_MARKS.iter().map(|m| m.len()).max().unwrap_or(0);
+    let longest = DIRECTOR_MARKS.iter().map(|m| m.len()).max().unwrap_or(0).max(TASKS_MARK.len());
     let mut copy = memfd()?;
-    let (mut chunk, mut carry, mut total, mut yes) = (vec![0u8; 1 << 20], Vec::<u8>::new(), 0u64, false);
+    let (mut chunk, mut carry, mut total, mut yes, mut tasks) = (vec![0u8; 1 << 20], Vec::<u8>::new(), 0u64, false, false);
     loop {
         let n = match file.read(&mut chunk) {
             Ok(0) => break,
@@ -251,11 +262,12 @@ fn look(bin: &Path) -> Option<Looked> {
         // a mark across two chunks: the end of the one before, then this one
         carry.extend_from_slice(&chunk[..n]);
         yes = yes || DIRECTOR_MARKS.iter().any(|m| contains(&carry, m));
+        tasks = tasks || contains(&carry, TASKS_MARK);
         let keep = carry.len().saturating_sub(longest);
         carry.drain(..keep);
     }
     let file = if yes { seal(copy).ok()? } else { file };
-    Some(Looked { path: bin.to_path_buf(), file: std::sync::Arc::new(file), stamp, yes })
+    Some(Looked { path: bin.to_path_buf(), file: std::sync::Arc::new(file), stamp, yes, tasks })
 }
 
 /// An anonymous in-memory file that can be sealed (close-on-exec).
@@ -313,17 +325,22 @@ static FOUND: std::sync::Mutex<Vec<Looked>> = std::sync::Mutex::new(Vec::new());
 /// The program at `bin` to run for the Director: the file looked at, when the path still names it and it did not
 /// change (otherwise it is looked at again, once), and it has the command. None: it has not (or cannot be read).
 fn director_program(bin: &Path) -> Option<std::sync::Arc<std::fs::File>> {
+    looked_program(bin, false)
+}
+
+/// [`director_program`]; with `tasks`, only one that has the `diretor-gravacao` command too.
+fn looked_program(bin: &Path, tasks: bool) -> Option<std::sync::Arc<std::fs::File>> {
     let found = || FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::fs::metadata(bin).ok().map(|m| stamp(&m));
     if let Some(l) = found().iter().find(|l| l.path == bin).filter(|l| now == Some(l.stamp)) {
-        return l.yes.then(|| l.file.clone());
+        return (l.yes && (l.tasks || !tasks)).then(|| l.file.clone());
     }
     // looked at (read, copied) without the lock held: nothing waits on a slow disk
     let l = look(bin);
     let mut found = found();
     found.retain(|l| l.path != bin);
     let l = l?;
-    let program = l.yes.then(|| l.file.clone());
+    let program = (l.yes && (l.tasks || !tasks)).then(|| l.file.clone());
     found.push(l);
     program
 }
@@ -353,9 +370,39 @@ pub fn no_director() -> &'static str {
     tr("This kalango-agente does not answer the Director: it needs the `diretor` command, which comes with KalangoOS's Kalango Cast integration.")
 }
 
+/// What is said when the system's kalango-agente has no `diretor-gravacao` command.
+pub fn no_tasks() -> &'static str {
+    tr("This kalango-agente does not do that yet: it needs the `diretor-gravacao` command, which comes with KalangoOS's Kalango Cast integration.")
+}
+
+/// Asks the local model one thing of a recording, or what was typed in the search box means (`tarefa`: see kalango-agente's
+/// `diretor-gravacao`). Waits for the answer (2 minutes at most): never on the GTK thread. What comes back is data.
+pub fn ask_task(input: &Value) -> Result<Value, String> {
+    let bin = crate::captions::transcriber()
+        .ok_or_else(|| tr("The local model (kalango-agente) is not installed here: the Director needs it.").to_string())?;
+    let v = ask(&bin, input)?;
+    if v["gerado"] == json!(true) {
+        Ok(v)
+    } else {
+        Err(tr("The local model did not answer: it is not there, or it failed this time.").to_string())
+    }
+}
+
+/// Whether [`ask_task`] can be asked here, or why not (reads the program: never on the GTK thread).
+pub fn tasks_there() -> Result<(), String> {
+    let bin = crate::captions::transcriber()
+        .ok_or_else(|| tr("The local model (kalango-agente) is not installed here: the Director needs it.").to_string())?;
+    looked_program(&bin, true).map(|_| ()).ok_or_else(|| no_tasks().to_string())
+}
+
 /// Runs `program` (an open file: the very one looked at; shown to it as `bin`) as `diretor` with `input`, the question's
 /// private file in `dir`.
 fn ask_in(dir: &Path, bin: &Path, program: &std::fs::File, input: &Value) -> Result<Value, String> {
+    ask_command_in(dir, bin, program, "diretor", input)
+}
+
+/// [`ask_in`] of the command `command`.
+fn ask_command_in(dir: &Path, bin: &Path, program: &std::fs::File, command: &str, input: &Value) -> Result<Value, String> {
     // the question goes in a private file (the answer is read as it comes: a model that writes on and on never holds it)
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -377,7 +424,7 @@ fn ask_in(dir: &Path, bin: &Path, program: &std::fs::File, input: &Value) -> Res
     let stdin = std::fs::File::open(&file).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&file);
     // run through its descriptor: replaced or changed after it was looked at, the path would name another program
-    let mut cmd = program_command(program, bin, &["diretor"]);
+    let mut cmd = program_command(program, bin, &[command]);
     cmd.stdin(Stdio::from(stdin?));
     let (t0, within) = (Instant::now(), Duration::from_secs(120));
     let (ok, stdout, _) = crate::captions::run_within(&mut cmd, within).map_err(|e| {
@@ -476,6 +523,28 @@ pub struct ClipHooks {
     pub answered: Box<dyn Fn(ClipAnswer)>,
 }
 
+/// What the person lets the Director deal with, always asking (its page's switches).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Allowed {
+    pub scenes: bool,
+    pub mutes: bool,
+}
+
+/// What the Director may deal with now.
+pub fn allowed() -> Allowed {
+    ALLOWED.with(Cell::get)
+}
+
+/// A line in the Director's session history (what was asked of it in the search box).
+pub fn add_to_history(text: String) {
+    let f = HISTORY.with(|h| h.borrow().clone());
+    if let Some(f) = f {
+        f(text);
+    }
+}
+
+type History = Rc<dyn Fn(String)>;
+
 /// Who wants to know the Director's state (the Studio's strip): its level and how many proposals wait.
 type StateWatcher = Rc<dyn Fn(Autonomy, usize)>;
 
@@ -484,6 +553,8 @@ thread_local! {
     static CLIP_HOOKS: RefCell<Option<Rc<ClipHooks>>> = const { RefCell::new(None) };
     static STATE: Cell<(Autonomy, usize)> = const { Cell::new((Autonomy::Manual, 0)) };
     static WATCHERS: RefCell<Vec<StateWatcher>> = const { RefCell::new(Vec::new()) };
+    static ALLOWED: Cell<Allowed> = const { Cell::new(Allowed { scenes: false, mutes: false }) };
+    static HISTORY: RefCell<Option<History>> = const { RefCell::new(None) };
     /// The recording of scenes that runs, as the app last said ([`recording_is`]), and who wants to know of another.
     static RECORDING: Cell<Option<u64>> = const { Cell::new(None) };
     static RECORDING_WATCHERS: RefCell<Vec<Rc<dyn Fn()>>> = const { RefCell::new(Vec::new()) };
@@ -512,6 +583,11 @@ pub fn set_clip_hooks(h: ClipHooks) {
 
 fn scene_hooks() -> Option<Rc<SceneHooks>> {
     SCENE_HOOKS.with(|s| s.borrow().clone())
+}
+
+/// Puts the scene asked for (and approved) on the air, if it is still that one of that recording.
+pub fn switch_scene(ask: &SceneAsk) -> Result<(), String> {
+    scene_hooks().map_or_else(|| Err(tr("The Studio is not there.").to_string()), |h| (h.switch)(ask))
 }
 
 fn clip_hooks() -> Option<Rc<ClipHooks>> {
@@ -561,7 +637,7 @@ pub fn state_line(level: Autonomy, proposals: usize) -> String {
 const SCENE_COOLDOWN_S: f64 = 20.0;
 
 /// Lower case, accents off, only letters, digits and `+` (a word apart): how a line said and a scene's name are compared.
-fn words(s: &str) -> Vec<String> {
+pub(crate) fn words(s: &str) -> Vec<String> {
     let plain: String = s
         .to_lowercase()
         .chars()
@@ -1123,8 +1199,8 @@ pub fn page() -> gtk::Box {
     let first = crate::planned::permission_row(tr("Mark chapters and highlights"), tr("in \"Acts within limits\""), Some(&allow_marks));
     first.set_margin_top(23);
     right.append(&first);
-    let why = tr("Not in the engine yet.");
-    let hide = off_switches(&[(tr("Hide private windows and passwords"), "")], why);
+    // the private windows covered in what is recorded: only where the compositor says which are open
+    let hide = crate::privacy::permission();
     hide.set_margin_top(4);
     right.append(&hide);
     // saving the replay buffer as a clip with each chapter it marks alone (as drawn: on)
@@ -1141,9 +1217,15 @@ pub fn page() -> gtk::Box {
     let scenes = crate::planned::permission_row(tr("Switch scene"), tr("when you say its name · asks for approval"), Some(&allow_scenes));
     scenes.set_margin_top(4);
     right.append(&scenes);
-    let volume = off_switches(&[(tr("Change volume and mute"), tr("asks for approval"))], why);
-    volume.set_margin_top(4);
-    right.append(&volume);
+    let allow_mutes = gtk::Switch::builder().active(false).valign(gtk::Align::Center).css_classes(["toggle30"]).name("dir-mutes").build();
+    let mutes = crate::planned::permission_row(tr("Mute and unmute"), tr("when you ask in the search box · asks for approval"), Some(&allow_mutes));
+    mutes.set_margin_top(4);
+    right.append(&mutes);
+    for sw in [&allow_scenes, &allow_mutes] {
+        let (s, m) = (allow_scenes.clone(), allow_mutes.clone());
+        sw.connect_active_notify(move |_| ALLOWED.with(|a| a.set(Allowed { scenes: s.is_active(), mutes: m.is_active() })));
+    }
+    ALLOWED.with(|a| a.set(Allowed::default()));
     let live = crate::planned::permission_row(tr("Start or stop the live"), tr("never alone"), None);
     live.set_margin_top(4);
     right.append(&live);
@@ -1173,6 +1255,10 @@ pub fn page() -> gtk::Box {
             history.prepend(&row);
         })
     };
+    {
+        let add = add_history.clone();
+        HISTORY.with(|h| *h.borrow_mut() = Some(Rc::new(move |t| add(t))));
+    }
     // the proposals waiting, told to the Studio's strip (and the list's "none" line shown again when they are all gone)
     let recount: Rc<dyn Fn()> = {
         let (proposals, no_proposal, autonomy) = (proposals.clone(), no_proposal.clone(), autonomy.clone());
@@ -1405,7 +1491,7 @@ pub fn page() -> gtk::Box {
             }
             let (row, proposals, add_history, recount) = (row.clone(), proposals.clone(), add_history.clone(), recount.clone());
             yes.connect_clicked(move |_| {
-                let r = scene_hooks().map_or_else(|| Err(tr("The Studio is not there.").to_string()), |h| (h.switch)(&ask));
+                let r = switch_scene(&ask);
                 proposals.remove(&row);
                 recount();
                 add_history(match r {
