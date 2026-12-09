@@ -202,6 +202,8 @@ struct UiState {
     syncing_mutes: bool,
     /// The last press of the panic key, what the banner said of it, and whether its mute is about to be asked again.
     panic: crate::panic_key::PanicKey,
+    /// The Mixer's Mute of the microphone was pressed, not answered yet.
+    mic_mute_asked: bool,
     panic_said: Option<String>,
     mute_again: bool,
     /// What the banner says in the Streaming page's place (going live by its key, from another page).
@@ -436,6 +438,7 @@ fn build(application: &gtk::Application) {
             preview_after_picture: false,
             syncing_mutes: false,
             panic: Default::default(),
+            mic_mute_asked: false,
             panic_said: None,
             mute_again: false,
             live_said: None,
@@ -538,6 +541,28 @@ impl App {
         });
         let editor = self.w.scene_editor.clone();
         crate::caption_layer::on_state(move || editor.refresh());
+        // the style of the scenes' captions layers is the one the Captions page shows
+        if let Some(st) = self.w.scene_editor.first_caption_style() {
+            crate::caption_layer::show_style(st);
+        }
+        // each caption in the live's captions track, while a live is on (only the daemon this app spawned takes it)
+        let (socket, cred) = (self.socket.clone(), self.secret.clone());
+        crate::captions::set_live_sender(move |text, top, spoken| {
+            if cred.trust().secret.is_none() {
+                return;
+            }
+            let (socket, cred) = (socket.clone(), cred.clone());
+            let _ = std::thread::Builder::new().name("cast-live-caption".into()).spawn(move || {
+                // (no live on: nothing to do; anything else is said on the error output)
+                if let Err(e) =
+                    client::call_with(&socket, "live.caption", json!({"text": text, "top": top, "spoken": spoken}), &cred, Duration::from_secs(3))
+                {
+                    if !e.message().contains(tr("The live is not on")) && !e.message().contains(tr("No recording is running")) {
+                        eprintln!("{}: {}", tr("Live captions"), e.message());
+                    }
+                }
+            });
+        });
     }
 
     /// The ways of the Captions page and the Director to the scenes and the clips: the captions burned into the video are
@@ -916,6 +941,7 @@ impl App {
             if let Msg::Muted { muted, .. } = &msg {
                 let mut st = self.st.borrow_mut();
                 st.panic.sound_answered(muted);
+                st.mic_mute_asked = false;
                 // refused only until the service gets to the start (it is asked again): not a word of it
                 if st.panic.is_held() && muted.is_err() {
                     continue;
@@ -1544,6 +1570,11 @@ impl App {
                     return;
                 }
                 let on = Some(b.is_active());
+                // the captions stop hearing now, not when the service answers (they hear again once it says it is back)
+                if i == 1 && b.is_active() {
+                    app.st.borrow_mut().mic_mute_asked = true;
+                    app.follow_panic();
+                }
                 let asked = if i == 0 { app.link.mute(on, None) } else { app.link.mute(None, on) };
                 if let Err(e) = asked {
                     app.dispatch(Msg::Muted { at: Instant::now(), muted: Err(e) });
@@ -1686,7 +1717,8 @@ impl App {
         if let Some(t) = text {
             self.model.borrow_mut().notice = Some(t);
         }
-        crate::captions::set_mic_muted(waits || (stage.records() && muted.1));
+        let asked = self.st.borrow().mic_mute_asked;
+        crate::captions::set_muted(crate::captions::Mute::Recording, waits || asked || (stage.records() && muted.1));
     }
 
     /// The service was not at the start yet when the panic key's mute came: asked again in a moment.

@@ -19,6 +19,7 @@ pub mod replay;
 pub mod rpc;
 pub mod rtmp;
 pub mod scene;
+pub mod speech;
 pub mod stats;
 
 pub use recorder::{AudioChoice, RecordOptions, Recorder};

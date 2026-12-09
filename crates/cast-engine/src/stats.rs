@@ -140,9 +140,13 @@ pub struct Status {
     /// file and on the live, so the tracks keep their length).
     pub muted_desktop: bool,
     pub muted_mic: bool,
-    /// When this recording's microphone was muted: since, until (None: still), CLOCK_MONOTONIC ns, in order. What was said
-    /// then is in no file: the captions leave it out too.
-    pub mic_mutes: Vec<(u64, Option<u64>)>,
+    /// Since when this recording's microphone is muted (0: it is not), and when its last mute ended (0: never muted),
+    /// CLOCK_MONOTONIC ns: what is said meanwhile is nobody's to hear ([`crate::speech`]), the captions' neither.
+    pub mic_muted_since_ns: u64,
+    pub mic_back_ns: u64,
+    /// Since when (CLOCK_MONOTONIC ns) what is said may go out in captions on the picture and on the live; 0: nothing
+    /// may now (paused, muted, the microphone not captured).
+    pub speech_since_ns: u64,
     pub audio_packets: u64,
     pub audio_corrections: u64,
     pub encode_ms_avg: f64,

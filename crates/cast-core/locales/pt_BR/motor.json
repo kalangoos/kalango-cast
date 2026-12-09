@@ -313,5 +313,13 @@
   "Only Kalango Cast's own window can be allowed always; another program, for this session at most": "Só a própria janela do Kalango Cast pode ser permitida sempre; outro programa, no máximo nesta sessão",
   "it was started with options that put other code into it": "ele foi iniciado com opções que põem outro código nele",
   "only Kalango Cast's own window can be allowed always": "só a própria janela do Kalango Cast pode ser permitida sempre",
-  "on this system the program that started it may still change its memory (Yama ptrace_scope below 2), so it can be allowed only now": "neste sistema o programa que o iniciou ainda pode mudar a memória dele (Yama ptrace_scope abaixo de 2), então ele só pode ser permitido agora"
+  "on this system the program that started it may still change its memory (Yama ptrace_scope below 2), so it can be allowed only now": "neste sistema o programa que o iniciou ainda pode mudar a memória dele (Yama ptrace_scope abaixo de 2), então ele só pode ser permitido agora",
+  "A caption has at most {n} characters": "Uma legenda tem no máximo {n} caracteres",
+  "The live is behind: this caption was left out": "A transmissão está atrasada: esta legenda ficou de fora",
+  "This recording does not capture the microphone: what is said does not go out": "Esta gravação não capta o microfone: o que é dito não vai ao ar",
+  "The recording is paused: what is said does not go out": "A gravação está pausada: o que é dito não vai ao ar",
+  "Said before this stretch of the recording or before the live: it does not go out": "Dito antes deste trecho da gravação ou antes da transmissão: não vai ao ar",
+  "The microphone is muted: what is said does not go out": "O microfone está mudo: o que é dito não vai ao ar",
+  "The captions' picture is another picture now: nothing shows there": "A imagem das legendas agora é outra imagem: nada aparece ali",
+  "The captions in {name} do not say when they were said": "As legendas em {name} não dizem quando foram ditas"
 }

@@ -2,12 +2,13 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use cast_capture::{AudioCapture, AudioSink, AudioTarget, ScreenCast, StreamFormat, VideoCapture, VideoSink};
+use cast_core::clock::Spoken;
 use cast_core::i18n::n_;
 
 use crate::stats::lock;
@@ -128,8 +129,8 @@ pub struct RecordOptions {
 }
 
 /// What a recording has muted (`audio.mute`): the computer's sound and the microphone, read by the sound thread (an atomic
-/// each) and set by the service, also while the recording is still starting. It remembers when the microphone was muted:
-/// what is said then is heard by nobody, the captions (which listen to the microphone on their own) included.
+/// each) and set by the service, also while the recording is still starting. The microphone's is what closes the gate on
+/// what is said ([`crate::speech`]), which reads it here: the sound and the captions are never muted apart.
 #[derive(Clone, Default)]
 pub struct MuteSwitch(Arc<Mutes>);
 
@@ -145,12 +146,12 @@ impl std::fmt::Debug for MuteSwitch {
 struct Mutes {
     desktop: AtomicBool,
     mic: AtomicBool,
-    /// When the microphone was muted: since, until (CLOCK_MONOTONIC ns; None: still), in order.
-    mic_spans: Mutex<Vec<(u64, Option<u64>)>>,
+    /// Since when the microphone is muted (CLOCK_MONOTONIC ns; 0: it is not), and when its last mute ended (0: never).
+    mic_since: AtomicU64,
+    mic_back: AtomicU64,
+    /// What a mute of the microphone does besides ([`MuteSwitch::on_mic_muted`]); held while one is set (one at a time).
+    hush: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
-
-/// The stretches of a muted microphone remembered: past it the two oldest become one (muted between them too).
-const MAX_MUTE_SPANS: usize = 64;
 
 impl MuteSwitch {
     /// Mutes (`true`) or unmutes each sound (`None`: as it is): what is muted now (the computer's sound, the microphone).
@@ -159,25 +160,40 @@ impl MuteSwitch {
             self.0.desktop.store(on, Ordering::Release);
         }
         if let Some(on) = mic {
-            let mut spans = lock(&self.0.mic_spans);
-            if on != self.0.mic.load(Ordering::Acquire) {
-                // muted from before its first silent sample, until after its last one
-                if on {
-                    spans.push((monotonic_ns(), None));
-                    if spans.len() > MAX_MUTE_SPANS {
-                        let first = spans.remove(0);
-                        spans[0].0 = first.0;
-                    }
-                    self.0.mic.store(true, Ordering::Release);
-                } else {
-                    self.0.mic.store(false, Ordering::Release);
-                    if let Some(last) = spans.last_mut() {
-                        last.1 = Some(monotonic_ns());
-                    }
-                }
-            }
+            self.set_mic(on, monotonic_ns);
         }
         self.now()
+    }
+
+    /// Mutes or unmutes the microphone, the time from `now`. The gate closes before the first silent sample and opens after
+    /// the last one; muted, what was said goes off the air before this returns.
+    pub(crate) fn set_mic(&self, on: bool, now: impl Fn() -> u64) {
+        let hush = lock(&self.0.hush);
+        if on == self.is_muted(false) {
+            return;
+        }
+        if on {
+            self.0.mic_since.store(now().max(1), Ordering::Release);
+            self.0.mic.store(true, Ordering::Release);
+            if let Some(f) = hush.as_ref() {
+                f();
+            }
+        } else {
+            self.0.mic.store(false, Ordering::Release);
+            // (since when first: whoever sees it not muted any more sees since when)
+            self.0.mic_back.store(now().max(1), Ordering::Release);
+            self.0.mic_since.store(0, Ordering::Release);
+        }
+    }
+
+    /// `f` runs at each mute of the microphone, before it is answered (the recording's: what was said goes off the air),
+    /// and now if it is muted already.
+    pub(crate) fn on_mic_muted(&self, f: impl Fn() + Send + 'static) {
+        let mut hush = lock(&self.0.hush);
+        if self.is_muted(false) {
+            f();
+        }
+        *hush = Some(Box::new(f));
     }
 
     /// What is muted now: (the computer's sound, the microphone).
@@ -190,9 +206,14 @@ impl MuteSwitch {
         flag.load(Ordering::Acquire)
     }
 
-    /// When the microphone was muted: since, until (None: still), CLOCK_MONOTONIC ns, in order.
-    pub fn mic_spans(&self) -> Vec<(u64, Option<u64>)> {
-        lock(&self.0.mic_spans).clone()
+    /// Since when the microphone is muted (CLOCK_MONOTONIC ns; None: it is not).
+    pub fn mic_muted_since(&self) -> Option<u64> {
+        Some(self.0.mic_since.load(Ordering::Acquire)).filter(|t| *t > 0)
+    }
+
+    /// When the microphone's last mute ended (CLOCK_MONOTONIC ns; 0: never muted).
+    pub fn mic_back(&self) -> u64 {
+        self.0.mic_back.load(Ordering::Acquire)
     }
 }
 
@@ -642,6 +663,8 @@ struct LiveTap {
     recycle: SyncSender<Vec<u8>>,
     fps: u32,
     kbps: u32,
+    /// The media time the live began: a frame from before it (still being encoded then, the captions on it) is not its.
+    from_ns: u64,
 }
 
 impl LiveTap {
@@ -681,7 +704,7 @@ fn offer_live(
                     let _ = s.try_send(pcm);
                 }
             }
-            LiveIn::Header { .. } => {}
+            LiveIn::Header { .. } | LiveIn::Caption { .. } => {}
         }
     }
 }
@@ -860,6 +883,8 @@ pub struct View {
     format_counters: Vec<Arc<OutputCounters>>,
     /// The writer's queue, to hand it the live's tap (never waited on: [`hand_to_writer`]).
     live_mux: SyncSender<MuxMsg>,
+    /// What may go out of what is said (the captions on the picture and on the live).
+    speech: Arc<crate::speech::SpeechGate>,
 }
 
 /// Says how long a step of a recording's start took (to the daemon's log), when `KALANGO_CASTD_TIMING` is set: the start
@@ -1190,7 +1215,7 @@ impl Preview {
     ) -> Result<Preview, String> {
         let cursor = if cursor { cast_capture::screencast::CURSOR_EMBEDDED } else { 0 };
         let formats = formats | Format::Landscape.bit();
-        let capture = crate::scene::SceneCapture::start_formats(
+        let mut capture = crate::scene::SceneCapture::start_formats(
             scene.clone(),
             formats,
             dbus_address.map(str::to_string),
@@ -1201,6 +1226,8 @@ impl Preview {
             crate::scene::LostSources::default(),
             move |gl| Ok(Box::new(ScenePreview { gl, tap: PreviewTap::paced(shared), formats }) as Box<dyn crate::scene::SceneSink>),
         )?;
+        // only the person sees a preview: the captions' sample and what they hear, there
+        capture.set_speech(crate::scene::Speech::Here);
         Ok(Preview { video: Mutex::new(Some(VideoInput::Scene(Box::new(capture)))), stream: Mutex::new(None) })
     }
 
@@ -2313,7 +2340,7 @@ fn mux_thread(
                         counters.replay_ms.store((r.ring.held_s() * 1000.0) as u64, Ordering::Relaxed);
                     }
                 }
-                if let Some(t) = &live {
+                if let Some(t) = live.as_ref().filter(|t| pts_ns >= t.from_ns) {
                     // the live's copy, in its FLV form, from its own pool (never waits: a busy live loses the frame and
                     // waits for the next keyframe on its side)
                     let mut body = t.pool.get();
@@ -2754,6 +2781,7 @@ impl Recorder {
 
         let clock = MediaClock::starting_now();
         let pauses = watched_pauses();
+        let speech = Arc::new(crate::speech::SpeechGate::new(pauses.clone(), clock.origin_ns(), options.mutes.clone()));
         let counters = Arc::new(Counters::default());
         counters.started_ns.store(clock.origin_ns(), Ordering::Relaxed);
         let error = Arc::new(Mutex::new(None));
@@ -2891,6 +2919,7 @@ impl Recorder {
                     lost.clone(),
                     move |gl| Ok(Box::new(make_state(Some(gl))) as Box<dyn crate::scene::SceneSink>),
                 )?;
+                capture.set_speech(crate::scene::Speech::Gated(speech.clone()));
                 // the sources of every scene it may switch to are captured from now on, on the air or not: a switch
                 // never restarts one (like a studio's sources)
                 timing("start: scene's captures opened", t0);
@@ -2963,6 +2992,7 @@ impl Recorder {
         };
         let audio_tracks = if audio.is_some() { targets.len() as u32 } else { 0 };
         let captures = captures_of(&targets, audio.is_some());
+        speech.set_mic(captures.1);
         let capture = Arc::new(Capture {
             video: Mutex::new(Some(video)),
             audio: Mutex::new(audio),
@@ -2973,6 +3003,7 @@ impl Recorder {
             watch_lost(Arc::downgrade(&capture), lost.clone());
         }
         let view = Arc::new(View {
+            speech,
             audio_tracks,
             placeable,
             replay,
@@ -2997,6 +3028,15 @@ impl Recorder {
             format_counters,
             live_mux: mux_tx.clone(),
         });
+        // muted (the panic key too; also while this was still starting): what was said goes off the air
+        {
+            let muted = Arc::downgrade(&view);
+            view.options.mutes.on_mic_muted(move || {
+                if let Some(view) = muted.upgrade() {
+                    view.hush();
+                }
+            });
+        }
         Ok(Recorder { view, released, output: ours.and_then(|f| f.try_clone().ok()), mux_tx, mux: Some(mux), replacement })
     }
 
@@ -3053,6 +3093,7 @@ impl Recorder {
 
     /// Stops capturing (and the live), writes the last fragment and the index; returns what the file holds.
     pub fn stop(mut self) -> Result<(Summary, Status), String> {
+        self.view.speech.close();
         self.view.capture.halt();
         // the picture on screen when it stopped lasts until then (a still screen at the end; paused: until the pause)
         let v = &self.view;
@@ -3092,6 +3133,22 @@ impl View {
         if self.options.codec != VideoCodec::H264 {
             return Err(tr("The live needs a recording in H.264").into());
         }
+        if lock(&self.live).is_some() {
+            return Err(tr("The live is already on").into());
+        }
+        // what was said until now is not for the live: the captions on the picture go before its first frame (without the
+        // live's lock: a hush takes it inside the gate's)
+        self.speech.set_live_since(Some(monotonic_ns()));
+        self.speech.hush(|| ());
+        let began = self.begin_live(dests);
+        if began.is_err() {
+            self.speech.set_live_since(None);
+        }
+        began
+    }
+
+    /// [`View::live_start`], the captions out of the way.
+    fn begin_live(&self, dests: Vec<crate::live::Destination>) -> Result<(), String> {
         let mut slot = lock(&self.live);
         if slot.is_some() {
             return Err(tr("The live is already on").into());
@@ -3100,7 +3157,14 @@ impl View {
         let (sound_pool, recycle_sound) = Pool::new(FRAME_SAMPLES * 2);
         let live = crate::live::Live::start(dests, self.audio_tracks as usize, recycle_video.clone(), recycle_sound.clone())?;
         *lock(&self.live_sound) = Some(LiveSoundTap { tx: live.tap(), pool: sound_pool, recycle: recycle_sound });
-        let tap = LiveTap { tx: live.tap(), pool: video_pool, recycle: recycle_video, fps: self.options.fps, kbps: self.options.bitrate_kbps };
+        let tap = LiveTap {
+            tx: live.tap(),
+            pool: video_pool,
+            recycle: recycle_video,
+            fps: self.options.fps,
+            kbps: self.options.bitrate_kbps,
+            from_ns: self.pauses.media_now(&self.clock).max(0) as u64,
+        };
         // never a wait on the writer here: a writer that is behind says try again
         if let Err(e) = hand_to_writer(&self.live_mux, MuxMsg::Live(Some(tap))) {
             *lock(&self.live_sound) = None;
@@ -3113,11 +3177,33 @@ impl View {
 
     /// Ends the live (the recording goes on); what each destination did.
     pub fn live_stop(&self) -> Result<Vec<crate::live::DestStatus>, String> {
-        end_live(&self.live, &self.live_sound, &self.live_mux).ok_or_else(|| tr("The live is not on").to_string())
+        let ended = end_live(&self.live, &self.live_sound, &self.live_mux).ok_or_else(|| tr("The live is not on").to_string())?;
+        self.speech.set_live_since(None);
+        Ok(ended)
     }
 
     pub fn live_status(&self) -> Vec<crate::live::DestStatus> {
         lock(&self.live).as_ref().map(|l| l.status()).unwrap_or_default()
+    }
+
+    /// A caption for the live's captions track (CEA-608 in the video), said then, at the bottom of the picture or at its
+    /// top: only what may go out ([`crate::speech`]).
+    pub fn live_caption(&self, text: &str, top: bool, spoken: Spoken) -> Result<(), String> {
+        // (the gate, then the live: the same order as a hush)
+        self.speech.air(spoken, || match lock(&self.live).as_ref() {
+            Some(live) if live.caption(text, top) => Ok(()),
+            Some(_) => Err(tr("The live is behind: this caption was left out").to_string()),
+            None => Err(tr("The live is not on").to_string()),
+        })?
+    }
+
+    /// Takes what was said off the air: the captions on the picture and on the live's track (the gate closed).
+    fn hush(&self) {
+        self.speech.hush(|| {
+            if let Some(live) = lock(&self.live).as_ref() {
+                live.hush();
+            }
+        });
     }
 
     /// Captures again the sources the recording lost that are back now ([`crate::scene::SceneCapture::relink`]): what
@@ -3137,7 +3223,8 @@ impl View {
     }
 
     /// The picture at `path` a layer on the air shows changed: shown anew (see
-    /// [`crate::scene::SceneCapture::refresh_picture`]). 0 when this recording shows no such picture.
+    /// [`crate::scene::SceneCapture::refresh_picture`]). 0 when this recording shows no such picture. The captions' only as
+    /// far as its words may go out ([`crate::speech`]).
     pub fn refresh_picture(&self, path: &Path) -> Result<usize, String> {
         match lock(&self.capture.video).as_ref() {
             Some(VideoInput::Scene(s)) => s.refresh_picture(path),
@@ -3147,6 +3234,7 @@ impl View {
 
     pub fn pause(&self) -> Result<(), String> {
         if self.pauses.pause(monotonic_ns()) {
+            self.hush();
             Ok(())
         } else {
             Err(tr("The recording is already paused").into())
@@ -3162,9 +3250,9 @@ impl View {
     }
 
     /// Mutes or unmutes the computer's sound and the microphone (`None` leaves it as it is): silence goes in their place
-    /// from now on, in the file, its ISO tracks, the replay buffer and the live; what is said to a muted microphone is
-    /// not captioned either ([`Status::mic_mutes`]), so a recording with no microphone track mutes it too. What is muted
-    /// now (the computer's sound, the microphone).
+    /// from now on, in the file, its ISO tracks, the replay buffer and the live. What is said to a muted microphone never
+    /// goes out either, and what shows of what was said goes at once ([`crate::speech`]: the gate reads this very switch).
+    /// What is muted now (the computer's sound, the microphone).
     pub fn set_muted(&self, desktop: Option<bool>, mic: Option<bool>) -> (bool, bool) {
         self.options.mutes.set(desktop, mic)
     }
@@ -3253,7 +3341,8 @@ impl View {
             captures_mic: self.captures.1,
             muted_desktop: self.options.mutes.now().0,
             muted_mic: self.options.mutes.now().1,
-            mic_mutes: self.options.mutes.mic_spans(),
+            mic_muted_since_ns: self.options.mutes.mic_muted_since().unwrap_or(0),
+            mic_back_ns: self.options.mutes.mic_back(),
             audio_packets: c.audio_packets.load(Ordering::Relaxed),
             audio_corrections: c.audio_corrections.load(Ordering::Relaxed),
             encode_ms_avg: c.encode_ns_sum.load(Ordering::Relaxed) as f64 / frames.max(1) as f64 / 1e6,
@@ -3271,6 +3360,7 @@ impl View {
             origin_ns: started,
             markers: self.markers.list(),
             paused: self.pauses.is_paused(),
+            speech_since_ns: self.speech.since().unwrap_or(0),
             running_since_ns: self.pauses.running_since(started).unwrap_or(0),
             stretch_since_ns: self.pauses.stretch(started).0,
             paused_since_ns: self.pauses.stretch(started).1,
@@ -5593,7 +5683,7 @@ mod tests {
         let (live_tx, live_rx) = mpsc::sync_channel(64);
         let tap = |tx| {
             let (pool, recycle) = Pool::new(1 << 10);
-            LiveTap { tx, pool, recycle, fps: 30, kbps: 6000 }
+            LiveTap { tx, pool, recycle, fps: 30, kbps: 6000, from_ns: 0 }
         };
         tx.send(MuxMsg::Live(Some(tap(live_tx)))).unwrap();
         tx.send(MuxMsg::Start(track())).unwrap();
@@ -5636,7 +5726,7 @@ mod tests {
         let (live_tx, live_rx) = mpsc::sync_channel(2);
         let (pool, recycle) = Pool::new(1 << 10);
         recycle.try_send(Vec::with_capacity(777_777)).unwrap();
-        tx.send(MuxMsg::Live(Some(LiveTap { tx: live_tx, pool, recycle, fps: 30, kbps: 6000 }))).unwrap();
+        tx.send(MuxMsg::Live(Some(LiveTap { tx: live_tx, pool, recycle, fps: 30, kbps: 6000, from_ns: 0 }))).unwrap();
         tx.send(MuxMsg::Start(track())).unwrap();
         for i in 0..60 {
             tx.send(video(i * 33, i % 30 == 0)).unwrap();
@@ -5759,32 +5849,33 @@ mod tests {
         assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole / 2, whole], 2), "the sound comes back, nothing muted with it");
     }
 
-    /// When the microphone was muted is remembered, each time it was (asked twice, once); a long list keeps its newest
-    /// stretches, and never forgets a muted moment.
+    /// The switch says since when the microphone is muted and when its last mute ended (the gate reads it), each mute takes
+    /// what was said off the air once, before it is answered; the computer's sound is not the microphone; one muted while
+    /// its recording was still starting does so as it starts.
     #[test]
-    fn the_switch_remembers_when_the_microphone_was_muted() {
+    fn a_mute_of_the_microphone_takes_what_was_said_off_the_air() {
         let m = MuteSwitch::default();
-        assert!(m.mic_spans().is_empty());
-        m.set(Some(true), None);
-        assert!(m.mic_spans().is_empty(), "the computer's sound is not the microphone");
-        let t0 = monotonic_ns();
+        let hushed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hushed.clone();
         m.set(None, Some(true));
+        // (seen from the hush: the gate is closed already)
+        let seen = m.clone();
+        m.on_mic_muted(move || {
+            assert!(seen.mic_muted_since().is_some());
+            h.fetch_add(1, Ordering::SeqCst);
+        });
+        let hushed = move || hushed.load(Ordering::SeqCst);
+        assert_eq!((hushed(), m.mic_back()), (1, 0), "muted before it started");
+        let since = m.mic_muted_since().unwrap();
         m.set(None, Some(true));
-        let t1 = monotonic_ns();
-        let spans = m.mic_spans();
-        assert!(matches!(spans[..], [(since, None)] if since >= t0 && since <= t1), "{spans:?}");
-        m.set(None, Some(false));
-        m.set(None, Some(false));
-        let spans = m.mic_spans();
-        assert!(matches!(spans[..], [(since, Some(until))] if since <= until && until <= monotonic_ns()), "{spans:?}");
-        for _ in 0..MAX_MUTE_SPANS + 5 {
-            m.set(None, Some(true));
-            m.set(None, Some(false));
-        }
-        let many = m.mic_spans();
-        assert_eq!(many.len(), MAX_MUTE_SPANS);
-        assert_eq!(many[0].0, spans[0].0, "muted since the first time, as far as the list says");
-        assert!(many.windows(2).all(|w| w[0].1.is_some_and(|u| u <= w[1].0)));
+        assert_eq!((hushed(), m.mic_muted_since()), (1, Some(since)), "asked twice, muted once");
+        m.set(Some(true), Some(false));
+        assert!(m.mic_muted_since().is_none() && m.mic_back() >= since);
+        m.set(Some(false), None);
+        assert_eq!((hushed(), m.mic_muted_since()), (1, None), "the computer's sound is not the microphone");
+        m.set(None, Some(true));
+        assert_eq!(hushed(), 2);
+        assert!(m.mic_muted_since().unwrap() >= m.mic_back());
     }
 
     /// What the live has no room for goes back to its pool (no allocation per frame under congestion).

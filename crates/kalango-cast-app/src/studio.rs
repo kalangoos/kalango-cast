@@ -1666,7 +1666,7 @@ pub fn build_widgets(application: &gtk::Application) -> Widgets {
             stack.add_named(&page_scroll(&page), Some(s.key()));
             scene_editor = Some(ed);
         } else if s == Section::Captions {
-            stack.add_named(&page_scroll(&crate::captions::page()), Some(s.key()));
+            stack.add_named(&page_scroll(&crate::captions::page(&mic_switch)), Some(s.key()));
         } else if s == Section::Broadcast {
             let (page, live) = crate::broadcast::page(live_ask_tx.clone());
             stack.add_named(&page_scroll(&page), Some(s.key()));

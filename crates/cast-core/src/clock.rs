@@ -151,6 +151,13 @@ impl AudioTimeline {
     }
 }
 
+/// When something was said: from its first sound to its last (CLOCK_MONOTONIC ns, as the captures stamp them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Spoken {
+    pub from_ns: u64,
+    pub to_ns: u64,
+}
+
 /// The pauses of a recording. Media taken during a pause is left out, and the media time after a pause has the paused
 /// time taken off, so the file plays on with no gap. Shared by the capture threads (a short lock per frame or packet).
 #[derive(Debug, Default)]

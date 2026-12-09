@@ -12,6 +12,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use cast_core::clock::Spoken;
 use cast_core::{tr, trf};
 use gtk::prelude::*;
 use gtk::{cairo, gdk};
@@ -40,6 +41,11 @@ pub fn write_kci(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::
     if rgba.len() != width as usize * height as usize * 4 {
         return Err(std::io::Error::other("wrong length"));
     }
+    write_picture(path, &cast_core::picture::encode(width, height, &[]), rgba)
+}
+
+/// A picture's file: its header and its pixels, private and put in place whole.
+fn write_picture(path: &Path, header: &[u8], rgba: &[u8]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
         let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
@@ -47,9 +53,7 @@ pub fn write_kci(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
-    f.write_all(b"KCI1")?;
-    f.write_all(&width.to_le_bytes())?;
-    f.write_all(&height.to_le_bytes())?;
+    f.write_all(header)?;
     f.write_all(rgba)?;
     f.sync_all()?;
     std::fs::rename(tmp, path)
@@ -337,9 +341,13 @@ pub fn caption_metrics(height: f64, size: f64) -> (f64, usize) {
 }
 
 /// The captions as the engine shows them in a layer's place: `lines` (already wrapped, none: nothing) at `size` px,
-/// centred at the bottom of a `width` × `height` picture, white (Inter Medium) on the design's dark band (#0b0c10) or
-/// outlined; the rest transparent. RGBA, straight alpha.
+/// centred in a `width` × `height` picture, white (Inter Medium) on the design's dark band (#0b0c10) or outlined, at
+/// its bottom (at its top: [`CaptionStyle::Top`]); word by word, the last word on the design's accent (#a5a1e2, the
+/// newest one said); the rest transparent. RGBA, straight alpha.
+///
+/// [`CaptionStyle::Top`]: crate::scenes::CaptionStyle::Top
 pub fn draw_captions(lines: &[String], width: u32, height: u32, size: f64, style: crate::scenes::CaptionStyle) -> Result<Vec<u8>, cairo::Error> {
+    use crate::scenes::CaptionStyle;
     let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)?;
     if !lines.is_empty() {
         let cr = cairo::Context::new(&surface)?;
@@ -350,12 +358,33 @@ pub fn draw_captions(lines: &[String], width: u32, height: u32, size: f64, style
         let widths: Vec<f64> = lines.iter().map(|l| cr.text_extents(l).map(|e| e.x_advance()).unwrap_or(0.0)).collect();
         let wide = widths.iter().copied().fold(0.0, f64::max);
         let block_h = lines.len() as f64 * line_h + 2.0 * pad_v;
-        let top = (fh - block_h).max(0.0);
+        // the block at the bottom of the place, or at its top
+        let (top, bottom) = if style == CaptionStyle::Top { (0.0, block_h.min(fh)) } else { ((fh - block_h).max(0.0), fh) };
         let band_w = (wide + 2.0 * pad_h).min(fw);
-        if style == crate::scenes::CaptionStyle::Band {
-            cr.rectangle(((fw - band_w) / 2.0).round(), top.round(), band_w.round(), (fh - top).round());
+        if style != CaptionStyle::Outline {
+            cr.rectangle(((fw - band_w) / 2.0).round(), top.round(), band_w.round(), (bottom - top).round());
             cr.set_source_rgb(0.043, 0.047, 0.063);
             cr.fill()?;
+        }
+        // word by word: the newest word (the last one shown) on the accent, as the design's sample marks it
+        if style == CaptionStyle::WordByWord {
+            if let (Some(last), Some(w)) = (lines.last(), widths.last()) {
+                let word = last.rsplit(' ').next().unwrap_or(last);
+                let before = &last[..last.len() - word.len()];
+                let x0 = ((fw - w) / 2.0).max(0.0) + cr.text_extents(before).map(|e| e.x_advance()).unwrap_or(0.0);
+                let ww = cr.text_extents(word).map(|e| e.x_advance()).unwrap_or(0.0);
+                let y0 = top + pad_v + (lines.len() - 1) as f64 * line_h;
+                let r = 0.12 * size;
+                let (x, y, w, h) = (x0 - 0.2 * size, y0 + 0.04 * size, ww + 0.4 * size, line_h - 0.08 * size);
+                cr.new_sub_path();
+                cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+                cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+                cr.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+                cr.arc(x + r, y + r, r, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+                cr.close_path();
+                cr.set_source_rgb(0.647, 0.631, 0.886);
+                cr.fill()?;
+            }
         }
         // each line centred, its baseline where the font's ascent puts it in its line
         let ascent = cr.font_extents().map(|e| e.ascent()).unwrap_or(size * 0.9);
@@ -373,6 +402,14 @@ pub fn draw_captions(lines: &[String], width: u32, height: u32, size: f64, style
                 cr.stroke_preserve()?;
                 cr.set_source_rgb(1.0, 1.0, 1.0);
                 cr.fill()?;
+            } else if style == CaptionStyle::WordByWord && k + 1 == lines.len() {
+                // the newest word dark on its accent
+                let word = l.rsplit(' ').next().unwrap_or(l);
+                let before = &l[..l.len() - word.len()];
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.show_text(before)?;
+                cr.set_source_rgb(0.110, 0.114, 0.141);
+                cr.show_text(word)?;
             } else {
                 cr.set_source_rgb(1.0, 1.0, 1.0);
                 cr.show_text(l)?;
@@ -387,10 +424,18 @@ pub fn draw_captions(lines: &[String], width: u32, height: u32, size: f64, style
 
 /// The captions `text` (None: nothing) drawn for a `width` × `height` picture at `size` px in `style` and written where
 /// the engine reads it, `path` (privately, put in place whole).
-pub fn write_captions(path: &Path, text: Option<&str>, width: u32, height: u32, size: f64, style: crate::scenes::CaptionStyle) -> Result<(), String> {
+/// With the words goes when they were said, in the same file (what may go out is told by it).
+pub fn write_captions(
+    path: &Path,
+    words: Option<(&str, Spoken)>,
+    width: u32,
+    height: u32,
+    size: f64,
+    style: crate::scenes::CaptionStyle,
+) -> Result<(), String> {
     let (font, max_lines) = caption_metrics(f64::from(height), size);
-    let lines = match text {
-        Some(t) => {
+    let lines = match words {
+        Some((t, _)) => {
             let measure =
                 cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).and_then(|s| cairo::Context::new(&s)).map_err(|e| e.to_string())?;
             measure.select_font_face("Inter Medium", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
@@ -401,7 +446,8 @@ pub fn write_captions(path: &Path, text: Option<&str>, width: u32, height: u32, 
         None => Vec::new(),
     };
     let rgba = draw_captions(&lines, width, height, font, style).map_err(|e| e.to_string())?;
-    write_kci(path, width, height, &rgba).map_err(|e| e.to_string())
+    let spoken = words.filter(|_| !lines.is_empty()).map(|(_, spoken)| spoken);
+    write_picture(path, &cast_core::picture::captions_header(width, height, spoken), &rgba).map_err(|e| e.to_string())
 }
 
 /// Cairo's pixels (premultiplied, native-endian ARGB) as RGBA with straight alpha.
@@ -555,6 +601,25 @@ mod tests {
         assert!(draw_captions(&[], w, h, 36.0, crate::scenes::CaptionStyle::Band).unwrap().chunks(4).all(|p| p[3] == 0));
         let outlined = draw_captions(&lines, w, h, 36.0, crate::scenes::CaptionStyle::Outline).unwrap();
         assert_eq!(outlined[((175 * w + 400) * 4 + 3) as usize], 0, "no band under an outline");
+    }
+
+    /// At the top: the band at the top of the place, clear under it. Word by word: the band, and the newest word (the
+    /// last one) on the accent with dark letters; the words before it white.
+    #[test]
+    fn captions_at_the_top_and_word_by_word() {
+        let (w, h) = (800u32, 180u32);
+        let lines = vec!["e o borrow checker".to_string()];
+        let top = draw_captions(&lines, w, h, 36.0, crate::scenes::CaptionStyle::Top).unwrap();
+        let at = |rgba: &[u8], x: u32, y: u32| [0, 1, 2, 3].map(|k| rgba[((y * w + x) * 4 + k) as usize]);
+        assert_eq!(at(&top, 400, 4), [11, 12, 16, 255], "the band at the top");
+        assert_eq!(at(&top, 400, 175)[3], 0, "clear at the bottom");
+        let words = draw_captions(&lines, w, h, 36.0, crate::scenes::CaptionStyle::WordByWord).unwrap();
+        assert_eq!(at(&words, 400, 175), [11, 12, 16, 255], "on the band, at the bottom");
+        let accent = (0..w).filter(|x| (120..178).any(|y| at(&words, *x, y) == [165, 161, 226, 255])).collect::<Vec<_>>();
+        let (first, last) = (*accent.first().expect("the accent"), *accent.last().unwrap());
+        assert!(first > 400 && last < 640, "the accent is on the last word, right of the middle: {first}..{last}");
+        let white_left = (0..first).any(|x| (120..178).any(|y| at(&words, x, y)[..3] == [255, 255, 255]));
+        assert!(white_left, "the words before it are white");
     }
 
     #[test]

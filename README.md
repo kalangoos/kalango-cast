@@ -575,12 +575,14 @@ disco; e, sem gravação, `last`: o que a última gravação parada cobriu), `re
 gravado) e `record.unmark` (`at_s`, `label`), os dois com `path` e `origin_ns` opcionais que recusam a marca feita para
 outra gravação, `record.replay` (salva os últimos `replay_s` segundos como um clipe), a transmissão: `live.start`
 (`destinations`: lista de `{name, url, key}`), `live.stop` e `live.status` (`live`: o estado de cada destino; `ended`:
-por que o serviço encerrou a última), as cenas: `scene.switch` (`index`, `transition`) e `scene.relink` (só a janela
-registrada, sob `ask`), `audio.mute` (`desktop` e/ou `mic`: silêncio no lugar do som do computador e/ou do microfone, no
-arquivo e na live, ou o som de volta: a tecla de pânico; vale para uma gravação que ainda está começando, desde a primeira
-amostra, e `record.start` aceita o mesmo em `muted`; o que se diz com o microfone mudo também não vira legenda:
-`mic_mutes` no estado; só a janela registrada, sob `ask`), `scene.picture` (uma imagem
-da cena mudou: as legendas), `preview.start`/`preview.status`/
+por que o serviço encerrou a última), `live.caption` (`text`, `top`, `spoken`: uma legenda na faixa de legendas da
+transmissão, CEA-608 no vídeo; só a janela, com o segredo, e só o que foi dito — `from_ns` a `to_ns` — com a gravação
+correndo sem pausa, o microfone captado e sem mudo e a transmissão já no ar), as cenas: `scene.switch` (`index`,
+`transition`) e `scene.relink` (só a janela registrada, sob `ask`), `audio.mute` (`desktop` e/ou `mic`: silêncio no lugar
+do som do computador e/ou do microfone, no arquivo e na live, ou o som de volta: a tecla de pânico; vale para uma gravação
+que ainda está começando, desde a primeira amostra, e `record.start` aceita o mesmo em `muted`; o que se diz com o
+microfone mudo também não vira legenda, e a que estava na imagem some na hora: `mic_muted_since_ns` e `mic_back_ns` no
+estado; só a janela registrada, sob `ask`), `scene.picture` (uma imagem da cena mudou: as legendas), `preview.start`/`preview.status`/
 `preview.stop`/`preview.open` (a imagem ao vivo antes de gravar, só para a janela, aprovada como uma gravação), e o
 consentimento: `consent.approve` (`token`, e `scope`: `once`,
 `session` ou `always`, como `facts.scopes` diz) e `consent.deny` (`token`), `consent.grants` e `consent.revoke` (`key`),

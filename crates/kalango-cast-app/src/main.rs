@@ -39,6 +39,7 @@ mod recovery;
 mod scene_editor;
 mod scenes;
 mod settings;
+mod speakers;
 mod studio;
 mod style;
 mod ui;
