@@ -204,6 +204,8 @@ struct UiState {
     panic: crate::panic_key::PanicKey,
     panic_said: Option<String>,
     mute_again: bool,
+    /// What the banner says in the Streaming page's place (going live by its key, from another page).
+    live_said: Option<String>,
     /// How many recordings this window has started: which one runs (what was approved in one is never done in another).
     recording_no: u64,
     /// The scenes' names as the recording started with them, in the order of `scene_index`.
@@ -436,6 +438,7 @@ fn build(application: &gtk::Application) {
             panic: Default::default(),
             panic_said: None,
             mute_again: false,
+            live_said: None,
             recording_no: 0,
             scene_names: Vec::new(),
             scene_index: Vec::new(),
@@ -1554,10 +1557,15 @@ impl App {
             let text = l.label();
             let on_its_page = app.w.window.child().and_then(|c| find_stack(&c)).and_then(|s| s.visible_child_name())
                 == Some(crate::studio::Section::Broadcast.key().into());
+            let said = app.st.borrow_mut().live_said.take();
             if !text.is_empty() && !on_its_page {
                 app.model.borrow_mut().notice = Some(text.to_string());
-                app.render();
+                app.st.borrow_mut().live_said = Some(text.to_string());
+            } else if said.is_some() && app.model.borrow().notice == said {
+                // it has nothing more to say (the live ended): "on the air" does not stay in the banner
+                app.model.borrow_mut().notice = None;
             }
+            app.render();
         });
         // studio mode off: a scene picked while recording goes on the air at once (none waits in the Preview)
         let app = Rc::downgrade(self);
@@ -1584,7 +1592,7 @@ impl App {
                 let sent = self.link.mute(Some(true), Some(true));
                 self.st.borrow_mut().panic.hold(sent);
             }
-            Stage::Recording => self.panic_recording(),
+            Stage::Other | Stage::Own => self.panic_recording(),
         }
         self.follow_panic();
         self.render();
@@ -1617,6 +1625,7 @@ impl App {
     fn panic_recording(self: &Rc<Self>) {
         let profile = self.model.borrow().profile;
         let safe = crate::settings::prefs().safe_scene_of(profile).map(str::to_string);
+        let own = self.model.borrow().panic_stage() == Stage::Own;
         // the scenes as the recording started with them
         let (scene, on_air) = {
             let (m, st) = (self.model.borrow(), self.st.borrow());
@@ -1637,7 +1646,7 @@ impl App {
         let muted = self.link.mute(Some(true), Some(true));
         {
             let mut st = self.st.borrow_mut();
-            st.panic.ask(switched, muted);
+            st.panic.ask(own, switched, muted);
             if already {
                 st.panic.scene_answered(&Ok(()));
             }
@@ -1655,7 +1664,7 @@ impl App {
         };
         let next = {
             let mut st = self.st.borrow_mut();
-            if stage == Stage::Recording && muted == (true, true) {
+            if stage.records() && muted == (true, true) {
                 st.panic.sound_answered(&Ok(muted));
             }
             st.panic.next(stage)
@@ -1677,7 +1686,7 @@ impl App {
         if let Some(t) = text {
             self.model.borrow_mut().notice = Some(t);
         }
-        crate::captions::set_mic_muted(waits || (stage == Stage::Recording && muted.1));
+        crate::captions::set_mic_muted(waits || (stage.records() && muted.1));
     }
 
     /// The service was not at the start yet when the panic key's mute came: asked again in a moment.

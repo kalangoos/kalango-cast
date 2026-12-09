@@ -69,8 +69,16 @@ pub enum Stage {
     Nothing,
     /// This window's start is under way, or waits for the person's permission.
     Starting,
-    /// A recording, this window's or another program's.
-    Recording,
+    /// A recording the service says runs, not (or not yet) known to be this window's: it has no scenes of this window's.
+    Other,
+    /// This window's recording.
+    Own,
+}
+
+impl Stage {
+    pub fn records(self) -> bool {
+        matches!(self, Stage::Other | Stage::Own)
+    }
 }
 
 /// The safe scene of a recording that runs: (its place in the collection, its place in the recording), or why it cannot go
@@ -103,8 +111,8 @@ enum Step {
 enum Press {
     /// Pressed while a recording was starting: until it runs, or does not. `sound`: the mute of the one starting.
     Held { sound: Step },
-    /// Asked of the recording that runs: the safe scene (its name) and the mute.
-    Asked { scene_name: String, scene: Step, sound: Step },
+    /// Asked of the recording that runs (known as this window's, or not): the safe scene (its name) and the mute.
+    Asked { own: bool, scene_name: String, scene: Step, sound: Step },
 }
 
 /// What is to be done now with a press that was held.
@@ -130,13 +138,14 @@ impl PanicKey {
         self.press = Some(Press::Held { sound: sent.map_or_else(Step::Not, |()| Step::Asked) });
     }
 
-    /// Asked of a recording that runs: the safe scene (its name), or why not, and the mute, sent or why not.
-    pub fn ask(&mut self, scene: Result<String, String>, mute: Result<(), String>) {
+    /// Asked of a recording that runs, this window's `own` or not known as such: the safe scene (its name), or why not, and
+    /// the mute, sent or why not.
+    pub fn ask(&mut self, own: bool, scene: Result<String, String>, mute: Result<(), String>) {
         let (scene_name, scene) = match scene {
             Ok(name) => (name, Step::Asked),
             Err(why) => (String::new(), Step::Not(why)),
         };
-        self.press = Some(Press::Asked { scene_name, scene, sound: mute.map_or_else(Step::Not, |()| Step::Asked) });
+        self.press = Some(Press::Asked { own, scene_name, scene, sound: mute.map_or_else(Step::Not, |()| Step::Asked) });
     }
 
     /// Held until a recording that is starting runs.
@@ -173,7 +182,9 @@ impl PanicKey {
     /// What to do now that `stage` is what records; a press whose recording is over is forgotten.
     pub fn next(&mut self, stage: Stage) -> Option<Next> {
         match (&self.press, stage) {
-            (Some(Press::Held { .. }), Stage::Recording) => Some(Next::Ask),
+            (Some(Press::Held { .. }), Stage::Own | Stage::Other) => Some(Next::Ask),
+            // the service said a recording ran before it answered this window that it was its own: its scene is asked now
+            (Some(Press::Asked { own: false, .. }), Stage::Own) => Some(Next::Ask),
             (Some(Press::Held { .. }), Stage::Nothing) => {
                 self.press = None;
                 Some(Next::Prepare)
@@ -209,7 +220,7 @@ impl PanicKey {
                 };
                 format!("{held} · {sound}")
             }
-            Press::Asked { scene_name, scene, sound } => {
+            Press::Asked { scene_name, scene, sound, .. } => {
                 let name = || [("name", scene_name.clone())];
                 let scene = match scene {
                     Step::Asked => trf("Panic: putting “{name}” on the air…", &name()),
@@ -252,7 +263,7 @@ mod tests {
     fn it_says_muted_only_when_it_is() {
         let mut p = PanicKey::default();
         assert_eq!((p.text(), p.waits_for_silence()), (None, false));
-        p.ask(Ok("Intervalo".into()), Ok(()));
+        p.ask(true, Ok("Intervalo".into()), Ok(()));
         assert!(!says(&p, MUTED) && p.waits_for_silence(), "{:?}", p.text());
         assert!(!p.text().unwrap().contains(&trf("Panic: “{name}” is on the air", &[("name", "Intervalo".into())])));
         // the Mixer's own answer (one sound) is not it
@@ -267,18 +278,18 @@ mod tests {
         p.sound_answered(&Err("x".into()));
         assert!(says(&p, MUTED) && !p.text().unwrap().contains("(x)"));
         // refused, and not even sent
-        p.ask(Err("no scene".into()), Ok(()));
+        p.ask(true, Err("no scene".into()), Ok(()));
         p.sound_answered(&Err("old service".into()));
         let t = p.text().unwrap();
         assert!(!t.contains(tr(MUTED)) && t.contains("old service") && t.contains("no scene"), "{t}");
         assert!(!p.waits_for_silence(), "nobody is muting it: the captions are not held back for ever");
-        p.ask(Ok("Intervalo".into()), Err("not connected".into()));
+        p.ask(true, Ok("Intervalo".into()), Err("not connected".into()));
         assert!(!says(&p, MUTED) && p.text().unwrap().contains("not connected"));
         // muted after all (the key pressed again, the Mixer): said
         p.sound_answered(&Ok((true, true)));
         assert!(says(&p, MUTED));
         // the recording is over: nothing more to say
-        assert_eq!(p.next(Stage::Recording), None);
+        assert_eq!(p.next(Stage::Own), None);
         assert_eq!(p.next(Stage::Nothing), None);
         assert_eq!(p.text(), None);
     }
@@ -301,10 +312,19 @@ mod tests {
         assert!(p.waits_for_silence(), "until the recording itself says so");
         assert_eq!(p.next(Stage::Starting), None);
         // it runs: the scene and the mute asked of it, whatever was said before
-        assert_eq!(p.next(Stage::Recording), Some(Next::Ask));
+        assert_eq!(p.next(Stage::Own), Some(Next::Ask));
         assert!(p.is_held(), "until they are");
-        p.ask(Ok("Intervalo".into()), Ok(()));
-        assert_eq!(p.next(Stage::Recording), None);
+        p.ask(true, Ok("Intervalo".into()), Ok(()));
+        assert_eq!(p.next(Stage::Own), None);
+        // the service's word that something records comes before its answer that it is this window's: muted at once, and
+        // the scene asked as soon as it is known to be its own (once)
+        p.hold(Ok(()));
+        assert_eq!(p.next(Stage::Other), Some(Next::Ask));
+        p.ask(false, Err("no scenes".into()), Ok(()));
+        assert_eq!(p.next(Stage::Other), None);
+        assert_eq!(p.next(Stage::Own), Some(Next::Ask));
+        p.ask(true, Ok("Intervalo".into()), Ok(()));
+        assert_eq!(p.next(Stage::Own), None);
         // it never ran (denied, failed, cancelled)
         let mut p = PanicKey::default();
         p.hold(Err("not connected".into()));

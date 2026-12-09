@@ -889,9 +889,11 @@ impl Model {
     pub fn panic_stage(&self) -> crate::panic_key::Stage {
         use crate::panic_key::Stage;
         match self.phase {
-            Phase::Recording | Phase::Stopping => Stage::Recording,
-            _ if self.service_recording.is_some() || self.capture_now.is_some() => Stage::Recording,
-            Phase::Starting | Phase::AwaitingConsent => Stage::Starting,
+            Phase::Recording | Phase::Stopping => Stage::Own,
+            // (the service says a recording started before it answers the start: it is most likely this one)
+            Phase::Starting => Stage::Starting,
+            _ if self.service_recording.is_some() || self.capture_now.is_some() => Stage::Other,
+            Phase::AwaitingConsent => Stage::Starting,
             Phase::Idle | Phase::Error(_) => Stage::Nothing,
         }
     }
@@ -3590,8 +3592,8 @@ mod tests {
         for (phase, stage) in [
             (Phase::Starting, Stage::Starting),
             (Phase::AwaitingConsent, Stage::Starting),
-            (Phase::Recording, Stage::Recording),
-            (Phase::Stopping, Stage::Recording),
+            (Phase::Recording, Stage::Own),
+            (Phase::Stopping, Stage::Own),
             (Phase::Error("x".into()), Stage::Nothing),
         ] {
             m.phase = phase;
@@ -3599,12 +3601,15 @@ mod tests {
         }
         m.phase = Phase::Idle;
         m.service_recording = Some(("/v/another.mp4".into(), Instant::now()));
-        assert_eq!(m.panic_stage(), Stage::Recording, "another program's");
+        assert_eq!(m.panic_stage(), Stage::Other, "another program's");
         m.phase = Phase::AwaitingConsent;
-        assert_eq!(m.panic_stage(), Stage::Recording, "another program's, while ours waits");
-        m.service_recording = None;
-        m.capture_now = Some((true, true));
-        assert_eq!(m.panic_stage(), Stage::Recording, "by its status");
+        assert_eq!(m.panic_stage(), Stage::Other, "another program's, while ours waits");
+        m.phase = Phase::Starting;
+        assert_eq!(m.panic_stage(), Stage::Starting, "said to have started before the start's own answer: held until that");
+        m.phase = Phase::Recording;
+        assert_eq!(m.panic_stage(), Stage::Own);
+        (m.phase, m.service_recording, m.capture_now) = (Phase::Idle, None, Some((true, true)));
+        assert_eq!(m.panic_stage(), Stage::Other, "by its status");
     }
 
     /// What is muted follows the service: its answer, and its status; but a status asked before the answer came knows
