@@ -1471,7 +1471,7 @@ pub enum Window {
     Piece(Vec<f32>, Option<u64>),
     /// An early look at the last [`PIECE_S`] seconds, taken between two pieces ([`early_every`]): its text only puts
     /// what was just said on screen and in the video sooner (never written down: the piece that holds it is).
-    Early(Vec<f32>),
+    Early(Vec<f32>, Option<u64>),
 }
 
 /// How many windows may wait for the worker: a piece always finds room behind an early look (an early look is only
@@ -1521,7 +1521,9 @@ impl PieceSink {
         let from_prev = self.prev.len().saturating_sub(want - n.min(want));
         w.extend_from_slice(&self.prev[from_prev..]);
         w.extend_from_slice(&self.buf[..n]);
-        let _ = self.tx.try_send(Window::Early(w));
+        // when its first sample was captured: so much before the last one's place in this piece
+        let start = self.start_ns.map(|t| (t + length_ns(n)).saturating_sub(length_ns(w.len())));
+        let _ = self.tx.try_send(Window::Early(w, start));
     }
 }
 
@@ -1557,7 +1559,7 @@ impl cast_capture::audio::AudioSink for PieceSink {
                 Ok(()) => self.back.try_recv().unwrap_or_else(|_| Vec::with_capacity(want)),
                 // the worker is still busy: this piece is dropped and its buffer filled again
                 Err(e) => match e.into_inner() {
-                    Window::Piece(b, _) | Window::Early(b) => b,
+                    Window::Piece(b, _) | Window::Early(b, _) => b,
                 },
             };
             self.buf.clear();
@@ -1600,6 +1602,15 @@ pub struct Look {
     /// … and its media seconds at `until_ns` (or at `at_ns`).
     pub media_s: f64,
     pub at_ns: u64,
+    /// When its microphone was muted (the panic key, the Mixer's Mute): since, until (None: it is muted now). What was
+    /// said then is nobody's to hear.
+    pub mic_mutes: Vec<(u64, Option<u64>)>,
+}
+
+/// The stretches of a muted microphone in a status (`mic_mutes`: `[[since, until or null], …]`, CLOCK_MONOTONIC ns).
+fn mutes_of(v: &Value) -> Vec<(u64, Option<u64>)> {
+    let Some(list) = v["mic_mutes"].as_array() else { return Vec::new() };
+    list.iter().filter_map(|s| Some((s[0].as_u64()?, s[1].as_u64()))).collect()
 }
 
 /// [`recording_now`] from a `record.status` answer: the stretch it records (or, paused, the one before the pause),
@@ -1618,16 +1629,20 @@ pub fn recording_of(v: &Value, at_ns: u64) -> Option<Look> {
             until_ns: if paused { Some(num(&v["paused_since_ns"])?) } else { None },
             media_s: media(&v["duration_s"])?,
             at_ns,
+            mic_mutes: mutes_of(v),
         });
     }
     let last = &v["last"];
+    let until = num(&last["until_ns"])?;
     Some(Look {
         path: path(&last["path"])?,
         origin_ns: num(&last["origin_ns"])?,
         since_ns: num(&last["since_ns"])?,
-        until_ns: Some(num(&last["until_ns"])?),
+        until_ns: Some(until),
         media_s: media(&last["media_s"])?,
         at_ns,
+        // muted until its stop: not after it
+        mic_mutes: mutes_of(last).into_iter().map(|(since, end)| (since, Some(end.unwrap_or(until)))).collect(),
     })
 }
 
@@ -1685,6 +1700,124 @@ fn to_hear(piece: &[f32], start_ns: Option<u64>, look: Option<Look>) -> (&[f32],
     let part = &piece[kept_samples(piece, &keep)];
     let kept = Kept { id: identity(&look.path, look.origin_ns), path: look.path, at_s: keep.at_s, len_s: length_ns(part.len()) as f64 / 1e9 };
     (part, Some(kept))
+}
+
+/// The window knows (or just asked) that the recording's microphone is muted: nothing said is shown or put in the video.
+static MIC_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Who shows that the microphone is muted, or back (the page).
+    static MUTE_WATCHERS: std::cell::RefCell<Vec<MuteWatcher>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+type MuteWatcher = std::rc::Rc<dyn Fn(bool)>;
+
+/// The recording's microphone is muted (the panic key, the Mixer's Mute), or back: what is on screen and in the video goes
+/// at once, and nothing comes until it is back.
+pub fn set_mic_muted(on: bool) {
+    if MIC_MUTED.swap(on, std::sync::atomic::Ordering::AcqRel) == on {
+        return;
+    }
+    if on {
+        crate::caption_layer::clear();
+    }
+    let watchers = MUTE_WATCHERS.with(|w| w.borrow().clone());
+    for w in watchers {
+        w(on);
+    }
+}
+
+fn mic_muted() -> bool {
+    MIC_MUTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether the microphone is muted now: the window says so, or the engine does.
+fn muted_now(look: Option<&Look>) -> bool {
+    mic_muted() || look.is_some_and(|l| l.mic_mutes.iter().any(|(_, until)| until.is_none()))
+}
+
+/// A muted stretch is this much longer on each side for what listens (the sound takes a while to come in).
+const MUTE_MARGIN_NS: u64 = 150_000_000;
+
+/// Makes what `piece` (its first sample captured at `start_ns`) holds of a muted microphone silent, as the recording has
+/// it: the model never hears it. All of it when nobody knows when it was captured. False: the microphone is muted now, and
+/// the piece is nobody's to hear.
+fn unmuted(piece: &mut [f32], start_ns: Option<u64>, look: Option<&Look>) -> bool {
+    if muted_now(look) {
+        return false;
+    }
+    for (since, until) in look.map(|l| l.mic_mutes.as_slice()).unwrap_or_default() {
+        let Some(start) = start_ns else {
+            piece.fill(0.0);
+            break;
+        };
+        let sample = |t: u64| ((t.saturating_sub(start) as u128 * RATE as u128 / 1_000_000_000) as usize).saturating_mul(CHANNELS).min(piece.len());
+        let from = sample(since.saturating_sub(MUTE_MARGIN_NS));
+        let to = until.map_or(piece.len(), |u| sample(u.saturating_add(MUTE_MARGIN_NS)));
+        piece[from..to.max(from)].fill(0.0);
+    }
+    true
+}
+
+/// The model's answer came with the microphone muted: nobody reads it.
+const MUTED: &str = "muted";
+
+/// `transcribe`, its answer thrown away when the microphone is muted by the time it comes.
+fn while_unmuted<'a>(
+    recording: &'a dyn Fn() -> Option<Look>,
+    mut transcribe: impl FnMut(&[f32]) -> Result<Answer, String> + 'a,
+) -> impl FnMut(&[f32]) -> Result<Answer, String> + 'a {
+    move |p| {
+        let answer = transcribe(p);
+        if muted_now(recording().as_ref()) {
+            return Err(MUTED.into());
+        }
+        answer
+    }
+}
+
+/// One piece of the microphone, its first sample captured at `start_ns`: the part inside the recording (all of it when
+/// there is none), with nothing of a muted microphone, goes to `hear` (the gate: None, it goes no further) and to the model
+/// ([`process_piece`]). `recording` is the engine's now ([`recording_now`]).
+fn hear_piece(
+    piece: &mut [f32],
+    start_ns: Option<u64>,
+    recording: &dyn Fn() -> Option<Look>,
+    hear: impl FnOnce(&[f32]) -> Option<Hearing>,
+    language: &str,
+    transcribe: impl FnMut(&[f32]) -> Result<Answer, String>,
+    write_vtt_on: bool,
+) -> Option<Heard> {
+    let look = recording();
+    if !unmuted(piece, start_ns, look.as_ref()) {
+        return None;
+    }
+    let (part, kept) = to_hear(piece, start_ns, look);
+    let hearing = hear(part)?;
+    let heard = process_piece(part, hearing, kept, language, while_unmuted(recording, transcribe), write_vtt_on)?;
+    (heard.error.as_deref() != Some(MUTED)).then_some(heard)
+}
+
+/// An early look ([`Window::Early`]), as [`hear_piece`]: what it says, and how long the model took (None: nothing).
+fn hear_early(
+    look: &mut [f32],
+    start_ns: Option<u64>,
+    recording: &dyn Fn() -> Option<Look>,
+    hear: impl FnOnce(&[f32]) -> Hearing,
+    language: &str,
+    transcribe: impl FnMut(&[f32]) -> Result<Answer, String>,
+) -> Option<(String, Duration)> {
+    if !unmuted(look, start_ns, recording().as_ref()) {
+        return None;
+    }
+    let hearing = hear(look);
+    if !hearing.is_speech() {
+        return None;
+    }
+    match caption_of(look, hearing, language, while_unmuted(recording, transcribe)) {
+        Ok((Some(text), took, _)) => Some((text, took)),
+        _ => None,
+    }
 }
 
 /// Whether a piece in which the gate heard `hearing` goes to the model: speech, and not skipped by the rest (silence
@@ -1748,6 +1881,32 @@ pub(crate) fn tell(id: &str, recording: &Path, at_s: f64, text: &str) {
 /// Whether the captions are on.
 pub fn listening() -> bool {
     ON.with(|o| o.get())
+}
+
+/// How the page reaches the scenes of the profile in use (the app sets it): their captions layers are what is burned
+/// into the video.
+pub struct SceneEdit {
+    /// The collection as it is, and why it cannot change now (a recording running), if so.
+    pub read: Box<dyn Fn() -> Option<(crate::scenes::Collection, Option<String>)>>,
+    /// Changes it with `f` (true: it changed): saved, and the scene editor, the Studio and a preview follow. Err: why
+    /// not now.
+    pub edit: Box<EditScenes>,
+}
+
+thread_local! {
+    static SCENE_EDIT: std::cell::RefCell<Option<std::rc::Rc<SceneEdit>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes a change to the scenes (the change's word: whether it changed them), or says why not now.
+pub type EditScenes = dyn Fn(&mut dyn FnMut(&mut crate::scenes::Collection) -> bool) -> Result<bool, String>;
+
+/// The app's way to the scenes (see [`SceneEdit`]).
+pub fn set_scene_edit(e: SceneEdit) {
+    SCENE_EDIT.with(|s| *s.borrow_mut() = Some(std::rc::Rc::new(e)));
+}
+
+fn scene_edit() -> Option<std::rc::Rc<SceneEdit>> {
+    SCENE_EDIT.with(|s| s.borrow().clone())
 }
 
 /// The cues written so far, per recording (its path and its identity): turning the captions off and on again (a new
@@ -2464,6 +2623,224 @@ impl Switching {
     }
 }
 
+/// How long a slider rests before its value goes to the scenes (a drag changes them once in a while, not at every step).
+const SLIDER_REST: Duration = Duration::from_millis(80);
+
+/// The page's "burned into the video" controls, bound to the captions layers of the scenes in use (through
+/// [`SceneEdit`]): the style cards (`(index, card, button)`: 0 the dark band, 1 the outline, 3 at the top), "Burn into
+/// the video", the size and the margin (each a slider and its value), and the line that says what they do or why they
+/// cannot now. Shown as the scenes are when the page shows, after each change, and every second while it shows (a
+/// recording started or ended, the editor changed them).
+fn burned_in(
+    page: &gtk::Box,
+    cards: &[(usize, gtk::Box, gtk::Button)],
+    burn: &gtk::CheckButton,
+    size: (&gtk::Scale, &gtk::Label),
+    margin: (&gtk::Scale, &gtk::Label),
+    note: &gtk::Label,
+) {
+    use crate::caption_layer::{self as layer, Burn};
+    use crate::scenes::CaptionStyle;
+    use gtk::glib;
+    use gtk::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct Parts {
+        cards: Vec<(usize, gtk::Box, gtk::Button)>,
+        burn: gtk::CheckButton,
+        size: (gtk::Scale, gtk::Label),
+        margin: (gtk::Scale, gtk::Label),
+        note: gtk::Label,
+        /// What is shown (the scenes' state and why they cannot change), to redraw only what changed.
+        shown: RefCell<Option<(Option<Burn>, Option<String>)>>,
+        /// Set while the page itself moves its controls (their handlers then change nothing).
+        syncing: Cell<bool>,
+        /// Scenes left without captions because they were full, at the last "on".
+        full: Cell<usize>,
+        /// Each slider's value waiting to go to the scenes (size, margin).
+        pending: [Cell<bool>; 2],
+    }
+    let p = Rc::new(Parts {
+        cards: cards.to_vec(),
+        burn: burn.clone(),
+        size: (size.0.clone(), size.1.clone()),
+        margin: (margin.0.clone(), margin.1.clone()),
+        note: note.clone(),
+        shown: RefCell::new(None),
+        syncing: Cell::new(false),
+        full: Cell::new(0),
+        pending: [Cell::new(false), Cell::new(false)],
+    });
+    let show = |p: &Parts, force: bool| {
+        let read = scene_edit().and_then(|e| (e.read)());
+        let now = match &read {
+            Some((c, why)) => (Some(layer::burn_of(c)), why.clone()),
+            None => (None, Some(tr("The scenes are not loaded yet.").to_string())),
+        };
+        if !force && p.shown.borrow().as_ref() == Some(&now) {
+            return;
+        }
+        let (state, why) = now.clone();
+        *p.shown.borrow_mut() = Some(now);
+        p.syncing.set(true);
+        let can = why.is_none();
+        let with = state.is_some_and(|b| b.with > 0);
+        for (i, card, b) in &p.cards {
+            let on = state.is_some_and(|s| {
+                s.with > 0
+                    && match i {
+                        0 => s.style == CaptionStyle::Band,
+                        1 => s.style == CaptionStyle::Outline,
+                        _ => s.top,
+                    }
+            });
+            if on {
+                card.add_css_class("on");
+            } else {
+                card.remove_css_class("on");
+            }
+            b.set_sensitive(can);
+        }
+        p.burn.set_sensitive(can);
+        p.burn.set_active(state.is_some_and(|s| s.all()));
+        p.burn.set_inconsistent(state.is_some_and(|s| s.with > 0 && !s.all()));
+        if let Some(s) = state {
+            for (k, ((sc, v), value)) in [(&p.size, s.size), (&p.margin, s.margin)].into_iter().enumerate() {
+                // (a value the person just set and not sent yet stays as it is)
+                if !p.pending[k].get() && sc.value() != f64::from(value) {
+                    sc.set_value(f64::from(value));
+                }
+                v.set_label(&trf("{n} px", &[("n", value.to_string())]));
+            }
+        }
+        for (sc, v) in [&p.size, &p.margin] {
+            sc.set_sensitive(can && with);
+            v.set_visible(with);
+        }
+        let text = match (state, why) {
+            (_, Some(why)) => why,
+            (Some(s), None) if s.with == 0 => {
+                tr("Not burned into the video: turn it on, or pick a style, and every scene gets the captions layer.").to_string()
+            }
+            (Some(s), None) => {
+                let mut t = if s.all() {
+                    String::new()
+                } else {
+                    trf("Burned into {with} of the {n} scenes.", &[("with", s.with.to_string()), ("n", s.scenes.to_string())])
+                };
+                if p.full.get() > 0 {
+                    let full = trf("{n} full scenes (8 layers) have no room for the captions.", &[("n", p.full.get().to_string())]);
+                    t = if t.is_empty() { full } else { format!("{t} {full}") };
+                }
+                t
+            }
+            (None, None) => String::new(),
+        };
+        p.note.set_label(&text);
+        p.syncing.set(false);
+    };
+    let show = Rc::new(show);
+    // a change through the app, then the page as the scenes are
+    let change = {
+        let (p, show) = (p.clone(), show.clone());
+        Rc::new(move |f: &mut dyn FnMut(&mut crate::scenes::Collection) -> bool| {
+            if let Some(e) = scene_edit() {
+                let r = (e.edit)(f);
+                show(&p, true);
+                if let Err(why) = r {
+                    p.note.set_label(&why);
+                }
+            }
+        })
+    };
+    let look = |p: &Parts| -> Burn {
+        p.shown.borrow().as_ref().and_then(|(s, _)| *s).unwrap_or(Burn {
+            scenes: 0,
+            with: 0,
+            style: CaptionStyle::Band,
+            size: crate::scenes::CAPTION_SIZE,
+            top: false,
+            margin: layer::DEFAULT_MARGIN,
+        })
+    };
+    for (i, _, b) in cards {
+        let (i, p, change) = (*i, p.clone(), change.clone());
+        b.connect_clicked(move |_| {
+            if p.syncing.get() {
+                return;
+            }
+            let now = look(&p);
+            // no captions layer yet: the card turns burning in on, with its look
+            let on = |look: Burn| {
+                let p = p.clone();
+                move |c: &mut crate::scenes::Collection| {
+                    let (changed, full) = layer::set_burn(c, true, look);
+                    p.full.set(full);
+                    changed
+                }
+            };
+            match (i, now.with > 0) {
+                (0 | 1, false) => {
+                    let style = if i == 0 { CaptionStyle::Band } else { CaptionStyle::Outline };
+                    change(&mut on(Burn { style, ..now }));
+                }
+                (0 | 1, true) => {
+                    let style = if i == 0 { CaptionStyle::Band } else { CaptionStyle::Outline };
+                    change(&mut |c| layer::set_style(c, style));
+                }
+                (_, false) => change(&mut on(Burn { top: true, ..now })),
+                (_, true) => change(&mut |c| layer::set_top(c, !now.top)),
+            }
+        });
+    }
+    {
+        let (p, change) = (p.clone(), change.clone());
+        burn.connect_toggled(move |c| {
+            if p.syncing.get() {
+                return;
+            }
+            let (on, now, p2) = (c.is_active(), look(&p), p.clone());
+            change(&mut move |col| {
+                let (changed, full) = layer::set_burn(col, on, now);
+                p2.full.set(if on { full } else { 0 });
+                changed
+            });
+        });
+    }
+    for (k, sc) in [size.0, margin.0].into_iter().enumerate() {
+        let (p, change) = (p.clone(), change.clone());
+        sc.connect_value_changed(move |sc| {
+            if p.syncing.get() || p.pending[k].replace(true) {
+                return;
+            }
+            let (p, change, sc) = (p.clone(), change.clone(), sc.clone());
+            glib::timeout_add_local_once(SLIDER_REST, move || {
+                p.pending[k].set(false);
+                let v = sc.value().round().max(0.0) as u32;
+                if k == 0 {
+                    change(&mut |c| layer::set_size(c, v));
+                } else {
+                    change(&mut |c| layer::set_margin(c, v));
+                }
+            });
+        });
+    }
+    {
+        let (p, show) = (p.clone(), show.clone());
+        page.connect_map(move |_| show(&p, true));
+    }
+    show(&p, true);
+    let (alive, p) = (page.downgrade(), p.clone());
+    glib::timeout_add_seconds_local(1, move || {
+        let Some(page) = alive.upgrade() else { return glib::ControlFlow::Break };
+        if page.is_mapped() && !p.pending.iter().any(Cell::get) {
+            show(&p, false);
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
 /// The page (design "Legendas ao vivo"): on, it listens (the microphone only while on), shows and writes.
 pub fn page() -> gtk::Box {
     use gtk::glib;
@@ -2541,9 +2918,12 @@ pub fn page() -> gtk::Box {
     let style_caps = crate::planned::caps(tr("On-screen style"));
     style_caps.set_margin_top(16);
     left.append(&style_caps);
-    // the four styles of the design; the page draws the dark band, the others are not in the engine yet
+    // the four styles of the design: the dark band and the outline are the captions layers' style, "At the top" their
+    // edge (with either style); each card changes the layers of every scene of the profile in use (and turns burning
+    // in on when there is none yet)
     let styles = hbox(12);
     styles.set_margin_top(8);
+    let mut style_cards: Vec<(usize, gtk::Box, gtk::Button)> = Vec::new();
     for (i, name) in [tr("Dark band"), tr("Outline"), tr("Word by word"), tr("At the top")].into_iter().enumerate() {
         let card = vbox(10);
         card.add_css_class("cap-style");
@@ -2572,13 +2952,17 @@ pub fn page() -> gtk::Box {
         let n = label(name, &["t12", "medium"]);
         line_height(&n, 15);
         card.append(&n);
-        if i == 0 {
-            card.add_css_class("on");
-        } else {
+        if i == 2 {
             card.set_opacity(0.55);
-            card.set_tooltip_text(Some(tr("Only the dark band is in the engine yet.")));
+            card.set_tooltip_text(Some(tr("Word by word is not drawn yet: the dark band and the outline are.")));
+            styles.append(&card);
+        } else {
+            let b = gtk::Button::builder().child(&card).css_classes(["cap-style-btn"]).build();
+            b.set_widget_name(["cap-style-band", "cap-style-outline", "", "cap-style-top"][i]);
+            b.update_property(&[gtk::accessible::Property::Label(name)]);
+            styles.append(&b);
+            style_cards.push((i, card, b));
         }
-        styles.append(&card);
     }
     styles.set_vexpand(false);
     left.append(&styles);
@@ -2795,30 +3179,40 @@ pub fn page() -> gtk::Box {
         right.append(&r);
         c
     };
-    // burning in is a scene's layer: the scene editor adds it where the captions go, in each format
-    let burn = output(tr("Burn into the video"), tr("A Live captions layer in the scene editor"), false, false);
-    if let Some(row) = burn.parent() {
-        row.set_tooltip_text(Some(tr("Add the Live captions layer in the scene editor: each line is burned into the video where it is placed")));
-    }
+    // burning in is a captions layer in each scene of the profile in use (where the scene editor puts it)
+    let burn = output(tr("Burn into the video"), tr("A Live captions layer in every scene · also in the clips"), true, false);
+    burn.set_widget_name("cap-burn");
     output(tr("Separate track on the live"), tr("CEA-608/708 · the audience turns it on and off"), false, false);
     let vtt_check = output(tr(".vtt file with the recording"), tr("Next to the recording · goes to the editor with it"), true, true);
-    // size and place of the captions burned into the video (not in the engine yet)
+    // the size of the text burned in and its margin from the edge it sits on, in every scene
     right.append(&side_title(tr("Size and position"), 20));
-    for (k, t) in [tr("Size"), tr("Margin")].into_iter().enumerate() {
+    let slider = |k: usize, t: &str, range: &std::ops::RangeInclusive<u32>, name: &str| {
         let r = hbox(0);
         r.set_margin_top(if k == 0 { 11 } else { 3 });
         let l = label(t, &["t11", "muted"]);
         l.set_size_request(74, -1);
         r.append(&l);
-        let sc = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+        let sc = gtk::Scale::with_range(gtk::Orientation::Horizontal, f64::from(*range.start()), f64::from(*range.end()), 1.0);
         sc.set_hexpand(true);
-        sc.set_sensitive(false);
         sc.set_draw_value(false);
+        sc.set_widget_name(name);
+        sc.update_property(&[gtk::accessible::Property::Label(t)]);
         r.append(&sc);
-        r.set_opacity(0.55);
-        r.set_tooltip_text(Some(not_yet));
+        let v = label("", &["t11", "muted", "tnum"]);
+        v.set_size_request(44, -1);
+        v.set_xalign(1.0);
+        r.append(&v);
         right.append(&r);
-    }
+        (sc, v)
+    };
+    let (size_sc, size_v) = slider(0, tr("Size"), &crate::scenes::CAPTION_SIZES, "cap-size");
+    let (margin_sc, margin_v) = slider(1, tr("Margin"), &crate::caption_layer::MARGINS, "cap-margin");
+    // what the controls above change, and when they cannot (said on the page)
+    let look_note = crate::ui::widgets::wrapping("", &["t11", "muted"]);
+    look_note.set_margin_top(6);
+    look_note.connect_label_notify(|l| l.set_visible(!l.label().is_empty()));
+    look_note.set_visible(false);
+    right.append(&look_note);
     right.append(&side_title(tr("Live transcription"), 24));
     let history = vbox(8);
     history.add_css_class("cap-history");
@@ -2836,6 +3230,23 @@ pub fn page() -> gtk::Box {
     root.append(&main);
     crate::ui::widgets::reflow(&main, 1300, vec![(right.clone().upcast(), 420)]);
     crate::ui::widgets::reflow(&body, 1000, vec![(middle.clone().upcast(), 424)]);
+    burned_in(&root, &style_cards, &burn, (&size_sc, &size_v), (&margin_sc, &margin_v), &look_note);
+    {
+        // the recording's microphone muted: what is on screen goes, and the page says why nothing comes
+        let (caption, track_last) = (caption.clone(), track_last.clone());
+        MUTE_WATCHERS.with(|w| {
+            w.borrow_mut().push(std::rc::Rc::new(move |on| {
+                caption.set_label(if on {
+                    tr("The microphone is muted in the recording: nothing is captioned until it is back.")
+                } else {
+                    tr("…the captions appear here, over the picture.")
+                });
+                if on {
+                    track_last.set_label("");
+                }
+            }))
+        });
+    }
 
     // the listening: the capture (microphone) and the worker that transcribes; a new start makes the old one's
     // results stale (generation)
@@ -2891,35 +3302,35 @@ pub fn page() -> gtk::Box {
                 while let Ok(mut window) = piece_rx.recv_blocking() {
                     // an early look with something behind it (a piece, or a newer look) gives way: a piece never waits
                     // for a look, and the newest look wins
-                    while matches!(window, Window::Early(_)) {
+                    while matches!(window, Window::Early(..)) {
                         let Ok(next) = piece_rx.try_recv() else { break };
-                        if let Window::Early(stale) = std::mem::replace(&mut window, next) {
+                        if let Window::Early(stale, _) = std::mem::replace(&mut window, next) {
                             let _ = back_tx.try_send(stale);
                         }
                     }
-                    let (piece, start_ns) = match window {
+                    let (mut piece, start_ns) = match window {
                         Window::Piece(p, s) => (p, s),
                         // an early look: what was just said goes on screen sooner (never while resting, nor when the
                         // model is not quick any more); only speech the gate hears, and only what would stand as a
                         // piece's caption (the same rules: never a made-up or unsure answer)
-                        Window::Early(look) => {
+                        Window::Early(mut look, start_ns) => {
                             if !rest.resting() && early_every() > 0 {
-                                let hearing = gate.hear(&look);
-                                if hearing.is_speech() {
-                                    if let Ok((Some(text), took, _)) = caption_of(&look, hearing, &lang, |p| transcribe(&bin, p, &lang)) {
-                                        let h = Heard {
-                                            early: true,
-                                            kept: None,
-                                            text: Some(text),
-                                            took,
-                                            error: None,
-                                            unsaved: None,
-                                            answered_in: None,
-                                            switching: false,
-                                        };
-                                        if heard_tx.send_blocking(h).is_err() {
-                                            return;
-                                        }
+                                let hear = |p: &[f32]| gate.hear(p);
+                                if let Some((text, took)) =
+                                    hear_early(&mut look, start_ns, &recording_now, hear, &lang, |p| transcribe(&bin, p, &lang))
+                                {
+                                    let h = Heard {
+                                        early: true,
+                                        kept: None,
+                                        text: Some(text),
+                                        took,
+                                        error: None,
+                                        unsaved: None,
+                                        answered_in: None,
+                                        switching: false,
+                                    };
+                                    if heard_tx.send_blocking(h).is_err() {
+                                        return;
                                     }
                                 }
                             }
@@ -2928,13 +3339,8 @@ pub fn page() -> gtk::Box {
                         }
                     };
                     // the part inside the recording (all of it when there is none), and only what is heard in it
-                    let (part, kept) = to_hear(&piece, start_ns, recording_now());
-                    let hearing = gate.hear(part);
-                    if !goes_to_model(hearing, &mut rest) {
-                        let _ = back_tx.try_send(piece);
-                        continue;
-                    }
-                    let heard = process_piece(part, hearing, kept, &lang, |p| transcribe(&bin, p, &lang), write_vtt_on);
+                    let hear = |part: &[f32]| Some(gate.hear(part)).filter(|h| goes_to_model(*h, &mut rest));
+                    let heard = hear_piece(&mut piece, start_ns, &recording_now, hear, &lang, |p| transcribe(&bin, p, &lang), write_vtt_on);
                     let _ = back_tx.try_send(piece);
                     let Some(mut heard) = heard else { continue };
                     heard.switching = switching.see(heard.answered_in, &lang);
@@ -2951,6 +3357,10 @@ pub fn page() -> gtk::Box {
                 while let Ok(h) = heard_rx.recv().await {
                     if generation.get() != gen_now {
                         return;
+                    }
+                    // answered just as the microphone was muted: not shown, not told, not put in the video
+                    if mic_muted() {
+                        continue;
                     }
                     if let Some(e) = h.error {
                         note.set_label(&trf("The voice model did not answer: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
@@ -5289,7 +5699,15 @@ mod tests {
     /// the look, `at` s).
     fn look(since: f64, until: Option<f64>, media: f64, at: f64) -> Look {
         let ns = |t: f64| (t * S as f64) as u64;
-        Look { path: PathBuf::from("/v/a.mp4"), origin_ns: ns(1.0), since_ns: ns(since), until_ns: until.map(ns), media_s: media, at_ns: ns(at) }
+        Look {
+            path: PathBuf::from("/v/a.mp4"),
+            origin_ns: ns(1.0),
+            since_ns: ns(since),
+            until_ns: until.map(ns),
+            media_s: media,
+            at_ns: ns(at),
+            mic_mutes: Vec::new(),
+        }
     }
 
     /// What of a piece goes in the recording: all of it when the recording ran through it; the part after the start
@@ -5431,7 +5849,8 @@ mod tests {
     #[test]
     fn what_is_said_in_a_pause_or_after_the_stop_is_never_kept() {
         let v = json!({"recording": true, "paused": false, "path": "/v/a.mp4", "duration_s": 12.0, "running_since_ns": 5, "stretch_since_ns": 5, "origin_ns": 3});
-        let running = Look { path: PathBuf::from("/v/a.mp4"), origin_ns: 3, since_ns: 5, until_ns: None, media_s: 12.0, at_ns: 9 };
+        let running =
+            Look { path: PathBuf::from("/v/a.mp4"), origin_ns: 3, since_ns: 5, until_ns: None, media_s: 12.0, at_ns: 9, mic_mutes: Vec::new() };
         assert_eq!(recording_of(&v, 9), Some(running.clone()));
         let mut paused = v.clone();
         paused["paused"] = json!(true);
@@ -5487,7 +5906,8 @@ mod tests {
         let origin = std::cell::Cell::new(S);
         let say = |t: &str, at: f64| {
             let (o, start) = (origin.get(), origin.get() + (at * S as f64) as u64);
-            let l = Look { path: rec.clone(), origin_ns: o, since_ns: o, until_ns: None, media_s: at + 4.0, at_ns: start + 4 * S };
+            let l =
+                Look { path: rec.clone(), origin_ns: o, since_ns: o, until_ns: None, media_s: at + 4.0, at_ns: start + 4 * S, mic_mutes: Vec::new() };
             let piece = speech();
             let (part, kept) = to_hear(&piece, Some(start), Some(l));
             process_piece(part, SAID_WORD, kept, "pt", |_| Ok((Some(t.to_string()), Duration::ZERO, None)), true).unwrap()
@@ -5603,7 +6023,7 @@ mod tests {
                         pieces += 1;
                         back_tx.try_send(p).unwrap();
                     }
-                    Ok(Window::Early(p)) => back_tx.try_send(p).unwrap(),
+                    Ok(Window::Early(p, _)) => back_tx.try_send(p).unwrap(),
                     Err(_) => {}
                 }
             }
@@ -5660,7 +6080,7 @@ mod tests {
                 while let Ok(w) = rx.try_recv() {
                     let (early, b) = match w {
                         Window::Piece(b, _) => (false, b),
-                        Window::Early(b) => (true, b),
+                        Window::Early(b, _) => (true, b),
                     };
                     out.push((early, b.len(), b[0], b[b.len() - 1]));
                     back_tx.try_send(b).unwrap();
@@ -5974,5 +6394,228 @@ mod tests {
                 println!("{path}\t{name}\t{lang}\t{caption}\t{first_in}");
             }
         }
+    }
+
+    /// Nothing said to a muted microphone is heard by the model, shown or written: a piece that straddles the mute gives the
+    /// model only the rest of it (silence in the muted part's place, a margin around it), one heard while muted gives
+    /// nothing at all, and an answer that comes once muted is thrown away (the page, the `.vtt`, an early look alike);
+    /// after the stop too. Unmuted, the captions come back.
+    #[test]
+    fn nothing_said_while_the_microphone_is_muted_is_captioned() {
+        use std::cell::RefCell;
+        const S: u64 = 1_000_000_000;
+        let dir = cast_core::testing::path("captions-muted");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("a.mp4");
+        std::fs::write(&rec, b"x").unwrap();
+        // recording since 10 s; the piece: 20 s to 24 s, of a steady sound
+        let at = |now: u64, mutes: &[(u64, Option<u64>)]| Look {
+            path: rec.clone(),
+            origin_ns: 10 * S,
+            since_ns: 10 * S,
+            until_ns: None,
+            media_s: (now / S - 10) as f64,
+            at_ns: now,
+            mic_mutes: mutes.to_vec(),
+        };
+        let piece = || vec![0.3f32; RATE * CHANNELS * PIECE_S];
+        // what the model is given: the seconds of it with sound, to a tenth
+        let given = RefCell::new(Vec::<Vec<f32>>::new());
+        let model = |p: &[f32]| {
+            given.borrow_mut().push(p.to_vec());
+            Ok((Some("o borrow checker garante isso".to_string()), Duration::from_millis(5), None))
+        };
+        let loud = |p: &[f32]| p.iter().filter(|s| **s != 0.0).count() as f64 / (RATE * CHANNELS) as f64;
+        let speech = || Hearing { speech_ms: 3000, sure_ms: 3000, voice_ms: 3000, boosted: false, muffled: false };
+        let vtt = || std::fs::read_to_string(vtt_path(&rec)).unwrap_or_default();
+        let run = |start: Option<u64>, looks: &[Look]| {
+            given.borrow_mut().clear();
+            let n = std::cell::Cell::new(0);
+            let recording = || {
+                let l = looks[n.get().min(looks.len() - 1)].clone();
+                n.set(n.get() + 1);
+                Some(l)
+            };
+            let h = hear_piece(&mut piece(), start, &recording, |_| Some(speech()), "pt", model, true);
+            let e = hear_early(&mut piece(), start, &|| Some(looks[looks.len() - 1].clone()), |_| speech(), "pt", model);
+            (h.and_then(|h| h.text).is_some(), e.is_some(), given.borrow().first().map(|p| (loud(p) * 10.0).round() / 10.0))
+        };
+        // never muted
+        assert_eq!(run(Some(20 * S), &[at(24 * S, &[])]), (true, true, Some(4.0)));
+        let before = vtt();
+        assert!(before.contains("borrow checker"), "written: {before}");
+        // muted since 22 s, and still: nothing, the model is not even asked
+        assert_eq!(run(Some(20 * S), &[at(24 * S, &[(22 * S, None)])]), (false, false, None));
+        assert_eq!(vtt(), before, "nothing more written");
+        // muted from 21 s to 23 s: the model hears the rest (2 s, less the margins)
+        assert_eq!(run(Some(20 * S), &[at(24 * S, &[(21 * S, Some(23 * S))])]), (true, true, Some(1.7)));
+        // all of the piece was muted: only silence goes on (the gate, in the app, stops it there)
+        assert_eq!(run(Some(20 * S), &[at(30 * S, &[(15 * S, Some(25 * S))])]).2, Some(0.0));
+        // muted twice in it; and a mute long before it takes nothing
+        assert_eq!(
+            run(Some(20 * S), &[at(24 * S, &[(20 * S, Some(21 * S)), (22 * S, Some(23 * S))])]).2,
+            Some(4.0 - 1.15 - 1.3).map(|v: f64| (v * 10.0).round() / 10.0)
+        );
+        assert_eq!(run(Some(20 * S), &[at(24 * S, &[(11 * S, Some(12 * S))])]).2, Some(4.0));
+        // nobody knows when it was captured: none of it
+        assert_eq!(run(None, &[at(24 * S, &[(11 * S, Some(12 * S))])]).2, Some(0.0));
+        // muted while the model was thinking: its answer is thrown away
+        let before = vtt();
+        assert_eq!(run(Some(20 * S), &[at(24 * S, &[]), at(25 * S, &[(24 * S, None)])]), (false, false, Some(4.0)));
+        assert_eq!(vtt(), before);
+        // the window's own word (the panic key just pressed, the engine not answered yet) is enough
+        set_mic_muted(true);
+        assert_eq!(run(Some(20 * S), &[at(24 * S, &[])]), (false, false, None));
+        set_mic_muted(false);
+        assert_eq!(run(Some(20 * S), &[at(24 * S, &[])]), (true, true, Some(4.0)), "back");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the engine's status says of the muted microphone, running and after the stop (muted until then, not for ever);
+    /// an older engine says nothing.
+    #[test]
+    fn the_status_says_when_the_microphone_was_muted() {
+        let v = json!({"recording": true, "paused": false, "path": "/v/a.mp4", "duration_s": 12.0, "running_since_ns": 5, "stretch_since_ns": 5, "origin_ns": 3,
+            "mic_mutes": [[6, 7], [8, null], "x", [null, 3]]});
+        assert_eq!(recording_of(&v, 9).unwrap().mic_mutes, vec![(6, Some(7)), (8, None)]);
+        assert!(muted_now(recording_of(&v, 9).as_ref()));
+        let stopped = json!({"recording": false, "last": {"path": "/v/a.mp4", "origin_ns": 3, "since_ns": 5, "until_ns": 20, "media_s": 9.0, "mic_mutes": [[6, 7], [8, null]]}});
+        let look = recording_of(&stopped, 30).unwrap();
+        assert_eq!(look.mic_mutes, vec![(6, Some(7)), (8, Some(20))]);
+        assert!(!muted_now(Some(&look)), "the recording it was muted in is over");
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("mic_mutes");
+        assert!(recording_of(&old, 9).unwrap().mic_mutes.is_empty());
+    }
+
+    /// The page's "on the video" controls on the real widgets: a style card with no captions layer turns burning in on
+    /// with that style in every scene; the other cards, the edge and the sliders change every captions layer; "Burn into
+    /// the video" off takes them all away; while recording nothing changes and the page says why.
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the page is built)"]
+    fn the_page_burns_the_captions_into_every_scene() {
+        use crate::scenes::{full, CaptionStyle, Collection, SceneDef, SceneSource};
+        use gtk::prelude::*;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        crate::gtk_thread::on_gtk(|| {
+            let screen = || full(SceneSource::Monitor { connector: "DP-1".into() });
+            let col = Rc::new(RefCell::new(Collection::starting_with(Some(SceneSource::Monitor { connector: "DP-1".into() }))));
+            col.borrow_mut().scenes.push(SceneDef::new("Outra", vec![screen()]));
+            let (recording, edits) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+            {
+                let (c1, c2, r1, r2, e) = (col.clone(), col.clone(), recording.clone(), recording.clone(), edits.clone());
+                let why = || "gravando agora".to_string();
+                set_scene_edit(SceneEdit {
+                    read: Box::new(move || Some((c1.borrow().clone(), r1.get().then(why)))),
+                    edit: Box::new(move |f: &mut dyn FnMut(&mut Collection) -> bool| {
+                        if r2.get() {
+                            return Err(why());
+                        }
+                        e.set(e.get() + 1);
+                        Ok(f(&mut c2.borrow_mut()))
+                    }),
+                });
+            }
+            let page = page();
+            fn find<T: IsA<gtk::Widget>>(w: &gtk::Widget, name: &str) -> Option<T> {
+                if w.widget_name() == name {
+                    if let Some(t) = w.downcast_ref::<T>() {
+                        return Some(t.clone());
+                    }
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    if let Some(t) = find(&x, name) {
+                        return Some(t);
+                    }
+                    c = x.next_sibling();
+                }
+                None
+            }
+            let get = |name: &str| find::<gtk::Widget>(page.upcast_ref(), name).unwrap_or_else(|| panic!("{name}"));
+            let button = |name: &str| get(name).downcast::<gtk::Button>().unwrap();
+            let burn = get("cap-burn").downcast::<gtk::CheckButton>().unwrap();
+            let (size, margin) = (get("cap-size").downcast::<gtk::Scale>().unwrap(), get("cap-margin").downcast::<gtk::Scale>().unwrap());
+            let ctx = gtk::glib::MainContext::default();
+            let spin = |ms: u64| {
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_millis(ms) {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let layers = || {
+                col.borrow()
+                    .scenes
+                    .iter()
+                    .flat_map(|s| s.layers.iter())
+                    .filter_map(|l| match l.source {
+                        SceneSource::Captions { style, size } => Some((style, size, l.place)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let on_card = |name: &str| button(name).child().is_some_and(|c| c.has_css_class("on"));
+            // shown in a window: the page follows the scenes every second while it shows
+            let win = gtk::Window::builder().default_width(1792).default_height(962).child(&page).build();
+            win.present();
+            spin(300);
+            assert!(!burn.is_active() && layers().is_empty());
+            assert!(!size.is_sensitive(), "no captions layer: nothing to size");
+            // the outline card, with none: every scene gets it, outlined
+            button("cap-style-outline").emit_clicked();
+            let l = layers();
+            assert_eq!(l.len(), 2, "{l:?}");
+            assert!(l.iter().all(|(s, _, _)| *s == CaptionStyle::Outline));
+            assert!(burn.is_active() && !burn.is_inconsistent() && size.is_sensitive());
+            assert!(on_card("cap-style-outline") && !on_card("cap-style-band") && !on_card("cap-style-top"));
+            // the band, then the top
+            button("cap-style-band").emit_clicked();
+            assert!(layers().iter().all(|(s, _, _)| *s == CaptionStyle::Band) && on_card("cap-style-band"));
+            button("cap-style-top").emit_clicked();
+            assert!(layers().iter().all(|(_, _, p)| p.y == crate::caption_layer::DEFAULT_MARGIN as i32), "{:?}", layers());
+            assert!(on_card("cap-style-top") && on_card("cap-style-band"), "the edge goes with either style");
+            // the sliders: once they rest
+            size.set_value(60.0);
+            margin.set_value(20.0);
+            spin(400);
+            assert!(layers().iter().all(|(_, s, p)| *s == 60 && p.y == 20), "{:?}", layers());
+            // one scene without: shown as part of the scenes, and on again fills it
+            col.borrow_mut().scenes.push(SceneDef::new("Nova", vec![screen()]));
+            spin(1300);
+            assert!(!burn.is_active() && burn.is_inconsistent());
+            burn.set_active(true);
+            let l = layers();
+            assert_eq!(l.len(), 3);
+            assert_eq!((l[2].0, l[2].1, l[2].2.y), (CaptionStyle::Band, 60, 20), "the new one with the page's look");
+            // while recording: nothing changes, and the page says why
+            recording.set(true);
+            spin(1300);
+            let before = edits.get();
+            assert!(!burn.is_sensitive() && !size.is_sensitive() && !button("cap-style-outline").is_sensitive());
+            let mut all = Vec::new();
+            fn texts(w: &gtk::Widget, out: &mut Vec<String>) {
+                if let Some(l) = w.downcast_ref::<gtk::Label>().filter(|l| l.is_visible()) {
+                    out.push(l.text().to_string());
+                }
+                let mut c = w.first_child();
+                while let Some(x) = c {
+                    texts(&x, out);
+                    c = x.next_sibling();
+                }
+            }
+            texts(page.upcast_ref(), &mut all);
+            assert!(all.iter().any(|t| t == "gravando agora"), "the reason is on the page");
+            assert_eq!(edits.get(), before);
+            // over: off takes every captions layer away, the other layers stay
+            recording.set(false);
+            spin(1300);
+            burn.set_active(false);
+            assert!(layers().is_empty());
+            assert!(col.borrow().scenes.iter().all(|s| s.layers == vec![screen()]));
+            assert!(!on_card("cap-style-band") && !on_card("cap-style-top"));
+            win.destroy();
+        });
     }
 }

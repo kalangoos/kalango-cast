@@ -1,14 +1,20 @@
 //! "Adicionar fonte" (page "34 · Kalango Cast", frame "Adicionar fonte"): the 1000 × 700 dialog over the dimmed Studio.
-//! The kinds the engine records are live: a whole screen, a window (the compositor's lists, the same as the Studio's
-//! sources), the microphone and the computer's sound; "Capture the cursor" is sent to the engine. The other kinds of the
-//! design (area, camera, an app's sound, image, media, text, web page, colour) are not in the engine yet and say so.
+//! A whole screen or a window is the Studio's source (the compositor's lists, the same as the Studio's sources); a
+//! camera, a picture, a text (a lower third: a name and a subtitle) and an area of a screen (a monitor and the part of it
+//! shown) are layers added to the scene on the air, through the scene editor; the microphone and the computer's sound
+//! turn on; "Capture the cursor" is sent to the engine, and "Crop the window's borders" opens the window's layer in the
+//! scene editor on its Crop. The other kinds of the design (an app's sound, media, web page, colour) are not in the
+//! engine yet and say so.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use cast_core::tr;
+use cast_core::{tr, trf, Rect};
 use gtk::prelude::*;
 
+use crate::model::SourceList;
+use crate::scenes::SceneSource;
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,7 +102,12 @@ impl Kind {
 
     /// Whether the engine records this kind.
     fn live(self) -> bool {
-        matches!(self, Kind::Screen | Kind::Window | Kind::Microphone | Kind::SystemSound)
+        matches!(self, Kind::Screen | Kind::Window | Kind::Area | Kind::Camera | Kind::Microphone | Kind::SystemSound | Kind::Image | Kind::Text)
+    }
+
+    /// Whether it is a layer of the scene on the air (the others are the Studio's source or its sound).
+    fn is_layer(self) -> bool {
+        matches!(self, Kind::Area | Kind::Camera | Kind::Image | Kind::Text)
     }
 }
 
@@ -109,6 +120,11 @@ pub struct Targets {
     pub cursor: gtk::CheckButton,
     /// Dims the Studio while the dialog is open.
     pub scrim: gtk::Box,
+    /// The scene editor: a camera, a picture, a text and an area go into the scene on the air through it (the
+    /// Studio's column, the editor and the preview follow), and a window's borders are cut on its Crop.
+    pub editor: Rc<crate::scene_editor::Editor>,
+    /// Shows the scene editor's page.
+    pub open_editor: Rc<dyn Fn()>,
 }
 
 /// The `(key, title, what)` of the Studio's source rows (`m:` monitors, `w:` windows), read from the rows themselves.
@@ -135,6 +151,51 @@ fn rows_of(list: &gtk::ListBox, prefix: &str) -> Vec<(String, String, String)> {
     out
 }
 
+/// The smallest side of a screen area, px (the engine refuses an empty crop; a sliver is nothing to show).
+const MIN_AREA: u32 = 16;
+
+/// The area offered first on a `width` × `height` screen: its middle half.
+fn default_area(width: u32, height: u32) -> Rect {
+    clamp_area(Rect { x: width / 4, y: height / 4, width: width / 2, height: height / 2 }, width, height, false)
+}
+
+/// `r` kept inside a `width` × `height` screen, each side at least [`MIN_AREA`] (or the screen's, when smaller). With
+/// `keep_corner` (its size was typed) the size gives way at the screen's edge; else (its corner was typed) the corner.
+fn clamp_area(r: Rect, width: u32, height: u32, keep_corner: bool) -> Rect {
+    let axis = |pos: u32, len: u32, total: u32| -> (u32, u32) {
+        let min = MIN_AREA.min(total);
+        let len = len.clamp(min, total.max(1));
+        if keep_corner {
+            let pos = pos.min(total.saturating_sub(min));
+            (pos, len.min(total - pos))
+        } else {
+            (pos.min(total.saturating_sub(len)), len)
+        }
+    };
+    let (x, w) = axis(r.x, r.width, width);
+    let (y, h) = axis(r.y, r.height, height);
+    Rect { x, y, width: w, height: h }
+}
+
+/// The layer a choice of the dialog makes: a camera (`c:` its node) or a screen (`m:` its connector, for an area)
+/// among those on offer.
+fn layer_source(key: &str, offered: &SourceList) -> Option<SceneSource> {
+    if let Some(node) = key.strip_prefix("c:") {
+        let cam = offered.cameras.iter().find(|c| c.node == node)?;
+        return Some(SceneSource::Camera { node: cam.node.clone(), name: cam.name.clone() });
+    }
+    let connector = key.strip_prefix("m:")?;
+    offered.monitors.iter().find(|m| m.connector == connector).map(|m| SceneSource::Monitor { connector: m.connector.clone() })
+}
+
+/// A monitor's size, px (0 × 0 when it is not on offer).
+fn monitor_size(key: &str, offered: &SourceList) -> (u32, u32) {
+    key.strip_prefix("m:")
+        .and_then(|c| offered.monitors.iter().find(|m| m.connector == c))
+        .map(|m| (m.width.clamp(0, i64::from(u32::MAX)) as u32, m.height.clamp(0, i64::from(u32::MAX)) as u32))
+        .unwrap_or((0, 0))
+}
+
 fn type_card(k: Kind) -> gtk::ToggleButton {
     let row = hbox(10);
     let tile = hbox(0);
@@ -154,6 +215,7 @@ fn type_card(k: Kind) -> gtk::ToggleButton {
     row.append(&col);
     let b = gtk::ToggleButton::builder().child(&row).css_classes(["add-type"]).build();
     b.set_size_request(206, 62);
+    b.set_widget_name(&format!("add-kind-{k:?}"));
     if !k.live() {
         b.set_sensitive(false);
         b.set_tooltip_text(Some(tr("The engine does not record this kind of source yet.")));
@@ -188,6 +250,120 @@ fn choice_row(title: &str, what: &str, key: &str, kind_icon: &'static str) -> gt
     row
 }
 
+/// A number field of the area's form (its own label above it).
+fn area_field(name: &str) -> (gtk::Box, gtk::SpinButton) {
+    let b = vbox(2);
+    b.append(&label(name, &["t11", "muted"]));
+    let s = gtk::SpinButton::with_range(0.0, 1.0, 1.0);
+    s.set_digits(0);
+    s.set_numeric(true);
+    s.set_width_chars(5);
+    s.add_css_class("add-num");
+    b.append(&s);
+    (b, s)
+}
+
+/// The area's form: the screen drawn small with the part chosen on it, and its corner and size in px.
+struct AreaForm {
+    root: gtk::Box,
+    drawing: gtk::DrawingArea,
+    fields: [gtk::SpinButton; 4],
+    /// The screen's size the fields are bound to.
+    screen: Rc<Cell<(u32, u32)>>,
+    /// Set while the fields are filled from a new screen (their signals are not the person's).
+    filling: Rc<Cell<bool>>,
+}
+
+impl AreaForm {
+    fn new() -> AreaForm {
+        let root = vbox(8);
+        let screen = Rc::new(Cell::new((0u32, 0u32)));
+        let drawing = gtk::DrawingArea::builder().content_width(264).content_height(110).build();
+        drawing.add_css_class("accent-fg");
+        root.append(&drawing);
+        // the corner above, the size below
+        let grid = gtk::Grid::builder().column_spacing(8).row_spacing(6).column_homogeneous(true).build();
+        let names = [tr("Left"), tr("Top"), tr("Width"), tr("Height")];
+        let mut i = 0;
+        let fields: [gtk::SpinButton; 4] = names.map(|n| {
+            let (b, s) = area_field(n);
+            grid.attach(&b, i % 2, i / 2, 1, 1);
+            i += 1;
+            s
+        });
+        root.append(&grid);
+        let form = AreaForm { root, drawing, fields, screen, filling: Rc::new(Cell::new(false)) };
+        {
+            let (fields, screen) = (form.fields.clone(), form.screen.clone());
+            form.drawing.set_draw_func(move |d, cr, w, h| {
+                let (sw, sh) = screen.get();
+                if sw == 0 || sh == 0 {
+                    return;
+                }
+                let (w, h) = (f64::from(w), f64::from(h));
+                let k = (w / f64::from(sw)).min(h / f64::from(sh));
+                let (bw, bh) = (f64::from(sw) * k, f64::from(sh) * k);
+                let (ox, oy) = ((w - bw) / 2.0, (h - bh) / 2.0);
+                let c = d.color();
+                cr.set_source_rgba(f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), 0.25);
+                cr.set_line_width(1.0);
+                cr.rectangle(ox + 0.5, oy + 0.5, bw - 1.0, bh - 1.0);
+                let _ = cr.stroke();
+                let v: Vec<f64> = fields.iter().map(|f| f.value()).collect();
+                cr.set_source_rgba(f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), 0.35);
+                cr.rectangle(ox + v[0] * k, oy + v[1] * k, v[2] * k, v[3] * k);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgba(f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), 1.0);
+                let _ = cr.stroke();
+            });
+        }
+        for (i, f) in form.fields.iter().enumerate() {
+            let (fields, screen, filling, drawing) = (form.fields.clone(), form.screen.clone(), form.filling.clone(), form.drawing.clone());
+            f.connect_value_changed(move |_| {
+                if filling.get() {
+                    return;
+                }
+                // the corner and the size stay inside the screen as they are typed (what was typed stays)
+                let (sw, sh) = screen.get();
+                let now = clamp_area(AreaForm::read(&fields), sw, sh, i >= 2);
+                filling.set(true);
+                AreaForm::write(&fields, now);
+                filling.set(false);
+                drawing.queue_draw();
+            });
+        }
+        form
+    }
+
+    fn read(fields: &[gtk::SpinButton; 4]) -> Rect {
+        let v = |i: usize| fields[i].value().max(0.0) as u32;
+        Rect { x: v(0), y: v(1), width: v(2), height: v(3) }
+    }
+
+    fn write(fields: &[gtk::SpinButton; 4], r: Rect) {
+        for (f, v) in fields.iter().zip([r.x, r.y, r.width, r.height]) {
+            f.set_value(f64::from(v));
+        }
+    }
+
+    /// The fields bound to a `width` × `height` screen, with its middle half.
+    fn set_screen(&self, width: u32, height: u32) {
+        self.screen.set((width, height));
+        self.filling.set(true);
+        for (f, max) in self.fields.iter().zip([width, height, width, height]) {
+            f.set_range(0.0, f64::from(max.max(1)));
+        }
+        AreaForm::write(&self.fields, default_area(width, height));
+        self.filling.set(false);
+        self.drawing.queue_draw();
+    }
+
+    fn area(&self) -> Rect {
+        let (w, h) = self.screen.get();
+        clamp_area(AreaForm::read(&self.fields), w, h, false)
+    }
+}
+
 /// Opens the dialog over the Studio.
 pub fn open(t: &Rc<Targets>) {
     let dialog = gtk::Window::builder()
@@ -198,6 +374,7 @@ pub fn open(t: &Rc<Targets>) {
         .resizable(false)
         .css_classes(["cast-dialog", "add-dialog"])
         .build();
+    crate::panic_key::listen(&dialog);
     let no_titlebar = hbox(0);
     no_titlebar.set_visible(false);
     dialog.set_titlebar(Some(&no_titlebar));
@@ -249,7 +426,8 @@ pub fn open(t: &Rc<Targets>) {
     left.append(&opts_title);
     let opts = vbox(10);
     opts.set_margin_top(12);
-    // the cursor is the engine's; the others are the design's and not in the engine yet
+    // the cursor is the engine's; cutting a window's borders opens its layer's Crop in the scene editor; the others are
+    // the design's and not in the engine yet
     t.cursor.add_css_class("add-check");
     if let Some(parent) = t.cursor.parent() {
         if let Some(b) = parent.downcast_ref::<gtk::Box>() {
@@ -257,7 +435,11 @@ pub fn open(t: &Rc<Targets>) {
         }
     }
     opts.append(&t.cursor);
-    for name in [tr("Crop the window's borders"), tr("Record as a separate ISO track"), tr("Show only while the window has focus")] {
+    let crop_borders = gtk::CheckButton::builder().label(tr("Crop the window's borders")).css_classes(["add-check"]).build();
+    crop_borders.set_widget_name("add-crop-borders");
+    crop_borders.set_tooltip_text(Some(tr("The window's layer opens in the scene editor, on its Crop, to cut what you do not want shown")));
+    opts.append(&crop_borders);
+    for name in [tr("Record as a separate ISO track"), tr("Show only while the window has focus")] {
         let c = gtk::CheckButton::builder().label(name).css_classes(["add-check"]).sensitive(false).build();
         c.set_tooltip_text(Some(tr("Not in the engine yet.")));
         opts.append(&c);
@@ -275,7 +457,39 @@ pub fn open(t: &Rc<Targets>) {
     let choices = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).css_classes(["add-choices"]).build();
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&choices).build();
     detail.append(&scroll);
+    // an area: the part of the screen picked above
+    let area = Rc::new(AreaForm::new());
+    detail.append(&area.root);
+    // a picture: the file, read before it is offered
+    let image_box = vbox(8);
+    let pick_image = gtk::Button::builder().css_classes(["add-cancel"]).halign(gtk::Align::Start).build();
+    {
+        let r = hbox(6);
+        r.append(&icon("image", 14, &["text2"]));
+        r.append(&label(tr("Choose a picture…"), &["t12"]));
+        pick_image.set_child(Some(&r));
+    }
+    pick_image.set_widget_name("add-pick-image");
+    image_box.append(&pick_image);
+    let image_name = label("", &["t12", "medium"]);
+    image_name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    image_name.set_max_width_chars(1);
+    image_name.set_hexpand(true);
+    image_box.append(&image_name);
+    detail.append(&image_box);
+    // a text: the lower third's two lines
+    let text_box = vbox(6);
+    text_box.append(&label(tr("Name"), &["t11", "muted"]));
+    let text_name = gtk::Entry::builder().max_length(80).build();
+    text_name.set_widget_name("add-text-name");
+    text_box.append(&text_name);
+    text_box.append(&label(tr("Subtitle"), &["t11", "muted"]));
+    let text_sub = gtk::Entry::builder().max_length(120).build();
+    text_sub.set_widget_name("add-text-subtitle");
+    text_box.append(&text_sub);
+    detail.append(&text_box);
     let detail_note = label("", &["t11", "muted"]);
+    detail_note.set_widget_name("add-note");
     detail_note.set_wrap(true);
     detail_note.set_max_width_chars(1);
     detail_note.set_hexpand(true);
@@ -318,22 +532,55 @@ pub fn open(t: &Rc<Targets>) {
     let cancel = gtk::Button::builder().label(tr("Cancel")).css_classes(["add-cancel"]).build();
     foot.append(&cancel);
     let act = gtk::Button::builder().label(tr("Use this screen")).css_classes(["first-primary"]).build();
+    act.set_widget_name("add-act");
     foot.append(&act);
     root.append(&foot);
     dialog.set_child(Some(&root));
 
     // what the chosen kind shows on the right and does
-    let current: Rc<RefCell<Kind>> = Rc::new(RefCell::new(Kind::Screen));
+    let current: Rc<Cell<Kind>> = Rc::new(Cell::new(Kind::Screen));
+    // the picture chosen and read (None: none yet)
+    let image: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    // whether the action can go now, for the kinds whose fields decide it
+    let ready: Rc<dyn Fn()> = {
+        let (act, current, image, text_name, choices) = (act.clone(), current.clone(), image.clone(), text_name.clone(), choices.clone());
+        Rc::new(move || {
+            let on = match current.get() {
+                Kind::Image => image.borrow().is_some(),
+                Kind::Text => !text_name.text().trim().is_empty(),
+                Kind::Screen | Kind::Window | Kind::Camera | Kind::Area => choices.selected_row().is_some(),
+                _ => true,
+            };
+            act.set_sensitive(on);
+        })
+    };
     let show = {
         let t = t.clone();
-        let (choices, detail_title, detail_note, act, current) =
-            (choices.clone(), detail_title.clone(), detail_note.clone(), act.clone(), current.clone());
+        let (choices, scroll, detail_title, detail_note, act, current, to) =
+            (choices.clone(), scroll.clone(), detail_title.clone(), detail_note.clone(), act.clone(), current.clone(), to.clone());
+        let (area, image_box, text_box, ready, crop_borders) =
+            (area.clone(), image_box.clone(), text_box.clone(), ready.clone(), crop_borders.clone());
         move |k: Kind| {
-            *current.borrow_mut() = k;
+            current.set(k);
             while let Some(r) = choices.row_at_index(0) {
                 choices.remove(&r);
             }
             detail_note.set_label("");
+            scroll.set_visible(matches!(k, Kind::Screen | Kind::Window | Kind::Camera | Kind::Area));
+            // an area's screens leave room for its form (two rows show; more scroll)
+            scroll.set_vexpand(k != Kind::Area);
+            scroll.set_propagate_natural_height(k == Kind::Area);
+            scroll.set_max_content_height(if k == Kind::Area { 140 } else { -1 });
+            area.root.set_visible(k == Kind::Area);
+            image_box.set_visible(k == Kind::Image);
+            text_box.set_visible(k == Kind::Text);
+            crop_borders.set_sensitive(k == Kind::Window);
+            to.set_label(&if k.is_layer() {
+                trf("to the scene “{name}”", &[("name", t.editor.scene_on_air().1)])
+            } else {
+                tr("to the Studio").to_string()
+            });
+            let offered = t.editor.offered();
             match k {
                 Kind::Screen | Kind::Window => {
                     let (prefix, ic) = if k == Kind::Screen { ("m:", "display") } else { ("w:", "window") };
@@ -345,11 +592,39 @@ pub fn open(t: &Rc<Targets>) {
                     for (key, title, what) in rows {
                         choices.append(&choice_row(&title, &what, &key, ic));
                     }
-                    if let Some(first) = choices.row_at_index(0) {
-                        choices.select_row(Some(&first));
-                    }
                     act.set_label(if k == Kind::Screen { tr("Use this screen") } else { tr("Use this window") });
-                    act.set_sensitive(choices.row_at_index(0).is_some());
+                }
+                Kind::Camera => {
+                    detail_title.set_label(tr("Which camera?"));
+                    for c in &offered.cameras {
+                        let what = if c.width > 0 && c.height > 0 { format!("{} × {}", c.width, c.height) } else { String::new() };
+                        choices.append(&choice_row(&c.label(), &what, &format!("c:{}", c.node), "camera"));
+                    }
+                    if offered.cameras.is_empty() {
+                        detail_note.set_label(tr("No camera is offered right now."));
+                    }
+                    act.set_label(tr("Add this camera"));
+                }
+                Kind::Area => {
+                    detail_title.set_label(tr("Which screen, and which part of it?"));
+                    for m in &offered.monitors {
+                        let name = trf("Screen {name}", &[("name", cast_core::text::escape_unsafe(&m.connector))]);
+                        choices.append(&choice_row(&name, &format!("{} × {}", m.width, m.height), &format!("m:{}", m.connector), "crop"));
+                    }
+                    if offered.monitors.is_empty() {
+                        detail_note.set_label(tr("The compositor offers none right now."));
+                    }
+                    act.set_label(tr("Add this area"));
+                }
+                Kind::Image => {
+                    detail_title.set_label(tr("Picture"));
+                    detail_note.set_label(tr("It goes under the other layers, filling the scene: move it in the scene editor."));
+                    act.set_label(tr("Add the picture"));
+                }
+                Kind::Text => {
+                    detail_title.set_label(tr("Lower third"));
+                    detail_note.set_label(tr("A name and, under it, a subtitle, at the bottom left of the scene."));
+                    act.set_label(tr("Add the text"));
                 }
                 Kind::Microphone | Kind::SystemSound => {
                     let mic = k == Kind::Microphone;
@@ -360,13 +635,63 @@ pub fn open(t: &Rc<Targets>) {
                         tr("Everything the computer plays goes into the recording.")
                     });
                     act.set_label(if mic { tr("Turn on the microphone") } else { tr("Turn on the computer's sound") });
-                    act.set_sensitive(true);
                 }
                 _ => {}
             }
+            if let Some(first) = choices.row_at_index(0) {
+                choices.select_row(Some(&first));
+            }
+            ready();
         }
     };
     let show = Rc::new(show);
+    {
+        // a screen picked for an area: the form is bound to its size
+        let (t, area, current, ready) = (t.clone(), area.clone(), current.clone(), ready.clone());
+        choices.connect_row_selected(move |_, row| {
+            if let (Kind::Area, Some(row)) = (current.get(), row) {
+                let (w, h) = monitor_size(&row.widget_name(), &t.editor.offered());
+                area.set_screen(w, h);
+            }
+            ready();
+        });
+    }
+    {
+        let ready = ready.clone();
+        text_name.connect_changed(move |_| ready());
+    }
+    {
+        let (dialog, image, image_name, detail_note, ready) = (dialog.clone(), image.clone(), image_name.clone(), detail_note.clone(), ready.clone());
+        pick_image.connect_clicked(move |_| {
+            let chooser = gtk::FileDialog::builder().title(tr("A picture for the scene")).modal(true).build();
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some(tr("Pictures")));
+            filter.add_pixbuf_formats();
+            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            chooser.set_filters(Some(&filters));
+            let (image, image_name, detail_note, ready) = (image.clone(), image_name.clone(), detail_note.clone(), ready.clone());
+            chooser.open(Some(&dialog), gtk::gio::Cancellable::NONE, move |r| {
+                let Some(path) = r.ok().and_then(|f| f.path()) else { return };
+                // read now (off the window's thread): a bad or too large file says so here, not when recording
+                *image.borrow_mut() = None;
+                image_name.set_label(&crate::layer_images::file_name(&path.to_string_lossy()));
+                detail_note.set_label(tr("Reading the picture…"));
+                ready();
+                let (image, detail_note, ready) = (image.clone(), detail_note.clone(), ready.clone());
+                crate::layer_images::prepare(path.clone(), move |r| {
+                    match r {
+                        Ok(_) => {
+                            *image.borrow_mut() = Some(path);
+                            detail_note.set_label(tr("It goes under the other layers, filling the scene: move it in the scene editor."));
+                        }
+                        Err(why) => detail_note.set_label(&why),
+                    }
+                    ready();
+                });
+            });
+        });
+    }
     for (k, c) in &cards {
         let (k, show) = (*k, show.clone());
         c.connect_toggled(move |c| {
@@ -420,20 +745,51 @@ pub fn open(t: &Rc<Targets>) {
         });
     }
     {
-        let (t, d, choices, current) = (t.clone(), dialog.clone(), choices.clone(), current.clone());
+        let (t, d, choices, current, detail_note) = (t.clone(), dialog.clone(), choices.clone(), current.clone(), detail_note.clone());
+        let (area, image, text_name, text_sub, crop_borders) =
+            (area.clone(), image.clone(), text_name.clone(), text_sub.clone(), crop_borders.clone());
         act.connect_clicked(move |_| {
-            match *current.borrow() {
+            let key = choices.selected_row().map(|r| r.widget_name().to_string()).unwrap_or_default();
+            let offered = t.editor.offered();
+            // a scene's layer: added through the editor (it says why not: a recording runs, the scene is full)
+            let layer = match current.get() {
+                Kind::Camera => layer_source(&key, &offered).map(|s| (s, None)),
+                Kind::Area => layer_source(&key, &offered).map(|s| (s, Some(area.area()))),
+                Kind::Image => image.borrow().as_ref().map(|p| (SceneSource::Picture { file: p.to_string_lossy().into_owned() }, None)),
+                Kind::Text => {
+                    let name = text_name.text().trim().to_string();
+                    (!name.is_empty()).then(|| (SceneSource::NameTag { title: name, subtitle: text_sub.text().trim().to_string() }, None))
+                }
+                _ => None,
+            };
+            if current.get().is_layer() {
+                let Some((source, crop)) = layer else {
+                    detail_note.set_label(tr("It is not on offer any more: choose again."));
+                    return;
+                };
+                if let Err(why) = t.editor.add_to_scene_on_air(source, crop) {
+                    detail_note.set_label(&why);
+                    return;
+                }
+                d.close();
+                return;
+            }
+            match current.get() {
                 Kind::Screen | Kind::Window => {
-                    if let Some(sel) = choices.selected_row() {
-                        let key = sel.widget_name();
-                        let mut i = 0;
-                        while let Some(row) = t.sources.row_at_index(i) {
-                            i += 1;
-                            if row.widget_name() == key {
-                                t.sources.select_row(Some(&row));
-                                break;
-                            }
+                    let mut i = 0;
+                    while let Some(row) = t.sources.row_at_index(i) {
+                        i += 1;
+                        if row.widget_name() == key.as_str() {
+                            t.sources.select_row(Some(&row));
+                            break;
                         }
+                    }
+                    // its borders are cut on its layer's Crop, in the scene editor
+                    if current.get() == Kind::Window && crop_borders.is_active() {
+                        d.close();
+                        (t.open_editor)();
+                        t.editor.show_base_layer();
+                        return;
                     }
                 }
                 Kind::Microphone => t.mic.set_active(true),
@@ -463,6 +819,227 @@ list.add-choices row { border-radius: 6px; padding: 0; margin-bottom: 6px; }
 list.add-choices row:selected { background: @k_raised; box-shadow: inset 0 0 0 1px @k_accent; }
 .add-choice { min-height: 64px; padding: 0 10px; }
 checkbutton.add-check { color: @k_text2; font-size: 12px; }
+spinbutton.add-num { min-height: 28px; font-size: 12px; }
 .add-line { min-height: 1px; background: @k_border; margin: 0 -24px; }
 button.add-cancel { min-height: 32px; padding: 0 12px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; color: @k_text; font-size: 12px; }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CameraInfo, MonitorInfo, Profile};
+    use crate::scenes::{Scenes, MAX_LAYERS};
+
+    fn offered() -> SourceList {
+        SourceList {
+            monitors: vec![MonitorInfo { connector: "DP-1".into(), name: "Lab".into(), width: 2560, height: 1440, refresh_hz: 60.0 }],
+            windows: Vec::new(),
+            cameras: vec![CameraInfo { node: "cam-1".into(), name: "Webcam".into(), width: 1280, height: 720, program: false }],
+        }
+    }
+
+    #[test]
+    fn an_area_stays_inside_its_screen() {
+        assert_eq!(default_area(2560, 1440), Rect { x: 640, y: 360, width: 1280, height: 720 });
+        // a corner typed too far: the corner gives way (the size stays)
+        assert_eq!(clamp_area(Rect { x: 2000, y: 10, width: 5000, height: 100 }, 2560, 1440, false), Rect { x: 0, y: 10, width: 2560, height: 100 });
+        assert_eq!(
+            clamp_area(Rect { x: 2500, y: 1400, width: 300, height: 300 }, 2560, 1440, false),
+            Rect { x: 2260, y: 1140, width: 300, height: 300 }
+        );
+        // a size typed too large: the size gives way at the edge (the corner stays)
+        assert_eq!(clamp_area(Rect { x: 100, y: 50, width: 9000, height: 450 }, 2560, 1440, true), Rect { x: 100, y: 50, width: 2460, height: 450 });
+        assert_eq!(
+            clamp_area(Rect { x: 2555, y: 0, width: 300, height: 9 }, 2560, 1440, true),
+            Rect { x: 2560 - MIN_AREA, y: 0, width: MIN_AREA, height: MIN_AREA }
+        );
+        // never a sliver (the engine refuses an empty crop)
+        assert_eq!(clamp_area(Rect { x: 0, y: 0, width: 0, height: 3 }, 2560, 1440, false), Rect { x: 0, y: 0, width: MIN_AREA, height: MIN_AREA });
+        // a screen smaller than the smallest area: the whole screen
+        assert_eq!(clamp_area(Rect { x: 5, y: 5, width: 1, height: 1 }, 8, 6, false), Rect { x: 0, y: 0, width: 8, height: 6 });
+    }
+
+    #[test]
+    fn a_choice_is_the_source_on_offer_or_none() {
+        let o = offered();
+        assert_eq!(layer_source("c:cam-1", &o), Some(SceneSource::Camera { node: "cam-1".into(), name: "Webcam".into() }));
+        assert_eq!(layer_source("m:DP-1", &o), Some(SceneSource::Monitor { connector: "DP-1".into() }));
+        assert_eq!(layer_source("c:gone", &o), None, "a camera unplugged meanwhile");
+        assert_eq!(layer_source("w:7", &o), None, "a window is the Studio's source, not a layer here");
+        assert_eq!(monitor_size("m:DP-1", &o), (2560, 1440));
+        assert_eq!(monitor_size("m:HDMI-9", &o), (0, 0));
+    }
+
+    fn find(w: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+        if w.widget_name() == name {
+            return Some(w.clone());
+        }
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            if let Some(f) = find(&x, name) {
+                return Some(f);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+
+    fn spins(w: &gtk::Widget, v: &mut Vec<gtk::SpinButton>) {
+        if let Some(s) = w.downcast_ref::<gtk::SpinButton>() {
+            v.push(s.clone());
+            return;
+        }
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            spins(&x, v);
+            c = x.next_sibling();
+        }
+    }
+
+    fn dialog() -> Option<gtk::Window> {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|w| w.has_css_class("add-dialog") && w.is_visible())
+    }
+
+    fn spin(secs: f64) {
+        let ctx = gtk::glib::MainContext::default();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs_f64() < secs {
+            ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Each kind of layer, chosen and added in the dialog itself, is in the scene on the air: a camera, a lower third, an
+    /// area of a screen (its crop, its place of the crop's shape); while recording or with the scene full, nothing is
+    /// added and the dialog says why; a window with "Crop the window's borders" becomes the Studio's source and opens
+    /// the scene editor.
+    #[test]
+    #[ignore = "needs a display (headless: xvfb-run -a)"]
+    fn each_kind_adds_its_layer_to_the_scene_on_the_air() {
+        crate::on_gtk(|| {
+            let dir = cast_core::testing::path("kalango-cast-add-source");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut scenes = Scenes::default();
+            scenes.collection(Profile::Work, || Some(SceneSource::Monitor { connector: "DP-1".into() }));
+            let state = Rc::new(RefCell::new(scenes));
+            let saver = crate::scenes::Saver::new(state.clone(), dir.join("cenas.json"), true);
+            let (_page, ed) = crate::scene_editor::page(state.clone(), saver);
+            ed.set_context(Profile::Work, &offered(), true);
+            let sources = gtk::ListBox::new();
+            let row = gtk::ListBoxRow::builder().child(&label("Editor", &[])).tooltip_text("Editor de texto").build();
+            row.set_widget_name("w:7");
+            sources.append(&row);
+            let opened = Rc::new(Cell::new(false));
+            let t = Rc::new(Targets {
+                window: gtk::ApplicationWindow::builder().build(),
+                sources: sources.clone(),
+                mic: gtk::Switch::new(),
+                desktop: gtk::Switch::new(),
+                cursor: gtk::CheckButton::new(),
+                scrim: hbox(0),
+                editor: ed.clone(),
+                open_editor: {
+                    let opened = opened.clone();
+                    Rc::new(move || opened.set(true))
+                },
+            });
+            let layers = || state.borrow().collections["work"].scenes[0].layers.clone();
+            let pick = |d: &gtk::Window, kind: &str| {
+                find(d.upcast_ref(), &format!("add-kind-{kind}")).and_downcast::<gtk::ToggleButton>().unwrap().set_active(true);
+            };
+            let act = |d: &gtk::Window| {
+                let b = find(d.upcast_ref(), "add-act").and_downcast::<gtk::Button>().unwrap();
+                assert!(b.is_sensitive(), "the action is on");
+                b.emit_clicked();
+                spin(0.1);
+            };
+            let note = |d: &gtk::Window| find(d.upcast_ref(), "add-note").and_downcast::<gtk::Label>().unwrap().label().to_string();
+
+            // a camera
+            open(&t);
+            let d = dialog().expect("the dialog");
+            pick(&d, "Camera");
+            act(&d);
+            assert!(dialog().is_none(), "closed once added");
+            let l = layers();
+            assert_eq!(l.len(), 2);
+            assert_eq!(l[1].source, SceneSource::Camera { node: "cam-1".into(), name: "Webcam".into() });
+
+            // a lower third: its two lines
+            open(&t);
+            let d = dialog().unwrap();
+            pick(&d, "Text");
+            let b = find(d.upcast_ref(), "add-act").and_downcast::<gtk::Button>().unwrap();
+            assert!(!b.is_sensitive(), "no name yet: nothing to add");
+            find(d.upcast_ref(), "add-text-name").and_downcast::<gtk::Entry>().unwrap().set_text("Marina Duarte");
+            find(d.upcast_ref(), "add-text-subtitle").and_downcast::<gtk::Entry>().unwrap().set_text("Oficina de Rust");
+            act(&d);
+            assert_eq!(layers()[2].source, SceneSource::NameTag { title: "Marina Duarte".into(), subtitle: "Oficina de Rust".into() });
+
+            // an area of a screen: the part typed, kept inside the screen; its place has the crop's shape
+            open(&t);
+            let d = dialog().unwrap();
+            pick(&d, "Area");
+            let mut s = Vec::new();
+            spins(d.upcast_ref(), &mut s);
+            assert_eq!(s.len(), 4);
+            assert_eq!(s.iter().map(|s| s.value() as u32).collect::<Vec<_>>(), vec![640, 360, 1280, 720], "the screen's middle half first");
+            for (s, v) in s.iter().zip([100.0, 50.0, 800.0, 450.0]) {
+                s.set_value(v);
+            }
+            s[2].set_value(9000.0);
+            assert_eq!(s[2].value() as u32, 2560 - 100, "never wider than the screen from its corner");
+            s[2].set_value(800.0);
+            act(&d);
+            let area = layers().into_iter().find(|l| l.crop.is_some()).expect("the area's layer");
+            assert_eq!(area.source, SceneSource::Monitor { connector: "DP-1".into() });
+            assert_eq!(area.crop, Some(Rect { x: 100, y: 50, width: 800, height: 450 }));
+            let p = area.place;
+            assert!((f64::from(p.width) / f64::from(p.height) - 800.0 / 450.0).abs() < 0.01, "{p:?}");
+
+            // while recording: nothing added, and why
+            ed.set_context(Profile::Work, &offered(), false);
+            let before = layers();
+            open(&t);
+            let d = dialog().unwrap();
+            pick(&d, "Camera");
+            act(&d);
+            assert_eq!(layers(), before);
+            assert_eq!(note(&d), tr("The scenes do not change while recording: add it when the recording ends."));
+            assert!(dialog().is_some(), "it stays open, saying why");
+            d.close();
+            spin(0.05);
+
+            // a window whose borders are to be cut: the Studio's source, then the scene editor on its layer
+            open(&t);
+            let d = dialog().unwrap();
+            pick(&d, "Window");
+            find(d.upcast_ref(), "add-crop-borders").and_downcast::<gtk::CheckButton>().unwrap().set_active(true);
+            act(&d);
+            assert_eq!(sources.selected_row().map(|r| r.widget_name().to_string()), Some("w:7".into()));
+            assert!(opened.get(), "the scene editor opened");
+            assert!(dialog().is_none());
+
+            // the scene full: said, nothing added
+            ed.set_context(Profile::Work, &offered(), true);
+            while layers().len() < MAX_LAYERS {
+                state.borrow_mut().collections.get_mut("work").unwrap().scenes[0]
+                    .layers
+                    .push(crate::scenes::full(SceneSource::NameTag { title: "x".into(), subtitle: String::new() }));
+            }
+            open(&t);
+            let d = dialog().unwrap();
+            pick(&d, "Camera");
+            act(&d);
+            assert_eq!(layers().len(), MAX_LAYERS);
+            assert!(note(&d).contains(&MAX_LAYERS.to_string()), "{}", note(&d));
+            d.close();
+            spin(0.05);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+}

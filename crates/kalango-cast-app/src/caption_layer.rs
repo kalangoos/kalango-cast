@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cast_core::{tr, Format};
+use cast_core::{tr, Format, Place};
 use gtk::glib;
 
-use crate::scenes::{CaptionStyle, Purpose};
+use crate::scenes::{canvas_of, CaptionStyle, Collection, Purpose, SceneLayer, SceneSource, CAPTION_SIZE, CAPTION_SIZES, MAX_LAYERS};
 
 /// The fewest milliseconds between two updates of the pictures.
 pub const MIN_GAP: Duration = Duration::from_millis(150);
@@ -253,6 +253,20 @@ pub fn heard(text: &str) {
     changed();
 }
 
+/// What is shown goes at once (the microphone was muted: the last words heard leave the video).
+pub fn clear() {
+    let shown = BURNER.with(|b| {
+        let mut b = b.borrow_mut();
+        if let Some(t) = b.clear.take() {
+            t.remove();
+        }
+        b.line.take().is_some()
+    });
+    if shown {
+        changed();
+    }
+}
+
 /// What the pictures show changed: they are drawn again soon (at once, unless the last update was less than
 /// [`MIN_GAP`] ago).
 fn changed() {
@@ -296,6 +310,165 @@ fn flush() {
     }
 }
 
+// ---- the captions layers of a profile's scenes, as the Captions page shows and changes them ----------------------
+
+/// The margins the captions may keep from the edge they sit on, px of each format's canvas.
+pub const MARGINS: std::ops::RangeInclusive<u32> = 0..=320;
+/// The margin of a captions layer as the scene editor adds it (64 px above the canvas's bottom in every format).
+pub const DEFAULT_MARGIN: u32 = 64;
+
+/// How a collection's scenes burn the captions into the video: what the Captions page shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Burn {
+    /// The scenes, and those with a captions layer.
+    pub scenes: usize,
+    pub with: usize,
+    /// The look of the first captions layer (the page changes them all alike); the defaults when there is none.
+    pub style: CaptionStyle,
+    pub size: u32,
+    /// At the top of the picture (else at the bottom), `margin` px from that edge (16:9 canvas).
+    pub top: bool,
+    pub margin: u32,
+}
+
+impl Burn {
+    /// Every scene has its captions layer.
+    pub fn all(&self) -> bool {
+        self.scenes > 0 && self.with == self.scenes
+    }
+}
+
+fn is_captions(l: &SceneLayer) -> bool {
+    matches!(l.source, SceneSource::Captions { .. })
+}
+
+/// Which edge `p` sits on (the nearer one: its middle above the canvas's middle is the top) and its distance from it.
+fn edge_of(p: Place, canvas_h: u32) -> (bool, u32) {
+    let (y, h, ch) = (i64::from(p.y), i64::from(p.height), i64::from(canvas_h));
+    let top = 2 * y + h < ch;
+    let margin = if top { y } else { ch - y - h };
+    (top, margin.clamp(0, i64::from(u32::MAX)) as u32)
+}
+
+/// The captions as the collection burns them.
+pub fn burn_of(c: &Collection) -> Burn {
+    let with = c.scenes.iter().filter(|s| s.layers.iter().any(is_captions)).count();
+    let first = c.scenes.iter().flat_map(|s| s.layers.iter()).find(|l| is_captions(l));
+    let (style, size) = match first.map(|l| &l.source) {
+        Some(SceneSource::Captions { style, size }) => (*style, *size),
+        _ => (CaptionStyle::Band, CAPTION_SIZE),
+    };
+    let (top, margin) = first.map(|l| edge_of(l.place, crate::scenes::CANVAS.1)).unwrap_or((false, DEFAULT_MARGIN));
+    Burn { scenes: c.scenes.len(), with, style, size, top, margin }
+}
+
+/// Puts `l` on the top or the bottom edge, `margin` px from it, in every format (keeping it on the canvas).
+fn put_on_edge(l: &mut SceneLayer, top: bool, margin: u32) {
+    for f in Format::ALL {
+        let (_, ch) = canvas_of(f);
+        let p = l.place_mut(f);
+        p.height = p.height.clamp(1, ch);
+        let room = ch - p.height;
+        let m = margin.min(room);
+        p.y = if top { m } else { room - m } as i32;
+    }
+}
+
+/// Changes every captions layer of `c` with `f`; whether one changed.
+fn each_layer(c: &mut Collection, mut f: impl FnMut(&mut SceneLayer)) -> bool {
+    let mut changed = false;
+    for l in c.scenes.iter_mut().flat_map(|s| s.layers.iter_mut()).filter(|l| is_captions(l)) {
+        let before = l.clone();
+        f(l);
+        crate::scenes::sanitize(l);
+        changed |= *l != before;
+    }
+    changed
+}
+
+/// Burns the captions into every scene (`on`: a captions layer on top of the scenes without one, with the look of
+/// `look`) or into none (`!on`: every captions layer goes). Whether it changed, and the scenes left without one because
+/// they are full ([`MAX_LAYERS`]).
+pub fn set_burn(c: &mut Collection, on: bool, look: Burn) -> (bool, usize) {
+    let (mut changed, mut full) = (false, 0);
+    for s in &mut c.scenes {
+        let has = s.layers.iter().any(is_captions);
+        if on && !has {
+            if s.layers.len() >= MAX_LAYERS {
+                full += 1;
+                continue;
+            }
+            // where the scene editor puts it, then the page's look
+            let (place, places) = crate::scenes::caption_places();
+            let size = look.size.clamp(*CAPTION_SIZES.start(), *CAPTION_SIZES.end());
+            let mut l = SceneLayer { place, places, ..crate::scenes::full(SceneSource::Captions { style: look.style, size: CAPTION_SIZE }) };
+            resize(&mut l, size);
+            put_on_edge(&mut l, look.top, look.margin);
+            crate::scenes::sanitize(&mut l);
+            s.layers.push(l);
+            crate::groups::normalize(s);
+            changed = true;
+        } else if !on && has {
+            s.layers.retain(|l| !is_captions(l));
+            crate::groups::normalize(s);
+            changed = true;
+        }
+    }
+    (changed, full)
+}
+
+/// Every captions layer drawn in `style`.
+pub fn set_style(c: &mut Collection, style: CaptionStyle) -> bool {
+    each_layer(c, |l| {
+        if let SceneSource::Captions { style: s, .. } = &mut l.source {
+            *s = style;
+        }
+    })
+}
+
+/// Every captions layer at the top (or the bottom), its margin kept.
+pub fn set_top(c: &mut Collection, top: bool) -> bool {
+    each_layer(c, |l| {
+        let (_, margin) = edge_of(l.place, crate::scenes::CANVAS.1);
+        put_on_edge(l, top, margin);
+    })
+}
+
+/// Every captions layer `margin` px from its edge.
+pub fn set_margin(c: &mut Collection, margin: u32) -> bool {
+    let margin = margin.clamp(*MARGINS.start(), *MARGINS.end());
+    each_layer(c, |l| {
+        let (top, _) = edge_of(l.place, crate::scenes::CANVAS.1);
+        put_on_edge(l, top, margin);
+    })
+}
+
+/// `l`'s text `size` px; its place grows or shrinks with it in every format (as many lines fit as before), the edge it
+/// sits on and its margin kept.
+fn resize(l: &mut SceneLayer, size: u32) {
+    let SceneSource::Captions { size: old, .. } = &mut l.source else { return };
+    let from = (*old).max(1);
+    *old = size;
+    if from == size {
+        return;
+    }
+    for f in Format::ALL {
+        let (_, ch) = canvas_of(f);
+        let p = l.place_mut(f);
+        let (top, margin) = edge_of(*p, ch);
+        p.height = ((u64::from(p.height) * u64::from(size) / u64::from(from)) as u32).clamp(1, ch);
+        let room = ch - p.height;
+        let m = margin.min(room);
+        p.y = if top { m } else { room - m } as i32;
+    }
+}
+
+/// Every captions layer's text `size` px (in [`CAPTION_SIZES`]).
+pub fn set_size(c: &mut Collection, size: u32) -> bool {
+    let size = size.clamp(*CAPTION_SIZES.start(), *CAPTION_SIZES.end());
+    each_layer(c, |l| resize(l, size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +506,108 @@ mod tests {
         let big = Spec { width: 3840, height: 400, ..spec(Purpose::Record) };
         assert_eq!(big.drawn(), (1920, 200, 18.0));
         let _ = std::fs::remove_dir_all(dir());
+    }
+
+    fn screen() -> SceneLayer {
+        crate::scenes::full(SceneSource::Monitor { connector: "DP-1".into() })
+    }
+
+    fn two_scenes() -> Collection {
+        let mut c = Collection::starting_with(Some(SceneSource::Monitor { connector: "DP-1".into() }));
+        c.scenes.push(crate::scenes::SceneDef::new("Outra", vec![screen()]));
+        c
+    }
+
+    fn captions(c: &Collection) -> Vec<&SceneLayer> {
+        c.scenes.iter().flat_map(|s| s.layers.iter()).filter(|l| is_captions(l)).collect()
+    }
+
+    /// The Captions page's "Burn into the video": on, every scene gets the layer the scene editor adds (on top, the band
+    /// 64 px above the bottom in every format), with the page's look; off, every captions layer goes; a full scene is
+    /// left out and counted.
+    #[test]
+    fn burning_in_adds_and_removes_the_captions_layer_of_every_scene() {
+        let mut c = two_scenes();
+        let off = burn_of(&c);
+        assert_eq!((off.scenes, off.with, off.all()), (2, 0, false));
+        assert_eq!((off.style, off.size, off.top, off.margin), (CaptionStyle::Band, CAPTION_SIZE, false, DEFAULT_MARGIN));
+        assert_eq!(set_burn(&mut c, true, off), (true, 0));
+        let b = burn_of(&c);
+        assert!(b.all(), "{b:?}");
+        let (place, places) = crate::scenes::caption_places();
+        for s in &c.scenes {
+            let l = s.layers.last().unwrap();
+            assert!(is_captions(l), "on top of the stack");
+            assert_eq!((l.place, l.places), (place, places), "where the scene editor puts it");
+        }
+        assert_eq!(set_burn(&mut c, true, b), (false, 0), "twice: nothing more");
+        // one scene full: left out, said
+        c.scenes.push(crate::scenes::SceneDef::new("Cheia", (0..MAX_LAYERS).map(|_| screen()).collect()));
+        assert_eq!(set_burn(&mut c, true, b), (false, 1));
+        assert_eq!((burn_of(&c).with, burn_of(&c).scenes), (2, 3));
+        assert_eq!(set_burn(&mut c, false, b), (true, 0));
+        assert!(captions(&c).is_empty());
+        assert_eq!(c.scenes[0].layers, vec![screen()], "the other layers stay");
+        // on again with the page's look: outlined, at the top, 100 px from it, larger
+        let look = Burn { style: CaptionStyle::Outline, size: 72, top: true, margin: 100, ..b };
+        set_burn(&mut c, true, look);
+        let l = captions(&c)[0];
+        assert_eq!(l.source, SceneSource::Captions { style: CaptionStyle::Outline, size: 72 });
+        assert_eq!((l.place.y, l.place.height), (100, 360), "twice the text, twice the band");
+        let after = burn_of(&c);
+        assert_eq!((after.style, after.size, after.top, after.margin), (CaptionStyle::Outline, 72, true, 100));
+    }
+
+    /// The look: style, edge, margin and size change every captions layer, in every format; the margin and the size stay
+    /// on the canvas.
+    #[test]
+    fn the_look_changes_every_captions_layer_in_every_format() {
+        let mut c = two_scenes();
+        let look = burn_of(&c);
+        set_burn(&mut c, true, look);
+        assert!(set_style(&mut c, CaptionStyle::Outline));
+        assert!(!set_style(&mut c, CaptionStyle::Outline), "the same: nothing changes");
+        assert!(captions(&c).iter().all(|l| matches!(l.source, SceneSource::Captions { style: CaptionStyle::Outline, .. })));
+        assert!(set_top(&mut c, true));
+        for l in captions(&c) {
+            for f in Format::ALL {
+                assert_eq!(l.place_in(f).y, DEFAULT_MARGIN as i32, "{f:?}: at the top, the margin kept");
+            }
+        }
+        assert!(burn_of(&c).top);
+        assert!(set_margin(&mut c, 10));
+        assert_eq!(captions(&c)[1].place_in(Format::Vertical).y, 10);
+        assert!(set_top(&mut c, false));
+        for l in captions(&c) {
+            for f in Format::ALL {
+                let (_, ch) = canvas_of(f);
+                let p = l.place_in(f);
+                assert_eq!(p.y + p.height as i32, ch as i32 - 10, "{f:?}: at the bottom, 10 px above it");
+            }
+        }
+        assert_eq!((burn_of(&c).top, burn_of(&c).margin), (false, 10));
+        // a margin past the range, or past the room: the layer stays whole on the canvas
+        set_margin(&mut c, 5000);
+        assert_eq!(burn_of(&c).margin, *MARGINS.end());
+        // the size: the text and the band with it, the bottom edge kept
+        let h = captions(&c)[0].place.height;
+        assert!(set_size(&mut c, CAPTION_SIZE * 2));
+        let l = captions(&c)[0];
+        assert_eq!((l.place.height, burn_of(&c).size), (h * 2, CAPTION_SIZE * 2));
+        assert_eq!(edge_of(l.place, crate::scenes::CANVAS.1), (false, *MARGINS.end()));
+        set_size(&mut c, 10_000);
+        assert_eq!(burn_of(&c).size, *CAPTION_SIZES.end());
+        for l in captions(&c) {
+            for f in Format::ALL {
+                let (_, ch) = canvas_of(f);
+                let p = l.place_in(f);
+                assert!(p.y >= 0 && p.y as u32 + p.height <= ch, "{f:?}: on the canvas {p:?}");
+            }
+        }
+        // nothing to change without a captions layer
+        let look = burn_of(&c);
+        set_burn(&mut c, false, look);
+        assert!(!set_style(&mut c, CaptionStyle::Band) && !set_top(&mut c, true) && !set_size(&mut c, 40) && !set_margin(&mut c, 3));
     }
 
     /// What one line heard costs the app: the three formats' pictures (the default places) drawn and written.

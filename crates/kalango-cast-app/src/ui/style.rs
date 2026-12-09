@@ -271,18 +271,3 @@ textview, textview text { background: @k_field; color: @k_text2; }
 pub fn css(light: bool) -> String {
     format!("{}{}{}", if light { LIGHT } else { DARK }, if light { SELECT_LIGHT } else { SELECT_DARK }, RULES,)
 }
-
-/// Light when asked (`KALANGO_CAST_TEMA=claro`) or when the system says so; dark otherwise (the KalangoOS default).
-pub fn wants_light() -> bool {
-    match std::env::var("KALANGO_CAST_TEMA").ok().as_deref() {
-        Some("claro" | "light") => return true,
-        Some("escuro" | "dark") => return false,
-        _ => {}
-    }
-    gtk::Settings::default().is_some_and(|s| {
-        use gtk::prelude::ObjectExt;
-        let prefer_dark: bool = s.property("gtk-application-prefer-dark-theme");
-        let theme: Option<String> = s.property("gtk-theme-name");
-        !prefer_dark && theme.is_some_and(|t| t.to_ascii_lowercase().contains("light"))
-    })
-}

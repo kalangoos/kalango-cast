@@ -325,6 +325,8 @@ pub struct StartConfig {
     pub preset: Preset,
     /// A scene recording: `scene` and `collection` as the engine takes them (`source` alone when none).
     pub scene: Option<Value>,
+    /// Muted from its first sample (the panic key pressed while it waited to start).
+    pub muted: bool,
 }
 
 impl StartConfig {
@@ -349,6 +351,9 @@ impl StartConfig {
             if let Some(f) = sc.get("formats") {
                 v["formats"] = f.clone();
             }
+        }
+        if self.muted {
+            v["muted"] = json!({"desktop": true, "mic": true});
         }
         v
     }
@@ -476,6 +481,12 @@ pub enum Msg {
     },
     /// The daemon's answer to a scene switch.
     SceneSwitched(Result<(), String>),
+    /// The service's answer, come at `at`, to muting or unmuting the recording's sounds (the panic key, the Mixer's Mute):
+    /// what is muted now (the computer's sound, the microphone), or why not.
+    Muted {
+        at: Instant,
+        muted: Result<(bool, bool), String>,
+    },
     /// The daemon's answer to "Relink" (capture again the sources the recording lost that are back): what became of
     /// each.
     Relinked(Result<Value, String>),
@@ -728,6 +739,10 @@ pub struct Model {
     pub stopped_file: Option<String>,
     /// What the recording in progress captures, as its status says: (the computer's sound, the microphone).
     pub capture_now: Option<(bool, bool)>,
+    /// What the recording in progress has muted (the computer's sound, the microphone): silence goes in their place.
+    pub muted_now: (bool, bool),
+    /// When the service last answered a mute: a status asked before it knows nothing of it.
+    pub muted_at: Option<Instant>,
     /// What the replay card says of the last clip asked (the button and F9 say the same, in the banner too).
     pub clip_note: Option<String>,
     /// A clip is being asked (its answer is not in yet).
@@ -827,6 +842,8 @@ impl Default for Model {
             service_notice: false,
             stopped_file: None,
             capture_now: None,
+            muted_now: (false, false),
+            muted_at: None,
         }
     }
 }
@@ -866,6 +883,19 @@ impl Model {
     /// The person can change what is recorded only while nothing is starting or running.
     pub fn can_configure(&self) -> bool {
         matches!(self.phase, Phase::Idle | Phase::Error(_))
+    }
+
+    /// What records now, for the panic key: this window's recording, or any other the service says runs.
+    pub fn panic_stage(&self) -> crate::panic_key::Stage {
+        use crate::panic_key::Stage;
+        match self.phase {
+            Phase::Recording | Phase::Stopping => Stage::Own,
+            // (the service says a recording started before it answers the start: it is most likely this one)
+            Phase::Starting => Stage::Starting,
+            _ if self.service_recording.is_some() || self.capture_now.is_some() => Stage::Other,
+            Phase::AwaitingConsent => Stage::Starting,
+            Phase::Idle | Phase::Error(_) => Stage::Nothing,
+        }
     }
 
     /// The Record button can be pressed (the daemon is up and capture works).
@@ -1341,6 +1371,11 @@ impl Model {
                 }
             }
             Msg::SceneSwitched(Err(why)) => self.notice = Some(why),
+            Msg::Muted { at, muted: Ok(m) } => {
+                self.muted_now = m;
+                self.muted_at = Some(at);
+            }
+            Msg::Muted { muted: Err(why), .. } => self.notice = Some(why),
             Msg::Relinked(Err(why)) => self.relink_said = Some(why),
             Msg::Relinked(Ok(v)) => {
                 let list = v["relinked"].as_array().cloned().unwrap_or_default();
@@ -1825,6 +1860,13 @@ impl Model {
                     // nothing records (or it is still starting): nothing to say yet
                     _ => None,
                 };
+                // and what it has muted (the panic key, the Mixer's Mute); a status asked before the last mute's answer is
+                // of before it: "muted" never goes out for a moment, nor the captions' silence with it
+                if self.capture_now.is_none() {
+                    self.muted_now = (false, false);
+                } else if self.muted_at.is_none_or(|at| self.status_asked.is_some_and(|asked| asked > at)) {
+                    self.muted_now = (v["muted_desktop"].as_bool().unwrap_or(false), v["muted_mic"].as_bool().unwrap_or(false));
+                }
                 // something to say that does not stop the recording (the new one could not take the old one's place)
                 if self.phase == Phase::Recording {
                     if let Some(w) = v["warning"].as_str() {
@@ -3377,6 +3419,7 @@ mod tests {
             source: Source::Monitor { connector: "DP-1".into() },
             path: "/home/x/Videos/a.mp4".into(),
             preset: p.preset(),
+            muted: false,
             scene: None,
         };
         assert_eq!(Profile::Gamer.preset().fps, 60);
@@ -3395,6 +3438,10 @@ mod tests {
         let mut hidden = cfg(Profile::Work);
         hidden.preset.cursor = false;
         assert!(!cast_engine::rpc::parse_start(&hidden.to_params()).unwrap().cursor);
+        // muted from the start (the panic key while it waited): said only then
+        assert!(cfg(Profile::Work).to_params().get("muted").is_none());
+        let muted = StartConfig { muted: true, ..cfg(Profile::Work) };
+        assert_eq!(muted.to_params()["muted"], json!({"desktop": true, "mic": true}));
         let w = StartConfig { source: Source::Window { id: 7 }, ..cfg(Profile::Work) };
         assert!(cast_engine::rpc::parse_start(&w.to_params()).is_ok());
     }
@@ -3534,5 +3581,64 @@ mod tests {
         assert_eq!(m.update(Msg::StartClicked), vec![Effect::StartRecording], "relayed: not by hand");
         // a start while one is starting: nothing, by hand or not
         assert!(m.update(Msg::StartByHand).is_empty());
+    }
+
+    /// What the panic key acts on: anything that records (this window's, another program's), then a start under way.
+    #[test]
+    fn the_panic_key_sees_whatever_records() {
+        use crate::panic_key::Stage;
+        let mut m = Model::default();
+        assert_eq!(m.panic_stage(), Stage::Nothing);
+        for (phase, stage) in [
+            (Phase::Starting, Stage::Starting),
+            (Phase::AwaitingConsent, Stage::Starting),
+            (Phase::Recording, Stage::Own),
+            (Phase::Stopping, Stage::Own),
+            (Phase::Error("x".into()), Stage::Nothing),
+        ] {
+            m.phase = phase;
+            assert_eq!(m.panic_stage(), stage, "{:?}", m.phase);
+        }
+        m.phase = Phase::Idle;
+        m.service_recording = Some(("/v/another.mp4".into(), Instant::now()));
+        assert_eq!(m.panic_stage(), Stage::Other, "another program's");
+        m.phase = Phase::AwaitingConsent;
+        assert_eq!(m.panic_stage(), Stage::Other, "another program's, while ours waits");
+        m.phase = Phase::Starting;
+        assert_eq!(m.panic_stage(), Stage::Starting, "said to have started before the start's own answer: held until that");
+        m.phase = Phase::Recording;
+        assert_eq!(m.panic_stage(), Stage::Own);
+        (m.phase, m.service_recording, m.capture_now) = (Phase::Idle, None, Some((true, true)));
+        assert_eq!(m.panic_stage(), Stage::Other, "by its status");
+    }
+
+    /// What is muted follows the service: its answer, and its status; but a status asked before the answer came knows
+    /// nothing of it (the window never says "not muted", nor lets the captions speak, for a moment).
+    #[test]
+    fn a_status_older_than_the_mute_does_not_unmute() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let status =
+            |muted: bool| json!({"recording": true, "captures_desktop": true, "captures_mic": true, "muted_desktop": muted, "muted_mic": muted});
+        let mut m = Model { daemon: DaemonState::Ready, phase: Phase::Recording, ..Model::default() };
+        m.status_asked = Some(at(0));
+        m.update(Msg::Status(status(false)));
+        assert_eq!(m.muted_now, (false, false));
+        // asked at 100, muted (answered) at 150, and only then the status of 100 comes
+        m.status_asked = Some(at(100));
+        m.update(Msg::Muted { at: at(150), muted: Ok((true, true)) });
+        m.update(Msg::Status(status(false)));
+        assert_eq!(m.muted_now, (true, true), "the status is of before");
+        m.status_asked = Some(at(1100));
+        m.update(Msg::Status(status(false)));
+        assert_eq!(m.muted_now, (false, false), "a newer one is the truth");
+        m.status_asked = Some(at(2100));
+        m.update(Msg::Status(status(true)));
+        assert_eq!(m.muted_now, (true, true));
+        m.update(Msg::Muted { at: at(2200), muted: Err("no".into()) });
+        assert_eq!((m.muted_now, m.notice.as_deref()), ((true, true), Some("no")));
+        // nothing records any more: nothing is muted
+        m.update(Msg::Status(json!({"recording": false})));
+        assert_eq!(m.muted_now, (false, false));
     }
 }

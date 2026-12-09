@@ -1,17 +1,20 @@
 //! "Áudio (mixer completo)" (page "34 · Kalango Cast"). Kalango Cast records two sounds: the computer's (the default
 //! output's monitor) and the microphone (the default input), as Opus 48 kHz in the recording. Those are the channels
 //! here, with live level meters (PipeWire, 48 kHz stereo: left and right, only while the page is open and only for the
-//! sounds turned on in the Studio), mute and the "Recording" route bound to the Studio's switches. Effects, faders and the other routes
-//! belong to Kalango Audio, which the page opens.
+//! sounds turned on in the Studio), mute and the "Recording" and ISO routes bound to the Studio's choices. The volume,
+//! solo, monitoring, voice isolation and the effects of each sound are Kalango Audio's: every place that offers them
+//! opens it ([`audio_app_button`]), or says how to get it when it is not installed.
 
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 
 use cast_core::{tr, trf};
-use gtk::glib;
 use gtk::prelude::*;
+use gtk::{gio, glib};
 
-use crate::levels::{meter_y, Look, Meter, METER_H};
+use crate::levels::{Look, Meter};
 use crate::ui::widgets::{hbox, icon, label, line_height, spacer, vbox};
 
 /// The default device's description (`wpctl`), off the GTK thread.
@@ -29,15 +32,104 @@ fn wrap(text: &str, classes: &[&str]) -> gtk::Label {
     l
 }
 
-fn small_btn(text: &str, live: bool, why: &str) -> gtk::Button {
-    let b = gtk::Button::builder().label(text).css_classes(["mix-btn"]).sensitive(live).build();
-    if !live {
-        b.set_tooltip_text(Some(why));
+/// Kalango Audio's desktop entry (its launcher, as the system's menu opens it).
+const AUDIO_ENTRY: &str = "os.kalango.Audio.desktop";
+/// Kalango Audio's program.
+const AUDIO_PROGRAM: &str = "kalango-audio";
+
+/// Where Kalango Audio is on this computer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AudioApp {
+    /// Its launcher (the desktop entry), opened as the system's menu opens it.
+    Entry,
+    /// Its program, found in the PATH.
+    Program(PathBuf),
+}
+
+/// Kalango Audio's program in `path` (a PATH): the first `kalango-audio` there that is a file one may run.
+pub fn audio_program_in(path: Option<&OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path?)
+        .map(|d| d.join(AUDIO_PROGRAM))
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// Where Kalango Audio is (looked at each time: installed while the app runs, it is found at the next click).
+pub fn find_audio_app() -> Option<AudioApp> {
+    if gio::DesktopAppInfo::new(AUDIO_ENTRY).is_some() {
+        return Some(AudioApp::Entry);
     }
+    audio_program_in(std::env::var_os("PATH").as_deref()).map(AudioApp::Program)
+}
+
+/// Opens Kalango Audio in its own window (it runs on its own: closing Kalango Cast does not close it); why not.
+pub fn open_audio_app(app: &AudioApp, from: &gtk::Widget) -> Result<(), String> {
+    match app {
+        AudioApp::Entry => {
+            let info = gio::DesktopAppInfo::new(AUDIO_ENTRY).ok_or_else(|| tr("Kalango Audio is not installed.").to_string())?;
+            let ctx = from.display().app_launch_context();
+            info.launch(&[], Some(&ctx)).map_err(|e| e.message().to_string())
+        }
+        AudioApp::Program(bin) => {
+            let mut cmd = Command::new(bin);
+            let mut child = cast_core::fork::spawn(&mut cmd).map_err(|e| cast_core::text::humane(&e.to_string()))?;
+            // the app runs on its own; this thread waits for it (no zombie)
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+    }
+}
+
+/// What a place that offers Kalango Audio's controls says when it is not installed.
+pub fn how_to_get_audio() -> &'static str {
+    tr("Kalango Audio is not installed. It sets each sound's volume, solo and headphones, isolates the voice and applies the effects (equalizer, compressor, gate, ducking, delay, input gain) before the sound reaches the recording. On KalangoOS it is in the Central de Apps; elsewhere, github.com/kalangoos/kalango-audio (./install.sh).")
+}
+
+/// A button that opens Kalango Audio (`text` beside `icon_name`; `what`: what is done there, for the tooltip). When
+/// it is not installed, the click says how to get it, in a popover by the button; a failed start says why there too.
+pub fn audio_app_button(text: &str, icon_name: &'static str, what: &str, classes: &[&str]) -> gtk::Button {
+    audio_app_button_with(text, icon_name, what, classes, Rc::new(find_audio_app))
+}
+
+/// [`audio_app_button`], finding Kalango Audio with `find` (the tests' own).
+fn audio_app_button_with(text: &str, icon_name: &'static str, what: &str, classes: &[&str], find: Rc<dyn Fn() -> Option<AudioApp>>) -> gtk::Button {
+    let inner = hbox(6);
+    inner.append(&icon(icon_name, 14, &["text2"]));
+    let l = label(text, &["t12", "medium"]);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    inner.append(&l);
+    let b = gtk::Button::builder().child(&inner).css_classes(classes.iter().copied().chain(["audio-app"]).collect::<Vec<_>>()).build();
+    b.set_tooltip_text(Some(&trf("Opens Kalango Audio: {what}", &[("what", what.to_string())])));
+    b.update_property(&[gtk::accessible::Property::Label(text)]);
+    let pop = gtk::Popover::new();
+    pop.set_parent(&b);
+    let said = wrap("", &["t12"]);
+    said.set_max_width_chars(48);
+    said.set_margin_top(10);
+    said.set_margin_bottom(10);
+    said.set_margin_start(12);
+    said.set_margin_end(12);
+    pop.set_child(Some(&said));
+    b.connect_clicked(move |b| {
+        let shown = match find() {
+            Some(app) => match open_audio_app(&app, b.upcast_ref()) {
+                Ok(()) => None,
+                Err(why) => Some(trf("Kalango Audio did not start: {why}", &[("why", why)])),
+            },
+            None => Some(how_to_get_audio().to_string()),
+        };
+        if let Some(text) = shown {
+            said.set_label(&text);
+            pop.popup();
+        }
+    });
     b
 }
 
-/// One channel strip as the design draws it (176 × 574): (strip, device label, meter, dB label, mute button).
+/// One channel strip as the design draws it (176 × 574): (strip, device label, meter, dB label, mute button). The
+/// volume, solo, monitoring and effects are Kalango Audio's: the strip opens it.
 fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk::Label, gtk::ToggleButton) {
     let s = vbox(0);
     s.add_css_class("mix-strip");
@@ -59,7 +151,7 @@ fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk
     dev.set_hexpand(true);
     dev.set_margin_top(6);
     s.append(&dev);
-    // meter, fader and scale: the scale's labels start 4 px above the meter (their middles sit on the levels)
+    // the meter and its scale: the scale's labels start 4 px above the meter (their middles sit on the levels)
     let body = hbox(0);
     body.set_margin_top(7);
     // the meter's spacers grow inside the meter only: the strip keeps the design's spacing below it
@@ -68,9 +160,8 @@ fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk
     meter.root.set_margin_start(12);
     meter.root.set_margin_top(4);
     body.append(&meter.root);
-    body.append(&fader());
     let scale = vbox(39);
-    scale.set_margin_start(12);
+    scale.set_margin_start(24);
     for t in ["+6", "0", "−12", "−24", "−48"] {
         let l = label(t, &["t10", "dim", "mono"]);
         line_height(&l, 13);
@@ -92,50 +183,15 @@ fn strip(title: &str, ic: &'static str) -> (gtk::Box, gtk::Label, Rc<Meter>, gtk
         .tooltip_text(tr("Mute: this sound is not recorded (the Studio's switch)"))
         .build();
     btns.append(&mute);
-    btns.append(&small_btn("S", false, tr("Solo is in Kalango Audio.")));
-    btns.append(&small_btn(tr("Headphones"), false, tr("Monitoring is in Kalango Audio.")));
+    let more =
+        audio_app_button(tr("Kalango Audio"), "sliders", tr("this sound's volume, solo, headphones, voice isolation and effects"), &["mix-btn"]);
+    more.set_hexpand(true);
+    btns.append(&more);
     s.append(&btns);
-    // the effects of the chain live in Kalango Audio: shown as the design shows them, dimmed
-    let isolate = hbox(6);
-    isolate.add_css_class("mix-row");
-    isolate.set_margin_top(10);
-    isolate.append(&icon("mic", 14, &["muted-fg"]));
-    isolate.append(&label(tr("Isolate voice"), &["t11", "medium", "text2"]));
-    isolate.set_tooltip_text(Some(tr("Effects are in Kalango Audio.")));
-    isolate.set_opacity(0.6);
-    s.append(&isolate);
-    for (i, chip) in ["EQ", tr("Comp.")].into_iter().enumerate() {
-        let c = label(chip, &["t11", "medium", "text2", "mix-chip"]);
-        c.set_halign(gtk::Align::Start);
-        c.set_margin_top(if i == 0 { 10 } else { 4 });
-        c.set_tooltip_text(Some(tr("Effects are in Kalango Audio.")));
-        c.set_opacity(0.6);
-        s.append(&c);
-    }
+    let what = wrap(tr("Volume, solo, headphones, voice isolation and effects are set in Kalango Audio."), &["t11", "muted"]);
+    what.set_margin_top(10);
+    s.append(&what);
     (s, dev, meter, db, mute)
-}
-
-/// The channel's fader as the design draws it (a 4 px track, a 20 × 12 knob at unity): the volume itself is set in
-/// Kalango Audio.
-fn fader() -> gtk::Overlay {
-    let track = vbox(0);
-    track.add_css_class("mix-track");
-    track.set_size_request(4, METER_H as i32);
-    track.set_halign(gtk::Align::Center);
-    let lane = vbox(0);
-    lane.set_size_request(20, METER_H as i32);
-    lane.append(&track);
-    let f = gtk::Overlay::builder().child(&lane).valign(gtk::Align::Start).build();
-    let knob = vbox(0);
-    knob.add_css_class("mix-knob");
-    knob.set_size_request(20, 12);
-    knob.set_valign(gtk::Align::Start);
-    knob.set_margin_top(meter_y(0.0) as i32 - 6);
-    f.add_overlay(&knob);
-    f.set_margin_start(27);
-    f.set_margin_top(4);
-    f.set_tooltip_text(Some(tr("The channel's volume is set in Kalango Audio.")));
-    f
 }
 
 /// The page. `desktop` and `mic` are the Studio's sound switches (what the recording takes).
@@ -161,25 +217,13 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
     chip.set_valign(gtk::Align::Center);
     chip.append(&label(tr("48 kHz · Opus in 20 ms packets"), &["t11", "medium"]));
     head.append(&chip);
-    let have_audio_app = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("kalango-audio").is_file()));
-    let open = {
-        let r = hbox(6);
-        r.append(&icon("sliders", 14, &["text2"]));
-        r.append(&label(tr("Open in Kalango Audio"), &["t12", "medium"]));
-        gtk::Button::builder().child(&r).css_classes(["after-btn"]).valign(gtk::Align::Center).sensitive(have_audio_app).build()
-    };
-    if !have_audio_app {
-        open.set_tooltip_text(Some(tr("Kalango Audio is not installed.")));
-    }
-    open.connect_clicked(|_| {
-        // the app runs on its own; this thread waits for it (no zombie)
-        std::thread::spawn(|| {
-            let spawned = cast_core::fork::spawn(&mut Command::new("kalango-audio"));
-            if let Ok(mut c) = spawned {
-                let _ = c.wait();
-            }
-        });
-    });
+    let open = audio_app_button(
+        tr("Open in Kalango Audio"),
+        "sliders",
+        tr("each sound's volume, solo, headphones, voice isolation and effects"),
+        &["after-btn"],
+    );
+    open.set_valign(gtk::Align::Center);
     head.append(&open);
     root.append(&head);
     let line = hbox(0);
@@ -217,7 +261,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
     line_height(&rt, 16);
     rh.append(&rt);
     let rs = label(
-        tr("Recording is the Studio's switch; ISO puts each sound in a file of its own; streaming and monitoring come later"),
+        tr("Recording is the Studio's switch; ISO puts each sound in a file of its own; the live takes what is recorded; the headphones are Kalango Audio's"),
         &["t11", "muted"],
     );
     rs.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -233,7 +277,7 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
     let names = vbox(0);
     names.set_size_request(226, -1);
     grid.attach(&names, 0, 0, 1, 1);
-    for (j, t) in [tr("Streaming"), tr("Recording · program"), tr("Own ISO track"), tr("Headphones (monitor)")].iter().enumerate() {
+    for (j, t) in [tr("Streaming"), tr("Recording · program"), tr("Own ISO track")].iter().enumerate() {
         let l = label(t, &["t11", "semibold", "text2"]);
         line_height(&l, 13);
         l.set_size_request(255, -1);
@@ -244,19 +288,21 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
         let n = label(name, &["t12"]);
         line_height(&n, 16);
         grid.attach(&n, 0, i as i32 + 1, 1, 1);
-        for j in 0..4 {
+        for j in 0..3 {
             let c = gtk::CheckButton::new();
             c.add_css_class("route-box");
             c.set_halign(gtk::Align::Start);
-            if j == 1 {
+            if j == 0 {
+                // the live takes the recording's sounds, mixed into one: what it carries is what is recorded (shown,
+                // set by the recording's switch)
+                sw.bind_property("active", &c, "active").sync_create().build();
+                c.set_sensitive(false);
+            } else if j == 1 {
                 sw.bind_property("active", &c, "active").bidirectional().sync_create().build();
-            } else if j == 2 {
+            } else {
                 // the engine writes every sound of the recording to its own file, or none: one choice for both
                 iso.bind_property("active", &c, "active").bidirectional().sync_create().build();
                 c.set_tooltip_text(Some(tr("Each sound also in a file of its own next to the recording (Opus, the same clock).")));
-            } else {
-                c.set_sensitive(false);
-                c.set_tooltip_text(Some(tr("Not in the engine yet.")));
             }
             grid.attach(&c, j + 1, i as i32 + 1, 1, 1);
         }
@@ -278,73 +324,32 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
     line_height(&chain, 13);
     chain.set_margin_top(3);
     right.append(&chain);
-    let iso = hbox(8);
-    iso.add_css_class("mix-iso");
-    iso.set_margin_top(13);
-    let iic = icon("mic", 16, &["muted-fg"]);
-    iic.set_valign(gtk::Align::Start);
-    iso.append(&iic);
-    let ic = vbox(3);
-    ic.set_hexpand(true);
-    let it = label(tr("Isolate voice · real time"), &["t12", "semibold"]);
-    line_height(&it, 15);
-    ic.append(&it);
-    ic.append(&wrap(tr("Removes keyboard, fan and echo: in Kalango Audio, before the sound reaches the recording."), &["t11", "muted"]));
-    iso.append(&ic);
-    let isw = gtk::Switch::builder().sensitive(false).valign(gtk::Align::Start).css_classes(["toggle30"]).build();
-    iso.append(&isw);
-    right.append(&iso);
-    let eq_caps = label(tr("EQUALIZER"), &["caps"]);
-    line_height(&eq_caps, 12);
-    eq_caps.set_margin_top(12);
-    right.append(&eq_caps);
-    // the curve lives in Kalango Audio: the design's box with its grid and the 0 dB line, flat, and where to set it
-    let eq = gtk::Overlay::new();
-    eq.set_margin_top(6);
-    let eq_box = hbox(0);
-    eq_box.add_css_class("mix-eq");
-    eq_box.set_size_request(388, 110);
-    for k in 0..8 {
-        if k > 0 {
-            let g = vbox(0);
-            g.add_css_class("mix-eq-grid");
-            g.set_size_request(1, -1);
-            eq_box.append(&g);
-        }
-        let cell = vbox(0);
-        cell.set_hexpand(true);
-        eq_box.append(&cell);
+    // what Kalango Audio does with this sound, said as it is (it is set there, never here), and the way to it
+    let there = vbox(6);
+    there.add_css_class("mix-iso");
+    there.set_margin_top(13);
+    let tt = label(tr("In Kalango Audio"), &["t12", "semibold"]);
+    line_height(&tt, 15);
+    there.append(&tt);
+    for t in [
+        tr("Voice isolation in real time: removes keyboard, fan and echo before the sound reaches the recording"),
+        tr("Equalizer, compressor, gate, ducking and delay"),
+        tr("Input gain and the volume of each sound"),
+        tr("Solo and headphones (monitoring)"),
+        tr("Other sounds (a call, a song, a browser tab) as channels of their own"),
+    ] {
+        let r = hbox(8);
+        let dot = label("·", &["t12", "muted"]);
+        dot.set_valign(gtk::Align::Start);
+        r.append(&dot);
+        r.append(&wrap(t, &["t11", "text2"]));
+        there.append(&r);
     }
-    eq.set_child(Some(&eq_box));
-    let zero = vbox(0);
-    zero.add_css_class("mix-eq-zero");
-    zero.set_size_request(-1, 1);
-    zero.set_valign(gtk::Align::Center);
-    eq.add_overlay(&zero);
-    let eq_note = label(tr("In Kalango Audio"), &["t10", "dim"]);
-    eq_note.set_valign(gtk::Align::End);
-    eq_note.set_halign(gtk::Align::Start);
-    eq_note.set_margin_start(8);
-    eq_note.set_margin_bottom(6);
-    eq.add_overlay(&eq_note);
-    right.append(&eq);
-    for (i, t) in [tr("Compressor"), tr("Gate"), tr("Ducking"), tr("Delay"), tr("Input gain")].into_iter().enumerate() {
-        let n = label(t, &["t12", "medium"]);
-        line_height(&n, 15);
-        n.set_margin_top(if i == 0 { 12 } else { 10 });
-        right.append(&n);
-        let d = label(tr("In Kalango Audio"), &["t11", "muted"]);
-        line_height(&d, 13);
-        d.set_margin_top(2);
-        right.append(&d);
-        // the design's slider track (its value is set in Kalango Audio)
-        let track = vbox(0);
-        track.add_css_class("mix-slider");
-        track.set_size_request(-1, 3);
-        track.set_margin_top(12);
-        track.set_margin_bottom(5);
-        right.append(&track);
-    }
+    let go = audio_app_button(tr("Open in Kalango Audio"), "sliders", tr("the microphone's chain"), &["after-btn", "primary"]);
+    go.set_halign(gtk::Align::Start);
+    go.set_margin_top(6);
+    there.append(&go);
+    right.append(&there);
     body.append(&right);
     root.append(&body);
     crate::ui::widgets::reflow(&body, 1300, vec![(right.clone().upcast(), 420)]);
@@ -379,20 +384,90 @@ pub fn page(desktop: gtk::Switch, mic: gtk::Switch, iso: gtk::CheckButton, now: 
 pub const CSS: &str = r#"
 .mix-strip { padding: 8px 11px 0 11px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 .mix-strip.selected { border-color: @k_accent; }
-.mix-track { background: @k_control; }
-.mix-knob { background: @k_knob; border-radius: 2px; }
 .mix-row { min-height: 24px; padding: 0 8px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; }
-.mix-chip { min-height: 20px; padding: 0 8px; border-radius: 4px; background: @k_control; }
 .mix-left { padding-top: 16px; }
 .mix-side { padding: 14px 16px 14px 15px; background: @k_base; border-left: 1px solid @k_border; }
 .mix-iso { padding: 9px 13px 7px 11px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
-.mix-eq { border-radius: 4px; background: @k_sunken; border: 1px solid @k_border; }
-.mix-eq-grid { background: @k_border; }
-.mix-eq-zero { background: @k_divider; }
-.mix-slider { background: @k_control; border-radius: 2px; }
 checkbutton.route-box { padding: 0; min-height: 0; min-width: 0; }
 .mix-more { padding: 10px 12px; border-radius: 6px; border: 1px dashed @k_border; }
 button.mix-btn, togglebutton.mix-btn, button.mix-btn:checked { min-height: 24px; min-width: 0; padding: 0 8px; border-radius: 4px; background: @k_surface2; border: 1px solid @k_border; box-shadow: none; font-size: 11px; font-weight: 600; }
 button.mix-btn:checked { background: @k_coral; color: @k_accent_fg; border-color: @k_coral; }
 scale:disabled { opacity: 0.4; }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Kalango Audio's program is the first `kalango-audio` in the PATH that is a file one may run.
+    #[test]
+    fn kalango_audio_is_found_only_where_it_can_run() {
+        let dir = cast_core::testing::path("audio-app-path");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(b.join(AUDIO_PROGRAM)).unwrap();
+        // not runnable, a folder of that name: neither is it
+        std::fs::write(a.join(AUDIO_PROGRAM), "#!/bin/sh\n").unwrap();
+        let path = std::env::join_paths([&a, &b]).unwrap();
+        assert_eq!(audio_program_in(Some(&path)), None);
+        std::fs::set_permissions(a.join(AUDIO_PROGRAM), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(audio_program_in(Some(&path)), Some(a.join(AUDIO_PROGRAM)));
+        assert_eq!(audio_program_in(None), None);
+    }
+
+    /// The button opens Kalango Audio when it is there (its program runs), and says how to get it when it is not
+    /// (nothing runs); a program that cannot start says why.
+    #[test]
+    #[ignore = "needs a display: DISPLAY (the button is built)"]
+    fn the_button_opens_kalango_audio_or_says_how_to_get_it() {
+        crate::gtk_thread::on_gtk(|| {
+            let dir = cast_core::testing::path("audio-app-button");
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("ran");
+            let fake = dir.join(AUDIO_PROGRAM);
+            std::fs::write(&fake, format!("#!/bin/sh\necho opened > '{}'\n", marker.display())).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let window = gtk::Window::new();
+            let row = hbox(0);
+            let found: Rc<std::cell::RefCell<Option<AudioApp>>> = Rc::default();
+            let f2 = found.clone();
+            let b = audio_app_button_with("Kalango Audio", "sliders", "x", &[], Rc::new(move || f2.borrow().clone()));
+            row.append(&b);
+            window.set_child(Some(&row));
+            window.present();
+            let pop = || {
+                let mut c = b.first_child();
+                while let Some(w) = c {
+                    if let Ok(p) = w.clone().downcast::<gtk::Popover>() {
+                        return p;
+                    }
+                    c = w.next_sibling();
+                }
+                panic!("the button's popover")
+            };
+            let said = || pop().child().and_downcast::<gtk::Label>().unwrap().label().to_string();
+            // not installed: how to get it, and nothing runs
+            b.emit_clicked();
+            assert!(pop().is_visible());
+            assert_eq!(said(), how_to_get_audio());
+            assert!(!marker.exists());
+            pop().popdown();
+            // installed: it runs (no popover)
+            *found.borrow_mut() = Some(AudioApp::Program(fake.clone()));
+            b.emit_clicked();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !marker.exists() {
+                assert!(std::time::Instant::now() < end, "Kalango Audio's program ran");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(!pop().is_visible());
+            // a program that cannot start: why
+            *found.borrow_mut() = Some(AudioApp::Program(dir.join("gone")));
+            b.emit_clicked();
+            assert!(pop().is_visible());
+            assert!(said().starts_with(&trf("Kalango Audio did not start: {why}", &[("why", String::new())])), "{}", said());
+            window.destroy();
+        });
+    }
+}

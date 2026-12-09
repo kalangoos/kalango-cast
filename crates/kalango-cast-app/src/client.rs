@@ -379,6 +379,7 @@ const REVOKE_ID: u64 = 7;
 const LIVE_ID: u64 = 8;
 const SWITCH_ID: u64 = 9;
 const RELINK_ID: u64 = 10;
+const MUTE_ID: u64 = 11;
 
 /// Where the reply to `live.start` goes (one at a time).
 type LiveReply = Arc<Mutex<Option<async_channel::Sender<Result<Value, String>>>>>;
@@ -483,6 +484,12 @@ impl EventLink {
         send_line(s, &json!({"jsonrpc": "2.0", "id": RELINK_ID, "method": "scene.relink", "params": {}})).map_err(|e| e.to_string())
     }
 
+    /// Mutes or unmutes the recording's computer sound and microphone (`None`: as it is): on this connection (the daemon
+    /// takes it from the handler only: unmuting captures again); the answer comes as `Msg::Muted`.
+    pub fn mute(&self, desktop: Option<bool>, mic: Option<bool>) -> Result<(), String> {
+        self.send_params(MUTE_ID, "audio.mute", json!({"desktop": desktop, "mic": mic}))
+    }
+
     /// Goes live: on this connection too (sending the screen out is the person's decision, taken in this app); the
     /// reply comes back on `reply` (dropped, unanswered, if the connection goes).
     pub fn live_start(&self, destinations: Value, reply: async_channel::Sender<Result<Value, String>>) -> Result<(), String> {
@@ -556,6 +563,11 @@ fn events_once(socket: &Path, tx: &Sender<Msg>, secret: &Credential, shared: &Mu
             }
             if let Some(r) = reply_of(&line, RELINK_ID) {
                 let _ = tx.send_blocking(Msg::Relinked(r));
+                continue;
+            }
+            if let Some(r) = reply_of(&line, MUTE_ID) {
+                let muted = r.map(|v| (v["muted_desktop"].as_bool().unwrap_or(false), v["muted_mic"].as_bool().unwrap_or(false)));
+                let _ = tx.send_blocking(Msg::Muted { at: Instant::now(), muted });
                 continue;
             }
             if let Some(r) = live_reply_of(&line) {
@@ -820,6 +832,9 @@ mod tests {
     }
 
     impl rpc::Live for LiveOnly {
+        fn set_muted(&self, _desktop: Option<bool>, _mic: Option<bool>) -> (bool, bool) {
+            (false, false)
+        }
         fn status(&self) -> cast_engine::stats::Status {
             cast_engine::stats::Status { recording: true, ..Default::default() }
         }

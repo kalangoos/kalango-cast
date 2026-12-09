@@ -1515,6 +1515,7 @@ mod tests {
             source: cast_core::Source::Monitor { connector: "DP-1".into() },
             path: "/home/me/Vídeos/Cast.mp4".into(),
             preset: Profile::Work.preset(),
+            muted: false,
             scene: Some(v),
         };
         let o = cast_engine::rpc::parse_start(&cfg.to_params()).expect("the engine takes the app's request");

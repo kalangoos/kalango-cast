@@ -1,7 +1,10 @@
-//! "Controle (atalhos, celular, código)" (page "34 · Kalango Cast"). The shortcuts that work are the app's own
-//! (installed on the window here); global ones (with a game in full screen) need the compositor's bindings. The
-//! configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and import back, checked
-//! strictly. The obs-websocket 5 server is here (see `obsws`, and the README); pairing a phone is not in the engine yet.
+//! "Controle (atalhos, celular, código)" (page "34 · Kalango Cast"). The shortcuts are the app's own, installed on the
+//! window here: recording, the live (the Streaming page's button), the scenes, the marker, the pause, the replay, the
+//! microphone and the panic key (`panic_key`); global ones (with a game in full screen) need the compositor's bindings.
+//! Each is a key of the window, never a GTK action of the window or the application: those are on the session bus, where
+//! any program could start a live with one. The configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and
+//! import back, checked strictly. The obs-websocket 5 server is here (see `obsws`, and the README). Pairing a phone has
+//! no code to show yet: the panel says so.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -122,6 +125,50 @@ pub fn from_toml(text: &str, base: &Choices) -> Result<Choices, String> {
     Ok(c)
 }
 
+/// Reads the `.kalcast.toml` at `path` strictly ([`from_toml`]; a configuration is small: over 64 kB is not one); what
+/// it leaves out keeps `base`. The Control page's import and the first use's are this one.
+pub fn read_file(path: &std::path::Path, base: &Choices) -> Result<Choices, String> {
+    let text = match std::fs::metadata(path) {
+        Ok(m) if m.len() <= 64 * 1024 => std::fs::read_to_string(path).map_err(|e| cast_core::text::humane(&e.to_string())),
+        Ok(_) => Err(tr("the file is too big for a configuration").into()),
+        Err(e) => Err(cast_core::text::humane(&e.to_string())),
+    };
+    text.and_then(|t| from_toml(&t, base))
+}
+
+/// The Studio's controls a configuration reads and sets (the Control page's and the first use's import alike).
+pub struct ChoiceWidgets<'a> {
+    pub profiles: &'a [(Profile, gtk::ToggleButton)],
+    pub desktop: &'a gtk::Switch,
+    pub mic: &'a gtk::Switch,
+    pub cursor: &'a gtk::CheckButton,
+    pub folder: &'a Rc<RefCell<PathBuf>>,
+    pub folder_label: &'a gtk::Label,
+}
+
+impl ChoiceWidgets<'_> {
+    pub fn choices(&self) -> Choices {
+        Choices {
+            profile: self.profiles.iter().find(|(_, b)| b.is_active()).map(|(p, _)| *p).unwrap_or(Profile::Work),
+            desktop_audio: self.desktop.is_active(),
+            mic: self.mic.is_active(),
+            cursor: self.cursor.is_active(),
+            folder: self.folder.borrow().clone(),
+        }
+    }
+
+    pub fn apply(&self, c: &Choices) {
+        if let Some((_, b)) = self.profiles.iter().find(|(p, _)| *p == c.profile) {
+            b.set_active(true);
+        }
+        self.desktop.set_active(c.desktop_audio);
+        self.mic.set_active(c.mic);
+        self.cursor.set_active(c.cursor);
+        *self.folder.borrow_mut() = c.folder.clone();
+        self.folder_label.set_label(&crate::app::tilde(&c.folder));
+    }
+}
+
 /// A shortcut as drawn: its text, then its keys (19 px caps, 4 apart) at the right, rows 45 px apart.
 fn kbd_row(text: &str, keys: &[&str], live: bool, why: &str) -> gtk::Box {
     let r = hbox(8);
@@ -183,6 +230,8 @@ pub struct Studio {
     pub hand: Hand,
     /// The list of the programs allowed for longer.
     pub grants: GrantsPanel,
+    /// The Streaming page's "Go live" / "End live".
+    pub live: gtk::Button,
 }
 
 /// Whether the click being handled is the person's own (a real click or key on Record, or its shortcut): true only
@@ -229,6 +278,11 @@ pub fn by_hand_shortcut(key: gtk::gdk::Key, real: bool, state: gtk::gdk::Modifie
     use gtk::gdk::ModifierType as M;
     let mods = state & (M::SHIFT_MASK | M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::HYPER_MASK | M::META_MASK);
     matches!(key.to_lower(), gtk::gdk::Key::r) && real && mods == (M::SHIFT_MASK | M::CONTROL_MASK) && active
+}
+
+/// Whether a key press is the person's own Ctrl+Shift+L: a real event, exactly those modifiers, the window active.
+pub fn by_hand_live(key: gtk::gdk::Key, real: bool, state: gtk::gdk::ModifierType, active: bool) -> bool {
+    crate::panic_key::is_combo(key, gtk::gdk::Key::l, state) && real && active
 }
 
 /// The programs the person allowed to record without asking for longer than one request, on the Control page: what
@@ -326,25 +380,23 @@ impl GrantsPanel {
 }
 
 impl Studio {
-    fn choices(&self) -> Choices {
-        Choices {
-            profile: self.profiles.iter().find(|(_, b)| b.is_active()).map(|(p, _)| *p).unwrap_or(Profile::Work),
-            desktop_audio: self.desktop.is_active(),
-            mic: self.mic.is_active(),
-            cursor: self.cursor.is_active(),
-            folder: self.folder.borrow().clone(),
+    fn widgets(&self) -> ChoiceWidgets<'_> {
+        ChoiceWidgets {
+            profiles: &self.profiles,
+            desktop: &self.desktop,
+            mic: &self.mic,
+            cursor: &self.cursor,
+            folder: &self.folder,
+            folder_label: &self.folder_label,
         }
     }
 
+    fn choices(&self) -> Choices {
+        self.widgets().choices()
+    }
+
     fn apply(&self, c: &Choices) {
-        if let Some((_, b)) = self.profiles.iter().find(|(p, _)| *p == c.profile) {
-            b.set_active(true);
-        }
-        self.desktop.set_active(c.desktop_audio);
-        self.mic.set_active(c.mic);
-        self.cursor.set_active(c.cursor);
-        *self.folder.borrow_mut() = c.folder.clone();
-        self.folder_label.set_label(&crate::app::tilde(&c.folder));
+        self.widgets().apply(c)
     }
 }
 
@@ -438,6 +490,29 @@ fn install_shortcuts(st: &Rc<Studio>) {
         let st = st.clone();
         add("F9", Box::new(move || replay_key(&st.flag, &st.replay)));
     }
+    {
+        // Ctrl+Shift+L goes live or ends it (the Streaming page's button, with its destinations): the screen goes out of
+        // this computer, so only for the person's own key (a real event, exactly those modifiers, the window active), and
+        // once for a key held down
+        let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+        let (live, window, seen) = (st.live.clone(), st.window.clone(), std::cell::Cell::new(None));
+        keys.connect_key_pressed(move |c, k, _, state| {
+            if !crate::panic_key::is_combo(k, gtk::gdk::Key::l, state) {
+                return glib::Propagation::Proceed;
+            }
+            let now = std::time::Instant::now();
+            // (each repeat of a key held down counts as the last press: only a new press, a second later, is another)
+            let fresh = crate::panic_key::counts(&seen, now, std::time::Duration::from_secs(1));
+            seen.set(Some(now));
+            if fresh && by_hand_live(k, c.current_event().is_some(), state, window.is_active()) && live.is_sensitive() {
+                live.emit_clicked();
+            }
+            glib::Propagation::Stop
+        });
+        st.window.add_controller(keys);
+    }
+    // Ctrl+Shift+P, the panic key
+    crate::panic_key::listen(&st.window);
     // Alt+1…9: the collection's scene n, as a click on its row (before recording, the one that goes on the air;
     // while recording scenes, the next one)
     for i in 0..9u32 {
@@ -496,13 +571,13 @@ pub fn page(st: Studio) -> gtk::Box {
     list.set_size_request(-1, 470);
     let not_engine = tr("Not in the engine yet.");
     list.append(&kbd_row(tr("Start / stop recording"), &["Ctrl", "Shift", "R"], true, ""));
-    list.append(&kbd_row(tr("Start / end live"), &["Ctrl", "Shift", "L"], false, tr("Streaming is not in the engine yet.")));
+    list.append(&kbd_row(tr("Start / end live (with the recording)"), &["Ctrl", "Shift", "L"], true, ""));
     list.append(&kbd_row(tr("Go to scene 1–9"), &["Alt", "1", "…", "9"], true, ""));
     list.append(&kbd_row(tr("Mark the moment (while recording)"), &["M"], true, ""));
     list.append(&kbd_row(tr("Pause / resume (while recording)"), &["P"], true, ""));
     list.append(&kbd_row(tr("Save the replay (last 2 min, while recording)"), &["F9"], true, ""));
     list.append(&kbd_row(tr("Microphone on / off (before recording)"), &["Ctrl", "Shift", "M"], true, ""));
-    list.append(&kbd_row(tr("Panic: safe scene + mute"), &["Ctrl", "Shift", "P"], false, not_engine));
+    list.append(&kbd_row(tr("Panic: safe scene + mute (the scene is chosen in Settings)"), &["Ctrl", "Shift", "P"], true, ""));
     list.append(&kbd_row(tr("Hide private windows now"), &["Ctrl", "Shift", "H"], false, not_engine));
     left.append(&list);
     left.append(&wrap(
@@ -639,13 +714,7 @@ pub fn page(st: Studio) -> gtk::Box {
             let (st2, msg, refresh) = (st.clone(), msg.clone(), refresh.clone());
             dialog.open(Some(&st.window), gio::Cancellable::NONE, move |res| {
                 let Some(path) = res.ok().and_then(|f| f.path()) else { return };
-                // a configuration is small: anything over 64 kB is not one
-                let text = match std::fs::metadata(&path) {
-                    Ok(m) if m.len() <= 64 * 1024 => std::fs::read_to_string(&path).map_err(|e| cast_core::text::humane(&e.to_string())),
-                    Ok(_) => Err(tr("the file is too big for a configuration").into()),
-                    Err(e) => Err(cast_core::text::humane(&e.to_string())),
-                };
-                match text.and_then(|t| from_toml(&t, &st2.choices())) {
+                match read_file(&path, &st2.choices()) {
                     Ok(c) => {
                         st2.apply(&c);
                         refresh();
@@ -853,6 +922,45 @@ mod tests {
             assert!(!replay_key(&flag, &replay));
             assert_eq!(clicks.get(), 1, "nothing records");
         });
+    }
+
+    /// Going live by its key is the person's own press only: a real event with the window active and exactly Ctrl+Shift+L.
+    #[test]
+    fn only_the_persons_key_goes_live() {
+        use gtk::gdk::{Key, ModifierType as M};
+        let cs = M::CONTROL_MASK | M::SHIFT_MASK;
+        assert!(by_hand_live(Key::L, true, cs, true));
+        assert!(!by_hand_live(Key::L, false, cs, true), "made up");
+        assert!(!by_hand_live(Key::L, true, cs, false), "another window has the person's attention");
+        assert!(!by_hand_live(Key::L, true, cs | M::SUPER_MASK, true) && !by_hand_live(Key::l, true, M::CONTROL_MASK, true));
+        assert!(!by_hand_live(Key::R, true, cs, true));
+    }
+
+    /// Nothing of the app is a GTK action of the window or the application: they are exported on the session bus
+    /// (`org.gtk.Actions`), where any program of the person could call them (start a live, change what is captured). A
+    /// group of a page's own (`insert_action_group`, the scene editor's) is not exported.
+    #[test]
+    fn nothing_is_an_action_on_the_bus() {
+        let src = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()).join("src");
+        let (mut dirs, mut seen) = (vec![src], 0);
+        while let Some(d) = dirs.pop() {
+            for p in std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                seen += 1;
+                for (n, line) in text.lines().enumerate() {
+                    let adds = [".add_", "action"].concat();
+                    let action =
+                        line.contains(&adds) || line.contains(&["Action", "Entry"].concat()) || line.contains(&["set_", "action_group"].concat());
+                    let on_a_group = line.contains(&format!("group{adds}"));
+                    assert!(!action || on_a_group, "{}:{}: an action of the window or the app is on the bus: {line}", p.display(), n + 1);
+                }
+            }
+        }
+        assert!(seen > 30, "the sources were looked at ({seen})");
     }
 
     fn base() -> Choices {

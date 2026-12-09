@@ -1,7 +1,6 @@
-//! The design's pages whose engine is not there yet: "Diretor IA", "Editor de cena e fonte", "Legendas ao vivo" and
-//! "Transmissão (vários destinos)" (those two now have pages of their own) (page "34 · Kalango Cast"). Each keeps the design's layout with its true state:
-//! controls that need the engine are off and say so, nothing pretends to work. What is real is shown: the local
-//! models on this machine (with their sizes), the Studio's source and cursor as the scene's layers.
+//! The pieces the pages of "34 · Kalango Cast" share (the Director, Streaming, Captions, After recording, Settings):
+//! the header and the page's root, the captions in capitals, a panel's empty state, a permission's row, and what is
+//! real about the local models (the LFM3 files on this machine, with their sizes) and that nothing leaves it.
 
 use std::path::PathBuf;
 
@@ -227,6 +226,9 @@ entry.ed-field text { min-width: 0; }
 .cap-style { padding: 9px; border-radius: 6px; background: @k_surface; border: 1px solid @k_border; }
 .cap-style.on { padding: 8px; border: 2px solid @k_accent; }
 .cap-sample { border-radius: 4px; background: @k_sunken; }
+button.cap-style-btn { padding: 0; min-width: 0; min-height: 0; background: none; border: none; box-shadow: none; border-radius: 6px; }
+button.cap-style-btn:hover > .cap-style:not(.on) { border-color: @k_muted; }
+button.cap-style-btn:disabled > .cap-style { opacity: 0.6; }
 .cap-band { padding: 2px 6px; border-radius: 3px; background: alpha(#000000, 0.7); color: #ffffff; }
 .cap-outline { color: #ffffff; text-shadow: 0 0 2px #000000, 0 0 2px #000000; }
 .cap-word { color: #ffffff; }

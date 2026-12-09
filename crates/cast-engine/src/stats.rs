@@ -136,6 +136,13 @@ pub struct Status {
     /// Whether this recording captures the computer's sound and the microphone (asked for, and the capture started).
     pub captures_desktop: bool,
     pub captures_mic: bool,
+    /// Whether the computer's sound and the microphone are muted now (`audio.mute`: silence goes in their place, in the
+    /// file and on the live, so the tracks keep their length).
+    pub muted_desktop: bool,
+    pub muted_mic: bool,
+    /// When this recording's microphone was muted: since, until (None: still), CLOCK_MONOTONIC ns, in order. What was said
+    /// then is in no file: the captions leave it out too.
+    pub mic_mutes: Vec<(u64, Option<u64>)>,
     pub audio_packets: u64,
     pub audio_corrections: u64,
     pub encode_ms_avg: f64,
