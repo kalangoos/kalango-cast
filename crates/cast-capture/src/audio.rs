@@ -247,6 +247,43 @@ impl AppGraph {
     }
 }
 
+/// What the audio thread knows of the graph for the microphones it captures. With no microphone (none there, or the last
+/// one unplugged), the session manager's "default source" is what a sink plays, and it links our capture to that: the
+/// computer's sound, taken as the person's voice, allowed or not. So what a microphone's capture gets is its own only
+/// while everything linked to it is a source; until that is known, nothing is.
+#[derive(Default)]
+struct MicGraph {
+    /// Per microphone's capture: its index, and its stream's node once PipeWire has it.
+    captures: Vec<(usize, Option<u32>)>,
+    /// The nodes that are sources.
+    sources: Vec<u32>,
+    /// The links: (its id, the node it comes from, the node it goes to).
+    links: Vec<(u32, u32, u32)>,
+}
+
+impl MicGraph {
+    /// Whether capture `index` gets a microphone's sound now.
+    fn hears(&self, index: usize) -> bool {
+        let Some(node) = self.captures.iter().find(|(i, _)| *i == index).and_then(|(_, n)| *n) else { return false };
+        let mut from = self.links.iter().filter(|(_, _, to)| *to == node).peekable();
+        from.peek().is_some() && from.all(|(_, from, _)| self.sources.contains(from))
+    }
+
+    /// A node of `media.class` `class` came.
+    fn node(&mut self, id: u32, class: &str) {
+        // (a duplex node too: what it gives is what it captures)
+        if device_kind(class) == Some(false) || class == "Audio/Duplex" {
+            self.sources.push(id);
+        }
+    }
+
+    /// Something left the graph.
+    fn removed(&mut self, id: u32) {
+        self.sources.retain(|n| *n != id);
+        self.links.retain(|(l, _, _)| *l != id);
+    }
+}
+
 /// A sound device PipeWire offers to record from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioDevice {
@@ -543,6 +580,8 @@ struct StreamData {
     index: usize,
     sink: Rc<RefCell<Guarded<Box<dyn AudioSink>>>>,
     quit: Rc<dyn Fn()>,
+    /// A microphone's: what it is linked to.
+    mic: Option<Rc<RefCell<MicGraph>>>,
 }
 
 fn format_pod() -> Vec<u8> {
@@ -587,12 +626,16 @@ fn run(
     let pod = format_pod();
     let mut streams = Vec::new();
     let graph: Rc<RefCell<AppGraph>> = Rc::default();
+    let mics: Rc<RefCell<MicGraph>> = Rc::default();
     // the media files' sounds taken (until this thread ends)
     let mut files = Vec::new();
     for (index, target) in targets.into_iter().enumerate() {
         let (name, target_name, capture_sink) = match &target {
             AudioTarget::Desktop { sink } => ("kalango-cast-desktop", sink.clone(), true),
-            AudioTarget::Mic { source } => ("kalango-cast-mic", source.clone(), false),
+            AudioTarget::Mic { source } => {
+                mics.borrow_mut().captures.push((index, None));
+                ("kalango-cast-mic", source.clone(), false)
+            }
             AudioTarget::App { app } => {
                 graph.borrow_mut().captures.push((index, app.clone(), None));
                 ("kalango-cast-app-sound", None, false)
@@ -626,17 +669,21 @@ fn run(
             props.insert(k, v);
         }
         let stream = pw::stream::StreamBox::new(&core, name, props)?;
-        let linked = (graph.clone(), core.clone());
+        let linked = (graph.clone(), core.clone(), mics.clone());
+        let mic = matches!(target, AudioTarget::Mic { .. }).then(|| mics.clone());
         let listener = stream
-            .add_local_listener_with_user_data(StreamData { index, sink: sink.clone(), quit: quit_loop.clone() })
+            .add_local_listener_with_user_data(StreamData { index, sink: sink.clone(), quit: quit_loop.clone(), mic })
             // a program's capture: its node, once PipeWire has it, is where the program's streams are linked
             .state_changed(move |stream, data, _, new| {
                 if !matches!(new, pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming) {
                     return;
                 }
-                let (graph, core) = &linked;
+                let (graph, core, mics) = &linked;
                 let mut g = graph.borrow_mut();
                 let node = stream.node_id();
+                if let Some(c) = mics.borrow_mut().captures.iter_mut().find(|(i, _)| *i == data.index) {
+                    c.1 = Some(node);
+                }
                 if let Some(c) = g.captures.iter_mut().find(|(i, _, n)| *i == data.index && n.is_none()) {
                     c.2 = Some(node);
                     g.link(core);
@@ -652,8 +699,11 @@ fn run(
                 let mut t: pw::sys::pw_time = unsafe { std::mem::zeroed() };
                 // SAFETY: the stream is valid during its own callback.
                 unsafe { pw::sys::pw_stream_get_time_n(stream.as_raw_ptr(), &mut t, std::mem::size_of::<pw::sys::pw_time>()) };
-                // SAFETY: buf is valid until queued.
-                unsafe { deliver(data, buf, &t) };
+                // (a microphone's capture linked to something else: not its sound)
+                if data.mic.as_ref().is_none_or(|m| m.borrow().hears(data.index)) {
+                    // SAFETY: buf is valid until queued.
+                    unsafe { deliver(data, buf, &t) };
+                }
                 // SAFETY: given back once.
                 unsafe { stream.queue_raw_buffer(buf) };
             })
@@ -671,12 +721,24 @@ fn run(
     }
     // the programs' playback streams and the ports, as they come and go: each program's linked into its capture
     let registry = core.get_registry_rc()?;
-    let _registry_listener = (!graph.borrow().captures.is_empty()).then(|| {
+    let watched = !graph.borrow().captures.is_empty() || !mics.borrow().captures.is_empty();
+    let _registry_listener = watched.then(|| {
         let (graph, graph2, core) = (graph.clone(), graph.clone(), core.clone());
+        let (mics, mics2) = (mics.clone(), mics.clone());
         registry
             .add_listener_local()
             .global(move |g| {
                 let Some(props) = g.props else { return };
+                match (&g.type_, props.get("media.class")) {
+                    (pw::types::ObjectType::Node, Some(class)) => mics.borrow_mut().node(g.id, class),
+                    (pw::types::ObjectType::Link, _) => {
+                        let node = |k| props.get(k).and_then(|n| n.parse().ok());
+                        if let (Some(from), Some(to)) = (node("link.output.node"), node("link.input.node")) {
+                            mics.borrow_mut().links.push((g.id, from, to));
+                        }
+                    }
+                    _ => {}
+                }
                 let mut gr = graph.borrow_mut();
                 match g.type_ {
                     pw::types::ObjectType::Node if props.get("media.class") == Some(PLAYBACK) => {
@@ -698,7 +760,10 @@ fn run(
                 }
                 gr.link(&core);
             })
-            .global_remove(move |id| graph2.borrow_mut().removed(id))
+            .global_remove(move |id| {
+                graph2.borrow_mut().removed(id);
+                mics2.borrow_mut().removed(id);
+            })
             .register()
     });
     let _ = ready.send(Ok(()));
@@ -973,6 +1038,7 @@ mod tests {
                 let q = q.clone();
                 Rc::new(move || q.set(q.get() + 1))
             },
+            mic: None,
         };
         let mut ok = make(false);
         // SAFETY: pwb points at live memory laid out as PipeWire would.
@@ -1041,6 +1107,40 @@ mod tests {
             listed.iter().map(|(a, n)| (a.label().to_string(), *n)).collect::<Vec<_>>(),
             [("Firefox".to_string(), 2), ("Lab Player".into(), 1), ("mpv".into(), 1)]
         );
+    }
+
+    /// With no microphone the session manager links our capture to what a sink plays: that is never taken for one. What a
+    /// microphone's capture gets counts only while everything linked to it is a source.
+    #[test]
+    fn what_a_sink_plays_is_never_the_microphone() {
+        let mut g = MicGraph { captures: vec![(0, None), (2, None)], ..MicGraph::default() };
+        for (id, class) in [(10, "Audio/Sink"), (11, "Audio/Source"), (12, "Stream/Output/Audio"), (13, "Audio/Source/Virtual"), (14, "Audio/Duplex")]
+        {
+            g.node(id, class);
+        }
+        g.links.push((100, 11, 50));
+        assert!(!g.hears(0), "its node is not known yet");
+        g.captures[0].1 = Some(50);
+        g.captures[1].1 = Some(51);
+        assert!(g.hears(0) && !g.hears(2) && !g.hears(1), "only the one linked to a source");
+        // unplugged: the link goes, and another comes from the sink
+        g.removed(100);
+        assert!(!g.hears(0), "linked to nothing");
+        g.links.push((101, 10, 50));
+        assert!(!g.hears(0), "what a sink plays");
+        for other in [11, 13, 14] {
+            g.links.push((102, other, 50));
+            assert!(!g.hears(0), "a source and what a sink plays, mixed");
+            g.links.retain(|l| l.0 != 101);
+            assert!(g.hears(0), "node {other}");
+            g.links[0] = (101, 10, 50);
+        }
+        g.links = vec![(103, 12, 50)];
+        assert!(!g.hears(0), "a program's sound");
+        // a source that left: its number may be another's later
+        g.links = vec![(104, 11, 50)];
+        g.removed(11);
+        assert!(!g.hears(0));
     }
 
     /// A stand-in program for the tests: a playback stream named `name` that plays the constant `value` on both channels

@@ -4443,12 +4443,16 @@ impl Daemon {
             "record.replay" => {
                 // which recording, with the lock; the copy taken without it, from memory (never the mux, which a stuck
                 // disk may hold: round 35, nor the disk: round 36); the clip is written after it, on a thread of its own
+                // its last seconds only (0 or not given: all of it)
                 let last_s = match params.get("last_s").filter(|v| !v.is_null()) {
                     None => None,
-                    Some(v) => Some(v.as_u64().filter(|n| (1..=u64::from(crate::recorder::MAX_REPLAY_S)).contains(n)).ok_or_else(|| {
-                        let hint = tr("a whole number from 0 to 600 is expected").to_string();
-                        (-32602, trf("Invalid value in {where}: {hint}", &[("where", "last_s".to_string()), ("hint", hint)]))
-                    })? as u32),
+                    Some(v) => match v.as_u64().filter(|n| *n <= u64::from(crate::recorder::MAX_REPLAY_S)) {
+                        Some(n) => (n > 0).then_some(n as u32),
+                        None => {
+                            let hint = tr("a whole number from 0 to 600 is expected").to_string();
+                            return Err((-32602, trf("Invalid value in {where}: {hint}", &[("where", "last_s".to_string()), ("hint", hint)])));
+                        }
+                    },
                 };
                 let (config, samples, path) = self.running_live(ctx, exe.as_ref())?.replay_snapshot(last_s).map_err(app)?;
                 // written on a thread of its own and listed as being finished, like a recording's file: the answer
