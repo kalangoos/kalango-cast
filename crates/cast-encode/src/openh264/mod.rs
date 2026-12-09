@@ -142,6 +142,8 @@ pub struct OpenH264Encoder {
     i420: I420,
     bs: Box<SFrameBSInfo>,
     param_sets: Vec<u8>,
+    /// The last frame went through `target` (the GPU path), so it holds that frame.
+    on_gpu: bool,
 }
 
 impl OpenH264Encoder {
@@ -211,6 +213,7 @@ impl OpenH264Encoder {
             i420,
             bs,
             param_sets: Vec::new(),
+            on_gpu: false,
         };
         // SAFETY: the encoder is initialised; bs is a valid output struct.
         if unsafe { (vt.encode_parameter_sets)(e.enc, &mut *e.bs) } == 0 {
@@ -253,6 +256,10 @@ impl VideoEncoder for OpenH264Encoder {
         &self.param_sets
     }
 
+    fn input_texture(&self) -> Option<(u32, u32, u32)> {
+        self.target.filter(|_| self.on_gpu).map(|t| (t, self.width, self.height))
+    }
+
     fn force_keyframe(&mut self) {
         // SAFETY: a valid encoder.
         unsafe { ((**self.enc).force_intra_frame)(self.enc, true) };
@@ -262,11 +269,13 @@ impl VideoEncoder for OpenH264Encoder {
         match (frame, &mut self.gl, self.target) {
             // shared memory of the session's size, uncropped: convert straight from it
             (VideoFrame::Shm(f), _, _) if crop.is_none() && f.width & !1 == self.width && f.height & !1 == self.height => {
+                self.on_gpu = false;
                 bgrx_to_i420(f.data, f.stride as usize, &mut self.i420);
             }
             (_, Some(gl), Some(target)) => {
                 let (src, w, h) = gl.frame_texture(frame)?;
                 gl.blit(src, w, h, crop, target, self.width, self.height)?;
+                self.on_gpu = true;
                 gl.read_bgra(target, self.width, self.height, &mut self.readback);
                 bgrx_to_i420(&self.readback, self.width as usize * 4, &mut self.i420);
             }

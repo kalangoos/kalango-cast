@@ -27,6 +27,7 @@ mod groups;
 #[cfg(test)]
 mod gtk_thread;
 mod iso;
+mod kept;
 mod layer_images;
 mod levels;
 mod model;
@@ -34,7 +35,9 @@ mod motion;
 mod obsws;
 mod panic_key;
 mod performance;
+mod phone;
 mod planned;
+mod project_export;
 mod recovery;
 mod scene_editor;
 mod scenes;

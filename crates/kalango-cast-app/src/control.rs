@@ -3,8 +3,8 @@
 //! microphone and the panic key (`panic_key`); global ones (with a game in full screen) need the compositor's bindings.
 //! Each is a key of the window, never a GTK action of the window or the application: those are on the session bus, where
 //! any program could start a live with one. The configuration as code is real: the Studio's choices export to a small `.kalcast.toml` and
-//! import back, checked strictly. The obs-websocket 5 server is here (see `obsws`, and the README). Pairing a phone has
-//! no code to show yet: the panel says so.
+//! import back, checked strictly. The obs-websocket 5 server is here (see `obsws`, and the README), and the phone's control
+//! page (see `phone`).
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -216,6 +216,8 @@ pub struct Studio {
     pub pause: gtk::Button,
     /// Where the obs-websocket server sends what the studio must do (the app answers).
     pub obs_ask: async_channel::Sender<crate::obsws::Ask>,
+    /// Where the phone's control page sends what the studio must do (the app answers).
+    pub phone_ask: async_channel::Sender<crate::phone::Ask>,
     pub mic: gtk::Switch,
     pub desktop: gtk::Switch,
     pub cursor: gtk::CheckButton,
@@ -494,6 +496,10 @@ fn install_shortcuts(st: &Rc<Studio>) {
         );
     }
     {
+        // Ctrl+Shift+L: the Transmissão page's "Go live" / "End live", as a click on it (when it can be clicked)
+        add("<Control><Shift>l", Box::new(crate::broadcast::toggle_live));
+    }
+    {
         // F9 saves the replay buffer as a clip (while recording)
         let st = st.clone();
         add("F9", Box::new(move || replay_key(&st.flag, &st.replay)));
@@ -602,40 +608,7 @@ pub fn page(st: Studio) -> gtk::Box {
     let right = vbox(8);
     right.set_hexpand(true);
     right.append(&section(tr("Control by the phone")));
-    // the design's panel: the 140 px code square, the pairing text 20 px beside it, the paired devices below
-    let phone = vbox(0);
-    phone.add_css_class("perf-panel");
-    phone.add_css_class("ctl-phone");
-    phone.add_css_class("dim-stage");
-    phone.set_size_request(-1, 250);
-    let pair = hbox(20);
-    let qr = vbox(0);
-    qr.add_css_class("ctl-qr");
-    qr.set_size_request(140, 140);
-    let qi = icon("phone", 32, &["muted-fg"]);
-    qi.set_vexpand(true);
-    qr.append(&qi);
-    qr.set_valign(gtk::Align::Start);
-    pair.append(&qr);
-    let pc = vbox(5);
-    pc.set_hexpand(true);
-    let pt = label(tr("Pair a phone"), &["t14", "semibold"]);
-    line_height(&pt, 17);
-    pc.append(&pt);
-    pc.append(&wrap(tr("The Kalango Cast Control app, on the same network with no cloud and a certificate per device, is not in the engine yet: no code is shown until it is."), &["t11", "muted"]));
-    pair.append(&pc);
-    // the icon centres itself in the square; nothing here grows the panel
-    pair.set_vexpand(false);
-    phone.set_vexpand(false);
-    phone.append(&pair);
-    let paired = label(tr("Paired devices"), &["t12", "semibold"]);
-    line_height(&paired, 15);
-    paired.set_margin_top(20);
-    phone.append(&paired);
-    let none = label(tr("No device paired."), &["t11", "muted"]);
-    none.set_margin_top(6);
-    phone.append(&none);
-    right.append(&phone);
+    right.append(&phone_panel(st.phone_ask.clone()));
     let compat = section(tr("Compatibility"));
     compat.set_margin_top(8);
     right.append(&compat);
@@ -734,6 +707,278 @@ pub fn page(st: Studio) -> gtk::Box {
         });
     }
     root
+}
+
+/// The phone panel (the design's: the 140 px code square, the pairing text 20 px beside it, the paired phones below):
+/// on/off (kept; off by default), the QR code and the 6-digit code while on, the certificate's fingerprint, the paired
+/// phones with "Revoke". The page's server runs while on.
+fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
+    use crate::phone;
+    let panel = vbox(0);
+    panel.add_css_class("perf-panel");
+    panel.add_css_class("ctl-phone");
+    panel.set_size_request(-1, 250);
+    let pair = hbox(20);
+    // the code's square: the QR code while on, the phone's icon while off
+    let square = gtk::Stack::new();
+    square.set_size_request(140, 140);
+    square.set_valign(gtk::Align::Start);
+    let off_icon = vbox(0);
+    off_icon.add_css_class("ctl-qr");
+    let qi = icon("phone", 32, &["muted-fg"]);
+    qi.set_vexpand(true);
+    off_icon.append(&qi);
+    square.add_named(&off_icon, Some("off"));
+    let qr_area = gtk::DrawingArea::builder().content_width(140).content_height(140).css_classes(["ctl-qr-code"]).build();
+    square.add_named(&qr_area, Some("on"));
+    pair.append(&square);
+    let pc = vbox(5);
+    pc.set_hexpand(true);
+    let top = hbox(8);
+    let pt = label(tr("Pair a phone"), &["t14", "semibold"]);
+    line_height(&pt, 17);
+    pt.set_hexpand(true);
+    top.append(&pt);
+    let on = gtk::Switch::builder().valign(gtk::Align::Start).css_classes(["toggle30"]).build();
+    top.append(&on);
+    pc.append(&top);
+    let how = wrap("", &["t11", "muted"]);
+    pc.append(&how);
+    let code_row = hbox(8);
+    code_row.set_margin_top(6);
+    let code_a = label("", &["t20", "semibold", "ctl-digits"]);
+    let code_b = label("", &["t20", "semibold", "ctl-digits"]);
+    code_row.append(&code_a);
+    code_row.append(&code_b);
+    pc.append(&code_row);
+    let valid = label("", &["t11", "muted"]);
+    valid.set_halign(gtk::Align::Start);
+    pc.append(&valid);
+    let cert = hbox(6);
+    cert.add_css_class("first-chip");
+    cert.set_halign(gtk::Align::Start);
+    cert.append(&icon("lock", 12, &["muted-fg"]));
+    let cert_l = label("", &["t11", "muted"]);
+    cert_l.set_wrap(true);
+    cert_l.set_xalign(0.0);
+    cert.append(&cert_l);
+    pc.append(&cert);
+    pair.append(&pc);
+    pair.set_vexpand(false);
+    panel.append(&pair);
+    let paired = label(tr("Paired devices"), &["t12", "semibold"]);
+    line_height(&paired, 15);
+    paired.set_margin_top(16);
+    paired.set_halign(gtk::Align::Start);
+    panel.append(&paired);
+    let list = vbox(0);
+    panel.append(&list);
+    let note = wrap("", &["t11", "muted"]);
+    note.set_margin_top(6);
+    panel.append(&note);
+    let trouble = wrap("", &["t11", "ctl-trouble"]);
+    trouble.set_margin_top(6);
+    trouble.set_visible(false);
+    panel.append(&trouble);
+
+    let dir = phone::default_dir();
+    let shared = phone::Shared::new(&dir);
+    let settings = Rc::new(RefCell::new(shared.settings()));
+    let server: Rc<RefCell<Option<phone::Server>>> = Rc::new(RefCell::new(None));
+    // the address the QR code points at (the first local one) and the code it carries
+    let shown: Rc<RefCell<(Option<std::net::Ipv4Addr>, u16, String)>> = Rc::new(RefCell::new((None, 0, String::new())));
+    let modules: Rc<RefCell<Option<phone::Modules>>> = Rc::new(RefCell::new(None));
+    {
+        let modules = modules.clone();
+        qr_area.set_draw_func(move |_, cr, w, h| {
+            let Some((n, m)) = modules.borrow().clone() else { return };
+            // white with a quiet zone of 2 modules, black modules: what any phone camera reads
+            let cells = n as f64 + 4.0;
+            let side = f64::from(w.min(h));
+            let px = (side / cells).floor().max(1.0);
+            let off = ((side - px * cells) / 2.0).floor();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.rectangle(0.0, 0.0, f64::from(w), f64::from(h));
+            let _ = cr.fill();
+            cr.set_source_rgb(0.0, 0.0, 0.0);
+            for y in 0..n {
+                for x in 0..n {
+                    if m[y * n + x] {
+                        cr.rectangle(off + (x as f64 + 2.0) * px, off + (y as f64 + 2.0) * px, px, px);
+                    }
+                }
+            }
+            let _ = cr.fill();
+        });
+    }
+    // the paired phones, each with "Revoke"
+    let render_list: Rc<dyn Fn()> = {
+        let (list, shared) = (list.clone(), shared.clone());
+        Rc::new(move || {
+            while let Some(c) = list.first_child() {
+                list.remove(&c);
+            }
+            let devices = shared.devices();
+            if devices.is_empty() {
+                list.append(&label(tr("No device paired."), &["t11", "muted"]));
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            for d in devices {
+                let r = hbox(8);
+                r.add_css_class("ctl-row");
+                r.append(&icon("phone", 14, &["muted-fg"]));
+                let col = vbox(2);
+                col.set_hexpand(true);
+                let n = label(&cast_core::text::escape_unsafe(&d.name), &["t12", "medium"]);
+                n.set_xalign(0.0);
+                col.append(&n);
+                let l = label(&phone::device_line(&d, now), &["t11", "muted"]);
+                l.set_xalign(0.0);
+                col.append(&l);
+                r.append(&col);
+                let b = gtk::Button::builder().label(tr("Revoke")).css_classes(["after-btn"]).valign(gtk::Align::Center).build();
+                let (shared, id) = (shared.clone(), d.id.clone());
+                // forgotten now; off the disk as soon as it can be (said below when it cannot)
+                b.connect_clicked(move |_| {
+                    shared.forget(&id);
+                    shared.keep_soon();
+                });
+                r.append(&b);
+                list.append(&r);
+            }
+        })
+    };
+    // the pairing offer shown: a new QR code and code when it changed; the time it has left
+    let render_offer: Rc<dyn Fn()> = {
+        let (shared, shown, modules, qr_area, code_a, code_b, valid, settings) =
+            (shared.clone(), shown.clone(), modules.clone(), qr_area.clone(), code_a.clone(), code_b.clone(), valid.clone(), settings.clone());
+        Rc::new(move || {
+            let Some(p) = shared.pairing() else {
+                valid.set_label(tr("This computer gave no randomness: no code."));
+                return;
+            };
+            let ip = phone::lan_addresses().first().copied();
+            let port = settings.borrow().port;
+            let key = (ip, port, p.secret.clone());
+            if *shown.borrow() != key {
+                *modules.borrow_mut() = ip.and_then(|ip| phone::qr(&phone::pair_url(ip, port, &p.secret)));
+                qr_area.queue_draw();
+                code_a.set_label(&p.code[..3]);
+                code_b.set_label(&p.code[3..]);
+                *shown.borrow_mut() = key;
+            }
+            valid.set_label(&trf("valid for {s} s · used once", &[("s", p.left().as_secs().to_string())]));
+        })
+    };
+    // (re)starts or stops the server from the settings, and says how it went
+    let apply: Rc<dyn Fn()> = {
+        let (settings, server, shared, ask, how, note, square, cert, cert_l, code_row, valid, render_offer) = (
+            settings.clone(),
+            server.clone(),
+            shared.clone(),
+            ask.clone(),
+            how.clone(),
+            note.clone(),
+            square.clone(),
+            cert.clone(),
+            cert_l.clone(),
+            code_row.clone(),
+            valid.clone(),
+            render_offer.clone(),
+        );
+        let dir = dir.clone();
+        Rc::new(move || {
+            *server.borrow_mut() = None;
+            let s = settings.borrow().clone();
+            // (what cannot be kept on disk keeps it off: the line under the list says why)
+            let on = s.enabled && !shared.closed();
+            square.set_visible_child_name(if on { "on" } else { "off" });
+            for w in [cert.upcast_ref::<gtk::Widget>(), code_row.upcast_ref(), valid.upcast_ref()] {
+                w.set_visible(on);
+            }
+            if !on {
+                how.set_label(tr("Off: nothing listens. On, a phone on the same network opens a page of this computer (no cloud) with Record, Stop, Mark and the scenes."));
+                note.set_label("");
+                return;
+            }
+            let lan = phone::lan_addresses();
+            let Some(ip) = lan.first().copied() else {
+                how.set_label(tr("This computer has no address on a local network: connect it to the network the phone is on."));
+                square.set_visible_child_name("off");
+                return;
+            };
+            let identity = match phone::Identity::load_or_make(&dir, &phone::certificate_names(&lan)) {
+                Ok(i) => i,
+                Err(e) => {
+                    note.set_label(&trf("The certificate could not be made: {why}", &[("why", cast_core::text::escape_unsafe(&e))]));
+                    return;
+                }
+            };
+            match phone::start(s.port, &identity, shared.clone(), ask.clone()) {
+                Ok(srv) => {
+                    how.set_label(&trf(
+                        "Point the phone's camera at the code, or open https://{ip}:{port} on it and type the 6 digits. Same network, no cloud; you confirm each phone here.",
+                        &[("ip", ip.to_string()), ("port", srv.port.to_string())],
+                    ));
+                    cert_l.set_label(&trf(
+                        "Certificate {fp}: the phone's browser warns once about it (it is this computer's own); check these characters in its details.",
+                        &[("fp", identity.fingerprint.clone())],
+                    ));
+                    note.set_label("");
+                    *server.borrow_mut() = Some(srv);
+                }
+                Err(e) => note.set_label(&trf("Could not listen on port {port}: {why}", &[("port", s.port.to_string()), ("why", e)])),
+            }
+            if square.is_mapped() {
+                render_offer();
+            }
+        })
+    };
+    on.set_active(settings.borrow().enabled);
+    apply();
+    render_list();
+    {
+        let (settings, apply, shared) = (settings.clone(), apply.clone(), shared.clone());
+        on.connect_active_notify(move |w| {
+            if settings.borrow().enabled != w.is_active() {
+                settings.borrow_mut().enabled = w.is_active();
+                shared.choose(settings.borrow().clone());
+                apply();
+                shared.keep_soon();
+            }
+        });
+    }
+    // once a second: the offer's time, a new offer when it ran out, the list when a phone was paired, used or revoked
+    {
+        let (settings, shared, render_offer, render_list) = (settings.clone(), shared.clone(), render_offer.clone(), render_list.clone());
+        let (apply, trouble) = (apply.clone(), trouble.clone());
+        let seen = std::cell::Cell::new(u64::MAX);
+        let closed = std::cell::Cell::new(shared.closed());
+        let panel_weak = panel.downgrade();
+        glib::timeout_add_seconds_local(1, move || {
+            let Some(panel_seen) = panel_weak.upgrade() else { return glib::ControlFlow::Break };
+            // (a code is on offer only while the page showing it is seen: unseen, the last one runs out and no other comes)
+            if settings.borrow().enabled && !shared.closed() && panel_seen.is_mapped() {
+                render_offer();
+            }
+            // something could not be kept on disk: said, and the server is down while that keeps the control off
+            if closed.replace(shared.closed()) != shared.closed() {
+                apply();
+            }
+            let said = shared.trouble().map(|t| phone::unkept_text(&t)).unwrap_or_default();
+            if trouble.label() != said {
+                trouble.set_label(&said);
+                trouble.set_visible(!said.is_empty());
+            }
+            let changed = shared.changed.load(std::sync::atomic::Ordering::Acquire);
+            if changed != seen.get() {
+                seen.set(changed);
+                render_list();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    panel
 }
 
 /// The obs-websocket panel: on/off (kept), port, password (show, copy, new), local network; the server runs while on.
@@ -862,6 +1107,9 @@ pub const CSS: &str = r#"
 .ctl-row { min-height: 45px; }
 .ctl-row .kbd { min-height: 15px; padding: 2px 7px; font-size: 11px; }
 .ctl-qr { border-radius: 6px; background: @k_surface2; border: 1px dashed @k_border; }
+.ctl-qr-code { border-radius: 6px; }
+.ctl-trouble { color: @k_coral; }
+.ctl-digits { padding: 6px 12px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_border; letter-spacing: 2px; }
 textview.ctl-code, textview.ctl-code text { background: @k_sunken; color: @k_text2; font-size: 12px; font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace; padding: 10px; }
 "#;
 

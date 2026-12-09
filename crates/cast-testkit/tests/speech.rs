@@ -93,7 +93,7 @@ fn a_recording_without_the_microphone_lets_no_word_out() {
     wait(800);
     let since = rec.status().duration_s - 0.3;
     // (a server that is not there: the live tries on)
-    view.live_start(vec![Destination { name: "x".into(), url: "rtmp://127.0.0.1:9/live".into(), key: "k".into() }]).unwrap();
+    view.live_start(vec![Destination { name: "x".into(), url: "rtmp://127.0.0.1:9/live".into(), key: "k".into() }], None).unwrap();
     wait(400);
     assert!(view.live_caption("palavras", false, said(300, 100)).is_err());
     view.live_stop().unwrap();
@@ -180,7 +180,7 @@ fn only_what_is_said_on_the_air_goes_out() {
     let port = 23_000 + (std::process::id() % 1000) as u16;
     let mut srv = server(port, &flv);
     let before_live = said(800, 50);
-    view.live_start(vec![Destination { name: "local".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "chave".into() }]).unwrap();
+    view.live_start(vec![Destination { name: "local".into(), url: format!("rtmp://127.0.0.1:{port}/live"), key: "chave".into() }], None).unwrap();
     assert!(show(Some(before_live)).is_err());
     assert!(view.live_caption("dito antes da live", false, before_live).is_err());
     wait(1000);

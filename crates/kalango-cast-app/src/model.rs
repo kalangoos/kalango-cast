@@ -666,6 +666,8 @@ pub enum Effect {
     Cancel(String),
     /// Stops the app's own service by force (it stopped answering for long): SIGTERM, then SIGKILL.
     KillService,
+    /// A recording this app made ended and its file is finished on disk, at this path ("Automático ao terminar").
+    RecordingSaved(String),
 }
 
 /// Whether a message is the app's own service's process seen gone.
@@ -733,6 +735,9 @@ pub struct Model {
     /// Our recordings stopped whose files the service is still finishing on disk (the stop was answered first): the
     /// service's event says when each really ends, or fails.
     pub finishing: Vec<String>,
+    /// Those of `finishing` that this app recorded (not another program's it stopped): the end of each is told to the
+    /// shell ([`Effect::RecordingSaved`]).
+    pub finishing_own: Vec<String>,
     /// Since when the service has not answered (it is there: a recording it holds goes on), and why.
     pub silent: Option<(Instant, String)>,
     /// How many status questions in a row went unanswered (the next waits longer).
@@ -841,6 +846,7 @@ impl Default for Model {
             saved: None,
             service_recording: None,
             finishing: Vec::new(),
+            finishing_own: Vec::new(),
             clip_note: None,
             clip_asking: false,
             clips_finishing: Vec::new(),
@@ -1833,7 +1839,11 @@ impl Model {
                         }
                         None => {
                             self.notice = None;
-                            self.saved = Some(trf("Saved {path} ({time})", &[("path", path), ("time", format_timer(duration_s as u64))]));
+                            let own = !path.is_empty() && path == self.stats.path;
+                            self.saved = Some(trf("Saved {path} ({time})", &[("path", path.clone()), ("time", format_timer(duration_s as u64))]));
+                            if own {
+                                return vec![Effect::RecordingSaved(path)];
+                            }
                         }
                     }
                 }
@@ -1854,6 +1864,9 @@ impl Model {
                         "Finishing {path} on disk: the disk has not confirmed it yet. You can record again; you will be told when it is done.",
                         &[("path", cast_core::text::escape_unsafe(&path))],
                     ));
+                    if !path.is_empty() && path == self.stats.path {
+                        self.finishing_own.push(path.clone());
+                    }
                     self.finishing.push(path);
                 }
             }
@@ -1929,6 +1942,7 @@ impl Model {
             Msg::RecordingFailed { path, error } if self.finishing.contains(&path) => {
                 // one of ours being finished on disk failed in the end: said, whatever runs now (a new recording goes on)
                 self.finishing.retain(|p| *p != path);
+                self.finishing_own.retain(|p| *p != path);
                 self.saved = None;
                 self.notice = Some(trf("Recording failed ({path}): {error}", &[("path", path), ("error", error)]));
             }
@@ -1947,7 +1961,11 @@ impl Model {
                     self.notice = None;
                 }
                 let time = format_timer(duration_s.unwrap_or(0.0) as u64);
-                self.saved = Some(trf("Saved {path} ({time})", &[("path", path), ("time", time)]));
+                self.saved = Some(trf("Saved {path} ({time})", &[("path", path.clone()), ("time", time)]));
+                if self.finishing_own.contains(&path) {
+                    self.finishing_own.retain(|p| *p != path);
+                    return vec![Effect::RecordingSaved(path)];
+                }
             }
             Msg::ServiceStopped { path, .. } => {
                 self.service_recording = None;
@@ -1956,6 +1974,9 @@ impl Model {
                     self.phase = Phase::Idle;
                     self.started_at = None;
                     self.notice = Some(tr("The recording ended outside this app.").to_string());
+                    if !path.is_empty() {
+                        return vec![Effect::RecordingSaved(path)];
+                    }
                 }
             }
             Msg::Impostor(why) => {
@@ -2433,6 +2454,47 @@ mod tests {
         assert!(n.contains(".nova-1.mp4"), "{n}");
         assert!(m.saved.is_none(), "never a plain saved");
         assert!(!n.contains(&trf("Saved {path} ({time})", &[("path", "/home/a/Videos/a.mp4".into()), ("time", "0:10".into())])));
+    }
+
+    /// "Automático ao terminar" hears of each recording of this app whose file is finished, once: stopped here, finished
+    /// later on a slow disk, or stopped by somebody else; never of a problem at the end, a failure, or another program's
+    /// recording stopped here.
+    #[test]
+    fn the_end_of_our_recordings_is_told_once_and_only_theirs() {
+        let saved = |p: &str| vec![Effect::RecordingSaved(p.into())];
+        let ours = |p: &str| {
+            let mut m = Model { phase: Phase::Stopping, ..Model::default() };
+            m.stats.path = p.into();
+            m
+        };
+        let mut m = ours("/v/a.mp4");
+        assert_eq!(m.update(Msg::Stopped { path: "/v/a.mp4".into(), duration_s: 3.0, problem: None }), saved("/v/a.mp4"));
+        // its event afterwards is not a second end
+        assert!(m.update(Msg::ServiceStopped { path: "/v/a.mp4".into(), duration_s: Some(3.0) }).is_empty());
+        let mut m = ours("/v/a.mp4");
+        assert!(m.update(Msg::Stopped { path: "/v/a.mp4".into(), duration_s: 3.0, problem: Some("in .a.mp4.nova-1.mp4".into()) }).is_empty());
+        // another program's recording, stopped here
+        let mut m = ours("/v/older-of-ours.mp4");
+        assert!(m.update(Msg::Stopped { path: "/v/theirs.mp4".into(), duration_s: 3.0, problem: None }).is_empty());
+        // finished on disk later: told when the service says so, also while a new recording runs
+        let mut m = ours("/v/b.mp4");
+        assert!(m.update(stopped(&json!({"path": "/v/b.mp4", "finishing": true}))).is_empty());
+        m.phase = Phase::Recording;
+        m.stats.path = "/v/c.mp4".into();
+        assert_eq!(m.update(Msg::ServiceStopped { path: "/v/b.mp4".into(), duration_s: Some(3.0) }), saved("/v/b.mp4"));
+        // ... unless it failed in the end
+        let mut m = ours("/v/d.mp4");
+        m.update(stopped(&json!({"path": "/v/d.mp4", "finishing": true})));
+        m.update(Msg::RecordingFailed { path: "/v/d.mp4".into(), error: "Disco cheio".into() });
+        assert!(m.finishing_own.is_empty());
+        // another program's, finished later: not told
+        let mut m = ours("/v/older-of-ours.mp4");
+        m.update(stopped(&json!({"path": "/v/theirs.mp4", "finishing": true})));
+        assert!(m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into(), duration_s: Some(3.0) }).is_empty());
+        // ours, stopped by somebody else (the service's word: the file is finished)
+        let mut m = ours("/v/e.mp4");
+        m.phase = Phase::Recording;
+        assert_eq!(m.update(Msg::ServiceStopped { path: "/v/e.mp4".into(), duration_s: None }), saved("/v/e.mp4"));
     }
 
     #[test]

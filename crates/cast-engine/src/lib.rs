@@ -9,10 +9,13 @@
 //! The daemon (`kalango-castd`) serves it over JSON-RPC on a Unix socket ([`rpc`]); the CLI (`kalango-cast`) can
 //! run it in-process.
 
+pub mod bandwidth;
 pub mod blur;
 pub mod focus;
+pub mod governor;
 pub mod grants;
 pub mod live;
+pub mod live_encoder;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod lockwatch;
 pub mod recorder;

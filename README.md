@@ -458,7 +458,8 @@ canvas de 1920 × 1080; uma **coleção** é o conjunto de cenas entre as quais 
 ## Transmissão, legendas e Diretor
 
 - **Transmissão** (página Transmissão, `live.*` no serviço): a gravação vai também para os destinos ligados (YouTube,
-  Twitch e outros por RTMPS, ou um servidor RTMP), sem codificar de novo; acaba com a gravação. Começar a transmitir é
+  Twitch e outros por RTMPS, ou um servidor RTMP) — com o encoder próprio da live sob o governador de qualidade, ou,
+  com ele desligado, o próprio vídeo da gravação, sem codificar de novo; acaba com a gravação. Começar a transmitir é
   decisão da pessoa: sob `consent = "ask"` só a janela registrada pode (`live.start`). A janela pergunta pela
   transmissão que ela começou a cada segundo; se para de perguntar por 15 s (travou) ou fecha, o serviço encerra essa
   transmissão e diz por quê (`live.status` traz `ended`, o terminal do `kalango-castd` e a janela mostram). Uma
@@ -466,6 +467,49 @@ canvas de 1920 × 1080; uma **coleção** é o conjunto de cenas entre as quais 
   ela fechada quando o serviço roda à parte (o `kalango-castd` iniciado no terminal ou pelo sistema). Se foi a janela
   que iniciou o serviço, fechá-la encerra o serviço, e com ele a gravação e a transmissão, de quem quer que sejam. A
   chave nunca vai para registros nem mensagens.
+- **Teste de banda** ("Testar banda" na página Transmissão, `live.test` no serviço): mede quanto a conexão leva até
+  cada destino ligado, todos ao mesmo tempo (é assim que a live os divide), por 6 s, sem gravação e sem a tela: cada
+  destino recebe uma publicação curta de uma imagem de teste sintética (macroblocos `I_PCM` de H.264, que qualquer
+  decodificador lê e cujo tamanho é fixo; nenhum encoder é aberto), sem som. O que conta é o que o servidor confirmou
+  ter recebido (`tcpi_bytes_acked` do `TCP_INFO` do kernel), não o que foi escrito no socket, descontado o começo do
+  TCP (o primeiro quarto, no mínimo 1 s); "estável" quando a taxa de cada meio segundo varia menos de um quinto em
+  torno da média; "pelo menos" quando o teste chegou ao teto dele (60 Mbit/s). A Twitch tem um modo de teste
+  (`?bandwidthtest=true` na chave: nada é mostrado); as outras plataformas recebem a publicação de teste, e a página
+  diz isso, pelo nome, antes do resultado — uma transmissão configurada para entrar no ar sozinha ao receber sinal a
+  mostra. A sugestão é ¾ da parte de cada destino menos o som e o protocolo (160 kbit/s), em passos de 100 kbit/s;
+  "Usar … na live" a guarda como taxa máxima do governador. Nunca roda com uma live no ar (dividiria a conexão), um
+  teste por vez, e só a janela da pessoa pede (qualquer conexão do próprio processo dela, verificada pelo kernel: o
+  teste leva segundos e não ocupa a conexão por onde chegam as perguntas de consentimento). Fechar o serviço encerra
+  um teste na hora (um envio preso numa conexão lenta é cortado).
+- **Governador de qualidade** (chave "Automático", ligada por padrão; a escolha fica em `transmissao-ajustes.json`,
+  privado como os destinos): com ele a live tem um encoder próprio — NVENC (ou o da gravação, ou o OpenH264) numa
+  thread própria, com um contexto de GL que compartilha as texturas da captura. A thread da captura só faz uma cópia
+  na GPU (blit) do quadro que a gravação acabou de codificar para uma textura livre de um anel de três, e uma cerca
+  (fence); sem textura livre, a cópia não é feita: nada na captura espera pela live. O encoder da live codifica a
+  degrau escolhido e entrega ao hub da live. A escada começa na imagem da gravação (até 1920 × 1080) à taxa pedida
+  ("Usar … na live") ou à da gravação (até 6 Mbit/s): primeiro 70 % e 50 % da taxa, depois menos quadros por segundo
+  (no perfil Gamer, menos linhas primeiro), depois os dois, depois uma imagem menor ainda e, por último, 360p a 15
+  quadros com um décimo da taxa; no último degrau com a conexão ainda curta, a página avisa que a live perde quadros
+  (e a gravação não). Quem decide olha os
+  destinos 4 vezes por segundo: o que espera para sair (a mídia na fila do destino mais os bytes não enviados do
+  socket, que fica pequeno com `TCP_NOTSENT_LOWAT` de 128 KiB), quadros perdidos e o que saiu por segundo. Desce
+  quando a espera passa de 600 ms (ou de 300 ms crescendo), ou se perdeu quadro: direto para o degrau que cabe em
+  85 % do que a conexão levou, e a mídia já na fila é descartada (o próximo quadro é chave: a latência volta na hora).
+  Sobe um degrau por vez depois de 10 s de conexão boa; um degrau que não se segurou espera o dobro na próxima vez
+  (até 2 min; esquecido depois de 3 min). A taxa, os quadros por segundo e o tamanho mudam no mesmo
+  encoder (`nvEncReconfigureEncoder`), e um tamanho novo manda o cabeçalho AVC novo no meio da conexão, como o FLV
+  prevê (o `ffmpeg` recebe e decodifica as duas resoluções; nenhuma plataforma de verdade foi testada). Se o encoder da live não pode rodar
+  (sem GPU, sem sessão), a live segue com o vídeo da própria gravação e a página diz por quê. A gravação nunca é
+  tocada: tem o encoder e o arquivo dela. Desligado, a live leva o vídeo da gravação (um encoder só), como antes.
+  Medido (`cargo test -p cast-engine --test bandwidth --test governor`, um `ffmpeg -listen` local atrás de um proxy
+  que limita a banda): o teste de banda mede 3974 kbit/s num enlace de 4000; com o enlace caindo de 10 para
+  1,5 Mbit/s o governador desce em cerca de 1 s sem reconectar, e sobe um degrau a cada 10 s de conexão boa; na GPU (uma
+  cena 1920 × 1080 com NVENC) o enlace a 700 kbit/s leva a live a uma imagem menor em 2 a 3 s e o `ffmpeg` decodifica as duas
+  resoluções sem erro. O que a live custa à gravação (`cargo test -p cast-engine --test governor -- --ignored measure`:
+  1080p60, a máquina carregada, cada caso em turnos com a gravação sozinha): quadros que passam do tempo de um quadro,
+  1,7 % sem live, 1,7 % com ela no ar, 1,5 % enquanto muda de tamanho. **Começar a live atrasa uns 3 quadros da
+  gravação, uma vez**: abrir um encoder segura o driver da GPU para todos, mesmo em outra thread; por isso ele é aberto
+  só ali (reabri-lo a cada mudança de tamanho, como era antes, atrasava uns 2 quadros por mudança).
 - **Legendas ao vivo** (página Legendas): só com a chave ligada o microfone é lido; cada 4 s de fala vira uma legenda
   na tela (e queimada no vídeo antes disso, quando o modelo acompanha: veja "Cenas") e, durante uma gravação, uma deixa de `<arquivo>.vtt` ao lado dela (nunca troca um `.vtt` de outro programa;
   se não puder salvar, a página diz por quê). O começo e o fim da gravação também: o pedaço que cruza o começo, uma
@@ -546,6 +590,56 @@ com o OBS. É um servidor de rede dentro da janela, e por isso:
   pausa, passa pela pessoa**: a janela pergunta antes, como no botão Gravar, e só um "sim" grava (decidido de novo com
   o estado da hora da resposta). Parar, pausar, marcar capítulo e salvar o replay não perguntam.
 
+## Controle pelo celular
+
+A página Controle serve, da própria janela, uma página pequena para o celular na rede local: Gravar/Parar, Marcar,
+as cenas do perfil e o estado (gravando, pausado, há quanto tempo). Não há app nem nuvem: o navegador do celular abre
+`https://<endereço deste computador>:4460/`. É um servidor de rede dentro da janela; o raciocínio de segurança:
+
+- **Desligado por padrão.** Liga na chave do painel; a escolha, o certificado, a chave dele e a lista de celulares
+  ficam em `$XDG_CONFIG_HOME/kalango/cast/celular/` (pasta 0700, arquivos 0600 escritos ao lado e renomeados, nunca
+  por um link). Desligar fecha a porta na hora.
+- **Só a rede local.** Ouve em todas as interfaces, mas fecha na hora, sem thread, quem não vem de um endereço privado
+  (IPv4 privado ou de enlace local, IPv6 fc00::/7 e fe80::/10) ou desta máquina. Nunca a internet. (`KALANGO_CAST_CELULAR_ENDERECO`
+  limita a escuta a um endereço deste computador.) No máximo 8 conexões; a negociação TLS e o pedido inteiro (cabeçalho até 8 kB, corpo até 4 kB pelo `Content-Length`; corpo em
+  pedaços não é aceito) têm de chegar em 5 s; uma conexão, um pedido.
+- **HTTPS com certificado deste computador.** ECDSA P-256 feito aqui (rcgen) para os endereços locais e guardado; com
+  outro endereço, outro certificado. O navegador avisa uma vez (não há autoridade que o assine); o painel mostra a
+  impressão digital (os 8 primeiros bytes do SHA-256) para a pessoa conferir nos detalhes do aviso. Um navegador não
+  aceita "fixar" um certificado por um QR code, por isso a confiança não depende só dele: vem do emparelhamento.
+- **Emparelhamento.** Nada do estúdio aparece sem ele. O QR code leva o endereço com um segredo de 128 bits depois do
+  `#` (o navegador nunca o manda num pedido nem num Referer; a página o apaga da barra de endereço e o usa uma vez); o
+  código de 6 dígitos é o mesmo convite para digitar. Os dois valem 2 minutos, uma vez só, e só há um convite
+  enquanto a página Controle está à vista; 5 tentativas erradas de um
+  convite fazem outro; 5 falhas de um endereço (códigos ou chaves erradas) o bloqueiam por 10 minutos. Código certo
+  não basta: **a janela pergunta à pessoa** ("Emparelhar este celular?", com o nome que ele deu e o endereço). Com o
+  sim, o celular recebe uma chave própria de 256 bits, que guarda no navegador e manda em cada pedido
+  (`Authorization: Bearer`); aqui fica só o SHA-256 dela, comparado em tempo constante. A lista mostra cada celular,
+  quando foi usado e de onde. "Revogar" vale na hora: a chave deixa de abrir, as conexões abertas daquele celular são
+  cortadas e um pedido dele à espera de resposta não vale mais; desligar a chave do painel corta todas.
+- **O que não se consegue gravar não volta.** Se a lista (ou a escolha de desligar) não puder ser gravada, o arquivo
+  antigo é apagado, a janela diz por quê e tenta de novo; se nem apagar der, o controle fica desligado. Um celular que
+  não pôde ser gravado não é emparelhado, e numa pasta em que não se pode gravar nem a lista nem a chave ligada valem.
+  Fechar a janela logo depois de revogar espera a gravação (até 5 s). Sobram dois casos: disco só de leitura ao revogar,
+  Kalango Cast fechado assim e disco gravável de novo ao reabrir (a lista antiga vale, e por isso a janela pede para
+  conferi-la); e o processo morto à força, ou o disco parado por mais de 5 s, no instante em que se revoga.
+- **O que um celular pode.** Ver o estado, parar, marcar e trocar de cena (como os botões e o Alt+1…9 do Estúdio);
+  **começar ou retomar uma gravação
+  sempre pergunta na janela**, mesmo com `consent = "allow"`: Enter, Esc e o silêncio são "não" (a pergunta some
+  sozinha em 55 s, antes de o celular desistir), o sim só vale se o celular ainda está emparelhado e o controle ligado,
+  e é decidido de novo com o estado da hora. Uma pergunta por vez; quem ouviu um "não" espera 20 s. Parar, marcar e ver
+  o estado respondem mesmo com a pergunta aberta. Cada celular faz no máximo 3 pedidos por segundo (5 de uma vez).
+- **A página.** HTML sem nada de fora, `Content-Security-Policy` que só deixa rodar o script e o estilo da própria
+  resposta (nonce novo a cada vez), sem quadros (`frame-ancestors 'none'`, `X-Frame-Options`), `no-store`,
+  `no-referrer`; os textos entram como texto, nunca como marcação. A chave vai num cabeçalho, nunca num cookie: outra
+  página não a envia por engano (sem CSRF); um pedido com o `Origin` de outro site é recusado, e um POST que não é
+  JSON também (o de um formulário de outra página, que o navegador mandaria sem perguntar). O certificado é só para
+  os endereços locais: um nome de outro site que aponte para cá (DNS rebinding) não passa do TLS.
+- **O que sobra.** Alguém na mesma rede que intercepte o celular no momento do emparelhamento e o faça aceitar o
+  certificado dele (o aviso é parecido com o deste) poderia repassar o código e receber a chave, se a pessoa confirmar
+  na janela; por isso a janela mostra o endereço de quem pede, a lista mostra de onde cada celular fala, e com a chave
+  ninguém começa a gravar sem a pessoa. Na rede local o tráfego é cifrado; quem só olha não vê a chave nem os comandos.
+
 ## Usar
 
 ```sh
@@ -613,3 +707,56 @@ são as do KalangoOS (veja `AGENTS.md`). O teste de ponta a ponta com um niri de
 ## Licença
 
 GPL-3.0-or-later (`LICENSE`). Avisos de terceiros em `NOTICE`. O logo é marca do KalangoOS.
+
+## Arquivos de projeto para outros editores
+
+Em **Pós-gravação**, "Outros editores (arquivo de projeto)" salva a gravação escolhida como um projeto que outro editor
+abre, sem copiar nem recodificar nada: o arquivo aponta para o MP4 onde ele está (URL `file://`, com espaços, `·` e
+acentos codificados). Cada botão abre o diálogo de salvar na pasta da gravação, com o nome já pronto ao lado dela; o
+resultado aparece logo abaixo dos botões. O código está em `crates/kalango-cast-app/src/project_export.rs`.
+
+O que vai no projeto:
+
+- **A imagem** da gravação, numa faixa de vídeo, do começo ao fim (arredondado para baixo: o clipe nunca pede mais
+  quadros do que o arquivo tem).
+- **O som**: das faixas ISO (`<nome> · ISO <som>.mp4`) quando há uma para cada som da gravação, cada uma numa faixa de
+  áudio, alinhadas no início; senão, das faixas de som da própria gravação. Nunca os dois: as faixas ISO têm os mesmos
+  sons da gravação, e cada som tocaria em dobro.
+- **Os marcadores** (`<arquivo>.marcadores.json`, tecla M ou a bandeira durante a gravação), cada um no quadro mais
+  próximo, com o seu nome (sem nome: o horário); um feito depois do último quadro fica no último. Um arquivo de formato
+  (`<nome> · 9x16.mp4`) ou uma faixa ISO escolhidos na lista levam os marcadores da gravação a que pertencem.
+- **Trocas de cena: não.** O motor não registra quando a cena mudou (nenhum arquivo ao lado da gravação diz isso), então
+  a gravação é um clipe só.
+- **Taxa de quadros**: a captura de tela tem taxa variável (um quadro quando a tela muda, nenhum enquanto ela está
+  parada), então a média fica abaixo da taxa da captura (no laboratório, 25,1 quadros por segundo de uma fonte de
+  30 Hz cujo primeiro quadro ficou 0,8 s). O projeto usa o intervalo mais comum entre quadros (lido do MP4, em ms),
+  arredondado para 24, 25, 30, 50 ou 60; sem ele, a média. Abaixo de 20 quadros por segundo (tela quase parada) nenhum
+  dos dois diz a taxa da captura, e vale 60, a do motor. Todo tempo do projeto é um número inteiro de quadros.
+
+| Botão | Arquivo salvo | Formato | Como abrir | O que o editor lê |
+|---|---|---|---|---|
+| DaVinci Resolve | `<nome> (DaVinci Resolve).fcpxml` | FCPXML 1.9 | File › Import › Timeline | uma linha do tempo com a gravação, as faixas ISO ligadas abaixo dela (a gravação entra só com a imagem), e os marcadores como marcadores (`marker`) |
+| Premiere Pro | `<nome> (Premiere Pro).xml` | XML do Final Cut Pro 7 (`xmeml` versão 4) | File › Import | uma sequência: a imagem em V1, cada som numa faixa de áudio (as faixas da própria gravação ligadas à imagem; as ISO, cada uma de seu arquivo), os marcadores no clipe da imagem |
+| Final Cut Pro | `<nome> (Final Cut Pro).fcpxml` | FCPXML 1.9 | File › Import › XML | o evento "Kalango Cast" com um projeto igual ao do Resolve, mas com os marcadores como marcadores de capítulo (`chapter-marker`), que o Final Cut leva para os capítulos do arquivo exportado |
+| .otio | `<nome>.otio` | OpenTimelineIO (JSON: `Timeline.1`, `Clip.2`, `ExternalReference.1`, `Marker.2`) | editores que leem OTIO | uma faixa de vídeo com a gravação e os marcadores no clipe; uma faixa de áudio por faixa ISO (sem ISO, uma faixa com o arquivo da gravação: o OTIO não aponta para uma faixa de dentro de um arquivo) |
+
+O FCPXML 1.9 é o primeiro com `media-rep` (Final Cut Pro 10.4.7 em diante; o DaVinci Resolve importa FCPXML). O som das
+gravações é Opus dentro do MP4: o arquivo de projeto só aponta para ele, e um editor que não decodifica Opus mostra os
+clipes sem som (o Kalango Cast não recodifica).
+
+**Como foi conferido.** Os testes (`cargo test -p kalango-cast-app project_export`) geram os quatro arquivos de
+gravações escritas pelo próprio gravador (com e sem faixas ISO, sem imagem, sem marcadores, com 1000 marcadores, 48
+horas a 60 q/s, nomes com acentos, `&<>"'`, `#`, `%`, `?` e bytes que não são UTF-8) e os leem de volta: estrutura,
+cada referência resolvida (`ref`, `format`, `file id`, `linkclipref`), cada tempo na grade de quadros e dentro do clipe,
+cada URL decodificada de volta ao caminho; o `xmllint` (libxml2) confere os XML, quando está instalado. O FilmCraft
+deste computador abriu pela linha de comando (`filmcraft <arquivo>`) os de uma gravação feita e exportada pela janela: a
+imagem e o som nos três formatos, o marcador na régua no FCPXML (nos outros ele vai no clipe, e não se viu). DaVinci
+Resolve, Premiere Pro e Final Cut Pro não estão nesta máquina: o que a tabela diz deles segue a documentação dos
+formatos, não um teste neles.
+
+**Automático ao terminar.** Com a chave ligada, quando uma gravação feita por este app acaba (o arquivo terminado no
+disco), os arquivos de projeto escolhidos ali são gravados ao lado dela — nunca por cima de um arquivo que já existe
+(`<nome> (2).otio`, `(3)`…) — e, se pedido e o FilmCraft estiver instalado, o projeto abre no FilmCraft (o `.otio`
+quando escolhido). A escolha fica em `$XDG_CONFIG_HOME/kalango/cast/pos-gravacao.json` (arquivo privado, 0600). Gravações
+de outros programas que este app parou não entram. O que o desenho diz do Diretor IA ("envia os destaques para o
+FilmCraft") não está aqui: o motor ainda não acha destaques.
