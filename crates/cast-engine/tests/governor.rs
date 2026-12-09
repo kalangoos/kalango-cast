@@ -217,6 +217,9 @@ fn a_governed_scene_live_changes_size_and_the_server_decodes_it() {
     eprintln!("a smaller picture {took:?} after the fall: {g}");
     std::thread::sleep(Duration::from_secs(3));
     let st = rec.status();
+    // the uplink back, for the server to get what is still on the way (at that trickle, one keyframe of noise takes seconds)
+    bucket.set_kbps(20_000);
+    std::thread::sleep(Duration::from_secs(4));
     let _ = view.live_stop();
     drop(proxy);
     wait_exit(server);
