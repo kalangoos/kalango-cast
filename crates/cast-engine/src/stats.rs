@@ -41,6 +41,9 @@ pub struct Counters {
     pub failed: AtomicBool,
     /// Audio packets dropped because the writer's queue was full.
     pub audio_dropped: AtomicU64,
+    /// When the microphone last gave anything, and when that last was not pure silence (CLOCK_MONOTONIC ns; 0: never).
+    pub mic_any_ns: AtomicU64,
+    pub mic_sound_ns: AtomicU64,
     /// Frames in the last full second, and the second it was counted in.
     pub fps_window: Mutex<(u64, u64, f64)>,
 }
@@ -147,6 +150,8 @@ pub struct Status {
     /// Since when (CLOCK_MONOTONIC ns) what is said may go out in captions on the picture and on the live; 0: nothing
     /// may now (paused, muted, the microphone not captured).
     pub speech_since_ns: u64,
+    /// What comes from this recording's microphone now (`captures_mic` says only that it was asked for).
+    pub mic_signal: MicSignal,
     pub audio_packets: u64,
     pub audio_corrections: u64,
     pub encode_ms_avg: f64,
@@ -196,6 +201,38 @@ pub struct Status {
     pub outputs: Vec<OutputStatus>,
 }
 
+/// What comes from a recording's microphone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicSignal {
+    /// Sound.
+    #[default]
+    Sound,
+    /// Nothing at all: no microphone, one unplugged, or one that stopped answering.
+    Nothing,
+    /// Only pure silence: muted in the system (or on the microphone itself).
+    Silence,
+}
+
+impl MicSignal {
+    /// Nothing for this long is said; every sound device gives some samples many times a second.
+    pub const NOTHING_NS: u64 = 3_000_000_000;
+    /// Pure silence for this long is said (a real microphone always has some noise; a voice filter's pauses are shorter).
+    pub const SILENCE_NS: u64 = 20_000_000_000;
+
+    /// At `now`, for a microphone captured since `since` that last gave anything at `any` and other than pure silence at
+    /// `sound` (0: never).
+    pub fn at(now: u64, since: u64, any: u64, sound: u64) -> MicSignal {
+        if now.saturating_sub(any.max(since)) >= Self::NOTHING_NS {
+            MicSignal::Nothing
+        } else if now.saturating_sub(sound.max(since)) >= Self::SILENCE_NS {
+            MicSignal::Silence
+        } else {
+            MicSignal::Sound
+        }
+    }
+}
+
 /// This process's CPU time (user + system), ns.
 pub fn cpu_time_ns() -> u64 {
     let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else { return 0 };
@@ -238,6 +275,23 @@ mod tests {
         .join();
         assert!(error.is_poisoned());
         assert_eq!(lock(&error).as_deref(), Some("disk full"), "the status still says why");
+    }
+
+    /// A microphone that gives nothing (none there, unplugged) is said in 3 s, also when it never gave anything; one that
+    /// gives only pure silence (muted in the system) in 20 s; a pause between words is neither.
+    #[test]
+    fn a_microphone_that_gives_nothing_is_said() {
+        const S: u64 = 1_000_000_000;
+        let at = |now, any, sound| MicSignal::at(now * S, 100 * S, any * S, sound * S);
+        assert_eq!(at(102, 0, 0), MicSignal::Sound, "just started: nothing is expected yet");
+        assert_eq!(at(103, 0, 0), MicSignal::Nothing, "never gave anything");
+        assert_eq!(at(110, 109, 108), MicSignal::Sound);
+        assert_eq!(at(160, 157, 157), MicSignal::Nothing, "unplugged");
+        assert_eq!(at(120, 119, 0), MicSignal::Silence, "muted since the start");
+        assert_eq!(at(119, 119, 0), MicSignal::Sound);
+        assert_eq!(at(150, 150, 135), MicSignal::Sound, "a pause between words");
+        assert_eq!(at(150, 150, 130), MicSignal::Silence);
+        assert_eq!(serde_json::to_value(MicSignal::Nothing).unwrap(), "nothing");
     }
 
     #[test]

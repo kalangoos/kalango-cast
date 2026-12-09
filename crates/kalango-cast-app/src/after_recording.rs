@@ -432,14 +432,14 @@ pub fn page(window: &gtk::ApplicationWindow, folder: Rc<RefCell<PathBuf>>) -> gt
             }
             let Some(r) = r else {
                 title.set_label(tr("After recording"));
-                video.set_file(None::<&gio::File>);
+                video.set_media_stream(None::<&gtk::MediaStream>);
                 *selected.borrow_mut() = None;
                 chapters_note.set_label("");
                 s1.set_sensitive(false);
                 return;
             };
             title.set_label(&trf("After recording · {name}", &[("name", file_name(&r.path))]));
-            video.set_filename(Some(&r.path));
+            video.set_media_stream(Some(&crate::player::Recording::open(&r.path)));
             *selected.borrow_mut() = Some(r.clone());
             let marks = cast_core::markers::read(&r.path);
             for m in &marks {

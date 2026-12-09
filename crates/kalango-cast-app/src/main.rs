@@ -37,6 +37,7 @@ mod panic_key;
 mod performance;
 mod phone;
 mod planned;
+mod player;
 mod project_export;
 mod recovery;
 mod scene_editor;

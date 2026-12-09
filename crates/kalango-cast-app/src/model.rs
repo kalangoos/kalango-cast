@@ -10,6 +10,17 @@ use cast_core::i18n::n_;
 use cast_core::{tr, trf, Source};
 use serde_json::{json, Value};
 
+/// What comes from a recording's microphone, as the service says (`mic_signal`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MicSignal {
+    #[default]
+    Sound,
+    /// Nothing at all (none there, unplugged).
+    Nothing,
+    /// Only pure silence (muted in the system).
+    Silence,
+}
+
 /// The JSON-RPC error code of `record.start` when the person has not approved yet (`cast_engine::rpc`).
 pub const CONSENT_REQUIRED: i64 = -32001;
 
@@ -757,6 +768,8 @@ pub struct Model {
     pub capture_now: Option<(bool, bool)>,
     /// What the recording in progress has muted (the computer's sound, the microphone): silence goes in their place.
     pub muted_now: (bool, bool),
+    /// What comes from the recording's microphone, as its status says ("On" says only that it was asked for).
+    pub mic_signal: MicSignal,
     /// When the service last answered a mute: a status asked before it knows nothing of it.
     pub muted_at: Option<Instant>,
     /// What the replay card says of the last clip asked (the button and F9 say the same, in the banner too).
@@ -860,6 +873,7 @@ impl Default for Model {
             stopped_file: None,
             capture_now: None,
             muted_now: (false, false),
+            mic_signal: MicSignal::Sound,
             muted_at: None,
         }
     }
@@ -1016,6 +1030,25 @@ impl Model {
         own.and_then(|id| self.requests.iter().find(|r| r.request_id == id && ours(r)))
             .map(|r| (r, true))
             .or_else(|| self.requests.iter().find(|r| !self.held.contains(&r.request_id)).map(|r| (r, false)))
+    }
+
+    /// What comes from the microphone of the recording in progress, when it takes it now (not muted, not paused).
+    pub fn mic_now(&self) -> MicSignal {
+        let taken = self.capture_now.is_some_and(|c| c.1) && !self.muted_now.1 && !self.paused();
+        if taken {
+            self.mic_signal
+        } else {
+            MicSignal::Sound
+        }
+    }
+
+    /// What the Studio says while the recording's microphone gives nothing (None: it does): a recording without the
+    /// person's voice is never found out only afterwards.
+    pub fn mic_text(&self) -> Option<String> {
+        (self.mic_now() == MicSignal::Nothing).then(|| {
+            tr("No sound is coming from the microphone: the recording has no voice. Check that it is connected and chosen as the system's input.")
+                .to_string()
+        })
     }
 
     /// What the Studio says of the sources the recording lost, while it records (None: none lost).
@@ -1883,6 +1916,11 @@ impl Model {
                     (Some(d), Some(m)) if v["recording"].as_bool() != Some(false) => Some((d, m)),
                     // nothing records (or it is still starting): nothing to say yet
                     _ => None,
+                };
+                self.mic_signal = match v["mic_signal"].as_str() {
+                    Some("nothing") => MicSignal::Nothing,
+                    Some("silence") => MicSignal::Silence,
+                    _ => MicSignal::Sound,
                 };
                 // and what it has muted (the panic key, the Mixer's Mute); a status asked before the last mute's answer is
                 // of before it: "muted" never goes out for a moment, nor the captions' silence with it
@@ -3056,6 +3094,31 @@ mod tests {
         assert_eq!(m.capture_now, Some((true, false)));
         m.update(Msg::ServiceStopped { path: "/v/theirs.mp4".into(), duration_s: None });
         assert_eq!(m.capture_now, None);
+    }
+
+    /// A microphone that gives nothing is said while the recording takes it, until it gives something again; muted, off or
+    /// with the recording over, there is nothing to say; only silence is not "nothing".
+    #[test]
+    fn a_microphone_that_gives_nothing_is_said() {
+        let mut m = ready();
+        m.update(Msg::ServiceRecording { path: "/v/a.mp4".into(), at: Instant::now() });
+        let st = |signal: &str, mic: bool, muted: bool| json!({"recording": true, "captures_desktop": true, "captures_mic": mic, "muted_desktop": false, "muted_mic": muted, "mic_signal": signal});
+        for (v, nothing) in [
+            (st("sound", true, false), false),
+            (st("nothing", true, false), true),
+            (st("sound", true, false), false),
+            (st("silence", true, false), false),
+            (st("nothing", false, false), false),
+            (st("nothing", true, true), false),
+        ] {
+            m.update(Msg::Status(v.clone()));
+            assert_eq!(m.mic_text().is_some(), nothing, "{v}");
+        }
+        m.update(Msg::Status(st("silence", true, false)));
+        assert_eq!(m.mic_now(), MicSignal::Silence);
+        m.update(Msg::Status(st("nothing", true, false)));
+        m.update(Msg::ServiceStopped { path: "/v/a.mp4".into(), duration_s: None });
+        assert_eq!(m.mic_text(), None);
     }
 
     /// Where the person allows our own request, said truthfully: in the dialog of the other Kalango Cast window that is

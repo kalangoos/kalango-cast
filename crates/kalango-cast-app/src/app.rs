@@ -2422,6 +2422,7 @@ impl App {
         }
         // the Mixer: what the recording in progress captures (its status) in place of the next recording's switches,
         // which come back when it ends; the Audio page says the same above its routes
+        use crate::model::MicSignal;
         for (k, (line, sw, on, muted)) in [
             (&w.desktop_now, &w.desktop_switch, m.capture_now.map(|c| c.0), m.muted_now.0),
             (&w.mic_now, &w.mic_switch, m.capture_now.map(|c| c.1), m.muted_now.1),
@@ -2441,7 +2442,13 @@ impl App {
                 self.st.borrow_mut().syncing_mutes = false;
             }
             if let Some(on) = on {
+                // "On" is what was asked for: what the microphone gives (nothing, only silence) is said in its place
+                let signal = if k == 1 { m.mic_now() } else { MicSignal::Sound };
                 line.set_label(match (on, muted, m.paused()) {
+                    (true, false, false) if signal == MicSignal::Nothing => tr("In this recording: NO SOUND is coming from it"),
+                    (true, false, false) if signal == MicSignal::Silence => {
+                        tr("In this recording: ON · only silence is coming (muted in the system?)")
+                    }
                     (true, _, true) => tr("In this recording: ON · paused, nothing is captured now"),
                     (true, true, false) => tr("In this recording: muted, silence in its place"),
                     (true, false, false) => tr("In this recording: ON"),
@@ -2551,10 +2558,13 @@ impl App {
         let silence = m.silence_text(now);
         let offer = m.offers_kill(now);
         let lost = m.lost_text();
+        // (a recording without the person's voice is an error, found out now, not afterwards)
+        let mic = m.mic_text();
         let (text, error, done) = match (&m.phase, &m.notice, &m.saved) {
             _ if silence.is_some() => (silence.clone(), offer, false),
             (Phase::Error(why), _, _) => (Some(why.clone()), true, false),
             _ if lost.is_some() => (lost.clone(), false, false),
+            _ if mic.is_some() => (mic.clone(), true, false),
             (_, Some(n), _) => (Some(n.clone()), false, m.notice_is_done()),
             (_, None, Some(s)) => (Some(s.clone()), false, true),
             _ => (None, false, false),
@@ -2571,7 +2581,7 @@ impl App {
         }
         w.banner_icons[0].set_visible(!done);
         w.banner_icons[1].set_visible(done);
-        w.banner_dismiss.set_visible(error);
+        w.banner_dismiss.set_visible(error && (offer || matches!(m.phase, Phase::Error(_))));
         w.banner_relink.set_visible(!error && m.lost_text().is_some() && m.can_relink());
         w.banner_dismiss.set_label(if offer { tr("Stop the service") } else { tr("Got it") });
         w.banner.set_reveal_child(text.is_some());

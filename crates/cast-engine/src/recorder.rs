@@ -20,7 +20,7 @@ use cast_encode::{EncodedFrame, EncoderInfo, GlContext, Settings, VideoEncoder};
 use cast_mux::{avc, AudioTrack, Summary, VideoTrack, Writer};
 use serde::{Deserialize, Serialize};
 
-use crate::stats::{self, Counters, Nvml, OutputCounters, OutputStatus, Status};
+use crate::stats::{self, Counters, MicSignal, Nvml, OutputCounters, OutputStatus, Status};
 
 /// Called (from the writer thread) the moment a recording fails for good, with why.
 pub type FailNotify = Arc<dyn Fn(String) + Send + Sync>;
@@ -1891,6 +1891,14 @@ impl AudioSink for AudioState {
         if self.counters.failed.load(Ordering::Acquire) {
             return;
         }
+        // what comes from the microphone, before the pause or the mute takes it out
+        if self.tracks.get(index).is_some_and(|t| !t.desktop) {
+            let now = cast_core::clock::monotonic_ns();
+            self.counters.mic_any_ns.store(now, Ordering::Relaxed);
+            if pcm.iter().any(|s| *s != 0.0) {
+                self.counters.mic_sound_ns.store(now, Ordering::Relaxed);
+            }
+        }
         let media = if first_ns >= 0 {
             // sound taken during a pause is left out, like the frames
             match self.pauses.media_ns(&self.clock, first_ns as u64) {
@@ -3493,6 +3501,12 @@ impl View {
             muted_mic: self.options.mutes.now().1,
             mic_muted_since_ns: self.options.mutes.mic_muted_since().unwrap_or(0),
             mic_back_ns: self.options.mutes.mic_back(),
+            mic_signal: if self.captures.1 {
+                let (any, sound) = (c.mic_any_ns.load(Ordering::Relaxed), c.mic_sound_ns.load(Ordering::Relaxed));
+                MicSignal::at(cast_core::clock::monotonic_ns(), started, any, sound)
+            } else {
+                MicSignal::default()
+            },
             audio_packets: c.audio_packets.load(Ordering::Relaxed),
             audio_corrections: c.audio_corrections.load(Ordering::Relaxed),
             encode_ms_avg: c.encode_ns_sum.load(Ordering::Relaxed) as f64 / frames.max(1) as f64 / 1e6,
@@ -6082,6 +6096,17 @@ mod tests {
         assert_eq!(mutes.set(Some(false), Some(false)), (false, false));
         feed(&mut st, 3);
         assert_eq!((loud(&live_rx), packets(&mux_rx)), (vec![whole / 2, whole], 2), "the sound comes back, nothing muted with it");
+        // what the microphone gives is known as it comes: sound, pure silence, or (the computer's) none of it
+        let sound = st.counters.mic_sound_ns.load(Ordering::Relaxed);
+        assert!(sound > 0 && st.counters.mic_any_ns.load(Ordering::Relaxed) >= sound);
+        std::thread::sleep(Duration::from_millis(2));
+        AudioSink::samples(&mut st, 0, &vec![0.0; FRAME_SAMPLES], FRAME_SAMPLES / 2, 10_000_000_000);
+        let any = st.counters.mic_any_ns.load(Ordering::Relaxed);
+        assert!(any > sound && st.counters.mic_sound_ns.load(Ordering::Relaxed) == sound);
+        st.tracks[0].desktop = true;
+        std::thread::sleep(Duration::from_millis(2));
+        AudioSink::samples(&mut st, 0, &half, FRAME_SAMPLES / 2, 10_010_000_000);
+        assert_eq!(st.counters.mic_any_ns.load(Ordering::Relaxed), any, "the computer's sound is not the microphone's");
     }
 
     /// The switch says since when the microphone is muted and when its last mute ended (the gate reads it), each mute takes

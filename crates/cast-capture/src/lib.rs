@@ -12,6 +12,7 @@ pub mod guard;
 pub mod media;
 pub mod screencast;
 pub mod video;
+pub mod viewer;
 
 pub use audio::{app_sounds, audio_devices, device_kind, AppSound, AudioCapture, AudioDevice, AudioSink, AudioTarget};
 pub use cameras::{Camera, CameraNode};
