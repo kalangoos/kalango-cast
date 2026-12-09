@@ -699,10 +699,14 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
     let note = wrap("", &["t11", "muted"]);
     note.set_margin_top(6);
     panel.append(&note);
+    let trouble = wrap("", &["t11", "ctl-trouble"]);
+    trouble.set_margin_top(6);
+    trouble.set_visible(false);
+    panel.append(&trouble);
 
     let dir = phone::default_dir();
-    let settings = Rc::new(RefCell::new(phone::Settings::load(&dir)));
     let shared = phone::Shared::new(&dir);
+    let settings = Rc::new(RefCell::new(shared.settings()));
     let server: Rc<RefCell<Option<phone::Server>>> = Rc::new(RefCell::new(None));
     // the address the QR code points at (the first local one) and the code it carries
     let shown: Rc<RefCell<(Option<std::net::Ipv4Addr>, u16, String)>> = Rc::new(RefCell::new((None, 0, String::new())));
@@ -757,7 +761,11 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
                 r.append(&col);
                 let b = gtk::Button::builder().label(tr("Revoke")).css_classes(["after-btn"]).valign(gtk::Align::Center).build();
                 let (shared, id) = (shared.clone(), d.id.clone());
-                b.connect_clicked(move |_| shared.revoke(&id));
+                // forgotten now; off the disk as soon as it can be (said below when it cannot)
+                b.connect_clicked(move |_| {
+                    shared.forget(&id);
+                    shared.keep_soon();
+                });
                 r.append(&b);
                 list.append(&r);
             }
@@ -805,8 +813,8 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
         Rc::new(move || {
             *server.borrow_mut() = None;
             let s = settings.borrow().clone();
-            let _ = s.save(&dir);
-            let on = s.enabled;
+            // (what cannot be kept on disk keeps it off: the line under the list says why)
+            let on = s.enabled && !shared.closed();
             square.set_visible_child_name(if on { "on" } else { "off" });
             for w in [cert.upcast_ref::<gtk::Widget>(), code_row.upcast_ref(), valid.upcast_ref()] {
                 w.set_visible(on);
@@ -853,24 +861,37 @@ fn phone_panel(ask: async_channel::Sender<crate::phone::Ask>) -> gtk::Box {
     apply();
     render_list();
     {
-        let (settings, apply) = (settings.clone(), apply.clone());
+        let (settings, apply, shared) = (settings.clone(), apply.clone(), shared.clone());
         on.connect_active_notify(move |w| {
             if settings.borrow().enabled != w.is_active() {
                 settings.borrow_mut().enabled = w.is_active();
+                shared.choose(settings.borrow().clone());
                 apply();
+                shared.keep_soon();
             }
         });
     }
     // once a second: the offer's time, a new offer when it ran out, the list when a phone was paired, used or revoked
     {
         let (settings, shared, render_offer, render_list) = (settings.clone(), shared.clone(), render_offer.clone(), render_list.clone());
+        let (apply, trouble) = (apply.clone(), trouble.clone());
         let seen = std::cell::Cell::new(u64::MAX);
+        let closed = std::cell::Cell::new(shared.closed());
         let panel_weak = panel.downgrade();
         glib::timeout_add_seconds_local(1, move || {
             let Some(panel_seen) = panel_weak.upgrade() else { return glib::ControlFlow::Break };
             // (a code is on offer only while the page showing it is seen: unseen, the last one runs out and no other comes)
-            if settings.borrow().enabled && panel_seen.is_mapped() {
+            if settings.borrow().enabled && !shared.closed() && panel_seen.is_mapped() {
                 render_offer();
+            }
+            // something could not be kept on disk: said, and the server is down while that keeps the control off
+            if closed.replace(shared.closed()) != shared.closed() {
+                apply();
+            }
+            let said = shared.trouble().map(|t| phone::unkept_text(&t)).unwrap_or_default();
+            if trouble.label() != said {
+                trouble.set_label(&said);
+                trouble.set_visible(!said.is_empty());
             }
             let changed = shared.changed.load(std::sync::atomic::Ordering::Acquire);
             if changed != seen.get() {
@@ -1010,6 +1031,7 @@ pub const CSS: &str = r#"
 .ctl-row .kbd { min-height: 15px; padding: 2px 7px; font-size: 11px; }
 .ctl-qr { border-radius: 6px; background: @k_surface2; border: 1px dashed @k_border; }
 .ctl-qr-code { border-radius: 6px; }
+.ctl-trouble { color: @k_coral; }
 .ctl-digits { padding: 6px 12px; border-radius: 6px; background: @k_surface2; border: 1px solid @k_border; letter-spacing: 2px; }
 textview.ctl-code, textview.ctl-code text { background: @k_sunken; color: @k_text2; font-size: 12px; font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace; padding: 10px; }
 "#;

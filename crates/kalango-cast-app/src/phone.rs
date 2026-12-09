@@ -12,13 +12,17 @@
 //! [`QUESTION_LASTS`] and counts only while whoever asked may still ask ([`Still`]): a yes given after the phone was
 //! revoked, or the control turned off, starts nothing.
 //!
+//! What the person takes away stays taken: a phone revoked, or the control turned off, is gone from memory and its open
+//! connections are cut before anything is written, and what is on disk may not bring it back ([`crate::kept`]: a list
+//! that cannot be written is erased; one that cannot even be erased keeps the control off, [`Shared::closed`]). The
+//! window says so, and it is tried again until it is kept.
+//!
 //! Limits: 8 connections at once, a request whole within 5 s (8 kB of head, 4 kB of body), five failed tries (wrong
 //! codes or tokens) from an address block it for 10 minutes, a paired phone's actions at most 3 a second.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -29,6 +33,8 @@ use cast_core::{tr, trf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+use crate::kept::{self, Unkept};
 
 /// The port the page is served on, by default.
 pub const DEFAULT_PORT: u16 = 4460;
@@ -66,28 +72,10 @@ pub fn default_dir() -> PathBuf {
     gtk::glib::user_config_dir().join("kalango").join("cast").join("celular")
 }
 
-/// Writes a private file (0600, beside and renamed, never through a link), its folder made private.
-fn private_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
-    f.write_all(body)?;
-    f.sync_all()?;
-    std::fs::rename(tmp, path)
-}
-
-/// A private file's bytes: a regular file of ours, not a link, at most `max` bytes.
-fn private_read(path: &Path, max: u64) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > max {
-        return None;
-    }
-    std::fs::read(path).ok()
-}
+/// The files in it: the choices and the paired phones (what may not survive being taken away), the certificate.
+const SETTINGS: &str = "ajustes.json";
+const DEVICES: &str = "aparelhos.json";
+const NAMES: &str = "nomes.json";
 
 /// The person's choices: on or off (off by default), and the port.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,15 +97,9 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// What was kept; off when there is nothing (or nothing readable): an erased file is a control turned off.
     pub fn load(dir: &Path) -> Settings {
-        private_read(&dir.join("ajustes.json"), 4096)
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-            .filter(|s| s.port >= 1024)
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
-        private_write(&dir.join("ajustes.json"), &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
+        kept::read(&dir.join(SETTINGS), 4096).and_then(|b| serde_json::from_slice::<Settings>(&b).ok()).filter(|s| s.port >= 1024).unwrap_or_default()
     }
 }
 
@@ -166,9 +148,9 @@ impl Identity {
     /// The kept certificate when it was made for these `names` (the local addresses), else a new one (kept).
     pub fn load_or_make(dir: &Path, names: &[String]) -> Result<Identity, String> {
         let kept = (|| {
-            let cert_der = private_read(&dir.join("certificado.der"), 16 << 10)?;
-            let key_der = private_read(&dir.join("chave.der"), 16 << 10)?;
-            let kept_names: Vec<String> = serde_json::from_slice(&private_read(&dir.join("nomes.json"), 4096)?).ok()?;
+            let cert_der = kept::read(&dir.join("certificado.der"), 16 << 10)?;
+            let key_der = kept::read(&dir.join("chave.der"), 16 << 10)?;
+            let kept_names: Vec<String> = serde_json::from_slice(&kept::read(&dir.join(NAMES), 4096)?).ok()?;
             (kept_names == names).then(|| Identity { fingerprint: fingerprint(&cert_der), cert_der, key_der })
         })();
         if let Some(i) = kept {
@@ -180,9 +162,15 @@ impl Identity {
         let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
         let (cert_der, key_der) = (cert.der().to_vec(), key.serialize_der());
         let io = |e: std::io::Error| e.to_string();
-        private_write(&dir.join("chave.der"), &key_der).map_err(io)?;
-        private_write(&dir.join("certificado.der"), &cert_der).map_err(io)?;
-        private_write(&dir.join("nomes.json"), &serde_json::to_vec(names).map_err(|e| e.to_string())?).map_err(io)?;
+        // the names last, the old ones gone first: a set cut short (a key and a certificate that are not each other's) is
+        // not taken for a whole one, it is made again
+        match std::fs::remove_file(dir.join(NAMES)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+            _ => {}
+        }
+        kept::write(&dir.join("chave.der"), &key_der).map_err(io)?;
+        kept::write(&dir.join("certificado.der"), &cert_der).map_err(io)?;
+        kept::write(&dir.join(NAMES), &serde_json::to_vec(names).map_err(|e| e.to_string())?).map_err(io)?;
         Ok(Identity { fingerprint: fingerprint(&cert_der), cert_der, key_der })
     }
 
@@ -341,48 +329,261 @@ impl Questions {
     }
 }
 
-/// What the server and the window share: the paired phones (kept in `devices.json`), the pairing offer, the failed
-/// tries by address, each phone's action budget.
+/// How long after a failure what could not be kept is tried again, at first (then twice as long, up to the last).
+#[cfg(not(test))]
+const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+#[cfg(test)]
+const RETRY: (Duration, Duration) = (Duration::from_millis(40), Duration::from_millis(100));
+
+/// Something that has to reach the disk: how many times it was changed, and the change known to be there.
+#[derive(Default)]
+struct Owed {
+    asked: AtomicU64,
+    kept: AtomicU64,
+}
+
+impl Owed {
+    fn ask(&self) {
+        self.asked.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The change that has to reach the disk, if one does (looked at before what is written is).
+    fn due(&self) -> Option<u64> {
+        let asked = self.asked.load(Ordering::Acquire);
+        (asked != self.kept.load(Ordering::Acquire)).then_some(asked)
+    }
+}
+
+/// A connection being served: its socket (shut to cut it), and the phone it turned out to be.
+struct Conn {
+    stream: TcpStream,
+    device: Option<String>,
+}
+
+/// What the server and the window share: the paired phones and the choices (kept in files), the pairing offer, the
+/// connections being served, the failed tries by address, each phone's action budget.
 pub struct Shared {
     dir: PathBuf,
     devices: Mutex<Vec<Device>>,
+    settings: Mutex<Settings>,
     pairing: Mutex<Option<Pairing>>,
     fails: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
-    /// Counts the changes the window shows (a phone paired, used, revoked; a new offer).
+    conns: Mutex<HashMap<u64, Conn>>,
+    next_conn: AtomicU64,
+    /// One write at a time, what is written taken from memory inside it: an older list never lands over a newer one.
+    disk: Mutex<()>,
+    owed_devices: Owed,
+    owed_settings: Owed,
+    trouble: Mutex<Option<Unkept>>,
+    closed: AtomicBool,
+    retrying: AtomicBool,
+    /// Counts the changes the window shows (a phone paired, used, revoked; a new offer; something not kept).
     pub changed: AtomicU64,
+}
+
+/// A connection is listed ([`Shared::cut`]) while this lives.
+pub struct Listed {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        lock(&self.shared.conns).remove(&self.id);
+    }
 }
 
 impl Shared {
     pub fn new(dir: &Path) -> Arc<Shared> {
-        let devices = private_read(&dir.join("aparelhos.json"), 256 << 10).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Arc::new(Shared {
+        // a folder that cannot be changed may hold a phone that was revoked and could not be taken off it: its list is not
+        // believed (and, once it can be, is replaced)
+        let believed = kept::writable(dir).is_ok();
+        let devices =
+            kept::read(&dir.join(DEVICES), 256 << 10).filter(|_| believed).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let shared = Arc::new(Shared {
             dir: dir.to_path_buf(),
             devices: Mutex::new(devices),
+            settings: Mutex::new(Settings::load(dir)),
             // (none until the page showing it is seen)
             pairing: Mutex::new(None),
             fails: Mutex::new(HashMap::new()),
             buckets: Mutex::new(HashMap::new()),
+            conns: Mutex::new(HashMap::new()),
+            next_conn: AtomicU64::new(1),
+            disk: Mutex::new(()),
+            owed_devices: Owed::default(),
+            owed_settings: Owed::default(),
+            trouble: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            retrying: AtomicBool::new(false),
             changed: AtomicU64::new(0),
-        })
+        });
+        if !believed {
+            shared.owed_devices.ask();
+        }
+        // (closed from the start then; otherwise nothing is owed, and nothing is written)
+        let _ = shared.keep_now();
+        shared
+    }
+
+    pub fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
+    }
+
+    /// The person's new choices: at once (turned off, every connection is cut); on disk when [`Shared::keep_now`] is.
+    pub fn choose(&self, s: Settings) {
+        let off = !s.enabled;
+        *lock(&self.settings) = s;
+        self.owed_settings.ask();
+        if off {
+            self.cut(|_| true);
+        }
+    }
+
+    /// Whether the control must stay off: something taken away is still on disk and could not be erased (or the folder
+    /// cannot be changed, so nothing could be).
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// What could not be kept, for the window to say.
+    pub fn trouble(&self) -> Option<Unkept> {
+        lock(&self.trouble).clone()
+    }
+
+    /// Puts what is owed on disk: what was taken away is gone from there, or why not.
+    fn settle(&self) -> Result<(), Unkept> {
+        let one = lock(&self.disk);
+        let mut result = Ok(());
+        let mut went = |r: Result<(), Unkept>| {
+            if let Err(e) = r {
+                if !matches!(result, Err(Unkept::Stuck(_))) {
+                    result = Err(e);
+                }
+            }
+        };
+        if let Some(asked) = self.owed_devices.due() {
+            let body = serde_json::to_vec_pretty(&*lock(&self.devices)).unwrap_or_default();
+            let r = kept::keep(&self.dir.join(DEVICES), &body);
+            if r.is_ok() {
+                self.owed_devices.kept.store(asked, Ordering::Release);
+            }
+            went(r);
+        }
+        if let Some(asked) = self.owed_settings.due() {
+            let body = serde_json::to_vec_pretty(&*lock(&self.settings)).unwrap_or_default();
+            let r = kept::keep(&self.dir.join(SETTINGS), &body);
+            if r.is_ok() {
+                self.owed_settings.kept.store(asked, Ordering::Release);
+            }
+            went(r);
+        }
+        went(kept::writable(&self.dir).map_err(Unkept::Stuck));
+        drop(one);
+        let stuck = matches!(result, Err(Unkept::Stuck(_)));
+        self.closed.store(stuck, Ordering::Release);
+        if stuck {
+            self.cut(|_| true);
+        }
+        let mut trouble = lock(&self.trouble);
+        if *trouble != result.clone().err() {
+            *trouble = result.clone().err();
+            self.changed.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    }
+
+    /// Puts what is owed on disk now (it waits for the disk: off the GTK thread); what could not be is said, and tried
+    /// again until it can.
+    pub fn keep_now(self: &Arc<Self>) -> Result<(), Unkept> {
+        let r = self.settle();
+        if let Err(e) = &r {
+            eprintln!("{}", unkept_text(e));
+            self.keep_trying();
+        }
+        r
+    }
+
+    /// [`Shared::keep_now`] off this thread.
+    pub fn keep_soon(self: &Arc<Self>) {
+        let me = self.clone();
+        if std::thread::Builder::new().name("cast-phone-keep".into()).spawn(move || drop(me.keep_now())).is_err() {
+            let _ = self.keep_now();
+        }
+    }
+
+    fn keep_trying(self: &Arc<Self>) {
+        if self.retrying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new().name("cast-phone-keep".into()).spawn(move || {
+            let mut wait = RETRY.0;
+            loop {
+                std::thread::sleep(wait);
+                let Some(s) = me.upgrade() else { return };
+                if s.settle().is_ok() {
+                    s.retrying.store(false, Ordering::Release);
+                    // (one that failed just now found this thread still here: seen to, not left)
+                    if s.trouble().is_none() || s.retrying.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                }
+                wait = (wait * 2).min(RETRY.1);
+            }
+        });
+        if spawned.is_err() {
+            self.retrying.store(false, Ordering::Release);
+        }
+    }
+
+    /// Lists a connection being served, so that it can be cut; None when it cannot be (it is not served then).
+    fn listed(self: &Arc<Self>, stream: &TcpStream) -> Option<Listed> {
+        let stream = stream.try_clone().ok()?;
+        let id = self.next_conn.fetch_add(1, Ordering::AcqRel);
+        lock(&self.conns).insert(id, Conn { stream, device: None });
+        Some(Listed { shared: self.clone(), id })
+    }
+
+    /// Cuts the connections `which` says (of the phone's id, for one that showed its token): at once, whatever they were
+    /// waiting for.
+    fn cut(&self, which: impl Fn(Option<&str>) -> bool) {
+        for c in lock(&self.conns).values().filter(|c| which(c.device.as_deref())) {
+            let _ = c.stream.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     pub fn devices(&self) -> Vec<Device> {
         lock(&self.devices).clone()
     }
 
-    fn save_devices(&self, list: &[Device]) {
-        if let Ok(b) = serde_json::to_vec_pretty(list) {
-            let _ = private_write(&self.dir.join("aparelhos.json"), &b);
-        }
+    /// Forgets a phone at once: its token opens nothing any more, its connections are cut. It is off the disk when
+    /// [`Shared::keep_now`] says so.
+    pub fn forget(&self, id: &str) {
+        lock(&self.devices).retain(|d| d.id != id);
+        self.owed_devices.ask();
+        self.cut(|d| d == Some(id));
         self.changed.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Revokes a phone at once (its next request is refused).
-    pub fn revoke(&self, id: &str) {
-        let mut list = lock(&self.devices);
-        list.retain(|d| d.id != id);
-        self.save_devices(&list);
+    /// Revokes a phone: forgotten at once, then taken off the disk (waited for); why not, when it could not be.
+    #[cfg(test)]
+    pub fn revoke(self: &Arc<Self>, id: &str) -> Result<(), Unkept> {
+        self.forget(id);
+        self.keep_now()
+    }
+
+    /// The paired phones as they are now, on disk (with [`Shared::disk`] held). Not for a phone taken away: a failure
+    /// leaves what was there.
+    fn write_devices(&self) -> std::io::Result<()> {
+        let due = self.owed_devices.due();
+        let body = serde_json::to_vec_pretty(&*lock(&self.devices)).map_err(std::io::Error::other)?;
+        kept::write(&self.dir.join(DEVICES), &body)?;
+        if let Some(asked) = due {
+            self.owed_devices.kept.store(asked, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// The pairing offer now (a new one once it expired, was used or tried too often).
@@ -436,12 +637,14 @@ impl Shared {
         }
     }
 
-    /// A new phone, paired: its token (only its SHA-256 is kept).
-    fn add(&self, name: &str, ip: IpAddr) -> Option<(String, String)> {
-        let token = random_text::<32>()?;
-        let id = random_text::<6>()?;
-        let mut list = lock(&self.devices);
-        list.push(Device {
+    /// A new phone, paired: its id and token (only the token's SHA-256 is kept). One that cannot be kept is not paired.
+    fn add(&self, name: &str, ip: IpAddr) -> Result<(String, String), String> {
+        let (Some(token), Some(id)) = (random_text::<32>(), random_text::<6>()) else {
+            return Err(tr("This computer gave no randomness: nothing was paired.").into());
+        };
+        // the offer was used: the next one is made when the page shows it
+        *lock(&self.pairing) = None;
+        lock(&self.devices).push(Device {
             id: id.clone(),
             name: name.to_string(),
             token_sha256: sha256_hex(&token),
@@ -449,15 +652,21 @@ impl Shared {
             last_used: Some(now_s()),
             last_ip: Some(ip.to_string()),
         });
-        self.save_devices(&list);
-        drop(list);
-        // the offer was used: the next one is made when the page shows it
-        *lock(&self.pairing) = None;
-        Some((id, token))
+        let written = {
+            let _one = lock(&self.disk);
+            self.write_devices()
+        };
+        if let Err(e) = written {
+            lock(&self.devices).retain(|d| d.id != id);
+            return Err(trf("The phone could not be kept on disk, so it was not paired: {why}", &[("why", cast_core::text::humane(&e.to_string()))]));
+        }
+        self.changed.fetch_add(1, Ordering::AcqRel);
+        Ok((id, token))
     }
 
-    /// The paired phone whose token is `token` (every one compared, in constant time), marked as used now from `ip`.
-    fn who(&self, token: &str, ip: IpAddr) -> Option<Device> {
+    /// The paired phone whose token is `token` (every one compared, in constant time), marked as used now from `ip`; the
+    /// connection `conn` is its own from here on (under the list's lock: one being revoked is refused here, or cut).
+    fn who(&self, token: &str, ip: IpAddr, conn: u64) -> Option<Device> {
         let hash = sha256_hex(token);
         let mut list = lock(&self.devices);
         let mut found = None;
@@ -475,8 +684,16 @@ impl Shared {
         d.last_used = Some(now);
         d.last_ip = Some(ip_s);
         let out = d.clone();
+        if let Some(c) = lock(&self.conns).get_mut(&conn) {
+            c.device = Some(out.id.clone());
+        }
+        drop(list);
         if save {
-            self.save_devices(&list);
+            // (when it was last used: not worth waiting for a write under way, nor a word when it fails)
+            if let Ok(_one) = self.disk.try_lock() {
+                let _ = self.write_devices();
+            }
+            self.changed.fetch_add(1, Ordering::AcqRel);
         }
         Some(out)
     }
@@ -498,6 +715,20 @@ impl Shared {
         } else {
             false
         }
+    }
+}
+
+/// What the window says of something that could not be kept.
+pub fn unkept_text(u: &Unkept) -> String {
+    match u {
+        Unkept::Erased(why) => trf(
+            "Control by the phone could not be kept on disk ({why}): what was there was erased, so nothing you revoked or turned off comes back; when Kalango Cast is reopened, the phones are paired again. Trying again…",
+            &[("why", why.clone())],
+        ),
+        Unkept::Stuck(why) => trf(
+            "Control by the phone could not be kept on disk ({why}), nor what was there erased: it stays off until it can be. If you close Kalango Cast before that, look at the list of phones when you open it again. Trying again…",
+            &[("why", why.clone())],
+        ),
     }
 }
 
@@ -628,8 +859,9 @@ fn device_name(given: &str) -> String {
     }
 }
 
-/// Answers a request from `ip` (a local address: the server checked it). `off`: the control was turned off meanwhile.
-pub fn route(req: &Request, ip: IpAddr, shared: &Arc<Shared>, ask: &async_channel::Sender<Ask>, off: &Arc<AtomicBool>) -> Response {
+/// Answers a request from `ip` (a local address: the server checked it) on the connection `conn`. `off`: the control was
+/// turned off meanwhile.
+pub fn route(req: &Request, (ip, conn): (IpAddr, u64), shared: &Arc<Shared>, ask: &async_channel::Sender<Ask>, off: &Arc<AtomicBool>) -> Response {
     let refused = |status: u16, why: &str| json_response(status, json!({"error": why}));
     // another site's page in a browser on this network: a request it makes carries its own Origin (refused), and a
     // POST from it without a preflight could only be a form's (not JSON: refused)
@@ -641,6 +873,9 @@ pub fn route(req: &Request, ip: IpAddr, shared: &Arc<Shared>, ask: &async_channe
     }
     if req.method == "POST" && !req.content_type.as_deref().is_some_and(|c| c.starts_with("application/json")) {
         return refused(415, "content type");
+    }
+    if shared.closed() || off.load(Ordering::Acquire) {
+        return refused(503, tr("Control by the phone is off: see the computer."));
     }
     if shared.blocked(ip) {
         return refused(429, tr("Too many failed tries from this address: wait 10 minutes."));
@@ -660,8 +895,8 @@ pub fn route(req: &Request, ip: IpAddr, shared: &Arc<Shared>, ask: &async_channe
                     let name = device_name(v["name"].as_str().unwrap_or_default());
                     let (tx, rx) = mpsc::channel();
                     let still: Still = {
-                        let off = off.clone();
-                        Arc::new(move || !off.load(Ordering::Acquire))
+                        let (shared, off) = (shared.clone(), off.clone());
+                        Arc::new(move || !off.load(Ordering::Acquire) && !shared.closed())
                     };
                     if ask.send_blocking(Ask::Pair { name: name.clone(), ip, still: still.clone(), reply: tx }).is_err() {
                         return refused(503, tr("Kalango Cast is closing."));
@@ -669,8 +904,8 @@ pub fn route(req: &Request, ip: IpAddr, shared: &Arc<Shared>, ask: &async_channe
                     match rx.recv_timeout(ANSWER_WITHIN) {
                         // (turned off while the question was open: nothing is paired)
                         Ok(true) if still() => match shared.add(&name, ip) {
-                            Some((id, token)) => json_response(200, json!({"token": token, "id": id, "name": name})),
-                            None => refused(503, tr("This computer gave no randomness: nothing was paired.")),
+                            Ok((id, token)) => json_response(200, json!({"token": token, "id": id, "name": name})),
+                            Err(why) => refused(503, &why),
                         },
                         _ => refused(403, tr("The pairing was not confirmed on the computer.")),
                     }
@@ -679,7 +914,7 @@ pub fn route(req: &Request, ip: IpAddr, shared: &Arc<Shared>, ask: &async_channe
         }
         (_, "/pair") | (_, "/") => refused(405, "method"),
         (method, path @ ("/status" | "/action")) => {
-            let Some(device) = req.token.as_deref().and_then(|t| shared.who(t, ip)) else {
+            let Some(device) = req.token.as_deref().and_then(|t| shared.who(t, ip, conn)) else {
                 shared.failed(ip);
                 return refused(401, tr("This phone is not paired (or was revoked): pair it again."));
             };
@@ -703,7 +938,7 @@ pub fn route(req: &Request, ip: IpAddr, shared: &Arc<Shared>, ask: &async_channe
             let (tx, rx) = mpsc::channel();
             let still: Still = {
                 let (shared, off, id) = (shared.clone(), off.clone(), device.id.clone());
-                Arc::new(move || !off.load(Ordering::Acquire) && shared.paired(&id))
+                Arc::new(move || !off.load(Ordering::Acquire) && !shared.closed() && shared.paired(&id))
             };
             if ask.send_blocking(Ask::Act { id: device.id.clone(), device: device.name.clone(), action, still, reply: tx }).is_err() {
                 return refused(503, tr("Kalango Cast is closing."));
@@ -785,6 +1020,7 @@ setInterval(poll,1000);
 pub struct Server {
     stop: Arc<AtomicBool>,
     accept: Option<std::thread::JoinHandle<()>>,
+    shared: Arc<Shared>,
     pub port: u16,
 }
 
@@ -794,6 +1030,8 @@ impl Drop for Server {
         if let Some(t) = self.accept.take() {
             let _ = t.join();
         }
+        // the connections still open end with it, whatever they were waiting for
+        self.shared.cut(|_| true);
     }
 }
 
@@ -822,6 +1060,7 @@ pub fn start_on(address: Ipv4Addr, port: u16, identity: &Identity, shared: Arc<S
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     let clients = Arc::new(AtomicUsize::new(0));
+    let of_server = shared.clone();
     let accept = std::thread::Builder::new()
         .name("cast-phone".into())
         .spawn(move || {
@@ -829,15 +1068,20 @@ pub fn start_on(address: Ipv4Addr, port: u16, identity: &Identity, shared: Arc<S
                 match listener.accept() {
                     Ok((conn, peer)) => {
                         // the internet, or one too many: closed at once (no thread for it)
-                        if !crate::obsws::peer_allowed(peer.ip(), true) || clients.load(Ordering::Acquire) >= MAX_CLIENTS {
+                        if !crate::obsws::peer_allowed(peer.ip(), true) || clients.load(Ordering::Acquire) >= MAX_CLIENTS || shared.closed() {
                             continue;
                         }
+                        // (one that could not be cut is not served)
+                        let Some(listed) = shared.listed(&conn) else { continue };
                         clients.fetch_add(1, Ordering::AcqRel);
                         let guard = Client(clients.clone());
                         let (tls, shared, ask, off) = (tls.clone(), shared.clone(), ask.clone(), s2.clone());
                         let _ = std::thread::Builder::new().name("cast-phone-client".into()).spawn(move || {
                             let _guard = guard;
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, peer.ip(), tls, &shared, &ask, &off)));
+                            // (whole: a closure that only reads its id would leave it behind, off the list at once)
+                            let listed = listed;
+                            let from = (peer.ip(), listed.id);
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(conn, from, tls, &shared, &ask, &off)));
                         });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -845,7 +1089,7 @@ pub fn start_on(address: Ipv4Addr, port: u16, identity: &Identity, shared: Arc<S
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(Server { stop, accept: Some(accept), port })
+    Ok(Server { stop, accept: Some(accept), shared: of_server, port })
 }
 
 /// The connection's reads end at a deadline (the TLS handshake and the request must come whole within it).
@@ -875,7 +1119,14 @@ impl Write for Deadlined {
 }
 
 /// One connection: TLS, one request, its answer, closed.
-fn serve(conn: TcpStream, ip: IpAddr, tls: Arc<rustls::ServerConfig>, shared: &Arc<Shared>, ask: &async_channel::Sender<Ask>, off: &Arc<AtomicBool>) {
+fn serve(
+    conn: TcpStream,
+    (ip, conn_id): (IpAddr, u64),
+    tls: Arc<rustls::ServerConfig>,
+    shared: &Arc<Shared>,
+    ask: &async_channel::Sender<Ask>,
+    off: &Arc<AtomicBool>,
+) {
     let _ = conn.set_nonblocking(false);
     let _ = conn.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(server) = rustls::ServerConnection::new(tls) else { return };
@@ -889,7 +1140,7 @@ fn serve(conn: TcpStream, ip: IpAddr, tls: Arc<rustls::ServerConfig>, shared: &A
             return;
         }
     };
-    let resp = route(&req, ip, shared, ask, off);
+    let resp = route(&req, (ip, conn_id), shared, ask, off);
     let _ = s.write_all(&resp.bytes());
     let _ = s.flush();
     s.conn.send_close_notify();
@@ -930,6 +1181,7 @@ pub fn device_line(d: &Device, now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     /// "482 913" (as a person may type it).
     fn code_text(code: &str) -> String {
@@ -938,6 +1190,8 @@ mod tests {
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("kalango-cast-phone-{name}-{}", std::process::id()));
+        // (one a test that failed left read-only)
+        let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&d);
         d
     }
@@ -1003,13 +1257,13 @@ mod tests {
         assert!(kept.contains(&sha256_hex(&token)));
         assert_eq!(std::fs::metadata(d.join("aparelhos.json")).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(s.who(&token, ip).unwrap().name, "Celular da Marina");
-        assert!(s.who("other", ip).is_none());
+        assert_eq!(s.who(&token, ip, 0).unwrap().name, "Celular da Marina");
+        assert!(s.who("other", ip, 0).is_none());
         // kept across a restart
-        assert_eq!(Shared::new(&d).who(&token, ip).map(|d| d.id), Some(id.clone()));
-        s.revoke(&id);
-        assert!(s.who(&token, ip).is_none(), "revoked at once");
-        assert!(Shared::new(&d).who(&token, ip).is_none(), "and for good");
+        assert_eq!(Shared::new(&d).who(&token, ip, 0).map(|d| d.id), Some(id.clone()));
+        s.revoke(&id).unwrap();
+        assert!(s.who(&token, ip, 0).is_none(), "revoked at once");
+        assert!(Shared::new(&d).who(&token, ip, 0).is_none(), "and for good");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1153,16 +1407,16 @@ mod tests {
             content_type: Some("application/json".into()),
             body: br#"{"action":"stop"}"#.to_vec(),
         };
-        assert_eq!(route(&evil, "127.0.0.1".parse().unwrap(), &shared2, &tx2, &Arc::default()).status, 403);
+        assert_eq!(route(&evil, ("127.0.0.1".parse().unwrap(), 0), &shared2, &tx2, &Arc::default()).status, 403);
         let form = Request { origin: None, content_type: Some("text/plain".into()), ..evil };
-        assert_eq!(route(&form, "127.0.0.1".parse().unwrap(), &shared2, &tx2, &Arc::default()).status, 415);
+        assert_eq!(route(&form, ("127.0.0.1".parse().unwrap(), 0), &shared2, &tx2, &Arc::default()).status, 415);
         assert_eq!(
             *asked.lock().unwrap(),
             ["pair Recusado", "pair Celular da Marina", "Celular da Marina Status", "Celular da Marina Record", "Celular da Marina Scene(1)"]
         );
         // revoked: refused at once
         let id = shared.devices()[0].id.clone();
-        shared.revoke(&id);
+        shared.revoke(&id).unwrap();
         assert_eq!(https(port, &cert, "GET", "/status", Some(&token), "").0, 401);
         // five failures (the wrong code, the revoked token, a wrong token…) block the address, also for the right code
         for _ in 0..FAILS_ALLOWED {
@@ -1239,12 +1493,12 @@ mod tests {
             let off = Arc::new(AtomicBool::new(false));
             let req = post("/action", Some(token), json!({"action": "record"}));
             let (s2, t2, o2) = (shared.clone(), tx.clone(), off.clone());
-            let asked = std::thread::spawn(move || route(&req, ip, &s2, &t2, &o2));
+            let asked = std::thread::spawn(move || route(&req, (ip, 0), &s2, &t2, &o2));
             let Ask::Act { still, reply, action, .. } = rx.recv_blocking().unwrap() else { panic!("an action") };
             assert_eq!(action, Action::Record);
             assert!(still(), "it may ask");
             if revoke {
-                shared.revoke(&id);
+                shared.revoke(&id).unwrap();
             } else {
                 off.store(true, Ordering::Release);
             }
@@ -1256,12 +1510,221 @@ mod tests {
         let off = Arc::new(AtomicBool::new(false));
         let req = post("/pair", None, json!({"code": shared.pairing().unwrap().secret, "name": "Tarde"}));
         let (s2, t2, o2) = (shared.clone(), tx.clone(), off.clone());
-        let asked = std::thread::spawn(move || route(&req, ip, &s2, &t2, &o2).status);
+        let asked = std::thread::spawn(move || route(&req, (ip, 0), &s2, &t2, &o2).status);
         let Ask::Pair { reply, .. } = rx.recv_blocking().unwrap() else { panic!("a pairing") };
         off.store(true, Ordering::Release);
         let _ = reply.send(true);
         assert_eq!(asked.join().unwrap(), 403);
         assert_eq!(shared.devices().len(), before, "nothing was paired");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn here() -> IpAddr {
+        "192.168.1.20".parse().unwrap()
+    }
+
+    /// Whether a phone with `token` is let in.
+    fn lets_in(s: &Arc<Shared>, token: &str) -> bool {
+        let req = Request { method: "GET".into(), path: "/status".into(), token: Some(token.into()), ..Request::default() };
+        // (the studio is gone: one let in hears that, 503 with other words; one not let in, 401, or that the control is off)
+        let (tx, rx) = async_channel::bounded(1);
+        drop(rx);
+        let r = route(&req, (here(), 0), s, &tx, &Arc::default());
+        lock(&s.fails).clear();
+        r.status == 503 && !s.closed()
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let t0 = Instant::now();
+        while !done() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Something in the way of every new version of the file `name` (a write that fails, really): what is put back.
+    fn in_the_way(d: &Path, name: &str) -> PathBuf {
+        let p = kept::beside(&d.join(name));
+        std::fs::create_dir_all(p.join("x")).unwrap();
+        p
+    }
+
+    fn modes(changes: &[(&Path, u32)]) {
+        for (p, m) in changes {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(*m)).unwrap();
+        }
+    }
+
+    /// Security review (2026-12-06): a phone revoked with the disk full came back when the app was reopened. The list that
+    /// cannot be written is erased: reopened, nobody on it is let in; the failure is said; and it is tried again until
+    /// what is on disk is the list without that phone.
+    #[test]
+    fn a_phone_revoked_with_a_write_that_fails_never_comes_back() {
+        let d = dir("full");
+        let s = Shared::new(&d);
+        let ((a, a_token), (_, b_token)) = (s.add("A", here()).unwrap(), s.add("B", here()).unwrap());
+        let way = in_the_way(&d, DEVICES);
+        assert!(matches!(s.revoke(&a), Err(Unkept::Erased(_))), "said");
+        assert!(matches!(s.trouble(), Some(Unkept::Erased(_))), "for the window too");
+        assert!(!lets_in(&s, &a_token) && lets_in(&s, &b_token), "at once, and only that one");
+        let reopened = Shared::new(&d);
+        assert!(!lets_in(&reopened, &a_token), "the revoked phone is not let in when the app is opened again");
+        drop(reopened);
+        std::fs::remove_dir_all(&way).unwrap();
+        until("kept in the end", || s.trouble().is_none());
+        let reopened = Shared::new(&d);
+        assert!(!lets_in(&reopened, &a_token) && lets_in(&reopened, &b_token), "then the others are kept");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Not even erased (a read-only folder and file): the control stays off, for every phone, also when reopened like that;
+    /// and once the folder can be changed, the revoked phone is off the disk before anyone is let in.
+    #[test]
+    fn a_list_that_cannot_be_erased_keeps_the_control_off() {
+        // SAFETY: geteuid only reads.
+        if unsafe { libc::geteuid() } == 0 {
+            return eprintln!("root writes anywhere: skipped");
+        }
+        for reopen in [false, true] {
+            let d = dir(if reopen { "stuck-reopened" } else { "stuck" });
+            let s = Shared::new(&d);
+            let ((a, a_token), (_, b_token)) = (s.add("A", here()).unwrap(), s.add("B", here()).unwrap());
+            let file = d.join(DEVICES);
+            modes(&[(&file, 0o400), (&d, 0o500)]);
+            assert!(matches!(s.revoke(&a), Err(Unkept::Stuck(_))));
+            assert!(s.closed() && s.trouble().is_some());
+            assert!(!lets_in(&s, &a_token) && !lets_in(&s, &b_token), "off for everyone");
+            let s = if reopen {
+                drop(s);
+                Shared::new(&d)
+            } else {
+                s
+            };
+            assert!(s.closed() && !lets_in(&s, &a_token));
+            modes(&[(&d, 0o700), (&file, 0o600)]);
+            until("on again by itself", || !s.closed() && s.trouble().is_none());
+            assert!(!lets_in(&s, &a_token), "reopened meanwhile: {reopen}");
+            assert_eq!(lets_in(&s, &b_token), !reopen, "a list that was not believed is not believed later");
+            assert!(!lets_in(&Shared::new(&d), &a_token));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The same for the switch: turned off with a write that fails, it is off when the app is opened again.
+    #[test]
+    fn a_control_turned_off_with_a_write_that_fails_stays_off() {
+        let d = dir("off");
+        let s = Shared::new(&d);
+        s.choose(Settings { enabled: true, ..Settings::default() });
+        s.keep_now().unwrap();
+        assert!(Settings::load(&d).enabled);
+        let way = in_the_way(&d, SETTINGS);
+        s.choose(Settings::default());
+        assert!(matches!(s.keep_now(), Err(Unkept::Erased(_))));
+        assert!(!Settings::load(&d).enabled && !Shared::new(&d).settings().enabled);
+        std::fs::remove_dir_all(way).unwrap();
+        until("kept in the end", || s.trouble().is_none());
+        assert!(d.join(SETTINGS).exists() && !Settings::load(&d).enabled);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A phone that cannot be kept is not paired (said to it), and the ones there were stay.
+    #[test]
+    fn a_phone_that_cannot_be_kept_is_not_paired() {
+        let d = dir("not-kept");
+        let s = Shared::new(&d);
+        let (_, a_token) = s.add("A", here()).unwrap();
+        let way = in_the_way(&d, DEVICES);
+        assert!(s.add("B", here()).is_err());
+        assert_eq!(s.devices().len(), 1);
+        assert!(lets_in(&s, &a_token) && lets_in(&Shared::new(&d), &a_token));
+        std::fs::remove_dir_all(way).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Phones in use (each writes the list now and then) while one is revoked: a list from before never lands over the one
+    /// without it.
+    #[test]
+    fn a_list_from_before_never_lands_over_a_revocation() {
+        let d = dir("race");
+        let s = Shared::new(&d);
+        let (_, kept_token) = s.add("fica", here()).unwrap();
+        for turn in 0..12u8 {
+            let (id, token) = s.add("sai", here()).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let users: Vec<_> = (0..4u8)
+                .map(|k| {
+                    let (s, stop, token) = (s.clone(), stop.clone(), kept_token.clone());
+                    std::thread::spawn(move || {
+                        let mut n = 0u8;
+                        while !stop.load(Ordering::Acquire) {
+                            // from another address every time: a write every time
+                            n = n.wrapping_add(1);
+                            s.who(&token, IpAddr::from([10, turn, k, n]), 0);
+                        }
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(5));
+            s.revoke(&id).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            stop.store(true, Ordering::Release);
+            users.into_iter().for_each(|u| u.join().unwrap());
+            let on_disk = std::fs::read_to_string(d.join(DEVICES)).unwrap();
+            assert!(!on_disk.contains(&sha256_hex(&token)), "turn {turn}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Revoking cuts the phone's open connections at once, whatever they wait for (here a question nobody answers), and
+    /// only that phone's; turning the control off cuts all of them.
+    #[test]
+    fn revoking_cuts_the_phones_connections_and_turning_off_cuts_all() {
+        let d = dir("cut");
+        let identity = Identity::load_or_make(&d, &certificate_names(&[])).unwrap();
+        let s = Shared::new(&d);
+        let ((a, a_token), (_, b_token)) = (s.add("A", here()).unwrap(), s.add("B", here()).unwrap());
+        let (tx, rx) = async_channel::unbounded::<Ask>();
+        let server = start_on(Ipv4Addr::LOCALHOST, 0, &identity, s.clone(), tx).unwrap();
+        let port = server.port;
+        let waiting = |token: &str| {
+            let (cert, token) = (identity.cert_der.clone(), token.to_string());
+            std::thread::spawn(move || https(port, &cert, "POST", "/action", Some(&token), r#"{"action":"record"}"#).0)
+        };
+        let (wa, wb) = (waiting(&a_token), waiting(&b_token));
+        // both questions asked, neither answered (held here)
+        let held: Vec<Ask> = (0..2).map(|_| rx.recv_blocking().unwrap()).collect();
+        let t0 = Instant::now();
+        s.revoke(&a).unwrap();
+        until("the revoked phone's connection ends", || wa.is_finished());
+        let cut = t0.elapsed();
+        assert!(cut < Duration::from_secs(5), "cut after {cut:?}");
+        assert_eq!(wa.join().unwrap(), 0, "with no answer");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!wb.is_finished(), "the other phone's goes on");
+        for ask in &held {
+            let Ask::Act { id, still, .. } = ask else { panic!("an action") };
+            assert_eq!(still(), *id != a, "what the revoked phone had asked counts for nothing any more");
+        }
+        drop(server);
+        until("turned off, the rest end", || wb.is_finished());
+        assert_eq!(wb.join().unwrap(), 0);
+        drop(held);
+        until("none left listed", || lock(&s.conns).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A certificate set cut short (its certificate could not be written after its key was) is not taken for a whole one.
+    #[test]
+    fn a_certificate_and_a_key_that_are_not_each_others_are_never_used() {
+        let d = dir("half");
+        let names = |n: u8| certificate_names(&[Ipv4Addr::new(192, 168, 0, n)]);
+        Identity::load_or_make(&d, &names(1)).unwrap();
+        let way = in_the_way(&d, "certificado.der");
+        assert!(Identity::load_or_make(&d, &names(2)).is_err(), "said");
+        std::fs::remove_dir_all(way).unwrap();
+        let again = Identity::load_or_make(&d, &names(1)).unwrap();
+        assert!(again.tls().is_ok(), "the key is the certificate's");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1315,6 +1315,10 @@ impl App {
     ) -> Result<serde_json::Value, String> {
         use crate::obsws::{self, AfterYes};
         use crate::phone::{question, Action, Question};
+        // revoked (or the control turned off) since it asked: nothing is done for it
+        if !still() {
+            return Err(tr("This phone is not paired (or was revoked): pair it again.").into());
+        }
         let (recording, paused) = {
             let m = self.model.borrow();
             (m.is_recording(), m.stats.paused)

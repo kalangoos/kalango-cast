@@ -27,6 +27,7 @@ mod groups;
 #[cfg(test)]
 mod gtk_thread;
 mod iso;
+mod kept;
 mod layer_images;
 mod levels;
 mod model;

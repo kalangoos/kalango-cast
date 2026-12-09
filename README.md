@@ -615,7 +615,12 @@ as cenas do perfil e o estado (gravando, pausado, há quanto tempo). Não há ap
   não basta: **a janela pergunta à pessoa** ("Emparelhar este celular?", com o nome que ele deu e o endereço). Com o
   sim, o celular recebe uma chave própria de 256 bits, que guarda no navegador e manda em cada pedido
   (`Authorization: Bearer`); aqui fica só o SHA-256 dela, comparado em tempo constante. A lista mostra cada celular,
-  quando foi usado e de onde; "Revogar" vale no próximo pedido.
+  quando foi usado e de onde. "Revogar" vale na hora: a chave deixa de abrir, as conexões abertas daquele celular são
+  cortadas e um pedido dele à espera de resposta não vale mais; desligar a chave do painel corta todas.
+- **O que não se consegue gravar não volta.** Se a lista (ou a escolha de desligar) não puder ser gravada, o arquivo
+  antigo é apagado, a janela diz por quê e tenta de novo; se nem apagar der, o controle fica desligado. Um celular que
+  não pôde ser gravado não é emparelhado. Sobra um caso: disco só de leitura ao revogar, Kalango Cast fechado assim
+  e disco gravável de novo ao reabrir: a lista antiga vale, e por isso a janela pede para conferi-la.
 - **O que um celular pode.** Ver o estado, parar, marcar e trocar de cena (como os botões e o Alt+1…9 do Estúdio);
   **começar ou retomar uma gravação
   sempre pergunta na janela**, mesmo com `consent = "allow"`: Enter, Esc e o silêncio são "não" (a pergunta some
